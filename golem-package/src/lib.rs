@@ -153,7 +153,7 @@ pub struct PluginInstallation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<ComponentName>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub parameters: std::collections::HashMap<String, String>,
+    pub parameters: std::collections::HashMap<String, Value>,
 }
 
 pub enum PluginSource<'a> {
@@ -166,6 +166,13 @@ pub enum PluginSource<'a> {
 }
 
 impl PluginInstallation {
+    pub fn installation_parameters(&self) -> BTreeMap<String, String> {
+        self.parameters
+            .iter()
+            .map(|(key, value)| (key.clone(), value.to_string()))
+            .collect()
+    }
+
     pub fn source(&self) -> anyhow::Result<PluginSource<'_>> {
         match (&self.component, &self.name, &self.version) {
             (Some(component), None, None) if self.account.is_none() => {

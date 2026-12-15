@@ -1264,6 +1264,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .authorize_by_operator(authorized);
     }
 
+    pub(crate) fn set_loop_processor_config(
+        &mut self,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
+    ) {
+        self.state
+            .loop_invocation_state_mut()
+            .set_processor_config(config);
+    }
+
     /// Whether the operator authorizes the host calls of the invocation the calling code is
     /// attributed to.
     pub(crate) fn operator_authorizes_current_invocation(&self) -> bool {

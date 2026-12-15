@@ -53,12 +53,13 @@ pub use catalog::{
 pub use descriptor::ConfigDescriptorKind;
 
 use crate::base_model::agent::AgentConfigSource;
+use crate::base_model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::base_model::worker::TypedAgentConfigEntry;
 use crate::schema::agent::{
     AgentConfigDeclarationSchema, agent_secret_value_schema, typed_schema_value_with_projected_defs,
 };
 use crate::schema::render::to_json_value;
-use crate::schema::validation::{validate_root_type, validate_value};
+use crate::schema::validation::{validate_graph, validate_root_type, validate_value};
 use crate::schema::{NamedFieldType, SchemaGraph, SchemaType, SchemaValue, TypeId};
 use golem_schema::schema::render::json_value::matches_discriminator;
 use serde::{Deserialize, Serialize};
@@ -337,6 +338,14 @@ impl ConfigSchema {
     /// Apply code defaults below explicitly supplied values. A child default
     /// does not make an omitted required group present.
     pub fn apply_missing_defaults(&self, entries: &mut Vec<TypedAgentConfigEntry>) {
+        self.apply_defaults_in_groups(entries, &HashSet::new());
+    }
+
+    fn apply_defaults_in_groups(
+        &self,
+        entries: &mut Vec<TypedAgentConfigEntry>,
+        groups: &HashSet<Vec<String>>,
+    ) {
         let defaults = self
             .fields
             .iter()
@@ -344,9 +353,9 @@ impl ConfigSchema {
                 let value = field.default.as_ref()?;
                 if entries.iter().any(|entry| entry.path == field.path)
                     || (1..field.path.len()).any(|length| {
-                        !entries
-                            .iter()
-                            .any(|entry| entry.path.starts_with(&field.path[..length]))
+                        let prefix = &field.path[..length];
+                        !groups.contains(prefix)
+                            && !entries.iter().any(|entry| entry.path.starts_with(prefix))
                     })
                 {
                     return None;
@@ -436,6 +445,224 @@ impl ConfigSchema {
         }
         Ok(())
     }
+}
+
+pub(crate) const PROCESSOR_CONFIG_MAX_BYTES: usize = 256 * 1024;
+pub(crate) const PROCESSOR_CONFIG_MAX_NODES: usize = 4096;
+pub(crate) const PROCESSOR_CONFIG_MAX_DEPTH: usize = 32;
+
+impl OplogProcessorConfigDeclaration {
+    /// Validate upload metadata before storing it or using it to fill an installation.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        fn check_type<'a>(
+            graph: &'a SchemaGraph,
+            ty: &'a SchemaType,
+            origin: &ConfigOrigin,
+            budget: &mut usize,
+            active: &mut HashSet<&'a TypeId>,
+            depth: usize,
+        ) -> Result<(), ConfigError> {
+            if depth == PROCESSOR_CONFIG_MAX_DEPTH {
+                return Err(origin.error("processor config schema exceeds the nesting limit"));
+            }
+            *budget = budget.checked_sub(1).ok_or_else(|| {
+                origin.error("processor config schema exceeds the expanded type size limit")
+            })?;
+            match ty {
+                SchemaType::Secret { .. } => {
+                    Err(origin.error("processor config cannot use Secret types"))
+                }
+                SchemaType::QuotaToken { .. }
+                | SchemaType::PermissionCard { .. }
+                | SchemaType::Future { .. }
+                | SchemaType::Stream { .. } => {
+                    Err(origin.error("processor config fields must contain static data"))
+                }
+                SchemaType::Ref { id, .. } => {
+                    // Stop at recursive edges, but still charge each expansion of shared types.
+                    if !active.insert(id) {
+                        return Ok(());
+                    }
+                    let def = graph
+                        .lookup(id)
+                        .ok_or_else(|| origin.error("unknown processor config type reference"))?;
+                    check_type(graph, &def.body, origin, budget, active, depth + 1)?;
+                    active.remove(id);
+                    Ok(())
+                }
+                _ => {
+                    for child in children(ty) {
+                        check_type(graph, child, origin, budget, active, depth + 1)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        let origin = ConfigOrigin {
+            file: "oplog processor component".into(),
+            path: vec!["config".into()],
+            layer: "code".into(),
+            package: None,
+        };
+        let mut serialized = vec![0; PROCESSOR_CONFIG_MAX_BYTES];
+        serde_json::to_writer(serialized.as_mut_slice(), self).map_err(|_| {
+            origin.error("processor config declaration exceeds the 256 KiB size limit")
+        })?;
+        let mut budget = PROCESSOR_CONFIG_MAX_NODES;
+        let mut active = HashSet::new();
+        check_type(
+            &self.schema,
+            &self.schema.root,
+            &origin,
+            &mut budget,
+            &mut active,
+            0,
+        )?;
+        for def in &self.schema.defs {
+            active.insert(&def.id);
+            check_type(
+                &self.schema,
+                &def.body,
+                &origin,
+                &mut budget,
+                &mut active,
+                0,
+            )?;
+            active.remove(&def.id);
+        }
+        for field in &self.fields {
+            if field.source != AgentConfigSource::Local {
+                return Err(origin.error("processor config fields must contain static data"));
+            }
+            if field.path.len() > PROCESSOR_CONFIG_MAX_DEPTH {
+                return Err(origin.error("processor config field path exceeds the nesting limit"));
+            }
+            check_type(
+                &self.schema,
+                &field.value_type,
+                &origin,
+                &mut budget,
+                &mut active,
+                0,
+            )?;
+        }
+        validate_graph(&self.schema).map_err(|errors| {
+            origin.error(format!("invalid processor config schema: {errors:?}"))
+        })?;
+        ConfigSchema::from_declarations(&self.schema, &self.fields, &origin)?;
+        Ok(())
+    }
+
+    /// Fill static processor config from the installation's JSON-encoded parameters.
+    pub fn fill(
+        &self,
+        parameters: &BTreeMap<String, String>,
+        installation: &str,
+    ) -> Result<Vec<TypedAgentConfigEntry>, ConfigError> {
+        let origin = ConfigOrigin {
+            file: installation.into(),
+            path: vec!["parameters".into()],
+            layer: "installation".into(),
+            package: None,
+        };
+        let schema = ConfigSchema::from_declarations(&self.schema, &self.fields, &origin)?;
+        let mut entries = Vec::with_capacity(schema.fields.len());
+        let mut groups = HashSet::new();
+        for (name, input) in parameters {
+            let field_origin = origin.child(name);
+            let path = name.split('.').map(str::to_owned).collect::<Vec<_>>();
+            let json = serde_json::from_str(input)
+                .map_err(|_| field_origin.error("expected a JSON config value"))?;
+            insert_installation_config(
+                &schema,
+                &path,
+                &json,
+                &field_origin,
+                &mut entries,
+                &mut groups,
+            )?;
+        }
+        schema.apply_defaults_in_groups(&mut entries, &groups);
+        for field in &schema.fields {
+            for length in 1..field.path.len() {
+                let prefix = &field.path[..length];
+                if !groups.contains(prefix)
+                    && !entries.iter().any(|entry| entry.path.starts_with(prefix))
+                {
+                    return Err(origin
+                        .child(&prefix.join("."))
+                        .error("required config group is missing"));
+                }
+            }
+            if !matches!(
+                deref_type(&schema.graph, &field.value_type),
+                SchemaType::Option { .. }
+            ) && !entries.iter().any(|entry| entry.path == field.path)
+            {
+                return Err(origin
+                    .child(&field.path.join("."))
+                    .error("required config field is missing"));
+            }
+        }
+        Ok(entries)
+    }
+}
+
+fn insert_installation_config(
+    schema: &ConfigSchema,
+    path: &[String],
+    json: &Value,
+    origin: &ConfigOrigin,
+    entries: &mut Vec<TypedAgentConfigEntry>,
+    groups: &mut HashSet<Vec<String>>,
+) -> Result<(), ConfigError> {
+    if let Some(field) = schema.fields.iter().find(|field| field.path == path) {
+        if entries.iter().any(|entry| entry.path == path) {
+            return Err(origin.error("config field is filled twice"));
+        }
+        let value = golem_schema::schema::render::from_untrusted_json_value(
+            &schema.graph,
+            &field.value_type,
+            json,
+        )
+        .map_err(|_| origin.error("value does not match its declared config type"))?;
+        validate_value(&schema.graph, &field.value_type, &value)
+            .map_err(|_| origin.error("value does not match its declared config type"))?;
+        entries.push(TypedAgentConfigEntry {
+            path: path.to_vec(),
+            value: typed_schema_value_with_projected_defs(
+                &schema.graph,
+                field.value_type.clone(),
+                value,
+            ),
+        });
+    } else {
+        if !schema
+            .fields
+            .iter()
+            .any(|field| field.path.starts_with(path))
+        {
+            return Err(origin.error("config field is not declared"));
+        }
+        let group = json
+            .as_object()
+            .ok_or_else(|| origin.error("config group must be an object"))?;
+        groups.extend((1..=path.len()).map(|length| path[..length].to_vec()));
+        for (name, value) in group {
+            let mut child = path.to_vec();
+            child.push(name.clone());
+            insert_installation_config(
+                schema,
+                &child,
+                value,
+                &origin.child(name),
+                entries,
+                groups,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn descriptor_type(ty: &mut SchemaType) {
@@ -613,4 +840,260 @@ pub fn union_branch<'a>(ty: &'a SchemaType, value: &Value) -> Option<&'a SchemaT
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{IntoSchema, SchemaTypeDef, SecretSpec, TextRestrictions};
+    use test_r::test;
+
+    #[test]
+    fn processor_config_accepts_a_recursive_static_type() {
+        let node = SchemaType::ref_to(TypeId::new("node"));
+        let mut schema = SchemaGraph::empty();
+        schema.defs.push(SchemaTypeDef {
+            id: TypeId::new("node"),
+            name: None,
+            body: SchemaType::record(vec![
+                NamedFieldType {
+                    name: "label".into(),
+                    body: SchemaType::string(),
+                    metadata: Default::default(),
+                },
+                NamedFieldType {
+                    name: "children".into(),
+                    body: SchemaType::list(node.clone()),
+                    metadata: Default::default(),
+                },
+            ]),
+        });
+        let declaration = OplogProcessorConfigDeclaration {
+            schema,
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["tree".into()],
+                value_type: SchemaType::option(node),
+                default_value: None,
+            }],
+        };
+        declaration.validate().unwrap();
+
+        let json = r#"{"label":"root","children":[{"label":"leaf","children":[]}]}"#;
+        let entries = declaration
+            .fill(&BTreeMap::from([("tree".into(), json.into())]), "audit")
+            .unwrap();
+        let [entry] = entries.as_slice() else {
+            panic!("expected exactly one config value");
+        };
+        let value = &entry.value;
+        assert_eq!(
+            to_json_value(value.graph(), value.root_type(), value.value()).unwrap(),
+            serde_json::from_str::<Value>(json).unwrap(),
+        );
+    }
+
+    #[test]
+    fn processor_config_rejects_nonstatic_and_unbounded_declarations() {
+        let mut declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["value".into()],
+                value_type: SchemaType::string(),
+                default_value: None,
+            }],
+        };
+        declaration.validate().unwrap();
+
+        for (ty, message) in [
+            (
+                SchemaType::list(SchemaType::secret(SecretSpec::default())),
+                "processor config cannot use Secret types",
+            ),
+            (
+                SchemaType::list(SchemaType::stream(Some(SchemaType::string()))),
+                "processor config fields must contain static data",
+            ),
+            (
+                SchemaType::list(SchemaType::quota_token(Default::default())),
+                "processor config fields must contain static data",
+            ),
+            (
+                (0..32).fold(SchemaType::string(), |ty, _| SchemaType::list(ty)),
+                "processor config schema exceeds the nesting limit",
+            ),
+            (
+                SchemaType::tuple(vec![SchemaType::u32(); 4096]),
+                "processor config schema exceeds the expanded type size limit",
+            ),
+        ] {
+            declaration.fields[0].value_type = ty;
+            assert_eq!(declaration.validate().unwrap_err().message, message);
+        }
+
+        declaration.fields[0].value_type = SchemaType::string();
+        declaration.fields[0].source = AgentConfigSource::Secret;
+        assert_eq!(
+            declaration.validate().unwrap_err().message,
+            "processor config fields must contain static data"
+        );
+
+        declaration.fields[0].source = AgentConfigSource::Local;
+        declaration.fields[0].path = vec!["x".into(); 33];
+        assert_eq!(
+            declaration.validate().unwrap_err().message,
+            "processor config field path exceeds the nesting limit"
+        );
+
+        declaration.fields[0].path = vec!["x".repeat(256 * 1024)];
+        assert_eq!(
+            declaration.validate().unwrap_err().message,
+            "processor config declaration exceeds the 256 KiB size limit"
+        );
+    }
+
+    #[test]
+    fn processor_config_fill_rejects_unknown_duplicate_and_missing_fields() {
+        let declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["batching".into(), "limit".into()],
+                value_type: SchemaType::u32(),
+                default_value: None,
+            }],
+        };
+
+        for (parameters, error_path, message) in [
+            (
+                BTreeMap::from([("batching".into(), r#"{"limit":7,"extra":1}"#.into())]),
+                vec!["parameters", "batching", "extra"],
+                "config field is not declared",
+            ),
+            (
+                BTreeMap::from([
+                    ("batching".into(), r#"{"limit":7}"#.into()),
+                    ("batching.limit".into(), "8".into()),
+                ]),
+                vec!["parameters", "batching.limit"],
+                "config field is filled twice",
+            ),
+            (
+                BTreeMap::from([("batching".into(), "{}".into())]),
+                vec!["parameters", "batching.limit"],
+                "required config field is missing",
+            ),
+        ] {
+            let error = declaration.fill(&parameters, "audit").unwrap_err();
+            assert_eq!(error.origin.path, error_path);
+            assert_eq!(error.message, message);
+        }
+    }
+
+    #[test]
+    fn processor_config_requires_json_and_an_object_for_an_optional_fields_group() {
+        let declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["tls".into(), "ca".into()],
+                value_type: SchemaType::option(SchemaType::string()),
+                default_value: None,
+            }],
+        };
+        for (parameters, message) in [
+            (BTreeMap::new(), "required config group is missing"),
+            (
+                BTreeMap::from([("tls".into(), "false".into())]),
+                "config group must be an object",
+            ),
+            (
+                BTreeMap::from([("tls.ca".into(), "certificate".into())]),
+                "expected a JSON config value",
+            ),
+        ] {
+            assert_eq!(
+                declaration.fill(&parameters, "audit").unwrap_err().message,
+                message
+            );
+        }
+        assert!(
+            declaration
+                .fill(&BTreeMap::from([("tls".into(), "{}".into())]), "audit")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            declaration
+                .fill(
+                    &BTreeMap::from([("tls.ca".into(), r#""certificate""#.into())]),
+                    "audit"
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn processor_config_validates_restrictions_after_decoding_json() {
+        let declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["label".into()],
+                value_type: SchemaType::text(TextRestrictions {
+                    max_length: Some(3),
+                    ..Default::default()
+                }),
+                default_value: None,
+            }],
+        };
+        let parameters = |label: &str| {
+            BTreeMap::from([(
+                "label".into(),
+                serde_json::json!({ "text": label }).to_string(),
+            )])
+        };
+        assert!(declaration.fill(&parameters("abc"), "audit").is_ok());
+        assert_eq!(
+            declaration
+                .fill(&parameters("abcd"), "audit")
+                .unwrap_err()
+                .message,
+            "value does not match its declared config type"
+        );
+    }
+
+    #[test]
+    fn processor_defaults_fill_present_groups_only() {
+        let declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["export".into(), "batching".into(), "limit".into()],
+                value_type: SchemaType::u32(),
+                default_value: Some(31u32.to_value()),
+            }],
+        };
+        for parameters in [
+            BTreeMap::new(),
+            BTreeMap::from([("export".into(), "{}".into())]),
+        ] {
+            assert!(declaration.fill(&parameters, "audit").is_err());
+        }
+        for (key, input, expected) in [
+            ("export", r#"{"batching":{}}"#, 31u32),
+            ("export.batching", "{}", 31),
+            ("export", r#"{"batching":{"limit":7}}"#, 7),
+        ] {
+            let entries = declaration
+                .fill(&BTreeMap::from([(key.into(), input.into())]), "audit")
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].path, ["export", "batching", "limit"]);
+            assert_eq!(entries[0].value.value(), &expected.to_value());
+        }
+    }
 }

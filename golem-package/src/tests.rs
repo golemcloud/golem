@@ -35,6 +35,7 @@ fn sample() -> (PackageConfig, BTreeMap<String, Vec<u8>>) {
             PackageComponent {
                 wasm: wasm.digest,
                 metadata: ExtractedComponentMetadata {
+                    oplog_processor_config: None,
                     agent_types: vec![AgentTypeSchema {
                         kind: AgentTypeKind::Regular,
                         type_name: AgentTypeName(format!("{name}Agent")),

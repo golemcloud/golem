@@ -370,6 +370,14 @@ test("real shell cold/warm/check cycles cover every language, benchmarks and fai
   ) await write(`test-components/${directory}/Cargo.toml`, "[package]\n")
   await write("test-components/build-components.sh", script)
   await write(
+    "test-components/oplog-processor-js/build.mjs",
+    `import { appendFileSync, writeFileSync } from "node:fs";
+const variant = process.argv[2];
+appendFileSync(process.env.EVENTS, \`oplog-processor-js:\${variant}\\n\`);
+writeFileSync(\`oplog_processor_\${variant}.wasm\`, \`compiled:\${variant}\`);
+`
+  )
+  await write(
     ".github/main-validation/fixture-cache.ts",
     await fs.readFile(join(import.meta.dir, "fixture-cache.ts"), "utf8")
   )
@@ -450,6 +458,8 @@ fi
   }
   expect(cold["golem_it_agent_sdk_moonbit.wasm"]).toBe("compiled")
   expect(cold["golem_it_agent_sdk_moonbit_gc.wasm"]).toBe("compiled-gc")
+  expect(cold["oplog_processor_ts.wasm"]).toBe("compiled:ts")
+  expect(cold["oplog_processor_effect.wasm"]).toBe("compiled:effect")
   for (
     const name of ["retention_canonical_floor", "retention_empty", "retention_non_reflective", "retention_reflection"]
   ) {

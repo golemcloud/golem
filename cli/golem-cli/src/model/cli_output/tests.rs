@@ -7,6 +7,8 @@ use crate::model::masking::MaskingConfig;
 use golem_common::model::card::{
     CardId, PolymorphicCard, PublicInvocationWalletPin, WalletVersionToken,
 };
+use golem_common::model::component_metadata::OplogProcessorConfigDeclaration;
+use golem_common::schema::IntoSchema;
 use jiff::Timestamp as JiffTimestamp;
 use proptest::prelude::*;
 use quote::ToTokens;
@@ -1084,12 +1086,114 @@ fn component_get_and_list_structured_outputs_mask_secret_payloads() {
 }
 
 #[test]
+fn component_get_masks_nested_processor_installation_parameters() {
+    use crate::model::component::ComponentGetView;
+    use crate::model::text_format::MessageWithFields;
+
+    let mut component = sample_component_view();
+    let mut plugin = component
+        .agent_type_provision_configs
+        .values()
+        .next()
+        .unwrap()
+        .plugins[0]
+        .clone();
+    let settings =
+        json!({"token": "nested-processor-secret", "labels": ["nested-label", 7, true, null]});
+    plugin
+        .parameters
+        .insert("settings".into(), settings.to_string());
+    plugin.parameters.insert(
+        "items".into(),
+        json!([{"label": "array-label"}]).to_string(),
+    );
+    component
+        .agent_type_provision_configs
+        .values_mut()
+        .next()
+        .unwrap()
+        .plugins = vec![plugin.clone()];
+    component
+        .tools
+        .values_mut()
+        .next()
+        .unwrap()
+        .provision
+        .plugins = vec![plugin.clone()];
+    component
+        .tool_middlewares
+        .values_mut()
+        .next()
+        .unwrap()
+        .provision
+        .plugins = vec![plugin];
+
+    let view = ComponentGetView(component);
+    let text = view
+        .clone()
+        .fields_masked(MaskingConfig::hide_secrets())
+        .unwrap()
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("nested-processor-secret"));
+    assert!(!text.contains("nested-label"));
+    assert!(!text.contains("array-label"));
+    assert_eq!(text.matches("settings=").count(), 3);
+    let hidden = hidden_structured_output(view.clone());
+    let visible = to_structured_output_value_masked(view, MaskingConfig::show_secrets()).unwrap();
+    assert_no_plaintext(
+        &hidden,
+        &["nested-processor-secret", "nested-label", "array-label"],
+    );
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&hidden));
+    for (output, expected) in [
+        (
+            &hidden,
+            json!({"token": "***", "labels": ["***", "***", "***", null]}),
+        ),
+        (&visible, settings),
+    ] {
+        for provision in [
+            &output["agentTypeProvisionConfigs"]["agent"],
+            &output["tools"]["grep"]["provision"],
+            &output["toolMiddlewares"]["audit"]["provision"],
+        ] {
+            assert_eq!(
+                provision["plugins"][0]["parameters"]["settings"],
+                expected.to_string()
+            );
+        }
+    }
+    assert_eq!(
+        hidden["tools"]["grep"]["provision"]["plugins"][0]["parameters"]["items"],
+        json!([{"label": "***"}]).to_string()
+    );
+}
+
+#[test]
 fn component_metadata_displays_tools_middlewares_and_files() {
     use crate::model::component::{ComponentGetView, ComponentView};
     use crate::model::text_format::MessageWithFields;
     use golem_common::model::component_metadata::ComponentMetadata;
 
     let sample = sample_component_view();
+    let mut metadata = ComponentMetadata::from_parts_with_tools_and_middlewares(
+        Default::default(),
+        vec![],
+        vec![],
+        BTreeMap::new(),
+        sample.tools.clone(),
+        sample.tool_middlewares.clone(),
+    )
+    .with_component_provision_config(
+        golem_common::model::component_metadata::ComponentProvisionConfig {
+            files: sample.files.clone(),
+            ..Default::default()
+        },
+    );
+    metadata.set_oplog_processor_config(sample.oplog_processor_config.clone().unwrap());
     let component = ComponentView::new(golem_common::model::component::ComponentDto {
         id: sample.component_id,
         revision: golem_common::model::component::ComponentRevision::new(sample.component_revision)
@@ -1103,21 +1207,7 @@ fn component_metadata_displays_tools_middlewares_and_files() {
         account_id: golem_common::model::account::AccountId(uuid::Uuid::nil()),
         component_size: sample.component_size,
         created_at: sample.created_at,
-        metadata: ComponentMetadata::from_parts_with_tools_and_middlewares(
-            Default::default(),
-            vec![],
-            vec![],
-            BTreeMap::new(),
-            sample.tools.clone(),
-            sample.tool_middlewares.clone(),
-        )
-        .with_component_provision_config(
-            golem_common::model::component_metadata::ComponentProvisionConfig {
-                files: sample.files.clone(),
-                ..Default::default()
-            },
-        )
-        .into(),
+        metadata: metadata.into(),
     });
     assert_eq!(component.tools, sample.tools);
     assert_eq!(component.tool_middlewares, sample.tool_middlewares);
@@ -1163,6 +1253,10 @@ fn component_metadata_displays_tools_middlewares_and_files() {
         assert!(validator.is_valid(&list));
         for value in [&get, &list["components"][0]] {
             assert_eq!(value["files"], serde_json::to_value(&sample.files).unwrap());
+            assert_eq!(
+                value["oplogProcessorConfig"]["fields"][0]["default_value"],
+                json!({"kind": "u32", "value": 7})
+            );
             assert_eq!(
                 value["tools"]["grep"]["provision"]["files"][0]["size"],
                 json!(304087040)
@@ -1272,10 +1366,11 @@ fn component_manifest_trace_structured_output_masks_secret_payloads() {
                     version: Some("1.0.0".into()),
                     component: None,
                     installation_name: "plugin".into(),
-                    parameters: std::collections::HashMap::from([(
-                        "token".into(),
-                        "updated-plugin-secret".into(),
-                    )]),
+                    parameters: std::collections::HashMap::from([
+                        ("token".into(), json!("updated-plugin-secret")),
+                        ("limit".into(), json!(7)),
+                        ("settings".into(), json!({"batchLimit": 7, "labels": ["manifest-plugin-label", true, null]})),
+                    ]),
                 }],
             ),
         );
@@ -1300,6 +1395,12 @@ fn component_manifest_trace_structured_output_masks_secret_payloads() {
         visible["resolvedConfig"][0]["fill"]["password"],
         "resolved-config-secret"
     );
+    let parameters = &visible["properties"]["plugins"]["value"][0]["parameters"];
+    assert_eq!(parameters["limit"], json!(7));
+    assert_eq!(
+        parameters["settings"],
+        json!({"batchLimit": 7, "labels": ["manifest-plugin-label", true, null]})
+    );
     assert!(visible["properties"].get("configSchema").is_none());
     assert!(visible["properties"].get("configInputs").is_none());
     let masked = trace.clone().masked(MaskingConfig::hide_secrets()).unwrap();
@@ -1319,6 +1420,7 @@ fn component_manifest_trace_structured_output_masks_secret_payloads() {
         "agent-env-secret",
         "updated-env-secret",
         "updated-plugin-secret",
+        "manifest-plugin-label",
         "updated-config-secret",
         "replaced-config-secret",
     ];
@@ -1333,6 +1435,12 @@ fn component_manifest_trace_structured_output_masks_secret_payloads() {
     assert_eq!(
         value["properties"]["env"]["value"]["PUBLIC_LABEL"],
         "visible-label"
+    );
+    let parameters = &value["properties"]["plugins"]["value"][0]["parameters"];
+    assert_eq!(parameters["limit"], json!(7));
+    assert_eq!(
+        parameters["settings"],
+        json!({"batchLimit": "***", "labels": ["***", "***", null]})
     );
     assert!(
         value.to_string().contains("FROM_AGENT"),
@@ -1414,6 +1522,195 @@ fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
     }
 }
 
+#[test]
+fn deploy_preview_shows_processor_default_changes_without_values() {
+    use crate::model::deploy::{
+        DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode,
+    };
+    use golem_common::model::agent::AgentConfigSource;
+    use golem_common::model::component_metadata::OplogProcessorConfigDeclaration;
+    use golem_common::model::diff::{self, Diffable};
+    use golem_common::schema::agent::AgentConfigDeclarationSchema;
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+
+    let deployment = |default: &str| diff::Deployment {
+        components: BTreeMap::from([(
+            "processor".into(),
+            diff::Component {
+                wasm_hash: fixed_hash("processor wasm"),
+                package_metadata: None,
+                oplog_processor_config: Some(OplogProcessorConfigDeclaration {
+                    schema: SchemaGraph::empty(),
+                    fields: vec![AgentConfigDeclarationSchema {
+                        source: AgentConfigSource::Local,
+                        path: vec!["label".into()],
+                        value_type: SchemaType::string(),
+                        default_value: Some(SchemaValue::String(default.into())),
+                    }],
+                }),
+                agent_types: BTreeMap::new(),
+                component_config: diff::ComponentConfig::default().into(),
+                agent_type_provision_configs: BTreeMap::new(),
+                tool_deployment_configs: BTreeMap::new(),
+                tool_middleware_deployment_configs: BTreeMap::new(),
+            }
+            .into(),
+        )]),
+        ..Default::default()
+    };
+    let current = deployment("previous-default-value");
+    let updated = deployment("replacement-default-value");
+    let diff = updated.diff_with_current(&current).unwrap().unwrap();
+    let display = |deployment| {
+        DeploymentDisplay::from_context(DeploymentDisplayContext {
+            masking: MaskingConfig::hide_secrets(),
+            mode: DeploymentDisplayMode::ChangedOnly,
+            deployment,
+            diff: &diff,
+            agent_types_by_component: &Default::default(),
+        })
+        .unwrap()
+    };
+    let preview = display(&updated)
+        .unified_yaml_diff_with_current(&display(&current))
+        .unwrap();
+
+    for prefix in ['-', '+'] {
+        assert!(
+            preview.lines().any(|line| {
+                line.starts_with(prefix) && line.contains("oplogProcessorConfigHash:")
+            }),
+            "missing changed fingerprint in {preview:?}"
+        );
+    }
+    assert!(!preview.contains("previous-default-value"));
+    assert!(!preview.contains("replacement-default-value"));
+}
+
+#[test]
+fn deploy_outputs_mask_nested_processor_installation_parameters() {
+    use crate::model::deploy::{
+        DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode,
+    };
+    use crate::model::masking::mask_secret_with_fingerprint;
+    use golem_common::model::diff::{self, Diffable, HashOf};
+
+    let deployment = |token: &str| {
+        let settings = json!({"token": token, "labels": ["nested-label", 7, null]});
+        let plugin = diff::PluginInstallation {
+            installation_name: "audit".into(),
+            name: "processor".into(),
+            version: "1.0.0".into(),
+            grant_id: None,
+            priority: 0,
+            parameters: BTreeMap::from([
+                ("settings".into(), settings.to_string()),
+                ("apiKey".into(), json!("top-level-secret").to_string()),
+                ("limit".into(), "7".into()),
+            ]),
+        };
+        diff::Deployment {
+            remote_tools: BTreeMap::from([(
+                "search".into(),
+                HashOf::form_value(diff::RemoteToolDeployment {
+                    release_id: golem_common::model::tool_release::ToolReleaseId(uuid::Uuid::nil()),
+                    version: "1.0.0".into(),
+                    source_digest: fixed_hash("tool wasm"),
+                    owner_account_id: golem_common::model::account::AccountId(uuid::Uuid::nil()),
+                    owner_account_email: golem_common::model::account::AccountEmail::new(
+                        "publisher@example.com",
+                    ),
+                    metadata_version: "0.1.0".into(),
+                    metadata_digest: fixed_hash("tool metadata"),
+                    provision: diff::ToolProvision {
+                        config: json!({}).into(),
+                        env: BTreeMap::new(),
+                        plugins: vec![plugin],
+                        files: vec![],
+                    },
+                    component_bindings: BTreeMap::new(),
+                    bindings: BTreeMap::new(),
+                    environment_middleware_binding: None,
+                    component_middleware_bindings: BTreeMap::new(),
+                    agent_middleware_bindings: BTreeMap::new(),
+                }),
+            )]),
+            ..Default::default()
+        }
+    };
+    let current = deployment("old-nested-secret");
+    let new = deployment("new-nested-secret");
+    let diff = new.diff_with_current(&current).unwrap().unwrap();
+    let display = |deployment, masking| {
+        DeploymentDisplay::from_context(DeploymentDisplayContext {
+            masking,
+            mode: DeploymentDisplayMode::ChangedOnly,
+            deployment,
+            diff: &diff,
+            agent_types_by_component: &Default::default(),
+        })
+        .unwrap()
+    };
+    let hidden_preview = display(&new, MaskingConfig::hide_secrets())
+        .unified_yaml_diff_with_current(&display(&current, MaskingConfig::hide_secrets()))
+        .unwrap();
+    let old_fingerprint = mask_secret_with_fingerprint(&json!("old-nested-secret").to_string());
+    let new_fingerprint = mask_secret_with_fingerprint(&json!("new-nested-secret").to_string());
+    for secret in [
+        "old-nested-secret",
+        "new-nested-secret",
+        "nested-label",
+        "top-level-secret",
+    ] {
+        assert!(
+            !hidden_preview.contains(secret),
+            "text preview leaked {secret}"
+        );
+    }
+    assert!(hidden_preview.contains(&old_fingerprint));
+    assert!(hidden_preview.contains(&new_fingerprint));
+
+    let hidden = hidden_structured_output(diff.clone());
+    let plan = hidden_structured_output(DeployPlanView {
+        deployment_diff: &diff,
+        tool_publications: &Default::default(),
+        environment_setup: None,
+        upload_sizes: &UploadSizes::default(),
+        deployment_version: None,
+    });
+    let visible = to_structured_output_value_masked(diff, MaskingConfig::show_secrets()).unwrap();
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&hidden));
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&plan));
+    for output in [&hidden, &plan["deploymentDiff"]] {
+        assert_no_plaintext(
+            output,
+            &["new-nested-secret", "nested-label", "top-level-secret"],
+        );
+        let parameters = &output["remoteTools"]["search"]["provision"]["plugins"][0]["parameters"];
+        assert_eq!(
+            parameters["apiKey"],
+            mask_secret_with_fingerprint(&json!("top-level-secret").to_string())
+        );
+        assert_eq!(parameters["limit"], "7");
+        let settings: Value =
+            serde_json::from_str(parameters["settings"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            settings,
+            json!({"token": new_fingerprint, "labels": [
+                mask_secret_with_fingerprint(&json!("nested-label").to_string()),
+                mask_secret_with_fingerprint("7"),
+                null,
+            ]})
+        );
+    }
+    let settings =
+        &visible["remoteTools"]["search"]["provision"]["plugins"][0]["parameters"]["settings"];
+    assert_eq!(
+        settings.as_str().unwrap(),
+        json!({"token": "new-nested-secret", "labels": ["nested-label", 7, null]}).to_string()
+    );
+}
+
 fn hidden_structured_output<Output: StructuredOutput>(output: Output) -> Value {
     to_structured_output_value_masked(output, MaskingConfig::hide_secrets())
         .expect("output should serialize with hidden secrets")
@@ -1480,6 +1777,15 @@ fn sample_component_view() -> crate::model::component::ComponentView {
         environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
         exports: vec![],
         agent_types: vec![sample_agent_type_schema(agent_type_name.clone())],
+        oplog_processor_config: Some(OplogProcessorConfigDeclaration {
+            schema: golem_common::schema::SchemaGraph::empty(),
+            fields: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
+                source: golem_common::model::agent::AgentConfigSource::Local,
+                path: vec!["limit".into()],
+                value_type: golem_common::schema::SchemaType::u32(),
+                default_value: Some(7u32.to_value()),
+            }],
+        }),
         agent_type_provision_configs: BTreeMap::from_iter([(
             agent_type_name,
             golem_common::model::component_metadata::AgentTypeProvisionConfig {
@@ -1773,7 +2079,7 @@ fn sample_component_layer_properties() -> crate::model::app::ComponentLayerPrope
                 component: None,
                 parameters: std::collections::HashMap::from_iter([(
                     "apiKey".to_string(),
-                    "manifest-plugin-secret".to_string(),
+                    json!("manifest-plugin-secret"),
                 )]),
             }],
         ),
@@ -1815,6 +2121,7 @@ fn sample_deployment_diff_with_secret_updates() -> golem_common::model::diff::De
             component_config: golem_common::model::diff::ComponentConfig::default().into(),
             wasm_hash,
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             agent_type_provision_configs: BTreeMap::from_iter([(
                 "agent".to_string(),
@@ -1833,6 +2140,7 @@ fn sample_deployment_diff_with_secret_updates() -> golem_common::model::diff::De
             component_config: golem_common::model::diff::ComponentConfig::default().into(),
             wasm_hash,
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             agent_type_provision_configs: BTreeMap::from_iter([(
                 "agent".to_string(),
@@ -7815,7 +8123,7 @@ fn arb_manifest_plugin_installation() -> BoxedStrategy<crate::model::app_raw::Pl
         proptest::option::of(arb_small_string()),
         arb_small_string(),
         arb_small_string(),
-        proptest::collection::hash_map(arb_small_string(), arb_small_string(), 0..3),
+        proptest::collection::hash_map(arb_small_string(), arb_json_value(2), 0..3),
     )
         .prop_map(|(account, name, version, parameters)| {
             crate::model::app_raw::PluginInstallation {
@@ -7905,6 +8213,7 @@ fn arb_component_view() -> BoxedStrategy<crate::model::component::ComponentView>
                     environment_id: golem_common::model::environment::EnvironmentId(environment_id),
                     exports,
                     agent_types,
+                    oplog_processor_config: sample.oplog_processor_config,
                     agent_type_provision_configs,
                     tools: sample.tools,
                     tool_middlewares,
@@ -8209,8 +8518,9 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
             arb_hash(),
             arb_hash(),
             arb_hash(),
+            arb_installed_plugin(),
         )
-            .prop_map(|(component_key, http_key, mcp_key, remote_tool_key, current_component_hash, new_component_hash, current_file_hash, new_file_hash, current_mcp_hash, new_mcp_hash)| {
+            .prop_map(|(component_key, http_key, mcp_key, remote_tool_key, current_component_hash, new_component_hash, current_file_hash, new_file_hash, current_mcp_hash, new_mcp_hash, plugin)| {
                 use golem_common::model::diff::Diffable;
 
                 let mut current = golem_common::model::diff::Deployment::default();
@@ -8224,6 +8534,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                     .into(),
                     wasm_hash: current_component_hash,
                     package_metadata: None,
+                    oplog_processor_config: None,
                     agent_types: BTreeMap::from_iter([(
                         "agent".to_string(),
                         golem_common::model::diff::HashOf::form_value(sample_agent_type_schema(
@@ -8275,6 +8586,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                         layer_digest: format!("sha256:{}", "34".repeat(32)),
                         tool_guest_names: BTreeMap::new(),
                     }),
+                    oplog_processor_config: None,
                     agent_types: BTreeMap::from_iter([
                         (
                             "agent".to_string(),
@@ -8511,7 +8823,10 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                             ),
                             metadata_version: "0.1.0".to_string(),
                             metadata_digest: new_file_hash,
-                            provision: (&golem_common::model::tool::ToolProvisionConfig::default()).into(),
+                            provision: (&golem_common::model::tool::ToolProvisionConfig {
+                                plugins: vec![plugin],
+                                ..Default::default()
+                            }).into(),
                             component_bindings: BTreeMap::from([(
                                 "component".to_string(),
                                 golem_common::model::diff::EffectiveToolBinding {

@@ -5293,6 +5293,7 @@
         "environmentId",
         "exports",
         "agentTypes",
+        "oplogProcessorConfig",
         "agentTypeProvisionConfigs",
         "tools",
         "toolMiddlewares",
@@ -5332,6 +5333,7 @@
           "type": "array",
           "items": { "$ref": "#/definitions/AgentType" }
         },
+        "oplogProcessorConfig": { "oneOf": [{ "$ref": "#/definitions/OplogProcessorConfigDeclaration" }, { "type": "null" }] },
         "agentTypeProvisionConfigs": {
           "type": "object",
           "additionalProperties": {
@@ -7152,7 +7154,10 @@
         "name": { "type": "string" },
         "version": { "type": "string" },
         "component": { "type": "string" },
-        "parameters": { "$ref": "#/definitions/StringMap" }
+        "parameters": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/JsonValue" }
+        }
       },
       "additionalProperties": false
     },
@@ -7212,6 +7217,7 @@
         "environmentId",
         "exports",
         "agentTypes",
+        "oplogProcessorConfig",
         "agentTypeProvisionConfigs",
         "tools",
         "toolMiddlewares",
@@ -7226,6 +7232,7 @@
         "environmentId": { "type": "string" },
         "exports": { "type": "array", "items": { "type": "string" } },
         "agentTypes": { "type": "array", "items": { "$ref": "#/definitions/AgentType" } },
+        "oplogProcessorConfig": { "oneOf": [{ "$ref": "#/definitions/OplogProcessorConfigDeclaration" }, { "type": "null" }] },
         "agentTypeProvisionConfigs": { "type": "object", "additionalProperties": { "$ref": "#/definitions/AgentTypeProvisionConfig" } },
         "tools": {
           "type": "object",
@@ -7236,6 +7243,15 @@
           "additionalProperties": { "$ref": "#/definitions/ToolMiddlewareDeploymentMetadata" }
         },
         "files": { "type": "array", "items": { "$ref": "#/definitions/InitialAgentFile" } }
+      },
+      "additionalProperties": false
+    },
+    "OplogProcessorConfigDeclaration": {
+      "type": "object",
+      "required": ["schema", "fields"],
+      "properties": {
+        "schema": { "$ref": "#/definitions/SchemaGraph" },
+        "fields": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclarationSchema" } }
       },
       "additionalProperties": false
     },
@@ -9518,7 +9534,17 @@
         "ownerAccountEmail": { "type": "string" },
         "metadataVersion": { "type": "string" },
         "metadataDigest": { "type": "string" },
-        "provision": { "$ref": "#/definitions/ToolProvisionConfig" },
+        "provision": {
+          "type": "object",
+          "required": ["config", "env", "plugins", "files"],
+          "properties": {
+            "config": { "$ref": "#/definitions/JsonValue" },
+            "env": { "$ref": "#/definitions/StringMap" },
+            "plugins": { "type": "array", "items": { "$ref": "#/definitions/DeploymentPluginInstallation" } },
+            "files": { "type": "array", "items": { "$ref": "#/definitions/InitialAgentFile" } }
+          },
+          "additionalProperties": false
+        },
         "componentBindings": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/EffectiveToolBindingDiffPayload" }
@@ -9536,6 +9562,19 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/ToolMiddlewareBindingInput" }
         }
+      },
+      "additionalProperties": false
+    },
+    "DeploymentPluginInstallation": {
+      "type": "object",
+      "required": ["installationName", "priority", "name", "version", "grantId", "parameters"],
+      "properties": {
+        "installationName": { "type": "string" },
+        "priority": { "type": "integer" },
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "grantId": { "type": ["string", "null"], "format": "uuid" },
+        "parameters": { "$ref": "#/definitions/StringMap" }
       },
       "additionalProperties": false
     },
@@ -9599,10 +9638,11 @@
     },
     "ComponentDiffPayload": {
       "type": "object",
-      "required": ["wasmChanged", "packageMetadataChanged", "componentConfigChanged"],
+      "required": ["wasmChanged", "packageMetadataChanged", "oplogProcessorConfigChanged", "componentConfigChanged"],
       "properties": {
         "wasmChanged": { "type": "boolean" },
         "packageMetadataChanged": { "type": "boolean" },
+        "oplogProcessorConfigChanged": { "type": "boolean" },
         "agentTypeChanges": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/AgentTypeDiffMapValue" }
