@@ -22,16 +22,19 @@ use golem_cli::oplog_diff::{
 };
 use golem_client::api::WorkerClientLive;
 use golem_common::model::agent::OwnedAgentId;
+use golem_common::model::oplog::payload::HostResponseP3HttpClientSendResult;
+use golem_common::model::oplog::payload::types::SerializableP3HttpClientSendResult;
 use golem_common::model::oplog::{
     PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{InvocationId, OplogIndex};
-use golem_common::schema::TypedSchemaValue;
+use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use golem_test_framework::local_http::{RawHttpServer, read_request_headers};
 use pretty_assertions::assert_eq;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use test_r::{inherit_test_dep, test, timeout};
@@ -340,10 +343,36 @@ struct EntryKey {
     payload: Option<serde_json::Value>,
 }
 
-fn entry_key(entry: &PublicOplogEntryWithIndex) -> EntryKey {
+/// The key of `entry` in `oplog`. The result of an HTTP `send` counts without
+/// `recording_complete_at_end`, which the worker sets by timing, and with its headers in the
+/// order of their names, which the worker records in the order of a hash map.
+fn entry_key(oplog: &[PublicOplogEntryWithIndex], entry: &PublicOplogEntryWithIndex) -> EntryKey {
     use PublicOplogEntry as E;
     let call = |start: OplogIndex| Some(entry.oplog_index.as_u64() - start.as_u64());
     let json = |value: &TypedSchemaValue| Some(serde_json::to_value(value).unwrap());
+    let result = |start: OplogIndex, value: &TypedSchemaValue| {
+        let send = oplog.iter().any(|other| {
+            other.oplog_index == start
+                && matches!(&other.entry, E::Start(params) if params.function_name == SEND)
+        });
+        if !send {
+            return json(value);
+        }
+        let result = HostResponseP3HttpClientSendResult::from_value(value.value())
+            .expect("a send records its result")
+            .result;
+        Some(match result {
+            SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
+                headers, ..
+            } => {
+                serde_json::json!({
+                    "status": headers.status,
+                    "headers": headers.headers.into_iter().collect::<BTreeMap<_, _>>(),
+                })
+            }
+            other => serde_json::Value::String(format!("{other:?}")),
+        })
+    };
     let (call, function, payload) = match &entry.entry {
         E::Start(start) => (
             None,
@@ -353,12 +382,16 @@ fn entry_key(entry: &PublicOplogEntryWithIndex) -> EntryKey {
         E::End(end) => (
             call(end.start_index),
             None,
-            end.response.as_ref().and_then(json),
+            end.response
+                .as_ref()
+                .and_then(|response| result(end.start_index, response)),
         ),
         E::Cancelled(end) => (
             call(end.start_index),
             None,
-            end.partial.as_ref().and_then(json),
+            end.partial
+                .as_ref()
+                .and_then(|partial| result(end.start_index, partial)),
         ),
         E::HostStreamFrame(frame) => (call(frame.parent_start_index), None, json(&frame.payload)),
         E::CompletionDelivered(marker) => (call(marker.start_index), None, None),
@@ -373,29 +406,65 @@ fn entry_key(entry: &PublicOplogEntryWithIndex) -> EntryKey {
     }
 }
 
-/// The entries of `oplog` from the acceptance of `invocation` to its settlement. The runs of
-/// `post_each` run one after the other on an agent that does nothing else, so these are the
-/// entries of the invocation.
+/// The host function of an HTTP send.
+const SEND: &str = "http::client::send";
+
+/// The invocation of each entry of `oplog` that names one: an invocation entry names its
+/// invocation, a `Start` belongs to the record that numbers it, the operation that observes it
+/// or the scope that it runs in, and an entry of a call belongs to the `Start` of the call.
+fn invocations(oplog: &[PublicOplogEntryWithIndex]) -> HashMap<OplogIndex, InvocationId> {
+    use PublicOplogEntry as E;
+    let method = |invocation: &PublicAgentInvocation| match invocation {
+        PublicAgentInvocation::AgentMethodInvocation(call) => Some(call.invocation_id),
+        _ => None,
+    };
+    let mut of = HashMap::new();
+    for entry in oplog {
+        let invocation = match &entry.entry {
+            E::PendingAgentInvocation(params) => method(&params.invocation),
+            E::AgentInvocationStarted(params) => method(&params.invocation),
+            E::AgentInvocationReturned(params) => Some(params.invocation_id),
+            E::AgentInvocationFinished(params) => Some(params.invocation_id),
+            E::AgentInvocationFailed(params) => Some(params.invocation_id),
+            E::AgentInvocationSettled(params) => Some(params.invocation_id),
+            E::Start(params) => params
+                .invocation_id
+                .map(|id| id.anchor)
+                .or(params.observational_owner)
+                .or(params.parent_start_index)
+                .and_then(|owner| of.get(&owner).copied()),
+            E::End(params) => of.get(&params.start_index).copied(),
+            E::Cancelled(params) => of.get(&params.start_index).copied(),
+            E::HostStreamFrame(params) => of.get(&params.parent_start_index).copied(),
+            E::CompletionDelivered(params) => of.get(&params.start_index).copied(),
+            E::CompletionDiscarded(params) => of.get(&params.start_index).copied(),
+            _ => None,
+        };
+        if let Some(invocation) = invocation {
+            of.insert(entry.oplog_index, invocation);
+        }
+    }
+    of
+}
+
+/// The entries of `oplog` that belong to `invocation`, in oplog order.
 fn entries_of_run(
     oplog: &[PublicOplogEntryWithIndex],
     invocation: InvocationId,
-) -> &[PublicOplogEntryWithIndex] {
-    let first = oplog
+) -> Vec<&PublicOplogEntryWithIndex> {
+    let of = invocations(oplog);
+    let entries = oplog
         .iter()
-        .position(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(pending)
-            if matches!(&pending.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                if call.invocation_id == invocation))
-        })
-        .expect("the oplog accepts the invocation");
-    let last = oplog
-        .iter()
-        .position(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
-            if settled.invocation_id == invocation)
-        })
-        .expect("the invocation settles");
-    &oplog[first..=last]
+        .filter(|entry| of.get(&entry.oplog_index) == Some(&invocation))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            entries.last().map(|entry| &entry.entry),
+            Some(PublicOplogEntry::AgentInvocationSettled(_))
+        ),
+        "the invocation settles"
+    );
+    entries
 }
 
 /// Aligned by entry, two runs of one method part at the first entry that differs in its type,
@@ -422,7 +491,12 @@ async fn aligned_by_entry_two_runs_part_at_their_first_entry_that_differs(
     let entries = runs
         .operands
         .map(|operand| entries_of_run(&runs.oplog, operand.invocation.expect("an invocation")));
-    let keys = entries.map(|entries| entries.iter().map(entry_key).collect::<Vec<_>>());
+    let keys = entries.each_ref().map(|entries| {
+        entries
+            .iter()
+            .map(|entry| entry_key(&runs.oplog, entry))
+            .collect::<Vec<_>>()
+    });
     let parting = keys[0]
         .iter()
         .zip(&keys[1])
