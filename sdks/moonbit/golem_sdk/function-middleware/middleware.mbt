@@ -33,14 +33,14 @@ pub using @middleware {
 
 ///|
 pub using @middleware {
-  type MonomorphicToolMiddlewareScope as MonomorphicFunctionMiddlewareScope,
-  type RawCustomToolError as RawCustomFunctionError,
-  type RawToolInvocation as RawFunctionInvocation,
-  type ToolInvokeError as FunctionInvokeError,
-  type ToolMiddleware as FunctionMiddleware,
-  type ToolMiddlewareScope as FunctionMiddlewareScope,
-  type ToolOutputStreams as FunctionOutputStreams,
-  type UnderlyingTool as UnderlyingFunction,
-  decode_tool_error as decode_function_error,
-  encode_tool_error as encode_function_error,
+  type MonomorphicFunctionMiddlewareScope,
+  type RawCustomFunctionError,
+  type RawFunctionInvocation,
+  type FunctionInvokeError,
+  type FunctionMiddleware,
+  type FunctionMiddlewareScope,
+  type FunctionOutputStreams,
+  type UnderlyingFunction,
+  decode_function_error,
+  encode_function_error,
 }
