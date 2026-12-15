@@ -72,6 +72,7 @@ fn caller(n: u128) -> PublicCaller {
 fn started(index: u64, id: u128, input: &str) -> (OplogIndex, PublicOplogEntry) {
     let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
         timestamp: Timestamp::from(index * 1000 + id as u64),
+        invocation_id: InvocationId(Uuid::from_u128(id)),
         invocation: PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
             invocation_id: InvocationId(Uuid::from_u128(id)),
             method_name: "run".to_string(),
@@ -214,7 +215,7 @@ async fn entries_of(
     let oplog = oplog.into_iter().collect::<BTreeMap<_, _>>();
     let mut entries = OperandEntries::default();
     for (index, entry) in &page {
-        entries.add(*index, entry);
+        entries.add(*index, &PublicOplogEntryAttribution::agent(), entry);
     }
     let mut reads = Vec::new();
     let entries = entries
@@ -302,15 +303,11 @@ async fn a_call_is_one_item_that_compares_by_function_request_and_result() {
 }
 
 /// A control is the entry of its effect with a requester. The requested cancel of a pending
-/// invocation is an item of that invocation; a requested interrupt, resume and crash are
-/// items of the agent and of no invocation. A resume that continues no interrupted
+/// invocation is an item of that invocation; a requested resume and crash are items of the
+/// agent and of no invocation. A resume that continues no interrupted
 /// invocation writes a `ResumeRequested`, which is also an item of the agent.
 #[test]
 async fn a_requested_cancel_is_an_item_of_its_invocation_and_other_controls_of_the_agent() {
-    let interrupted = PublicOplogEntry::Interrupted(InterruptedParams {
-        timestamp: Timestamp::from(2),
-        requester: Some(caller(7)),
-    });
     let resumed = PublicOplogEntry::Resumed(ResumedParams {
         timestamp: Timestamp::from(3),
         requester: Some(caller(7)),
@@ -331,7 +328,6 @@ async fn a_requested_cancel_is_an_item_of_its_invocation_and_other_controls_of_t
     let started = started(1, 0xa, "input");
     let page = vec![
         started.clone(),
-        (at(2), interrupted.clone()),
         (at(3), resumed.clone()),
         (at(4), crashed.clone()),
         (at(5), resume_requested.clone()),
@@ -346,7 +342,6 @@ async fn a_requested_cancel_is_an_item_of_its_invocation_and_other_controls_of_t
         of_agent,
         vec![
             project(started.0, &started.1),
-            project(at(2), &interrupted),
             project(at(3), &resumed),
             project(at(4), &crashed),
             project(at(5), &resume_requested),
@@ -486,6 +481,7 @@ async fn the_entries_of_a_map_compare_by_key() {
             method_name: Some("f".to_string()),
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
         });
         project(at(index), &entry)
     };
@@ -1172,7 +1168,7 @@ impl OplogReads for FakeOplogs {
         start: &PageStart,
         query: Option<&str>,
         count: u64,
-    ) -> anyhow::Result<(Vec<(OplogIndex, PublicOplogEntry)>, Option<OplogCursor>)> {
+    ) -> anyhow::Result<(Vec<PageEntry>, Option<OplogCursor>)> {
         if self.denied.contains(&operand.agent_id) {
             bail!("denied");
         }
@@ -1217,7 +1213,11 @@ impl OplogReads for FakeOplogs {
         while at <= oplog.len() && entries.len() < count as usize && scanned < self.scan {
             let entry = &oplog[at - 1];
             if query.as_ref().is_none_or(|query| entry.matches(query)) {
-                entries.push((OplogIndex::from_u64(at as u64), entry.clone()));
+                entries.push((
+                    OplogIndex::from_u64(at as u64),
+                    PublicOplogEntryAttribution::agent(),
+                    entry.clone(),
+                ));
             }
             at += 1;
             scanned += 1;
@@ -1575,6 +1575,7 @@ async fn deliveries_in_another_order_part_only_aligned_by_entry() {
 fn log(index: u64, message: &str) -> (OplogIndex, PublicOplogEntry) {
     let entry = PublicOplogEntry::Log(LogParams {
         timestamp: Timestamp::from(index * 1000),
+        invocation_id: None,
         level: LogLevel::Info,
         context: String::new(),
         message: message.to_string(),
@@ -3181,11 +3182,12 @@ async fn an_item_resumes_with_its_own_component_revision() {
 /// The resume points of a page from a cursor follow the revisions that its entries set.
 #[test]
 fn resume_points_follow_the_revisions_of_the_page() {
-    let page = vec![
+    let page = [
         (at(5), item(0xa, "x")),
         (at(6), update(6, 2)),
         (at(7), item(0xa, "y")),
-    ];
+    ]
+    .map(|(index, entry)| (index, PublicOplogEntryAttribution::agent(), entry));
     let resume = |revision| {
         resume_starts(
             &PageStart::Cursor(cursor_at(5)),
@@ -3493,10 +3495,44 @@ impl WorkerClient for RecreatingService {
         _: Option<u64>,
         _: Option<&golem_client::model::OplogInclude>,
         expected_fingerprint: Option<&Uuid>,
-    ) -> Result<PublicOplogEntryWithIndex, golem_client::Error<golem_client::api::WorkerError>>
-    {
+        _: Option<&golem_common::model::oplog::OplogRevisionScan>,
+        _: Option<u64>,
+        _: Option<u64>,
+    ) -> Result<
+        golem_common::model::oplog::PublicOplogEntryRead,
+        golem_client::Error<golem_client::api::WorkerError>,
+    > {
         self.check(agent_id, expected_fingerprint)?;
-        Ok(self.entry(agent_id, oplog_index).unwrap())
+        Ok(golem_common::model::oplog::PublicOplogEntryRead {
+            revision_scan: golem_common::model::oplog::OplogRevisionScan {
+                next_oplog_index: at(oplog_index),
+                component_revision: ComponentRevision::INITIAL,
+            },
+            entry: self.entry(agent_id, oplog_index),
+            scan: golem_common::model::oplog::OplogScan {
+                limit: golem_common::model::oplog::OplogScanAllowance {
+                    entries: 1,
+                    millis: 1,
+                },
+                charged_entries: 0,
+                charged_millis: 0,
+                exhausted: false,
+            },
+        })
+    }
+
+    async fn get_agent_log(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: u64,
+        _: Option<&OplogCursor>,
+        _: Option<&Uuid>,
+    ) -> Result<
+        golem_client::model::AgentLogPage,
+        golem_client::Error<golem_client::api::WorkerError>,
+    > {
+        unimplemented!()
     }
 
     async fn get_worker_metadata(
@@ -3532,14 +3568,13 @@ impl WorkerClient for RecreatingService {
         unimplemented!()
     }
 
-    async fn interrupt_worker(
+    async fn simulate_crash(
         &self,
         _: &Uuid,
         _: &Uuid,
-        _: Option<bool>,
         _: Option<&Uuid>,
     ) -> Result<
-        golem_client::model::InterruptResponse,
+        golem_client::model::SimulateCrashResponse,
         golem_client::Error<golem_client::api::WorkerError>,
     > {
         unimplemented!()

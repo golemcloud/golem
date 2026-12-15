@@ -96,6 +96,7 @@ use golem_client::api::WorkerClient;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
     HostStreamKind, OplogCursor, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
+    PublicOplogEntryAttribution,
 };
 use golem_common::model::{AgentId, InvocationId};
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
@@ -553,13 +554,18 @@ impl OperandEntries {
 
     /// Adds the next entry of the page, in oplog order. Aligned by entry, each entry is an item;
     /// aligned by call, an entry that ends or continues a call folds into the item of the call.
-    fn add(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
+    fn add(
+        &mut self,
+        index: OplogIndex,
+        attribution: &PublicOplogEntryAttribution,
+        entry: &PublicOplogEntry,
+    ) {
         self.anchors.learn(index, entry);
         match (self.alignment, call_start(entry)) {
             (DiffAlignment::Call, Some(start)) => fold(&mut self.items, start, index, entry),
             _ => {
                 self.items.push(project(index, entry));
-                self.owners.push(owner(entry));
+                self.owners.push(owner(attribution, entry));
             }
         }
     }
@@ -1081,6 +1087,9 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
     }
 }
 
+/// An entry of an oplog page: its index, what it is attributed to, and the entry in full.
+type PageEntry = (OplogIndex, PublicOplogEntryAttribution, PublicOplogEntry);
+
 /// What a diff reads of the oplog of an operand.
 trait OplogReads {
     /// The fingerprint of the agent of `operand`, from the `instance_id` of its `Create` entry.
@@ -1095,7 +1104,7 @@ trait OplogReads {
         start: &PageStart,
         query: Option<&str>,
         count: u64,
-    ) -> anyhow::Result<(Vec<(OplogIndex, PublicOplogEntry)>, Option<OplogCursor>)>;
+    ) -> anyhow::Result<(Vec<PageEntry>, Option<OplogCursor>)>;
 
     /// The entry of the oplog of `operand` at `index` in full: `None` when the entry is below the
     /// retained start of the oplog.
@@ -1136,7 +1145,7 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
         start: &PageStart,
         query: Option<&str>,
         count: u64,
-    ) -> anyhow::Result<(Vec<(OplogIndex, PublicOplogEntry)>, Option<OplogCursor>)> {
+    ) -> anyhow::Result<(Vec<PageEntry>, Option<OplogCursor>)> {
         let mut entries = Vec::new();
         let next = read_page(
             self.0,
@@ -1146,7 +1155,7 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
             query,
             count,
             Some(&operand.fingerprint),
-            |index, entry| entries.push((index, entry.clone())),
+            |index, attribution, entry| entries.push((index, attribution.clone(), entry.clone())),
         )
         .await?;
         Ok((entries, next))
@@ -1193,7 +1202,7 @@ async fn seek(
     match (entries.first(), next) {
         // A text such as the request of a host call can name the invocation too: only an entry
         // of the invocation itself starts its items.
-        (Some((index, entry)), next) if matches!(owner(entry), Owner::Invocation(id) if id == invocation) =>
+        (Some((index, attribution, entry)), next) if matches!(owner(attribution, entry), Owner::Invocation(id) if id == invocation) =>
         {
             // The entry of an invocation does not change the component revision, so the
             // revision after it holds at it too.
@@ -1255,10 +1264,12 @@ fn sets_revision(entry: &PublicOplogEntry) -> Option<u64> {
 /// any other entry whose revision is not known reads from its index.
 fn resume_starts(
     start: &PageStart,
-    page: &[(OplogIndex, PublicOplogEntry)],
+    page: &[PageEntry],
     next: Option<&OplogCursor>,
 ) -> HashMap<OplogIndex, PageStart> {
-    let unchanged = page.iter().all(|(_, entry)| sets_revision(entry).is_none());
+    let unchanged = page
+        .iter()
+        .all(|(_, _, entry)| sets_revision(entry).is_none());
     let mut revision = match start {
         PageStart::Cursor(cursor) => Some(cursor.current_component_revision),
         _ => next
@@ -1266,7 +1277,7 @@ fn resume_starts(
             .map(|next| next.current_component_revision),
     };
     let mut starts = HashMap::new();
-    for (position, (index, entry)) in page.iter().enumerate() {
+    for (position, (index, _, entry)) in page.iter().enumerate() {
         let resume = match (start, revision) {
             (PageStart::RetainedStart, _) if position == 0 => PageStart::RetainedStart,
             (_, Some(revision)) => PageStart::Cursor(OplogCursor {
@@ -1367,16 +1378,16 @@ async fn read_operand(
     let resume = resume_starts(&start, &page, next.as_ref());
     let page = page
         .into_iter()
-        .filter(|(index, _)| counts(index, end))
+        .filter(|(index, _, _)| counts(index, end))
         .collect::<Vec<_>>();
     let last = page
         .last()
-        .map_or(OplogIndex::from_u64(before_start), |(index, _)| *index);
+        .map_or(OplogIndex::from_u64(before_start), |(index, _, _)| *index);
     let ended = next.is_none() || end.is_some_and(|end| last >= end);
     end = end.or(next.is_none().then_some(last));
     let mut entries = OperandEntries::new(alignment);
-    for (index, entry) in &page {
-        entries.add(*index, entry);
+    for (index, attribution, entry) in &page {
+        entries.add(*index, attribution, entry);
     }
     let items = entries
         .of(operand.invocation, async |index| {
@@ -1403,7 +1414,7 @@ async fn read_operand(
     {
         for at in body.unread() {
             let (frame, _) = reads.page(operand, &at, None, 1).await?;
-            let payload = frame.first().and_then(|(_, entry)| match entry {
+            let payload = frame.first().and_then(|(_, _, entry)| match entry {
                 PublicOplogEntry::HostStreamFrame(params)
                     if params.parent_start_index == item.oplog_index
                         && params.kind == HostStreamKind::P3HttpRequestBody =>
@@ -1434,7 +1445,7 @@ async fn read_operand(
             .await?;
         let first_open = items.first().is_some_and(open);
         let before = items.first().map(CallProgress::of).unwrap_or_default();
-        for (index, entry) in later.iter().filter(|(index, _)| counts(index, end)) {
+        for (index, _, entry) in later.iter().filter(|(index, _, _)| counts(index, end)) {
             if let Some(start) = call_start(entry) {
                 fold(&mut items, start, *index, entry);
             }
@@ -1451,11 +1462,11 @@ async fn read_operand(
             // after it do not count, as for a page that reaches the end.
             end = Some(later.last().map_or(
                 OplogIndex::from_u64(from.next_oplog_index.saturating_sub(1)),
-                |(index, _)| *index,
+                |(index, _, _)| *index,
             ));
         }
         let reached_end = after.is_none()
-            || end.is_some_and(|end| later.last().is_some_and(|(index, _)| *index >= end));
+            || end.is_some_and(|end| later.last().is_some_and(|(index, _, _)| *index >= end));
         // The look-ahead made the first item ready: it read the end of the call, or the end of
         // the oplog with the call still open.
         if first_open && (reached_end || !open(&items[0])) {
