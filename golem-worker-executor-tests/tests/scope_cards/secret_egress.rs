@@ -27,9 +27,11 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use golem_common::model::agent_secret::SecretDestination;
 use golem_common::model::card::parse_permission;
-use golem_common::schema::{NamedFieldType, SecretValuePayload};
+use golem_common::model::oplog::payload::egress_auth::EgressAuthKind;
+use golem_common::serialization::serialize;
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{OplogShape, OplogView};
+use golem_worker_executor_test_utils::agent_deployments_service::environment_secret_argument;
 use std::sync::{Mutex, OnceLock};
 use test_r::{test, timeout};
 use tokio::sync::watch;
@@ -124,10 +126,19 @@ pub fn layer() -> Box<dyn Layer<Registry> + Send + Sync> {
         .boxed()
 }
 
-/// A unique secret value: the marker prefix, a fresh id and the URL-special characters.
-fn marker_value() -> (String, String) {
+/// A unique secret value, and the fresh id in it that marks it in records.
+struct MarkedValue {
+    value: String,
+    id: String,
+}
+
+/// The marker prefix, a fresh id and the URL-special characters.
+fn marked_value() -> MarkedValue {
     let id = Uuid::new_v4().to_string();
-    (format!("{MARKER_PREFIX}{id}{URL_SPECIAL}"), id)
+    MarkedValue {
+        value: format!("{MARKER_PREFIX}{id}{URL_SPECIAL}"),
+        id,
+    }
 }
 
 /// One request that `SecretHandleAgent::send_requests` sends.
@@ -170,7 +181,35 @@ impl OutgoingRequest {
     }
 }
 
-type SendResult = Result<(u16, String), String>;
+/// The final response to one request of `SecretHandleAgent::send_requests`.
+#[derive(Clone, Debug, PartialEq, FromSchema)]
+struct SentResponse {
+    status: u16,
+    body: String,
+}
+
+/// Why one request of `SecretHandleAgent::send_requests` failed.
+#[derive(Clone, Debug, PartialEq, FromSchema)]
+enum SendFailure {
+    /// Golem refused the request's stand-ins; `kind` is the egress-auth kind.
+    EgressAuth { kind: String },
+    /// The agent has no network permission for the request.
+    RequestDenied,
+    /// The response body ended before it was complete.
+    ResponseIncomplete,
+    /// Any other error, as the debug text of its error code.
+    Other { error: String },
+}
+
+type SendResult = Result<SentResponse, SendFailure>;
+
+/// A `200` response with `body`.
+fn ok(body: &str) -> SendResult {
+    Ok(SentResponse {
+        status: 200,
+        body: body.to_string(),
+    })
+}
 
 /// What a test server answers.
 #[derive(Clone)]
@@ -573,6 +612,17 @@ impl EgressFixture {
             .collect()
     }
 
+    /// Checks that the agent's history is settled: every send that a crash interrupted was
+    /// completed under its own `Start`.
+    async fn assert_settled_history(&self) -> anyhow::Result<()> {
+        let oplog = self
+            .executor
+            .get_oplog(&self.worker, OplogIndex::INITIAL)
+            .await?;
+        OplogShape::of(&oplog).assert_settled();
+        Ok(())
+    }
+
     /// Fails when the secret marker `id` appears in the agent's public or raw oplog, or in a
     /// captured log or span field.
     async fn assert_marker_absent(&self, id: &str) -> anyhow::Result<()> {
@@ -585,8 +635,7 @@ impl EgressFixture {
             "the public oplog must not contain the secret value"
         );
         for entry in self.executor.stored_oplog(&self.worker.agent_id).await {
-            let bytes =
-                golem_common::serialization::serialize(&entry).map_err(anyhow::Error::msg)?;
+            let bytes = serialize(&entry).map_err(anyhow::Error::msg)?;
             assert!(
                 !bytes
                     .windows(id.len())
@@ -615,10 +664,12 @@ fn substitution_marker(revision: AgentSecretRevision) -> String {
 }
 
 #[track_caller]
-fn assert_refused(result: &SendResult, kind: &str, what: &str) {
+fn assert_refused(result: &SendResult, kind: EgressAuthKind, what: &str) {
     assert_eq!(
-        result.as_ref().map_err(String::as_str),
-        Err(format!("egress-auth:{kind}").as_str()),
+        result,
+        &Err(SendFailure::EgressAuth {
+            kind: kind.literal().to_string()
+        }),
         "{what}"
     );
 }
@@ -635,7 +686,7 @@ async fn stand_ins_in_headers_path_and_query_reach_an_allowed_destination(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let server = RecordingServer::start(Reply::Echo).await?;
-    let (value, id) = marker_value();
+    let MarkedValue { value, id } = marked_value();
     let fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -683,7 +734,7 @@ async fn stand_ins_in_headers_path_and_query_reach_an_allowed_destination(
         "bodies are never rewritten"
     );
     // Rule 4: the echoed body comes back to the guest as it was sent.
-    assert_eq!(result, Ok((200, format!("body-{stand_in}"))));
+    assert_eq!(result, ok(&format!("body-{stand_in}")));
 
     // The Start records one substitution per location and keeps the stand-ins.
     let starts = fixture.send_starts().await?;
@@ -712,7 +763,7 @@ async fn a_non_destination_host_is_refused_before_connecting(
 ) -> anyhow::Result<()> {
     let allowed = RecordingServer::start(Reply::Text("ok")).await?;
     let other = RecordingServer::start(Reply::Text("ok")).await?;
-    let (value, id) = marker_value();
+    let MarkedValue { value, id } = marked_value();
     let fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -733,7 +784,7 @@ async fn a_non_destination_host_is_refused_before_connecting(
 
     assert_refused(
         &result,
-        "destination",
+        EgressAuthKind::Destination,
         "a non-destination host must be refused",
     );
     assert_eq!(
@@ -758,7 +809,7 @@ async fn every_redirect_hop_is_checked_against_the_destinations(
     let outside = RecordingServer::start(Reply::Text("landed")).await?;
     let to_target = RecordingServer::start(Reply::Redirect(target.url("/next"))).await?;
     let to_outside = RecordingServer::start(Reply::Redirect(outside.url("/next"))).await?;
-    let (value, id) = marker_value();
+    let MarkedValue { value, id } = marked_value();
     let fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -787,7 +838,7 @@ async fn every_redirect_hop_is_checked_against_the_destinations(
         .await?;
 
     // Allowed to allowed: both hops carry the value.
-    assert_eq!(results[0], Ok((200, "landed".to_string())));
+    assert_eq!(results[0], ok("landed"));
     let expected = format!("Bearer {value}");
     assert_eq!(
         to_target.received()[0].header("authorization"),
@@ -800,10 +851,14 @@ async fn every_redirect_hop_is_checked_against_the_destinations(
     // Allowed to a non-destination: the second hop is refused and never connects.
     assert_refused(
         &results[1],
-        "destination",
+        EgressAuthKind::Destination,
         "the second hop leaves the destinations",
     );
-    assert_eq!(to_outside.count(), 1);
+    assert_eq!(
+        to_outside.count(),
+        1,
+        "the first hop is a destination and is sent"
+    );
     assert_eq!(
         outside.count(),
         0,
@@ -824,7 +879,7 @@ async fn missing_network_authority_refuses_with_its_own_kind(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let server = RecordingServer::start(Reply::Text("ok")).await?;
-    let (value, _) = marker_value();
+    let value = marked_value().value;
     let fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -845,15 +900,19 @@ async fn missing_network_authority_refuses_with_its_own_kind(
 
     assert_refused(
         &results[0],
-        "network",
+        EgressAuthKind::Network,
         "a stand-in send without a network grant",
     );
     assert_eq!(
         results[1],
-        Err("http:ErrorCode::HttpRequestDenied".to_string()),
+        Err(SendFailure::RequestDenied),
         "a send without a stand-in keeps the plain network denial"
     );
-    assert_eq!(server.count(), 0);
+    assert_eq!(
+        server.count(),
+        0,
+        "neither send may reach the server without a network grant"
+    );
     Ok(())
 }
 
@@ -867,7 +926,7 @@ async fn another_agents_stand_in_is_refused(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let server = RecordingServer::start(Reply::Text("ok")).await?;
-    let (value, id) = marker_value();
+    let MarkedValue { value, id } = marked_value();
     let fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -897,12 +956,28 @@ async fn another_agents_stand_in_is_refused(
 
     assert_refused(
         &result,
-        "hold",
+        EgressAuthKind::Hold,
         "a stand-in that this agent did not disguise",
     );
-    assert_eq!(server.count(), 0);
+    assert_eq!(
+        server.count(),
+        0,
+        "the refused request must not reach the server"
+    );
     fixture.assert_marker_absent(&id).await?;
     Ok(())
+}
+
+/// The number of completed sends in the rotation test, half before and half after it.
+const COMPLETED_SENDS: usize = 20;
+
+/// The agent and server after [`send_before_and_after_a_rotation`].
+struct RotatedSends {
+    fixture: EgressFixture,
+    server: RecordingServer,
+    stand_in: String,
+    first_id: String,
+    second_id: String,
 }
 
 /// D1, D2 and D7 (live): each send takes the current revision, which the environment state
@@ -915,10 +990,25 @@ async fn sends_take_the_current_revision_and_completed_replay_reads_no_secret(
     #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    const COMPLETED_SENDS: usize = 20;
+    let sent = send_before_and_after_a_rotation(deps, last_unique_id, wasm).await?;
+    replay_the_completed_sends(sent).await
+}
+
+/// D1 and D7: half of the sends go before a rotation and half after it.
+async fn send_before_and_after_a_rotation(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    wasm: &PrecompiledComponent,
+) -> anyhow::Result<RotatedSends> {
     let server = RecordingServer::start(Reply::Text("ok")).await?;
-    let (first, first_id) = marker_value();
-    let (second, second_id) = marker_value();
+    let MarkedValue {
+        value: first,
+        id: first_id,
+    } = marked_value();
+    let MarkedValue {
+        value: second,
+        id: second_id,
+    } = marked_value();
     let mut fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -938,11 +1028,9 @@ async fn sends_take_the_current_revision_and_completed_replay_reads_no_secret(
     let after_rotation = fixture.send(vec![request(); COMPLETED_SENDS / 2]).await?;
 
     // D1: the send after the rotation carries the new value, with no deploy.
-    assert!(
-        before_rotation
-            .iter()
-            .chain(&after_rotation)
-            .all(|result| result == &Ok((200, "ok".to_string())))
+    assert_eq!(
+        [before_rotation, after_rotation].concat(),
+        vec![ok("ok"); COMPLETED_SENDS]
     );
     let values = server
         .received()
@@ -952,29 +1040,44 @@ async fn sends_take_the_current_revision_and_completed_replay_reads_no_secret(
     let expected = std::iter::repeat_n(first.clone(), COMPLETED_SENDS / 2)
         .chain(std::iter::repeat_n(second.clone(), COMPLETED_SENDS / 2))
         .collect::<Vec<_>>();
-    assert_eq!(values, expected);
+    assert_eq!(
+        values, expected,
+        "each send carries the revision that was current when it started"
+    );
     // D7: a live send of the current revision is served by the environment state.
     assert_eq!(
         fixture.environments.agent_secret_revision_calls(),
         lookups_before,
         "a send at the current revision must not call the registry"
     );
+    let initial_marker = substitution_marker(AgentSecretRevision::INITIAL);
     let rotated_marker = substitution_marker(AgentSecretRevision::INITIAL.next()?);
     let starts = fixture.send_starts().await?;
     assert_eq!(starts.len(), COMPLETED_SENDS);
     assert!(
         starts[..COMPLETED_SENDS / 2]
             .iter()
-            .all(|start| start.contains(&substitution_marker(AgentSecretRevision::INITIAL)))
+            .all(|start| start.contains(&initial_marker)),
+        "the sends before the rotation record the initial revision"
     );
     assert!(
         starts[COMPLETED_SENDS / 2..]
             .iter()
-            .all(|start| start.contains(&rotated_marker))
+            .all(|start| start.contains(&rotated_marker)),
+        "the sends after the rotation record the rotated revision"
     );
+    Ok(RotatedSends {
+        fixture,
+        server,
+        stand_in,
+        first_id,
+        second_id,
+    })
+}
 
-    // D2: after a real restart, replaying the completed sends reads no secret and sends nothing.
-    let fixture = fixture.restart().await?;
+/// D2: after a real restart, replaying the completed sends reads no secret and sends nothing.
+async fn replay_the_completed_sends(sent: RotatedSends) -> anyhow::Result<()> {
+    let fixture = sent.fixture.restart().await?;
     let lookups_before_replay = fixture.environments.agent_secret_revision_calls();
     let saved = fixture
         .executor
@@ -985,22 +1088,24 @@ async fn sends_take_the_current_revision_and_completed_replay_reads_no_secret(
             data_value!(),
         )
         .await?;
+
     assert_eq!(
         saved,
-        Some(stand_in.clone()),
+        Some(sent.stand_in),
         "replay restores the guest's state"
     );
     assert_eq!(
         fixture.environments.agent_secret_revision_calls(),
-        lookups_before_replay
+        lookups_before_replay,
+        "replay of a completed send must not read the secret"
     );
     assert_eq!(
-        server.count(),
+        sent.server.count(),
         COMPLETED_SENDS,
         "replay must not send again"
     );
-    fixture.assert_marker_absent(&first_id).await?;
-    fixture.assert_marker_absent(&second_id).await?;
+    fixture.assert_marker_absent(&sent.first_id).await?;
+    fixture.assert_marker_absent(&sent.second_id).await?;
     Ok(())
 }
 
@@ -1039,12 +1144,15 @@ async fn crash_a_send(
     last_unique_id: &LastUniqueId,
     wasm: &PrecompiledComponent,
     reply: Reply,
-    crash_window: (&'static str, fn(&[PublicOplogEntryWithIndex]) -> bool),
+    crash_window: CrashWindow,
     change: BetweenCrashAndRestart,
 ) -> anyhow::Result<CrashedSend> {
     let server = RecordingServer::start(reply).await?;
-    let (first, first_id) = marker_value();
-    let (second, _) = marker_value();
+    let MarkedValue {
+        value: first,
+        id: first_id,
+    } = marked_value();
+    let second = marked_value().value;
     let revokes_network = matches!(change, BetweenCrashAndRestart::RevokeNetwork);
     let mut fixture = EgressFixture::start(
         deps,
@@ -1071,10 +1179,14 @@ async fn crash_a_send(
 
     fixture.start_send(&key, requests.clone()).await?;
     server.wait_for_requests(1).await?;
-    let (what, window) = crash_window;
     fixture
         .executor
-        .wait_for_committed_oplog(&fixture.worker, CALL_TIMEOUT, what, window)
+        .wait_for_committed_oplog(
+            &fixture.worker,
+            CALL_TIMEOUT,
+            crash_window.what,
+            crash_window.reached,
+        )
         .await?;
     match change {
         BetweenCrashAndRestart::Rotate => fixture.rotate(&second)?,
@@ -1092,6 +1204,7 @@ async fn crash_a_send(
     let lookups_before = fixture.environments.agent_secret_revision_lookups().len();
     let results = fixture.await_send(&key, requests).await?;
     let lookups = fixture.environments.agent_secret_revision_lookups()[lookups_before..].to_vec();
+    fixture.assert_settled_history().await?;
     Ok(CrashedSend {
         fixture,
         server,
@@ -1103,20 +1216,28 @@ async fn crash_a_send(
     })
 }
 
+/// The point of the committed oplog at which a crash test restarts the executor.
+struct CrashWindow {
+    what: &'static str,
+    reached: fn(&[PublicOplogEntryWithIndex]) -> bool,
+}
+
 /// The send's `Start` is committed and its response head has not arrived.
-const BEFORE_HEADERS: (&str, fn(&[PublicOplogEntryWithIndex]) -> bool) =
-    ("the incomplete HTTP send", |oplog| {
-        oplog.starts_of(HTTP_SEND).len() == 1
-    });
+const BEFORE_HEADERS: CrashWindow = CrashWindow {
+    what: "the incomplete HTTP send",
+    reached: |oplog| oplog.starts_of(HTTP_SEND).len() == 1,
+};
 
 /// The guest has read a committed prefix of the response body.
-const MID_BODY: (&str, fn(&[PublicOplogEntryWithIndex]) -> bool) =
-    ("a committed response body chunk", |oplog| {
+const MID_BODY: CrashWindow = CrashWindow {
+    what: "a committed response body chunk",
+    reached: |oplog| {
         oplog
             .starts_of(CONSUME_BODY_CHUNK)
             .iter()
             .any(|start| !oplog.call(start.oplog_index).ends.is_empty())
-    });
+    },
+};
 
 /// D3 and D7 (resend): a send interrupted before its response head is sent again with the
 /// revision it recorded, read from the registry in live mode exactly once.
@@ -1138,7 +1259,7 @@ async fn a_resend_before_headers_carries_the_recorded_revision(
     )
     .await?;
 
-    assert_eq!(run.results, vec![Ok((200, "ok".to_string()))]);
+    assert_eq!(run.results, vec![ok("ok")]);
     let values = run
         .server
         .received()
@@ -1184,7 +1305,7 @@ async fn a_resend_of_a_deleted_secret_is_refused(
 
     assert_refused(
         &run.results[0],
-        "deleted-revision",
+        EgressAuthKind::DeletedRevision,
         "the recorded revision is gone",
     );
     assert_eq!(
@@ -1214,7 +1335,11 @@ async fn a_resend_after_the_network_grant_is_revoked_is_refused(
     )
     .await?;
 
-    assert_refused(&run.results[0], "network", "the network grant was revoked");
+    assert_refused(
+        &run.results[0],
+        EgressAuthKind::Network,
+        "the network grant was revoked",
+    );
     assert_eq!(
         run.server.count(),
         1,
@@ -1270,7 +1395,7 @@ async fn a_full_response_continuation_mid_body_carries_the_recorded_revision(
 }
 
 async fn assert_mid_body_reissue(run: CrashedSend) -> anyhow::Result<()> {
-    assert_eq!(run.results, vec![Ok((200, STREAMED_BODY.to_string()))]);
+    assert_eq!(run.results, vec![ok(STREAMED_BODY)]);
     let received = run.server.received();
     assert_eq!(received.len(), 2);
     assert_eq!(
@@ -1302,12 +1427,10 @@ async fn a_mid_body_reissue_after_hold_is_revoked_sends_nothing(
     )
     .await?;
 
-    assert!(
-        run.results[0]
-            .as_ref()
-            .is_err_and(|error| error.starts_with("http:")),
-        "the guest already holds the response head, so the body fails: {:?}",
-        run.results
+    assert_eq!(
+        run.results,
+        vec![Err(SendFailure::ResponseIncomplete)],
+        "the guest already holds the response head, so the refused re-issue ends the body"
     );
     assert_eq!(
         run.server.count(),
@@ -1329,8 +1452,14 @@ async fn concurrent_sends_keep_their_own_recorded_secrets_after_a_crash(
 ) -> anyhow::Result<()> {
     let held = RecordingServer::start(Reply::HoldFirst).await?;
     let answering = RecordingServer::start(Reply::Text("ok")).await?;
-    let (first, first_id) = marker_value();
-    let (other, other_id) = marker_value();
+    let MarkedValue {
+        value: first,
+        id: first_id,
+    } = marked_value();
+    let MarkedValue {
+        value: other,
+        id: other_id,
+    } = marked_value();
     let mut fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -1354,7 +1483,7 @@ async fn concurrent_sends_keep_their_own_recorded_secrets_after_a_crash(
             &fixture.component,
             &fixture.agent,
             "set_secret",
-            secret_handle_argument(&other_secret),
+            environment_secret_argument(&other_secret),
         )
         .await?;
     let other_stand_in = fixture.disguise(&fixture.agent).await?;
@@ -1387,10 +1516,7 @@ async fn concurrent_sends_keep_their_own_recorded_secrets_after_a_crash(
     let fixture = fixture.restart().await?;
     let results = fixture.await_send(&key, requests).await?;
 
-    assert_eq!(
-        results,
-        vec![Ok((200, "ok".to_string())), Ok((200, "ok".to_string()))]
-    );
+    assert_eq!(results, vec![ok("ok"), ok("ok")]);
     assert_eq!(held.received()[1].header("x-api-key"), Some(first.as_str()));
     assert_eq!(
         answering.count(),
@@ -1401,33 +1527,13 @@ async fn concurrent_sends_keep_their_own_recorded_secrets_after_a_crash(
         answering.received()[0].header("x-api-key"),
         Some(other.as_str())
     );
+    fixture.assert_settled_history().await?;
     let starts = fixture.send_starts().await?;
     assert!(starts[0].contains(&substitution_marker(AgentSecretRevision::INITIAL)));
     assert!(starts[1].contains("‹secret otherSecret r0›"));
     fixture.assert_marker_absent(&first_id).await?;
     fixture.assert_marker_absent(&other_id).await?;
     Ok(())
-}
-
-/// The argument of `SecretHandleAgent::set_secret`: a handle of the environment secret `secret`.
-fn secret_handle_argument(secret: &AgentSecret) -> TypedSchemaValue {
-    TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
-            name: "secret".into(),
-            body: SchemaType::secret(Default::default()),
-            metadata: Default::default(),
-        }])),
-        SchemaValue::Record {
-            fields: vec![SchemaValue::Secret(SecretValuePayload {
-                secret_id: secret.id.0,
-                environment_id: secret.environment_id.0.into(),
-                owner: golem_common::schema::schema_value::SecretOwner::Environment,
-                config_key: Some(secret.path.0.clone()),
-                resolved_at: jiff::Timestamp::UNIX_EPOCH,
-                category: None,
-            })],
-        },
-    )
 }
 
 /// L2: a transport error of a send with a query stand-in carries neither the value nor the
@@ -1442,7 +1548,7 @@ async fn a_transport_error_does_not_echo_the_substituted_url(
 ) -> anyhow::Result<()> {
     let peer = super::socket_policy::CountingPeer::start("127.0.0.1:0").await?;
     let authority = peer.address.to_string();
-    let (value, id) = marker_value();
+    let MarkedValue { value, id } = marked_value();
     let fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -1463,8 +1569,9 @@ async fn a_transport_error_does_not_echo_the_substituted_url(
         ))
         .await?;
 
-    let error = result.expect_err("the peer closes the connection without a response");
-    assert!(error.starts_with("http:"), "{error}");
+    let Err(SendFailure::Other { error }) = result else {
+        panic!("the peer closes the connection without a response: {result:?}");
+    };
     assert!(
         !error.contains(&id),
         "the returned error must not hold the value: {error}"
@@ -1485,7 +1592,7 @@ async fn tool_and_middleware_sends_with_a_stand_in_fail_closed(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let server = RecordingServer::start(Reply::Text("ok")).await?;
-    let (value, id) = marker_value();
+    let MarkedValue { value, id } = marked_value();
     let fixture = EgressFixture::start(
         deps,
         last_unique_id,
@@ -1558,7 +1665,7 @@ async fn tool_and_middleware_sends_with_a_stand_in_fail_closed(
         let results = Vec::<SendResult>::from_value(&output)?;
         assert_refused(
             &results[0],
-            "hold",
+            EgressAuthKind::Hold,
             &format!("{entity:?} sends with a stand-in"),
         );
     }

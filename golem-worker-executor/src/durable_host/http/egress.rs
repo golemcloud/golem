@@ -51,20 +51,20 @@ const STAND_IN_HEX_LEN: usize = 64;
 
 /// A stand-in found at one location of a request head.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct StandInOccurrence {
+pub struct StandInOccurrence {
     pub location: OccurrenceLocation,
     pub stand_in: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum OccurrenceLocation {
+pub enum OccurrenceLocation {
     Header(String),
     Path,
     Query,
 }
 
 impl OccurrenceLocation {
-    pub(crate) fn recorded(&self) -> SecretSubstitutionLocation {
+    pub fn recorded(&self) -> SecretSubstitutionLocation {
         match self {
             Self::Header(name) => SecretSubstitutionLocation::Header(name.clone()),
             Self::Path => SecretSubstitutionLocation::Path,
@@ -74,7 +74,7 @@ impl OccurrenceLocation {
 }
 
 /// Every distinct (location, stand-in) pair of a recorded request head, in a stable order.
-pub(crate) fn scan_request_head(head: &SerializableP3HttpClientSend) -> Vec<StandInOccurrence> {
+pub fn scan_request_head(head: &SerializableP3HttpClientSend) -> Vec<StandInOccurrence> {
     let mut found = BTreeSet::new();
     for (name, values) in &head.headers {
         for value in values {
@@ -160,10 +160,10 @@ fn split_path_and_query(path_with_query: &str) -> (&str, Option<&str>) {
 /// A secret value that cannot be placed where its stand-in is. The error names the location,
 /// never the value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InvalidSubstitution(pub OccurrenceLocation);
+pub struct InvalidSubstitution(pub OccurrenceLocation);
 
 impl InvalidSubstitution {
-    pub(crate) fn error_code(&self) -> ErrorCode {
+    pub fn error_code(&self) -> ErrorCode {
         let location = match &self.0 {
             OccurrenceLocation::Header(name) => format!("header {name}"),
             OccurrenceLocation::Path => "path".to_string(),
@@ -176,7 +176,7 @@ impl InvalidSubstitution {
 /// The values of one request's stand-ins, keyed by stand-in. Values exist only in host memory
 /// while the request is sent; `Debug` never prints them.
 #[derive(Clone, Default)]
-pub(crate) struct SubstitutionValues {
+pub struct SubstitutionValues {
     values: HashMap<String, String>,
 }
 
@@ -189,17 +189,17 @@ impl fmt::Debug for SubstitutionValues {
 }
 
 impl SubstitutionValues {
-    pub(crate) fn insert(&mut self, stand_in: String, value: String) {
+    pub fn insert(&mut self, stand_in: String, value: String) {
         self.values.insert(stand_in, value);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
     /// Substitutes path and query stand-ins. Each value is percent-encoded as a component, so a
     /// parser decodes exactly the value and sees no extra segment or parameter.
-    pub(crate) fn substitute_uri(&self, uri: &Uri) -> Result<Uri, InvalidSubstitution> {
+    pub fn substitute_uri(&self, uri: &Uri) -> Result<Uri, InvalidSubstitution> {
         let Some(path_and_query) = uri.path_and_query() else {
             return Ok(uri.clone());
         };
@@ -246,10 +246,7 @@ impl SubstitutionValues {
 
     /// Substitutes stand-ins in header values, whole or inside a value, and marks each rewritten
     /// header sensitive. A value that is not a valid header value fails the request.
-    pub(crate) fn substitute_headers(
-        &self,
-        headers: &mut HeaderMap,
-    ) -> Result<(), InvalidSubstitution> {
+    pub fn substitute_headers(&self, headers: &mut HeaderMap) -> Result<(), InvalidSubstitution> {
         for (name, value) in headers.iter_mut() {
             let bytes = value.as_bytes();
             let mut rewritten: Option<Vec<u8>> = None;
@@ -278,7 +275,7 @@ impl SubstitutionValues {
 
     /// Drops any text of an error code that contains a substituted value, in plain or
     /// percent-encoded form. Transport errors can echo the substituted URL.
-    pub(crate) fn redact_error(&self, error: ErrorCode) -> ErrorCode {
+    pub fn redact_error(&self, error: ErrorCode) -> ErrorCode {
         if self.values.is_empty() {
             return error;
         }
@@ -342,7 +339,7 @@ fn scrub_field(
 
 /// The checked substitutions of one request: what its `Start` records, and the values it sends.
 #[derive(Debug, Default)]
-pub(crate) struct ResolvedRequest {
+pub struct ResolvedRequest {
     pub substitutions: Vec<SecretSubstitution>,
     pub values: SubstitutionValues,
 }
@@ -351,7 +348,7 @@ pub(crate) struct ResolvedRequest {
 /// network permission was granted: each one must belong to the sender, the sender must hold the
 /// secret, and the request's origin must be a destination of the secret's current revision.
 /// A refusal is the error the send records; nothing is sent.
-pub(crate) async fn resolve_new_request<Ctx: WorkerCtx>(
+pub async fn resolve_new_request<Ctx: WorkerCtx>(
     access: &mut (impl InitiationAccess<Ctx> + ?Sized),
     occurrences: Vec<StandInOccurrence>,
     destination: NormalizedHttpTarget,
@@ -421,7 +418,7 @@ pub(crate) async fn resolve_new_request<Ctx: WorkerCtx>(
 /// Re-decides the recorded substitutions of a request before a resend actually sends it: the
 /// sender's current `hold` and network authority (5.3 Rule 24), and the destinations and value
 /// of each recorded revision (5.4 Rules 5 and 6). A deleted revision refuses the resend.
-pub(crate) async fn recheck_recorded_request<T: 'static, D: HasData + ?Sized, Ctx: WorkerCtx>(
+pub async fn recheck_recorded_request<T: 'static, D: HasData + ?Sized, Ctx: WorkerCtx>(
     store: &(impl DurableAccess<T, D> + ?Sized),
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     head: &SerializableP3HttpClientSend,
@@ -532,7 +529,7 @@ fn invalid_value(location: OccurrenceLocation) -> SerializableHttpErrorCode {
 /// The egress-auth error of a refused secret. Refusals that name no kind of their own (a
 /// stand-in that is not the sender's, a tool or entity invocation, a principal-owned secret)
 /// are `hold` refusals: the sender holds no usable secret.
-pub(crate) fn refusal(
+pub fn refusal(
     error: SecretEgressError,
     path: Option<&[String]>,
     destination: &NormalizedHttpTarget,

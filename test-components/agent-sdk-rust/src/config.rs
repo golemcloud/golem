@@ -549,13 +549,54 @@ pub trait SecretHandleAgent {
     fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
 
     /// Sends the requests concurrently, each with exactly its headers and body, following up to
-    /// its `max_redirects` redirects with the same headers. Returns each final status and body
-    /// text, or the failure: `egress-auth:<kind>` for an egress-auth refusal, `http:<error>` for
-    /// any other send error.
+    /// its `max_redirects` redirects with the same headers. Returns each final response, or the
+    /// failure.
     async fn send_requests(
         &self,
         requests: Vec<OutgoingRequest>,
-    ) -> Vec<Result<(u16, String), String>>;
+    ) -> Vec<Result<SentResponse, SendFailure>>;
+}
+
+/// The final response to one request of `SecretHandleAgent::send_requests`.
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub struct SentResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Why one request of `SecretHandleAgent::send_requests` failed.
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub enum SendFailure {
+    /// Golem refused the request's stand-ins; `kind` is the egress-auth kind.
+    EgressAuth { kind: String },
+    /// The agent has no network permission for the request.
+    RequestDenied,
+    /// The response body ended before it was complete.
+    ResponseIncomplete,
+    /// Any other error, as the debug text of its error code.
+    Other { error: String },
+}
+
+impl SendFailure {
+    fn of(error: &golem_rust::wasip3::http::types::ErrorCode) -> Self {
+        use golem_rust::wasip3::http::types::ErrorCode;
+        match error {
+            ErrorCode::InternalError(Some(text)) if text.starts_with(EGRESS_AUTH_PREFIX) => {
+                let kind = text[EGRESS_AUTH_PREFIX.len()..]
+                    .split(": ")
+                    .next()
+                    .unwrap_or_default();
+                Self::EgressAuth {
+                    kind: kind.to_string(),
+                }
+            }
+            ErrorCode::HttpRequestDenied => Self::RequestDenied,
+            ErrorCode::HttpResponseIncomplete => Self::ResponseIncomplete,
+            error => Self::Other {
+                error: format!("{error:?}"),
+            },
+        }
+    }
 }
 
 /// One plain-HTTP request that `SecretHandleAgent::send_requests` sends.
@@ -712,7 +753,7 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
     async fn send_requests(
         &self,
         requests: Vec<OutgoingRequest>,
-    ) -> Vec<Result<(u16, String), String>> {
+    ) -> Vec<Result<SentResponse, SendFailure>> {
         futures::future::join_all(requests.into_iter().map(send_http_request)).await
     }
 
@@ -842,7 +883,7 @@ impl RpcLocalConfigAgent for RpcLocalConfigAgentImpl {
 /// The prefix of the `internal-error` text by which Golem reports an egress-auth refusal.
 const EGRESS_AUTH_PREFIX: &str = "golem-egress-auth: ";
 
-async fn send_http_request(request: OutgoingRequest) -> Result<(u16, String), String> {
+async fn send_http_request(request: OutgoingRequest) -> Result<SentResponse, SendFailure> {
     let OutgoingRequest {
         method,
         mut authority,
@@ -863,7 +904,9 @@ async fn send_http_request(request: OutgoingRequest) -> Result<(u16, String), St
                 .map(|(name, value)| (name.clone(), value.as_bytes().to_vec()))
                 .collect::<Vec<_>>(),
         )
-        .map_err(|error| format!("headers:{error:?}"))?;
+        .map_err(|error| SendFailure::Other {
+            error: format!("headers:{error:?}"),
+        })?;
         let (mut body_tx, body_rx) = wit_stream::new();
         let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
         let (request, transmit) = types::Request::new(fields, Some(body_rx), trailers_rx, None);
@@ -884,15 +927,7 @@ async fn send_http_request(request: OutgoingRequest) -> Result<(u16, String), St
                 drop(body_tx);
                 let _ = trailers_tx.write(Ok(None)).await;
             });
-        let response = sent.map_err(|error| match &error {
-            types::ErrorCode::InternalError(Some(text)) if text.starts_with(EGRESS_AUTH_PREFIX) => {
-                let kind = text[EGRESS_AUTH_PREFIX.len()..]
-                    .split_once(": ")
-                    .map_or("", |(kind, _)| kind);
-                format!("egress-auth:{kind}")
-            }
-            _ => format!("http:{error:?}"),
-        })?;
+        let response = sent.map_err(|error| SendFailure::of(&error))?;
         let status = response.get_status_code();
         let location = response
             .get_headers()
@@ -919,7 +954,7 @@ async fn send_http_request(request: OutgoingRequest) -> Result<(u16, String), St
         let trailers = trailers.await;
         let _ = response_done_tx.write(Ok(())).await;
         if let Err(error) = trailers {
-            return Err(format!("http:{error:?}"));
+            return Err(SendFailure::of(&error));
         }
         if (300..400).contains(&status)
             && hops < max_redirects
@@ -935,6 +970,9 @@ async fn send_http_request(request: OutgoingRequest) -> Result<(u16, String), St
             hops += 1;
             continue;
         }
-        return Ok((status, String::from_utf8_lossy(&bytes).into_owned()));
+        return Ok(SentResponse {
+            status,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        });
     }
 }

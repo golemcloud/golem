@@ -31,7 +31,7 @@ pub struct SendEgress {
 }
 
 impl SendEgress {
-    pub(in crate::durable_host::p3::http) fn new(head: &SerializableP3HttpClientSend) -> Self {
+    pub fn new(head: &SerializableP3HttpClientSend) -> Self {
         let occurrences = scan_request_head(head);
         let destination = if occurrences.is_empty() {
             None
@@ -45,7 +45,7 @@ impl SendEgress {
         }
     }
 
-    pub(in crate::durable_host::p3::http) fn has_stand_ins(&self) -> bool {
+    pub fn has_stand_ins(&self) -> bool {
         !self.occurrences.is_empty()
     }
 
@@ -53,7 +53,7 @@ impl SendEgress {
     /// its network permission was decided, and on replay only for its positional side effects.
     /// Resolves the stand-ins of a new, permitted send and records them in `request`. Returns
     /// whether the send is refused, so the caller charges no HTTP call for it.
-    pub(in crate::durable_host::p3::http) async fn resolve_in_initiation<Ctx: WorkerCtx>(
+    pub async fn resolve_in_initiation<Ctx: WorkerCtx>(
         self,
         start: &AccessStartContext,
         access: &mut (impl InitiationAccess<Ctx> + ?Sized),
@@ -76,10 +76,7 @@ impl SendEgress {
 
     /// A native tool runs inside a tool invocation, where secret use fails closed until
     /// invocation-attributed authority exists.
-    pub(in crate::durable_host::p3::http) fn refuse_in_tool_initiation(
-        &self,
-        start: &AccessStartContext,
-    ) -> bool {
+    pub fn refuse_in_tool_initiation(&self, start: &AccessStartContext) -> bool {
         if !start.is_live || start.is_denied || self.occurrences.is_empty() {
             return false;
         }
@@ -89,15 +86,13 @@ impl SendEgress {
     }
 
     /// The live outcome, present only when this run resolved the send's stand-ins.
-    pub(in crate::durable_host::p3::http) fn take_outcome(&self) -> Option<Outcome> {
+    pub fn take_outcome(&self) -> Option<Outcome> {
         self.outcome.lock().unwrap().take()
     }
 
     /// The error a send with stand-ins records when its network permission is denied: the
     /// egress-auth `network` refusal instead of a plain `HttpRequestDenied`.
-    pub(in crate::durable_host::p3::http) fn network_refusal(
-        &self,
-    ) -> Option<SerializableHttpErrorCode> {
+    pub fn network_refusal(&self) -> Option<SerializableHttpErrorCode> {
         let destination = self.destination.as_ref()?;
         Some(EgressAuthKind::Network.http_error(EgressAuthContext::Origin(destination)))
     }
@@ -112,7 +107,7 @@ pub enum PhysicalSecrets {
 }
 
 impl PhysicalSecrets {
-    pub(in crate::durable_host::p3::http) async fn values<Ctx: WorkerCtx, U: Send + 'static>(
+    pub async fn values<Ctx: WorkerCtx, U: Send + 'static>(
         self,
         store: &impl HttpResendAccess<Ctx, U>,
     ) -> Result<Result<Option<Arc<SubstitutionValues>>, ErrorCode>, WorkerExecutorError> {
@@ -127,10 +122,7 @@ impl PhysicalSecrets {
 }
 
 /// Re-decides the recorded substitutions of `head` before a resend actually sends it.
-pub(in crate::durable_host::p3::http) async fn recheck_recorded_values<
-    Ctx: WorkerCtx,
-    U: Send + 'static,
->(
+pub async fn recheck_recorded_values<Ctx: WorkerCtx, U: Send + 'static>(
     store: &impl HttpResendAccess<Ctx, U>,
     head: &SerializableP3HttpClientSend,
 ) -> Result<Result<SubstitutionValues, ErrorCode>, WorkerExecutorError> {

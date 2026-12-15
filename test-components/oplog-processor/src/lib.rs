@@ -62,12 +62,12 @@ async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
 
 /// Disguises the first provider handle and sends a GET to each comma-separated URL with the
 /// stand-in in an `x-api-key` header, as an operator-authorized processor invocation. Returns
-/// each status, or `egress-auth:<kind>` for an egress-auth refusal and `http:<error>` otherwise.
+/// each status or failure.
 async fn probe_egress(
     providers: &str,
     urls: &str,
-) -> Result<Vec<Result<u16, String>>, String> {
-    let mut handle = provider_handles(providers)
+) -> Result<Vec<Result<u16, ProbeFailure>>, String> {
+    let handle = provider_handles(providers)
         .await?
         .into_iter()
         .next()
@@ -87,13 +87,23 @@ async fn probe_egress(
 
 const EGRESS_AUTH_PREFIX: &str = "golem-egress-auth: ";
 
-async fn send_http_get(url: &str, header: &str, value: &str) -> Result<u16, String> {
+/// Why one probe request failed.
+#[derive(serde::Serialize)]
+enum ProbeFailure {
+    /// Golem refused the request's stand-in; `kind` is the egress-auth kind.
+    EgressAuth { kind: String },
+    /// Any other error, as its debug text.
+    Other { error: String },
+}
+
+async fn send_http_get(url: &str, header: &str, value: &str) -> Result<u16, ProbeFailure> {
+    let other = |error: String| ProbeFailure::Other { error };
     let headers = types::Fields::from_list(&[(header.to_string(), value.as_bytes().to_vec())])
-        .map_err(|err| format!("invalid headers: {err:?}"))?;
+        .map_err(|err| other(format!("invalid headers: {err:?}")))?;
     let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
     let (request, transmit) = types::Request::new(headers, None, trailers_rx, None);
     request.set_method(&types::Method::Get).unwrap();
-    set_request_uri(&request, url)?;
+    set_request_uri(&request, url).map_err(other)?;
     let (send_result, _, _) = futures::join!(
         async { client::send(request).await },
         async { transmit.await },
@@ -101,12 +111,15 @@ async fn send_http_get(url: &str, header: &str, value: &str) -> Result<u16, Stri
     );
     let response = send_result.map_err(|error| match &error {
         types::ErrorCode::InternalError(Some(text)) if text.starts_with(EGRESS_AUTH_PREFIX) => {
-            let kind = text[EGRESS_AUTH_PREFIX.len()..]
-                .split_once(": ")
-                .map_or("", |(kind, _)| kind);
-            format!("egress-auth:{kind}")
+            ProbeFailure::EgressAuth {
+                kind: text[EGRESS_AUTH_PREFIX.len()..]
+                    .split(": ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            }
         }
-        _ => format!("http:{error:?}"),
+        _ => other(format!("{error:?}")),
     })?;
     Ok(response.get_status_code())
 }
@@ -132,7 +145,7 @@ struct BatchCallback {
     /// The caller that the processor runs this batch as
     caller: CallerRecord,
     secret_probe: Option<Result<Vec<String>, String>>,
-    egress_probe: Option<Result<Vec<Result<u16, String>>, String>>,
+    egress_probe: Option<Result<Vec<Result<u16, ProbeFailure>>, String>>,
     settings: Option<Settings>,
     initializer_config_denied: bool,
 }

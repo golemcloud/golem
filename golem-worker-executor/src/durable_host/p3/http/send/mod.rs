@@ -78,7 +78,7 @@ mod retry;
 pub mod runtime;
 mod transport;
 
-pub(super) use egress::recheck_recorded_values;
+pub use egress::recheck_recorded_values;
 pub use egress::{PhysicalSecrets, SendEgress};
 pub(super) use headers::*;
 pub(super) use observation::*;

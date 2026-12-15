@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf};
 
-pub(crate) const STAND_IN_PREFIX: &str = "golem_secret_";
+pub const STAND_IN_PREFIX: &str = "golem_secret_";
 
 pub(crate) fn is_secret_stand_in(value: &str) -> bool {
     value.strip_prefix(STAND_IN_PREFIX).is_some_and(|suffix| {
@@ -98,7 +98,7 @@ pub enum SecretEgressSource<'a> {
 }
 
 /// The holder's side of an egress decision, read from its Store in one window.
-pub(crate) struct EgressHolder {
+pub struct EgressHolder {
     environments: Arc<dyn EnvironmentStateService>,
     environment_id: EnvironmentId,
     agent_id: AgentId,
@@ -107,9 +107,7 @@ pub(crate) struct EgressHolder {
 
 impl EgressHolder {
     /// Refuses tool, entity and component-baseline contexts before any lookup.
-    pub(crate) fn of<Ctx: WorkerCtx>(
-        ctx: &DurableWorkerCtx<Ctx>,
-    ) -> Result<Self, SecretEgressError> {
+    pub fn of<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Result<Self, SecretEgressError> {
         if !egress_invocation_allowed(
             ctx.owner_context(),
             !matches!(ctx.runtime(), OwnerRuntime::Agent)
@@ -126,7 +124,7 @@ impl EgressHolder {
     }
 
     /// The secret a stand-in names for this holder only.
-    pub(crate) fn stand_in<Ctx: WorkerCtx>(
+    pub fn stand_in<Ctx: WorkerCtx>(
         &self,
         ctx: &DurableWorkerCtx<Ctx>,
         stand_in: &str,
@@ -141,7 +139,7 @@ impl EgressHolder {
     /// resend. `authorize` decides the permission targets with the caller's live authority; it
     /// is skipped while a snapshot loads, as for every other check, but the destinations of the
     /// revision are checked in every mode.
-    pub(crate) async fn resolve<L>(
+    pub async fn resolve<L>(
         &self,
         identity: &SecretStandInIdentity,
         config_key: Option<&[String]>,
@@ -226,7 +224,7 @@ fn egress_invocation_allowed(owner: &ResolvedOwnerContext, entity_scope: bool) -
     !entity_scope && !matches!(owner, ResolvedOwnerContext::ComponentBaseline)
 }
 
-pub(crate) fn authorization_refusal(error: AuthorizationError) -> SecretEgressError {
+pub fn authorization_refusal(error: AuthorizationError) -> SecretEgressError {
     match error {
         AuthorizationError::PermissionNotAllowed(target)
         | AuthorizationError::PermissionEvaluationFailed { target, .. }
