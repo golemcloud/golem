@@ -605,16 +605,6 @@ const CASES: &[Case] = &[
         "retry-agent-invocation @invocation:id @agent",
         &[INVOCATION_READ, RETRY_INVOKE],
     ),
-    selected(
-        "invocation_id=recorded-hosted-tool",
-        case(
-            &["invocation", "retry"],
-            "hosted-tool",
-            ExecClass,
-            HOSTED_START,
-            EXEC,
-        ),
-    ),
     case(&["ssh"], "session", ExecClass, HOSTED_START, SESSION_EXEC),
     selected(
         "agent",
@@ -702,7 +692,6 @@ fn spell_selectors(selectors: &[Selector], separator: &str) -> String {
             Selector::Value(arg, values) => format!("{arg}={}", values.join("|")),
             Selector::ToolHelp(arg) => format!("{arg}=tool-help"),
             Selector::SavedStart(arg) => format!("{arg}=saved-start"),
-            Selector::RecordsHostedTool(arg) => format!("{arg}=recorded-hosted-tool"),
         })
         .collect::<Vec<_>>()
         .join(separator)

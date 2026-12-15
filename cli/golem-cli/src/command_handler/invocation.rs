@@ -110,8 +110,6 @@ impl InvocationCommandHandler {
             invocations: &clients.invocation,
             oplog_reads: &clients.worker,
             agents: &clients.agent,
-            environments: &clients.environment,
-            components: &clients.component,
             environment_id: environment.environment_id.0,
             page_size: self.ctx.http_batch_size(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
