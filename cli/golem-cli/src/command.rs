@@ -3061,6 +3061,10 @@ pub mod invocation {
         /// request, such as `agent : invoke` on the method. The CLI also reads the recorded
         /// request from the agent's oplog, which needs `oplog : read` on the agent. Input that
         /// was streamed to the original after it started is not part of the request.
+        ///
+        /// Before it sends anything, the retry refuses a request that carried permission cards,
+        /// secrets, quota tokens or stream inputs, whose values the record does not keep, and
+        /// an idempotency key that names the original.
         #[command(after_help = crate::command_examples::INVOCATION_RETRY)]
         Retry {
             /// Invocation ID, `<agent ID>.<UUID>`.

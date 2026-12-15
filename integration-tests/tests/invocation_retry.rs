@@ -14,7 +14,7 @@
 
 use crate::Tracing;
 use golem_cli::error::service::ServiceError;
-use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation};
+use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation, RetryError};
 use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use golem_client::api::{InvocationClient, InvocationClientLive};
 use golem_client::model::{InvocationOutcome, InvocationState};
@@ -45,6 +45,8 @@ struct FailedInvocation {
     env: Environment,
     component: ComponentDto,
     agent: OwnedAgentId,
+    /// The idempotency key of the original.
+    key: IdempotencyKey,
     original: OwnedInvocationId,
 }
 
@@ -91,6 +93,7 @@ async fn failed_invocation(
         env,
         component,
         agent,
+        key: idempotency_key,
     })
 }
 
@@ -141,6 +144,23 @@ async fn a_retry_gets_a_new_id_and_the_original_keeps_its_failure(
 ) -> anyhow::Result<()> {
     let failed = failed_invocation(deps, "retry-new-id").await?;
     let key = IdempotencyKey::fresh();
+
+    let reused = retry(
+        deps,
+        &failed.env,
+        &failed.user.token,
+        &failed.original,
+        &failed.key,
+    )
+    .await
+    .expect_err("the key of the original would return the original");
+    assert!(
+        matches!(
+            reused.downcast_ref::<RetryError>(),
+            Some(RetryError::ReusesOriginalKey { .. })
+        ),
+        "the retry refuses the key of the original: {reused:?}"
+    );
 
     let retried = retry(
         deps,
