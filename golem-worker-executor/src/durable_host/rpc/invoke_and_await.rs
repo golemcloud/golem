@@ -280,12 +280,15 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     let prepared = call.prepared();
     let remote_target = call.dispatch_target();
     let retry_properties = call.retry_properties();
+    // The caller is read once, when the call is made, so that every retry of the call carries it.
+    let caller = with_import_access(accessor, |mut access| access.get().outgoing_caller())
+        .map_err(|error| handle.trap(error))?;
     let spawn = |handle: &InvokeAndAwaitCall| {
         with_import_access(accessor, |mut access| {
             let ctx = access.get();
             // An ephemeral target wakes nobody, so its caller polls.
             let wake_target = (!prepared.is_ephemeral())
-                .then(|| rpc_wait_target(ctx, final_id.clone(), auth_ctx.clone()));
+                .then(|| rpc_wait_target(ctx, final_id.clone(), auth_ctx.clone(), caller.clone()));
             match &streaming {
                 Some(params) => spawn_streaming_invoke_and_await_task(
                     ctx,
@@ -299,6 +302,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     call.span_id(),
                     scope_card.clone(),
                     auth_ctx.clone(),
+                    caller.clone(),
                     wake_target,
                 ),
                 None => spawn_invoke_and_await_task(
@@ -318,6 +322,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     InvocationFreshnessDisposition::MayExist,
                     scope_card.clone(),
                     auth_ctx.clone(),
+                    caller.clone(),
                     wake_target,
                 ),
             }
@@ -331,6 +336,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
         final_id.clone(),
         auth_ctx.clone(),
         streams.clone(),
+        caller.clone(),
     );
     let result = await_task(
         accessor,
@@ -548,11 +554,9 @@ impl PendingWithdrawal {
         invocation_id: OwnedInvocationId,
         auth_ctx: AuthCtx,
         streams: Option<StreamSession>,
+        caller: Caller,
     ) -> Self {
-        let (rpc, caller) = with_import_access(accessor, |mut access| {
-            let ctx = access.get();
-            (ctx.rpc(), ctx.outgoing_caller())
-        });
+        let rpc = with_import_access(accessor, |mut access| access.get().rpc());
         Self {
             armed: Some(Withdrawal {
                 rpc,

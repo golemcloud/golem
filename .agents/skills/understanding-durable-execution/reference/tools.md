@@ -70,6 +70,13 @@ entity `Start`.
 
 - `set_entity_invocation_scope` installs the card as `inherited_invocation_scope`, separate from
   `invocation_scope_card`, so `self_wallet` never hands the caller's scope to middleware code.
+- `set_entity_invocation_scope` also installs the call's `EntityCallIdentity`: the tool call's
+  caller and, for a middleware layer, the wrapped tool from the pinned plan.
+  `instantiate_entity_with_scope` installs both before the component starts, so start-up code
+  (the core module's `_initialize`, which runs Rust constructors) reads the call's caller and calls
+  out as the wrapped tool. Removing the scope removes both. The code of an open entity invocation
+  that has no caller gets `MissingCaller::into_host_error`, a permanent host error: the invocation
+  fails once and never acts as the agent.
 - The inherited scope applies as soon as it is installed. The entity's first live authority
   boundary checks its roots with the card service; an unknown root is an error, as in the primary
   Store after replay. A revoked or expired root removes the inherited scope, as it removes the

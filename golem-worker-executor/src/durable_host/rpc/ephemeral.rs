@@ -119,7 +119,7 @@ pub async fn prepare_ephemeral_identity<
             .map_err(anyhow::Error::from)?;
             let mut freshness = freshness;
             let result = loop {
-                let remote = RemoteCall::capture(accessor, span_id);
+                let remote = RemoteCall::capture(accessor, span_id)?;
                 let demand = remote.create_demand(
                     prepared,
                     remote_agent_id,
