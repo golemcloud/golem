@@ -146,7 +146,7 @@ pub enum AnchorLink {
 impl AnchorLink {
     /// The link of the anchor at `index`, from the entry that a read of it returned: `None` when
     /// the anchor is below the retained start of the oplog.
-    fn of(index: OplogIndex, entry: Option<&PublicOplogEntry>) -> Self {
+    pub(crate) fn of(index: OplogIndex, entry: Option<&PublicOplogEntry>) -> Self {
         match entry {
             Some(PublicOplogEntry::AgentInvocationStarted(params)) => {
                 Self::Invocation(Some(params.invocation_id))
@@ -560,28 +560,40 @@ impl Anchors {
         }
     }
 
-    /// The invocation of the calls under `anchor`. `read` reads the entry at an index, and
-    /// returns `None` for an entry below the retained start of the oplog.
+    /// The anchors whose links an earlier read of the page carried.
+    pub(crate) fn carrying(carried: &BTreeMap<OplogIndex, AnchorLink>) -> Self {
+        Self {
+            links: carried
+                .iter()
+                .map(|(index, link)| (*index, *link))
+                .collect(),
+        }
+    }
+
+    /// The invocation of the calls under `anchor`, or `None` when `read` stopped. `read` gives
+    /// the link of the anchor at an index, or `None` when the scan budget ended before the read
+    /// found the entry.
     pub(crate) async fn invocation_of(
         &mut self,
         anchor: OplogIndex,
-        mut read: impl AsyncFnMut(OplogIndex) -> anyhow::Result<Option<PublicOplogEntry>>,
-    ) -> anyhow::Result<Option<InvocationId>> {
+        mut read: impl AsyncFnMut(OplogIndex) -> anyhow::Result<Option<AnchorLink>>,
+    ) -> anyhow::Result<Option<Option<InvocationId>>> {
         loop {
             match self.follow(anchor) {
-                Ok(invocation) => return Ok(invocation),
-                Err(unknown) => {
-                    let entry = read(unknown).await?;
-                    self.links
-                        .insert(unknown, AnchorLink::of(unknown, entry.as_ref()));
-                }
+                Ok(invocation) => return Ok(Some(invocation)),
+                Err(unknown) => match read(unknown).await? {
+                    Some(link) => {
+                        self.links.insert(unknown, link);
+                    }
+                    None => return Ok(None),
+                },
             }
         }
     }
 
     /// What a later read of the page needs to know about `anchor` without reading it again: its
     /// invocation, or the first anchor of its chain whose link is not known.
-    fn carried(&self, anchor: OplogIndex) -> Option<AnchorLink> {
+    pub(crate) fn carried(&self, anchor: OplogIndex) -> Option<AnchorLink> {
         match self.follow(anchor) {
             Ok(invocation) => Some(AnchorLink::Invocation(invocation)),
             Err(unknown) if unknown != anchor => Some(AnchorLink::Parent(unknown)),
@@ -607,12 +619,7 @@ struct PageEntries {
 impl PageEntries {
     fn new(show_from: Option<OplogIndex>, carried: &BTreeMap<OplogIndex, AnchorLink>) -> Self {
         Self {
-            anchors: Anchors {
-                links: carried
-                    .iter()
-                    .map(|(index, link)| (*index, *link))
-                    .collect(),
-            },
+            anchors: Anchors::carrying(carried),
             show_from: show_from.unwrap_or(OplogIndex::NONE),
             shown: Vec::new(),
         }

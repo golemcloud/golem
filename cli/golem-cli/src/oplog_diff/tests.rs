@@ -213,7 +213,7 @@ async fn entries_of(
     oplog: Vec<(OplogIndex, PublicOplogEntry)>,
 ) -> (Vec<DiffEntry>, Vec<OplogIndex>) {
     let oplog = oplog.into_iter().collect::<BTreeMap<_, _>>();
-    let mut entries = OperandEntries::default();
+    let mut entries = OperandEntries::new(DiffAlignment::default(), &BTreeMap::new());
     for (index, entry) in &page {
         entries.add(*index, &PublicOplogEntryAttribution::agent(), entry);
     }
@@ -224,11 +224,12 @@ async fn entries_of(
             async |index| {
                 assert!(!reads.contains(&index), "{index} is read twice");
                 reads.push(index);
-                Ok(oplog.get(&index).cloned())
+                Ok(Some(AnchorLink::of(index, oplog.get(&index))))
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     (entries, reads)
 }
 
@@ -553,6 +554,9 @@ async fn diff_of(
         progress: CallProgress::default(),
         resolved_from: None,
         resolved_progress: CallProgress::default(),
+        stopped: false,
+        point: None,
+        anchors: CarriedAnchors::default(),
     };
     let cursor = DiffCursor {
         alignment: DiffAlignment::Call,
@@ -564,6 +568,8 @@ async fn diff_of(
         b: start(),
         a_calls: CallNumbers::default(),
         b_calls: CallNumbers::default(),
+        a_scan: OperandScan::default(),
+        b_scan: OperandScan::default(),
     };
     let page = align(cursor, page(a).await, page(b).await);
     assert_eq!(page.cursor, None);
@@ -887,6 +893,8 @@ fn a_cursor_reads_back_as_itself() {
         },
         a_calls: CallNumbers::default(),
         b_calls: CallNumbers::default(),
+        a_scan: OperandScan::default(),
+        b_scan: OperandScan::default(),
     };
     let seeking = DiffCursor {
         alignment: DiffAlignment::Call,
@@ -914,6 +922,8 @@ fn a_cursor_reads_back_as_itself() {
         },
         a_calls: CallNumbers::default(),
         b_calls: CallNumbers::default(),
+        a_scan: OperandScan::default(),
+        b_scan: OperandScan::default(),
     };
     let numbered = DiffCursor {
         alignment: DiffAlignment::Entry,
@@ -935,18 +945,21 @@ fn a_cursor_reads_back_as_itself() {
         },
         a_calls: CallNumbers(vec![(at(4), 3), (at(9), 7)]),
         b_calls: CallNumbers::default(),
+        a_scan: OperandScan::default(),
+        b_scan: OperandScan::default(),
     };
 
     let progress = cursor.to_string();
     assert!(
-        progress.starts_with(&pinned("call.41.40.c101-2-.c205-0-~100-"))
-            && progress.ends_with("-60@140r2-n-n-120@150r2.n.f7.n.9.n.n"),
+        progress.starts_with(&format!("call.{FINGERPRINTS}.41.40.c101-2-.c205-0-~100-"))
+            && progress.ends_with("-60@140r2-n-n-120@150r2.n.f7.n.9.n.n.n.n.n.n"),
         "{progress}"
     );
     let seeking_progress = seeking.to_string();
     assert!(
-        seeking_progress.starts_with(&pinned("call.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-"))
-            && seeking_progress.ends_with("-n-n-n-3@2.n.n.n"),
+        seeking_progress.starts_with(&format!(
+            "call.{FINGERPRINTS}.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-"
+        )) && seeking_progress.ends_with("-n-n-n-3@2.n.n.n.n.n.n.n"),
         "{seeking_progress}"
     );
     assert_eq!(
@@ -1053,10 +1066,13 @@ fn a_cursor_reads_back_as_itself() {
     // Each operand has the fingerprint of its agent.
     let b_fingerprint = "00000000-0000-0000-0000-0000000000f2";
     for invalid in [
-        format!("entry.{}.x.1.1.r.n.n.r.n.n.n.n", &FINGERPRINTS[..36]),
-        format!("call.x.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n"),
-        format!("call.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n"),
-        format!("call.1.1.r.n.n.r.n.n.n.n.{b_fingerprint}"),
+        format!(
+            "entry.{}.x.1.1.r.n.n.r.n.n.n.n.n.n.n.n",
+            &FINGERPRINTS[..36]
+        ),
+        format!("call.x.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n.n.n.n.n"),
+        format!("call.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n.n.n.n.n"),
+        format!("call.1.1.r.n.n.r.n.n.n.n.n.n.n.n.{b_fingerprint}"),
     ] {
         assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
     }
@@ -1069,16 +1085,63 @@ fn a_cursor_reads_back_as_itself() {
     };
     assert!(DiffCursor::from_str(&calls(64)).is_ok());
     assert!(DiffCursor::from_str(&calls(65)).is_err());
+    // The scan of an operand is its point and the links of its anchors, each parent below its
+    // anchor.
+    let scanned = |point: &str, anchors: &str| {
+        format!("call.{FINGERPRINTS}.0.0.r.n.n.r.n.n.n.n.n.n.{point}.{anchors}")
+    };
+    let invocation = "00000000-0000-0000-0000-00000000000c";
+    for valid in [
+        scanned("9-0", "n"),
+        scanned("n", &format!("21={invocation},27=^21")),
+        scanned("3-2", "5=-"),
+    ] {
+        let cursor = DiffCursor::from_str(&valid).unwrap();
+        assert_eq!(cursor.to_string(), valid);
+    }
+    for invalid in [
+        scanned("9", "n"),
+        scanned("x-0", "n"),
+        scanned("n", ""),
+        scanned("n", "21=^27"),
+        scanned("n", "21=x"),
+    ] {
+        assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
+    }
+}
+
+/// A page carries at most the anchor of each entry of the oplog page of an operand, so a
+/// cursor with more anchors than a page of its size has is refused.
+#[test]
+async fn a_cursor_with_more_anchors_than_a_page_has_is_refused() {
+    let mut oplogs = FakeOplogs::new(vec![(1, items(&["1"])), (2, items(&["1"]))]);
+    let cursor = DiffCursor::from_str(&format!(
+        "call.{FINGERPRINTS}.0.0.r.n.n.r.n.n.n.n.n.2=-,3=-.n.n"
+    ))
+    .unwrap();
+    let (a, b) = (agent_operand(1), agent_operand(2));
+
+    let refused = diff_page(&mut oplogs, &a, &b, DiffAlignment::Call, Some(&cursor), 1).await;
+
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("more anchors than a page of 1 entries")
+    );
+    diff_page(&mut oplogs, &a, &b, DiffAlignment::Call, Some(&cursor), 2)
+        .await
+        .unwrap();
 }
 
 /// The fingerprints that [`FakeOplogs`] gives the agents 1 and 2 before they are created again.
 const FINGERPRINTS: &str =
     "00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2";
 
-/// `cursor` with [`FINGERPRINTS`] after its alignment.
+/// `cursor` with [`FINGERPRINTS`] after its alignment, and with no scan of either operand.
 fn pinned(cursor: &str) -> String {
     match cursor.split_once('.') {
-        Some((alignment, rest)) => format!("{alignment}.{FINGERPRINTS}.{rest}"),
+        Some((alignment, rest)) => format!("{alignment}.{FINGERPRINTS}.{rest}.n.n.n.n"),
         None => cursor.to_string(),
     }
 }
@@ -1101,10 +1164,14 @@ struct FakeOplogs {
     scan: usize,
     read: usize,
     /// The page reads that started at an index without a cursor, which make the worker scan
-    /// the oplog before the index for the component revision.
+    /// the oplog before the index for the component revision without a limit.
     from_reads: usize,
-    /// The page reads that started at an index without a cursor at a frame of a request body.
-    frame_from_reads: usize,
+    /// The entries that a read of one entry may scan for its component revision, as the scan
+    /// budget of the worker: a read without an allowance gets all of it.
+    scan_budget: u64,
+    /// The entries that the reads of single entries scanned for their component revisions. As
+    /// with a cold status cache of the worker, every read without a revision scans.
+    scanned: u64,
     /// The agents whose oplogs the caller may not read.
     denied: Vec<AgentId>,
     /// The indexes of the entries read one by one, outside an oplog page.
@@ -1123,7 +1190,8 @@ impl FakeOplogs {
             scan: usize::MAX,
             read: 0,
             from_reads: 0,
-            frame_from_reads: 0,
+            scan_budget: u64::MAX,
+            scanned: 0,
             denied: Vec::new(),
             entries: Vec::new(),
             incarnations: HashMap::new(),
@@ -1174,28 +1242,10 @@ impl OplogReads for FakeOplogs {
         }
         self.check_incarnation(operand)?;
         let oplog = &self.oplogs[&operand.agent_id];
-        if let PageStart::From(index) = start {
+        if let PageStart::From(_) = start {
             self.from_reads += 1;
-            if let Some(PublicOplogEntry::HostStreamFrame(_)) =
-                oplog.get(index.as_u64() as usize - 1)
-            {
-                self.frame_from_reads += 1;
-            }
         }
-        // The component revision before the entry at `index`: the last that an entry before
-        // it set. It does not use `sets_revision`, so that the tests check that function.
-        let revision_at = |index: usize| {
-            oplog[..index - 1]
-                .iter()
-                .rev()
-                .find_map(|entry| match entry {
-                    PublicOplogEntry::Create(params) => Some(params.component_revision),
-                    PublicOplogEntry::SuccessfulUpdate(params) => Some(params.target_revision),
-                    PublicOplogEntry::Revert(params) => Some(params.restored_revision),
-                    _ => None,
-                })
-                .map_or(0, u64::from)
-        };
+        let revision_at = |index: usize| revision_before(oplog, index);
         if let PageStart::Cursor(cursor) = start
             && (cursor.next_oplog_index as usize) <= oplog.len()
             && cursor.current_component_revision != revision_at(cursor.next_oplog_index as usize)
@@ -1231,17 +1281,73 @@ impl OplogReads for FakeOplogs {
         Ok((entries, next))
     }
 
+    /// Scans as the worker does: from `resume`, or else from index 1, through the entry before
+    /// `index`, and stops with the point where it spent the allowance.
     async fn entry(
         &mut self,
         operand: &Incarnation<'_>,
         index: OplogIndex,
-    ) -> anyhow::Result<Option<PublicOplogEntry>> {
+        resume: Option<&OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
+    ) -> anyhow::Result<Option<PublicOplogEntryRead>> {
         self.check_incarnation(operand)?;
         self.entries.push(index);
-        Ok(self.oplogs[&operand.agent_id]
-            .get(index.as_u64() as usize - 1)
-            .cloned())
+        if resume.is_some_and(|resume| resume.next_oplog_index > index) {
+            bail!("the revision scan continues after the entry {index}");
+        }
+        let oplog = &self.oplogs[&operand.agent_id];
+        let granted = allowance.map_or(self.scan_budget, |left| left.entries.min(self.scan_budget));
+        let from = resume.map_or(1, |resume| resume.next_oplog_index.as_u64().max(1));
+        let needed = index.as_u64().saturating_sub(from);
+        let charged = needed.min(granted);
+        self.scanned += charged;
+        let stop = if charged == needed {
+            index.as_u64()
+        } else {
+            from + charged
+        };
+        let found = stop == index.as_u64();
+        let millis = allowance.map_or(60_000, |left| left.millis.min(60_000));
+        Ok(Some(PublicOplogEntryRead {
+            entry: found
+                .then(|| oplog.get(index.as_u64() as usize - 1))
+                .flatten()
+                .map(|entry| PublicOplogEntryWithIndex {
+                    oplog_index: index,
+                    attribution: PublicOplogEntryAttribution::agent(),
+                    entry: entry.clone(),
+                }),
+            revision_scan: OplogRevisionScan {
+                next_oplog_index: OplogIndex::from_u64(stop),
+                component_revision: ComponentRevision::new(revision_before(oplog, stop as usize))
+                    .unwrap(),
+            },
+            scan: golem_common::model::oplog::OplogScan {
+                limit: OplogScanAllowance {
+                    entries: granted,
+                    millis,
+                },
+                charged_entries: charged,
+                charged_millis: 0,
+                exhausted: !found,
+            },
+        }))
     }
+}
+
+/// The component revision before the entry at `index` of `oplog`: the last that an entry before
+/// it set. It does not use `sets_revision`, so that the tests check that function.
+fn revision_before(oplog: &[PublicOplogEntry], index: usize) -> u64 {
+    oplog[..index.saturating_sub(1).min(oplog.len())]
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            PublicOplogEntry::Create(params) => Some(params.component_revision),
+            PublicOplogEntry::SuccessfulUpdate(params) => Some(params.target_revision),
+            PublicOplogEntry::Revert(params) => Some(params.restored_revision),
+            _ => None,
+        })
+        .map_or(0, u64::from)
 }
 
 fn agent_operand(agent: u128) -> DiffOperand {
@@ -1274,6 +1380,8 @@ struct ReadPage {
     page: DiffPage,
     read: usize,
     entries: Vec<OplogIndex>,
+    /// The entries that the page scanned for component revisions.
+    scanned: u64,
 }
 
 /// Follows the cursors of the diff of `a` and `b`, reading the next page with the next of
@@ -1302,6 +1410,7 @@ async fn follow_aligned(
     loop {
         assert!(pages.len() < 1000, "the diff does not end");
         oplogs.read = 0;
+        let scanned = oplogs.scanned;
         let page = diff_page(
             oplogs,
             a,
@@ -1316,6 +1425,7 @@ async fn follow_aligned(
             page,
             read: oplogs.read,
             entries: std::mem::take(&mut oplogs.entries),
+            scanned: oplogs.scanned - scanned,
         });
         between(pages.len(), oplogs);
         match next {
@@ -1428,11 +1538,9 @@ async fn paged_operands(
                 );
             }
         }
-        // A page reads a frame of a request body again from a cursor with the component
-        // revision there, so that the worker does not scan the oplog before the frame.
-        if alignment == DiffAlignment::Call {
-            assert_eq!(oplogs.frame_from_reads, 0, "page size {count}");
-        }
+        // A page reads from a cursor with the component revision there, also a frame of a
+        // request body, so that the worker does not scan the oplog before it without a limit.
+        assert_eq!(oplogs.from_reads, 0, "page size {count}");
         let (common, pairs) = result(&pages);
         let not_compared = pages
             .iter()
@@ -1830,6 +1938,33 @@ fn post(body: &str, gap: usize) -> Vec<(OplogIndex, PublicOplogEntry)> {
 
 /// A page large enough to hold every entry of a test oplog.
 const ONE_PAGE: u64 = 64;
+
+/// A frame of a request body that a page from the retained start holds before an entry that
+/// sets the component revision has no cursor there. While the send stays open, the next page
+/// reads the frame again from a cursor that the scan finds within the scan budget, and not from
+/// its index.
+#[test]
+async fn a_frame_before_an_update_is_read_again_from_a_cursor() {
+    let send = "http::client::send";
+    let run = |second: &str| {
+        let mut run = vec![
+            start(1, send, "POST", None),
+            body_frame(2, 1, data(0, "ab")),
+            (at(3), update(3, 2)),
+        ];
+        run.extend((4..13).map(|index| (at(index), item(0xb, "x"))));
+        run.push(body_frame(13, 1, data(2, second)));
+        run.push(body_frame(14, 1, SerializableP3HttpRequestBodyFrame::End));
+        run.push(send_end(15, 1, true));
+        run
+    };
+    let (a, b) = (run("cd"), run("cx"));
+
+    let whole = paged_at(DiffAlignment::Call, &a, &b, [ONE_PAGE]).await;
+
+    assert_eq!(whole.1, 0, "the bodies differ");
+    assert_eq!(paged_aligned(DiffAlignment::Call, &a, &b).await, whole);
+}
 
 /// Aligned by call, the item of a send holds the request body of its frames, also of frames with
 /// other entries between them, and two sends whose bodies have the same length but other bytes
@@ -3090,6 +3225,107 @@ async fn a_diff_resumes_from_cursors_and_not_from_indexes() {
         pairs.iter().map(|pair| pair.position).collect::<Vec<_>>(),
         vec![2, 3]
     );
+    assert_eq!(oplogs.from_reads, 0, "reads from an index");
+}
+
+/// The scan budget of the worker for the reads of one page in these tests.
+const SCAN_BUDGET: u64 = 8;
+
+/// An oplog of invocation 0xc that starts at index 21, after 20 entries of invocation 0xb, and
+/// whose last call, at 33, is under the call at 27: 6 entries of 0xb after each.
+fn late_owner(result: &str) -> Vec<PublicOplogEntry> {
+    let mut oplog = (0..20).map(|_| item(0xb, "o")).collect::<Vec<_>>();
+    oplog.push(item(0xc, "in"));
+    oplog.extend((0..5).map(|_| item(0xb, "x")));
+    oplog.push(start(27, "outer", "r", Some(21)).1);
+    oplog.extend((0..5).map(|_| item(0xb, "y")));
+    let mut inner = start(33, "inner", "q", None).1;
+    if let PublicOplogEntry::Start(params) = &mut inner {
+        params.parent_start_index = Some(at(27));
+    }
+    oplog.push(inner);
+    oplog.push(end(34, 33, result).1);
+    oplog.push(end(35, 27, "done").1);
+    oplog
+}
+
+/// The owner of a call far after the start of its invocation is read within the scan budget of
+/// the worker, also when its chain of anchors needs more than one budget: the pages that stop
+/// at the budget are incomplete, and the next page goes on from the point of the scan and the
+/// anchors that the earlier pages found. Without these anchors, the scan for the outer call
+/// would start again on each page and the diff would not end. An operand whose page reaches the
+/// end of its oplog but stops at an owner does not end there. Each page scans at most one budget
+/// of each operand, and the diff is the one of an unlimited budget.
+#[test]
+async fn a_late_owner_is_read_within_the_scan_budget() {
+    let (a, b) = (invocation_operand(1, 0xc), invocation_operand(2, 0xc));
+    // Each operand scans the 20 entries before 21 for the owner of the outer call, then from
+    // that point the 6 entries before 27 for the owner of the inner call, and then the 20
+    // entries before 21 again for the owner of 27, because a scan cannot go back from a point
+    // after the entry. With pages of 3 entries, the page that stops at the inner call reaches
+    // the end of the oplog.
+    for count in [2, 3] {
+        let unlimited = {
+            let mut oplogs = FakeOplogs::new(vec![(1, late_owner("p")), (2, late_owner("q"))]);
+            result(
+                &follow(&mut oplogs, &a, &b, |_| count, |_, _| {})
+                    .await
+                    .unwrap(),
+            )
+        };
+        let mut oplogs = FakeOplogs::new(vec![(1, late_owner("p")), (2, late_owner("q"))]);
+        oplogs.scan_budget = SCAN_BUDGET;
+
+        let pages = follow(&mut oplogs, &a, &b, |_| count, |_, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(result(&pages), unlimited, "page size {count}");
+        assert_eq!(unlimited.0, 2, "the diff parts at the inner call");
+        for page in &pages {
+            assert!(
+                page.scanned <= 2 * SCAN_BUDGET,
+                "a page scanned {}",
+                page.scanned
+            );
+        }
+        assert!(pages.iter().any(|page| page.page.incomplete));
+        assert_eq!(oplogs.scanned, 2 * (20 + 6 + 20), "page size {count}");
+        assert_eq!(oplogs.from_reads, 0, "reads from an index");
+    }
+}
+
+/// The start of an invocation whose only entry is the last entry of the oplog is read within
+/// the scan budget of the worker: the search for it has no cursor after it, so the diff reads
+/// the component revision there by index, over as many pages as the scan needs.
+#[test]
+async fn an_invocation_at_the_end_of_the_oplog_starts_within_the_scan_budget() {
+    let oplog = |input: &str| {
+        let mut oplog = (0..20).map(|_| item(0xb, "o")).collect::<Vec<_>>();
+        oplog.push(item(0xc, input));
+        oplog
+    };
+    let (a, b) = (invocation_operand(1, 0xc), invocation_operand(2, 0xc));
+    let mut oplogs = FakeOplogs::new(vec![(1, oplog("in")), (2, oplog("other"))]);
+    oplogs.scan_budget = SCAN_BUDGET;
+
+    let pages = follow(&mut oplogs, &a, &b, |_| 4, |_, _| {}).await.unwrap();
+
+    let (common, pairs) = result(&pages);
+    assert_eq!(common, 0);
+    assert_eq!(
+        pairs.iter().map(|pair| pair.position).collect::<Vec<_>>(),
+        vec![1]
+    );
+    for page in &pages {
+        assert!(
+            page.scanned <= 2 * SCAN_BUDGET,
+            "a page scanned {}",
+            page.scanned
+        );
+    }
+    assert!(pages.iter().any(|page| page.page.incomplete));
+    assert_eq!(oplogs.scanned, 2 * 20);
     assert_eq!(oplogs.from_reads, 0, "reads from an index");
 }
 

@@ -89,20 +89,22 @@
 //! `oplog : read` on both.
 
 use crate::timeline::{
-    Anchors, Owner, PageStart, call_start, operation, owner, read_entry, read_page,
+    AnchorLink, Anchors, EntryScan, Owner, PageStart, ScannedEntry, anchors_from_text,
+    anchors_to_text, call_start, operation, owner, read_entry, read_page, read_scanned_entry,
 };
 use anyhow::bail;
 use golem_client::api::WorkerClient;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
-    HostStreamKind, OplogCursor, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
-    PublicOplogEntryAttribution,
+    HostStreamKind, OplogCursor, OplogIndex, OplogRevisionScan, OplogScanAllowance,
+    PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryAttribution,
+    PublicOplogEntryRead,
 };
 use golem_common::model::{AgentId, InvocationId};
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
 use std::ops::Deref;
 use std::str::FromStr;
@@ -167,8 +169,13 @@ pub struct DiffPage {
     /// The positions of the common part on this page at which the diff did not compare all of
     /// an item, so that the common part does not hide them.
     pub not_compared: Vec<NotCompared>,
-    /// The cursor of the next page, when an operand has items after this page.
+    /// The cursor of the next page, when an operand has items after this page or the page is
+    /// incomplete.
     pub cursor: Option<DiffCursor>,
+    /// The scan budget of the page ended before the page found where an operand starts or the
+    /// invocation of each of its items. The page ends before the first such item, and the cursor
+    /// continues the scan where it stopped. Such a page can have no pairs.
+    pub incomplete: bool,
 }
 
 /// A position of the common part at which the diff did not compare all of the items: the
@@ -537,7 +544,6 @@ fn recording_progress(graph: &SchemaGraph) -> Option<(usize, usize, usize)> {
 
 /// The items of one oplog page of an operand, before the invocations of their calls are
 /// resolved.
-#[derive(Default)]
 struct OperandEntries {
     alignment: DiffAlignment,
     anchors: Anchors,
@@ -546,10 +552,13 @@ struct OperandEntries {
 }
 
 impl OperandEntries {
-    fn new(alignment: DiffAlignment) -> Self {
+    /// The entries of a page that knows the anchors that its cursor `carried`.
+    fn new(alignment: DiffAlignment, carried: &BTreeMap<OplogIndex, AnchorLink>) -> Self {
         Self {
             alignment,
-            ..Self::default()
+            anchors: Anchors::carrying(carried),
+            items: Vec::new(),
+            owners: Vec::new(),
         }
     }
 
@@ -572,13 +581,14 @@ impl OperandEntries {
     }
 
     /// The items of the operand: with `invocation`, only the items of that invocation. It reads
-    /// each anchor that is not on the page by its index; `read` returns `None` for an entry below
-    /// the retained start.
+    /// each anchor that is not known by its index; `read` gives the link of the anchor, or `None` when the scan budget of the page
+    /// ended before the read found the entry. Then the items end before the first item whose
+    /// invocation is not known.
     async fn of(
         self,
         invocation: Option<InvocationId>,
-        mut read: impl AsyncFnMut(OplogIndex) -> anyhow::Result<Option<PublicOplogEntry>>,
-    ) -> anyhow::Result<Vec<DiffEntry>> {
+        mut read: impl AsyncFnMut(OplogIndex) -> anyhow::Result<Option<AnchorLink>>,
+    ) -> anyhow::Result<OperandItems> {
         let Self {
             mut anchors,
             items,
@@ -586,20 +596,126 @@ impl OperandEntries {
             ..
         } = self;
         let Some(invocation) = invocation else {
-            return Ok(items);
+            return Ok(OperandItems {
+                items,
+                stop: None,
+                anchors: CarriedAnchors::default(),
+            });
         };
+        let anchored = items
+            .iter()
+            .zip(&owners)
+            .filter_map(|(item, owner)| match owner {
+                Owner::Anchor(anchor) => Some((item.oplog_index, *anchor)),
+                _ => None,
+            })
+            .collect();
         let mut matched = Vec::new();
+        let mut stop = None;
         for (item, owner) in items.into_iter().zip(owners) {
             let owner = match owner {
                 Owner::Agent => None,
                 Owner::Invocation(id) => Some(id),
-                Owner::Anchor(anchor) => anchors.invocation_of(anchor, &mut read).await?,
+                Owner::Anchor(anchor) => match anchors.invocation_of(anchor, &mut read).await? {
+                    Some(owner) => owner,
+                    None => {
+                        stop = Some(item.oplog_index);
+                        break;
+                    }
+                },
             };
             if owner == Some(invocation) {
                 matched.push(item);
             }
         }
-        Ok(matched)
+        Ok(OperandItems {
+            items: matched,
+            stop,
+            anchors: CarriedAnchors::Read { anchors, anchored },
+        })
+    }
+}
+
+/// The items of one oplog page of an operand, after the invocations of their calls are
+/// resolved.
+struct OperandItems {
+    items: Vec<DiffEntry>,
+    /// The first item whose invocation the scan budget of the page did not reach.
+    stop: Option<OplogIndex>,
+    anchors: CarriedAnchors,
+}
+
+/// What a page knows about the anchors of the items of an operand that a later page reads again.
+enum CarriedAnchors {
+    /// The page did not resolve the items: it keeps the anchors that its cursor carried.
+    Kept(BTreeMap<OplogIndex, AnchorLink>),
+    /// The page resolved the items: the anchors that it knows, and the anchor of each item
+    /// whose owner is an anchor, by the index of the item.
+    Read {
+        anchors: Anchors,
+        anchored: Vec<(OplogIndex, OplogIndex)>,
+    },
+}
+
+impl Default for CarriedAnchors {
+    fn default() -> Self {
+        Self::Kept(BTreeMap::new())
+    }
+}
+
+impl CarriedAnchors {
+    /// What a later page needs to know about the anchors of the items from `from`, or of every
+    /// item without `from`.
+    fn from(self, from: Option<OplogIndex>) -> BTreeMap<OplogIndex, AnchorLink> {
+        match self {
+            Self::Kept(anchors) => anchors,
+            Self::Read { anchors, anchored } => anchored
+                .into_iter()
+                .filter(|(item, _)| from.is_none_or(|from| *item >= from))
+                .filter_map(|(_, anchor)| anchors.carried(anchor).map(|link| (anchor, link)))
+                .collect(),
+        }
+    }
+}
+
+/// The state of the scans of a diff for the component revisions of the entries of one operand
+/// that it reads by index: where the scan continues, and what the pages found about the anchors
+/// of the items that a later page reads again. A page reads such an entry for the owner of an
+/// item that is not on its oplog page, and at an index where an item starts without a cursor.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct OperandScan {
+    point: Option<OplogRevisionScan>,
+    anchors: BTreeMap<OplogIndex, AnchorLink>,
+}
+
+impl OperandScan {
+    /// The text of the scan in a cursor: `<point>.<anchors>`, with `n` for no point and for no
+    /// anchors.
+    fn to_cursor(&self) -> String {
+        let point = self
+            .point
+            .map_or("n".to_string(), |point| point.to_string());
+        let anchors = match self.anchors.is_empty() {
+            true => "n".to_string(),
+            false => anchors_to_text(&self.anchors),
+        };
+        format!("{point}.{anchors}")
+    }
+
+    /// The scan of the text of [`Self::to_cursor`].
+    fn from_cursor(point: &str, anchors: &str) -> Option<Self> {
+        Some(Self {
+            point: match point {
+                "n" => None,
+                point => Some(point.parse().ok()?),
+            },
+            anchors: match anchors {
+                "n" => BTreeMap::new(),
+                anchors => {
+                    Some(anchors_from_text(anchors).ok()?).filter(|anchors| !anchors.is_empty())?
+                }
+            },
+        })
     }
 }
 
@@ -640,10 +756,11 @@ impl CallProgress {
 }
 
 /// The cursor of a diff page. It reads `<alignment>.<a fingerprint>.<b fingerprint>.<position>.
-/// <common>.<a>.<b>.<a calls>.<b calls>`, where each fingerprint is the one of the agent of the
-/// operand at the first page, each operand is `<start>.<scanned>.<end>`, with `n` for an absent
-/// part, and the calls of each operand are its [`CallNumbers`]. A `scanned` part with the request
-/// body of its call reads `c<cursor>~<body>`.
+/// <common>.<a>.<b>.<a calls>.<b calls>.<a scan>.<b scan>`, where each fingerprint is the one of
+/// the agent of the operand at the first page, each operand is `<start>.<scanned>.<end>`, with
+/// `n` for an absent part, the calls of each operand are its [`CallNumbers`], and the scan of
+/// each operand is its [`OperandScan`]. A `scanned` part with the request body of its call reads
+/// `c<cursor>~<body>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffCursor {
     /// How the diff aligns the operands: a cursor goes on only with the same alignment.
@@ -661,6 +778,10 @@ pub struct DiffCursor {
     /// come.
     a_calls: CallNumbers,
     b_calls: CallNumbers,
+    /// The scans of each operand for the component revisions of the entries that the diff reads
+    /// by index.
+    a_scan: OperandScan,
+    b_scan: OperandScan,
 }
 
 /// The most calls whose item numbers a diff aligned by entry keeps for each operand.
@@ -814,7 +935,7 @@ impl Display for DiffCursor {
         };
         write!(
             f,
-            "{}.{}.{}.{}.{}.{}.{}.{}.{}",
+            "{}.{}.{}.{}.{}.{}.{}.{}.{}.{}.{}",
             self.alignment,
             self.a_fingerprint,
             self.b_fingerprint,
@@ -823,7 +944,9 @@ impl Display for DiffCursor {
             operand(&self.a),
             operand(&self.b),
             self.a_calls.to_cursor(),
-            self.b_calls.to_cursor()
+            self.b_calls.to_cursor(),
+            self.a_scan.to_cursor(),
+            self.b_scan.to_cursor()
         )
     }
 }
@@ -891,6 +1014,10 @@ impl FromStr for DiffCursor {
             b_end,
             a_calls,
             b_calls,
+            a_point,
+            a_anchors,
+            b_point,
+            b_anchors,
         ] = value.split('.').collect::<Vec<_>>()[..]
         else {
             return Err(invalid());
@@ -913,6 +1040,8 @@ impl FromStr for DiffCursor {
             b: operand(b_start, b_scanned, b_end)?,
             a_calls: calls(a_calls)?,
             b_calls: calls(b_calls)?,
+            a_scan: OperandScan::from_cursor(a_point, a_anchors).ok_or_else(invalid)?,
+            b_scan: OperandScan::from_cursor(b_point, b_anchors).ok_or_else(invalid)?,
         };
         if cursor.common > cursor.position {
             return Err(invalid());
@@ -970,12 +1099,22 @@ struct OperandPage {
     resolved_from: Option<OplogCursor>,
     /// What the diff read of the first item before `resolved_from`.
     resolved_progress: CallProgress,
+    /// The scan budget of the page ended before the page found where the operand starts or the
+    /// invocation of each of its items: the items end before the first item whose invocation it
+    /// did not find, and `after` is where that item starts.
+    stopped: bool,
+    /// Where the scan for the component revisions of the entries that the page read by index
+    /// continues.
+    point: Option<OplogRevisionScan>,
+    /// What the page knows about the anchors of its items.
+    anchors: CarriedAnchors,
 }
 
 impl OperandPage {
-    /// Where the operand goes on after the diff aligned `consumed` of its items.
-    fn advance(self, consumed: usize) -> OperandPosition {
-        match self.items.get(consumed) {
+    /// Where the operand goes on after the diff aligned `consumed` of its items, and the state of
+    /// its scan there.
+    fn advance(self, consumed: usize) -> (OperandPosition, OperandScan) {
+        let position = match self.items.get(consumed) {
             Some(_) => {
                 let (scanned, progress) = if consumed == self.ready {
                     (self.scanned, self.progress)
@@ -992,7 +1131,16 @@ impl OperandPage {
                 }
             }
             None => self.after,
-        }
+        };
+        let from = match &position {
+            OperandPosition::At { start, .. } => start_index(start),
+            OperandPosition::Seeking(_) => None,
+        };
+        let scan = OperandScan {
+            point: self.point,
+            anchors: self.anchors.from(from),
+        };
+        (position, scan)
     }
 
     /// Whether the diff aligned every item of the operand after it aligned `consumed` items.
@@ -1069,21 +1217,27 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
         }
     }
     let done = a.done(a_consumed) && b.done(b_consumed);
+    let incomplete = a.stopped || b.stopped;
+    let (a_after, a_scan) = a.advance(a_consumed);
+    let (b_after, b_scan) = b.advance(b_consumed);
     DiffPage {
         alignment,
         common,
         pairs,
         not_compared,
+        incomplete,
         cursor: (!done).then(|| DiffCursor {
             alignment,
             a_fingerprint,
             b_fingerprint,
             position,
             common,
-            a: a.advance(a_consumed),
-            b: b.advance(b_consumed),
+            a: a_after,
+            b: b_after,
             a_calls,
             b_calls,
+            a_scan,
+            b_scan,
         }),
     }
 }
@@ -1107,13 +1261,16 @@ trait OplogReads {
         count: u64,
     ) -> anyhow::Result<(Vec<PageEntry>, Option<OplogCursor>)>;
 
-    /// The entry of the oplog of `operand` at `index` in full: `None` when the entry is below the
-    /// retained start of the oplog.
+    /// The read of the entry of the oplog of `operand` at `index`, whose scan for the component
+    /// revision of the entry continues from `resume` within `allowance`: `None` when the entry is
+    /// below the retained start of the oplog.
     async fn entry(
         &mut self,
         operand: &Incarnation<'_>,
         index: OplogIndex,
-    ) -> anyhow::Result<Option<PublicOplogEntry>>;
+        resume: Option<&OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
+    ) -> anyhow::Result<Option<PublicOplogEntryRead>>;
 }
 
 /// The oplog reads of a diff through the worker service.
@@ -1176,13 +1333,17 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
         &mut self,
         operand: &Incarnation<'_>,
         index: OplogIndex,
-    ) -> anyhow::Result<Option<PublicOplogEntry>> {
-        read_entry(
+        resume: Option<&OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
+    ) -> anyhow::Result<Option<PublicOplogEntryRead>> {
+        read_scanned_entry(
             self.0,
             &operand.environment_id,
             &operand.agent_id,
             index,
-            Some(&operand.fingerprint),
+            &operand.fingerprint,
+            resume,
+            allowance,
         )
         .await
     }
@@ -1312,27 +1473,42 @@ fn open(item: &DiffEntry) -> bool {
 /// Reads the items of `operand` that start on the oplog page at `position`. While a call among
 /// them is open, it reads one more oplog page after the page, or after where the look-ahead for
 /// the first item stopped, and folds the entries that end calls into the items.
+///
+/// It reads the entries that it needs by index within the scan budget of the page, from the
+/// point and with the anchors of `scan`: the start of an item at an index, the frames of a
+/// request body that wait at an index, and the owners of the items. When the budget ends, the
+/// operand stops: before its start, or before the first item whose owner the page did not find.
 async fn read_operand(
     reads: &mut impl OplogReads,
     operand: &Incarnation<'_>,
     alignment: DiffAlignment,
     position: OperandPosition,
+    scan: &OperandScan,
     count: u64,
 ) -> anyhow::Result<OperandPage> {
     let of_invocation = operand.invocation.is_some();
-    let seeking = |position: OperandPosition| OperandPage {
+    let mut entry_scan = EntryScan::new(scan.point);
+    // A page without items: the position goes on at `position`, and the anchors stay.
+    let without_items = |position: OperandPosition,
+                         end: Option<OplogIndex>,
+                         stopped: bool,
+                         point: Option<OplogRevisionScan>| OperandPage {
         items: Vec::new(),
         of_invocation,
         starts: Vec::new(),
         ready: 0,
         ended: false,
         after: position,
-        end: None,
+        end,
         scanned: None,
         progress: CallProgress::default(),
         resolved_from: None,
         resolved_progress: CallProgress::default(),
+        stopped,
+        point,
+        anchors: CarriedAnchors::Kept(scan.anchors.clone()),
     };
+    let seeking = |position: OperandPosition| without_items(position, None, false, scan.point);
     let (start, scanned, progress, end) = match position {
         OperandPosition::Seeking(search) => match seek(reads, operand, Some(search)).await? {
             OperandPosition::At {
@@ -1375,7 +1551,59 @@ async fn read_operand(
             progress: CallProgress::default(),
             resolved_from: None,
             resolved_progress: CallProgress::default(),
+            stopped: false,
+            point: scan.point,
+            anchors: CarriedAnchors::default(),
         });
+    }
+    let mut progress = progress;
+    let stop = |start: PageStart, progress: CallProgress, point: Option<OplogRevisionScan>| {
+        without_items(
+            OperandPosition::At {
+                start,
+                scanned: scanned.clone(),
+                progress,
+                end,
+            },
+            end,
+            true,
+            point,
+        )
+    };
+    let Some(start) = resolve_start(reads, operand, &mut entry_scan, &start).await? else {
+        return Ok(stop(start, progress, entry_scan.point));
+    };
+    // The frames of the body of the open call at `start` that the page reads again, each at a
+    // cursor, in the order of their indexes, so that the scan for them goes on from one to the
+    // next.
+    if scanned.is_some()
+        && let Some(body) = progress.body.as_mut()
+    {
+        let waiting = body
+            .unread()
+            .into_iter()
+            .filter_map(|at| match at {
+                PageStart::From(index) => Some(index),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let mut located = HashMap::new();
+        let mut spent = false;
+        for index in waiting {
+            match resolve_start(reads, operand, &mut entry_scan, &PageStart::From(index)).await? {
+                Some(at) => {
+                    located.insert(index, at);
+                }
+                None => {
+                    spent = true;
+                    break;
+                }
+            }
+        }
+        body.locate(&located);
+        if spent {
+            return Ok(stop(start, progress, entry_scan.point));
+        }
     }
     let before_start = start_index(&start).map_or(0, |index| index.as_u64().saturating_sub(1));
     let mut end = end;
@@ -1396,15 +1624,27 @@ async fn read_operand(
         .map_or(OplogIndex::from_u64(before_start), |(index, _, _)| *index);
     let ended = next.is_none() || end.is_some_and(|end| last >= end);
     end = end.or(next.is_none().then_some(last));
-    let mut entries = OperandEntries::new(alignment);
+    let mut entries = OperandEntries::new(alignment, &scan.anchors);
     for (index, attribution, entry) in &page {
         entries.add(*index, attribution, entry);
     }
-    let items = entries
+    let OperandItems {
+        items,
+        stop: owner_stop,
+        anchors,
+    } = entries
         .of(operand.invocation, async |index| {
-            reads.entry(operand, index).await
+            Ok(
+                match read_scanned(reads, operand, &mut entry_scan, index).await? {
+                    ScannedEntry::Spent => None,
+                    ScannedEntry::Expired => Some(AnchorLink::of(index, None)),
+                    ScannedEntry::Found(entry, _) => Some(AnchorLink::of(index, Some(&entry))),
+                },
+            )
         })
         .await?;
+    // An operand whose page stopped before an item has items after the page.
+    let ended = ended && owner_stop.is_none();
     let starts = items
         .iter()
         .map(|item| resume[&item.oplog_index].clone())
@@ -1493,8 +1733,9 @@ async fn read_operand(
         }
     }
     let after = OperandPosition::At {
-        start: match &next {
-            Some(next) if !ended => PageStart::Cursor(next.clone()),
+        start: match (owner_stop, &next) {
+            (Some(stop), _) => resume[&stop].clone(),
+            (None, Some(next)) if !ended => PageStart::Cursor(next.clone()),
             _ => PageStart::From(last.next()),
         },
         scanned: None,
@@ -1513,6 +1754,46 @@ async fn read_operand(
         progress: scanned_progress,
         resolved_from,
         resolved_progress,
+        stopped: owner_stop.is_some(),
+        point: entry_scan.point,
+        anchors,
+    })
+}
+
+/// Reads the entry of `operand` at `index` within the scan budget of the page.
+async fn read_scanned(
+    reads: &mut impl OplogReads,
+    operand: &Incarnation<'_>,
+    scan: &mut EntryScan,
+    index: OplogIndex,
+) -> anyhow::Result<ScannedEntry> {
+    scan.read(index, async |resume, allowance| {
+        reads.entry(operand, index, resume, allowance).await
+    })
+    .await
+}
+
+/// Where a page from `start` reads from. For a start at an index, it is a cursor with the
+/// component revision at the index, which the scan finds within the budget of the page, so that
+/// the worker does not scan the oplog before the index without a limit. `None` when the budget
+/// ended first. A start below the retained start stays, so that its page fails as expired.
+async fn resolve_start(
+    reads: &mut impl OplogReads,
+    operand: &Incarnation<'_>,
+    scan: &mut EntryScan,
+    start: &PageStart,
+) -> anyhow::Result<Option<PageStart>> {
+    let PageStart::From(index) = start else {
+        return Ok(Some(start.clone()));
+    };
+    Ok(match read_scanned(reads, operand, scan, *index).await? {
+        ScannedEntry::Found(_, revision) => Some(PageStart::Cursor(OplogCursor {
+            next_oplog_index: index.as_u64(),
+            current_component_revision: revision.into(),
+            query_hash: String::new(),
+        })),
+        ScannedEntry::Expired => Some(start.clone()),
+        ScannedEntry::Spent => None,
     })
 }
 
@@ -1581,9 +1862,18 @@ async fn diff_page(
                 .await?,
                 a_calls: CallNumbers::default(),
                 b_calls: CallNumbers::default(),
+                a_scan: OperandScan::default(),
+                b_scan: OperandScan::default(),
             }
         }
     };
+    // A page carries at most the anchor of each item of the oplog page of each operand.
+    if [&cursor.a_scan, &cursor.b_scan]
+        .iter()
+        .any(|scan| scan.anchors.len() as u64 > count)
+    {
+        bail!("Invalid diff cursor: it carries more anchors than a page of {count} entries has");
+    }
     let (a, b) = (
         Incarnation {
             operand: a,
@@ -1599,8 +1889,24 @@ async fn diff_page(
     if cursor.position.checked_add(count).is_none() {
         bail!("Invalid diff cursor: its position is too large for another page");
     }
-    let a_page = read_operand(reads, &a, alignment, cursor.a.clone(), count).await?;
-    let b_page = read_operand(reads, &b, alignment, cursor.b.clone(), count).await?;
+    let a_page = read_operand(
+        reads,
+        &a,
+        alignment,
+        cursor.a.clone(),
+        &cursor.a_scan,
+        count,
+    )
+    .await?;
+    let b_page = read_operand(
+        reads,
+        &b,
+        alignment,
+        cursor.b.clone(),
+        &cursor.b_scan,
+        count,
+    )
+    .await?;
     Ok(align(cursor, a_page, b_page))
 }
 

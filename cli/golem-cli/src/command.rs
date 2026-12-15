@@ -3869,7 +3869,7 @@ mod test {
         use crate::command::invocation::InvocationSubcommand;
         use crate::oplog_diff::DiffCursor;
         use std::str::FromStr;
-        let given = "entry.00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.5.4.f8.n.20.r.n.n.2:1,6:4.n";
+        let given = "entry.00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.5.4.f8.n.20.r.n.n.2:1,6:4.n.9-0.27=^21.n.n";
         let expected = DiffCursor::from_str(given).unwrap();
 
         let AgentSubcommand::Diff { cursor, .. } =
