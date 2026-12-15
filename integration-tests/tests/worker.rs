@@ -1951,18 +1951,6 @@ async fn rest_controls_record_the_requesting_user(
         })
     };
 
-    // The owner interrupts a call, and the admin resumes it.
-    let call = long_call(3_000);
-    owner
-        .wait_for_status(&agent_id, AgentStatus::Running, Duration::from_secs(30))
-        .await?;
-    owner.interrupt(&agent_id).await?;
-    let _ = call.await?;
-    as_admin.resume(&agent_id, false).await?;
-    owner
-        .wait_for_status(&agent_id, AgentStatus::Idle, Duration::from_secs(60))
-        .await?;
-
     // The admin simulates a crash during a call, and the owner cancels a call queued behind it.
     let call = long_call(3_000);
     owner
@@ -2017,7 +2005,6 @@ async fn rest_controls_record_the_requesting_user(
         .await?
         .into_iter()
         .filter_map(|entry| match entry.entry {
-            PublicOplogEntry::Interrupted(params) => params.requester.map(|r| ("interrupted", r)),
             PublicOplogEntry::Resumed(params) => params.requester.map(|r| ("resumed", r)),
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 params.requester.map(|r| ("cancel-pending-invocation", r))
@@ -2034,8 +2021,6 @@ async fn rest_controls_record_the_requesting_user(
     assert_eq!(
         records,
         vec![
-            ("interrupted", owner.account_id),
-            ("resumed", admin.account_id),
             ("cancel-pending-invocation", owner.account_id),
             ("simulated-crash", admin.account_id),
             ("resume-requested", admin.account_id),

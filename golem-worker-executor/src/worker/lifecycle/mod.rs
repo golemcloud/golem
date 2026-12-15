@@ -63,7 +63,7 @@ enum UpdateDecision {
     QueueAndRestart,
 }
 
-fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> InterruptDecision {
+fn interrupt_decision(status: &AgentStatus, simulates_crash: bool) -> InterruptDecision {
     match status {
         AgentStatus::Exited
         | AgentStatus::Idle
@@ -71,7 +71,7 @@ fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> Interr
         | AgentStatus::Interrupted
         | AgentStatus::Sandboxed => InterruptDecision::Ignore,
         AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying
-            if recover_immediately =>
+            if simulates_crash =>
         {
             InterruptDecision::Restart
         }
@@ -203,22 +203,42 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    /// Interrupts the agent, or with `recover_immediately` simulates its crash. An interrupt
-    /// without a `requester` is internal work, whose `Interrupted` names no requester. A simulated
-    /// crash always names its requester.
+    /// Interrupts the agent as Golem's own work. Its `Interrupted` records only its time.
     pub async fn interrupt<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
-        recover_immediately: bool,
         expected_fingerprint: Option<AgentFingerprint>,
-        requester: Option<Caller>,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
-        if recover_immediately && requester.is_none() {
-            return Err(WorkerExecutorError::invalid_request("caller is missing"));
-        }
+        Self::interrupt_or_crash(deps, owned_agent_id, expected_fingerprint, None).await
+    }
+
+    /// Simulates a crash of the agent, with `requester` as the requester of its
+    /// `SimulatedCrash`.
+    pub async fn request_simulated_crash<T>(
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
+    ) -> Result<(), WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Send + Sync + Clone + 'static,
+    {
+        Self::interrupt_or_crash(deps, owned_agent_id, expected_fingerprint, Some(requester)).await
+    }
+
+    /// Interrupts the agent, or simulates its crash when a `crash_requester` asks for one.
+    async fn interrupt_or_crash<T>(
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        crash_requester: Option<Caller>,
+    ) -> Result<(), WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Send + Sync + Clone + 'static,
+    {
         let worker = match Self::get_existing_suspended(deps, owned_agent_id).await {
             Ok(worker) => worker,
             Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
@@ -244,7 +264,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
-        let decision = interrupt_decision(&metadata.last_known_status.status, recover_immediately);
+        let decision = interrupt_decision(
+            &metadata.last_known_status.status,
+            crash_requester.is_some(),
+        );
         if decision == InterruptDecision::Ignore {
             match metadata.last_known_status.status {
                 AgentStatus::Exited => warn!("Attempted interrupting worker which already exited"),
@@ -274,21 +297,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             InterruptDecision::Restart => InterruptKind::Restart,
             InterruptDecision::Ignore => unreachable!(),
         };
-        if decision == InterruptDecision::Interrupt {
-            // The `Interrupted` that records this interrupt's stop reads its requester from the
-            // shell's retirement.
-            if let Some(requester) = requester {
-                worker.record_requested_retirement(interrupt_kind, requester);
+        match crash_requester {
+            Some(requester) if decision == InterruptDecision::Restart => {
+                if let Some(mut await_interruption) = worker.simulate_crash(requester).await? {
+                    await_interruption.recv().await.unwrap();
+                }
             }
-            worker
-                .interrupt_and_drain_projections(interrupt_kind)
-                .await?;
-        } else {
-            let Some(requester) = requester else {
-                return Err(WorkerExecutorError::invalid_request("caller is missing"));
-            };
-            if let Some(mut await_interruption) = worker.simulate_crash(requester).await? {
-                await_interruption.recv().await.unwrap();
+            _ => {
+                worker
+                    .interrupt_and_drain_projections(interrupt_kind)
+                    .await?;
             }
         }
         Ok(())

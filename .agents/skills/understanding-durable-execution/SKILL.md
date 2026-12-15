@@ -1358,10 +1358,11 @@ Loop stop never claims a terminal merely to discard it. Tests:
 `tests/scalability.rs::interrupt_during_oom_backoff_is_durable_before_restart` and
 `tests/resource_limits/mod.rs::concurrent_agent_limit_restarted_waiter_stops_without_permit`.
 
-`recover_immediately` selects `Restart` for Running, Suspended and Retrying workers. It never
-turns a simulated crash of a parked worker into a permanent interruption. If no invocation loop
-remains, the existing promise, scheduler or permit wakeup starts reconstruction; the queued
-restart does not fail the invocation waiter or append `Interrupted`.
+A simulated crash (the `SimulateCrash` request) selects `Restart` for Running, Suspended and
+Retrying workers. It never turns a simulated crash of a parked worker into a permanent
+interruption. If no invocation loop remains, the existing promise, scheduler or permit wakeup
+starts reconstruction; the queued restart does not fail the invocation waiter or append
+`Interrupted`.
 
 When a trap chooses `RetryDecision::Delayed`, the invocation loop snapshots the finite command
 prefix already queued before teardown. Duplicate `WorkAvailable` edges in that prefix collapse to

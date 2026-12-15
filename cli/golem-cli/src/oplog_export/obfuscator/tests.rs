@@ -4317,10 +4317,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Interrupted(InterruptedParams {
-            timestamp: ts(),
-            requester: Some(marker_user_caller()),
-        }),
+        PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
             timestamp: ts(),
@@ -5194,7 +5191,6 @@ fn update_requester_keeps_kinds_and_turns_pairs_into_tokens() {
 fn control_requester_keeps_kinds_and_turns_pairs_into_tokens() {
     let entries = every_entry_kind();
     for (entry_type, original_kind, immediate_kind) in [
-        ("Interrupted", "user", "agent"),
         ("Resumed", "account", "tool"),
         ("CancelPendingInvocation", "user", "agent"),
         ("SimulatedCrash", "user", "agent"),

@@ -158,44 +158,40 @@ impl WorkerApi {
         record.result(response)
     }
 
-    /// Interrupt an agent
+    /// Simulate a crash of an agent
     ///
-    /// Interrupts the execution of an agent.
-    /// The agent's status will be Interrupted unless the recover-immediately parameter was used, in which case it remains as it was.
-    /// An interrupted agent can be still used, and it is going to be automatically resumed the first time it is used.
-    /// For example in case of a new invocation, the previously interrupted invocation is continued before the new one gets processed.
+    /// Records a simulated crash in the agent's oplog and restarts the agent from its oplog, as
+    /// after a real crash. The status of a durable agent does not change: a running invocation
+    /// continues after the restart. An ephemeral agent cannot restart in process, so a simulated
+    /// crash fails the invocation that it runs. A simulated crash of an agent that is not running,
+    /// suspended or retrying changes nothing.
     #[oai(
-        path = "/:environment_id/agents/:agent_id/interrupt",
+        path = "/:environment_id/agents/:agent_id/simulate-crash",
         method = "post",
-        operation_id = "interrupt_worker"
+        operation_id = "simulate_crash"
     )]
-    async fn interrupt_worker(
+    async fn simulate_crash(
         &self,
         environment_id: Path<EnvironmentId>,
         agent_id: Path<AgentId>,
-        /// if true will simulate an agent recovery. Defaults to false.
-        #[oai(name = "recovery-immediately")]
-        recover_immediately: Query<Option<bool>>,
         #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
         token: GolemSecurityScheme,
-    ) -> Result<Json<InterruptResponse>> {
+    ) -> Result<Json<SimulateCrashResponse>> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
-        let record =
-            recorded_http_api_request!("interrupt_worker", agent_id = agent_id.to_string());
+        let record = recorded_http_api_request!("simulate_crash", agent_id = agent_id.to_string());
 
         let response = async {
             self.worker_service
-                .interrupt(
+                .simulate_crash(
                     &agent_id,
-                    recover_immediately.0.unwrap_or(false),
                     expected_fingerprint.0,
                     auth,
                     Surface::Rest,
                     RequestOrigin::EntryPoint,
                 )
                 .await?;
-            Ok(Json(InterruptResponse {}))
+            Ok(Json(SimulateCrashResponse {}))
         }
         .instrument(record.span.clone())
         .await;
@@ -215,7 +211,7 @@ impl WorkerApi {
     ///     - `Running` if the agent is currently executing
     ///     - `Idle` if the agent is waiting for an invocation
     ///     - `Suspended` if the agent was running but is now waiting to be resumed by an event (such as end of a sleep, a promise, etc)
-    ///     - `Interrupted` if the agent was interrupted by the user
+    ///     - `Interrupted` if Golem interrupted the agent, for example to clean up an unfinished HTTP request
     ///     - `Retrying` if the agent failed, and an automatic retry was scheduled for it
     ///     - `Failed` if the agent failed and there are no more retries scheduled for it
     ///     - `Exited` if the agent explicitly exited using the exit WASI function

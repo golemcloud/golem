@@ -344,13 +344,6 @@ pub const AGENT_UPDATE: &str = "Examples:
   # Do not wake suspended agents; update applies on next wake-up
   golem-cli agent update 'Counter(\"my-counter\")' --disable-wakeup";
 
-pub const AGENT_INTERRUPT: &str = "Examples:
-  # Interrupt a running agent
-  golem-cli agent interrupt 'CounterAgent(\"my-counter\")'
-
-  # Address an agent in a non-default environment
-  golem-cli agent interrupt 'staging/CounterAgent(\"my-counter\")'";
-
 pub const AGENT_RESUME: &str = "Examples:
   # Resume an interrupted agent
   golem-cli agent resume 'CounterAgent(\"my-counter\")'
@@ -359,7 +352,7 @@ pub const AGENT_RESUME: &str = "Examples:
   golem-cli agent resume 'staging/CounterAgent(\"my-counter\")'";
 
 pub const AGENT_SIMULATE_CRASH: &str = "Examples:
-  # Simulate a crash on an agent (it recovers automatically)
+  # Simulate a crash on an agent (a durable agent recovers automatically)
   golem-cli agent simulate-crash 'CounterAgent(\"my-counter\")'
 
   # Skip the interactive confirmation, for example in a script

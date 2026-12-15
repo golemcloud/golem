@@ -41,8 +41,8 @@ use crate::log::{
     log_failed_to, log_warn, log_warn_action, logln, message_for_output, try_print_bytes,
 };
 use crate::model::agent::action_result::{
-    AgentDeleteView, AgentFileContentsResult, AgentFileSource, AgentInterruptResult,
-    AgentProcessorToggleResult, AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
+    AgentDeleteView, AgentFileContentsResult, AgentFileSource, AgentProcessorToggleResult,
+    AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
 };
 use crate::model::agent::files::{AgentFilesView, FileNodeView};
 use crate::model::agent::oplog::{AgentOplogEntryView, AgentOplogPageView};
@@ -264,7 +264,6 @@ impl AgentCommandHandler {
                         self.cmd_log(agent_id).await
                     }
                 }
-                AgentSubcommand::Interrupt { agent_id } => self.cmd_interrupt(agent_id).await,
                 AgentSubcommand::Update {
                     agent_id,
                     mode,
@@ -958,8 +957,17 @@ impl AgentCommandHandler {
             format!("for agent {}", format_agent_id_match(&agent_id_match)),
         );
 
-        self.interrupt_agent(&agent_id_match, &agent_id, true)
-            .await?;
+        self.ctx
+            .golem_clients()
+            .await?
+            .worker
+            .simulate_crash(
+                &agent_id_match.environment.environment_id.0,
+                &agent_id.0,
+                None,
+            )
+            .await
+            .map_service_error()?;
 
         log_action(
             "Simulated crash",
@@ -2113,47 +2121,6 @@ impl AgentCommandHandler {
         )
         .await?;
         Ok(AgentsMetadataResponseView { agents, cursor })
-    }
-
-    async fn cmd_interrupt(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
-        self.ctx.silence_app_context_init().await;
-        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
-        let (component, agent_id) = self.component_by_agent_id_match(&agent_id_match).await?;
-
-        if component
-            .metadata
-            .agent_types
-            .iter()
-            .map(|agent_type| &agent_type.declaration)
-            .find(|agent_type| agent_type.type_name == agent_id_match.agent_type_name)
-            .is_some_and(|agent_type| agent_type.mode == AgentMode::Ephemeral)
-            && !self
-                .ctx
-                .interactive_handler()
-                .confirm_interrupt_ephemeral_agent()?
-        {
-            bail!(NonSuccessfulExit);
-        }
-
-        log_action(
-            "Interrupting",
-            format!("agent {}", format_agent_id_match(&agent_id_match)),
-        );
-
-        self.interrupt_agent(&agent_id_match, &agent_id, false)
-            .await?;
-
-        log_action(
-            "Interrupted",
-            format!("agent {}", format_agent_id_match(&agent_id_match)),
-        );
-
-        self.ctx.log_handler().log_output(AgentInterruptResult {
-            interrupted: true,
-            agent_id,
-        })?;
-
-        Ok(())
     }
 
     async fn cmd_resume(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
@@ -3635,29 +3602,6 @@ impl AgentCommandHandler {
         error.context(format!(
             "The previous invocation failed and the agent cannot accept new invocations.\n\nTo discard the failed invocation and restore the preceding agent state, run:\n\n  {command}\n\nThis permanently removes the failed invocation and any later recorded agent state.\nExternal side effects already performed by that invocation may not be undone.\n\nThe error of the server"
         ))
-    }
-
-    async fn interrupt_agent(
-        &self,
-        agent_id_match: &AgentIdMatch,
-        agent_id: &AgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
-        let clients = self.ctx.golem_clients().await?;
-
-        clients
-            .worker
-            .interrupt_worker(
-                &agent_id_match.environment.environment_id.0,
-                &agent_id.0,
-                Some(recover_immediately),
-                None,
-            )
-            .await
-            .map(|_| ())
-            .map_service_error()?;
-
-        Ok(())
     }
 
     async fn match_agent_id_in_environment(

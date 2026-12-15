@@ -1972,7 +1972,7 @@ mod tests {
             ),
             agent_target(
                 owner.clone(),
-                AgentVerb::Interrupt,
+                AgentVerb::SimulateCrash,
                 AgentResourcePattern::Empty,
             ),
             agent_target(
@@ -2010,7 +2010,7 @@ mod tests {
         let expected = [
             (AgentVerb::View, AgentResourcePattern::Empty),
             (AgentVerb::Delete, AgentResourcePattern::Empty),
-            (AgentVerb::Interrupt, AgentResourcePattern::Empty),
+            (AgentVerb::SimulateCrash, AgentResourcePattern::Empty),
             (AgentVerb::Resume, AgentResourcePattern::Empty),
             (
                 AgentVerb::CancelInvocation,

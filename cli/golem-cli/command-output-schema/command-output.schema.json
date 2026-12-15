@@ -88,9 +88,6 @@
       "$ref": "#/definitions/agent.get"
     },
     {
-      "$ref": "#/definitions/agent.interrupt"
-    },
-    {
       "$ref": "#/definitions/agent.invoke"
     },
     {
@@ -2118,30 +2115,6 @@
         },
         "precise": {
           "type": "boolean"
-        }
-      },
-      "additionalProperties": false
-    },
-    "agent.interrupt": {
-      "type": "object",
-      "description": "Single structured output document emitted by `golem agent interrupt`.",
-      "x-golem-output-mode": "single",
-      "x-golem-command": "agent interrupt",
-      "required": [
-        "$type",
-        "interrupted",
-        "agentId"
-      ],
-      "properties": {
-        "$type": {
-          "const": "agent.interrupt"
-        },
-        "interrupted": {
-          "type": "boolean"
-        },
-        "agentId": {
-          "type": "string",
-          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -8743,12 +8716,7 @@
     },
     "PublicOplogEntrySuspend": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Suspend" } } }] },
     "PublicOplogEntryRecoverySucceeded": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "RecoverySucceeded" } } }] },
-    "PublicOplogEntryInterrupted": {
-      "type": "object",
-      "required": ["type", "timestamp", "requester"],
-      "properties": { "type": { "const": "Interrupted" }, "timestamp": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] } },
-      "additionalProperties": false
-    },
+    "PublicOplogEntryInterrupted": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Interrupted" } } }] },
     "PublicOplogEntryExited": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Exited" } } }] },
     "PublicOplogEntryRestart": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Restart" } } }] },
     "PublicOplogEntryResumed": {
@@ -13073,10 +13041,6 @@
     {
       "type": "agent.get",
       "rustType": "AgentGetView"
-    },
-    {
-      "type": "agent.interrupt",
-      "rustType": "AgentInterruptResult"
     },
     {
       "type": "agent.invoke",
