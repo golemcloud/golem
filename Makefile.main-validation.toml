@@ -561,6 +561,11 @@ failed = calc ${failed} + ${code}
 if not eq ${CI} true
     assert_eq ${failed} 0 "Schema and release tooling validation failed"
 end
+code = exec --get-exit-code cargo test --locked -p golem-schema --no-default-features --lib -- schema_type_corpus_preserves_json_and_structural_values --report-time
+failed = calc ${failed} + ${code}
+if not eq ${CI} true
+    assert_eq ${failed} 0 "Schema and release tooling validation failed"
+end
 code = exec --get-exit-code cargo test -p golem-schema --no-default-features --features guest --test owned_typed_wit -- --nocapture --report-time
 failed = calc ${failed} + ${code}
 if not eq ${CI} true

@@ -4,6 +4,8 @@ import { execFileSync } from 'node:child_process';
 // host on behalf of the executor and would hide which service pulled it in.
 for (const consumer of [
   'golem-common',
+  'golem-package',
+  'golem-native-tool',
   'golem-service-base',
   'golem-worker-service',
   'golem-shard-manager',
