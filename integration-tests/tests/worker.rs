@@ -21,7 +21,7 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures_concurrency::future::Join;
 use golem_api_grpc::proto::golem::worker::{LogEvent, log_event};
-use golem_client::api::{AgentClient, AgentError, RegistryServiceClient};
+use golem_client::api::{AgentClient, AgentError, RegistryServiceClient, WorkerError};
 use golem_client::model::WorkersMetadataRequest;
 use golem_common::base_model::api::error_code;
 use golem_common::model::account::{AccountId, AccountRevision, AccountSetPlan};
@@ -2815,10 +2815,29 @@ async fn worker_read_files(
     let result2 = user.get_file_contents(&agent_id, "/bar/baz.txt").await?;
     let result2 = std::str::from_utf8(&result2).unwrap();
 
+    // A segment whose escape names no UTF-8 name is refused before the normalization of `..`
+    // removes it, so the read does not give `/foo.txt` and the listing does not list `/`.
+    let refused = [
+        user.get_file_contents(&agent_id, "\\xff/../foo.txt")
+            .await
+            .expect_err("the read must refuse the path"),
+        user.get_file_system_node(&agent_id, "\\xff/..")
+            .await
+            .expect_err("the listing must refuse the path"),
+    ];
+
     user.check_oplog_is_queryable(&agent_id).await?;
 
     assert_eq!(result1, "foo\n");
     assert_eq!(result2, "hello world");
+    for error in refused {
+        match error.downcast_ref::<golem_client::Error<WorkerError>>() {
+            Some(golem_client::Error::Item(WorkerError::Error400(body))) => {
+                assert_eq!(body.code, error_code::VALIDATION_ERROR)
+            }
+            _ => panic!("expected HTTP 400 validation error, got {error:?}"),
+        }
+    }
 
     Ok(())
 }
