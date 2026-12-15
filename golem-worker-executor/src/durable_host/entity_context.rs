@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::workerctx::EntityCallIdentity;
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
@@ -27,15 +28,16 @@ impl PrimaryInvocationBody {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    /// Installs the entity invocation that this Store runs, with the caller of its call, or
-    /// removes the invocation with its caller. The caller enters with its invocation, before the
-    /// Store starts the component, so that code which runs while the component starts reads it
-    /// too, and it leaves with the invocation, so that the code of the call never runs without it.
+    /// Installs the entity invocation that this Store runs, with the identity of its call, or
+    /// removes the invocation with that identity. The caller and the tool that a middleware layer
+    /// wraps enter with the invocation, before the Store starts the component, so that code which
+    /// runs while the component starts reads the caller and calls out as the wrapped tool too. Both
+    /// leave with the invocation, so that the code of the call never runs without them.
     pub fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<(EntityInvocationScope, Caller)>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError> {
-        let (scope, caller) = scope.unzip();
+        let (scope, identity) = scope.unzip();
         match (&self.runtime, &self.entity_invocation_scope, &scope) {
             (OwnerRuntime::Agent, _, Some(_)) => Err(WorkerExecutorError::runtime(
                 "Cannot install an entity invocation scope in the primary Store",
@@ -109,8 +111,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 self.state.authority_mut().invalidate();
                 self.rederive_agent_effective_surface_from_wallet();
                 self.entity_invocation_scope = scope;
-                if let Some(caller) = caller {
+                if let Some(EntityCallIdentity {
+                    caller,
+                    middleware_wrapped_tool,
+                }) = identity
+                {
                     self.set_invocation_caller(Some(caller));
+                    self.state
+                        .loop_invocation_state_mut()
+                        .middleware_wrapped_tool = middleware_wrapped_tool.map(Box::new);
                 }
                 Ok(())
             }
@@ -178,17 +187,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             state.caller = None;
             state.middleware_wrapped_tool = None;
         }
-    }
-
-    /// Installs the tool that the running middleware layer wraps, whose identity the layer's own
-    /// calls carry.
-    pub(crate) fn set_middleware_wrapped_tool(
-        &mut self,
-        binding: Option<golem_common::model::tool::CompiledToolBinding>,
-    ) {
-        self.state
-            .loop_invocation_state_mut()
-            .middleware_wrapped_tool = binding.map(Box::new);
     }
 
     /// Installs the ID of the invocation the loop runs, or removes it when `running` is false.

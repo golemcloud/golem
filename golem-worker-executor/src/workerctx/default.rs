@@ -49,9 +49,10 @@ use crate::services::worker_proxy::WorkerProxy;
 use crate::services::{HasAll, NoAdditionalDeps, worker_enumeration};
 use crate::worker::{InvocationFailureDecision, Worker};
 use crate::workerctx::{
-    CallCountManagement, EntityInvocationManagement, ExternalOperations, FuelManagement,
-    InvocationContextManagement, InvocationHooks, InvocationManagement, PreparedInstance,
-    ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
+    CallCountManagement, EntityCallIdentity, EntityInvocationManagement, ExternalOperations,
+    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    PreparedInstance, ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx,
+    WorkerFilesystemContext,
 };
 use anyhow::Error;
 use async_trait::async_trait;
@@ -62,7 +63,6 @@ use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::AccountUsagePeriod;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
-use golem_common::model::caller::Caller;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
@@ -1236,7 +1236,7 @@ impl WorkerCtx for Context {
 impl EntityInvocationManagement for Context {
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<(EntityInvocationScope, Caller)>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx.set_entity_invocation_scope(scope)
     }

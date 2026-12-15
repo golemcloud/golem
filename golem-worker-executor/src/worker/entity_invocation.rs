@@ -399,7 +399,10 @@ where
                 match self
                     .host
                     .instantiate_entity_with_scope(
-                        Some((&scope, EntityInvocationBody::<Ctx, R>::caller(&self.body))),
+                        Some((
+                            &scope,
+                            EntityInvocationBody::<Ctx, R>::call_identity(&self.body),
+                        )),
                         filesystem,
                     )
                     .await

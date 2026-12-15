@@ -17,8 +17,8 @@
 //! appears as a caller.
 
 use super::support::{
-    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, StreamEvidence, extracted_metadata, merge_deployment,
-    set_filesystem_access,
+    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, StreamEvidence, extracted_metadata,
+    merge_deployment, set_filesystem_access,
 };
 use super::*;
 use async_trait::async_trait;
@@ -68,6 +68,7 @@ async fn deploy_streaming_and_bash(
     provider_component: &ComponentDto,
     streaming: &PrecompiledComponent,
     bash: &PrecompiledComponent,
+    middleware: Option<(&RustMiddleware, &[&str])>,
 ) -> anyhow::Result<()> {
     let mut deployment: Option<ToolDeploymentState> = None;
     // The streaming tools run in the provider component that the tests read: a second stored
@@ -106,6 +107,9 @@ async fn deploy_streaming_and_bash(
     }
     let mut deployment = deployment.unwrap();
     set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    if let Some((middleware, names)) = middleware {
+        middleware.install(&mut deployment, "streaming", names);
+    }
     environment.set_tool_deployment(
         context.default_environment_id,
         caller_component.id,
@@ -150,6 +154,49 @@ impl ChainHarness {
         bash: &PrecompiledComponent,
         overrides: TestExecutorOverrides,
     ) -> anyhow::Result<Self> {
+        Self::start_inner(
+            last_unique_id,
+            deps,
+            streaming,
+            caller,
+            bash,
+            overrides,
+            &[],
+        )
+        .await
+    }
+
+    /// As [`ChainHarness::start`], with a chain of the Rust middlewares `middlewares`, outermost
+    /// first, around the `streaming` tool.
+    async fn start_with_middleware(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        streaming: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        bash: &PrecompiledComponent,
+        middlewares: &[&str],
+    ) -> anyhow::Result<Self> {
+        Self::start_inner(
+            last_unique_id,
+            deps,
+            streaming,
+            caller,
+            bash,
+            TestExecutorOverrides::default(),
+            middlewares,
+        )
+        .await
+    }
+
+    async fn start_inner(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        streaming: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        bash: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+        middlewares: &[&str],
+    ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let environment = Arc::new(TestEnvironmentStateService::default());
         let executor = start_with_overrides(
@@ -172,6 +219,19 @@ impl ChainHarness {
             .component_dep(&context.default_environment_id, streaming)
             .store()
             .await?;
+        let middleware = if middlewares.is_empty() {
+            None
+        } else {
+            Some(
+                RustMiddleware::store(
+                    &executor,
+                    &context.default_environment_id,
+                    deps,
+                    "golem-it:tool-streaming-rust-middleware",
+                )
+                .await?,
+            )
+        };
         deploy_streaming_and_bash(
             &executor,
             deps,
@@ -181,6 +241,9 @@ impl ChainHarness {
             &provider_component,
             streaming,
             bash,
+            middleware
+                .as_ref()
+                .map(|middleware| (middleware, middlewares)),
         )
         .await?;
         Ok(Self {
@@ -545,6 +608,51 @@ async fn a_tools_start_up_code_reads_the_tool_calls_caller(
     let a_principal = harness.agent_principal(&a).await?;
     let tool_caller = callers::caller_text(&with_immediate(&user, a_principal));
     assert_eq!(view, format!("{tool_caller}\n{tool_caller}"));
+    Ok(())
+}
+
+/// A middleware's start-up code runs while the middleware's Store starts the component, under the
+/// tool call's invocation. Its calls carry the same identity as the calls of the middleware's body:
+/// the user as the original caller and the wrapped tool as the immediate caller. Each of the two
+/// calls creates a report agent, which records the caller of its creation. The middleware is built
+/// with Rust 1.100 or newer, which runs its constructors while the component starts.
+#[test]
+#[timeout("3m")]
+async fn a_middlewares_start_up_code_calls_out_as_the_wrapped_tool(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The Rust middleware component calls out only in the Stores of this agent.
+    const AGENT: &str = "middleware-outgoing-identity";
+    let harness = ChainHarness::start_with_middleware(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        &["outgoing-identity-probe"],
+    )
+    .await?;
+    let user = callers::account(AccountId::new());
+
+    harness.run_mode(AGENT, &user, "caller").await?;
+
+    let expected = with_immediate(&user, harness.streaming_tool());
+    for report in [format!("{AGENT}-start-up"), format!("{AGENT}-body")] {
+        let recorded = harness
+            .executor
+            .recorded_callers(&harness.report_agent(&report).agent_id)
+            .await;
+        let created = recorded
+            .iter()
+            .find(|(operation, _)| operation == "create")
+            .map(|(_, caller)| caller);
+        assert_eq!(created, Some(&expected), "{report}: {recorded:?}");
+    }
     Ok(())
 }
 

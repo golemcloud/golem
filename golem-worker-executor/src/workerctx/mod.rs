@@ -60,6 +60,7 @@ use golem_common::model::oplog::{
     AgentError, HostResponseEntityInvocation, OplogEntry, SnapshotAssistedUpdateDetails,
 };
 use golem_common::model::regions::OplogRegion;
+use golem_common::model::tool::CompiledToolBinding;
 use golem_common::model::{
     AgentId, AgentInvocationOutput, AgentStatusRecord, InvocationId, OplogIndex, OwnedAgentId,
 };
@@ -382,13 +383,34 @@ pub trait WorkerCtx:
     fn max_disk_space(&self) -> u64;
 }
 
+/// The identity of a call into an entity Store: the caller of the call, and the tool that the
+/// entity wraps when it is a middleware layer. The Store installs both with the invocation, before
+/// it starts the component, and removes both with it.
+#[derive(Clone, Debug)]
+pub struct EntityCallIdentity {
+    /// The caller that the code of the invocation reads.
+    pub caller: Caller,
+    /// The tool that a middleware layer wraps. The layer's own calls carry its identity.
+    pub middleware_wrapped_tool: Option<CompiledToolBinding>,
+}
+
+impl EntityCallIdentity {
+    /// The identity of a call into an entity that is not a middleware layer.
+    pub fn new(caller: Caller) -> Self {
+        Self {
+            caller,
+            middleware_wrapped_tool: None,
+        }
+    }
+}
+
 /// Installs the per-call identity used while a transient entity Store executes.
 pub trait EntityInvocationManagement {
-    /// Installs the entity invocation that the Store runs, with the caller of its call, before
-    /// the Store starts the component; or removes the invocation.
+    /// Installs the entity invocation that the Store runs, with the identity of its call, before
+    /// the Store starts the component; or removes the invocation with that identity.
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<(EntityInvocationScope, Caller)>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError>;
 
     fn entity_invocation_scope(&self) -> Option<&EntityInvocationScope>;

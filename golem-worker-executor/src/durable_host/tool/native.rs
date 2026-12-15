@@ -36,6 +36,7 @@ use crate::durable_host::stream_transport::{
     FrontendInterrupt, SourceLifecycle, accounted_relay_stream_pair,
 };
 use crate::worker::suspension::RuntimeSource;
+use crate::workerctx::EntityCallIdentity;
 use golem_schema::schema::SchemaValue;
 
 /// Runs an accepted external tool invocation against the actual primary context. The caller
@@ -263,7 +264,10 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
     if let Err(error) = registration
         .attach_linear_memory(ctx.durable_ctx().linear_memory_tracker())
         .and_then(|_| {
-            ctx.set_entity_invocation_scope(Some((scope.clone(), invocation.caller.clone())))
+            ctx.set_entity_invocation_scope(Some((
+                scope.clone(),
+                EntityCallIdentity::new(invocation.caller.clone()),
+            )))
         })
         .and_then(|_| {
             ctx.durable_ctx_mut()
