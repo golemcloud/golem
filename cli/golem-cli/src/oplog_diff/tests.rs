@@ -139,6 +139,14 @@ fn delivered(index: u64, start: u64) -> (OplogIndex, PublicOplogEntry) {
     (at(index), entry)
 }
 
+fn discarded(index: u64, start: u64) -> (OplogIndex, PublicOplogEntry) {
+    let entry = PublicOplogEntry::CompletionDiscarded(CompletionDiscardedParams {
+        timestamp: Timestamp::from(index * 1000),
+        start_index: at(start),
+    });
+    (at(index), entry)
+}
+
 fn cancelled(index: u64, start: u64, partial: &str) -> (OplogIndex, PublicOplogEntry) {
     let entry = PublicOplogEntry::Cancelled(CancelledParams {
         timestamp: Timestamp::from(index * 1000),
@@ -970,6 +978,35 @@ fn a_cursor_reads_back_as_itself() {
     ] {
         assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
     }
+    // Each part of a body and of a call number must read as what it is.
+    let body = |body: &str| format!("call.0.0.r.c6-0-~{body}.n.r.n.n.n.n");
+    let digest = state;
+    for valid in [
+        body(&format!("0-{state}-n-n-n-n")),
+        body(&format!("1-{state}-0@3-{digest}-f{digest}-n")),
+        body(&format!("1-{state}-0@3r2-n-e-n")),
+    ] {
+        assert!(DiffCursor::from_str(&valid).is_ok(), "{valid}");
+    }
+    for invalid in [
+        "call.0.0.cBAD.n.n.r.n.n.n.n".to_string(),
+        "entry.5.5.r.n.n.r.n.n.x:1.n".to_string(),
+        "entry.5.5.r.n.n.r.n.n.2:x.n".to_string(),
+        body(&format!("x-{state}-n-n-n-n")),
+        body("0-zz-n-n-n-n"),
+        body("0-00-n-n-n-n"),
+        body(&format!("0-{state}-n-zz-n-n")),
+        body(&format!("0-{state}-n-00-n-n")),
+        body(&format!("0-{state}-n-n-{digest}-n")),
+        body(&format!("0-{state}-n-n-fzz-n")),
+        body(&format!("0-{state}-n-n-f00-n")),
+        body(&format!("1-{state}-oops-n-n-n")),
+        body(&format!("1-{state}-0@x-n-n-n")),
+        body(&format!("1-{state}-0@3rx-n-n-n")),
+        body(&format!("1-{state}-x@3-n-n-n")),
+    ] {
+        assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
+    }
     for invalid in [
         "",
         "1.1.r.n.n.r.n.n.n.n",
@@ -1567,15 +1604,15 @@ async fn aligned_by_entry_an_entry_of_a_call_past_the_last_64_is_not_compared() 
     assert_eq!((pairs, not_compared), (vec![], vec![]));
     assert_eq!(common, run(63, false).len() as u64);
 
-    // 100 other calls that are delivered leave, so X stays.
-    let delivered_run = |logged: bool| {
+    // 100 other calls whose completions are delivered or discarded leave, so X stays.
+    let delivered_run = |logged: bool, marker: fn(u64, u64) -> (OplogIndex, PublicOplogEntry)| {
         let mut run = vec![started(1, 0xa, "input"), start(2, send, "x", Some(1))];
         let mut index = 3;
         for call in 0..100u64 {
             run.extend([
                 start(index, send, &format!("{call}"), Some(1)),
                 end(index + 1, index, "200"),
-                delivered(index + 2, index),
+                marker(index + 2, index),
             ]);
             index += 3;
         }
@@ -1586,10 +1623,12 @@ async fn aligned_by_entry_an_entry_of_a_call_past_the_last_64_is_not_compared() 
         run.push(end(index, 2, "x"));
         run
     };
-    let (common, pairs, not_compared) =
-        invocation_diff(&delivered_run(false), &delivered_run(true)).await;
-    assert_eq!((pairs, not_compared), (vec![], vec![]));
-    assert_eq!(common, delivered_run(false).len() as u64);
+    for marker in [delivered, discarded] {
+        let (common, pairs, not_compared) =
+            invocation_diff(&delivered_run(false, marker), &delivered_run(true, marker)).await;
+        assert_eq!((pairs, not_compared), (vec![], vec![]));
+        assert_eq!(common, delivered_run(false, marker).len() as u64);
+    }
 
     // A 64th other call pushes X out.
     let (a, b) = (run(64, false), run(64, true));
@@ -2098,10 +2137,13 @@ async fn a_request_body_whose_frames_do_not_fit_is_not_compared() {
         ]
     };
     let mut many = vec![start(1, send, "POST", None)];
-    for offset in 1..=17 {
-        many.push(body_frame(offset + 1, 1, data(offset, "x")));
+    // Full blocks, so that only the held frames, and no frames after the last full block, are
+    // more than 16.
+    let block = "x".repeat(64);
+    for frame in 1..=17 {
+        many.push(body_frame(frame + 1, 1, data(frame * 64, &block)));
     }
-    many.extend([body_frame(19, 1, data(0, "y")), body_frame(20, 1, end())]);
+    many.extend([body_frame(19, 1, data(0, &block)), body_frame(20, 1, end())]);
     many.push(send_end(21, 1, true));
 
     let fits = body_against_get(held(body_frame(3, 1, data(3, "def"))), Some(&cursor)).await;
@@ -2267,6 +2309,81 @@ async fn an_open_send_without_frames_is_not_compared() {
         not_compared_at_every_size(DiffAlignment::Entry, &open, &open).await,
         vec![]
     );
+    // Another open call has no request body.
+    let clock = vec![start(1, "clock::now", "", None)];
+    assert_eq!(
+        not_compared_at_every_size(DiffAlignment::Call, &clock, &clock).await,
+        vec![]
+    );
+    assert_eq!(shown_body(clock).await, serde_json::Value::Null);
+}
+
+/// A page that reads again the frames that a cursor names for the bytes after the last full
+/// block of SHA-256 puts the bytes back only when the frames hold them all, one after the
+/// other. A gap between the frames, frames shorter than the body, or an entry that is not a
+/// frame of the body there makes the body not compared, and the diff goes on.
+#[test]
+async fn a_request_body_whose_named_frames_do_not_hold_its_last_bytes_is_not_compared() {
+    let send = "http::client::send";
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    let state = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19";
+    let cursor = |length: u64, tail: &str, scanned: u64| {
+        format!("call.0.0.r.c{scanned}-0-~{length}-{state}-{tail}-n-n-n.n.r.n.n.n.n")
+    };
+    let run = |entries: Vec<(OplogIndex, PublicOplogEntry)>| {
+        let mut run = vec![start(1, send, "POST", None)];
+        run.extend(entries);
+        let next = run.len() as u64 + 1;
+        run.extend([body_frame(next, 1, end()), send_end(next + 1, 1, true)]);
+        run
+    };
+
+    let whole = body_against_get(
+        run(vec![body_frame(2, 1, data(0, "abcdef"))]),
+        Some(&cursor(6, "0@2", 3)),
+    )
+    .await;
+    let abcdef = sha2::Sha256::digest(b"abcdef")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        (&whole["compared"], &whole["length"], &whole["sha256"]),
+        (&true.into(), &6.into(), &abcdef.as_str().into()),
+        "{whole}"
+    );
+    for (name, body) in [
+        (
+            "a gap between the frames",
+            body_against_get(
+                run(vec![
+                    body_frame(2, 1, data(0, "abc")),
+                    body_frame(3, 1, data(5, "x")),
+                    body_frame(4, 1, data(3, "def")),
+                ]),
+                Some(&cursor(6, "0@2,5@3,3@4", 5)),
+            )
+            .await,
+        ),
+        (
+            "frames shorter than the body",
+            body_against_get(
+                run(vec![body_frame(2, 1, data(0, "abc"))]),
+                Some(&cursor(6, "0@2", 3)),
+            )
+            .await,
+        ),
+        (
+            "no frame of the body",
+            body_against_get(
+                run(vec![(at(2), item(0xb, "other"))]),
+                Some(&cursor(3, "0@2", 3)),
+            )
+            .await,
+        ),
+    ] {
+        assert_eq!(body, serde_json::json!({ "compared": false }), "{name}");
+    }
 }
 
 /// SHA-256 hashes at most `u64::MAX / 8` bytes. A cursor whose body is longer is refused, and a
@@ -2595,7 +2712,7 @@ async fn a_cursor_whose_position_would_overflow_is_invalid() {
     }
 }
 
-/// A cursor can hold bytes of a request body, so an error about an invalid cursor does not
+/// A cursor is long and names where the frames of a request body lie, so an error about an invalid cursor does not
 /// repeat it: neither the parser nor a page whose position would overflow.
 #[test]
 async fn an_error_about_a_cursor_does_not_repeat_it() {
