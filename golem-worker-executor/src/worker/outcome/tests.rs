@@ -1463,28 +1463,39 @@ async fn a_resume_whose_record_does_not_commit_does_not_supersede_a_suspension()
     resident.stop().await;
 }
 
-/// A management resume that is cancelled while it waits for the instance lock writes nothing and
-/// does not supersede a suspension requested before it.
+/// A management resume whose request the client drops while the start waits for the instance
+/// lock still finishes, because the start runs in its own task (`start_for_resume`). Once the
+/// lock is free, it commits the `ResumeRequested` with its requester, supersedes a suspension
+/// requested before it and wakes the running loop.
 #[test]
 #[test_r::timeout("60s")]
-async fn a_resume_cancelled_while_it_waits_for_the_instance_lock_does_not_supersede_a_suspension() {
+async fn a_resume_dropped_while_it_waits_for_the_instance_lock_still_takes_effect() {
     let resident = ResidentWorker::start().await;
     let worker = &resident.worker;
-    let _commands = resident.install_running().await;
+    let mut commands = resident.install_running().await;
+    let requester = crate::test_callers::sample_caller();
     let tail = resident.oplog.current_oplog_index().await;
     let suspended_at = suspension_requested_now();
     let lifecycle = worker.instance.lock().await;
-    let mut resume = Box::pin(Worker::start_if_needed_by(
-        worker.clone(),
-        0,
-        None,
-        Some(crate::test_callers::sample_caller()),
-    ));
+    let mut resume = Box::pin(worker.clone().start_for_resume(requester.clone()));
     assert!(futures::poll!(resume.as_mut()).is_pending());
     drop(resume);
-    drop(lifecycle);
     assert_eq!(resident.oplog.current_oplog_index().await, tail);
     assert!(!worker.resumed_since(suspended_at).await);
+    drop(lifecycle);
+
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(10), commands.recv()).await;
+    assert!(
+        matches!(woken, Ok(Some(WorkerCommand::WorkAvailable))),
+        "the dropped resume must still wake the loop"
+    );
+    assert!(worker.resumed_since(suspended_at).await);
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
+        "{recorded:?}"
+    );
     resident.stop().await;
 }
 

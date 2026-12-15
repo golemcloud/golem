@@ -1838,13 +1838,14 @@ resume (`Worker::resumed_since`). Every start, also an internal one, takes its r
 it waits for the instance lock, and `start_if_needed_by` publishes that time only after the start
 is accepted and its `Resumed` or `ResumeRequested` is committed, still under the lock; the publish
 keeps the later of two times. A start that is refused (deleting, retired, monthly cleanup failure,
-a failed start), whose record does not commit, or that is cancelled before then supersedes no
-suspension. A suspension that the loop decides while an accepted start commits its record goes
-ahead: its stop takes the lock after the publish, and every stop for a suspension, also one
+a failed start) or whose record does not commit supersedes no suspension. A suspension that the
+loop decides while an accepted start commits its record goes ahead: its stop takes the lock after
+the publish, and every stop for a suspension, also one
 during instantiation, rechecks the resume after it (`restart_if_resumed_since`) and starts the
 agent again; or the start waits for the stop and starts the unloaded agent. A management resume
-runs its start in its own task (`Worker::start_for_resume`), so a request dropped during the
-commit still publishes and starts or wakes the agent. A record that the commit stored but whose
+runs its start in its own task (`Worker::start_for_resume`), so a request that the client drops
+once it is polled, while the start waits for the lock or during the commit, still commits its
+record, publishes and starts or wakes the agent. A record that the commit stored but whose
 status report failed also takes its effect; the start returns the report error after it, as a
 simulated crash does.
 
