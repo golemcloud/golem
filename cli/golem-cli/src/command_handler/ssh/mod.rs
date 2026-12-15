@@ -70,7 +70,7 @@ use golem_schema::tool::argv::{self, ParsedToolArguments};
 use reedline::{Color, Reedline, Signal};
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -424,7 +424,8 @@ impl SshCommandHandler {
             .submit(session, script, &key, fingerprint, &shown)
             .await
             .0;
-        let lost = match shown.end(ctrl_c()).await {
+        let unanswered = shown.unanswered_interrupts();
+        let lost = match shown.end(ctrl_c(unanswered >= 1)).await {
             Drained::Shown { lost, .. } => lost,
             Drained::Dropped(_) => exit_for_dropped_output(),
         };
@@ -634,13 +635,15 @@ impl SshCommandHandler {
             let (mut submission, fingerprint) = self
                 .submit(session, &line, &key, live_fingerprint, &shown)
                 .await;
-            let (last_byte, lost) = match shown.end(ctrl_c()).await {
+            // A Ctrl+C that found the screen behind, while the command ran, counts here.
+            let unanswered = shown.unanswered_interrupts();
+            let (last_byte, lost) = match shown.end(ctrl_c(unanswered >= 1)).await {
                 Drained::Shown { last, lost } => (last, lost),
                 Drained::Dropped(_) if !at_terminal => exit_for_dropped_output(),
                 // The screen may still not read, and the report and the prompt go to it too. Like a
                 // shell, the session waits for it; a second Ctrl+C leaves without a write.
                 Drained::Dropped(writer) => {
-                    if !writer.ended(ctrl_c()).await {
+                    if !writer.ended(ctrl_c(unanswered >= 2)).await {
                         exit_for_dropped_output();
                     }
                     (
@@ -857,6 +860,7 @@ impl SshCommandHandler {
         let answer = match answer {
             Some(answer) => answer,
             None => {
+                shown.interrupted();
                 tokio::select! {
                     answer = &mut call => answer,
                     _ = tokio::time::timeout(CANCEL_WAIT, key.wait_accepted()) => {
@@ -913,6 +917,7 @@ impl SshCommandHandler {
         let (answer, stopped) = match first {
             Some(answer) => (answer, false),
             None => {
+                shown.interrupted();
                 let _ = stop_tx.send(());
                 if let Some(ticker) = shown.ticker {
                     ticker.command_stopping();
@@ -940,7 +945,10 @@ impl SshCommandHandler {
                             }
                         }
                         _ = &mut limit => break None,
-                        _ = tokio::signal::ctrl_c() => break None,
+                        _ = tokio::signal::ctrl_c() => {
+                            shown.interrupted();
+                            break None;
+                        }
                     }
                 };
                 match waited {
@@ -1291,6 +1299,18 @@ struct Shown<'a> {
     writer: std::thread::JoinHandle<()>,
     /// Set when the rest of the output is to be dropped.
     dropped: Arc<AtomicBool>,
+    progress: Arc<Progress>,
+    /// For each Ctrl+C that came while output waited for the screen: how many pieces the writer
+    /// had finished with then.
+    interrupts: std::sync::Mutex<Vec<usize>>,
+}
+
+/// How far the output of a command has got: the pieces given to the writer, and the pieces it
+/// has finished with.
+#[derive(Default)]
+struct Progress {
+    sent: AtomicUsize,
+    finished: AtomicUsize,
 }
 
 /// How many pieces of a command's output may wait for the screen before the command's next
@@ -1346,12 +1366,14 @@ impl<'a> Shown<'a> {
         let (pieces, received) = tokio::sync::mpsc::channel(SHOWN_QUEUE);
         let (done, written) = tokio::sync::oneshot::channel();
         let dropped = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
         let drawing = ticker.map(Ticker::hand_over);
         let writer = std::thread::spawn({
             let dropped = dropped.clone();
+            let progress = progress.clone();
             move || {
                 let _ = done.send(show(
-                    received, drawing, &dropped, dim_stderr, stdout, stderr,
+                    received, drawing, &dropped, &progress, dim_stderr, stdout, stderr,
                 ));
             }
         });
@@ -1361,7 +1383,33 @@ impl<'a> Shown<'a> {
             written,
             writer,
             dropped,
+            progress,
+            interrupts: std::sync::Mutex::default(),
         }
+    }
+
+    /// Notes a Ctrl+C that came while the command ran. The drain answers it at once if output
+    /// waited for the screen then and the screen has taken none of it since.
+    fn interrupted(&self) {
+        let finished = self.progress.finished.load(Ordering::SeqCst);
+        if self.progress.sent.load(Ordering::SeqCst) > finished {
+            self.interrupts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(finished);
+        }
+    }
+
+    /// How many of the Ctrl+C presses that came while the command ran found the screen behind,
+    /// with nothing taken since.
+    fn unanswered_interrupts(&self) -> usize {
+        let finished = self.progress.finished.load(Ordering::SeqCst);
+        self.interrupts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|then| **then == finished)
+            .count()
     }
 
     fn stdout(&self) -> ShownStream {
@@ -1376,6 +1424,7 @@ impl<'a> Shown<'a> {
         ShownStream {
             stderr,
             pieces: tokio_util::sync::PollSender::new(self.pieces.clone()),
+            progress: self.progress.clone(),
         }
     }
 
@@ -1407,9 +1456,12 @@ impl<'a> Shown<'a> {
     }
 }
 
-/// Ctrl+C, as the interrupt of [`Shown::end`].
-async fn ctrl_c() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Ctrl+C, as the interrupt of [`Shown::end`] and [`Retiring::ended`]: at once when it `came`
+/// already, otherwise the next one.
+async fn ctrl_c(came: bool) {
+    if !came {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Writes each piece as it comes, once `drawing` is erased. Returns the last byte written, on
@@ -1419,6 +1471,7 @@ fn show(
     mut pieces: tokio::sync::mpsc::Receiver<Piece>,
     mut drawing: Option<Drawing>,
     dropped: &AtomicBool,
+    progress: &Progress,
     dim_stderr: bool,
     mut stdout: impl Write,
     mut stderr: impl Write,
@@ -1441,6 +1494,7 @@ fn show(
             break;
         }
         if closed || lost.is_some() {
+            progress.finished.fetch_add(1, Ordering::SeqCst);
             continue;
         }
         let (written, chunk) = match &piece {
@@ -1465,6 +1519,7 @@ fn show(
             }
             Err(error) => lost = Some(error),
         }
+        progress.finished.fetch_add(1, Ordering::SeqCst);
     }
     if let Some(drawing) = drawing {
         drawing.finish();
@@ -1480,6 +1535,7 @@ fn show(
 struct ShownStream {
     stderr: bool,
     pieces: tokio_util::sync::PollSender<Piece>,
+    progress: Arc<Progress>,
 }
 
 impl tokio::io::AsyncWrite for ShownStream {
@@ -1498,7 +1554,11 @@ impl tokio::io::AsyncWrite for ShownStream {
             } else {
                 Piece::Stdout(chunk.to_vec())
             };
-            let _ = self.pieces.send_item(piece);
+            // Counted before the writer can finish with it.
+            self.progress.sent.fetch_add(1, Ordering::SeqCst);
+            if self.pieces.send_item(piece).is_err() {
+                self.progress.sent.fetch_sub(1, Ordering::SeqCst);
+            }
         }
         std::task::Poll::Ready(Ok(chunk.len()))
     }
@@ -1939,6 +1999,42 @@ mod tests {
         assert!(gate.written.lock().unwrap().is_empty());
         gate.open.send(()).unwrap();
         gate.ended.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// A Ctrl+C while the command runs is left for the drain to answer only when output waits
+    /// for the screen then, and only until the screen takes some of it.
+    #[test]
+    fn a_ctrl_c_is_left_for_the_drain_while_the_screen_takes_nothing() {
+        use tokio::io::AsyncWriteExt;
+        let runtime = runtime();
+        let (screen, gate) = blocked();
+        let shown = Shown::writing_to(None, false, screen, std::io::sink());
+        shown.interrupted();
+        assert_eq!(shown.unanswered_interrupts(), 0, "no output waited");
+        runtime.block_on(async {
+            let mut stdout = shown.stdout();
+            stdout.write_all(b"held").await.unwrap();
+            stdout.write_all(b"next").await.unwrap();
+        });
+        gate.started.recv_timeout(Duration::from_secs(10)).unwrap();
+        shown.interrupted();
+        shown.interrupted();
+        assert_eq!(shown.unanswered_interrupts(), 2);
+        gate.open.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while shown.unanswered_interrupts() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the screen took no output"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let Drained::Shown { lost, .. } = runtime.block_on(shown.end(std::future::pending()))
+        else {
+            panic!("the output was dropped without an interrupt");
+        };
+        assert!(lost.is_none());
+        assert_eq!(*gate.written.lock().unwrap(), b"heldnext");
     }
 
     #[test]
