@@ -170,7 +170,7 @@ impl AnchorLink {
 /// Its text is `<fingerprint>.<page>.<show_from>.<revision_scan>.<anchors>`, with an empty field
 /// for each value that it does not have. `<anchors>` is a comma-separated list of
 /// `<index>=<invocation UUID>`, `<index>=-` for an anchor without an invocation, and
-/// `<index>=^<parent index>`.
+/// `<index>=^<parent index>`, where the parent index is below the index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineCursor {
     pub fingerprint: Uuid,
@@ -228,16 +228,21 @@ impl FromStr for TimelineCursor {
             .into_iter()
             .map(|anchor| {
                 let (at, link) = anchor.split_once('=').ok_or_else(|| invalid("anchor"))?;
+                let at = index(at)?;
                 let link = match link {
                     "-" => AnchorLink::Invocation(None),
                     _ => match link.strip_prefix('^') {
-                        Some(parent) => AnchorLink::Parent(index(parent)?),
+                        // A parent is always an earlier anchor, so a chain of links ends.
+                        Some(parent) => match index(parent)? {
+                            parent if parent < at => AnchorLink::Parent(parent),
+                            _ => return Err(invalid("anchor")),
+                        },
                         None => AnchorLink::Invocation(Some(InvocationId(
                             link.parse().map_err(|_| invalid("anchor"))?,
                         ))),
                     },
                 };
-                Ok((index(at)?, link))
+                Ok((at, link))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         Ok(Self {

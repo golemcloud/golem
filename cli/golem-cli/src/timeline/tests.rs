@@ -1152,6 +1152,27 @@ async fn an_incomplete_page_continues_its_chain_of_anchors_where_it_stopped() {
     assert_eq!(pages, vec![(true, 29), (true, 29), (false, 4)]);
 }
 
+/// A parent link of a cursor leads to an earlier anchor, as a parent on the oplog does, so that
+/// following the links ends. A cursor whose link leads to the same or a later anchor is refused
+/// when it is parsed.
+#[test]
+fn a_cursor_with_a_parent_link_that_does_not_lead_back_is_refused() {
+    let fingerprint = Uuid::from_u128(0xf1);
+    let cursor = |anchors: &str| format!("{fingerprint}....{anchors}").parse::<TimelineCursor>();
+
+    assert_eq!(
+        cursor("7=^6").map(|cursor| cursor.anchors),
+        Ok(BTreeMap::from([(at(7), AnchorLink::Parent(at(6)))]))
+    );
+    for anchors in ["7=^7", "7=^8", "7=^8,8=^7"] {
+        assert_eq!(
+            cursor(anchors),
+            Err("Invalid anchor in the timeline cursor".to_string()),
+            "{anchors}"
+        );
+    }
+}
+
 /// A cursor keeps at most one anchor for each entry of a page, so a page refuses a cursor with
 /// more anchors than it has entries. The text of a cursor gives the same cursor back.
 #[test]
