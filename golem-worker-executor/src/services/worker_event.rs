@@ -148,9 +148,9 @@ impl WorkerEventService for WorkerEventServiceDefault {
         let mut current_stderr_chunks_batch = Vec::new();
         let mut first_seen_invocation = None;
 
-        for event in history.iter().rev().filter(|e| e.is_live) {
+        for event in history.iter().rev() {
             match &event.event {
-                InternalWorkerEvent::StdErr { bytes, .. } => {
+                InternalWorkerEvent::StdErr { bytes, .. } if event.is_live => {
                     current_stderr_chunks_batch.push(bytes.clone());
                 }
                 InternalWorkerEvent::Log {
@@ -158,9 +158,10 @@ impl WorkerEventService for WorkerEventServiceDefault {
                     context,
                     message,
                     ..
-                } if level == &LogLevel::Warn
-                    || level == &LogLevel::Error
-                    || level == &LogLevel::Critical =>
+                } if event.is_live
+                    && (level == &LogLevel::Warn
+                        || level == &LogLevel::Error
+                        || level == &LogLevel::Critical) =>
                 {
                     let line = format!(
                         "[{}] [{}] {}\n",
@@ -170,7 +171,9 @@ impl WorkerEventService for WorkerEventServiceDefault {
                     );
                     current_stderr_chunks_batch.push(line.as_bytes().to_vec());
                 }
-                // We need to keep going back till the beginning of the invocation, including possible retries (which won't be live)
+                // The newest start, live or replayed, begins the last invocation. Going back, the
+                // starts of its earlier attempts keep collecting, and the replayed starts of other
+                // invocations between two attempts are skipped.
                 InternalWorkerEvent::InvocationStart {
                     function,
                     idempotency_key,
@@ -189,6 +192,7 @@ impl WorkerEventService for WorkerEventServiceDefault {
                             // Note that deduplication of logs will ensure that there is only one live entry for all log messages between all retries of the invocation.
                             stderr_chunks.extend(std::mem::take(&mut current_stderr_chunks_batch));
                         }
+                        Some(_) if !event.is_live => {}
                         Some(_) => {
                             // beginning of a different function, the last chunk of logs is unrelated
                             break;
@@ -265,6 +269,53 @@ mod tests {
             false,
         );
         assert_eq!(svc.get_last_invocation_errors(), "current invocation\n");
+    }
+
+    #[test]
+    fn last_invocation_errors_stop_at_the_replayed_start_of_the_latest_invocation() {
+        let save = golem_common::model::IdempotencyKey::fresh();
+        let load = golem_common::model::IdempotencyKey::fresh();
+        // Capacity 8 keeps the start of the failed save; capacity 4 evicts it.
+        for capacity in [8, 4] {
+            let svc = WorkerEventServiceDefault::new(capacity, capacity);
+            svc.emit_invocation_start("save-snapshot", &save, true);
+            for line in 0..3 {
+                svc.emit_event(
+                    InternalWorkerEvent::stderr(format!("save {line}\n").into_bytes()),
+                    true,
+                );
+            }
+            svc.emit_event(
+                InternalWorkerEvent::log(
+                    golem_common::model::LogLevel::Warn,
+                    "save-snapshot",
+                    "save failed",
+                ),
+                true,
+            );
+            svc.emit_invocation_start("load-snapshot", &load, false);
+            assert_eq!(svc.get_last_invocation_errors(), "", "capacity {capacity}");
+        }
+
+        // A retry replays earlier invocations and its own start; its failed attempt still counts.
+        let retried = golem_common::model::IdempotencyKey::fresh();
+        let earlier = golem_common::model::IdempotencyKey::fresh();
+        let svc = WorkerEventServiceDefault::new(8, 8);
+        svc.emit_invocation_start("increment", &retried, true);
+        svc.emit_event(
+            InternalWorkerEvent::stderr(b"first attempt\n".to_vec()),
+            true,
+        );
+        svc.emit_invocation_start("increment", &earlier, false);
+        svc.emit_invocation_start("increment", &retried, false);
+        svc.emit_event(
+            InternalWorkerEvent::stderr(b"second attempt\n".to_vec()),
+            true,
+        );
+        assert_eq!(
+            svc.get_last_invocation_errors(),
+            "first attempt\nsecond attempt\n"
+        );
     }
 
     #[test]

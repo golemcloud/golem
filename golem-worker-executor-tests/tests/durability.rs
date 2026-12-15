@@ -2215,6 +2215,100 @@ async fn periodic_snapshot_failure_reports_error_and_agent(
     Ok(())
 }
 
+/// A failed periodic save restarts the agent on the same worker, and the restart rejects the
+/// latest snapshot because its load attempts a write before the replay of its suffix. The save's
+/// error and stderr stay on its `save-snapshot` event; the load error, which the executor also
+/// logs, carries none of them, whether the bounded event history still holds the save's
+/// invocation start or not.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_failed_periodic_save_keeps_its_details_out_of_the_next_snapshot_load_error(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(
+        deps,
+        &context,
+        SnapshotPolicy::EveryNInvocation { count: 1 },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+
+    // Three lines keep the save's invocation start in the event history; 256 lines evict it.
+    for stderr_lines in [3u32, 256] {
+        let agent_id = phantom_agent_id!(
+            "FailedSaveRecoveryProbe",
+            uuid::Uuid::new_v4(),
+            stderr_lines
+        );
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let mut events = executor.capture_output(&worker_id).await?;
+        for expected in 1..=2u64 {
+            let value = executor
+                .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+                .await?;
+            assert_eq!(value.into_typed::<u64>()?, expected);
+        }
+
+        let save_failure = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                if let Ok(AgentEvent::Log {
+                    context, message, ..
+                }) = AgentEvent::try_from(event)
+                    && context == "save-snapshot"
+                {
+                    return message;
+                }
+            }
+            panic!("the agent stream ended before the snapshot warning");
+        })
+        .await
+        .expect("the periodic save must emit a save-snapshot warning");
+        assert!(
+            save_failure.contains("failed save detail")
+                && save_failure.contains(&format!("failed save stderr {}", stderr_lines - 1)),
+            "{stderr_lines} lines: the save event keeps the save's error and latest stderr: {save_failure}"
+        );
+
+        // The restart rejected the latest snapshot and replayed both increments.
+        let value = executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?;
+        assert_eq!(value.into_typed::<u64>()?, 3, "{stderr_lines} lines");
+
+        let load_error = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                if let Ok(AgentEvent::SnapshotRecoveryFailed { error, .. }) =
+                    AgentEvent::try_from(event)
+                {
+                    return error;
+                }
+            }
+            panic!("the agent stream ended before the snapshot load failure");
+        })
+        .await
+        .expect("the restart must reject the latest snapshot");
+        assert!(
+            load_error.contains("Read-only agent method attempted a side effect"),
+            "{stderr_lines} lines: {load_error}"
+        );
+        assert!(
+            !load_error.contains("failed save"),
+            "{stderr_lines} lines: the load error must not carry the save's details: {load_error}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 async fn snapshot_based_recovery(
