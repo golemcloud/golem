@@ -66,8 +66,8 @@ use golem_common::model::oplog::call_link::{
 };
 use golem_common::model::oplog::public_oplog_entry::{EndParams, StartParams};
 use golem_common::model::oplog::{
-    OplogCursor, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicOplogPageEntry,
+    OplogCursor, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryAttribution,
+    PublicOplogEntryWithIndex, PublicOplogPageEntry,
 };
 use golem_common::model::{AgentFingerprint, AgentId, InvocationId, OwnedInvocationId};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -340,8 +340,7 @@ impl InvocationEnd {
             None => matches!(
                 source,
                 EntrySource::Full { entry, .. }
-                    if Search::Finished.matches(&entry.entry, id)
-                        || Search::Failed.matches(&entry.entry, id)
+                    if Search::Finished.matches(entry, id) || Search::Failed.matches(entry, id)
             ),
         }
     }
@@ -354,7 +353,9 @@ impl InvocationEnd {
         };
         [Search::Finished, Search::Failed]
             .into_iter()
-            .find(|search| omitted.entry_type == search.entry_type())
+            .find(|search| {
+                omitted.entry_type == search.entry_type() && search.attributed(&omitted.attribution)
+            })
     }
 }
 
@@ -1201,8 +1202,19 @@ impl Search {
         }
     }
 
-    fn matches(self, entry: &PublicOplogEntry, invocation_id: InvocationId) -> bool {
-        match (self, entry) {
+    /// An entity body records its own `AgentInvocationFailed` with the ID of the invocation that
+    /// runs it, and that entry ends only the entity body. So an end entry of the invocation has
+    /// agent attribution.
+    fn attributed(self, attribution: &PublicOplogEntryAttribution) -> bool {
+        matches!(self, Search::Started | Search::Settled)
+            || matches!(attribution, PublicOplogEntryAttribution::Agent(_))
+    }
+
+    fn matches(self, entry: &PublicOplogEntryWithIndex, invocation_id: InvocationId) -> bool {
+        if !self.attributed(&entry.attribution) {
+            return false;
+        }
+        match (self, &entry.entry) {
             (Search::Started, PublicOplogEntry::AgentInvocationStarted(started)) => {
                 started_invocation_id(&started.invocation) == Some(invocation_id)
             }
@@ -1241,6 +1253,7 @@ async fn find<R: OplogReads>(
                 PublicOplogPageEntry::Included(entry) => entry,
                 PublicOplogPageEntry::Omitted(omitted)
                     if omitted.entry_type == search.entry_type()
+                        && search.attributed(&omitted.attribution)
                         && omitted.oplog_index.as_u64() > after =>
                 {
                     match session.read_omitted(&omitted).await {
@@ -1253,9 +1266,7 @@ async fn find<R: OplogReads>(
                 }
                 PublicOplogPageEntry::Omitted(_) => continue,
             };
-            if entry.oplog_index.as_u64() > after
-                && search.matches(&entry.entry, invocation_id.id())
-            {
+            if entry.oplog_index.as_u64() > after && search.matches(&entry, invocation_id.id()) {
                 return Ok(Found::At(entry.oplog_index.as_u64()));
             }
         }
