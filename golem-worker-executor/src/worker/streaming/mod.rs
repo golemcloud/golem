@@ -54,9 +54,11 @@ impl StreamRecoveryWake {
 }
 
 /// Whether a request replays the retained stream attachment. A route session is created again
-/// with a fresh attempt and an expiry deadline computed at that creation, so it matches every
-/// other part of the retained acceptance, including the execution configuration. The binding
-/// checks the expiry policy. Any other session start must repeat the retained attempt exactly.
+/// with a fresh attempt and an expiry deadline computed at that creation, and every client of the
+/// route shares it, so it ignores those and the caller's identity and matches every other part of
+/// the retained acceptance, including the execution configuration. The session keeps the
+/// identity of the request that started it. The creation admission checks the expiry policy. Any
+/// other session start must repeat the retained attempt exactly.
 ///
 /// When the execution configuration is the only difference, the retained configuration must be
 /// readable. If it is not readable, the result is its decode error, not a mismatch.
@@ -69,6 +71,7 @@ fn retained_acceptance_matches(
         Some(_) => (
             golem_common::model::durable_stream::StreamSessionAcceptance {
                 expiry_deadline_millis: retained.acceptance.expiry_deadline_millis,
+                effective_identity: retained.acceptance.effective_identity.clone(),
                 ..requested.clone()
             },
             true,
@@ -147,7 +150,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 idempotency_key: key,
             };
             let _session = producer.session_lock(&session_key).lock_owned().await;
-            let lookup = worker.lookup_matching_invocation(&invocation).await?;
+            let lookup = worker
+                .lookup_matching_invocation_of(&invocation, acceptance.route_scope.is_some())
+                .await?;
             if acceptance.public_session_id.is_empty() {
                 acceptance.public_session_id = key.to_string();
             }
@@ -215,6 +220,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         epoch: u64,
         attempt: AttemptId,
     ) -> Result<StreamSession, WorkerExecutorError> {
+        Ok(self
+            .queued_method_session_with_projection(key, epoch, attempt)
+            .await?
+            .0)
+    }
+
+    /// Opens the session of a queued method together with the projection admission it retains.
+    async fn queued_method_session_with_projection(
+        &self,
+        key: InvocationId,
+        epoch: u64,
+        attempt: AttemptId,
+    ) -> Result<(StreamSession, Arc<SessionProjectionLease>), WorkerExecutorError> {
+        let projection_lease = self
+            .durable_stream_producer
+            .retain_projection()
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         let response_lease = if self.agent_mode() == AgentMode::Ephemeral {
             Some(
                 self.durable_stream_producer
@@ -239,7 +261,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
             .and_then(|status| status.attachment_epoch)
             .unwrap_or(epoch);
-        Ok(StreamSession::open(
+        let session = StreamSession::open(
             producer,
             self.oplog.clone(),
             StreamRegistrationInvocation::Local(key),
@@ -248,14 +270,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .await
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
         .with_attachment(epoch, attempt)
-        .with_response_lease(response_lease))
+        .with_response_lease(response_lease)
+        .with_projection_lease(Some(projection_lease.clone()));
+        Ok((session, projection_lease))
     }
 
     pub(crate) async fn resume_queued_method(
         self: &Arc<Self>,
         attempt: &ResumeAttemptDescriptor,
-    ) -> Result<Option<(StreamSessionAttachedRecord, u64, StreamSession)>, WorkerExecutorError>
-    {
+    ) -> Result<Option<QueuedResume>, WorkerExecutorError> {
         let producer = self.durable_stream_producer().await?;
         let worker = self.clone();
         let attempt = attempt.clone();
@@ -279,8 +302,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         attempt: &ResumeAttemptDescriptor,
         producer: Arc<crate::durable_host::durable_stream::DurableStreamStore>,
         admission: &Arc<crate::durable_host::durable_stream::StreamWriteAdmission>,
-    ) -> Result<Option<(StreamSessionAttachedRecord, u64, StreamSession)>, WorkerExecutorError>
-    {
+    ) -> Result<Option<QueuedResume>, WorkerExecutorError> {
         if self.owner_retirement_requested.is_cancelled() {
             return Err(self.retirement_error());
         }
@@ -343,21 +365,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         "AttemptConflict: retained resume attempt differs",
                     ));
                 }
-                let streams = self
-                    .queued_method_session(
+                let (streams, projection) = self
+                    .queued_method_session_with_projection(
                         attempt.session_key.idempotency_key,
                         record.accepted_epoch,
                         attempt.attempt_id,
                     )
                     .await?;
-                return Ok(Some((attached, streams.attachment_epoch(), streams)));
+                return Ok(Some(QueuedResume {
+                    attached,
+                    epoch: streams.attachment_epoch(),
+                    streams,
+                    projection,
+                }));
             }
         }
         let epoch = attempt.expected_epoch.checked_add(1).ok_or_else(|| {
             WorkerExecutorError::invalid_request("ResourceExhausted: attachment epoch cannot wrap")
         })?;
-        let streams = self
-            .queued_method_session(
+        let (streams, projection) = self
+            .queued_method_session_with_projection(
                 attempt.session_key.idempotency_key,
                 attempt.expected_epoch,
                 attempt.attempt_id,
@@ -378,11 +405,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .map_err(|error| {
                 error.into_worker_executor_error(WorkerExecutorError::invalid_request)
             })?;
-        Ok(Some((
+        Ok(Some(QueuedResume {
             attached,
             epoch,
-            streams.with_attachment(epoch, attempt.attempt_id),
-        )))
+            streams: streams.with_attachment(epoch, attempt.attempt_id),
+            projection,
+        }))
     }
 
     pub(crate) async fn wait_method_session_ready(
@@ -570,6 +598,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
         route_scope: Option<String>,
     ) -> Result<DurableStreamingInvocationAcceptance, WorkerExecutorError> {
+        let projection_lease = self
+            .durable_stream_producer
+            .retain_projection()
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         let response_lease = if self.agent_mode() == AgentMode::Ephemeral {
             Some(
                 self.durable_stream_producer
@@ -983,7 +1015,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             prepared.attempt.invocation.target_component_revision,
             request.input_element_types,
         )
-        .with_response_lease(response_lease);
+        .with_response_lease(response_lease)
+        .with_projection_lease(Some(projection_lease));
         let persisted_foreign_mappings = producer
             .materialize_bindings(persisted_foreign_bindings)
             .await
@@ -1152,6 +1185,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         attempt: ResumeAttemptDescriptor,
     ) -> Result<DurableStreamingResumeAcceptance, WorkerExecutorError> {
+        let projection_lease = self
+            .durable_stream_producer
+            .retain_projection()
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+        self.resume_durable_streaming_invocation_with_projection(attempt, projection_lease)
+            .await
+    }
+
+    pub async fn resume_durable_streaming_invocation_with_projection(
+        self: &Arc<Self>,
+        attempt: ResumeAttemptDescriptor,
+        projection_lease: Arc<super::SessionProjectionLease>,
+    ) -> Result<DurableStreamingResumeAcceptance, WorkerExecutorError> {
         let operation = match attempt.operation {
             golem_common::model::durable_stream::StreamResumeOperation::Resume => "resume",
             golem_common::model::durable_stream::StreamResumeOperation::Takeover => "takeover",
@@ -1171,7 +1217,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .resume_durable_streaming_invocation_unmetered(attempt)
             .await
             .map(|mut acceptance| {
-                acceptance.streams = acceptance.streams.with_response_lease(response_lease);
+                acceptance.streams = acceptance
+                    .streams
+                    .with_response_lease(response_lease)
+                    .with_projection_lease(Some(projection_lease));
                 acceptance
             });
         match &result {
@@ -1472,6 +1521,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
 pub(in crate::worker) mod sessions;
 
+/// A queued method that a resume attaches to, with the projection admission its session holds.
+pub struct QueuedResume {
+    pub attached: StreamSessionAttachedRecord,
+    pub epoch: u64,
+    pub streams: StreamSession,
+    pub projection: Arc<SessionProjectionLease>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::retained_acceptance_matches;
@@ -1561,13 +1618,14 @@ mod tests {
     }
 
     #[test]
-    fn a_route_session_replay_with_a_fresh_attempt_and_deadline_matches() {
+    fn a_route_session_replay_with_a_fresh_attempt_deadline_and_caller_matches() {
         let retained = retained(
             acceptance(Some("route")),
             AttemptId(uuid::Uuid::from_u128(10)),
         );
         let requested = StreamSessionAcceptance {
             expiry_deadline_millis: Some(2_000),
+            effective_identity: vec![1, 3],
             ..acceptance(Some("route"))
         };
         assert_eq!(
@@ -1599,10 +1657,6 @@ mod tests {
                 live_join_buffer_events: 17,
                 ..acceptance(Some("route"))
             },
-            StreamSessionAcceptance {
-                effective_identity: vec![1, 3],
-                ..acceptance(Some("route"))
-            },
         ] {
             assert_eq!(
                 retained_acceptance_matches(
@@ -1617,12 +1671,23 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_a_route_must_repeat_the_attempt_and_the_deadline() {
+    fn a_session_without_a_route_must_repeat_the_attempt_the_deadline_and_the_caller() {
         let attempt = AttemptId(uuid::Uuid::from_u128(10));
         let retained = retained(acceptance(None), attempt);
         assert_eq!(
             retained_acceptance_matches(&retained, &acceptance(None), attempt),
             Ok(true)
+        );
+        assert_eq!(
+            retained_acceptance_matches(
+                &retained,
+                &StreamSessionAcceptance {
+                    effective_identity: vec![1, 3],
+                    ..acceptance(None)
+                },
+                attempt
+            ),
+            Ok(false)
         );
         assert_eq!(
             retained_acceptance_matches(

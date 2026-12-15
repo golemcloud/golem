@@ -71,7 +71,7 @@ impl ComponentFilesArchive {
 
 pub struct IfsFileManager {
     client: reqwest::Client,
-    hash_cache: Mutex<HashMap<String, blake3::Hash>>,
+    hash_cache: Mutex<HashMap<String, (blake3::Hash, u64)>>,
 }
 
 fn source_key(source: &Url) -> String {
@@ -271,6 +271,14 @@ impl IfsFileManager {
             client,
             hash_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn into_file_sizes(self) -> BTreeMap<String, u64> {
+        self.hash_cache
+            .into_inner()
+            .into_iter()
+            .map(|(source, (_, size))| (source, size))
+            .collect()
     }
 
     pub async fn load_initial_files(
@@ -638,7 +646,7 @@ async fn stream_to_temp_file(
 
 struct FileHasher<'a> {
     client: reqwest::Client,
-    cache: &'a Mutex<HashMap<String, blake3::Hash>>,
+    cache: &'a Mutex<HashMap<String, (blake3::Hash, u64)>>,
 }
 
 #[async_trait]
@@ -655,7 +663,7 @@ impl FileProcessor<HashedFile> for FileHasher<'_> {
             )
         })?;
         let key = source_key(&source);
-        if let Some(hash) = self.cache.lock().await.get(&key).copied() {
+        if let Some((hash, _)) = self.cache.lock().await.get(&key).copied() {
             return Ok(HashedFile {
                 hash,
                 target: target.clone(),
@@ -673,7 +681,7 @@ impl FileProcessor<HashedFile> for FileHasher<'_> {
             .with_context(|| anyhow!("Failed to hash local IFS file: {}", path.display()))?;
 
         let hash = hasher.finalize();
-        self.cache.lock().await.insert(key, hash);
+        self.cache.lock().await.insert(key, (hash, hasher.count()));
 
         Ok(HashedFile {
             hash,
@@ -687,7 +695,7 @@ impl FileProcessor<HashedFile> for FileHasher<'_> {
         target: &CanonicalFilePathWithPermissions,
     ) -> anyhow::Result<HashedFile> {
         let key = source_key(url);
-        if let Some(hash) = self.cache.lock().await.get(&key).copied() {
+        if let Some((hash, _)) = self.cache.lock().await.get(&key).copied() {
             return Ok(HashedFile {
                 hash,
                 target: target.clone(),
@@ -713,7 +721,7 @@ impl FileProcessor<HashedFile> for FileHasher<'_> {
         }
 
         let hash = hasher.finalize();
-        self.cache.lock().await.insert(key, hash);
+        self.cache.lock().await.insert(key, (hash, hasher.count()));
 
         Ok(HashedFile {
             hash,
@@ -876,6 +884,51 @@ mod tests {
                 permissions: AgentFilePermissions::ReadOnly,
             },
         }
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn failed_hash_pass_does_not_cache_partial_file_measurements() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let source = format!("http://{}/file", listener.local_addr()?);
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhello",
+                "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhello world!",
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![];
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                }
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        }));
+        let files = [InitialComponentFile {
+            source: InitialComponentFileSource::new(&source, Path::new("/golem.yaml")).unwrap(),
+            target: CanonicalFilePathWithPermissions {
+                path: CanonicalFilePath::from_abs_str("/file").unwrap(),
+                permissions: AgentFilePermissions::ReadOnly,
+            },
+        }];
+        let manager = IfsFileManager::new(reqwest::Client::new());
+        for _ in 0..2 {
+            assert!(
+                manager
+                    .collect_file_hashes("component", &files)
+                    .await
+                    .is_err()
+            );
+        }
+        let hashes = manager.collect_file_hashes("component", &files).await?;
+        assert_eq!(hashes[0].hash, blake3::hash(b"hello world!"));
+        assert_eq!(manager.into_file_sizes(), BTreeMap::from([(source, 12)]));
+        server.await?;
+        Ok(())
     }
 
     #[test]

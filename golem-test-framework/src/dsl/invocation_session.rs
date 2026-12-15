@@ -460,7 +460,16 @@ impl InvocationSession {
     /// acceptance with a component revision, or a readiness, becomes the acceptance with which
     /// the session sends stream frames.
     pub async fn message(&mut self) -> anyhow::Result<Option<InvocationResponse>> {
-        let Some(response) = self.responses.message().await? else {
+        // The status stays the error, so a test can still read its code; the context gives
+        // `assert_worker_error!` the worker error in its details.
+        let response = match self.responses.message().await {
+            Ok(response) => response,
+            Err(status) => {
+                let aborted = InvocationError::aborted(&status);
+                return Err(anyhow::Error::from(status).context(aborted));
+            }
+        };
+        let Some(response) = response else {
             return Ok(None);
         };
         if let Some(state) = &mut self.state {

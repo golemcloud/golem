@@ -22,6 +22,7 @@
 //! additional component schemas so discriminator mappings resolve.
 
 use crate::schema::graph::SchemaGraph;
+use crate::schema::render::RenderError;
 use crate::schema::render::json_schema::{
     JsonSchemaConfig, add_union_branch_defs, build_branch_name_table, render_defs, render_type,
 };
@@ -48,7 +49,7 @@ const OPENAPI_CONFIG: JsonSchemaConfig = JsonSchemaConfig::WITHOUT_DRAFT_MARKER;
 /// `#/components/schemas/<TypeId>` (rewritten from `#/$defs/<TypeId>`).
 /// OpenAPI does not accept the JSON Schema `$schema` keyword, so it is
 /// never emitted here.
-pub fn to_openapi_components(graph: &SchemaGraph, ty: &SchemaType) -> Value {
+pub fn to_openapi_components(graph: &SchemaGraph, ty: &SchemaType) -> Result<Value, RenderError> {
     to_openapi_components_with_config(graph, ty, OPENAPI_CONFIG, None)
 }
 
@@ -56,14 +57,20 @@ pub fn to_openapi_components(graph: &SchemaGraph, ty: &SchemaType) -> Value {
 ///
 /// Host-managed capability leaves are unsatisfiable, while their type metadata
 /// remains present in the surrounding schema structure.
-pub fn to_external_input_openapi_components(graph: &SchemaGraph, ty: &SchemaType) -> Value {
+pub fn to_external_input_openapi_components(
+    graph: &SchemaGraph,
+    ty: &SchemaType,
+) -> Result<Value, RenderError> {
     to_openapi_components_with_config(graph, ty, JsonSchemaConfig::EXTERNAL_INPUT, Some("Input_"))
 }
 
 /// Render a schema bundle for externally visible output.
 ///
 /// Host-managed capability leaves describe only their redacted placeholders.
-pub fn to_external_output_openapi_components(graph: &SchemaGraph, ty: &SchemaType) -> Value {
+pub fn to_external_output_openapi_components(
+    graph: &SchemaGraph,
+    ty: &SchemaType,
+) -> Result<Value, RenderError> {
     to_openapi_components_with_config(
         graph,
         ty,
@@ -77,16 +84,16 @@ fn to_openapi_components_with_config(
     ty: &SchemaType,
     config: JsonSchemaConfig,
     component_prefix: Option<&str>,
-) -> Value {
+) -> Result<Value, RenderError> {
     // OpenAPI renders the canonical structural form; only ref-rewriting and
     // `$schema` omission differ, both handled below.
     let table = build_branch_name_table(graph, ty);
     let root = rewrite_refs(
-        render_type(graph, ty, true, &table, config),
+        render_type(graph, ty, true, &table, config)?,
         component_prefix,
     );
-    let mut defs = render_defs(graph, &table, config);
-    add_union_branch_defs(graph, ty, &mut defs, &table, config);
+    let mut defs = render_defs(graph, &table, config)?;
+    add_union_branch_defs(graph, ty, &mut defs, &table, config)?;
     // `$defs` map keys are raw per RFC 6901 §4: the JSON Pointer token in a
     // `$ref` is the *escaped* form of the resolved object member name.
     // We preserve raw keys when moving `$defs` → `components.schemas` so
@@ -119,7 +126,7 @@ fn to_openapi_components_with_config(
         }),
     );
     out.insert("root".to_string(), root);
-    Value::Object(out)
+    Ok(Value::Object(out))
 }
 
 fn rewrite_refs(mut v: Value, component_prefix: Option<&str>) -> Value {

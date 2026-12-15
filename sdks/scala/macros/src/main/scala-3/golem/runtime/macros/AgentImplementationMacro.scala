@@ -312,13 +312,12 @@ object AgentImplementationMacro {
                     val inputTerm   = lambdaParams.head.asInstanceOf[Term]
                     val contextTerm = lambdaParams(1).asInstanceOf[Term]
 
-                    // Generate: _root_.golem.config.ConfigLoader.createLazyConfig(builder)
                     // ConfigLoader is in core/js, not available in macros, so we construct the call via reflection
-                    val configLoaderModule     = Symbol.requiredModule("golem.config.ConfigLoader")
-                    val createLazyConfigMethod = configLoaderModule.methodMember("createLazyConfig").head
-                    val configTerm             = Apply(
+                    val configLoaderModule = Symbol.requiredModule("golem.config.ConfigLoader")
+                    val loadConfigMethod   = configLoaderModule.methodMember("loadConfig").head
+                    val configTerm         = Apply(
                       TypeApply(
-                        Select(Ref(configLoaderModule), createLazyConfigMethod),
+                        Select(Ref(configLoaderModule), loadConfigMethod),
                         List(TypeTree.of[configT])
                       ),
                       List(builderExpr.asTerm)
@@ -829,15 +828,29 @@ object AgentImplementationMacro {
     }
   }
 
-  private def wireConfigBuilder[A: Type](using Quotes): Expr[ConfigBuilder[A]] = {
+  private def wireConfigBuilder[A: Type](using Quotes): Expr[ConfigBuilder[A]] = ConfigMacro.checked {
     import quotes.reflect.*
-    val core                                                                                           = new ToolMacroCore
-    val compiled                                                                                       = new CompiledWireMetadata[core.type](core)
-    def load[T: Type](path: Expr[List[String]], loader: Expr[golem.config.ConfigFieldLoader]): Expr[T] = {
+    val core     = new ToolMacroCore
+    val compiled = new CompiledWireMetadata[core.type](core)
+    def load[T: Type](
+      path: Expr[List[String]],
+      loader: Expr[golem.config.ConfigFieldLoader],
+      root: Boolean = false
+    ): Expr[T] = {
       val tpe = TypeRepr.of[T].dealias
+      if (root || ConfigMacro.containsSecret(tpe))
+        golem.schema.WrapperMappingMacro.representation(tpe) match {
+          case Some(representation) =>
+            return representation.asType match {
+              case '[r] =>
+                val mapping = Expr.summon[golem.schema.WrapperMapping[T, r]].get
+                '{ $mapping.wrap(${ load[r](path, loader, root) }) }
+            }
+          case None => ()
+        }
       Type.of[T] match {
         case '[golem.config.Secret[a]] =>
-          val graph  = compiled.graph(core.q.reflect.TypeRepr.of[a])
+          val graph  = golem.config.ConfigSchema.canonicalGraph(compiled.graph(core.q.reflect.TypeRepr.of[a]))
           val inner  = compiled.literal(golem.schema.wire.SchemaWire.schemaGraphToWit(graph))
           val handle = compiled.literal(
             golem.schema.wire.SchemaWire.schemaGraphToWit(
@@ -848,26 +861,35 @@ object AgentImplementationMacro {
             )
           )
           '{ $loader.loadSecretWire[a]($path, $inner, $handle, ConcreteCodec.derived[a]) }.asExprOf[T]
-        case _ if tpe.typeSymbol.caseFields.nonEmpty && !(tpe <:< TypeRepr.of[Tuple]) =>
+        case _
+            if tpe.typeSymbol.caseFields.nonEmpty && !(tpe <:< TypeRepr.of[Tuple]) && (root || ConfigMacro
+              .containsSecret(tpe)) =>
           val mirror = Expr
             .summon[scala.deriving.Mirror.ProductOf[T]]
             .getOrElse(report.errorAndAbort(s"Configuration ${tpe.show} must be a concrete product"))
           val fields = Expr.ofList(tpe.typeSymbol.caseFields.map { field =>
             tpe.memberType(field).asType match {
-              case '[f] => '{ ${ load[f]('{ $path :+ ${ Expr(field.name) } }, loader) }.asInstanceOf[Any] }
+              case '[f] =>
+                '{
+                  ${ load[f]('{ $path :+ ${ Expr(golem.config.ConfigSchema.canonicalName(field.name)) } }, loader) }
+                    .asInstanceOf[Any]
+                }
             }
           })
           '{ $mirror.fromProduct(Tuple.fromArray($fields.toArray)) }
         case _ =>
           val graph = compiled.literal(
-            golem.schema.wire.SchemaWire.schemaGraphToWit(compiled.graph(core.q.reflect.TypeRepr.of[T]))
+            golem.schema.wire.SchemaWire
+              .schemaGraphToWit(golem.config.ConfigSchema.canonicalGraph(compiled.graph(core.q.reflect.TypeRepr.of[T])))
           )
           '{ $loader.loadLocalWire[T]($path, $graph, ConcreteCodec.derived[T]) }
       }
     }
     '{
       new ConfigBuilder[A] {
-        def build(path: List[String], loader: golem.config.ConfigFieldLoader): A = ${ load[A]('path, 'loader) }
+        def build(path: List[String], loader: golem.config.ConfigFieldLoader): A = ${
+          load[A]('path, 'loader, root = true)
+        }
       }
     }
   }

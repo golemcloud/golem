@@ -89,6 +89,39 @@ fn test_invocation_wallet_pin() -> golem_common::model::card::InvocationWalletPi
 }
 
 #[test]
+async fn periodic_snapshot_rejections_replace_the_set_and_survive_revert() {
+    let fingerprint = AgentFingerprint(Uuid::from_u128(12));
+    let original = vec![OplogIndex::from_u64(2), OplogIndex::from_u64(5)];
+    let replacement = vec![OplogIndex::from_u64(5)];
+    let fixture = TestCase::builder(0)
+        .snapshot()
+        .add(
+            OplogEntry::PeriodicSnapshotRejections {
+                timestamp: Timestamp::now_utc(),
+                fingerprint,
+                indexes: original.clone(),
+            },
+            move |mut status| {
+                status.rejected_periodic_snapshots = Some((fingerprint, original));
+                status
+            },
+        )
+        .add(
+            OplogEntry::PeriodicSnapshotRejections {
+                timestamp: Timestamp::now_utc(),
+                fingerprint,
+                indexes: replacement.clone(),
+            },
+            move |mut status| {
+                status.rejected_periodic_snapshots = Some((fingerprint, replacement));
+                status
+            },
+        )
+        .revert(OplogIndex::from_u64(2));
+    run_test_case(fixture.build()).await;
+}
+
+#[test]
 async fn secret_stand_ins_reconstruct_through_snapshot_suffix_and_revert() {
     use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
     let mapping = SecretStandInMapping {
@@ -224,7 +257,11 @@ async fn fork_regions_use_the_pinned_horizon_before_later_reverts() {
     let test_case = TestCase::builder(0)
         .add(OplogEntry::grow_memory(0), |status| status)
         .add(
-            OplogEntry::revert(OplogRegion::from_range(2..=2), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(2..=2),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             |status| status,
         )
         .add(
@@ -234,6 +271,7 @@ async fn fork_regions_use_the_pinned_horizon_before_later_reverts() {
                     end: OplogIndex::from_u64(3),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
             |status| status,
         )
@@ -412,7 +450,11 @@ fn stream_status_discards_reverted_sessions_and_cancellation_receipts() {
         };
         entries.insert(
             OplogIndex::from_u64(7),
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         );
         let status = update_status_with_new_entries(
             AgentMode::Durable,
@@ -605,8 +647,182 @@ fn only_a_settlement_leaves_the_state_index() {
         vec![(13, settled()), (14, started_invocation(&write))],
     );
     assert_eq!(next.state_oplog_idx, idx(14));
-    let after_settled = fold(&incremental, vec![(14, OplogEntry::interrupted())]);
+    let after_settled = fold(&incremental, vec![(14, OplogEntry::interrupted(None))]);
     assert_eq!(after_settled.state_oplog_idx, idx(14));
+}
+
+fn rpc_waiter(n: u128) -> golem_common::model::agent::RpcWaiter {
+    golem_common::model::agent::RpcWaiter {
+        owned_agent_id: OwnedAgentId::new(
+            EnvironmentId(Uuid::from_u128(n)),
+            &AgentId::from_parts(7, n),
+        ),
+        fingerprint: AgentFingerprint(Uuid::from_u128(n + 1000)),
+    }
+}
+
+fn rpc_waiter_registered(
+    key: &InvocationId,
+    waiter: &golem_common::model::agent::RpcWaiter,
+) -> OplogEntry {
+    OplogEntry::RpcWaiterRegistered {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: *key,
+        waiter_agent_id: waiter.owned_agent_id.agent_id(),
+        waiter_environment_id: waiter.owned_agent_id.environment_id,
+        waiter_fingerprint: waiter.fingerprint,
+    }
+}
+
+fn rpc_waiters_woken(key: &InvocationId) -> OplogEntry {
+    OplogEntry::RpcWaitersWoken {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: *key,
+    }
+}
+
+/// A registration stays after the invocation's result until the agent records the wake, once per
+/// waiter incarnation, in one fold and in incremental folds of these entries. Neither waiter entry
+/// moves the state index.
+#[test]
+fn rpc_waiters_stay_registered_until_woken() {
+    let retry = RetryConfig::default();
+    let idx = OplogIndex::from_u64;
+    let key = InvocationId(Uuid::new_v4());
+    let other = InvocationId(Uuid::new_v4());
+    let (first, second) = (rpc_waiter(1), rpc_waiter(2));
+    let fold = |baseline: &AgentStatusRecord, entries: Vec<(u64, OplogEntry)>| {
+        update_status_with_new_entries(
+            AgentMode::Durable,
+            baseline.clone(),
+            entries.into_iter().map(|(i, e)| (idx(i), e)).collect(),
+            &retry,
+        )
+        .unwrap()
+    };
+    let baseline = AgentStatusRecord {
+        oplog_idx: idx(10),
+        state_oplog_idx: idx(10),
+        ..AgentStatusRecord::default()
+    };
+    let registered = vec![
+        (11, started_invocation(&key)),
+        (12, rpc_waiter_registered(&key, &first)),
+        (13, rpc_waiter_registered(&key, &first)),
+        (14, rpc_waiter_registered(&key, &second)),
+        (15, rpc_waiter_registered(&other, &first)),
+    ];
+    let partial = fold(&baseline, registered.clone());
+    assert_eq!(partial.state_oplog_idx, idx(11));
+    assert_eq!(
+        partial.rpc_waiters[&key],
+        vec![first.clone(), second.clone()]
+    );
+
+    let finished = fold(&partial, vec![(16, finished_invocation(&key))]);
+    let whole = fold(
+        &baseline,
+        registered
+            .iter()
+            .cloned()
+            .chain([(16, finished_invocation(&key))])
+            .collect(),
+    );
+    assert_eq!(finished.rpc_waiters, whole.rpc_waiters);
+    assert_eq!(finished.rpc_waiters[&key], vec![first.clone(), second]);
+
+    let woken = fold(&finished, vec![(17, rpc_waiters_woken(&key))]);
+    assert_eq!(woken.rpc_waiters, HashMap::from([(other, vec![first])]));
+    assert_eq!((woken.oplog_idx, woken.state_oplog_idx), (idx(17), idx(16)));
+}
+
+/// A registration recorded after the invocation's result is not added, also when the result is in
+/// the same fold; a registration recorded before it is.
+#[test]
+fn rpc_waiter_registered_after_the_result_is_not_added() {
+    let retry = RetryConfig::default();
+    let idx = OplogIndex::from_u64;
+    let key = InvocationId(Uuid::new_v4());
+    let waiter = rpc_waiter(1);
+    let fold = |baseline: &AgentStatusRecord, entries: Vec<(u64, OplogEntry)>| {
+        update_status_with_new_entries(
+            AgentMode::Durable,
+            baseline.clone(),
+            entries.into_iter().map(|(i, e)| (idx(i), e)).collect(),
+            &retry,
+        )
+        .unwrap()
+    };
+    let baseline = AgentStatusRecord {
+        oplog_idx: idx(10),
+        ..AgentStatusRecord::default()
+    };
+    let finished = fold(
+        &baseline,
+        vec![
+            (11, started_invocation(&key)),
+            (12, finished_invocation(&key)),
+        ],
+    );
+
+    let late = fold(&finished, vec![(13, rpc_waiter_registered(&key, &waiter))]);
+    assert!(late.rpc_waiters.is_empty());
+
+    let same_fold = fold(
+        &baseline,
+        vec![
+            (11, started_invocation(&key)),
+            (12, finished_invocation(&key)),
+            (13, rpc_waiter_registered(&key, &waiter)),
+        ],
+    );
+    assert!(same_fold.rpc_waiters.is_empty());
+
+    let early = fold(
+        &baseline,
+        vec![
+            (11, started_invocation(&key)),
+            (12, rpc_waiter_registered(&key, &waiter)),
+            (13, finished_invocation(&key)),
+        ],
+    );
+    assert_eq!(early.rpc_waiters[&key], vec![waiter]);
+}
+
+/// A revert does not drop a registration: it is another agent's wait, not agent state.
+#[test]
+fn rpc_waiter_registration_survives_a_revert_of_its_region() {
+    let retry = RetryConfig::default();
+    let idx = OplogIndex::from_u64;
+    let key = InvocationId(Uuid::new_v4());
+    let waiter = rpc_waiter(1);
+    let entries: BTreeMap<OplogIndex, OplogEntry> = [
+        (11, started_invocation(&key)),
+        (12, rpc_waiter_registered(&key, &waiter)),
+        (
+            13,
+            OplogEntry::revert(
+                OplogRegion::from_range(11..=12),
+                ComponentRevision::INITIAL,
+                Box::new(Caller::anonymous()),
+            ),
+        ),
+    ]
+    .into_iter()
+    .map(|(i, e)| (idx(i), e))
+    .collect();
+    let reverted = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord {
+            oplog_idx: idx(10),
+            ..AgentStatusRecord::default()
+        },
+        entries,
+        &retry,
+    )
+    .unwrap();
+
+    assert_eq!(reverted.rpc_waiters[&key], vec![waiter]);
 }
 
 /// The execution-begun bit is set by a `Restart` and survives later folds without one.
@@ -697,7 +913,7 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
 
     let unmarked = fold(
         AgentStatusRecord::default(),
-        vec![(1, create_with_mark(false)), (2, OplogEntry::resumed())],
+        vec![(1, create_with_mark(false)), (2, OplogEntry::resumed(None))],
     );
     assert!(!unmarked.never_live);
     assert_eq!(unmarked.status, AgentStatus::Running);
@@ -706,7 +922,7 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
 
     let running = fold(
         AgentStatusRecord::default(),
-        vec![(1, create_with_mark(true)), (2, OplogEntry::resumed())],
+        vec![(1, create_with_mark(true)), (2, OplogEntry::resumed(None))],
     );
     assert!(running.never_live);
     assert_eq!(running.status, AgentStatus::Running);
@@ -748,7 +964,7 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
     assert_eq!(updated.status, AgentStatus::Running);
     assert_eq!(updated.reported_status(), AgentStatus::Sandboxed);
 
-    let interrupted = fold(updated, vec![(5, OplogEntry::interrupted())]);
+    let interrupted = fold(updated, vec![(5, OplogEntry::interrupted(None))]);
     assert!(interrupted.never_live);
     assert_eq!(interrupted.status, AgentStatus::Interrupted);
     assert_eq!(interrupted.reported_status(), AgentStatus::Sandboxed);
@@ -761,11 +977,15 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
         AgentStatusRecord::default(),
         vec![
             (1, create_with_mark(true)),
-            (2, OplogEntry::resumed()),
-            (3, OplogEntry::interrupted()),
+            (2, OplogEntry::resumed(None)),
+            (3, OplogEntry::interrupted(None)),
             (
                 4,
-                OplogEntry::revert(OplogRegion::from_range(3..=3), ComponentRevision::INITIAL),
+                OplogEntry::revert(
+                    OplogRegion::from_range(3..=3),
+                    ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
+                ),
             ),
         ],
     );
@@ -1371,6 +1591,7 @@ async fn last_error_gives_the_error_and_the_stderr_of_the_failed_invocation() {
         .add(
             OplogEntry::log(
                 None,
+                None,
                 golem_common::model::oplog::LogLevel::Stderr,
                 String::new(),
                 "boom\n".to_string(),
@@ -1658,6 +1879,7 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
                         InvocationEnd::Completed,
                         timestamp,
                     );
+                    status.invocations_since_snapshot += 1;
                     status
                 }
             },
@@ -1696,7 +1918,7 @@ async fn stale_recovery_success_must_not_clear_a_later_interrupt() {
                 status
             },
         )
-        .add(OplogEntry::interrupted(), |mut status| {
+        .add(OplogEntry::interrupted(None), |mut status| {
             status.status = AgentStatus::Interrupted;
             status
         })
@@ -1895,6 +2117,80 @@ fn retry_deadline_belongs_to_the_waiting_call_until_its_terminal() {
 }
 
 #[test]
+fn a_call_that_waits_out_its_retry_backoff_keeps_the_agent_retrying_until_its_own_end() {
+    // An HTTP send and the write of its request trailers run concurrently. The send fails and
+    // waits out its backoff in the call; the trailers write ends during that wait.
+    let (send, trailers) = (OplogIndex::from_u64(1), OplogIndex::from_u64(2));
+    let start = |name: &str| OplogEntry::Start {
+        timestamp: Timestamp::now_utc(),
+        parent_start_index: None,
+        function_name: HostFunctionName::Custom(name.to_string()),
+        invocation_id: None,
+        observational_owner: None,
+        request: None,
+        durable_function_type: DurableFunctionType::WriteRemote,
+        span_started: None,
+        denial: None,
+    };
+    let end = |start_index| OplogEntry::End {
+        timestamp: Timestamp::now_utc(),
+        start_index,
+        response: None,
+        forced_commit: false,
+        span_finished: None,
+        span_attributes: None,
+    };
+    let fold = |entries: &BTreeMap<OplogIndex, OplogEntry>| {
+        calculate_latest_worker_status(
+            AgentStatus::Running,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            &running_after(&DeletedRegions::default(), entries),
+            &RetryConfig::default(),
+            &DeletedRegions::default(),
+            &DeletedRegions::default(),
+            entries,
+            &mut None,
+            &mut None,
+        )
+        .0
+    };
+    let mut entries = BTreeMap::from([
+        (send, start("http send")),
+        (trailers, start("trailers write")),
+        (
+            OplogIndex::from_u64(3),
+            OplogEntry::error(
+                None,
+                OplogErrorKind::Invocation,
+                None,
+                AgentError::TransientError("in-function retry".to_string()),
+                send,
+                Some(RetryPolicyState::Counter(1)),
+                Some(Timestamp::from(10_000)),
+                Some(send),
+            ),
+        ),
+        (OplogIndex::from_u64(4), end(trailers)),
+        (OplogIndex::from_u64(5), start("log write")),
+    ]);
+    assert_eq!(
+        fold(&entries),
+        AgentStatus::Retrying,
+        "the sibling's End and a new Start during the backoff do not end the wait"
+    );
+
+    entries.insert(OplogIndex::from_u64(6), end(send));
+    assert_eq!(
+        fold(&entries),
+        AgentStatus::Running,
+        "the End of the call that waited ends the retry"
+    );
+}
+
+#[test]
 fn repeated_infrastructure_recovery_failures_do_not_consume_invocation_retry_state() {
     let invocation_retry_from = OplogIndex::from_u64(10);
     let recovery_retry_from = OplogIndex::from_u64(20);
@@ -2049,6 +2345,7 @@ async fn invocation_local_failure_finishes_only_its_key_and_keeps_the_agent_idle
             ),
             move |mut status, timestamp| {
                 expect_ended(&mut status, failed, InvocationEnd::Failed, timestamp);
+                status.invocations_since_snapshot += 1;
                 status.status = AgentStatus::Idle;
                 status
             },
@@ -2255,9 +2552,9 @@ fn an_unsettled_result_keeps_the_agent_running_through_lifecycle_hints_until_it_
     for terminal in [finished, failed] {
         let mut entries = vec![terminal];
         assert_eq!(fold(&entries), (AgentStatus::Running, Some(invocation)));
-        entries.push(OplogEntry::interrupted());
+        entries.push(OplogEntry::interrupted(None));
         assert_eq!(fold(&entries), (AgentStatus::Interrupted, Some(invocation)));
-        entries.push(OplogEntry::resumed());
+        entries.push(OplogEntry::resumed(None));
         assert_eq!(fold(&entries), (AgentStatus::Running, Some(invocation)));
         entries.push(OplogEntry::error(
             None,
@@ -2340,7 +2637,7 @@ async fn repeated_lifecycle_hints_preserve_completed_and_suspended_invocations()
             status
         })
         .add(OplogEntry::suspend(), |status| status)
-        .add(OplogEntry::interrupted(), |mut status| {
+        .add(OplogEntry::interrupted(None), |mut status| {
             status.status = AgentStatus::Interrupted;
             status
         })
@@ -2797,7 +3094,7 @@ fn only_an_exhausted_invocation_give_up_of_the_primary_store_fails_a_settling_re
             None,
             None,
         ),
-        OplogEntry::interrupted(),
+        OplogEntry::interrupted(None),
         OplogEntry::suspend(),
     ] {
         assert_eq!(
@@ -3063,8 +3360,9 @@ fn rejection_error_is_attributed_to_the_cancelled_invocation_while_another_runs(
         let (results, current) = fold_results(vec![
             pending_invocation_entry(&denied),
             started_invocation(&running),
-            OplogEntry::cancel_pending_invocation(denied),
+            OplogEntry::cancel_pending_invocation(denied, None),
             OplogEntry::log(
+                None,
                 None,
                 golem_common::model::oplog::LogLevel::Stderr,
                 String::new(),
@@ -3099,7 +3397,7 @@ fn invalid_request_rejection_before_start_is_a_failure_and_not_a_cancellation() 
     // a result first. The error that follows it must replace it.
     let (results, current) = fold_results(vec![
         pending_invocation_entry(&rejected),
-        OplogEntry::cancel_pending_invocation(rejected),
+        OplogEntry::cancel_pending_invocation(rejected, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -3130,7 +3428,7 @@ fn invocation_results_point_at_their_request_entry() {
         pending_invocation_entry(&queued),
         pending_invocation_entry(&cancelled),
         finished_invocation(&running),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         started_invocation(&queued),
         OplogEntry::exited(),
     ]);
@@ -3564,7 +3862,11 @@ fn revert_validation_preserves_prior_revert_while_removing_crossed_snapshot_base
     let entries = BTreeMap::from([
         (
             OplogIndex::from_u64(10),
-            OplogEntry::revert(OplogRegion::from_range(4..=9), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(4..=9),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
         (
             OplogIndex::from_u64(20),
@@ -3658,7 +3960,11 @@ fn revert_validation_removes_only_crossed_assisted_promotion() {
             (OplogIndex::from_u64(4), successful_update),
             (
                 OplogIndex::from_u64(5),
-                OplogEntry::revert(OplogRegion::from_range(2..=4), ComponentRevision::INITIAL),
+                OplogEntry::revert(
+                    OplogRegion::from_range(2..=4),
+                    ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
+                ),
             ),
         ]),
         &OplogRegion::from_range(3..=5),
@@ -3998,6 +4304,7 @@ fn prospective_revert_keeps_deletions_from_revert_records_it_drops() {
                 end: OplogIndex::from_u64(6),
             },
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ),
     );
     let prospective_status = update_status_with_new_entries(
@@ -4396,6 +4703,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
     assert_eq!(from_start, expected);
     assert_eq!(from_pending_baseline, expected);
     assert_eq!(expected.status, AgentStatus::Idle);
+    assert_eq!(expected.invocations_since_snapshot, 1);
     assert!(expected.pending_invocations.is_empty());
     assert!(expected.running.is_empty());
     assert_eq!(
@@ -4438,6 +4746,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
         .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(actual.status, AgentStatus::Idle);
+        assert_eq!(actual.invocations_since_snapshot, 1);
         assert!(actual.pending_invocations.is_empty());
         assert!(actual.running.is_empty());
         assert_eq!(
@@ -5916,7 +6225,11 @@ async fn a_rebuild_with_regions_covering_the_empty_baseline_is_corrupt() {
     {
         let mut test_case = TestCase::builder(0).build();
         test_case.entries.push(TestEntry {
-            oplog_entry: OplogEntry::revert(region, ComponentRevision::INITIAL),
+            oplog_entry: OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             expected_status: AgentStatusRecord::default(),
         });
         let reader = StatusOplogReader::new(
@@ -6162,6 +6475,7 @@ impl TestCaseBuilder {
                     InvocationEnd::Completed,
                     timestamp,
                 );
+                status.invocations_since_snapshot += 1;
                 if awaits_settlement {
                     let result = status
                         .invocation_results
@@ -6291,6 +6605,7 @@ impl TestCaseBuilder {
                     files: SnapshotFiles::named(filesystem_snapshot.clone()),
                     bootstrap: None,
                 });
+                status.invocations_since_snapshot = 0;
                 status
             },
         )
@@ -6332,7 +6647,11 @@ impl TestCaseBuilder {
             .expected_status
             .clone();
         self.add(
-            OplogEntry::revert(region.clone(), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region.clone(),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             move |mut status| {
                 let revert_generation = status
                     .invocation_results
@@ -6361,6 +6680,7 @@ impl TestCaseBuilder {
                 status.component_revision_start_index = old_status.component_revision_start_index;
                 status.authoritative_snapshot = old_status.authoritative_snapshot;
                 status.last_automatic_snapshot = old_status.last_automatic_snapshot;
+                status.invocations_since_snapshot = old_status.invocations_since_snapshot;
                 status.previous_usable_automatic_snapshot =
                     old_status.previous_usable_automatic_snapshot;
                 status.secret_stand_ins = old_status.secret_stand_ins;
@@ -6407,7 +6727,7 @@ impl TestCaseBuilder {
     }
 
     pub fn cancel_pending_invocation(self, idempotency_key: InvocationId) -> Self {
-        let entry = OplogEntry::cancel_pending_invocation(idempotency_key).rounded();
+        let entry = OplogEntry::cancel_pending_invocation(idempotency_key, None).rounded();
         self.add_at(entry, move |mut status, timestamp| {
             let request = status
                 .pending_invocations
@@ -6471,6 +6791,7 @@ impl TestCaseBuilder {
                 );
                 status.status = AgentStatus::Idle;
                 status.current_retry_state.clear();
+                status.invocations_since_snapshot += 1;
                 status
             },
         )
@@ -7019,6 +7340,7 @@ impl OplogService for TestCase {
         _lifecycle: &mut crate::services::oplog::OplogLifecycleGuard,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _fingerprint: golem_common::model::AgentFingerprint,
         _expected_epoch: Option<golem_common::model::ShardEpoch>,
     ) -> Result<(), crate::services::oplog::OplogError> {
         unreachable!()
@@ -7442,6 +7764,7 @@ async fn incremental_fold_does_not_download_payload_reverted_in_later_chunk() {
                 end: OplogIndex::from_u64(3),
             },
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ),
         expected_status: baseline.clone(),
     });
@@ -8045,6 +8368,7 @@ fn activate_plugin_initializes_checkpoint() {
         OplogEntry::ActivatePlugin {
             timestamp: Timestamp::now_utc(),
             installation_id: grant_id,
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
         },
     )]);
 
@@ -8091,6 +8415,7 @@ fn activate_plugin_does_not_overwrite_existing_checkpoint() {
         OplogEntry::ActivatePlugin {
             timestamp: Timestamp::now_utc(),
             installation_id: grant_id,
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
         },
     )]);
 
@@ -8156,6 +8481,7 @@ fn oplog_processor_checkpoints_fold_to_one_result_from_every_baseline_and_in_eve
             OplogEntry::DeactivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
         (
@@ -8176,6 +8502,7 @@ fn oplog_processor_checkpoints_fold_to_one_result_from_every_baseline_and_in_eve
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
     ]);
@@ -8267,6 +8594,7 @@ fn a_second_activation_keeps_the_progress_of_an_active_plugin() {
     let entries = BTreeMap::from([(
         OplogIndex::from_u64(10),
         OplogEntry::ActivatePlugin {
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             timestamp: Timestamp::now_utc(),
             installation_id: grant_id,
         },
@@ -8391,6 +8719,7 @@ fn a_deactivation_keeps_the_checkpoint_state_of_a_plugin_with_entries_in_flight(
         (
             OplogIndex::from_u64(3),
             OplogEntry::DeactivatePlugin {
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
             },
@@ -8471,6 +8800,7 @@ fn an_activation_in_a_deleted_region_is_not_applied() {
     let entries = BTreeMap::from([(
         activation,
         OplogEntry::ActivatePlugin {
+            requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             timestamp: Timestamp::now_utc(),
             installation_id: grant_id,
         },
@@ -8525,6 +8855,7 @@ fn deactivate_then_reactivate_seeds_new_checkpoint() {
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
         (
@@ -8532,6 +8863,7 @@ fn deactivate_then_reactivate_seeds_new_checkpoint() {
             OplogEntry::DeactivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
         (
@@ -8539,6 +8871,7 @@ fn deactivate_then_reactivate_seeds_new_checkpoint() {
             OplogEntry::ActivatePlugin {
                 timestamp: Timestamp::now_utc(),
                 installation_id: grant_id,
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
             },
         ),
     ]);
@@ -8788,6 +9121,7 @@ fn reverted_card_revoked_cascade_still_records_revoked_cards() {
                     end: OplogIndex::from_u64(1),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -9211,7 +9545,11 @@ fn received_card_transfer_index_is_sticky_across_skipped_and_deleted_regions() {
         ),
         (
             deleted_index.next(),
-            OplogEntry::revert(OplogRegion::from_range(10..=10), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(10..=10),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
     ]);
 
@@ -9544,6 +9882,7 @@ fn reverted_card_transfer_confirmation_still_closes_pending_transfer() {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -9702,6 +10041,7 @@ fn queued_card_event_survives_deleted_region_without_terminal() {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -9743,6 +10083,7 @@ fn terminal_card_event_in_deleted_region_cleans_pending_event() {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -9780,6 +10121,7 @@ fn card_revoked_entry_is_recorded_even_in_deleted_region() {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
         ),
     ]);
@@ -10231,6 +10573,7 @@ mod region_fold {
         OplogEntry::revert(
             OplogRegion::from_index_range(idx(start)..=idx(end)),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         )
     }
 
@@ -11269,8 +11612,8 @@ fn rejection_after_a_user_cancellation_stays_cancelled_when_the_fold_splits_the_
     let cancelled = InvocationId(Uuid::new_v4());
     let entries = vec![
         pending_invocation_entry(&cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -11315,8 +11658,8 @@ fn rejection_after_a_user_cancellation_keeps_the_cancellation_as_the_result() {
     // then failed: the rejection pair follows the committed cancellation.
     let (results, _current) = fold_results(vec![
         pending_invocation_entry(&cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -11346,7 +11689,7 @@ fn withdrawing_a_queued_duplicate_keeps_the_finished_result() {
         started_invocation(&key),
         finished_invocation(&key),
         pending_invocation_entry(&key),
-        OplogEntry::cancel_pending_invocation(key),
+        OplogEntry::cancel_pending_invocation(key, None),
     ]
     .into_iter()
     .enumerate()
@@ -11362,6 +11705,7 @@ fn withdrawing_a_queued_duplicate_keeps_the_finished_result() {
             requests,
             &DeletedRegions::default(),
             &BTreeMap::from([(index, entry)]),
+            &mut 0,
         );
     }
 
@@ -11374,8 +11718,8 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
     let cancelled = InvocationId(Uuid::new_v4());
     let entries: BTreeMap<OplogIndex, OplogEntry> = [
         pending_invocation_entry(&cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -11393,6 +11737,7 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
     .collect();
     let baseline = AgentStatusRecord {
         oplog_idx: OplogIndex::INITIAL,
+        invocations_since_snapshot: 1,
         ..AgentStatusRecord::default()
     };
 
@@ -11406,6 +11751,10 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
     assert_eq!(
         whole.invocation_results.get(&cancelled),
         Some(&OplogIndex::from_u64(3))
+    );
+    assert_eq!(
+        whole.invocations_since_snapshot, 1,
+        "a rejection after user cancellation must not count as a completion"
     );
 
     // The chunk boundary falls between the two entries of the rejection pair.
@@ -11428,6 +11777,52 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
         Some(&OplogIndex::from_u64(3)),
         "the user cancellation at 3 must stay the result; the late rejection at 5 replaced it"
     );
+    assert_eq!(
+        split.invocations_since_snapshot, 1,
+        "splitting the rejection pair must not change the completion count"
+    );
+}
+
+#[test]
+fn a_background_give_up_does_not_count_a_settling_invocation_twice() {
+    for give_up in [
+        background_error(RetryPolicyState::Terminal),
+        OplogEntry::exited(),
+    ] {
+        let key = InvocationId(Uuid::new_v4());
+        let entries: BTreeMap<OplogIndex, OplogEntry> =
+            [started_invocation(&key), finished_awaiting(&key), give_up]
+                .into_iter()
+                .enumerate()
+                .map(|(offset, entry)| (OplogIndex::from_u64(offset as u64 + 2), entry))
+                .collect();
+        let baseline = AgentStatusRecord {
+            oplog_idx: OplogIndex::INITIAL,
+            invocations_since_snapshot: 1,
+            ..AgentStatusRecord::default()
+        };
+
+        let whole = update_status_with_new_entries(
+            AgentMode::Durable,
+            baseline.clone(),
+            entries.clone(),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(whole.invocations_since_snapshot, 2);
+
+        let mut split = baseline;
+        for (index, entry) in entries {
+            split = update_status_with_new_entries(
+                AgentMode::Durable,
+                split,
+                BTreeMap::from([(index, entry)]),
+                &RetryConfig::default(),
+            )
+            .unwrap();
+        }
+        assert_eq!(split.invocations_since_snapshot, 2);
+    }
 }
 
 /// The expected running invocation after its `AgentInvocationStarted` entry: it takes the
@@ -11564,7 +11959,7 @@ fn every_result_entry_gives_its_end() {
     assert_eq!(
         ends(vec![
             pending_invocation_entry(&cancelled),
-            OplogEntry::cancel_pending_invocation(cancelled),
+            OplogEntry::cancel_pending_invocation(cancelled, None),
         ]),
         vec![(cancelled, InvocationEnd::Cancelled)]
     );
@@ -11595,7 +11990,7 @@ fn every_result_entry_gives_its_end() {
     // A rejection after its cancellation is a failure that keeps the cancelled request.
     let (results, _) = fold_positions(&[
         pending_invocation_entry(&cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -11640,8 +12035,8 @@ fn a_retry_marker_a_suspension_and_a_resume_change_the_running_invocation_withou
     assert_eq!(results.len(), 1);
 
     // Startup writes `Resumed` when it resumes an interrupted invocation.
-    let resumed = OplogEntry::resumed();
-    let (_, running) = fold_positions(&[started, OplogEntry::interrupted(), resumed.clone()]);
+    let resumed = OplogEntry::resumed(None);
+    let (_, running) = fold_positions(&[started, OplogEntry::interrupted(None), resumed.clone()]);
     let running = running.expect("the invocation still runs");
     assert_eq!(
         running.phase(),
@@ -11690,7 +12085,7 @@ fn an_external_payload_keeps_the_operation_of_its_entry() {
             (OplogIndex::from_u64(1), external),
             (
                 OplogIndex::from_u64(2),
-                OplogEntry::cancel_pending_invocation(key),
+                OplogEntry::cancel_pending_invocation(key, None),
             ),
         ]),
         &RetryConfig::default(),
@@ -11909,7 +12304,7 @@ fn cancelled_standalone_retention_survives_every_checkpoint_cut() {
     if let OplogEntry::PendingAgentInvocation { timestamp, .. } = &mut pending {
         *timestamp = Timestamp::from(1_000u64);
     }
-    let mut cancelled = OplogEntry::cancel_pending_invocation(key);
+    let mut cancelled = OplogEntry::cancel_pending_invocation(key, None);
     if let OplogEntry::CancelPendingInvocation { timestamp, .. } = &mut cancelled {
         *timestamp = Timestamp::from(5_000u64);
     }
@@ -12263,9 +12658,13 @@ mod status_baseline {
                     OplogEntry::CancelPendingInvocation {
                         timestamp,
                         invocation_id: key,
+                        requester: None,
                     }
                 }
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::InvocationFailed(count) => OplogEntry::error(
                 None,
@@ -12292,7 +12691,10 @@ mod status_baseline {
                     Some(Timestamp::from(2_000 + u64::from(*choice))),
                     Some(start_index),
                 ),
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::RecoveryFailed => OplogEntry::error(
                 None,
@@ -12351,15 +12753,20 @@ mod status_baseline {
                 Some(name) => OplogEntry::snapshot_confirmed(name),
                 None => OplogEntry::Exited { timestamp },
             },
-            Generated::Interrupted => OplogEntry::Interrupted { timestamp },
+            Generated::Interrupted => OplogEntry::Interrupted {
+                timestamp,
+                requester: None,
+            },
             Generated::Suspended => OplogEntry::Suspend { timestamp },
             Generated::Exited => OplogEntry::Exited { timestamp },
             Generated::Restarted => OplogEntry::Restart { timestamp },
             Generated::ActivatePlugin(second) => OplogEntry::ActivatePlugin {
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
                 timestamp,
                 installation_id: GRANTS[usize::from(*second)],
             },
             Generated::DeactivatePlugin(second) => OplogEntry::DeactivatePlugin {
+                requester: Box::new(golem_common::model::caller::Caller::anonymous()),
                 timestamp,
                 installation_id: GRANTS[usize::from(*second)],
             },
@@ -12375,7 +12782,10 @@ mod status_baseline {
                 (Some(admission), Some(snapshot)) => {
                     assisted_strategy(admission + 1, admission, 1, snapshot, None)
                 }
-                _ => OplogEntry::Interrupted { timestamp },
+                _ => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::UpdateSucceeded(choice) => OplogEntry::successful_update(
                 revision(index + 1),
@@ -12386,10 +12796,19 @@ mod status_baseline {
                 None,
             ),
             Generated::UpdateFailed => failed(index + 1, None),
-            Generated::Revert(choice) => earlier_region(*choice, index)
-                .map_or(OplogEntry::Interrupted { timestamp }, |region| {
-                    OplogEntry::revert(region, ComponentRevision::INITIAL)
-                }),
+            Generated::Revert(choice) => earlier_region(*choice, index).map_or(
+                OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
+                |region| {
+                    OplogEntry::revert(
+                        region,
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    )
+                },
+            ),
             Generated::StreamSessionPrepared => {
                 let mut key = crate::durable_host::durable_stream::tests::identity().invocation;
                 key.idempotency_key = InvocationId(Uuid::new_v4());
@@ -12416,7 +12835,10 @@ mod status_baseline {
                         },
                     },
                 )),
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::CardRevokeQueued => {
                 let card_id = CardId::new();
@@ -12459,7 +12881,10 @@ mod status_baseline {
                         holder("target"),
                     )),
                 ),
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::CardTransferStarted(choice) => match select(&state.transfers, *choice) {
                 Some(transfer) => OplogEntry::card_transfer_started(
@@ -12470,7 +12895,10 @@ mod status_baseline {
                     holder("target"),
                     1,
                 ),
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::CardTransferConfirmed(choice) => match select(&state.transfers, *choice) {
                 Some(transfer) => OplogEntry::card_transfer_confirmed(
@@ -12480,7 +12908,10 @@ mod status_baseline {
                     transfer.child.card_id(),
                     holder("target"),
                 ),
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::CardTransferReceived => OplogEntry::card_event_queued(
                 None,
@@ -12504,14 +12935,20 @@ mod status_baseline {
                     span_finished: None,
                     span_attributes: None,
                 },
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::EntityDelivered(choice) => match select(&state.starts, *choice) {
                 Some(start_index) => OplogEntry::CompletionDelivered {
                     timestamp,
                     start_index,
                 },
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::SetRetryPolicy(second) => OplogEntry::SetRetryPolicy {
                 timestamp,
@@ -12619,7 +13056,10 @@ mod status_baseline {
                     span_finished: None,
                     span_attributes: None,
                 },
-                None => OplogEntry::Interrupted { timestamp },
+                None => OplogEntry::Interrupted {
+                    timestamp,
+                    requester: None,
+                },
             },
             Generated::ExportForkAdmitted(choice) => export_fork_admission(
                 AgentId::from_parts(8, u128::from(choice % 4)),
@@ -12781,6 +13221,7 @@ fn retained_test_case() -> TestCase {
                     end: OplogIndex::from_u64(2),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
             |status| status,
         )
@@ -12792,6 +13233,7 @@ fn retained_test_case() -> TestCase {
                     end: OplogIndex::from_u64(4),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
             |status| status,
         )
@@ -12986,13 +13428,17 @@ fn the_status_gives_the_decoding_revision_at_each_index_also_inside_deleted_regi
     let create = TestCase::builder(1).build().entries[0].oplog_entry.clone();
     let entries: BTreeMap<OplogIndex, OplogEntry> = [
         (1, create),
-        (2, OplogEntry::resumed()),
+        (2, OplogEntry::resumed(None)),
         (3, update(2)),
         (4, successful(2)),
         (5, OplogEntry::grow_memory(8)),
         (
             6,
-            OplogEntry::revert(OplogRegion::from_range(3..=5), revision(1)),
+            OplogEntry::revert(
+                OplogRegion::from_range(3..=5),
+                revision(1),
+                Box::new(Caller::anonymous()),
+            ),
         ),
         (7, OplogEntry::grow_memory(8)),
         (8, update(3)),
@@ -13000,7 +13446,11 @@ fn the_status_gives_the_decoding_revision_at_each_index_also_inside_deleted_regi
         (10, OplogEntry::grow_memory(8)),
         (
             11,
-            OplogEntry::revert(OplogRegion::from_range(2..=10), revision(1)),
+            OplogEntry::revert(
+                OplogRegion::from_range(2..=10),
+                revision(1),
+                Box::new(Caller::anonymous()),
+            ),
         ),
         (12, OplogEntry::grow_memory(8)),
     ]

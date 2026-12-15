@@ -14,19 +14,16 @@
 
 use crate::durable_host::rdbms::{
     FromRdbmsValue, RdbmsConnection, RdbmsDurabilityPairs, RdbmsResultStreamEntry,
-    RdbmsTransactionEntry, begin_db_transaction, db_connection_drop, db_connection_durable_execute,
-    db_connection_durable_query, db_connection_durable_query_stream, db_result_stream_drop,
-    db_result_stream_durable_get_columns, db_result_stream_durable_get_next,
-    db_transaction_durable_commit, db_transaction_durable_execute, db_transaction_durable_query,
-    db_transaction_durable_query_stream, db_transaction_durable_rollback, open_db_connection,
+    RdbmsTransactionEntry, db_connection_drop, db_result_stream_drop, open_db_connection, ops,
 };
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::rdbms::postgres::{
     Composite, CompositeType, Datebound, Daterange, DbColumn, DbColumnType, DbResult, DbRow,
     DbValue, Domain, DomainType, Enumeration, EnumerationType, Error, Host, HostDbConnection,
-    HostDbResultStream, HostDbTransaction, HostLazyDbColumnType, HostLazyDbValue, Int4bound,
-    Int4range, Int8bound, Int8range, Interval, Numbound, Numrange, Range, RangeType, SparseVec,
-    Tsbound, Tsrange, Tstzbound, Tstzrange, ValueBound, ValuesRange,
+    HostDbConnectionWithStore, HostDbResultStream, HostDbResultStreamWithStore, HostDbTransaction,
+    HostDbTransactionWithStore, HostLazyDbColumnType, HostLazyDbValue, Int4bound, Int4range,
+    Int8bound, Int8range, Interval, Numbound, Numrange, Range, RangeType, SparseVec, Tsbound,
+    Tsrange, Tstzbound, Tstzrange, ValueBound, ValuesRange,
 };
 use crate::preview2::golem::rdbms::types::Timetz;
 use crate::services::rdbms::postgres::PostgresType;
@@ -37,7 +34,7 @@ use bit_vec::BitVec;
 use golem_common::model::oplog::host_functions::*;
 use std::ops::Bound;
 use std::str::FromStr;
-use wasmtime::component::{Resource, ResourceTable};
+use wasmtime::component::{Accessor, HasSelf, Resource, ResourceTable};
 use wasmtime_wasi::IoView;
 
 impl RdbmsDurabilityPairs for PostgresType {
@@ -59,125 +56,166 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
 pub type PostgresDbConnection = RdbmsConnection<PostgresType>;
 
 impl<Ctx: WorkerCtx> HostDbConnection for DurableWorkerCtx<Ctx> {
+    async fn drop(&mut self, rep: Resource<PostgresDbConnection>) -> anyhow::Result<()> {
+        db_connection_drop(self, rep).await
+    }
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> HostDbConnectionWithStore<U>
+    for HasSelf<DurableWorkerCtx<Ctx>>
+{
     async fn open(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         address: String,
     ) -> anyhow::Result<Result<Resource<PostgresDbConnection>, Error>> {
-        open_db_connection(address, self).await
+        Ok(open_db_connection(accessor, address)
+            .await?
+            .map_err(Error::from))
     }
 
     async fn query(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<PostgresDbConnection>,
         statement: String,
         params: Vec<DbValue>,
     ) -> anyhow::Result<Result<DbResult, Error>> {
-        db_connection_durable_query(statement, params, self, &self_).await
+        Ok(ops::db_connection_query(accessor, self_, statement, params)
+            .await?
+            .map_err(Error::from))
     }
 
     async fn query_stream(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<PostgresDbConnection>,
         statement: String,
         params: Vec<DbValue>,
     ) -> anyhow::Result<Result<Resource<DbResultStreamEntry>, Error>> {
-        db_connection_durable_query_stream(statement, params, self, &self_).await
+        Ok(
+            ops::db_connection_query_stream(accessor, self_, statement, params)
+                .await?
+                .map_err(Error::from),
+        )
     }
 
     async fn execute(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<PostgresDbConnection>,
         statement: String,
         params: Vec<DbValue>,
     ) -> anyhow::Result<Result<u64, Error>> {
-        db_connection_durable_execute(statement, params, self, &self_).await
+        Ok(
+            ops::db_connection_execute(accessor, self_, statement, params)
+                .await?
+                .map_err(Error::from),
+        )
     }
 
     async fn begin_transaction(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<PostgresDbConnection>,
     ) -> anyhow::Result<Result<Resource<DbTransactionEntry>, Error>> {
-        begin_db_transaction(self, &self_).await
-    }
-
-    async fn drop(&mut self, rep: Resource<PostgresDbConnection>) -> anyhow::Result<()> {
-        db_connection_drop(self, rep).await
+        Ok(ops::db_connection_begin_transaction(accessor, self_)
+            .await?
+            .map_err(Error::from))
     }
 }
 
 pub type DbResultStreamEntry = RdbmsResultStreamEntry<PostgresType>;
 
 impl<Ctx: WorkerCtx> HostDbResultStream for DurableWorkerCtx<Ctx> {
-    async fn get_columns(
-        &mut self,
-        self_: Resource<DbResultStreamEntry>,
-    ) -> anyhow::Result<Result<Vec<DbColumn>, Error>> {
-        db_result_stream_durable_get_columns(self, &self_).await
-    }
-
-    async fn get_next(
-        &mut self,
-        self_: Resource<DbResultStreamEntry>,
-    ) -> anyhow::Result<Result<Option<Vec<DbRow>>, Error>> {
-        db_result_stream_durable_get_next(self, &self_).await
-    }
-
     async fn drop(&mut self, rep: Resource<DbResultStreamEntry>) -> anyhow::Result<()> {
         db_result_stream_drop(self, rep).await
     }
 }
 
+impl<U: Send + 'static, Ctx: WorkerCtx> HostDbResultStreamWithStore<U>
+    for HasSelf<DurableWorkerCtx<Ctx>>
+{
+    async fn get_columns(
+        accessor: &Accessor<U, Self>,
+        self_: Resource<DbResultStreamEntry>,
+    ) -> anyhow::Result<Result<Vec<DbColumn>, Error>> {
+        Ok(ops::db_result_stream_get_columns(accessor, self_)
+            .await?
+            .map_err(Error::from))
+    }
+
+    async fn get_next(
+        accessor: &Accessor<U, Self>,
+        self_: Resource<DbResultStreamEntry>,
+    ) -> anyhow::Result<Result<Option<Vec<DbRow>>, Error>> {
+        Ok(ops::db_result_stream_get_next(accessor, self_)
+            .await?
+            .map_err(Error::from))
+    }
+}
+
 pub type DbTransactionEntry = RdbmsTransactionEntry<PostgresType>;
 
-impl<Ctx: WorkerCtx> HostDbTransaction for DurableWorkerCtx<Ctx> {
+impl<Ctx: WorkerCtx> HostDbTransaction for DurableWorkerCtx<Ctx> {}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> HostDbTransactionWithStore<U>
+    for HasSelf<DurableWorkerCtx<Ctx>>
+{
     async fn query(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<DbTransactionEntry>,
         statement: String,
         params: Vec<DbValue>,
     ) -> anyhow::Result<Result<DbResult, Error>> {
-        db_transaction_durable_query(statement, params, self, &self_).await
+        Ok(
+            ops::db_transaction_query(accessor, self_, statement, params)
+                .await?
+                .map_err(Error::from),
+        )
     }
 
     async fn query_stream(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<DbTransactionEntry>,
         statement: String,
         params: Vec<DbValue>,
     ) -> anyhow::Result<Result<Resource<DbResultStreamEntry>, Error>> {
-        db_transaction_durable_query_stream(statement, params, self, &self_).await
+        Ok(
+            ops::db_transaction_query_stream(accessor, self_, statement, params)
+                .await?
+                .map_err(Error::from),
+        )
     }
 
     async fn execute(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<DbTransactionEntry>,
         statement: String,
         params: Vec<DbValue>,
     ) -> anyhow::Result<Result<u64, Error>> {
-        db_transaction_durable_execute(statement, params, self, &self_).await
+        Ok(
+            ops::db_transaction_execute(accessor, self_, statement, params)
+                .await?
+                .map_err(Error::from),
+        )
     }
 
     async fn commit(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<DbTransactionEntry>,
     ) -> anyhow::Result<Result<(), Error>> {
-        db_transaction_durable_commit(self, &self_).await
+        Ok(ops::db_transaction_commit(accessor, self_)
+            .await?
+            .map_err(Error::from))
     }
 
     async fn rollback(
-        &mut self,
+        accessor: &Accessor<U, Self>,
         self_: Resource<DbTransactionEntry>,
     ) -> anyhow::Result<Result<(), Error>> {
-        db_transaction_durable_rollback(self, &self_).await
+        Ok(ops::db_transaction_rollback(accessor, self_)
+            .await?
+            .map_err(Error::from))
     }
-}
 
-impl<U: Send + 'static, Ctx: WorkerCtx>
-    crate::preview2::golem::rdbms::postgres::HostDbTransactionWithStore<U>
-    for wasmtime::component::HasSelf<DurableWorkerCtx<Ctx>>
-{
     async fn drop(
-        accessor: &wasmtime::component::Accessor<U, Self>,
+        accessor: &Accessor<U, Self>,
         rep: Resource<DbTransactionEntry>,
     ) -> anyhow::Result<()> {
         super::drop::drop_transaction(accessor, accessor.getter(), rep).await

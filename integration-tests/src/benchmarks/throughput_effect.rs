@@ -116,11 +116,15 @@ impl Benchmark for ThroughputLargeInputEffect {
         _benchmark_context: &Self::BenchmarkContext,
         context: &Self::IterationContext,
     ) -> BenchmarkResultValue {
+        let recorder = BenchmarkRecorder::new();
         let calls = context
             .agent_ids
             .iter()
             .map(|id| {
                 invoke_and_await_agent(
+                    &recorder,
+                    "",
+                    None,
                     &context.user,
                     &context.component,
                     id,
@@ -129,7 +133,7 @@ impl Benchmark for ThroughputLargeInputEffect {
                 )
             })
             .collect::<Vec<_>>();
-        for result in calls.join().await {
+        for result in futures::future::try_join_all(calls).await? {
             check_length(&result.value, self.config.length)?;
         }
         Ok(())
@@ -141,29 +145,38 @@ impl Benchmark for ThroughputLargeInputEffect {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
+        let recorder = &recorder;
         let calls = context
             .agent_ids
             .iter()
-            .map(|id| async move {
+            .enumerate()
+            .map(|(idx, id)| async move {
                 let mut results = vec![];
                 for _ in 0..100 {
                     results.push(
                         invoke_and_await_agent(
+                            recorder,
+                            "effect-agent-",
+                            Some(idx),
                             &context.user,
                             &context.component,
                             id,
                             "largeInput",
                             data_value!(vec![0u8; self.config.length]),
                         )
-                        .await,
+                        .await?,
                     );
                 }
-                results
+                Ok::<_, golem_test_framework::benchmark::BenchmarkError>(results)
             })
             .collect::<Vec<_>>();
-        for (idx, results) in calls.join().await.iter().enumerate() {
+        let results = calls
+            .join()
+            .await
+            .into_iter()
+            .collect::<BenchmarkResultValue<Vec<_>>>()?;
+        for results in &results {
             for result in results {
-                result.record(&recorder, "effect-agent-", &idx.to_string());
                 check_length(&result.value, self.config.length)?;
             }
         }

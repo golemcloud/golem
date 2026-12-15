@@ -819,15 +819,16 @@ describe('component exports', () => {
       }),
       getConfigValue(path, graph) {
         expect(graph.typeNodes.length).toBeGreaterThan(0);
-        if (path.join('.') === 'group.title')
+        if (path.join('.') === 'group')
           return title === undefined
             ? { valueNodes: [{ tag: 'option-value', val: undefined }], root: 0 }
             : {
                 valueNodes: [
                   { tag: 'string-value', val: title },
-                  { tag: 'option-value', val: 0 },
+                  { tag: 'record-value', val: [0] },
+                  { tag: 'option-value', val: 1 },
                 ],
-                root: 1,
+                root: 2,
               };
         expect(path).toEqual(['key']);
         configReads++;
@@ -1032,7 +1033,6 @@ describe('component exports', () => {
       payload: {
         tag: 'record',
         fields: [
-          { tag: 'string', value: 'right' },
           {
             tag: 'list',
             elements: [
@@ -1118,12 +1118,11 @@ describe('component exports', () => {
     });
     expect((await invoke(['valibot'], unit)).result.value).toEqual({
       valueNodes: [
-        { tag: 'string-value', val: 'label' },
         { tag: 'string-value', val: 'four' },
-        { tag: 'record-value', val: [0, 1] },
-        { tag: 'variant-value', val: { case_: 1, payload: 2 } },
+        { tag: 'record-value', val: [0] },
+        { tag: 'variant-value', val: { case_: 1, payload: 1 } },
       ],
-      root: 3,
+      root: 2,
     });
     let drops = 0;
     const raw = {

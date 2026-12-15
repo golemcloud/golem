@@ -21,8 +21,14 @@ use crate::durable_host::concurrent::{Cancellable, DurableCallSession};
 use crate::durable_host::durability::DurabilityHost;
 use crate::durable_host::with_import_access;
 use crate::services::rpc::{Rpc, RpcDemand, RpcError as InternalRpcError};
+use crate::worker::suspension::{
+    RpcActivityRevoker, RpcWaitResume, RpcWaitTarget, WaiterRegistration,
+};
 use crate::workerctx::{InvocationContextManagement, WorkerCtx};
 use golem_api_grpc::proto::golem::worker::InvocationStart;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    InvocationHandleOperation, InvocationHandleSuccess, invocation_handle_success,
+};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMethodInput, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
@@ -187,10 +193,61 @@ where
     }
 }
 
+/// What a [`suspendable`] wait waits for.
+pub enum AwaitedRpc {
+    /// A remote step on the invocation `Some((id, auth))`, whose owner the agent registers with
+    /// as `auth` before it suspends, so that the owner wakes it.
+    Step(Option<Box<(OwnedInvocationId, AuthCtx)>>),
+    /// The RPC task of this activity, which carries the deadline and the registration.
+    Task(Option<RpcActivityRevoker>),
+}
+
+/// The target of an RPC wait on the invocation `id`: before the agent suspends, it registers
+/// as `auth` with the invocation's owner, which then wakes it when the invocation's result is
+/// committed. Any refusal or failure leaves the wait polling.
+pub fn rpc_wait_target<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    id: OwnedInvocationId,
+    auth: AuthCtx,
+) -> RpcWaitTarget {
+    let rpc = ctx.rpc();
+    let caller = ctx.outgoing_caller();
+    RpcWaitTarget {
+        register: Arc::new(move || {
+            let (rpc, id, caller, auth) = (rpc.clone(), id.clone(), caller.clone(), auth.clone());
+            Box::pin(async move {
+                match rpc
+                    .invocation_handle(
+                        &id,
+                        &caller,
+                        InvocationHandleOperation::RegisterWaiter,
+                        &auth,
+                    )
+                    .await
+                {
+                    Ok(InvocationHandleSuccess {
+                        result:
+                            Some(invocation_handle_success::Result::WaiterRegistered(registered)),
+                    }) => {
+                        if registered {
+                            WaiterRegistration::Registered
+                        } else {
+                            WaiterRegistration::Finished
+                        }
+                    }
+                    _ => WaiterRegistration::Failed,
+                }
+            })
+        }),
+        wake_fallback_after: ctx.state.config.suspend.rpc_wake_fallback_after,
+    }
+}
+
 /// Waits for a long remote step, such as an invocation's result. The wait is an RPC wait, so
 /// the agent can suspend while it lasts; an interrupt or a suspension ends it with its kind.
 pub async fn suspendable<U, Ctx, T>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    awaited: AwaitedRpc,
     step: impl Future<Output = T>,
 ) -> Result<T, InterruptKind>
 where
@@ -201,11 +258,22 @@ where
         let ctx = access.get();
         let wait = accessor.runtime_activity().and_then(|activity| {
             ctx.runtime_suspension.as_ref().and_then(|runtime| {
-                runtime.rpc_wait(
-                    activity,
-                    ctx.state.config.suspend.rpc_suspend_after,
-                    ctx.state.config.suspend.rpc_resume_after,
-                )
+                let resume_after = ctx.state.config.suspend.rpc_poll_after;
+                let resume = match awaited {
+                    AwaitedRpc::Task(Some(task)) => RpcWaitResume::With(task),
+                    AwaitedRpc::Task(None) => RpcWaitResume::After {
+                        resume_after,
+                        target: None,
+                    },
+                    AwaitedRpc::Step(invocation) => RpcWaitResume::After {
+                        resume_after,
+                        target: invocation.map(|invocation| {
+                            let (id, auth) = *invocation;
+                            rpc_wait_target(ctx, id, auth)
+                        }),
+                    },
+                };
+                runtime.rpc_wait(activity, ctx.state.config.suspend.rpc_suspend_after, resume)
             })
         });
         (wait, ctx.create_interrupt_signal())

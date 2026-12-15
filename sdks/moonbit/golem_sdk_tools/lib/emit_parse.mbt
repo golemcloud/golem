@@ -16,11 +16,19 @@ fn parse_generated_impls(
   // (0.1.5) silently DROPS `\{...}` segments when round-tripping, corrupting the
   // emitted file in a way the parser cannot catch (the result still parses).
   // Generated code must use string concatenation (`"..." + x.to_string()`).
-  if source.contains("\\{") {
-    abort(
-      "golem_sdk_tools: generated \{context} code contains a `\\{...}` string interpolation, which the formatter drops. Use string concatenation instead.\n--- generated source ---\n" +
-      source,
-    )
+  let mut escaped = false
+  for ch in source {
+    if ch == '\\' {
+      escaped = !escaped
+    } else {
+      if escaped && ch == '{' {
+        abort(
+          "golem_sdk_tools: generated \{context} code contains a `\\{...}` string interpolation, which the formatter drops. Use string concatenation instead.\n--- generated source ---\n" +
+          source,
+        )
+      }
+      escaped = false
+    }
   }
   let (parsed, reports) = @parser.parse_string(source)
   if reports.length() > 0 {

@@ -540,7 +540,7 @@ async fn a_repeated_count_based_revert_of_the_same_resolution_writes_nothing(
             ),
             environment_id: Some(context.default_environment_id.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
+            caller: Some(callers::user("https://idp.example", "alice").into()),
             resolved_revert: Some(resolved),
             expected_fingerprint: None,
         };
@@ -570,6 +570,21 @@ async fn a_repeated_count_based_revert_of_the_same_resolution_writes_nothing(
         before.last().map(|entry| entry.oplog_index),
         after.last().map(|entry| entry.oplog_index),
         "the repeated revert wrote an oplog entry"
+    );
+    let reverts = after
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Revert(params) => Some(params.requester.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reverts.len(), 1, "one revert, with its requester");
+    assert_eq!(
+        reverts[0],
+        golem_common::model::caller::PublicCaller::new(
+            &callers::user("https://idp.example", "alice"),
+            golem_common::model::caller::ClaimVisibility::Hidden
+        )
     );
 
     let value = executor

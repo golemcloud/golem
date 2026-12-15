@@ -168,18 +168,43 @@ fn closed(
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("{error:?}"))
 }
 
-/// Copies the call's `stdin` into the session's input. Its clean end ends the input; a failure
-/// hangs it up, as a terminal that goes away.
-#[cfg(target_arch = "wasm32")]
-async fn pump(mut stdin: InputStream, input: SessionInput) {
+/// Copies the call's `stdin` into the session's input, waiting while the input is full, so the
+/// host holds what the shell has not read yet. Its clean end ends the input; a failure hangs it
+/// up, as a terminal that goes away. The stream gives a failure only after the items in front of
+/// it. While the shell has no room for a chunk, the next item is read and held, so a failure
+/// right behind that chunk hangs up the input without waiting for room. Any further item waits
+/// in the stream until the shell reads: a failure behind it stays unseen while the command that
+/// runs does not read `stdin`.
+#[cfg(any(target_arch = "wasm32", test))]
+async fn pump<E: std::fmt::Debug>(
+    stdin: impl futures::Stream<Item = Result<Vec<u8>, E>>,
+    input: SessionInput,
+) {
+    use futures::StreamExt as _;
+    use futures::future::Either;
+    let mut stdin = std::pin::pin!(stdin);
+    let mut held = None;
     loop {
-        match stdin.next().await {
-            Some(Ok(chunk)) => input.push(&chunk),
+        let chunk = match held.take() {
+            Some(item) => item,
+            None => stdin.next().await,
+        };
+        let chunk = match chunk {
+            Some(Ok(chunk)) => chunk,
             Some(Err(failure)) => {
                 log::warn!("session stdin failed: {failure:?}");
                 return input.hang_up();
             }
             None => return input.end(),
+        };
+        let send = std::pin::pin!(input.send(&chunk));
+        if let Either::Right((item, send)) = futures::future::select(send, stdin.next()).await {
+            if let Some(Err(failure)) = &item {
+                log::warn!("session stdin failed: {failure:?}");
+                return input.hang_up();
+            }
+            held = Some(item);
+            send.await;
         }
     }
 }
@@ -218,6 +243,10 @@ pub async fn run_session(
     // The shell ends the call; the end of the input only ends what the shell reads.
     #[cfg(target_arch = "wasm32")]
     let feed = async {
+        // The stream keeps a read that `pump` stops waiting for, so no item is lost.
+        let stdin = futures::stream::unfold(stdin, |mut stdin| async move {
+            stdin.next().await.map(|item| (item, stdin))
+        });
         pump(stdin, input.clone()).await;
         std::future::pending::<u8>().await
     };

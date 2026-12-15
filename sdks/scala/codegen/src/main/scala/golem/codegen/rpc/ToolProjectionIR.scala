@@ -271,42 +271,6 @@ object ToolProjectionIR {
     knownTypeFqns: Set[String]
   )
 
-  private val scalaDefaultTypes =
-    Set(
-      "Any",
-      "AnyRef",
-      "AnyVal",
-      "Array",
-      "BigDecimal",
-      "BigInt",
-      "Boolean",
-      "Byte",
-      "Char",
-      "Double",
-      "Either",
-      "Float",
-      "Int",
-      "Left",
-      "List",
-      "Long",
-      "Map",
-      "Nothing",
-      "Null",
-      "Option",
-      "Right",
-      "Seq",
-      "Set",
-      "Short",
-      "Some",
-      "Unit",
-      "Vector"
-    ).map(name => name -> s"scala.$name").toMap ++
-      Map(
-        "Map"    -> "scala.collection.immutable.Map",
-        "Set"    -> "scala.collection.immutable.Set",
-        "String" -> "java.lang.String"
-      )
-
   private val knownExternalTypes = Set(
     "golem.InvocationContext",
     "golem.tool.ToolInputStream",
@@ -375,7 +339,7 @@ object ToolProjectionIR {
     explicit
       .orElse(local)
       .orElse(wildcardCandidates.headOption)
-      .orElse(scalaDefaultTypes.get(name))
+      .orElse(SourceDiscovery.scalaDefaultTypes.get(name))
       .getOrElse(name)
   }
 
@@ -441,7 +405,7 @@ object ToolProjectionIR {
               context.knownTypeFqns.contains(
                 if (context.pkg.isEmpty) name.value else s"${context.pkg}.${name.value}"
               )
-            !scalaDefaultTypes.contains(name.value) &&
+            !SourceDiscovery.scalaDefaultTypes.contains(name.value) &&
             !local &&
             (context.imports.contains(name.value) ||
               context.wildcardImports.exists(imported => !imported.excludes.contains(name.value)))

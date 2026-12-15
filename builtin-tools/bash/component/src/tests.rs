@@ -176,3 +176,42 @@ fn new_shell_pids_cover_the_documented_range() {
     assert_eq!(new_shell_pid(4_194_303 - 1_000), 4_194_303);
     assert_eq!(new_shell_pid(4_194_303 - 1_000 + 1), 1_000);
 }
+
+#[test]
+fn a_stdin_failure_behind_a_full_input_hangs_it_up() {
+    use futures::{FutureExt as _, StreamExt as _};
+    use std::io::Read as _;
+    // The first chunk fills the input, so the second waits for room that the shell, which reads
+    // nothing here, never makes; the failure right behind it must still hang the input up.
+    let stdin = futures::stream::iter([
+        Ok(vec![b'x'; 64 << 10]),
+        Ok(b"echo next\n".to_vec()),
+        Err("stdin failed"),
+    ])
+    .chain(futures::stream::pending());
+    let input = SessionInput::default();
+    assert!(pump(stdin, input.clone()).now_or_never().is_some());
+    // A hang-up drops what the shell has not read; a clean end would keep it.
+    assert_eq!(input.clone().read(&mut [0; 16]).unwrap(), 0);
+
+    // With one more chunk in front of the failure, the pump holds that chunk and reads no further
+    // until the shell makes room: the failure stays unseen, and the queued bytes stay readable.
+    let stdin = futures::stream::iter([
+        Ok(vec![b'x'; 64 << 10]),
+        Ok(b"echo next\n".to_vec()),
+        Ok(b"echo last\n".to_vec()),
+        Err("stdin failed"),
+    ])
+    .chain(futures::stream::pending());
+    let input = SessionInput::default();
+    let mut pumped = std::pin::pin!(pump(stdin, input.clone()));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(pumped.poll_unpin(&mut cx).is_pending());
+    let mut queued = vec![0; 64 << 10];
+    assert_eq!(input.clone().read(&mut queued).unwrap(), 64 << 10);
+    assert!(queued.iter().all(|byte| *byte == b'x'));
+    // The room the shell made lets the pump reach the failure, which hangs the input up: the two
+    // lines behind the first chunk are dropped.
+    assert!(pumped.poll_unpin(&mut cx).is_ready());
+    assert_eq!(input.clone().read(&mut [0; 16]).unwrap(), 0);
+}

@@ -197,12 +197,13 @@ object SourceDiscovery {
    * given sources.
    */
   def discover(sources: Seq[SourceInput]): Result = {
-    val warnings  = List.newBuilder[Warning]
-    val traits    = List.newBuilder[AgentTrait]
-    val impls     = List.newBuilder[AgentImpl]
-    val toolImpls = List.newBuilder[ToolImpl]
-    val objects   = List.newBuilder[ExistingObject]
-    val tools     = List.newBuilder[ToolTrait]
+    val warnings     = List.newBuilder[Warning]
+    val traits       = List.newBuilder[AgentTrait]
+    val impls        = List.newBuilder[AgentImpl]
+    val toolImpls    = List.newBuilder[ToolImpl]
+    val objects      = List.newBuilder[ExistingObject]
+    val tools        = List.newBuilder[ToolTrait]
+    val configErrors = List.newBuilder[Error]
 
     val parsedTrees: Seq[(SourceInput, Tree)] = sources.flatMap { src =>
       parseSource(src.content) match {
@@ -213,13 +214,31 @@ object SourceDiscovery {
       }
     }
 
-    // Build an index of case class definitions across all sources for config field extraction
-    val caseClassIndex: Map[String, (String, Defn.Class)] = {
-      val builder = Map.newBuilder[String, (String, Defn.Class)]
+    val caseClassIndex = {
+      val classes  = Map.newBuilder[String, ConfigClass]
+      val types    = Set.newBuilder[String]
+      val mappings = List.newBuilder[ConfigMapping]
+      val variants = List.newBuilder[ConfigVariant]
       parsedTrees.foreach { case (_, tree) =>
-        collectCaseClasses(tree, "", builder)
+        collectConfigTypes(tree, ConfigScope("", Map.empty, Nil), classes, types, mappings, variants)
       }
-      builder.result()
+      val index        = ConfigTypeIndex(classes.result(), types.result(), mappings.result(), Map.empty, configErrors)
+      val nodes        = variants.result()
+      val sealedTypes  = nodes.filter(_.sealedType).map(_.name).toSet
+      val dependencies = nodes.flatMap { node =>
+        val fields = node.fields.map(field => node.name -> field)
+        val parts  = node.name.split('.').toList
+        val owner  = parts.init.foldLeft[Term.Ref](Term.Name("_root_")) { (prefix, name) =>
+          Term.Select(prefix, Term.Name(name))
+        }
+        val child = Type.Select(owner, Type.Name(parts.last))
+        fields ++ node.parents.flatMap { parent =>
+          resolveConfigTypeName(parent.syntax, node.scope, index)
+            .filter(sealedTypes)
+            .map(_ -> (node.scope -> child))
+        }
+      }.groupBy(_._1).map { case (name, entries) => name -> entries.map(_._2) }
+      index.copy(dependencies = dependencies)
     }
 
     val knownTypeFqns: Set[String] = {
@@ -266,7 +285,7 @@ object SourceDiscovery {
       sourceHashes = parsedTrees.map { case (src, _) => src.path -> sourceHash(src.content) }.sortBy(_._1),
       toolMiddlewares = middlewares.toolMiddlewares,
       universalToolMiddlewares = middlewares.universalToolMiddlewares,
-      errors = middlewares.errors
+      errors = middlewares.errors ++ configErrors.result()
     )
   }
 
@@ -644,7 +663,7 @@ object SourceDiscovery {
     toolImpls: scala.collection.mutable.Builder[ToolImpl, List[ToolImpl]],
     objects: scala.collection.mutable.Builder[ExistingObject, List[ExistingObject]],
     tools: scala.collection.mutable.Builder[ToolTrait, List[ToolTrait]],
-    caseClassIndex: Map[String, (String, Defn.Class)]
+    caseClassIndex: ConfigTypeIndex
   ): Unit = {
     var visibleImports         = imports
     var visibleWildcardImports = wildcardImports
@@ -711,7 +730,7 @@ object SourceDiscovery {
     toolImpls: scala.collection.mutable.Builder[ToolImpl, List[ToolImpl]],
     objects: scala.collection.mutable.Builder[ExistingObject, List[ExistingObject]],
     tools: scala.collection.mutable.Builder[ToolTrait, List[ToolTrait]],
-    caseClassIndex: Map[String, (String, Defn.Class)]
+    caseClassIndex: ConfigTypeIndex
   ): Unit =
     tree match {
       case source: Source =>
@@ -790,8 +809,11 @@ object SourceDiscovery {
         val ctorParams         = extractConstructorParams(t.templ)
         val modeValue          = if (router) Some("ephemeral") else extractMode(t.mods)
         val discoveredMethods  = extractMethods(t.templ)
-        val cfgFields          = extractAgentConfigType(t.templ, pkg)
-          .flatMap(cfgType => extractConfigFields(cfgType, pkg, caseClassIndex, Nil))
+        val configScope        = scopes.filter(_.packageRef.nonEmpty).foldLeft(ConfigScope("", imports, wildcardImports)) {
+          case (scope, sourceScope) => scope.nested(sourceScope.packageRef)
+        }
+        val cfgFields = extractAgentConfigType(t.templ, pkg)
+          .flatMap(cfgType => extractConfigFields(cfgType, configScope, caseClassIndex, Nil))
           .getOrElse(Nil)
         traits += AgentTrait(
           path = sourcePath,
@@ -1392,30 +1414,236 @@ object SourceDiscovery {
 
   // ── Config field extraction ───────────────────────────────────────────────
 
-  /**
-   * Collect all case class definitions from the AST, indexed by simple name and
-   * FQN.
-   */
-  private def collectCaseClasses(
-    tree: Tree,
+  private final case class ConfigScope(
     pkg: String,
-    builder: scala.collection.mutable.Builder[(String, (String, Defn.Class)), Map[String, (String, Defn.Class)]]
-  ): Unit =
-    tree match {
-      case source: Source =>
-        source.stats.foreach(collectCaseClasses(_, pkg, builder))
-      case pkgNode: Pkg =>
-        val nextPkg = appendPkg(pkg, pkgNode.ref.syntax)
-        pkgNode.stats.foreach(collectCaseClasses(_, nextPkg, builder))
-      case Pkg.Object(_, name, templ) =>
-        val nextPkg = appendPkg(pkg, name.value)
-        templ.stats.foreach(collectCaseClasses(_, nextPkg, builder))
-      case cls: Defn.Class if cls.mods.exists(_.is[Mod.Case]) =>
-        val fqn = if (pkg.isEmpty) cls.name.value else s"$pkg.${cls.name.value}"
-        builder += (cls.name.value -> (pkg, cls))
-        builder += (fqn            -> (pkg, cls))
+    imports: Map[String, String],
+    wildcardImports: List[WildcardImport],
+    enclosing: List[String] = Nil
+  ) {
+    def nested(name: String): ConfigScope =
+      copy(pkg = appendPkg(pkg, name), enclosing = pkg :: enclosing)
+  }
+
+  private final case class ConfigClass(scope: ConfigScope, definition: Defn.Class)
+
+  private final case class ConfigMapping(scope: ConfigScope, wrapper: Type, representation: Type)
+
+  private final case class ConfigVariant(
+    scope: ConfigScope,
+    name: String,
+    parents: List[Type],
+    fields: List[(ConfigScope, Type)],
+    sealedType: Boolean
+  )
+
+  private final case class ConfigTypeIndex(
+    classes: Map[String, ConfigClass],
+    types: Set[String],
+    mappings: List[ConfigMapping],
+    dependencies: Map[String, List[(ConfigScope, Type)]],
+    errors: scala.collection.mutable.Builder[Error, List[Error]]
+  )
+
+  private def collectConfigTypes(
+    tree: Tree,
+    scope: ConfigScope,
+    classes: scala.collection.mutable.Builder[(String, ConfigClass), Map[String, ConfigClass]],
+    types: scala.collection.mutable.Builder[String, Set[String]],
+    mappings: scala.collection.mutable.Builder[ConfigMapping, List[ConfigMapping]],
+    variants: scala.collection.mutable.Builder[ConfigVariant, List[ConfigVariant]]
+  ): Unit = {
+    def collectStats(stats: List[Stat], initialScope: ConfigScope): Unit = {
+      var visibleScope = initialScope
+      stats.foreach {
+        case i: Import =>
+          visibleScope = visibleScope.copy(
+            imports = visibleScope.imports ++ extractNamedImports(i),
+            wildcardImports = visibleScope.wildcardImports ++ extractWildcardImports(i)
+          )
+        case stat => collectConfigTypes(stat, visibleScope, classes, types, mappings, variants)
+      }
+    }
+
+    def mapping(tpe: Type): Unit = tpe match {
+      case Type.Apply.After_4_6_0(base, args)
+          if base.syntax == "WrapperMapping" ||
+            normalizeTypeRef(expandImportedTypeRef(base.syntax, scope.imports)) == "golem.schema.WrapperMapping" =>
+        args.values match {
+          case wrapper :: representation :: Nil => mappings += ConfigMapping(scope, wrapper, representation)
+          case _                                => ()
+        }
       case _ => ()
     }
+
+    tree match {
+      case source: Source =>
+        collectStats(source.stats, scope)
+      case pkgNode: Pkg =>
+        collectStats(pkgNode.stats, scope.nested(pkgNode.ref.syntax))
+      case Pkg.Object(_, name, templ) =>
+        collectStats(templ.stats, scope.nested(name.value))
+      case obj: Defn.Object =>
+        val fqn = qualifiedName(scope.pkg, obj.name.value)
+        types += fqn
+        variants += ConfigVariant(scope, fqn, obj.templ.inits.map(_.tpe), Nil, sealedType = false)
+        collectStats(obj.templ.stats, scope.nested(obj.name.value))
+      case givenDefinition: Defn.Given                        => givenDefinition.templ.inits.foreach(init => mapping(init.tpe))
+      case givenAlias: Defn.GivenAlias                        => mapping(givenAlias.decltpe)
+      case cls: Defn.Class if cls.mods.exists(_.is[Mod.Case]) =>
+        val fqn = qualifiedName(scope.pkg, cls.name.value)
+        classes += (fqn -> ConfigClass(scope, cls))
+        types += fqn
+        variants += ConfigVariant(scope, fqn, cls.templ.inits.map(_.tpe), Nil, cls.mods.exists(_.is[Mod.Sealed]))
+      case definition: Defn.Class =>
+        val fqn = qualifiedName(scope.pkg, definition.name.value)
+        types += fqn
+        variants += ConfigVariant(
+          scope,
+          fqn,
+          definition.templ.inits.map(_.tpe),
+          Nil,
+          definition.mods.exists(_.is[Mod.Sealed])
+        )
+      case definition: Defn.Trait =>
+        val fqn = qualifiedName(scope.pkg, definition.name.value)
+        types += fqn
+        variants += ConfigVariant(
+          scope,
+          fqn,
+          definition.templ.inits.map(_.tpe),
+          Nil,
+          definition.mods.exists(_.is[Mod.Sealed])
+        )
+      case definition: Defn.Enum =>
+        val fqn = qualifiedName(scope.pkg, definition.name.value)
+        types += fqn
+        val fields    = List.newBuilder[(ConfigScope, Type)]
+        var enumScope = scope.nested(definition.name.value)
+        definition.templ.stats.foreach {
+          case i: Import =>
+            enumScope = enumScope.copy(
+              imports = enumScope.imports ++ extractNamedImports(i),
+              wildcardImports = enumScope.wildcardImports ++ extractWildcardImports(i)
+            )
+          case enumCase: Defn.EnumCase =>
+            enumCase.ctor.paramClauses.flatMap(_.values).flatMap(_.decltpe).foreach(tpe => fields += (enumScope -> tpe))
+          case _ => ()
+        }
+        variants += ConfigVariant(scope, fqn, definition.templ.inits.map(_.tpe), fields.result(), sealedType = true)
+        collectStats(definition.templ.stats, scope.nested(definition.name.value))
+      case definition: Defn.Type  => types += qualifiedName(scope.pkg, definition.name.value)
+      case declaration: Decl.Type => types += qualifiedName(scope.pkg, declaration.name.value)
+      case _                      => ()
+    }
+  }
+
+  private def resolveConfigTypeName(name: String, scope: ConfigScope, index: ConfigTypeIndex): Option[String] = {
+    val normalized = normalizeTypeRef(name)
+    val packages   = scope.pkg.split('.').toList.filter(_.nonEmpty)
+    val prefixes   = packages.indices.reverse.map(i => packages.take(i + 1).mkString(".")).toList
+
+    def relative(ref: String): Option[String] =
+      if (ref.startsWith("_root_.")) Some(normalizeTypeRef(ref)).filter(index.types.contains)
+      else {
+        val visible    = if (ref.contains(".")) prefixes else scope.pkg :: scope.enclosing
+        val candidates = visible.map(qualifiedName(_, ref))
+        (candidates :+ ref).find(index.types.contains)
+      }
+
+    if (name.startsWith("_root_.")) Some(normalized)
+    else {
+      val expanded = expandImportedTypeRef(normalized, scope.imports)
+      if (expanded != normalized)
+        Some(relative(expanded).getOrElse(normalizeTypeRef(expanded)))
+      else
+        relative(normalized).orElse {
+          val head = normalized.takeWhile(_ != '.')
+          scope.wildcardImports
+            .filterNot(_.excludes(head))
+            .flatMap(wildcard => relative(qualifiedName(wildcard.pkg, normalized)))
+            .distinct match {
+            case single :: Nil => Some(single)
+            case _             => None
+          }
+        }.orElse {
+          if (normalized.contains(".")) Some(normalized) else None
+        }
+    }
+  }
+
+  private[codegen] val scalaDefaultTypes: Map[String, String] = Set(
+    "Any",
+    "AnyRef",
+    "AnyVal",
+    "Array",
+    "BigDecimal",
+    "BigInt",
+    "Boolean",
+    "Byte",
+    "Char",
+    "Double",
+    "Either",
+    "Float",
+    "Int",
+    "Left",
+    "List",
+    "Long",
+    "Map",
+    "Nothing",
+    "Null",
+    "Option",
+    "Right",
+    "Seq",
+    "Set",
+    "Short",
+    "Some",
+    "Unit",
+    "Vector"
+  ).map(name => name -> s"scala.$name").toMap ++
+    Map(
+      "Map"    -> "scala.collection.immutable.Map",
+      "Set"    -> "scala.collection.immutable.Set",
+      "String" -> "java.lang.String"
+    )
+
+  private val configDefaultTypes = scalaDefaultTypes ++
+    (1 to 22).map(n => s"Tuple$n" -> s"scala.Tuple$n").toMap
+
+  private def qualifyConfigType(
+    tpe: Type,
+    scope: ConfigScope,
+    index: ConfigTypeIndex,
+    fieldPath: Option[List[String]] = None
+  ): String = {
+    def qualify(tpe: Type): Type = tpe match {
+      case applied: Type.Apply =>
+        applied.copy(tpe = qualify(applied.tpe), argClause = applied.argClause.copy(values = applied.args.map(qualify)))
+      case tuple: Type.Tuple      => tuple.copy(args = tuple.args.map(qualify))
+      case infix: Type.ApplyInfix =>
+        Type.Apply(qualify(infix.op), Type.ArgClause(List(qualify(infix.lhs), qualify(infix.rhs))))
+      case annotated: Type.Annotate => annotated.copy(tpe = qualify(annotated.tpe))
+      case ref: Type.Name           => qualifyReference(ref)
+      case ref: Type.Select         => qualifyReference(ref)
+      case other                    => other
+    }
+
+    def qualifyReference(ref: Type): Type =
+      resolveConfigTypeName(ref.syntax, scope, index).orElse(configDefaultTypes.get(ref.syntax)) match {
+        case Some(name) => dialects.Scala3(s"_root_.$name").parse[Type].toOption.getOrElse(ref)
+        case None       =>
+          fieldPath.foreach { path =>
+            index.errors += Error(
+              None,
+              s"Unresolved static config type ${ref.syntax} at ${path.mkString(".")}; " +
+                "use an explicit import or a fully qualified type name. " +
+                "External wildcard imports are not resolved from the classpath."
+            )
+          }
+          ref
+      }
+
+    qualify(tpe).syntax
+  }
 
   /** Extract the type argument from `AgentConfig[T]` in a trait's parents. */
   private def extractAgentConfigType(templ: Template, currentPkg: String): Option[String] =
@@ -1437,23 +1665,92 @@ object SourceDiscovery {
       case _                                                 => None
     }
 
+  private def configRepresentation(
+    typeName: String,
+    scope: ConfigScope,
+    index: ConfigTypeIndex
+  ): Option[ConfigMapping] = {
+    val name     = resolveConfigTypeName(typeName, scope, index)
+    val mappings =
+      index.mappings.filter(m => resolveConfigTypeName(m.wrapper.syntax, m.scope, index) == name && name.nonEmpty)
+    mappings match {
+      case mapping :: Nil if name.contains(mapping.scope.pkg) => Some(mapping)
+      case Nil                                                => None
+      case _                                                  =>
+        index.errors += Error(
+          None,
+          s"Declare one explicitly typed WrapperMapping[$typeName, Representation] given in the source-visible wrapper companion"
+        )
+        None
+    }
+  }
+
   /**
-   * Extract non-secret config fields from a config type by looking up its case
-   * class definition. Recursively flattens nested case classes.
+   * Extract non-secret config fields through records and declared wrapper
+   * representations. Only required groups containing Secrets are expanded;
+   * static values retain their native creation-override types.
    */
   private def extractConfigFields(
     typeName: String,
-    currentPkg: String,
-    caseClassIndex: Map[String, (String, Defn.Class)],
-    path: List[String]
+    scope: ConfigScope,
+    caseClassIndex: ConfigTypeIndex,
+    path: List[String],
+    seen: Set[String] = Set.empty
   ): Option[List[ConfigField]] = {
-    // Try FQN first, then simple name
-    val resolved = caseClassIndex
-      .get(typeName)
-      .orElse(caseClassIndex.get(if (currentPkg.isEmpty) typeName else s"$currentPkg.$typeName"))
+    def lookup(name: String, currentScope: ConfigScope): Option[ConfigClass] =
+      resolveConfigTypeName(name, currentScope, caseClassIndex).flatMap(caseClassIndex.classes.get)
 
-    resolved.map { case (classPkg, cls) =>
-      val params = cls.ctor.paramClauses.flatMap(_.values)
+    def isRecord(name: String, currentScope: ConfigScope, seen: Set[String] = Set.empty): Boolean = {
+      val id = resolveConfigTypeName(name, currentScope, caseClassIndex).getOrElse(name)
+      !seen(id) && (configRepresentation(name, currentScope, caseClassIndex) match {
+        case Some(mapping) => isRecord(mapping.representation.syntax, mapping.scope, seen + id)
+        case None          => lookup(name, currentScope).nonEmpty
+      })
+    }
+
+    val id = resolveConfigTypeName(typeName, scope, caseClassIndex).getOrElse(typeName)
+    if (seen(id)) {
+      caseClassIndex.errors += Error(None, s"Cyclic config group or WrapperMapping at ${path.mkString(".")}: $typeName")
+      return None
+    }
+    val nextGroup = seen + id
+    configRepresentation(typeName, scope, caseClassIndex) match {
+      case Some(mapping) =>
+        return extractConfigFields(mapping.representation.syntax, mapping.scope, caseClassIndex, path, nextGroup)
+      case None => ()
+    }
+    val resolved = lookup(typeName, scope)
+    if (resolved.isEmpty)
+      caseClassIndex.errors += Error(
+        None,
+        s"Config root/group $typeName requires a source-visible record or explicitly typed companion WrapperMapping; dependency-defined mappings are not discovered"
+      )
+
+    def containsSecret(tpe: Type, currentScope: ConfigScope, seen: Set[String]): Boolean =
+      if (isSecretType(tpe)) true
+      else if (seen(qualifyConfigType(tpe, currentScope, caseClassIndex))) false
+      else {
+        val next = seen + qualifyConfigType(tpe, currentScope, caseClassIndex)
+        configRepresentation(tpe.syntax, currentScope, caseClassIndex) match {
+          case Some(mapping) => containsSecret(mapping.representation, mapping.scope, next)
+          case None          =>
+            val nested = lookup(tpe.syntax, currentScope)
+            nested.exists { record =>
+              record.definition.ctor.paramClauses
+                .flatMap(_.values)
+                .exists(_.decltpe.exists(containsSecret(_, record.scope, next)))
+            } || resolveConfigTypeName(tpe.syntax, currentScope, caseClassIndex).toList
+              .flatMap(name => caseClassIndex.dependencies.getOrElse(name, Nil))
+              .exists { case (fieldScope, field) => containsSecret(field, fieldScope, next) } || (tpe match {
+              case Type.Apply.After_4_6_0(_, args) => args.values.exists(containsSecret(_, currentScope, next))
+              case _                               => false
+            })
+        }
+      }
+
+    resolved.map { record =>
+      val classScope = record.scope
+      val params     = record.definition.ctor.paramClauses.flatMap(_.values)
       params.flatMap { param =>
         val fieldName = param.name.value
         val fieldPath = path :+ fieldName
@@ -1461,16 +1758,21 @@ object SourceDiscovery {
           case Some(tpe) if isSecretType(tpe) =>
             Nil // Skip secret fields
           case Some(tpe) =>
-            val typeStr = tpe.syntax
-            // Try to resolve as a nested config case class
-            val nestedKey    = typeStr
-            val nestedFqnKey = if (classPkg.isEmpty) typeStr else s"$classPkg.$typeStr"
-            caseClassIndex.get(nestedKey).orElse(caseClassIndex.get(nestedFqnKey)) match {
-              case Some(_) =>
-                extractConfigFields(nestedKey, classPkg, caseClassIndex, fieldPath).getOrElse(Nil)
-              case None =>
-                List(ConfigField(fieldPath, typeStr))
+            val typeStr       = tpe.syntax
+            val hasSecret     = containsSecret(tpe, classScope, Set.empty)
+            val genericRecord = tpe match {
+              case Type.Apply.After_4_6_0(base, _) => lookup(base.syntax, classScope).nonEmpty
+              case _                               => false
             }
+            if (hasSecret && genericRecord) {
+              caseClassIndex.errors += Error(
+                None,
+                s"Secret-bearing generic config group ${fieldPath.mkString(".")}: $typeStr is not supported"
+              )
+              Nil
+            } else if (hasSecret && isRecord(typeStr, classScope))
+              extractConfigFields(typeStr, classScope, caseClassIndex, fieldPath, nextGroup).getOrElse(Nil)
+            else List(ConfigField(fieldPath, qualifyConfigType(tpe, classScope, caseClassIndex, Some(fieldPath))))
           case None => Nil
         }
       }.toList

@@ -350,7 +350,7 @@ mod retained_admission {
 async fn response_retention_survives_queued_frames_until_drain_or_drop() {
     use futures::StreamExt;
     for drain in [true, false] {
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, receiver) = super::InvocationSessionSender::channel(1);
         let retention = super::ResponseLease::default();
         let weak = std::sync::Arc::downgrade(&retention);
         let mut response = super::retained_response_stream(receiver, retention);
@@ -371,7 +371,7 @@ async fn response_retention_survives_queued_frames_until_drain_or_drop() {
 #[test]
 async fn closed_response_cancels_parked_work_before_detach() {
     for close_transport in [true, false] {
-        let (outward, receiver) = tokio::sync::mpsc::channel(1);
+        let (outward, receiver) = super::InvocationSessionSender::channel(1);
         let stopped = tokio_util::sync::CancellationToken::new();
         let work_dropped = tokio_util::sync::CancellationToken::new();
         let guard = work_dropped.clone().drop_guard();

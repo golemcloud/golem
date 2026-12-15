@@ -92,6 +92,19 @@ describe("GitHub sign-in", () => {
     )
   })
 
+  it("stores the GitHub access token encrypted on the account", async () => {
+    await signInWithGitHub(app.handler, new CookieJar())
+
+    const accounts = await pool.query<{ accessToken: string | null }>(
+      `SELECT "accessToken" FROM "${config.db.schema}"."account" WHERE "providerId" = 'github'`
+    )
+    const [account, ...otherAccounts] = accounts.rows
+    expect(otherAccounts).toEqual([])
+    expect(account!.accessToken).not.toBeNull()
+    expect(account!.accessToken).not.toContain(upstreams.github.accessToken)
+    expect(await symmetricDecrypt({ key: authSecret, data: account!.accessToken! })).toBe(upstreams.github.accessToken)
+  })
+
   it("keeps every Better Auth endpoint but the GitHub callback out of reach of a signed-in browser", async () => {
     const jar = new CookieJar()
     await signInWithGitHub(app.handler, jar)

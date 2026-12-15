@@ -89,6 +89,8 @@ pub struct Session {
     input: Option<SessionInput>,
     /// Whether the last line of an interactive session ended its shell.
     ended: bool,
+    /// Whether the shell's exit at the end of its input writes `exit` first, as bash -i does.
+    exit_notice: bool,
     /// The streams an interactive session's descriptors 1 and 2 point at. The session points its
     /// descriptors 0–2 once, so the `exec` redirections of one line stay for the next.
     line_output: Option<LineOutput>,
@@ -170,6 +172,9 @@ impl Session {
             .command_string_mode(!interactive)
             .interactive(interactive)
             .no_editing(true)
+            // No profile, rc or history file runs or loads: every shell starts the same way.
+            .profile(brush_core::ProfileLoadBehavior::Skip)
+            .rc(brush_core::RcLoadBehavior::Skip)
             .default_builtins(BuiltinSet::BashMode)
             .builtins(crate::tools::coreutils::builtins())
             .builtins(crate::tools::texttools::builtins())
@@ -190,6 +195,7 @@ impl Session {
             stop_request: None,
             input: None,
             ended: false,
+            exit_notice: false,
             line_output: None,
         };
         session.set_identity()?;
@@ -445,12 +451,81 @@ impl Session {
             } else {
                 stderr.push_str(&stateless::diagnostic("bash", &error));
             }
+            if self.input.is_some() {
+                return self
+                    .execute_program(
+                        Work::Refused {
+                            diagnostic: &stderr,
+                            status,
+                        },
+                        output,
+                    )
+                    .await;
+            }
             if let Err(error) = output.stderr(stderr.into_bytes()).await {
                 log::warn!("stderr: {error}");
             }
             return status;
         }
-        self.execute_program(script, warnings, output).await
+        self.execute_program(
+            Work::Script {
+                script,
+                here_document_warnings: warnings,
+            },
+            output,
+        )
+        .await
+    }
+
+    /// Expands `PS1`, or `PS2` when `continuation`, into `prompt` as a run of the shell, so what
+    /// stops a command (a hang-up of the session's input) also stops a command that the prompt
+    /// runs. What that run writes goes to `output`. `$?` stays as it was.
+    pub(super) async fn expand_prompt(
+        &mut self,
+        continuation: bool,
+        prompt: &mut String,
+        output: &mut impl SessionOutput,
+    ) -> u8 {
+        self.execute_program(
+            Work::Prompt {
+                continuation,
+                prompt,
+            },
+            output,
+        )
+        .await
+    }
+
+    /// Does what one run of the shell does.
+    async fn perform(
+        &mut self,
+        work: Work<'_>,
+        params: &brush_core::ExecutionParameters,
+    ) -> Result<brush_core::ExecutionResult, brush_core::Error> {
+        match work {
+            Work::Script {
+                script,
+                here_document_warnings,
+            } => self.evaluate(script, here_document_warnings, params).await,
+            Work::Prompt {
+                continuation,
+                prompt,
+            } => {
+                let status = self.shell.last_exit_status();
+                let expanded = if continuation {
+                    self.shell.compose_continuation_prompt().await
+                } else {
+                    self.shell.compose_prompt().await
+                };
+                *prompt = expanded.unwrap_or_default();
+                Ok(brush_core::ExecutionResult::new(status))
+            }
+            Work::Refused { diagnostic, status } => {
+                use std::io::Write as _;
+                let _ = params.stderr(&self.shell).write_all(diagnostic.as_bytes());
+                Ok(brush_core::ExecutionResult::new(status))
+            }
+        }
     }
 
     async fn evaluate(
@@ -569,12 +644,7 @@ impl Session {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn execute_program(
-        &mut self,
-        script: &str,
-        here_document_warnings: &str,
-        output: &mut impl SessionOutput,
-    ) -> u8 {
+    async fn execute_program(&mut self, work: Work<'_>, output: &mut impl SessionOutput) -> u8 {
         use std::io::{Read, Seek, SeekFrom};
         let captured = async {
             let (mut stdout, mut stderr) = match &self.line_output {
@@ -599,7 +669,7 @@ impl Session {
             };
             let mut params = self.shell.default_exec_params();
             params.set_context(self.commands.clone());
-            let result = self.evaluate(script, here_document_warnings, &params).await;
+            let result = self.perform(work, &params).await;
             drop(params);
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -628,14 +698,9 @@ impl Session {
     }
 
     #[cfg(target_arch = "wasm32")]
-    async fn execute_program(
-        &mut self,
-        script: &str,
-        here_document_warnings: &str,
-        output: &mut impl SessionOutput,
-    ) -> u8 {
+    async fn execute_program(&mut self, work: Work<'_>, output: &mut impl SessionOutput) -> u8 {
         let (stdout, stderr) = self.line_streams();
-        let run = self.execute_live(script, here_document_warnings, &stdout, &stderr);
+        let run = self.execute_live(work, &stdout, &stderr);
         let (exit_code, ()) = futures::join!(run, forward(&stdout, &stderr, output));
         exit_code
     }
@@ -667,13 +732,12 @@ impl Session {
         output
     }
 
-    /// Runs the script, whose descriptors 1 and 2 point at `stdout` and `stderr`, then writes the
+    /// Does `work`, whose descriptors 1 and 2 point at `stdout` and `stderr`, then writes the
     /// notes on how it ended to `stderr` and ends both streams.
     #[cfg(target_arch = "wasm32")]
     async fn execute_live(
         &mut self,
-        script: &str,
-        here_document_warnings: &str,
+        work: Work<'_>,
         stdout: &LiveStream,
         stderr: &LiveStream,
     ) -> u8 {
@@ -691,31 +755,67 @@ impl Session {
         let time_limit = self.time_limit;
         // Taken before the script borrows the session for as long as it runs.
         let stop_request = self.stop_request.take();
+        // A session's input that hangs up stops the command that runs, as a terminal's hang-up
+        // does; the shell's own exit, which runs its EXIT trap, is not stopped.
+        let hang_up = self.input.as_ref().filter(|_| !self.ended).map(
+            |input| -> futures::future::LocalBoxFuture<'static, ()> {
+                Box::pin(input.clone().hang_up_seen())
+            },
+        );
         // Registered before its first turn, so a stop request that is already there ends it.
         let process = brush_core::execution::process::NumberedProcess::register(
             &table,
             table.shell_pid(),
             dispositions,
         );
+        // A session's shell ignores TERM and QUIT for itself, as an interactive bash does; the
+        // commands it runs keep the default.
+        let interactive = self.input.is_some();
+        let process = if interactive {
+            use brush_core::execution::process::signals;
+            process.ignoring_for_itself(&[signals::TERM, signals::QUIT])
+        } else {
+            process
+        };
         let script = async {
             let result = process
                 .run(async {
-                    let result = self.evaluate(script, here_document_warnings, &params).await;
+                    let result = self.perform(work, &params).await;
                     completed.set(true);
                     result
                 })
                 .await;
-            // A signal ended the script before it finished: its EXIT trap still runs, as in bash.
             if !completed.get() {
-                self.shell.exit_trap_after_signal(&result, &params).await;
+                let signal = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|result| result.terminating_signal);
+                if interactive && signal == Some(brush_core::execution::process::signals::INT) {
+                    // INT ends the command line of an interactive bash, not the shell: no EXIT
+                    // trap, and the shell starts a new line with nothing of the stopped line left
+                    // behind, such as the options that `local -` saved or an enclosing loop.
+                    self.shell.return_to_top_level();
+                    use std::io::Write as _;
+                    let _ = params.stderr(&self.shell).write_all(b"\n");
+                    return result;
+                }
+                // A signal ended the script before it finished: its EXIT trap still runs, as in
+                // bash, unless the signal came while the shell was exiting, and a session's shell
+                // has ended.
+                if !self.ended {
+                    self.shell.exit_trap_after_signal(&result, &params).await;
+                }
+                if interactive {
+                    self.ended = true;
+                }
             }
             result
         };
         let stopped = std::cell::Cell::new(None);
-        let result = match (time_limit, stop_request) {
-            (None, None) => script.await,
-            (limit, request) => {
-                let watchdog = stop_when_due(&table, services, limit, request, &stopped);
+        let result = match (time_limit, stop_request, hang_up) {
+            (None, None, None) => script.await,
+            (limit, request, hang_up) => {
+                let watchdog = stop_when_due(&table, services, limit, request, hang_up, &stopped);
                 // The watchdog is polled first, so its waits start before anything the script
                 // does. Once one is due, the script is stopped before it runs further, live
                 // and on replay alike.
@@ -739,6 +839,16 @@ impl Session {
             Some(Stop::Request) => {
                 log::info!("the call was stopped on its caller's request");
                 Ok(brush_core::ExecutionResult::new(INTERRUPTED))
+            }
+            // A shell that traps HUP outlives the hang-up and ends at the end of its input.
+            Some(Stop::HangUp) if completed.get() => {
+                log::info!("the session's input hung up");
+                result
+            }
+            Some(Stop::HangUp) => {
+                log::info!("the session's input hung up");
+                self.ended = true;
+                Ok(brush_core::ExecutionResult::new(HUNG_UP))
             }
             None => result,
         };
@@ -868,6 +978,26 @@ impl Session {
     }
 }
 
+/// What one run of the shell does.
+enum Work<'a> {
+    /// A script, with bash's warnings for its here-documents that run to its end.
+    Script {
+        script: &'a str,
+        here_document_warnings: &'a str,
+    },
+    /// The expansion of `PS1`, or of `PS2` when `continuation`, into `prompt`.
+    Prompt {
+        continuation: bool,
+        prompt: &'a mut String,
+    },
+    /// A session's line that validation refused: its diagnostic goes to the shell's descriptor
+    /// 2, which `exec 2>&1` may have moved, as in bash, and `$?` becomes `status`.
+    Refused { diagnostic: &'a str, status: u8 },
+}
+
+/// The status of a session whose input hung up: a shell that SIGHUP ended.
+const HUNG_UP: u8 = 128 + 1;
+
 /// A call stopped at its time limit ends with this status, as a command `timeout(1)` stopped
 /// does.
 #[cfg(target_arch = "wasm32")]
@@ -883,11 +1013,13 @@ const INTERRUPTED: u8 = 130;
 enum Stop {
     TimeLimit,
     Request,
+    HangUp,
 }
 
-/// Waits for the time limit or the caller's stop request, then stops the script (process `$$`)
-/// and every process it started: TERM for the limit as `timeout(1)` does, INT for a request as
-/// a terminal does, and KILL a second later. A script that still runs a second after that (its
+/// Waits for the time limit, the caller's stop request or the hang-up of a session's input, then
+/// stops the script (process `$$`) and every process it started: TERM for the limit as
+/// `timeout(1)` does, INT for a request and HUP for a hang-up as a terminal does, and KILL a
+/// second later. A script that still runs a second after that (its
 /// EXIT trap, which runs after the signal) is abandoned when this ends. The limit's timer is
 /// created first, then the request is polled; each second of grace is a timer created only once
 /// the wait before it has ended.
@@ -897,6 +1029,7 @@ async fn stop_when_due(
     services: crate::ExecutionServices,
     limit: Option<std::time::Duration>,
     request: Option<futures::future::LocalBoxFuture<'static, ()>>,
+    hang_up: Option<futures::future::LocalBoxFuture<'static, ()>>,
     stopped: &std::cell::Cell<Option<Stop>>,
 ) {
     use brush_core::execution::process::{self, signals};
@@ -913,16 +1046,32 @@ async fn stop_when_due(
             None => std::future::pending().await,
         }
     };
-    let cause = match futures::future::select(std::pin::pin!(timer), std::pin::pin!(request)).await
-    {
+    let hang_up = async {
+        match hang_up {
+            Some(hang_up) => hang_up.await,
+            None => std::future::pending().await,
+        }
+    };
+    let cause = async {
+        match futures::future::select(std::pin::pin!(request), std::pin::pin!(hang_up)).await {
+            Either::Left(_) => Stop::Request,
+            Either::Right(_) => Stop::HangUp,
+        }
+    };
+    let cause = match futures::future::select(std::pin::pin!(timer), std::pin::pin!(cause)).await {
         Either::Left(_) => Stop::TimeLimit,
-        Either::Right(_) => Stop::Request,
+        Either::Right((cause, _)) => cause,
     };
     stopped.set(Some(cause));
     let signal = match cause {
         Stop::TimeLimit => signals::TERM,
         Stop::Request => signals::INT,
+        Stop::HangUp => signals::HUP,
     };
+    // A time limit stops a session's shell too, which otherwise ignores TERM for itself.
+    if cause == Stop::TimeLimit {
+        process::stop_ignoring_for_itself(table, table.shell_pid());
+    }
     process::signal_process_group(table, table.shell_pid(), signal);
     (services.sleep)(std::time::Duration::from_secs(1)).await;
     process::signal_process_group(table, table.shell_pid(), signals::KILL);
@@ -1513,6 +1662,168 @@ mod end_of_run_tests {
         );
     }
 
+    /// What a session wrote to stdout, and its status.
+    struct Stdout(String);
+    impl super::SessionOutput for Stdout {
+        async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            self.0.push_str(&String::from_utf8_lossy(&bytes));
+            Ok(())
+        }
+        async fn stderr(&mut self, _: Vec<u8>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs an interactive session on `input` with an empty prompt and the time limit if one is
+    /// given, while `caller` runs; returns its status and what it wrote to stdout after the first
+    /// prompt.
+    fn interact(
+        input: &[u8],
+        caller: impl FnOnce(super::SessionInput) -> LocalBoxFuture<'static, ()>,
+        limit: Option<Duration>,
+    ) -> (u8, String) {
+        SLEEPS.with_borrow_mut(Vec::clear);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let services = crate::ExecutionServices {
+                sleep: counting_sleep,
+                ..crate::ExecutionServices::default()
+            };
+            let mut session = Session::new_interactive_with_execution_services(services)
+                .await
+                .unwrap();
+            if let Some(limit) = limit {
+                session.set_time_limit(limit);
+            }
+            let session_input = super::SessionInput::default();
+            session_input.push(b"PS1=\n");
+            session_input.push(input);
+            let caller = caller(session_input.clone());
+            let mut output = Stdout(String::new());
+            let identity = super::AgentIdentity::default();
+            let (status, ()) = futures::join!(
+                session.interact(session_input, &identity, &mut output),
+                caller
+            );
+            let stdout = output
+                .0
+                .split_once("$ ")
+                .map_or(output.0.clone(), |(_, rest)| rest.to_owned());
+            (status, stdout)
+        }))
+    }
+
+    /// A session's input that hangs up stops the command that runs with HUP, as a terminal's
+    /// hang-up does: the shell runs its EXIT trap once and ends with 129, and no line it has not
+    /// read runs.
+    #[test]
+    fn a_hang_up_stops_the_command_that_runs() {
+        let (status, stdout) = interact(
+            b"trap 'echo bye' EXIT\nsleep 300; echo never\necho never\n",
+            hang_up_after(STOP),
+            None,
+        );
+        assert_eq!(status, 129);
+        assert!(
+            stdout.ends_with("bye\n") && !stdout.contains("never"),
+            "{stdout}"
+        );
+        assert_eq!(stdout.matches("bye").count(), 1);
+        assert_eq!(
+            SLEEPS.with_borrow(Clone::clone)[0],
+            Duration::from_secs(300)
+        );
+    }
+
+    /// A caller that hangs up the session's input `delay` after the session starts.
+    fn hang_up_after(
+        delay: Duration,
+    ) -> impl FnOnce(super::SessionInput) -> LocalBoxFuture<'static, ()> {
+        move |input| {
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                input.hang_up();
+            })
+        }
+    }
+
+    /// A shell that traps HUP outlives the hang-up, as bash does: the trap runs, the command line
+    /// goes on, and the shell then ends at the end of its input with its EXIT trap, once.
+    #[test]
+    fn a_shell_that_traps_hup_outlives_the_hang_up() {
+        let (status, stdout) = interact(
+            b"trap 'echo hup' HUP; trap 'echo bye' EXIT\nsleep 300; echo x\necho never\n",
+            hang_up_after(STOP),
+            None,
+        );
+        assert_eq!((status, stdout.as_str()), (129, "hup\nx\nbye\n"));
+    }
+
+    /// A hang-up while the EXIT trap runs ends the trap, and the trap does not run again.
+    #[test]
+    fn a_hang_up_during_the_exit_trap_does_not_run_it_again() {
+        let (status, stdout) = interact(
+            b"trap 'sleep 300; echo bye' EXIT\nexit\n",
+            hang_up_after(STOP),
+            None,
+        );
+        assert_eq!((status, stdout.as_str()), (129, ""));
+        let sleeps = SLEEPS.with_borrow(Clone::clone);
+        let traps = sleeps
+            .iter()
+            .filter(|sleep| **sleep == Duration::from_secs(300));
+        assert_eq!(traps.count(), 1, "{sleeps:?}");
+    }
+
+    /// A hang-up while the prompt expands stops the command that `PS1` or `PS2` runs, as it
+    /// stops any other command: the shell runs its EXIT trap once and ends with 129 at once.
+    #[test]
+    fn a_hang_up_stops_the_prompt() {
+        for input in [
+            &b"trap 'echo bye' EXIT\nPS1='$(sleep 300)'\n"[..],
+            &b"trap 'echo bye' EXIT\nPS2='$(sleep 300)'\necho 'open\n"[..],
+        ] {
+            let started = std::time::Instant::now();
+            let (status, stdout) = interact(input, hang_up_after(STOP), None);
+            assert!(started.elapsed() < 30 * SECOND, "{:?}", started.elapsed());
+            assert_eq!((status, stdout.as_str()), (129, "bye\n"));
+        }
+    }
+
+    /// The time limit stops a session's shell with TERM, which the shell otherwise ignores for
+    /// itself, so nothing on the line runs after the limit.
+    #[test]
+    fn the_time_limit_stops_the_session_shell() {
+        let (status, stdout) = interact(
+            b"sleep 100; echo after\n",
+            |input| Box::pin(async move { input.end() }),
+            Some(LIMIT),
+        );
+        assert_eq!((status, stdout.as_str()), (124, ""));
+    }
+
+    /// The session's shell ignores TERM and QUIT for itself, as an interactive bash does, but the
+    /// commands it runs keep the default action.
+    #[test]
+    fn a_command_still_ends_on_a_signal_the_session_shell_ignores() {
+        let (status, stdout) = interact(
+            b"sh -c 'kill -TERM $$; echo no'; echo status $?\n\
+              ( kill -QUIT $BASHPID; echo no ); echo sub $?\n\
+              kill -TERM $$; echo shell $?\n",
+            |input| {
+                Box::pin(async move {
+                    input.end();
+                })
+            },
+            None,
+        );
+        assert_eq!(stdout, "status 143\nsub 131\nshell 0\n");
+        assert_eq!(status, 0);
+    }
+
     thread_local! {
         /// Whether a sleep the shell asked for has ended.
         static SLEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1656,7 +1967,8 @@ mod end_of_run_tests {
             [
                 ("stdout", "err\n".to_owned(), false),
                 ("stdout", "late\n".to_owned(), true),
-                ("stderr", "exit\n".to_owned(), true),
+                // The end of the input writes `exit` through descriptor 2, which `exec` moved.
+                ("stdout", "exit\n".to_owned(), true),
             ]
         );
     }

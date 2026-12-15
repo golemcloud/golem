@@ -114,6 +114,42 @@ pub(crate) struct TestRegistry {
     pub(crate) auth_contexts: Mutex<HashMap<TokenSecret, AuthCtx>>,
     pub(crate) auth_reads: std::sync::atomic::AtomicUsize,
     pub(crate) resolution_reads: std::sync::atomic::AtomicUsize,
+    mcp_observation: Mutex<Option<Result<McpImportObservation, RegistryServiceError>>>,
+    mcp_requests: Mutex<Vec<(McpImportSource, AuthCtx, bool)>>,
+    tool_type_id_allocation:
+        Mutex<Option<golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation>>,
+    tool_allocation_requests:
+        Mutex<Vec<golem_service_base::model::auth::tool_invocation::ImportedToolInvocation>>,
+}
+
+impl TestRegistry {
+    /// The answer of every later MCP discovery. Discovery panics while none is set.
+    pub fn set_mcp_observation(
+        &self,
+        observation: Option<Result<McpImportObservation, RegistryServiceError>>,
+    ) {
+        *self.mcp_observation.lock().unwrap() = observation;
+    }
+
+    /// The MCP discovery requests received so far, as `(source, auth, refresh)`.
+    pub fn mcp_requests(&self) -> Vec<(McpImportSource, AuthCtx, bool)> {
+        self.mcp_requests.lock().unwrap().clone()
+    }
+
+    /// The answer of every later tool type ID allocation. Allocation fails while none is set.
+    pub fn set_tool_type_id_allocation(
+        &self,
+        allocation: Option<golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation>,
+    ) {
+        *self.tool_type_id_allocation.lock().unwrap() = allocation;
+    }
+
+    /// The tool type ID allocation requests received so far.
+    pub fn tool_allocation_requests(
+        &self,
+    ) -> Vec<golem_service_base::model::auth::tool_invocation::ImportedToolInvocation> {
+        self.tool_allocation_requests.lock().unwrap().clone()
+    }
 }
 
 /// Holds the next deployed lookup after it read the registry state, until the test releases it.
@@ -151,6 +187,10 @@ impl TestRegistry {
             auth_contexts: Mutex::new(HashMap::new()),
             auth_reads: std::sync::atomic::AtomicUsize::new(0),
             resolution_reads: std::sync::atomic::AtomicUsize::new(0),
+            mcp_observation: Mutex::new(None),
+            mcp_requests: Mutex::new(Vec::new()),
+            tool_type_id_allocation: Mutex::new(None),
+            tool_allocation_requests: Mutex::new(Vec::new()),
         }
     }
 }
@@ -178,6 +218,39 @@ pub(crate) fn component() -> Component {
 
 #[async_trait]
 impl RegistryService for TestRegistry {
+    async fn resolve_tool_type_id(
+        &self,
+        _: EnvironmentId,
+        _: &golem_common::model::tool::ToolName,
+    ) -> Result<Option<golem_common::model::type_id::TypeId>, RegistryServiceError> {
+        Ok(None)
+    }
+
+    async fn authorize_environment(
+        &self,
+        _: EnvironmentId,
+        _: &AuthCtx,
+    ) -> Result<(), RegistryServiceError> {
+        Ok(())
+    }
+
+    async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation,
+        _: &AuthCtx,
+    ) -> Result<
+        golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation,
+        RegistryServiceError,
+    > {
+        self.tool_allocation_requests
+            .lock()
+            .unwrap()
+            .push(invocation.clone());
+        self.tool_type_id_allocation.lock().unwrap().ok_or_else(|| {
+            RegistryServiceError::InternalServerError("unexpected tool ID allocation".into())
+        })
+    }
+
     async fn get_tool_deployment_state(
         &self,
         _: EnvironmentId,
@@ -312,11 +385,19 @@ impl RegistryService for TestRegistry {
     }
     async fn resolve_mcp_import(
         &self,
-        _: &McpImportSource,
-        _: &AuthCtx,
-        _: bool,
+        source: &McpImportSource,
+        auth: &AuthCtx,
+        refresh: bool,
     ) -> Result<McpImportObservation, RegistryServiceError> {
-        unimplemented!()
+        self.mcp_requests
+            .lock()
+            .unwrap()
+            .push((source.clone(), auth.clone(), refresh));
+        self.mcp_observation
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("unexpected MCP discovery")
     }
     async fn resolve_agent_type_by_names(
         &self,

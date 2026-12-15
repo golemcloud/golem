@@ -49,13 +49,18 @@ impl OverlapIterationContext {
     /// Sends `size` calls of `wait(millis)` to one agent at once and waits for all of them.
     async fn call_at_once(
         &self,
+        recorder: &BenchmarkRecorder,
+        prefix: &str,
         agent: &ParsedAgentKey,
         size: usize,
         millis: u64,
-    ) -> Vec<crate::benchmarks::InvokeResult> {
+    ) -> BenchmarkResultValue<Vec<crate::benchmarks::InvokeResult>> {
         (0..size)
-            .map(|_| async move {
+            .map(|idx| async move {
                 crate::benchmarks::invoke_and_await_agent(
+                    recorder,
+                    prefix,
+                    Some(idx),
                     &self.user,
                     &self.component,
                     agent,
@@ -67,6 +72,8 @@ impl OverlapIterationContext {
             .collect::<Vec<_>>()
             .join()
             .await
+            .into_iter()
+            .collect()
     }
 }
 
@@ -148,8 +155,13 @@ impl Benchmark for Overlap {
         _benchmark_context: &Self::BenchmarkContext,
         context: &Self::IterationContext,
     ) -> BenchmarkResultValue {
-        context.call_at_once(&context.serial, 1, 10).await;
-        context.call_at_once(&context.overlapping, 1, 10).await;
+        let recorder = BenchmarkRecorder::new();
+        context
+            .call_at_once(&recorder, "", &context.serial, 1, 10)
+            .await?;
+        context
+            .call_at_once(&recorder, "", &context.overlapping, 1, 10)
+            .await?;
         Ok(())
     }
 
@@ -164,10 +176,9 @@ impl Benchmark for Overlap {
             ("serial-", &context.serial),
             ("overlap-", &context.overlapping),
         ] {
-            let results = context.call_at_once(agent, self.config.size, length).await;
-            for (idx, result) in results.iter().enumerate() {
-                result.record(&recorder, prefix, idx.to_string().as_str());
-            }
+            context
+                .call_at_once(&recorder, prefix, agent, self.config.size, length)
+                .await?;
         }
         Ok(())
     }

@@ -35,6 +35,9 @@ pub(super) fn p3_agent_error(error: AgentFilesystemError) -> FilesystemError {
         AgentFilesystemError::Access(agent_filesystem::AccessError::ReadOnly) => {
             types::ErrorCode::ReadOnly.into()
         }
+        AgentFilesystemError::Access(agent_filesystem::AccessError::NotAFile) => {
+            types::ErrorCode::BadDescriptor.into()
+        }
         AgentFilesystemError::Sandbox(error) => p3_agent_storage_error(error),
         AgentFilesystemError::AgentQuota(_) => types::ErrorCode::Quota.into(),
         AgentFilesystemError::PhysicalCapacity(_) => types::ErrorCode::InsufficientSpace.into(),
