@@ -23,6 +23,7 @@ use golem_client::model::{
     RevertWorkerTarget, SimulateCrashResponse, StoredCard, UpdateWorkerRequest,
     UpdateWorkerResponse,
 };
+use golem_common::base_model::StreamValuePathStep;
 use golem_common::model::oplog::{OplogCursor, PublicOplogEntryWithIndex};
 use golem_common::schema::IntoTypedSchemaValue;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,6 +89,34 @@ fn cards_come_before_host_values() {
         placeholder(HostManagedKind::PermissionCard),
     ]);
     assert_eq!(method_parameters(&native(both)), Err(Unretryable::Cards));
+}
+
+#[test]
+fn cards_come_before_stream_inputs() {
+    let streamed = PublicMethodInput::Native {
+        value: record(vec![
+            SchemaValue::U32(0),
+            placeholder(HostManagedKind::PermissionCard),
+        ]),
+        stream_paths: vec![vec![StreamValuePathStep::RecordField(0)]],
+        streams: vec![None],
+    }
+    .into_typed_schema_value()
+    .unwrap();
+    assert_eq!(method_parameters(&streamed), Err(Unretryable::Cards));
+}
+
+/// After redaction, the record cannot tell an ordinary string that equals a placeholder from the
+/// value that the placeholder replaced, so the retry refuses it too.
+#[test]
+fn a_string_that_equals_a_placeholder_is_refused() {
+    let echoed = record(vec![SchemaValue::String(
+        HostManagedKind::Secret.redacted_placeholder().to_string(),
+    )]);
+    assert_eq!(
+        method_parameters(&native(echoed)),
+        Err(Unretryable::HostValues)
+    );
 }
 
 #[test]
