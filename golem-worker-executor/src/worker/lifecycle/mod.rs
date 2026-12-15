@@ -63,21 +63,31 @@ enum UpdateDecision {
     QueueAndRestart,
 }
 
-fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> InterruptDecision {
+/// `has_work` is whether an `Idle` agent has due pending invocations, including one the
+/// invocation loop has taken but not yet started.
+fn interrupt_decision(
+    status: &AgentStatus,
+    has_work: bool,
+    recover_immediately: bool,
+) -> InterruptDecision {
     match status {
+        AgentStatus::Idle if !has_work => InterruptDecision::Ignore,
         AgentStatus::Exited
-        | AgentStatus::Idle
         | AgentStatus::Failed
         | AgentStatus::Interrupted
         | AgentStatus::Sandboxed => InterruptDecision::Ignore,
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
+        | AgentStatus::Idle
             if recover_immediately =>
         {
             InterruptDecision::Restart
         }
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying => {
-            InterruptDecision::Interrupt
-        }
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
+        | AgentStatus::Idle => InterruptDecision::Interrupt,
     }
 }
 
@@ -244,7 +254,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
-        let decision = interrupt_decision(&metadata.last_known_status.status, recover_immediately);
+        // The status says `Idle` until the invocation loop commits the `AgentInvocationStarted`
+        // of the invocation it took, and the invocation stays among the pending invocations until
+        // then: `start_pending_invocation` rechecks it and commits `Started` under the instance
+        // lock that a cancellation also takes. A start that replays the history of an idle agent
+        // without due invocations is not such work and stays ignored.
+        let idle_with_work = metadata.last_known_status.status == AgentStatus::Idle
+            && worker.has_due_invocations().await;
+        let decision = interrupt_decision(
+            &metadata.last_known_status.status,
+            idle_with_work,
+            recover_immediately,
+        );
         if decision == InterruptDecision::Ignore {
             match metadata.last_known_status.status {
                 AgentStatus::Exited => warn!("Attempted interrupting worker which already exited"),
@@ -262,6 +283,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if decision == InterruptDecision::Interrupt {
             match metadata.last_known_status.status {
                 AgentStatus::Suspended => debug!("Marking suspended worker as interrupted"),
+                AgentStatus::Idle => debug!("Interrupting idle worker with work in progress"),
                 AgentStatus::Retrying => {
                     debug!("Marking worker scheduled to be retried as interrupted")
                 }
@@ -880,8 +902,22 @@ mod tests {
         for ((status, expected), expected_recovering) in
             STATUSES.iter().zip(expected).zip(expected_recovering)
         {
-            assert_eq!(interrupt_decision(status, false), expected);
-            assert_eq!(interrupt_decision(status, true), expected_recovering);
+            assert_eq!(interrupt_decision(status, false, false), expected);
+            assert_eq!(interrupt_decision(status, false, true), expected_recovering);
+        }
+
+        // Work in progress changes only the decision for an idle status.
+        for status in STATUSES {
+            let (expected, expected_recovering) = if status == AgentStatus::Idle {
+                (InterruptDecision::Interrupt, InterruptDecision::Restart)
+            } else {
+                (
+                    interrupt_decision(&status, false, false),
+                    interrupt_decision(&status, false, true),
+                )
+            };
+            assert_eq!(interrupt_decision(&status, true, false), expected);
+            assert_eq!(interrupt_decision(&status, true, true), expected_recovering);
         }
     }
 
