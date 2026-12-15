@@ -162,6 +162,22 @@ test("source invalidation is per application and language independent; skills re
     expect(await key(`new-${language}`)).toMatch(/^[0-9a-f]{64}$/)
   }
 })
+test("component directories declared outside the application invalidate", async () => {
+  await write(
+    "test-components/example/nested/golem.yaml",
+    "components:\n  example:\n    dir: component\n  provider:\n    dir: ../../provider-app/provider\n"
+  )
+  await write("test-components/provider-app/provider/src/lib.rs", "provider")
+  await write("test-components/provider-app/other/src/lib.rs", "other")
+  await track()
+  const baseline = await key()
+  await write("test-components/provider-app/other/src/lib.rs", "changed other")
+  expect(await key()).toBe(baseline)
+  await write("test-components/provider-app/provider/src/lib.rs", "changed provider")
+  expect(await key()).not.toBe(baseline)
+  await write("test-components/example/nested/golem.yaml", "components:\n  escape:\n    dir: ../../../..\n")
+  await expect(key()).rejects.toThrow("component directory outside checkout")
+})
 test("added, deleted, and mode changed source invalidates", async () => {
   const baseline = await key()
   const file = await write("test-components/example/new", "new")
