@@ -15,7 +15,7 @@ pub enum ControlItem {
 
 /// Acts on `items` as they arrive, for as long as the shell runs. The foreground command runs as
 /// process `$$` of `table`, so `cancel` sends INT to it and everything it started; at the prompt
-/// no such process runs, and `cancel` reaches nothing. A cancel that stops a command also drops
+/// no such process runs, and `cancel` reaches nothing. A cancel that reaches a command also drops
 /// the input queued behind it, as a terminal flushes its input on Ctrl+C. `end-of-input` takes
 /// its place in `input` after the bytes that came before it.
 #[cfg(target_arch = "wasm32")]

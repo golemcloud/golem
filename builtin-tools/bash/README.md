@@ -203,8 +203,9 @@ command, after a failure under `set -e`, or at the end of `stdin`. On `exit` and
 the exit status. `bash session` in a script is refused with exit code 2.
 
 Control items (see [Contract](#contract)) act on the whole session. A `cancel` sends INT to the
-command that runs, and only to it: the command stops, the shell keeps its state, the input queued
-behind the command is dropped, and the prompt returns. At the prompt a `cancel` does nothing.
+command that runs, and only to it, and drops the input queued behind the command. Unless a `trap`
+catches or ignores INT, the command stops, the shell keeps its state, and the prompt returns. At
+the prompt a `cancel` does nothing.
 `end-of-input` ends the input of the command that runs, once; the next command reads `stdin` as
 before. An `end-of-input` that no command of the line reads is dropped when the line ends. At
 the prompt `end-of-input` ends the shell as the end of `stdin` does.

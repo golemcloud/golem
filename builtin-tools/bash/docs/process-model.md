@@ -221,8 +221,8 @@ it with 124, whatever status the script ended with. A `cancel` replaces nothing:
 ends returns 130, as a shell reports SIGINT. The time limit and a `cancel` both reach a loop of
 commands that never wait, also one that runs a pipeline in each round, such as
 `n=0; while :; do n=$((n+1)); echo $n | while read -r x; do :; done; done`: each shell and each
-pipeline stage gives way after 64 of its own commands, and the watchdog acts when the call gets
-the completion of the limit's timer or a `cancel`.
+pipeline stage gives way after 64 of its own commands, so the watchdog acts when the limit's timer
+completes, and a `cancel` reaches the script when it arrives.
 A job that finished before the script ended is not reported. This deliberately differs from bash,
 whose non-interactive scripts leave background jobs running after exit, because a job cannot
 survive the transient Store.

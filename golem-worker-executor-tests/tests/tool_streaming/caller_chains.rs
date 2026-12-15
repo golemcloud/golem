@@ -624,8 +624,13 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
         },
     );
     // `bash run` takes no stdin and streams its stdout and stderr, so the call attaches both
-    // output streams, as `golem ssh` does.
-    let ExternalToolSession { mut responses, .. } = start_external_tool_command(
+    // output streams, as `golem ssh` does. The request stream stays open until the result
+    // arrives: the executor ends the call when it ends.
+    let ExternalToolSession {
+        sender: _sender,
+        mut responses,
+        ..
+    } = start_external_tool_command(
         &harness.executor,
         &harness.context,
         &a.agent_id,

@@ -914,8 +914,9 @@ async fn ssh_prompt_feels_like_a_shell() {
         answer_cursor_query(session)?;
         session.expect_str(MARKER)?;
 
-        enter(session, "sleep 6")?;
-        session.expect_str("Ctrl+C to stop waiting\x1b[K")?;
+        // Output appears as the command writes it, before Ctrl+C.
+        enter(session, "printf 'sta%s\\n' rt; sleep 6")?;
+        session.expect_str("start")?;
         session.send("\u{3}")?;
         session.expect_str("still running on")?;
         answer_cursor_query(session)?;
