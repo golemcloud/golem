@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::app::edit::text::{TextEdit, apply_edits};
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -39,15 +39,6 @@ pub(crate) fn set_package_pin(
     name: &str,
     pin: &golem_package::FilePin,
 ) -> anyhow::Result<String> {
-    fn mapping(node: Node<'_>) -> anyhow::Result<Node<'_>> {
-        if matches!(node.kind(), "flow_mapping" | "block_mapping") {
-            return Ok(node);
-        }
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor)
-            .find(|child| matches!(child.kind(), "flow_mapping" | "block_mapping"))
-            .ok_or_else(|| anyhow!("Expected an explicit YAML mapping for package pins"))
-    }
     fn pairs(node: Node<'_>) -> Vec<Node<'_>> {
         let mut cursor = node.walk();
         node.named_children(&mut cursor)
@@ -64,7 +55,7 @@ pub(crate) fn set_package_pin(
     let mut cursor = document.walk();
     let root = document
         .named_children(&mut cursor)
-        .find_map(|node| mapping(node).ok())
+        .find_map(as_mapping)
         .ok_or_else(|| anyhow!("Missing root YAML mapping"))?;
     let find = |node, key: &str| {
         pairs(node).into_iter().find(|pair| {
@@ -109,18 +100,20 @@ pub(crate) fn set_package_pin(
             &format!("{{{name}: {}}}", serde_json::to_string(pin)?),
         )?],
         Some(pair) => {
-            let map = mapping(
+            let map = as_mapping(
                 pair.child_by_field_name("value")
                     .ok_or_else(|| anyhow!("Missing packages map"))?,
-            )?;
+            )
+            .context("Expected an explicit YAML mapping for package pins")?;
             match find(map, name) {
                 None => vec![add(map, name, &serde_json::to_string(pin)?)?],
                 Some(entry) => {
-                    let entry = mapping(
+                    let entry = as_mapping(
                         entry
                             .child_by_field_name("value")
                             .ok_or_else(|| anyhow!("Missing package pin"))?,
-                    )?;
+                    )
+                    .context("Expected an explicit YAML mapping for package pins")?;
                     [
                         ("source", &pin.source),
                         ("version", &pin.version),
@@ -178,7 +171,21 @@ pub fn split_documents(
             };
             let mapping_node = as_block_mapping(value_node).unwrap_or(value_node);
             if mapping_node.kind() != "block_mapping" {
-                docs.push(source[pair_node.start_byte()..pair_node.end_byte()].to_string());
+                let value: serde_yaml::Value =
+                    serde_yaml::from_str(&source[value_node.byte_range()])?;
+                if let Some(entries) = value.as_mapping() {
+                    for (name, value) in entries {
+                        docs.push(serde_yaml::to_string(&serde_yaml::Mapping::from_iter([(
+                            serde_yaml::Value::String(key.clone()),
+                            serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([(
+                                name.clone(),
+                                value.clone(),
+                            )])),
+                        )]))?);
+                    }
+                } else {
+                    docs.push(source[pair_node.start_byte()..pair_node.end_byte()].to_string());
+                }
                 continue;
             }
             for child in mapping_pairs(mapping_node, source)? {
@@ -187,6 +194,7 @@ pub fn split_documents(
                 if !header.ends_with('\n') {
                     doc.push('\n');
                 }
+                doc.push_str(&" ".repeat(child.pair_node.start_position().column));
                 doc.push_str(&source[child.pair_node.start_byte()..child.pair_node.end_byte()]);
                 docs.push(doc);
             }
@@ -448,7 +456,7 @@ fn mapping_pairs<'a>(mapping: Node<'a>, source: &str) -> anyhow::Result<Vec<Mapp
     let mut cursor = mapping.walk();
     let mut pairs = Vec::new();
     for child in mapping.named_children(&mut cursor) {
-        if child.kind() != "block_mapping_pair" {
+        if !matches!(child.kind(), "block_mapping_pair" | "flow_pair") {
             continue;
         }
         let key_node = child
@@ -638,6 +646,21 @@ fn merge_mapping_nodes(
             continue;
         }
 
+        if base_mapping.kind() == "flow_mapping" {
+            let value = update_pair.value_node.context("Missing YAML value")?;
+            let value: serde_yaml::Value = serde_yaml::from_str(&reindent_block(
+                update_source,
+                value.start_byte(),
+                value.end_byte(),
+                0,
+            ))?;
+            missing_insertions.push(format!(
+                "{}: {}",
+                serde_json::to_string(&update_pair.key)?,
+                serde_json::to_string(&value)?
+            ));
+            continue;
+        }
         let mut insertion = reindent_block(
             update_source,
             update_pair.pair_node.start_byte(),
@@ -651,6 +674,15 @@ fn merge_mapping_nodes(
     }
 
     if !missing_insertions.is_empty() {
+        if base_mapping.kind() == "flow_mapping" {
+            let suffix = if base_pairs.is_empty() { "" } else { ", " };
+            edits.push(TextEdit::new(
+                base_mapping.start_byte() + 1,
+                base_mapping.start_byte() + 1,
+                format!("{}{suffix}", missing_insertions.join(", ")),
+            ));
+            return Ok(());
+        }
         let insert_pos = if let Some(pair) = base_pairs.last() {
             pair.pair_node.end_byte()
         } else {
@@ -672,6 +704,15 @@ fn merge_mapping_nodes(
     Ok(())
 }
 
+fn as_mapping(node: Node<'_>) -> Option<Node<'_>> {
+    if matches!(node.kind(), "block_mapping" | "flow_mapping") {
+        return Some(node);
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| matches!(child.kind(), "block_mapping" | "flow_mapping"))
+}
+
 fn merge_value_nodes(
     base_source: &str,
     base_value: Node<'_>,
@@ -679,9 +720,7 @@ fn merge_value_nodes(
     update_value: Node<'_>,
     edits: &mut Vec<TextEdit>,
 ) -> anyhow::Result<()> {
-    if let (Some(base_map), Some(update_map)) =
-        (as_block_mapping(base_value), as_block_mapping(update_value))
-    {
+    if let (Some(base_map), Some(update_map)) = (as_mapping(base_value), as_mapping(update_value)) {
         return merge_mapping_nodes(base_source, base_map, update_source, update_map, edits);
     }
     if let (Some(base_seq), Some(update_seq)) = (
@@ -691,9 +730,22 @@ fn merge_value_nodes(
         return merge_sequence_nodes(base_source, base_seq, update_source, update_seq, edits);
     }
 
-    let replacement = update_source[update_value.start_byte()..update_value.end_byte()]
-        .trim()
-        .to_string();
+    let replacement = if base_value
+        .parent()
+        .is_some_and(|parent| parent.kind() == "flow_pair")
+    {
+        let value: serde_yaml::Value = serde_yaml::from_str(&reindent_block(
+            update_source,
+            update_value.start_byte(),
+            update_value.end_byte(),
+            0,
+        ))?;
+        serde_json::to_string(&value)?
+    } else {
+        update_source[update_value.start_byte()..update_value.end_byte()]
+            .trim()
+            .to_string()
+    };
     edits.push(TextEdit::new(
         base_value.start_byte(),
         base_value.end_byte(),

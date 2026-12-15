@@ -405,7 +405,7 @@ impl ApplicationContext {
         }
     }
 
-    pub(crate) async fn start_application_operation(
+    pub(crate) async fn lock_application_for_writes(
         app_root: &Path,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<std::fs::File> {
@@ -444,8 +444,8 @@ impl ApplicationContext {
             return Ok(());
         }
         Self::confirm_manifest_upgrades(&steps, yes)?;
-        let _operation =
-            Self::start_application_operation(&collected_sources.app_root_dir, cancellation)
+        let _application_lock =
+            Self::lock_application_for_writes(&collected_sources.app_root_dir, cancellation)
                 .await?;
         Self::apply_confirmed_manifest_upgrades(&steps)?;
         Ok(())
@@ -504,17 +504,11 @@ impl ApplicationContext {
         source_mode: ApplicationSourceMode,
         calling_working_dir: &Path,
         dev_mode: bool,
-        help_mode: bool,
         expected_root: Option<&Path>,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<ApplicationPreloadResult> {
         let _output = LogOutput::new(Output::None);
 
-        let source_mode = if help_mode {
-            application_source_for_help(source_mode, calling_working_dir)?
-        } else {
-            source_mode
-        };
         let mut preloaded = match preload_app(source_mode, calling_working_dir, expected_root) {
             Some(environments) => validated_to_anyhow(
                 "Failed to load application manifest environments, see problems above",
@@ -1533,14 +1527,9 @@ async fn ensure_on_demand_commons(
                 template.0.language,
             ));
             let golem_yaml_path = target_dir.join("golem.yaml");
-            let marker = crate::app::template::on_demand_common_marker(
-                &template.0,
-                application_name,
-                &target_dir,
-            )?;
-            if !marker.as_ref().is_some_and(|marker| marker.is_up_to_date()) {
-                let _operation =
-                    ApplicationContext::start_application_operation(app_root, cancellation).await?;
+            if !template.is_up_to_date(application_name, &target_dir)? {
+                let _application_lock =
+                    ApplicationContext::lock_application_for_writes(app_root, cancellation).await?;
                 template.generate(application_name, app_root, &target_dir)?;
             }
             if golem_yaml_path.exists() {
@@ -1552,50 +1541,6 @@ async fn ensure_on_demand_commons(
     }
 
     Ok(on_demand_raw_apps)
-}
-
-fn application_source_for_help(
-    source_mode: ApplicationSourceMode,
-    calling_working_dir: &Path,
-) -> anyhow::Result<ApplicationSourceMode> {
-    let root = match &source_mode {
-        ApplicationSourceMode::Automatic => None,
-        ApplicationSourceMode::ByRootManifest(root) => Some(root.as_path()),
-        ApplicationSourceMode::Preloaded(_) | ApplicationSourceMode::None => {
-            return Ok(source_mode);
-        }
-    };
-    let Some(collected) = collect_sources_and_switch_to_app_root(calling_working_dir, root) else {
-        return Ok(ApplicationSourceMode::None);
-    };
-    let collected =
-        validated_to_anyhow("Failed to collect application manifests", collected, None)?;
-    let upgrades = plan_manifest_upgrade_steps(&collected.sources)?;
-    if upgrades.is_empty() {
-        validated_to_anyhow(
-            "Invalid manifest versions",
-            validate_manifest_versions(&collected.sources),
-            None,
-        )?;
-    }
-    let raw_apps = collected
-        .sources
-        .iter()
-        .map(
-            |source| match upgrades.iter().find(|step| &step.path == source) {
-                Some(step) => {
-                    app_raw::ApplicationWithSource::from_yaml_string(source.clone(), &step.new)
-                }
-                None => app_raw::ApplicationWithSource::from_yaml_file(source),
-            },
-        )
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(ApplicationSourceMode::Preloaded(LoadedRawApps {
-        app_root_dir: collected.app_root_dir,
-        root_manifest: collected.root_manifest,
-        calling_working_dir: collected.calling_working_dir,
-        raw_apps,
-    }))
 }
 
 fn load_raw_apps(

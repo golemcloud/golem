@@ -127,7 +127,7 @@ impl ReplHandler {
             .await?;
 
         let args = {
-            let _operation = self.ctx.start_application_operation().await?;
+            let _application_lock = self.ctx.lock_application_for_writes().await?;
             let app_main_dir = fs::current_dir_lexical()?;
 
             let app_ctx = self.ctx.app_context_lock().await;

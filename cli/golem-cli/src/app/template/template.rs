@@ -14,7 +14,7 @@
 
 use crate::app::template::description::TemplateDescription;
 use crate::app::template::generator::{
-    InMemoryFs, StdFs, generate_agent_by_template, generate_commons_by_template,
+    GeneratedTemplate, InMemoryFs, StdFs, generate_agent_by_template, generate_commons_by_template,
     generate_component_by_template, generate_on_demand_commons_by_template,
 };
 use crate::app::template::metadata::AppTemplateMetadata;
@@ -206,8 +206,11 @@ impl AppTemplateCommon {
         &self,
         application_name: &ApplicationName,
         target_path: &Path,
-    ) -> anyhow::Result<InMemoryFs> {
-        self.0.generate_commons(application_name, target_path)
+    ) -> anyhow::Result<GeneratedTemplate> {
+        Ok(GeneratedTemplate::new(
+            self.0.generate_commons(application_name, target_path)?,
+            target_path,
+        ))
     }
 }
 
@@ -215,6 +218,17 @@ impl AppTemplateCommon {
 pub struct AppTemplateCommonOnDemand(pub AppTemplate);
 
 impl AppTemplateCommonOnDemand {
+    pub fn is_up_to_date(
+        &self,
+        application_name: &ApplicationName,
+        target_path: &Path,
+    ) -> anyhow::Result<bool> {
+        Ok(
+            super::generator::on_demand_common_marker(&self.0, application_name, target_path)?
+                .is_some_and(|marker| marker.is_up_to_date()),
+        )
+    }
+
     pub fn generate(
         &self,
         application_name: &ApplicationName,
@@ -236,13 +250,16 @@ impl AppTemplateComponent {
         application_dir: &Path,
         component_name: &ComponentName,
         component_dir: &Path,
-    ) -> anyhow::Result<InMemoryFs> {
-        self.0.generate_component(
-            application_name,
+    ) -> anyhow::Result<GeneratedTemplate> {
+        Ok(GeneratedTemplate::new(
+            self.0.generate_component(
+                application_name,
+                application_dir,
+                component_name,
+                component_dir,
+            )?,
             application_dir,
-            component_name,
-            component_dir,
-        )
+        ))
     }
 }
 
@@ -256,13 +273,16 @@ impl AppTemplateAgent {
         application_dir: &Path,
         component_name: &ComponentName,
         component_dir: &Path,
-    ) -> anyhow::Result<InMemoryFs> {
-        self.0.generate_agent(
-            application_name,
+    ) -> anyhow::Result<GeneratedTemplate> {
+        Ok(GeneratedTemplate::new(
+            self.0.generate_agent(
+                application_name,
+                application_dir,
+                component_name,
+                component_dir,
+            )?,
             application_dir,
-            component_name,
-            component_dir,
-        )
+        ))
     }
 }
 

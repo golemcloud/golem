@@ -270,7 +270,7 @@ async fn execute_custom_command_step(
     build_root: &Path,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let operation = ApplicationContext::start_application_operation(
+    let operation = ApplicationContext::lock_application_for_writes(
         ctx.application().app_root_dir(),
         cancellation,
     )
@@ -463,7 +463,7 @@ async fn execute_external_command(
         .with_task_result_marker(marker_source()?)?
         .with_sources(|| sources)
         .with_targets(|| targets)
-        .run_async_or_skip_with_final_source(
+        .run_async_or_skip_with_updated_inputs(
             async || {
                 log_action(
                     "Executing",
@@ -713,7 +713,7 @@ async fn ensure_npm_dependencies(
     }
 
     marker
-        .run_async_with_final_source(
+        .run_async_with_updated_inputs(
             async || run_npm_install(app_root_dir).await,
             || {
                 let (package_json_hash, package_lock_hash) = npm_dependency_inputs(app_root_dir)?;
@@ -879,7 +879,7 @@ async fn ensure_go_dependencies(
     }
 
     marker
-        .run_async_with_final_source(
+        .run_async_with_updated_inputs(
             async || run_go_mod_tidy(module_root, toolchain).await,
             || go_mod_deps_marker(module_root),
         )

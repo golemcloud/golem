@@ -1299,37 +1299,63 @@ async fn app_new_adds_template_to_component_of_included_manifest(_tracing: &Trac
         .await;
     assert!(outputs.success_or_dump());
 
-    // Move the component into `sub/`, declared by an included manifest without a `dir`.
+    // Keep source files and declarations in different directories, with no conventional manifest name.
     std::fs::create_dir_all(ctx.cwd_path_join("sub")).unwrap();
+    std::fs::create_dir_all(ctx.cwd_path_join("declarations")).unwrap();
+    std::fs::create_dir_all(ctx.cwd_path_join("api")).unwrap();
     std::fs::rename(ctx.cwd_path_join("src"), ctx.cwd_path_join("sub/src")).unwrap();
     std::fs::rename(
         ctx.cwd_path_join("tsconfig.json"),
         ctx.cwd_path_join("sub/tsconfig.json"),
     )
     .unwrap();
-    let component_entry = format!("  {app_name}:ts-main:\n    templates: ts\n");
+    let component_entry = format!("  {app_name}:ts-main:\n    dir: ../sub\n    templates: ts\n");
     fs::write_str(
-        ctx.cwd_path_join("sub/golem.yaml"),
+        ctx.cwd_path_join("declarations/component.yaml"),
         format!(
-            "manifestVersion: {}\ncomponents:\n{component_entry}",
+            "# component comment\nmanifestVersion: {}\ncomponents:\n{component_entry}",
             versions::sdk::MANIFEST
         ),
     )
     .unwrap();
-    let manifest_path = ctx.cwd_path_join("golem.yaml");
+    let manifest_path = ctx.cwd_path_join("application.yaml");
+    std::fs::rename(ctx.cwd_path_join("golem.yaml"), &manifest_path).unwrap();
     let root_component_entry =
         format!("components:\n  {app_name}:ts-main:\n    dir: \"\"\n    templates: ts\n");
     let manifest = fs::read_to_string(&manifest_path).unwrap();
     assert!(manifest.contains(&root_component_entry));
+    let manifest = manifest.replace(
+        &root_component_entry,
+        "includes:\n  - declarations/component.yaml\n  - api/exposure.yaml\n",
+    );
+    let mut root: serde_yaml::Value = serde_yaml::from_str(&manifest).unwrap();
+    let http_api = root.as_mapping_mut().unwrap().remove("httpApi").unwrap();
     fs::write_str(
         &manifest_path,
-        manifest.replace(&root_component_entry, "includes:\n  - sub/golem.yaml\n"),
+        format!("# root comment\n{}", serde_yaml::to_string(&root).unwrap()),
+    )
+    .unwrap();
+    fs::write_str(
+        ctx.cwd_path_join("api/exposure.yaml"),
+        format!(
+            "# deployment comment\nmanifestVersion: {}\n{}",
+            versions::sdk::MANIFEST,
+            serde_yaml::to_string(&serde_json::json!({"httpApi": http_api})).unwrap()
+        ),
     )
     .unwrap();
 
     for _ in 0..2 {
         let outputs = ctx
-            .cli([flag::YES, cmd::NEW, ".", flag::TEMPLATE, "ts/json"])
+            .cli([
+                "--app-manifest-path",
+                "application.yaml",
+                flag::YES,
+                cmd::NEW,
+                ".",
+                flag::TEMPLATE,
+                "ts/json",
+            ])
             .await;
         assert!(outputs.success_or_dump());
     }
@@ -1342,10 +1368,37 @@ async fn app_new_adds_template_to_component_of_included_manifest(_tracing: &Trac
             .contains(&format!("{app_name}:ts-main"))
     );
     assert!(
-        fs::read_to_string(ctx.cwd_path_join("sub/golem.yaml"))
+        fs::read_to_string(ctx.cwd_path_join("declarations/component.yaml"))
             .unwrap()
             .contains(&format!("{app_name}:ts-main"))
     );
+    let component = fs::read_to_string(ctx.cwd_path_join("declarations/component.yaml")).unwrap();
+    assert!(component.contains("# component comment"));
+    let component: serde_yaml::Value = serde_yaml::from_str(&component).unwrap();
+    assert_eq!(
+        component["components"][format!("{app_name}:ts-main")]["dir"],
+        "../sub"
+    );
+    let root = fs::read_to_string(&manifest_path).unwrap();
+    assert!(root.contains("# root comment"));
+    assert!(!root.contains("httpApi"));
+    let api = fs::read_to_string(ctx.cwd_path_join("api/exposure.yaml")).unwrap();
+    assert!(api.contains("# deployment comment"));
+    let api: serde_yaml::Value = serde_yaml::from_str(&api).unwrap();
+    let deployments = api["httpApi"]["deployments"]["local"]
+        .as_sequence()
+        .unwrap();
+    assert!(
+        deployments
+            .iter()
+            .any(|entry| entry["agents"]["TaskAgent"].is_mapping())
+    );
+    assert!(
+        deployments
+            .iter()
+            .any(|entry| entry["agents"]["CounterAgent"].is_mapping())
+    );
+    assert!(!ctx.cwd_path_join("golem.yaml").exists());
 }
 
 #[test]

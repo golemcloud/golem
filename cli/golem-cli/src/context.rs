@@ -159,10 +159,11 @@ impl Drop for CancellationCleanup {
 
 impl Context {
     pub async fn new(
-        mut global_flags: GolemCliGlobalFlags,
+        global_flags: GolemCliGlobalFlags,
         log_output_for_help: Option<Output>,
+        mut app_source_mode: ApplicationSourceMode,
     ) -> anyhow::Result<Self> {
-        if let Some(path) = &mut global_flags.app_manifest_path {
+        if let ApplicationSourceMode::ByRootManifest(path) = &mut app_source_mode {
             *path = crate::fs::absolute_lexical_path(path)?;
         }
         if matches!(
@@ -204,9 +205,6 @@ impl Context {
                 None => (None, false),
             };
 
-        let app_source_mode =
-            ApplicationContextConfig::app_source_mode_from_global_flags(&global_flags);
-
         let cancellation = Cancellation::default();
         let application_root_manifest =
             application_root_manifest(&app_source_mode, &crate::fs::current_dir_lexical()?);
@@ -225,7 +223,6 @@ impl Context {
             app_source_mode,
             &crate::fs::current_dir_lexical()?,
             global_flags.dev_mode,
-            log_output_for_help.is_some(),
             application_root_manifest.as_deref().and_then(Path::parent),
             cancellation.token(),
         )
@@ -495,7 +492,6 @@ impl Context {
                     self.manifest_discovery.clone(),
                     search_dir,
                     self.dev_mode,
-                    false,
                     self.application_root_manifest
                         .as_deref()
                         .and_then(Path::parent),
@@ -561,14 +557,14 @@ impl Context {
         self.app_context_config.is_some()
     }
 
-    pub(crate) async fn start_application_operation(
+    pub(crate) async fn lock_application_for_writes(
         &self,
     ) -> anyhow::Result<Option<std::fs::File>> {
         let Some(root) = self.application_root_manifest().and_then(Path::parent) else {
             return Ok(None);
         };
         Ok(Some(
-            ApplicationContext::start_application_operation(root, self.cancellation.token())
+            ApplicationContext::lock_application_for_writes(root, self.cancellation.token())
                 .await?,
         ))
     }
@@ -602,7 +598,6 @@ impl Context {
             self.manifest_discovery.clone(),
             search_dir,
             config.dev_mode,
-            false,
             expected_root,
             self.cancellation.token(),
         )
@@ -1136,29 +1131,17 @@ impl ApplicationContextConfig {
             enable_wasmtime_fs_cache: global_flags.enable_wasmtime_fs_cache,
         }
     }
+}
 
-    pub fn app_source_mode_from_global_flags(
-        global_flags: &GolemCliGlobalFlags,
-    ) -> ApplicationSourceMode {
-        Self::app_source_mode_from_flags(
-            global_flags.disable_app_manifest_discovery,
-            global_flags.app_manifest_path.as_deref(),
-        )
-    }
-
-    fn app_source_mode_from_flags(
-        disable_app_manifest_discovery: bool,
-        app_manifest_path: Option<&Path>,
-    ) -> ApplicationSourceMode {
-        if disable_app_manifest_discovery {
-            ApplicationSourceMode::None
-        } else {
-            match app_manifest_path {
-                Some(root_manifest) if !disable_app_manifest_discovery => {
-                    ApplicationSourceMode::ByRootManifest(root_manifest.to_path_buf())
-                }
-                _ => ApplicationSourceMode::Automatic,
-            }
+pub(crate) fn application_source_from_global_flags(
+    global_flags: &GolemCliGlobalFlags,
+) -> ApplicationSourceMode {
+    if global_flags.disable_app_manifest_discovery {
+        ApplicationSourceMode::None
+    } else {
+        match &global_flags.app_manifest_path {
+            Some(root_manifest) => ApplicationSourceMode::ByRootManifest(root_manifest.clone()),
+            None => ApplicationSourceMode::Automatic,
         }
     }
 }
@@ -1341,7 +1324,7 @@ impl Caches {
 
 #[cfg(test)]
 mod test {
-    use super::ResolvedServerConfig;
+    use super::{ResolvedServerConfig, application_source_from_global_flags};
     use crate::config::{
         AuthenticationConfig, DEFAULT_CLOUD_URL, NamedProfile, Profile, ProfileName,
     };
@@ -1409,7 +1392,8 @@ mod test {
             .unwrap()
             .global_flags;
             flags.yes = manifest_confirmed;
-            let ctx = Context::new(flags, None).await.unwrap();
+            let app_source = application_source_from_global_flags(&flags);
+            let ctx = Context::new(flags, None, app_source).await.unwrap();
             let server_environment = Environment {
                 id: EnvironmentId::new(),
                 revision: EnvironmentRevision::INITIAL,

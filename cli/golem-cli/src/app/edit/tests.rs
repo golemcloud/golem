@@ -827,6 +827,23 @@ other: 1
     assert!(docs[1].contains("alpha:"));
     assert!(docs[2].contains("beta:"));
     assert!(docs[3].contains("other: 1"));
+    for (document, name) in [(&docs[1], "alpha"), (&docs[2], "beta")] {
+        let value: serde_yaml::Value = serde_yaml::from_str(document).unwrap();
+        assert_eq!(value["components"].as_mapping().unwrap().len(), 1);
+        assert_eq!(value["components"][name]["image"], name);
+    }
+    let flow_docs = golem_yaml::split_documents(
+        "components: {alpha: {image: alpha}, beta: {image: beta}}",
+        &[],
+        &["components"],
+    )
+    .unwrap();
+    assert_eq!(flow_docs.len(), 2);
+    for (document, name) in flow_docs.iter().zip(["alpha", "beta"]) {
+        let value: serde_yaml::Value = serde_yaml::from_str(document).unwrap();
+        assert_eq!(value["components"].as_mapping().unwrap().len(), 1);
+        assert_eq!(value["components"][name]["image"], name);
+    }
 
     let updated = golem_yaml::add_map_entry(source, &["app"], "version", "1").unwrap();
     assert!(updated.contains("version: 1"));
@@ -1226,6 +1243,14 @@ other: 1
     assert!(components.contains_key(serde_yaml::Value::String("alpha".to_string())));
     assert!(components.contains_key(serde_yaml::Value::String("gamma".to_string())));
     assert!(merged_value.get("other").is_some());
+
+    for base in ["components: {}\n", "components: {main: null}\n"] {
+        let update = "components:\n  main:\n    dir: code\n    templates: ts\n";
+        let merged = golem_yaml::merge_documents(base, update).unwrap();
+        let merged: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+        assert_eq!(merged["components"]["main"]["dir"], "code");
+        assert_eq!(merged["components"]["main"]["templates"], "ts");
+    }
 }
 
 #[test]
@@ -1310,7 +1335,8 @@ fn golem_yaml_merge_agents_map_has_no_extra_blank_lines() {
     let update = r#"httpApi:
   deployments:
     local:
-    - agents:
+    - domain: test-app.localhost:9006
+      agents:
         WorkflowAgent: {}
         HumanAgent: {}
 "#;
@@ -1320,6 +1346,19 @@ fn golem_yaml_merge_agents_map_has_no_extra_blank_lines() {
     assert!(merged.contains("WorkflowAgent: {}"));
     assert!(merged.contains("HumanAgent: {}"));
     assert!(!merged.contains("WorkflowAgent: {}\n\n        HumanAgent: {}"));
+    let value: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+    let deployments = value["httpApi"]["deployments"]["local"]
+        .as_sequence()
+        .unwrap();
+    assert_eq!(deployments.len(), 2);
+    assert!(
+        deployments
+            .iter()
+            .all(|entry| entry["domain"] == "test-app.localhost:9006")
+    );
+    assert!(deployments[0]["agents"]["CounterAgent"].is_mapping());
+    assert!(deployments[1]["agents"]["WorkflowAgent"].is_mapping());
+    assert!(deployments[1]["agents"]["HumanAgent"].is_mapping());
 }
 
 #[test]

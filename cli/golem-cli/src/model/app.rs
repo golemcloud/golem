@@ -1001,6 +1001,12 @@ impl Application {
             .unwrap_or(&self.app_root_dir)
     }
 
+    pub(crate) fn is_editable_manifest(&self, source: &Path) -> bool {
+        self.all_sources.contains(source)
+            && !self.development_roots.contains_key(source)
+            && !source.starts_with(self.app_root_dir.join(Self::on_demand_common_dir()))
+    }
+
     pub fn preload_from_raw_apps(
         apps: &[app_raw::ApplicationWithSource],
     ) -> ValidatedResult<ApplicationPreload> {
@@ -1137,6 +1143,10 @@ impl Application {
                     .get(name)
                     .map(|agent| agent.source.as_path())
             })
+    }
+
+    pub(crate) fn user_agent_declaration_source(&self, name: &AgentTypeName) -> Option<&Path> {
+        self.agents.get(name).map(|agent| agent.source.as_path())
     }
 
     pub fn tool_declarations(&self) -> &BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>> {

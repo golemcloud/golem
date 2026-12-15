@@ -91,6 +91,13 @@ unpack root, replace cache entries or write a generated manifest. Package origin
 are declaration sources, not editable user manifests. Relative asset defaults
 remain anchored to their package declaration source.
 
+Template updates edit the selected application's root and included manifests.
+Existing declarations stay in their source manifests, including singleton settings
+whose new children were not previously declared. New application entries and
+components go in the root; new agents go beside their assigned component.
+Installed and development-package manifests are not consumer template destinations.
+Select a development package as its own application to add templates to it.
+
 The app handler prepares packages automatically before executing the checked
 build plan. Package cache, root and unpack operations are separate from
 `BuildPlan` and `BuildExecution`. The preparation inventory describes package

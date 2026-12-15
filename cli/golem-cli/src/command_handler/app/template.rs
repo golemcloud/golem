@@ -19,10 +19,10 @@ use crate::app::build::check::{
 };
 use crate::app::context::{find_main_source_from, validated_to_anyhow};
 use crate::app::template::{
-    AppTemplateAgent, AppTemplateCommon, AppTemplateComponent, AppTemplateName, InMemoryFs,
-    MovedPathKind, MultiComponentLayoutUpgradePlan, MultiComponentLayoutUpgradePlanStep,
-    SafeTemplatePlan, SafeTemplatePlanStep, TemplatePlan, TemplatePlanBuilder, TextEdit,
-    UnsafeTemplatePlan,
+    AppTemplateAgent, AppTemplateCommon, AppTemplateComponent, AppTemplateName, GeneratedTemplate,
+    InMemoryFs, MovedPathKind, MultiComponentLayoutUpgradePlan,
+    MultiComponentLayoutUpgradePlanStep, SafeTemplatePlan, SafeTemplatePlanStep, TemplatePlan,
+    TemplatePlanBuilder, TextEdit, UnsafeTemplatePlan, plan_manifest_updates,
 };
 use crate::command_handler::Handlers;
 use crate::command_handler::app::AppCommandHandler;
@@ -34,6 +34,7 @@ use crate::log::{
     LogColorize, LogIndent, log_action, log_anyhow_error, log_error, log_failed_to,
     log_finished_ok, log_skipping_up_to_date, logln,
 };
+use crate::model::app::Application;
 use crate::model::deploy::log_unified_diff_for_path;
 use crate::model::help::{AppNewNextStepsHint, AppNewNextStepsMode};
 use crate::model::language::GuestLanguage;
@@ -53,9 +54,8 @@ use tracing::debug;
 #[derive(Debug)]
 struct ExistingComponent {
     pub language: GuestLanguage,
-    pub dir: PathBuf,             // component_dir, relative to the application root
-    pub component_dir: PathBuf,   // canonical resolved dir
-    pub manifest_source: PathBuf, // the manifest file where the component is defined
+    pub dir: PathBuf,           // component_dir, relative to the application root
+    pub component_dir: PathBuf, // canonical resolved dir
     pub manifest_source_dir: PathBuf, // source of the manifest, where the component is defined
 }
 
@@ -98,9 +98,6 @@ struct NewTemplateInputs {
     pub component_templates: BTreeMap<ComponentName, AppTemplateComponent>,
     pub agent_templates: BTreeMap<AppTemplateName, AppTemplateAgent>,
     pub all_component_directories: BTreeMap<ComponentName, PathBuf>,
-    /// The manifests of the existing components that an included manifest declares, not the
-    /// root manifest of the application.
-    pub included_component_manifests: BTreeMap<ComponentName, PathBuf>,
     pub layout_upgrade_plans: BTreeMap<ComponentName, MultiComponentLayoutUpgradePlan>,
     pub layout_upgrade: MultiComponentLayoutUpgradePlan,
 }
@@ -126,8 +123,8 @@ impl TemplateHandler {
         self.ctx.silence_app_context_init().await;
         let (application_dir, existing_app_mode) =
             self.resolve_new_command_target(application_path)?;
-        let _operation = if existing_app_mode {
-            let operation = self.ctx.start_application_operation().await?;
+        let _application_lock = if existing_app_mode {
+            let operation = self.ctx.lock_application_for_writes().await?;
             self.resolve_new_command_target(Some(application_dir.clone()))?;
             operation
         } else {
@@ -150,6 +147,24 @@ impl TemplateHandler {
             &context.existing_components,
         )?;
 
+        let app_ctx = self.ctx.app_context_lock().await;
+        let application = if existing_app_mode {
+            app_ctx.opt()?.map(|ctx| ctx.application())
+        } else {
+            None
+        };
+        if let Some(application) = application {
+            for component in template_mapping.template_to_component.values() {
+                if application.contains_component(component)
+                    && !application.is_editable_manifest(application.component(component).source())
+                {
+                    bail!(
+                        "Cannot update component {component}: its source is not editable in the selected application. Add templates in the package's source application instead."
+                    );
+                }
+            }
+        }
+
         debug!(
             "template to component map: {:#?}",
             template_mapping.template_to_component
@@ -166,12 +181,14 @@ impl TemplateHandler {
         let claude_skills_ctx = resolve_claude_skills_context(&context.application_path)?;
 
         let template_plan = self.plan_applying_new_template(
+            application,
             &selections.application_name,
             &context.application_path,
             &template_mapping.template_to_component,
             &template_inputs,
             &claude_skills_ctx,
         )?;
+        drop(app_ctx);
 
         let (safe_template_plan, unsafe_template_plan) = template_plan.partition();
 
@@ -285,18 +302,6 @@ impl TemplateHandler {
                 if loaded_root.is_some_and(|root| fs::path_eq_normalized(&application_dir, root))
                     && self.ctx.has_application_context()
                 {
-                    if let Some(root_manifest) = root_manifest
-                        && root_manifest.file_name() != Some(std::ffi::OsStr::new("golem.yaml"))
-                    {
-                        logln("");
-                        log_error(format!(
-                            "Adding templates requires the application root manifest to be named golem.yaml: {}",
-                            root_manifest.log_color_error_highlight()
-                        ));
-                        logln("");
-                        logln("Rename the root manifest to golem.yaml to add templates.");
-                        bail!(NonSuccessfulExit);
-                    }
                     return Ok((application_dir, true));
                 }
 
@@ -359,6 +364,11 @@ impl TemplateHandler {
             let existing_components = app_ctx
                 .component_names()
                 .into_iter()
+                .filter(|name| {
+                    app_ctx
+                        .application()
+                        .is_editable_manifest(app_ctx.application().component(name).source())
+                })
                 .map(|component_name| {
                     let component = app_ctx.application().component(&component_name);
                     let existing_component = ExistingComponent {
@@ -376,7 +386,6 @@ impl TemplateHandler {
                             dir => dir.to_path_buf(),
                         },
                         component_dir: component.component_dir().to_path_buf(),
-                        manifest_source: fs::normalize_path_lexically(component.source()),
                         manifest_source_dir: fs::parent_or_err(component.source())?.to_path_buf(),
                     };
 
@@ -758,21 +767,11 @@ impl TemplateHandler {
             }
         }
 
-        let root_manifest = fs::normalize_path_lexically(&application_path.join("golem.yaml"));
-        let included_component_manifests = existing_components
-            .iter()
-            .filter(|(_, component)| component.manifest_source != root_manifest)
-            .map(|(component_name, component)| {
-                (component_name.clone(), component.manifest_source.clone())
-            })
-            .collect();
-
         Ok(NewTemplateInputs {
             common_templates,
             component_templates,
             agent_templates,
             all_component_directories,
-            included_component_manifests,
             layout_upgrade_plans,
             layout_upgrade,
         })
@@ -780,6 +779,7 @@ impl TemplateHandler {
 
     fn plan_applying_new_template(
         &self,
+        application: Option<&Application>,
         application_name: &ApplicationName,
         application_path: &Path,
         template_to_component: &BTreeMap<AppTemplateName, ComponentName>,
@@ -788,12 +788,35 @@ impl TemplateHandler {
     ) -> anyhow::Result<TemplatePlan> {
         let mut template_plan_builder =
             TemplatePlanBuilder::with_layout_upgrade(template_inputs.layout_upgrade.clone());
+        let default_root = application_path.join("golem.yaml");
+        let root_manifest = application
+            .and_then(|_| self.ctx.application_root_manifest())
+            .unwrap_or(&default_root);
+        let mut add_template = |name: &str,
+                                component: Option<&ComponentName>,
+                                generated: GeneratedTemplate|
+         -> anyhow::Result<()> {
+            template_plan_builder.add(name, &generated.files);
+            if let Some(manifest) = generated.manifest {
+                for update in plan_manifest_updates(
+                    application,
+                    root_manifest,
+                    component,
+                    application_path,
+                    &manifest,
+                )? {
+                    template_plan_builder.add_manifest(name, &update.source, &update.value);
+                }
+            }
+            Ok(())
+        };
 
         for (common_template_name, common_template) in &template_inputs.common_templates {
-            template_plan_builder.add(
+            add_template(
                 common_template_name.as_str(),
-                &common_template.generate(application_name, application_path)?,
-            );
+                None,
+                common_template.generate(application_name, application_path)?,
+            )?;
         }
 
         for (component_name, component_template) in &template_inputs.component_templates {
@@ -807,26 +830,17 @@ impl TemplateHandler {
                     )
                 })?;
 
-            let generated = match template_inputs
-                .included_component_manifests
-                .get(component_name)
-            {
-                Some(manifest_path) => generate_component_template_in_manifest(
-                    component_template,
-                    application_name,
-                    application_path,
-                    component_dir,
-                    component_name,
-                    manifest_path,
-                )?,
-                None => component_template.generate(
-                    application_name,
-                    application_path,
-                    component_name,
-                    component_dir,
-                )?,
-            };
-            template_plan_builder.add(component_template.0.name.as_str(), &generated);
+            let generated = component_template.generate(
+                application_name,
+                application_path,
+                component_name,
+                component_dir,
+            )?;
+            add_template(
+                component_template.0.name.as_str(),
+                Some(component_name),
+                generated,
+            )?;
         }
 
         for (agent_template_name, agent_template) in &template_inputs.agent_templates {
@@ -850,15 +864,16 @@ impl TemplateHandler {
                     )
                 })?;
 
-            template_plan_builder.add(
+            add_template(
                 agent_template_name.as_str(),
-                &agent_template.generate(
+                Some(component_name),
+                agent_template.generate(
                     application_name,
                     application_path,
                     component_name,
                     component_dir,
                 )?,
-            );
+            )?;
         }
 
         match claude_skills_ctx.mode {
@@ -1341,69 +1356,6 @@ impl TemplateHandler {
 
         Ok(())
     }
-}
-
-/// Generates the component template of an existing component that an included manifest
-/// declares. The files of the template stay relative to the application root, but the
-/// component entry goes into that manifest, not into the root manifest, and its `dir` is
-/// relative to the directory of that manifest, as the manifest defines it.
-fn generate_component_template_in_manifest(
-    component_template: &AppTemplateComponent,
-    application_name: &ApplicationName,
-    application_dir: &Path,
-    component_dir: &Path,
-    component_name: &ComponentName,
-    manifest_path: &Path,
-) -> anyhow::Result<InMemoryFs> {
-    let manifest_dir = fs::parent_or_err(manifest_path)?;
-    let normalized_component_dir =
-        fs::normalize_path_lexically(&application_dir.join(component_dir));
-    let Ok(dir_in_manifest) = normalized_component_dir.strip_prefix(manifest_dir) else {
-        bail!(
-            "Cannot apply the component template to component {}: its directory {} is not inside the directory of its manifest {}",
-            component_name.as_str().log_color_highlight(),
-            normalized_component_dir
-                .display()
-                .to_string()
-                .log_color_error_highlight(),
-            manifest_path.display().to_string().log_color_highlight()
-        );
-    };
-    let dir_in_manifest = if dir_in_manifest.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        dir_in_manifest.to_path_buf()
-    };
-
-    let generated = component_template.generate(
-        application_name,
-        application_dir,
-        component_name,
-        component_dir,
-    )?;
-    let generated_in_manifest_dir = component_template.generate(
-        application_name,
-        manifest_dir,
-        component_name,
-        &dir_in_manifest,
-    )?;
-    let root_manifest = application_dir.join("golem.yaml");
-    let manifest_dir_manifest = manifest_dir.join("golem.yaml");
-
-    let mut files = generated
-        .files()
-        .iter()
-        .filter(|(path, _)| **path != root_manifest)
-        .map(|(path, contents)| (path.clone(), contents.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if let Some(manifest) = generated_in_manifest_dir
-        .files()
-        .get(&manifest_dir_manifest)
-    {
-        files.insert(manifest_path.to_path_buf(), manifest.clone());
-    }
-
-    Ok(InMemoryFs::from_files(files))
 }
 
 fn is_non_empty_dir(path: &Path) -> anyhow::Result<bool> {

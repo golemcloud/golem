@@ -355,7 +355,7 @@ impl ComponentCommandHandler {
                 )
                 .await?;
         }
-        let _operation = self.ctx.start_application_operation().await?;
+        let _application_lock = self.ctx.lock_application_for_writes().await?;
         self.ctx
             .app_handler()
             .must_select_components(

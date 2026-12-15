@@ -479,7 +479,7 @@ impl AppCommandHandler {
 
     pub async fn cmd_pack(&self, output: PathBuf) -> anyhow::Result<()> {
         let report = {
-            let _operation = self.ctx.start_application_operation().await?;
+            let _application_lock = self.ctx.lock_application_for_writes().await?;
             self.prepare_packages().await?;
             let (report, bytes) = self.ctx.component_handler().pack_application().await?;
             crate::package::write_package(&output, &bytes)?;
@@ -490,7 +490,7 @@ impl AppCommandHandler {
 
     pub async fn cmd_publish(&self) -> anyhow::Result<()> {
         let (report, _) = {
-            let _operation = self.ctx.start_application_operation().await?;
+            let _application_lock = self.ctx.lock_application_for_writes().await?;
             self.prepare_packages().await?;
             self.ctx.component_handler().pack_application().await?
         };
@@ -1170,7 +1170,7 @@ impl AppCommandHandler {
         };
         let operation = self
             .ctx
-            .start_application_operation()
+            .lock_application_for_writes()
             .await
             .map_err(DeployError::BuildError)?;
 
@@ -3968,8 +3968,8 @@ impl AppCommandHandler {
         let checked_plan = self.inspect_build_requirements(build_config).await?;
         let execute = build_config.should_run_step(AppBuildStep::Build)
             || build_config.should_run_step(AppBuildStep::GenBridge);
-        let _operation = if execute {
-            self.ctx.start_application_operation().await?
+        let _application_lock = if execute {
+            self.ctx.lock_application_for_writes().await?
         } else {
             None
         };
@@ -4096,6 +4096,7 @@ impl AppCommandHandler {
         execution: &mut crate::app::build::BuildExecution,
     ) -> anyhow::Result<()> {
         use crate::app::build::BuildAdvance;
+        let mut environment = None;
         loop {
             let advance = {
                 let app_ctx = self.ctx.app_context_lock().await;
@@ -4107,8 +4108,13 @@ impl AppCommandHandler {
             match advance {
                 BuildAdvance::Complete => return Ok(()),
                 BuildAdvance::ResolveBridgeDependencies(inputs) => {
-                    self.resolve_bridge_dependencies(checked_plan, execution, &inputs)
-                        .await?
+                    self.resolve_bridge_dependencies(
+                        checked_plan,
+                        execution,
+                        &inputs,
+                        &mut environment,
+                    )
+                    .await?
                 }
             }
         }
@@ -4119,6 +4125,7 @@ impl AppCommandHandler {
         checked_plan: &crate::app::build::plan::BuildPlan,
         execution: &mut crate::app::build::BuildExecution,
         inputs: &BTreeSet<crate::app::build::preparation::BuildPreparationId>,
+        environment: &mut Option<ResolvedEnvironmentIdentity>,
     ) -> anyhow::Result<()> {
         use crate::app::build::preparation::{BuildPreparationId, BuildPreparationOperation};
         let inventory = checked_plan.preparations();
@@ -4173,29 +4180,34 @@ impl AppCommandHandler {
                 }
             }
         }
+        if environment.is_none() {
+            *environment = Some(
+                self.ctx
+                    .environment_handler()
+                    .resolve_environment(EnvironmentResolveMode::ManifestOnly)
+                    .await?,
+            );
+        }
+        let environment = environment.as_ref().expect("resolved build environment");
         // Resolver output can select middleware entries. Validate that output before
         // any grant upsert, then let the fixed inventory select its consumers.
         if inputs.contains(&BuildPreparationId::EnvironmentTools) {
             let result = self
                 .resolve_build_environment_tools(
                     &inventory.environment_requests().expect("checked resolver"),
+                    environment,
                 )
                 .await?;
             inventory.validate_environment_result(&result, checked_plan.preparation_limits())?;
             execution.complete_environment_preparation(result);
             return Ok(());
         }
-        let environment = self
-            .ctx
-            .environment_handler()
-            .resolve_environment(EnvironmentResolveMode::ManifestOnly)
-            .await?;
         let tool_plan = if !tools.is_empty() {
             let mut plan = self
-                .plan_tool_grant_reconciliation(&environment, None, Some(&tools))
+                .plan_tool_grant_reconciliation(environment, None, Some(&tools))
                 .await?;
             plan.retain_access_changes();
-            self.validate_tool_grant_reconciliation(&environment, &plan)
+            self.validate_tool_grant_reconciliation(environment, &plan)
                 .await?;
             Some(plan)
         } else {
@@ -4203,10 +4215,10 @@ impl AppCommandHandler {
         };
         let middleware_plan = if !middlewares.is_empty() {
             let mut plan = self
-                .plan_tool_middleware_grant_reconciliation(&environment, Some(&middlewares))
+                .plan_tool_middleware_grant_reconciliation(environment, Some(&middlewares))
                 .await?;
             plan.deletions.clear();
-            self.validate_tool_middleware_grant_reconciliation(&environment, &plan)
+            self.validate_tool_middleware_grant_reconciliation(environment, &plan)
                 .await?;
             Some(plan)
         } else {
@@ -4227,7 +4239,7 @@ impl AppCommandHandler {
                 {
                     bail!(NonSuccessfulExit);
                 }
-                self.apply_tool_grant_reconciliation(&environment, &mut plan)
+                self.apply_tool_grant_reconciliation(environment, &mut plan)
                     .await?;
             }
             for name in tools {
@@ -4253,7 +4265,7 @@ impl AppCommandHandler {
                 {
                     bail!(NonSuccessfulExit);
                 }
-                self.apply_tool_middleware_grant_reconciliation(&environment, &mut plan)
+                self.apply_tool_middleware_grant_reconciliation(environment, &mut plan)
                     .await?;
             }
             for name in middlewares {
@@ -4276,6 +4288,7 @@ impl AppCommandHandler {
     async fn resolve_build_environment_tools(
         &self,
         requests: &EnvironmentToolBridgeRequests,
+        environment: &ResolvedEnvironmentIdentity,
     ) -> anyhow::Result<ResolvedEnvironmentTools> {
         let (imports, application_tool_names) = {
             let app_ctx = self.ctx.app_context_lock().await;
@@ -4288,11 +4301,6 @@ impl AppCommandHandler {
                 app.known_application_tool_names(),
             )
         };
-        let environment = self
-            .ctx
-            .environment_handler()
-            .resolve_environment(EnvironmentResolveMode::ManifestOnly)
-            .await?;
         let clients = self.ctx.golem_clients().await?;
         let plan = clients
             .environment
@@ -4457,7 +4465,7 @@ impl AppCommandHandler {
         component_names: Vec<ComponentName>,
         default_component_select_mode: &ApplicationComponentSelectMode,
     ) -> anyhow::Result<()> {
-        let _operation = self.ctx.start_application_operation().await?;
+        let _application_lock = self.ctx.lock_application_for_writes().await?;
         self.ctx.initialize_for_clean().await;
         let result = async {
             let any_component_requested = !component_names.is_empty();

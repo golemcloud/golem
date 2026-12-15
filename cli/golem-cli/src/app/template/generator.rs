@@ -59,6 +59,19 @@ pub struct InMemoryFs {
     files: BTreeMap<PathBuf, String>,
 }
 
+#[derive(Debug)]
+pub struct GeneratedTemplate {
+    pub files: InMemoryFs,
+    pub manifest: Option<String>,
+}
+
+impl GeneratedTemplate {
+    pub(super) fn new(mut files: InMemoryFs, application_dir: &Path) -> Self {
+        let manifest = files.files.remove(&application_dir.join("golem.yaml"));
+        Self { files, manifest }
+    }
+}
+
 impl InMemoryFs {
     pub fn new() -> Self {
         Self::default()
@@ -182,7 +195,7 @@ pub fn generate_on_demand_commons_by_template<T: TemplateGeneratorTargetFs>(
     }
 }
 
-pub(in crate::app) fn on_demand_common_marker(
+pub(super) fn on_demand_common_marker(
     template: &AppTemplate,
     application_name: &ApplicationName,
     target_path: &Path,

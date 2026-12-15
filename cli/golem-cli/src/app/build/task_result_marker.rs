@@ -27,9 +27,7 @@ use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::{ComponentName, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 pub enum TaskResultMarkerHashSourceKind {
     // The string will be hashed
@@ -77,46 +75,6 @@ pub struct TaskResult {
     pub cli_version: String,
     pub hash_hex: String,
     pub success: bool,
-    outputs: BTreeMap<PathBuf, OutputMetadata>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct OutputMetadata {
-    size: Option<u64>,
-    modified: Option<SystemTime>,
-}
-
-fn output_inventory(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, OutputMetadata>> {
-    anyhow::ensure!(
-        std::fs::symlink_metadata(root)?.is_dir(),
-        "Invalid task output directory"
-    );
-    let mut outputs = BTreeMap::new();
-    for entry in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
-        let entry = entry?;
-        anyhow::ensure!(
-            outputs.len() < 16_384,
-            "Task output inventory limit exceeded"
-        );
-        let metadata = entry.path().symlink_metadata()?;
-        anyhow::ensure!(
-            metadata.is_file() || metadata.is_dir(),
-            "Task output is not a regular file or directory: {}",
-            entry.path().display()
-        );
-        outputs.insert(
-            entry.path().strip_prefix(root)?.to_path_buf(),
-            OutputMetadata {
-                size: metadata.is_file().then_some(metadata.len()),
-                modified: if metadata.is_file() {
-                    Some(metadata.modified()?)
-                } else {
-                    None
-                },
-            },
-        );
-    }
-    Ok(outputs)
 }
 
 #[derive(Serialize)]
@@ -531,7 +489,6 @@ pub struct TaskResultMarker {
     marker_file_path: PathBuf,
     hash_hex: String,
     previous_result: Option<TaskResult>,
-    output_directory: Option<PathBuf>,
 }
 
 impl TaskResultMarker {
@@ -563,13 +520,7 @@ impl TaskResultMarker {
             marker_file_path,
             hash_hex,
             previous_result,
-            output_directory: None,
         })
-    }
-
-    pub fn track_outputs(mut self, directory: PathBuf) -> Self {
-        self.output_directory = Some(directory);
-        self
     }
 
     pub fn get_hash<T: TaskResultMarkerHashSource>(
@@ -631,13 +582,7 @@ impl TaskResultMarker {
     pub fn is_up_to_date(&self) -> bool {
         match &self.previous_result {
             Some(previous_result) => {
-                previous_result.hash_hex == self.hash_hex
-                    && previous_result.success
-                    && self.output_directory.as_ref().is_none_or(|root| {
-                        !previous_result.outputs.is_empty()
-                            && output_inventory(root)
-                                .is_ok_and(|current| current == previous_result.outputs)
-                    })
+                previous_result.hash_hex == self.hash_hex && previous_result.success
             }
             None => false,
         }
@@ -679,34 +624,24 @@ impl TaskResultMarker {
 
     /// For tasks that intentionally rewrite their own inputs, record the resulting
     /// source identity only after successful execution. The task itself is unchanged.
-    pub async fn run_async_with_final_source<T>(
+    pub async fn run_async_with_updated_inputs<T>(
         self,
         run: impl AsyncFnOnce() -> anyhow::Result<T>,
-        final_source: impl FnOnce() -> anyhow::Result<Self>,
+        marker_after_run: impl FnOnce() -> anyhow::Result<Self>,
     ) -> anyhow::Result<T> {
         self.invalidate()?;
         let result = run().await?;
-        let mut final_marker = final_source()?;
+        let updated_marker = marker_after_run()?;
         anyhow::ensure!(
-            self.kind == final_marker.kind
-                && self.id == final_marker.id
-                && self.marker_file_path == final_marker.marker_file_path,
-            "The final source must identify the same task"
+            self.kind == updated_marker.kind
+                && self.id == updated_marker.id
+                && self.marker_file_path == updated_marker.marker_file_path,
+            "The updated inputs must identify the same task"
         );
-        final_marker.output_directory = self.output_directory;
-        final_marker.result(Ok(result))
+        updated_marker.result(Ok(result))
     }
 
     fn save_marker_file(self, success: bool) -> anyhow::Result<()> {
-        let mut outputs = BTreeMap::new();
-        if success && let Some(root) = &self.output_directory {
-            outputs = output_inventory(root)?;
-            anyhow::ensure!(
-                !outputs.is_empty(),
-                "The task produced no files in {}",
-                root.display()
-            );
-        }
         fs::create_dir_all(fs::parent_or_err(&self.marker_file_path)?)?;
         let mut staged =
             tempfile::NamedTempFile::new_in(fs::parent_or_err(&self.marker_file_path)?)?;
@@ -722,7 +657,6 @@ impl TaskResultMarker {
                 cli_version: crate::version().to_string(),
                 hash_hex: self.hash_hex,
                 success,
-                outputs,
             })?
             .as_bytes(),
         )?;
@@ -757,60 +691,6 @@ mod tests {
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::tool_release::ToolReleaseId;
     use test_r::test;
-
-    #[test]
-    fn output_inventory_tracks_extracted_files_without_source_timestamp_ordering() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("unpacked");
-        let file = root.join("nested/asset");
-        let marker = || {
-            TaskResultMarker::new(
-                directory.path(),
-                ExtractComponentMetadataMarkerHash {
-                    component_name: &ComponentName("app:package".into()),
-                },
-            )
-            .unwrap()
-            .track_outputs(root.clone())
-        };
-        let write = |bytes: &[u8], seconds| {
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, bytes).unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(&file)
-                .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
-                .unwrap();
-        };
-        marker()
-            .run(|| {
-                write(b"original", 1);
-                Ok(())
-            })
-            .unwrap();
-        assert!(marker().is_up_to_date());
-        write(b"modified", 2);
-        assert!(!marker().is_up_to_date());
-        marker()
-            .run(|| {
-                write(b"original", 1);
-                Ok(())
-            })
-            .unwrap();
-        assert!(marker().is_up_to_date());
-        std::fs::write(root.join("unexpected"), b"extra").unwrap();
-        assert!(!marker().is_up_to_date());
-        std::fs::remove_file(root.join("unexpected")).unwrap();
-        assert!(marker().is_up_to_date());
-        std::fs::remove_file(&file).unwrap();
-        assert!(!marker().is_up_to_date());
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(directory.path(), &file).unwrap();
-            assert!(!marker().is_up_to_date());
-        }
-    }
 
     #[test]
     async fn interrupted_rerun_does_not_reuse_previous_success() {
@@ -851,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    async fn final_source_records_only_successful_input_rewrites() {
+    async fn updated_inputs_record_only_successful_input_rewrites() {
         let directory = tempfile::tempdir().unwrap();
         let marker = |hash| {
             TaskResultMarker::new(
@@ -864,13 +744,13 @@ mod tests {
             .unwrap()
         };
         marker("before")
-            .run_async_with_final_source(async || Ok(()), || Ok(marker("after")))
+            .run_async_with_updated_inputs(async || Ok(()), || Ok(marker("after")))
             .await
             .unwrap();
         assert!(marker("after").is_up_to_date());
         assert!(!marker("before").is_up_to_date());
         let failed = marker("after")
-            .run_async_with_final_source(
+            .run_async_with_updated_inputs(
                 async || Ok(()),
                 || anyhow::bail!("cannot read rewritten inputs"),
             )
@@ -878,7 +758,7 @@ mod tests {
         assert!(failed.is_err());
         assert!(!marker("after").is_up_to_date());
         let different_task = marker("after")
-            .run_async_with_final_source(
+            .run_async_with_updated_inputs(
                 async || Ok(()),
                 || {
                     TaskResultMarker::new(

@@ -1154,6 +1154,100 @@ async fn development_package_build_uses_its_typescript_dependencies() {
         fs::metadata(&installed_lock).unwrap().modified().unwrap(),
         modified
     );
+
+    write_install_fixture(
+        &consumer.join("installed.tar"),
+        "installed",
+        wat::parse_str("(component)").unwrap(),
+    );
+    cli(&consumer, &["install", "./installed.tar"]).await;
+    let producer_manifest = fs::read(&manifest).unwrap();
+    let result = run_cli_with_env(
+        &consumer,
+        &[
+            "new",
+            ".",
+            "--template",
+            "ts",
+            "--component-name",
+            "consumer:main",
+            "--yes",
+        ],
+        &env,
+    )
+    .await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let consumer_manifest = fs::read(consumer.join("golem.yaml")).unwrap();
+    for (component, directory) in [
+        ("editable:guest", "editable-guest"),
+        ("pkg:installed", "pkg-installed"),
+    ] {
+        fs::create_dir(consumer.join(directory)).unwrap();
+        let result = run_cli_with_env(
+            &consumer,
+            &[
+                "new",
+                ".",
+                "--template",
+                "ts",
+                "--component-name",
+                component,
+                "--yes",
+            ],
+            &env,
+        )
+        .await;
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("not editable in the selected application")
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("package's source application"));
+    }
+    assert_eq!(fs::read(&manifest).unwrap(), producer_manifest);
+    assert_eq!(
+        fs::read(consumer.join("golem.yaml")).unwrap(),
+        consumer_manifest
+    );
+
+    let result = run_cli_with_env(
+        &producer,
+        &[
+            "new",
+            ".",
+            "--template",
+            "ts/json",
+            "--component-name",
+            "editable:guest",
+            "--yes",
+        ],
+        &env,
+    )
+    .await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(producer.join("src/task-agent.ts").is_file());
+    let updated: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(updated["package"]["name"], "editable");
+    assert_eq!(updated["package"]["version"], "1.0.0");
+    assert!(
+        updated["httpApi"]["deployments"]["local"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|deployment| deployment["agents"]["TaskAgent"].is_mapping())
+    );
+    assert_eq!(
+        fs::read(consumer.join("golem.yaml")).unwrap(),
+        consumer_manifest
+    );
 }
 
 #[test]

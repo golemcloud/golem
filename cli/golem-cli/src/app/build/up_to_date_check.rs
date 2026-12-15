@@ -236,16 +236,16 @@ where
         }
     }
 
-    pub async fn run_async_or_skip_with_final_source<Run, Skip, FinalSource>(
+    pub async fn run_async_or_skip_with_updated_inputs<Run, Skip, MarkerAfterRun>(
         self,
         run: Run,
         skip: Skip,
-        final_source: FinalSource,
+        marker_after_run: MarkerAfterRun,
     ) -> anyhow::Result<()>
     where
         Run: AsyncFnOnce() -> anyhow::Result<()>,
         Skip: FnOnce(),
-        FinalSource: FnOnce() -> anyhow::Result<TaskResultMarker>,
+        MarkerAfterRun: FnOnce() -> anyhow::Result<TaskResultMarker>,
     {
         if Self::is_up_to_date(
             self.task_result_marker.as_ref(),
@@ -257,7 +257,11 @@ where
             Ok(())
         } else {
             match self.task_result_marker {
-                Some(marker) => marker.run_async_with_final_source(run, final_source).await,
+                Some(marker) => {
+                    marker
+                        .run_async_with_updated_inputs(run, marker_after_run)
+                        .await
+                }
                 None => run().await,
             }
         }
@@ -363,6 +367,16 @@ mod tests {
         assert!(is_up_to_date(false, || [&source], || [&outputs]));
         write_at(&second, 20);
         assert!(!is_up_to_date(false, || [&source], || [&outputs]));
+        #[cfg(unix)]
+        {
+            write_at(&second, 30);
+            let broken = outputs.join("broken");
+            std::os::unix::fs::symlink("missing", &broken).unwrap();
+            assert!(!is_up_to_date(false, || [&source], || [&second, &broken]));
+            assert!(!is_up_to_date(false, || [&broken], || [&outputs]));
+            std::fs::remove_file(broken).unwrap();
+            assert!(is_up_to_date(false, || [&source], || [&outputs]));
+        }
     }
 
     #[test]

@@ -500,7 +500,12 @@ mod tests {
             "package",
             "pack",
         ])?;
-        let ctx = crate::context::Context::new(command.global_flags, None).await?;
+        let ctx = crate::context::Context::new(
+            command.global_flags,
+            None,
+            crate::model::app::ApplicationSourceMode::None,
+        )
+        .await?;
         let handler = ComponentCommandHandler::new(Arc::new(ctx));
         let manifest_path = root.join("golem.yaml");
         let manifest = indoc::indoc! {"

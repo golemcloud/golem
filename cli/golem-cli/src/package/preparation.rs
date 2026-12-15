@@ -4,13 +4,59 @@
 use super::{LocalEffects, PackageInspection};
 use crate::app::build::task_result_marker::TaskResultMarker;
 use anyhow::ensure;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 const MAX_PREPARATION_OUTPUTS: usize = 16_384;
+const OUTPUT_INVENTORY: &str = "package-outputs.json";
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OutputMetadata {
+    size: Option<u64>,
+    modified: Option<SystemTime>,
+}
+
+fn output_inventory(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, OutputMetadata>> {
+    ensure!(
+        fs::symlink_metadata(root)?.is_dir(),
+        "Invalid package output directory"
+    );
+    let mut outputs = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
+        let entry = entry?;
+        let relative = entry.path().strip_prefix(root)?;
+        if relative == Path::new(OUTPUT_INVENTORY) {
+            continue;
+        }
+        ensure!(
+            outputs.len() < MAX_PREPARATION_OUTPUTS,
+            "Package output inventory limit exceeded"
+        );
+        let metadata = entry.path().symlink_metadata()?;
+        ensure!(
+            metadata.is_file() || metadata.is_dir(),
+            "Package output is not a regular file or directory: {}",
+            entry.path().display()
+        );
+        outputs.insert(
+            relative.to_path_buf(),
+            OutputMetadata {
+                size: metadata.is_file().then_some(metadata.len()),
+                modified: if metadata.is_file() {
+                    Some(metadata.modified()?)
+                } else {
+                    None
+                },
+            },
+        );
+    }
+    Ok(outputs)
+}
 
 /// A read-only package inventory, separate from component recipes and their execution.
 #[derive(Clone, Debug)]
@@ -202,6 +248,8 @@ impl PackagePreparation {
                     golem_package::materialize(&self.inspection, &self.root, &mut effects).await?;
                     File::create_new(self.manifest())?
                         .write_all(&serde_json::to_vec(self.inspection.declarations())?)?;
+                    File::create_new(self.root.join(OUTPUT_INVENTORY))?
+                        .write_all(&serde_json::to_vec(&output_inventory(&self.root)?)?)?;
                     Ok(())
                 })
                 .await?;
@@ -214,16 +262,22 @@ impl PackagePreparation {
     }
 
     fn result_marker(&self) -> anyhow::Result<TaskResultMarker> {
-        Ok(TaskResultMarker::new(
+        TaskResultMarker::new(
             &crate::model::app::Application::task_result_marker_dir_for(&self.app_root),
             self,
-        )?
-        .track_outputs(self.root.clone()))
+        )
     }
 
     pub fn verify_outputs(&self) -> anyhow::Result<()> {
         ensure!(
             self.result_marker()?.is_up_to_date(),
+            "Package outputs are incomplete or changed"
+        );
+        let expected: BTreeMap<PathBuf, OutputMetadata> = serde_json::from_slice(
+            &super::read_regular(&self.root.join(OUTPUT_INVENTORY), super::MAX_PACKAGE_BYTES)?,
+        )?;
+        ensure!(
+            !expected.is_empty() && output_inventory(&self.root)? == expected,
             "Package outputs are incomplete or changed"
         );
         Ok(())
@@ -252,5 +306,102 @@ impl crate::app::build::task_result_marker::TaskResultMarkerHashSource for &Pack
                 ))?,
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    async fn package_preparation_repairs_damage_and_interrupted_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("application.yaml");
+        fs::write(&manifest, "app: recovery\n").unwrap();
+        let preparation = PackagePreparation::inspect(
+            directory.path(),
+            directory.path().join("cache"),
+            &manifest,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        assert!(!preparation.execute(&cancellation).await.unwrap().1);
+        let original = fs::read(preparation.manifest()).unwrap();
+        assert!(preparation.execute(&cancellation).await.unwrap().1);
+
+        for damage in ["modified", "metadata", "extra", "missing"] {
+            match damage {
+                "modified" => fs::write(preparation.manifest(), b"modified").unwrap(),
+                "metadata" => {
+                    let file = File::options()
+                        .write(true)
+                        .open(preparation.manifest())
+                        .unwrap();
+                    file.set_modified(
+                        file.metadata().unwrap().modified().unwrap()
+                            + std::time::Duration::from_secs(1),
+                    )
+                    .unwrap();
+                }
+                "extra" => fs::write(preparation.root.join("unexpected"), b"extra").unwrap(),
+                _ => fs::remove_file(preparation.manifest()).unwrap(),
+            }
+            assert!(preparation.verify_outputs().is_err());
+            assert!(!preparation.execute(&cancellation).await.unwrap().1);
+            assert_eq!(fs::read(preparation.manifest()).unwrap(), original);
+            assert!(preparation.verify_outputs().is_ok());
+        }
+
+        let mut interrupted =
+            Box::pin(preparation.result_marker().unwrap().run_async(async || {
+                fs::write(
+                    preparation.root.join(OUTPUT_INVENTORY),
+                    serde_json::to_vec(&output_inventory(&preparation.root)?)?,
+                )?;
+                std::future::pending::<anyhow::Result<()>>().await
+            }));
+        assert!(
+            std::future::Future::poll(
+                interrupted.as_mut(),
+                &mut std::task::Context::from_waker(std::task::Waker::noop())
+            )
+            .is_pending()
+        );
+        drop(interrupted);
+        assert!(preparation.verify_outputs().is_err());
+        assert!(!preparation.execute(&cancellation).await.unwrap().1);
+        assert!(preparation.execute(&cancellation).await.unwrap().1);
+    }
+
+    #[test]
+    fn output_inventory_tracks_extracted_files_without_source_timestamp_ordering() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let file = root.join("nested/asset");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"original").unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        let expected = output_inventory(root).unwrap();
+        fs::write(root.join(OUTPUT_INVENTORY), b"private snapshot").unwrap();
+        assert_eq!(output_inventory(root).unwrap(), expected);
+        fs::write(&file, b"modified content").unwrap();
+        assert_ne!(output_inventory(root).unwrap(), expected);
+        fs::remove_file(&file).unwrap();
+        assert_ne!(output_inventory(root).unwrap(), expected);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root, &file).unwrap();
+            assert!(output_inventory(root).is_err());
+        }
     }
 }

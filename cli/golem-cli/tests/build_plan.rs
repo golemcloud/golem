@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use golem_cli::model::app::ApplicationSourceMode;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -863,7 +864,8 @@ async fn application_sections_release_after_migration_build_failure_and_success(
     ])
     .unwrap()
     .global_flags;
-    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
+    let source = ApplicationSourceMode::ByRootManifest(flags.app_manifest_path.clone().unwrap());
+    let ctx = Arc::new(Context::new(flags, None, source).await.unwrap());
     let lock_path = root.join("golem-temp/operation.lock");
     let assert_released = || {
         let file = std::fs::OpenOptions::new()
@@ -994,7 +996,8 @@ async fn adding_templates_rejects_contention_and_succeeds_after_release() {
     ])
     .unwrap()
     .global_flags;
-    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
+    let source = ApplicationSourceMode::ByRootManifest(flags.app_manifest_path.clone().unwrap());
+    let ctx = Arc::new(Context::new(flags, None, source).await.unwrap());
     std::fs::create_dir_all(root.join("golem-temp")).unwrap();
     let lock_path = root.join("golem-temp/operation.lock");
     let held = std::fs::File::create(&lock_path).unwrap();
@@ -1122,7 +1125,7 @@ async fn template_target_dispatch_preserves_manifests_and_rejects_nesting() {
             std::fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
         }
         let before = std::fs::read(&manifest).unwrap();
-        let mut cases = vec![
+        let cases = vec![
             (
                 Some(root.join("nested")),
                 false,
@@ -1141,20 +1144,6 @@ async fn template_target_dispatch_preserves_manifests_and_rejects_nesting() {
             ),
             (None, true, Some("APPLICATION_PATH must be specified")),
         ];
-        if manifest_name == "app.yaml" {
-            cases.extend([
-                (
-                    Some(root.to_path_buf()),
-                    false,
-                    Some("Adding templates requires the application root manifest to be named golem.yaml"),
-                ),
-                (
-                    None,
-                    false,
-                    Some("Adding templates requires the application root manifest to be named golem.yaml"),
-                ),
-            ]);
-        }
         for (target, qualified_environment, expected_error) in cases {
             let mut command = cli_command();
             command
@@ -1275,7 +1264,10 @@ async fn manifest_loading_locks_only_pending_writes() {
     ])
     .unwrap()
     .global_flags;
-    Context::new(flags.clone(), None).await.unwrap();
+    let source = ApplicationSourceMode::ByRootManifest(flags.app_manifest_path.clone().unwrap());
+    Context::new(flags.clone(), None, source.clone())
+        .await
+        .unwrap();
     let held = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1285,7 +1277,7 @@ async fn manifest_loading_locks_only_pending_writes() {
     let before = snapshot(root);
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        Context::new(flags.clone(), None),
+        Context::new(flags.clone(), None, source.clone()),
     )
     .await
     .expect("Warm manifest loading must not acquire the operation lock")
@@ -1294,14 +1286,14 @@ async fn manifest_loading_locks_only_pending_writes() {
 
     std::fs::remove_dir_all(root.join(Application::on_demand_common_dir())).unwrap();
     let before = snapshot(root);
-    let error = Context::new(flags.clone(), None)
+    let error = Context::new(flags.clone(), None, source.clone())
         .await
         .err()
         .expect("Common generation requires ownership");
     assert!(format!("{error:#}").contains("operation lock"));
     assert_eq!(snapshot(root), before);
     drop(held);
-    Context::new(flags, None).await.unwrap();
+    Context::new(flags, None, source).await.unwrap();
     assert!(root.join(Application::on_demand_common_dir()).is_dir());
 }
 
@@ -1339,7 +1331,8 @@ async fn reload_rejects_a_changed_root_before_preparing_commons() {
         ])
         .unwrap()
         .global_flags;
-        let ctx = Context::new(flags, None).await.unwrap();
+        let source = ApplicationSourceMode::Automatic;
+        let ctx = Context::new(flags, None, source).await.unwrap();
         std::fs::create_dir_all(project.path().join("golem-temp")).unwrap();
         let held = std::fs::OpenOptions::new()
             .create(true)
@@ -1395,7 +1388,8 @@ async fn adding_templates_rejects_a_new_enclosing_application_before_writes() {
     ])
     .unwrap()
     .global_flags;
-    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
+    let source = ApplicationSourceMode::Automatic;
+    let ctx = Arc::new(Context::new(flags, None, source).await.unwrap());
     std::fs::create_dir_all(nested.join("golem-temp")).unwrap();
     let lock_path = nested.join("golem-temp/operation.lock");
     let held = std::fs::File::create(&lock_path).unwrap();
@@ -1544,7 +1538,8 @@ async fn deploy_rejects_contention_before_contacting_the_server() {
     ])
     .unwrap()
     .global_flags;
-    let ctx = Arc::new(Context::new(flags, None).await.unwrap());
+    let source = ApplicationSourceMode::ByRootManifest(flags.app_manifest_path.clone().unwrap());
+    let ctx = Arc::new(Context::new(flags, None, source).await.unwrap());
     std::fs::create_dir_all(project.path().join("golem-temp")).unwrap();
     let held = std::fs::File::create(project.path().join("golem-temp/operation.lock")).unwrap();
     held.try_lock().unwrap();
@@ -1620,16 +1615,38 @@ fn incremental_external_build_repairs_stale_and_missing_outputs_after_switching_
     for name in ["seed.wasm", "build.cjs"] {
         set_time(&root.join(name), 10);
     }
+    let recipe = |variant: &str| {
+        serde_json::json!([{
+            "command": format!("node build.cjs {variant}"),
+            "sources": ["seed.wasm", "build.cjs", "optional/**/*.txt"],
+            "targets": ["component.wasm", "product.txt", "required/*.txt"]
+        }])
+    };
+    std::fs::write(
+        root.join("golem.yaml"),
+        serde_json::to_vec(&serde_json::json!({
+            "manifestVersion": "2.0.0", "app": "incremental-outputs",
+            "environments": {"local": {"server": "local"}},
+            "components": {"app:main": {
+                "componentWasm": "component.wasm", "build": recipe("A"),
+                "presets": {
+                    "a": {"buildMergeMode": "replace", "build": recipe("A")},
+                    "b": {"buildMergeMode": "replace", "build": recipe("B")}
+                }
+            }}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let history = root.join("golem-temp/build-sizes.json");
+    let presets_with_history = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let build = |variant: &str| {
-        let had_history = history.exists();
-        std::fs::write(root.join("golem.yaml"), format!(
-            "manifestVersion: 2.0.0\napp: incremental-outputs\nenvironments:\n  local: {{server: local}}\ncomponents:\n  app:main:\n    componentWasm: component.wasm\n    build:\n      - command: node build.cjs {variant}\n        sources: [seed.wasm, build.cjs, optional/**/*.txt]\n        targets: [component.wasm, product.txt, required/*.txt]\n"
-        )).unwrap();
+        let had_history = presets_with_history.borrow().contains(variant);
         let output = cli_command()
             .current_dir(root)
             .arg("--config-dir")
             .arg(config.path())
+            .args(["-P", &variant.to_lowercase()])
             .args([
                 "--yes",
                 "build",
@@ -1658,6 +1675,7 @@ fn incremental_external_build_repairs_stale_and_missing_outputs_after_switching_
             Some(golem_size_analysis::gzip::gzip_size(&bytes))
         );
         assert_eq!(result.components[0].delta_bytes, had_history.then_some(0));
+        presets_with_history.borrow_mut().insert(variant.to_owned());
         assert_eq!(
             std::fs::read(root.join("component.wasm")).unwrap(),
             std::fs::read(root.join("seed.wasm")).unwrap()
@@ -1934,7 +1952,9 @@ for (let i = 0; i < 2; i++) {{
         .unwrap()
         .global_flags;
         let _working_directory = WorkingDirectoryGuard::acquire().await;
-        let ctx = Arc::new(Context::new(flags, None).await.unwrap());
+        let source =
+            ApplicationSourceMode::ByRootManifest(flags.app_manifest_path.clone().unwrap());
+        let ctx = Arc::new(Context::new(flags, None, source).await.unwrap());
         let held = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
