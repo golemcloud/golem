@@ -21,11 +21,13 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, ComponentRevision};
-use golem_common::model::component_metadata::{ComponentMetadata, LinearMemory};
+use golem_common::model::component_metadata::{
+    ComponentMetadata, LinearMemory, OplogProcessorConfigDeclaration,
+};
 use golem_common::model::diff::{Hash, Hashable};
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::schema::agent::AgentTypeSchema;
-use golem_component_host::extraction::extract_agent_type_schemas;
+use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::model::component::Component;
 use golem_service_support::cache::{
     BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
@@ -45,6 +47,7 @@ pub(crate) struct CachedAnalysis {
     pub(crate) memories: Vec<LinearMemory>,
     pub(crate) known_exports: KnownExports,
     pub(crate) agent_types: Vec<AgentTypeSchema>,
+    pub(crate) oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     pub(crate) wasm_hash: Hash,
 }
 
@@ -164,6 +167,7 @@ impl FileSystemComponentWriter {
             memories,
             known_exports,
             agent_types,
+            oplog_processor_config,
             wasm_hash,
         } = {
             if skip_analysis {
@@ -175,6 +179,7 @@ impl FileSystemComponentWriter {
                     memories: vec![],
                     known_exports: KnownExports::default(),
                     agent_types: vec![],
+                    oplog_processor_config: None,
                     wasm_hash,
                 }
             } else {
@@ -209,6 +214,7 @@ impl FileSystemComponentWriter {
             known_exports,
             wasm_filename,
             agent_types,
+            oplog_processor_config,
             target_path,
             wasm_hash,
             final_hash: Hash::empty(),
@@ -280,14 +286,15 @@ impl FileSystemComponentWriter {
                         .await
                         .map_err(|err| format!("Failed to analyze component: {err:#}"))?;
 
-                let agent_types = extract_agent_type_schemas(source_path, false, true)
+                let extracted = extract_component_metadata(source_path, false, true)
                     .await
                     .map_err(|err| format!("Failed analyzing component: {err}"))?;
 
                 Ok(CachedAnalysis {
                     memories,
                     known_exports,
-                    agent_types,
+                    agent_types: extracted.agent_types,
+                    oplog_processor_config: extracted.oplog_processor_config,
                     wasm_hash,
                 })
             })
@@ -451,14 +458,15 @@ impl FileSystemComponentWriter {
                         .await
                         .map_err(|err| format!("Failed to analyze component: {err:#}"))?;
 
-                let agent_types = extract_agent_type_schemas(source_path, false, true)
+                let extracted = extract_component_metadata(source_path, false, true)
                     .await
                     .map_err(|err| format!("Failed analyzing component: {err}"))?;
 
                 Ok(CachedAnalysis {
                     memories,
                     known_exports,
-                    agent_types,
+                    agent_types: extracted.agent_types,
+                    oplog_processor_config: extracted.oplog_processor_config,
                     wasm_hash: blake3_hash.into(),
                 })
             })
@@ -608,6 +616,7 @@ pub(super) struct LocalFileSystemComponentMetadata {
     pub wasm_filename: String,
     pub wasm_hash: golem_common::model::diff::Hash,
     pub agent_types: Vec<AgentTypeSchema>,
+    pub oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     pub target_path: PathBuf,
 
     pub final_hash: Hash,
@@ -625,6 +634,16 @@ impl LocalFileSystemComponentMetadata {
 
 impl From<LocalFileSystemComponentMetadata> for Component {
     fn from(value: LocalFileSystemComponentMetadata) -> Self {
+        let mut metadata = ComponentMetadata::from_parts(
+            value.known_exports,
+            value.memories,
+            value.agent_types,
+            value.agent_type_provision_configs,
+        )
+        .with_component_provision_config(value.component_provision_config);
+        if let Some(config) = value.oplog_processor_config {
+            metadata.set_oplog_processor_config(config);
+        }
         Self {
             id: value.component_id,
             revision: value.revision,
@@ -636,13 +655,7 @@ impl From<LocalFileSystemComponentMetadata> for Component {
             environment_name: EnvironmentName::try_from("test-env").unwrap(),
             component_name: ComponentName(value.component_name),
             component_size: value.size,
-            metadata: ComponentMetadata::from_parts(
-                value.known_exports,
-                value.memories,
-                value.agent_types,
-                value.agent_type_provision_configs,
-            )
-            .with_component_provision_config(value.component_provision_config),
+            metadata,
             created_at: Default::default(),
             wasm_hash: value.wasm_hash,
             package_metadata: None,

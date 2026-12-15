@@ -2526,6 +2526,7 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
                 package_metadata: None,
                 component_provision_config: Default::default(),
                 agent_types: vec![],
+                oplog_processor_config: None,
                 agent_type_provision_configs: Default::default(),
                 tools: vec![],
                 tool_deployment_configs: Default::default(),

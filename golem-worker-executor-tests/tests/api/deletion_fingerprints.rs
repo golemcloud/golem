@@ -360,10 +360,8 @@ async fn interrupt_on_client(
         .clone()
         .interrupt_worker(InterruptWorkerRequest {
             agent_id: Some(worker_id.into()),
-            recover_immediately: false,
             environment_id: Some(environment_id.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
             expected_fingerprint: None,
         })
         .await?

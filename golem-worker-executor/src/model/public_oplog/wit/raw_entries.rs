@@ -194,9 +194,8 @@ before (value) {}
     RecoverySucceeded { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
     } }
-    Interrupted { record (params) {
-        timestamp: timestamp_from_datetime(params.timestamp),
-        requester: optional_requester_from_wit(params.requester.as_deref())?,
+    Interrupted { record (ts) {
+        timestamp: timestamp_from_datetime(ts.timestamp),
     } }
     Exited { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
@@ -766,10 +765,7 @@ before (value) {}
         retrying_start_index: retrying_start_index.map(Into::into),
     } }
     RecoverySucceeded { override (M::RecoverySucceeded { timestamp }) => Ok(Self::RecoverySucceeded(timestamp.into())) }
-    Interrupted { record () => RawInterruptedParameters {
-        timestamp: timestamp_to_instant(timestamp),
-        requester: optional_requester_to_wit(&requester)?,
-    } }
+    Interrupted { override (M::Interrupted { timestamp }) => Ok(Self::Interrupted(timestamp.into())) }
     Exited { override (M::Exited { timestamp }) => Ok(Self::Exited(timestamp.into())) }
     PendingAgentInvocation { record () => RawPendingAgentInvocationParameters {
         timestamp: timestamp_to_instant(timestamp),

@@ -264,14 +264,6 @@ impl InteractiveHandler {
         )
     }
 
-    pub fn confirm_interrupt_ephemeral_agent(&self) -> anyhow::Result<bool> {
-        self.confirm(
-            false,
-            "The target agent is ephemeral. Interrupting it will stop the current invocation and it cannot be resumed. Continue?",
-            None,
-        )
-    }
-
     pub fn confirm_delete_agent(&self, agent: &str) -> anyhow::Result<bool> {
         self.confirm(
             false,

@@ -1943,10 +1943,8 @@
         },
         "parameters": {
           "type": "object",
-          "description": "Key-value pairs for configuring the plugin installation",
-          "additionalProperties": {
-            "type": "string"
-          }
+          "description": "Installation config values. Each value must match the processor's declared config type.",
+          "additionalProperties": true
         }
       },
       "required": [

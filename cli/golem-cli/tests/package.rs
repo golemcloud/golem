@@ -1013,6 +1013,7 @@ async fn installed_component_config_keeps_package_origins_without_agent_provisio
             package::PackageComponent {
                 wasm: wasm.digest,
                 metadata: ExtractedComponentMetadata {
+                    oplog_processor_config: None,
                     agent_types: agents,
                     tools: vec![],
                     tool_middlewares: vec![],

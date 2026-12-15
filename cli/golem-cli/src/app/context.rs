@@ -1673,6 +1673,7 @@ mod tests {
                     PackageComponent {
                         wasm,
                         metadata: golem_common::model::agent::ExtractedComponentMetadata {
+                            oplog_processor_config: None,
                             agent_types: vec![],
                             tools: vec![],
                             tool_middlewares: vec![],
@@ -1837,6 +1838,7 @@ mod tests {
             components: BTreeMap::from([(component_name, PackageComponent {
                 wasm: wasm.clone(),
                 metadata: golem_common::model::agent::ExtractedComponentMetadata {
+                    oplog_processor_config: None,
                     agent_types: vec![AgentTypeSchema {
                         kind: AgentTypeKind::Regular,
                         type_name: agent_name.clone(),

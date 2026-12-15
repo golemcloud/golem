@@ -551,6 +551,7 @@ mod tests {
                 package::InstalledComponent {
                     wasm_path: wasm_path.clone(),
                     metadata: ExtractedComponentMetadata {
+                        oplog_processor_config: None,
                         agent_types: vec![],
                         tools: vec![],
                         tool_middlewares: vec![],

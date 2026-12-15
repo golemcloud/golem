@@ -108,25 +108,48 @@ pub struct OwnAgent {
     pub agent_type: Option<AgentTypeName>,
 }
 
-/// The key, the keep flags and the own agent of one export.
+/// How a report shows customer values: as tokens of a key, or raw.
+///
+/// A raw report goes through the same rules as a token report: it shows every part that a keep
+/// flag can show, with the raw value in place of each token, and it drops what a token report
+/// drops. So a raw report and a token report of the same oplog differ only in their leaf values.
+#[derive(Debug, Clone, Copy)]
+pub enum ExportMode<'a> {
+    Tokens(&'a TokenKey),
+    Raw,
+}
+
+/// The mode, the keep flags and the own agent of one export.
 #[derive(Debug, Clone)]
 pub struct ObfuscationContext<'a> {
-    key: &'a TokenKey,
+    mode: ExportMode<'a>,
     keep: KeepFlags,
     own_agent: OwnAgent,
 }
 
 impl<'a> ObfuscationContext<'a> {
-    pub fn new(key: &'a TokenKey, keep: KeepFlags, own_agent: OwnAgent) -> Self {
+    pub fn new(mode: ExportMode<'a>, keep: KeepFlags, own_agent: OwnAgent) -> Self {
         Self {
-            key,
+            mode,
             keep,
             own_agent,
         }
     }
 
+    /// The parts that the report shows: the keep flags, or every part in raw mode.
     pub fn keep(&self) -> KeepFlags {
-        self.keep
+        match self.mode {
+            ExportMode::Tokens(_) => self.keep,
+            ExportMode::Raw => KeepFlags {
+                scalars: true,
+                shape: true,
+                error_text: true,
+            },
+        }
+    }
+
+    pub fn is_raw(&self) -> bool {
+        matches!(self.mode, ExportMode::Raw)
     }
 
     pub fn own_agent(&self) -> &OwnAgent {
@@ -135,9 +158,13 @@ impl<'a> ObfuscationContext<'a> {
 
     /// `HMAC-SHA256(key, context ‖ domain ‖ canonical bytes)`, with the domain and the bytes
     /// each written with a `u32` big-endian length prefix, cut to 16 bytes of lower-case hex.
-    pub(crate) fn token(&self, domain: &str, canonical_bytes: &[u8]) -> ReportToken {
+    /// A raw report has no tokens.
+    pub(crate) fn token(&self, domain: &str, canonical_bytes: &[u8]) -> Option<ReportToken> {
+        let ExportMode::Tokens(key) = self.mode else {
+            return None;
+        };
         let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.key.0).expect("HMAC accepts a key of any size");
+            Hmac::<Sha256>::new_from_slice(&key.0).expect("HMAC accepts a key of any size");
         mac.update(TOKEN_CONTEXT);
         mac.update(&(domain.len() as u32).to_be_bytes());
         mac.update(domain.as_bytes());
@@ -145,7 +172,7 @@ impl<'a> ObfuscationContext<'a> {
         mac.update(canonical_bytes);
         let digest = mac.finalize().into_bytes();
         let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-        ReportToken(format!("{domain}:{hex}"))
+        Some(ReportToken(format!("{domain}:{hex}")))
     }
 }
 

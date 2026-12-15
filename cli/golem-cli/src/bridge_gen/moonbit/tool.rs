@@ -27,6 +27,8 @@ use crate::bridge_gen::tool_common::{
 use crate::fs;
 use anyhow::{Context, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
+use golem_common::schema::agent::contains_stream_in_graph;
+use golem_common::schema::find_host_managed_type;
 use golem_common::schema::graph::{SchemaGraph, reachable_defs};
 use golem_common::schema::tool::canonical::{CanonicalInputField, CanonicalSurfaceRef};
 use golem_common::schema::tool::{CommandBody, CommandNode, Tool};
@@ -515,8 +517,20 @@ impl MoonBitToolBridgeGenerator {
                 .context("error enum command has no body")?;
             let variants = error_variant_names(body);
             let wire_error = body.stdout.is_some();
+            // Streams and host-managed values (secrets, quota tokens, permission cards) have
+            // no `Eq`, so an error that carries one cannot derive it.
+            let mut comparable = true;
+            for payload in body.errors.iter().filter_map(|case| case.payload.as_ref()) {
+                if contains_stream_in_graph(&self.tool.schema, payload)
+                    || find_host_managed_type(&self.tool.schema, payload)?.is_some()
+                {
+                    comparable = false;
+                }
+            }
             writer.line("///|");
-            writer.line("#derive(Eq)");
+            if comparable {
+                writer.line("#derive(Eq)");
+            }
             writer.line(format!("pub(all) enum {error_name} {{"));
             writer.indent();
             for (case, variant) in body.errors.iter().zip(&variants) {
@@ -532,10 +546,12 @@ impl MoonBitToolBridgeGenerator {
             writer.dedent();
             writer.line("}");
             writer.blank();
-            writer.line(format!(
-                "pub extend {error_name} with Eq::{{equal, not_equal}}"
-            ));
-            writer.blank();
+            if comparable {
+                writer.line(format!(
+                    "pub extend {error_name} with Eq::{{equal, not_equal}}"
+                ));
+                writer.blank();
+            }
 
             writer.line("///|");
             writer.line(format!(
@@ -1003,7 +1019,7 @@ mod tests {
         CommandBody, CommandIndex, CommandTree, Doc, ErrorCase, ErrorKind, Formatter, Globals,
         OptionShape, OptionSpec, Positional, Positionals, ResultSpec, StreamSpec,
     };
-    use golem_common::schema::{MetadataEnvelope, Role, SchemaType};
+    use golem_common::schema::{MetadataEnvelope, Role, SchemaType, SecretSpec};
     use test_r::test;
 
     fn doc(summary: &str) -> Doc {
@@ -1254,7 +1270,8 @@ mod tests {
             "pub fn SearchClient::search(",
             "pub fn SearchClient::admin(",
             "pub fn SearchAdminClient::reset(",
-            "pub(all) enum SearchError",
+            "#derive(Eq)\npub(all) enum SearchError",
+            "pub extend SearchError with Eq::{equal, not_equal}",
             "@tool.build_canonical_input(model, values)",
             "@tool.CanonicalInputModel::{ fields:",
             "@asyncCore.Stream[Byte]?",
@@ -1337,6 +1354,60 @@ mod tests {
         generator
             .generate()
             .expect("valid multimodal tool error payload should generate");
+    }
+
+    #[test]
+    fn tool_generation_omits_eq_for_error_payloads_without_eq() {
+        for (name, error, payload) in [
+            (
+                "echo-secret",
+                "EchoSecretError",
+                SchemaType::secret(SecretSpec::default()),
+            ),
+            (
+                "echo-stream",
+                "EchoStreamError",
+                SchemaType::stream(Some(SchemaType::u32())),
+            ),
+        ] {
+            let mut root = node(name);
+            root.body = Some(CommandBody {
+                errors: vec![ErrorCase {
+                    name: "returned".to_string(),
+                    doc: doc("returned"),
+                    kind: ErrorKind::RuntimeError,
+                    exit_code: 1,
+                    payload: Some(payload),
+                }],
+                ..body()
+            });
+            let tool = Tool {
+                version: "1".to_string(),
+                requires_filesystem: false,
+                http_mount: None,
+                commands: CommandTree { nodes: vec![root] },
+                schema: SchemaGraph::empty(),
+            };
+            validate_tool(&tool).expect("valid tool error payload");
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let target = Utf8Path::from_path(dir.path()).unwrap();
+            let mut generator = MoonBitToolBridgeGenerator::new(tool, target, true).unwrap();
+            generator.generate().unwrap();
+            let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
+            assert!(
+                source.contains(&format!("pub(all) enum {error}")),
+                "{source}"
+            );
+            assert!(
+                !source.contains(&format!("#derive(Eq)\npub(all) enum {error}")),
+                "{source}"
+            );
+            assert!(
+                !source.contains(&format!("pub extend {error} with Eq")),
+                "{source}"
+            );
+        }
     }
 
     #[test]

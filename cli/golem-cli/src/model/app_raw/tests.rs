@@ -25,10 +25,39 @@ use indexmap::IndexMap;
 use proptest::prelude::*;
 use proptest::string::string_regex;
 use serde_json::Value;
-use std::collections::HashMap;
 #[allow(unused_imports)]
 use test_r::test;
 use url::Url;
+
+#[test]
+fn processor_config_rejects_config_selection_cycles_in_the_manifest() {
+    let manifest = indoc::indoc! {"
+        config:
+          local:
+            first: { $config: second }
+            second: { $config: first }
+        components:
+          app:main:
+            plugins:
+              - installationName: audit
+                component: app:processor
+                parameters:
+                  settings: { $config: first }
+    "};
+    let error = Application::from_yaml_str(manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("invalid catalog name") && error.contains("$config"),
+        "{error}"
+    );
+
+    // A processor may select static catalog data, but catalog entries may not select one another.
+    let valid = manifest
+        .replace("{ $config: second }", "{ batchLimit: 7 }")
+        .replace("second: { $config: first }", "second: { batchLimit: 9 }");
+    Application::from_yaml_str(&valid).unwrap();
+}
 
 #[test]
 fn preinitialize_js_requires_a_template_and_source_module() {
@@ -546,7 +575,10 @@ fn arb_plugin_installation_model() -> BoxedStrategy<PluginInstallation> {
             name: Some(name),
             version: Some(version),
             component: None,
-            parameters: parameters.into_iter().collect::<HashMap<_, _>>(),
+            parameters: parameters
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::Value::String(value)))
+                .collect(),
         })
         .boxed()
 }

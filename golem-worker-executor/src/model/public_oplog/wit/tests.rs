@@ -1619,8 +1619,8 @@ fn wit_control_records_keep_their_requester() {
     use golem_common::model::component::PluginPriority;
     use golem_common::model::oplog::public_oplog_entry::{
         ActivatePluginParams, CancelPendingInvocationParams, DeactivatePluginParams,
-        InterruptedParams, PluginInstallationDescription, ResumeRequestedParams, ResumedParams,
-        RevertParams, SimulatedCrashParams,
+        PluginInstallationDescription, ResumeRequestedParams, ResumedParams, RevertParams,
+        SimulatedCrashParams,
     };
 
     let timestamp = Timestamp::now_utc().rounded();
@@ -1632,10 +1632,6 @@ fn wit_control_records_keep_their_requester() {
         end: OplogIndex::from_u64(7),
     };
     let entries = [
-        OplogEntry::Interrupted {
-            timestamp,
-            requester: Some(boxed()),
-        },
         OplogEntry::Resumed {
             timestamp,
             requester: Some(boxed()),
@@ -1673,7 +1669,6 @@ fn wit_control_records_keep_their_requester() {
 
     fn requester_bytes(entry: &mut oplog::OplogEntry) -> &mut Vec<u8> {
         match entry {
-            oplog::OplogEntry::Interrupted(params) => params.requester.as_mut().unwrap(),
             oplog::OplogEntry::Resumed(params) => params.requester.as_mut().unwrap(),
             oplog::OplogEntry::CancelPendingInvocation(params) => {
                 params.requester.as_mut().unwrap()
@@ -1712,10 +1707,6 @@ fn wit_control_records_keep_their_requester() {
     }
 
     for internal in [
-        OplogEntry::Interrupted {
-            timestamp,
-            requester: None,
-        },
         OplogEntry::Resumed {
             timestamp,
             requester: None,
@@ -1740,10 +1731,6 @@ fn wit_control_records_keep_their_requester() {
     );
     let public_requesters = |requester: Option<PublicCaller>| {
         [
-            PublicOplogEntry::Interrupted(InterruptedParams {
-                timestamp,
-                requester: requester.clone(),
-            }),
             PublicOplogEntry::Resumed(ResumedParams {
                 timestamp,
                 requester: requester.clone(),
@@ -1756,7 +1743,6 @@ fn wit_control_records_keep_their_requester() {
         ]
         .map(
             |entry| match oplog::PublicOplogEntry::try_from(entry).unwrap() {
-                oplog::PublicOplogEntry::Interrupted(params) => params.requester,
                 oplog::PublicOplogEntry::Resumed(params) => params.requester,
                 oplog::PublicOplogEntry::CancelPendingInvocation(params) => params.requester,
                 other => panic!("unexpected public WIT entry {other:?}"),

@@ -16,6 +16,7 @@ use crate::base_model::AgentId;
 use crate::base_model::account::{AccountEmail, AccountId};
 use crate::base_model::application::ApplicationId;
 use crate::base_model::component::{ComponentId, ComponentRevision};
+use crate::base_model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::base_model::deployment::{CurrentDeploymentRevision, DeploymentRevision};
 use crate::base_model::diff::Hash as DiffHash;
 use crate::base_model::environment::EnvironmentId;
@@ -41,6 +42,8 @@ pub struct ExtractedComponentMetadata {
     pub agent_types: Vec<AgentTypeSchema>,
     pub tools: Vec<Tool>,
     pub tool_middlewares: Vec<ToolMiddleware>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
 }
 
 /// Authoritative kind of an execution owner.
@@ -926,6 +929,7 @@ mod tests {
             agent_types: Vec::new(),
             tools: Vec::new(),
             tool_middlewares: Vec::new(),
+            oplog_processor_config: None,
         };
         assert_eq!(
             serde_json::to_string(&metadata).unwrap(),

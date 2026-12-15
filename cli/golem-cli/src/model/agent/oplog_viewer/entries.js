@@ -206,7 +206,6 @@ function summary(e) {
             requesterText(p.requester)
         ),
       ];
-    case 'Interrupted':
     case 'Resumed':
       return [
         span('val', p.requester ? requesterText(p.requester).replace(/^ · /, '') : 'internal'),

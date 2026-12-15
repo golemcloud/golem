@@ -21,9 +21,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     unreachable!("entity cancellation cannot interrupt the owner")
                 }
                 InterruptKind::Suspend(_) => Some(OplogEntry::suspend()),
-                InterruptKind::Interrupt(_) => Some(OplogEntry::interrupted(
-                    self.parent.interrupt_requester(kind),
-                )),
+                InterruptKind::Interrupt(_) => Some(OplogEntry::interrupted()),
                 InterruptKind::Restart
                 | InterruptKind::Jump
                 | InterruptKind::ShardLost

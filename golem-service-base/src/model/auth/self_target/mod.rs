@@ -23,7 +23,7 @@ use golem_common::model::caller::Principal;
 /// every other request.
 ///
 /// A request is refused with [`Denial::SelfTarget`] when all of these hold:
-/// - its operation deletes, reverts, interrupts or crashes an agent;
+/// - its operation deletes, reverts or crashes an agent;
 /// - the owner of its attributed invocation is that agent (same environment and agent ID; the
 ///   fingerprint is ignored, because the calling incarnation is the current one);
 /// - its immediate principal is a tool, so it comes through a management surface such as the
@@ -51,7 +51,7 @@ fn targets_itself(request: &AuthorizationRequest) -> bool {
     use CatalogOperation::*;
     if !matches!(
         request.operation.name(),
-        DeleteAgent | RevertAgent | InterruptAgent | SimulateCrash
+        DeleteAgent | RevertAgent | SimulateCrash
     ) || !matches!(request.caller.immediate, Principal::Tool(_))
     {
         return false;

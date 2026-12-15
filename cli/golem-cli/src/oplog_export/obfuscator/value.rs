@@ -128,8 +128,12 @@ impl<'r, 'a> Walker<'r, 'a> {
         }
     }
 
-    fn token(&self, domain: &str, bytes: &[u8]) -> ReportToken {
-        self.ctx.token(domain, bytes)
+    /// The token of a value, or `None` in raw mode, which does not encode the value.
+    fn token(&self, domain: &str, bytes: impl FnOnce() -> Vec<u8>) -> Option<ReportToken> {
+        if self.ctx.is_raw() {
+            return None;
+        }
+        self.ctx.token(domain, &bytes())
     }
 
     // ---------------------------------------------------------------------------------------
@@ -648,7 +652,11 @@ impl<'r, 'a> Walker<'r, 'a> {
                 if let ReportNode::Case(case) = &mut node
                     && shape
                 {
-                    case.tag_token = Some(self.token("str", &encode_str(&union.tag)));
+                    if self.ctx.is_raw() {
+                        case.case = Some(union.tag.clone());
+                    } else {
+                        case.tag_token = self.token("str", || encode_str(&union.tag));
+                    }
                 }
                 node
             }
@@ -667,7 +675,7 @@ impl<'r, 'a> Walker<'r, 'a> {
             ReportNode::Scalar(ScalarNode {
                 scalar_kind: kind,
                 value: scalars.then_some(shown),
-                token: walker.token(&format!("{prefix}:{name}"), &encode(value)),
+                token: walker.token(&format!("{prefix}:{name}"), || encode(value)),
             })
         };
         match value {
@@ -703,15 +711,20 @@ impl<'r, 'a> Walker<'r, 'a> {
             SchemaValue::Uuid(uuid) => self.str_leaf(&uuid.hyphenated().to_string(), region),
             SchemaValue::Binary(binary) => ReportNode::Bytes(BytesNode {
                 length: self.ctx.keep().shape.then_some(binary.bytes.len() as u64),
-                token: self.token("bytes", &encode(value)),
+                elements: self.ctx.is_raw().then(|| binary.bytes.clone()),
+                token: self.token("bytes", || encode(value)),
             }),
             SchemaValue::Quantity(quantity) => ReportNode::Quantity(QuantityNode {
                 mantissa: scalars.then_some(quantity.mantissa),
                 scale: scalars.then_some(quantity.scale),
-                unit: (scalars && declared_unit).then(|| quantity.unit.clone()),
-                unit_token: (scalars && !declared_unit)
-                    .then(|| self.token("str", &encode_str(&quantity.unit))),
-                token: self.token(&format!("{prefix}:quantity"), &encode(value)),
+                unit: (scalars && (declared_unit || self.ctx.is_raw()))
+                    .then(|| quantity.unit.clone()),
+                unit_token: if scalars && !declared_unit {
+                    self.token("str", || encode_str(&quantity.unit))
+                } else {
+                    None
+                },
+                token: self.token(&format!("{prefix}:quantity"), || encode(value)),
             }),
             SchemaValue::Secret(_) => redacted(RedactionReason::Secret),
             SchemaValue::QuotaToken(_) => redacted(RedactionReason::QuotaToken),
@@ -745,16 +758,16 @@ impl<'r, 'a> Walker<'r, 'a> {
     }
 
     /// A string leaf: a `str` token, or the text itself for error text with
-    /// `--keep-error-text`.
+    /// `--keep-error-text` and in raw mode.
     pub fn str_leaf(&self, text: &str, region: Region) -> ReportNode {
-        if region == Region::Error && self.ctx.keep().error_text {
+        if self.ctx.is_raw() || (region == Region::Error && self.ctx.keep().error_text) {
             ReportNode::Str(StrNode {
                 token: None,
                 value: Some(text.to_string()),
             })
         } else {
             ReportNode::Str(StrNode {
-                token: Some(self.token("str", &encode_str(text))),
+                token: self.token("str", || encode_str(text)),
                 value: None,
             })
         }
@@ -797,7 +810,7 @@ impl<'r, 'a> Walker<'r, 'a> {
                     },
                 ),
             (SchemaType::List { element, .. }, SchemaValue::List { elements }) => {
-                let token = self.token("list", &encode(value));
+                let token = self.token("list", || encode(value));
                 let shown = (!elements.is_empty()).then(|| {
                     elements
                         .iter()
@@ -822,8 +835,9 @@ impl<'r, 'a> Walker<'r, 'a> {
         mut render: impl FnMut(&mut Self, &SchemaValue) -> ReportNode,
     ) -> ReportNode {
         let shape = self.ctx.keep().shape;
-        let token = self.token("list", &encode(value));
-        let shown = (shape && !byte_list && !elements.is_empty())
+        let token = self.token("list", || encode(value));
+        // A token report never shows the bytes of a byte list; a raw report shows every element.
+        let shown = (shape && (!byte_list || self.ctx.is_raw()) && !elements.is_empty())
             .then(|| elements.iter().map(|value| render(self, value)).collect());
         ReportNode::List(ListNode {
             length: shape.then_some(elements.len() as u64),
@@ -839,7 +853,7 @@ impl<'r, 'a> Walker<'r, 'a> {
         mut render: impl FnMut(&mut Self, &SchemaValue, &SchemaValue) -> (ReportNode, ReportNode),
     ) -> ReportNode {
         let shape = self.ctx.keep().shape;
-        let token = self.token("map", &encode(value));
+        let token = self.token("map", || encode(value));
         let shown = shape.then(|| {
             let mut sorted: Vec<_> = entries
                 .iter()
@@ -893,7 +907,7 @@ impl<'r, 'a> Walker<'r, 'a> {
                 case_index: None,
                 payload: None,
                 tag_token: None,
-                token: Some(self.token("subtree", &encode(value))),
+                token: self.token("subtree", || encode(value)),
             })
         }
     }

@@ -43,7 +43,7 @@ paths:
         - `Running` if the agent is currently executing
         - `Idle` if the agent is waiting for an invocation
         - `Suspended` if the agent was running but is now waiting to be resumed by an event (such as end of a sleep, a promise, etc)
-        - `Interrupted` if the agent was interrupted by the user
+        - `Interrupted` if Golem interrupted the agent, for example to clean up an unfinished HTTP request
         - `Retrying` if the agent failed, and an automatic retry was scheduled for it
         - `Failed` if the agent failed and there are no more retries scheduled for it
         - `Exited` if the agent explicitly exited using the exit WASI function
@@ -392,17 +392,18 @@ paths:
       security:
       - Cookie: []
       - Token: []
-  /v1/runtime/envs/{environment_id}/agents/{agent_id}/interrupt:
+  /v1/runtime/envs/{environment_id}/agents/{agent_id}/simulate-crash:
     post:
       tags:
       - Worker
-      summary: Interrupt an agent
+      summary: Simulate a crash of an agent
       description: |-
-        Interrupts the execution of an agent.
-        The agent's status will be Interrupted unless the recover-immediately parameter was used, in which case it remains as it was.
-        An interrupted agent can be still used, and it is going to be automatically resumed the first time it is used.
-        For example in case of a new invocation, the previously interrupted invocation is continued before the new one gets processed.
-      operationId: interrupt_worker
+        Records a simulated crash in the agent's oplog and restarts the agent from its oplog, as
+        after a real crash. The status of a durable agent does not change: a running invocation
+        continues after the restart. An ephemeral agent cannot restart in process, so a simulated
+        crash fails the invocation that it runs. A simulated crash of an agent that is not running,
+        suspended or retrying changes nothing.
+      operationId: simulate_crash
       parameters:
       - in: path
         name: environment_id
@@ -423,14 +424,6 @@ paths:
         explode: true
         style: simple
       - in: query
-        name: recovery-immediately
-        description: if true will simulate an agent recovery. Defaults to false.
-        deprecated: false
-        schema:
-          type: boolean
-        explode: true
-        style: form
-      - in: query
         name: expectedFingerprint
         deprecated: false
         schema:
@@ -444,7 +437,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/InterruptResponse'
+                $ref: '#/components/schemas/SimulateCrashResponse'
         '400':
           description: ''
           content:
@@ -1244,6 +1237,12 @@ paths:
         loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
         oplog index of the snapshot. A never-live agent, such as a sandbox fork, cannot run, so it
         lists like a failed agent in both modes, without a start.
+
+        The file path and each listed name are in their escaped form: `\\` for a backslash, `\*`
+        for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or
+        of a name that is not UTF-8. A filesystem permission and the audit record name the escaped
+        path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+        name is not UTF-8 give `VALIDATION_ERROR`.
       operationId: get_files
       parameters:
       - in: path
@@ -1504,6 +1503,12 @@ paths:
         failed agent in both modes, without a start. The `Golem-File-Source` header is `live` or
         `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
         the snapshot.
+
+        The file path is in the escaped form of a listing: `\\` for a backslash, `\*` for an
+        asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or of a
+        name that is not UTF-8. A filesystem permission and the audit record name the escaped
+        path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+        name is not UTF-8 give `VALIDATION_ERROR`.
       operationId: get_file_content
       parameters:
       - in: path
@@ -22370,9 +22375,6 @@ components:
       - lhs
       - rhs_quant
       - rhs
-    InterruptResponse:
-      title: InterruptResponse
-      type: object
     Invocation:
       title: Invocation
       description: |-
@@ -27793,6 +27795,9 @@ components:
         required:
         - type
         - value
+    SimulateCrashResponse:
+      title: SimulateCrashResponse
+      type: object
     SnapshotAssistedAutomaticUpdateParameters:
       title: SnapshotAssistedAutomaticUpdateParameters
       type: object
@@ -29043,8 +29048,6 @@ components:
         timestamp:
           type: string
           format: date-time
-        requester:
-          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
     r#LogParams:
@@ -30738,6 +30741,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentTypeSchema'
+        oplogProcessorConfig:
+          description: Required when the Wasm exports an oplog processor, even if it declares no fields.
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - description: Required when the Wasm exports an oplog processor, even if it declares no fields.
         agentTypeProvisionConfigs:
           default: {}
           type: object
@@ -30836,6 +30844,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ComponentAgentTypeDto'
+        oplogProcessorConfig:
+          nullable: true
+          description: The installation config declaration for this oplog processor revision.
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - nullable: true
+            description: The installation config declaration for this oplog processor revision.
         agentMethodStreams:
           type: object
           additionalProperties:
@@ -30962,6 +30977,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentTypeSchema'
+        oplogProcessorConfig:
+          description: Required with new oplog processor Wasm. Omit when updating without Wasm.
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - description: Required with new oplog processor Wasm. Omit when updating without Wasm.
         agentTypeProvisionConfigUpdates:
           type: object
           additionalProperties:
@@ -33463,6 +33483,19 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/OAuth2WebflowStartCli'
+    OplogProcessorConfigDeclaration:
+      title: OplogProcessorConfigDeclaration
+      type: object
+      properties:
+        schema:
+          $ref: '#/components/schemas/SchemaGraph'
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentConfigDeclarationSchema'
+      required:
+      - schema
+      - fields
     OplogProcessorPluginSpec:
       title: OplogProcessorPluginSpec
       type: object

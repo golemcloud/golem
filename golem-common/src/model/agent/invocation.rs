@@ -14,7 +14,7 @@
 
 use desert_rust::BinaryCodec;
 
-use super::{AgentMethodInput, InvocationOperation, InvocationStatus};
+use super::{AgentMethodInput, InvocationOperation, InvocationStatus, TypedAgentConfigEntry};
 use crate::base_model::caller::Caller;
 use crate::model::account::AccountId;
 use crate::model::card::ScopeCard;
@@ -92,7 +92,7 @@ pub enum AgentInvocation {
     ProcessOplogEntries {
         idempotency_key: InvocationId,
         account_id: AccountId,
-        config: Vec<(String, String)>,
+        config: Vec<TypedAgentConfigEntry>,
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<OplogEntry>,
@@ -140,7 +140,7 @@ pub enum AgentInvocationPayload {
     },
     ProcessOplogEntries {
         account_id: AccountId,
-        config: Vec<(String, String)>,
+        config: Vec<TypedAgentConfigEntry>,
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<crate::model::oplog::OplogEntry>,
@@ -236,7 +236,7 @@ pub enum StoredAgentInvocationPayload {
     },
     ProcessOplogEntries {
         account_id: AccountId,
-        config: Vec<(String, String)>,
+        config: Vec<TypedAgentConfigEntry>,
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<crate::model::oplog::OplogEntry>,

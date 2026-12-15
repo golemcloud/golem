@@ -10,7 +10,7 @@ network: connect prove-identity
 oplog: read
 secret: hold reveal view create update delete
 principal-secret: hold reveal update
-agent: create invoke exec view delete interrupt resume update-revision fork revert activate-processor deactivate-processor simulate-crash limit replay close-webhook
+agent: create invoke exec view delete resume update-revision fork revert activate-processor deactivate-processor simulate-crash limit replay close-webhook
 tool: invoke view limit interrupt resume close-webhook
 invocation: read cancel send
 promise: send
@@ -62,7 +62,6 @@ read-agent-oplog
 read-tool-invocation-oplog
 list-agents
 delete-agent
-interrupt-agent
 resume-agent
 update-agent-revision
 fork-agent

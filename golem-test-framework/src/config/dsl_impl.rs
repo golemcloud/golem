@@ -449,6 +449,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     component_name,
                     component_provision_config: Default::default(),
                     agent_types,
+                    oplog_processor_config: extracted_metadata.oplog_processor_config,
                     agent_type_provision_configs,
                     tool_deployment_configs,
                     tools,
@@ -553,6 +554,9 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     agent_types: updated_wasm
                         .as_ref()
                         .map(|(_wasm, metadata)| metadata.agent_types.clone()),
+                    oplog_processor_config: updated_wasm
+                        .as_ref()
+                        .and_then(|(_wasm, metadata)| metadata.oplog_processor_config.clone()),
                     agent_type_provision_config_updates,
                     tools: updated_wasm
                         .as_ref()
@@ -911,23 +915,14 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(result)
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
         client
-            .interrupt_worker(
-                &agent_id.environment_id.0,
-                &agent_id.agent_id.0,
-                Some(recover_immediately),
-                None,
-            )
+            .simulate_crash(&agent_id.environment_id.0, &agent_id.agent_id.0, None)
             .await?;
         Ok(())
     }

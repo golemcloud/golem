@@ -97,6 +97,7 @@ impl ComponentMetadataRegistry {
             agent_types: AgentTypeSchema::normalized_vec(metadata.agent_types),
             tools: metadata.tools,
             tool_middlewares: metadata.tool_middlewares,
+            oplog_processor_config: metadata.oplog_processor_config,
         };
 
         self.update_uniqueness(component_name, &normalized, true)
@@ -271,6 +272,7 @@ async fn extract(
         agent_types: AgentTypeSchema::normalized_vec(metadata.agent_types),
         tools: metadata.tools,
         tool_middlewares: metadata.tool_middlewares,
+        oplog_processor_config: metadata.oplog_processor_config,
     })
 }
 
@@ -392,6 +394,7 @@ mod tests {
 
     fn empty_metadata() -> ExtractedComponentMetadata {
         ExtractedComponentMetadata {
+            oplog_processor_config: None,
             agent_types: vec![],
             tools: vec![],
             tool_middlewares: vec![],
@@ -400,6 +403,7 @@ mod tests {
 
     fn metadata_with_agent_type(type_name: &str) -> ExtractedComponentMetadata {
         ExtractedComponentMetadata {
+            oplog_processor_config: None,
             agent_types: vec![AgentTypeSchema {
                 kind: golem_common::schema::agent::AgentTypeKind::Regular,
                 type_name: AgentTypeName(type_name.to_string()),

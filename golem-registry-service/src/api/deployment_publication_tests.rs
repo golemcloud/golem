@@ -557,6 +557,7 @@ async fn agent_config_defaults_are_resolved_only_when_config_is_supplied() {
             current_revision,
             component_provision_config: None,
             agent_types: Some(vec![schema]),
+            oplog_processor_config: None,
             agent_type_provision_config_updates: config.map(|config| {
                 BTreeMap::from([(
                     agent_type_name.clone(),
