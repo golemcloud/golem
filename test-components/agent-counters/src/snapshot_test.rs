@@ -43,8 +43,8 @@ impl SnapshotRetryCounter for SnapshotRetryCounterImpl {
     }
 }
 
-#[unsafe(export_name = "_initialize")]
-pub extern "C" fn initialize_snapshot_clock() {
+#[ctor::ctor]
+fn initialize_snapshot_clock() {
     // The reactor initializer runs during core instantiation, before snapshot loading.
     std::hint::black_box(std::time::Instant::now());
 }

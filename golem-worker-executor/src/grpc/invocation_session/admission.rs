@@ -21,6 +21,7 @@ use super::{
     build_durable_streaming_request, extract_owned_agent_id, from_proto_invocation_context, golem,
     validate_agent_method_invocation,
 };
+use golem_common::model::AgentFingerprint;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -166,11 +167,18 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let invocation_context = self
             .limit_invocation_context_stack_depth(from_proto_invocation_context(&request.context));
         let worker_creation_principal = principal.clone();
+        let expected_callee_fingerprint = request
+            .expected_callee_fingerprint
+            .map(|fingerprint| AgentFingerprint(fingerprint.into()));
 
         match mode {
             golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await => {
                 let (worker, _response_lease) = self
-                    .get_or_create_pending_with_freshness(request, freshness_disposition)
+                    .get_pending_for_invocation(
+                        request,
+                        freshness_disposition,
+                        expected_callee_fingerprint,
+                    )
                     .await?;
                 scope
                     .bind(&worker.tasks)
@@ -296,14 +304,34 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 Ok(invocation_output)
             }
             golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule => {
-                let existing_metadata =
-                    if freshness_disposition == InvocationFreshnessDisposition::KnownFresh {
-                        None
-                    } else {
-                        Worker::<Ctx>::get_latest_metadata(self, &owned_agent_id).await?
-                    };
-                let component_revision = existing_metadata.as_ref().map(|metadata| {
-                    let status = &metadata.last_known_status;
+                // A call that names an incarnation is answered for that incarnation before its
+                // method is validated, against the revision of that incarnation.
+                let pinned = match expected_callee_fingerprint {
+                    Some(_) => Some(
+                        self.get_pending_for_invocation(
+                            request,
+                            freshness_disposition,
+                            expected_callee_fingerprint,
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                let pinned_status = match &pinned {
+                    Some((worker, _)) => Some(worker.get_last_known_status().await),
+                    None => None,
+                };
+                let existing_metadata = if pinned.is_some()
+                    || freshness_disposition == InvocationFreshnessDisposition::KnownFresh
+                {
+                    None
+                } else {
+                    Worker::<Ctx>::get_latest_metadata(self, &owned_agent_id).await?
+                };
+                let existing_status = pinned_status.as_deref().or(existing_metadata
+                    .as_ref()
+                    .map(|metadata| &metadata.last_known_status));
+                let component_revision = existing_status.map(|status| {
                     status
                         .pending_invocations
                         .iter()
@@ -356,6 +384,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                 )
                             })?;
                         let action = if agent_mode == AgentMode::Ephemeral {
+                            if pinned.is_some() {
+                                return Err(WorkerExecutorError::invalid_request(
+                                    "a scheduled ephemeral invocation cannot name an agent incarnation",
+                                ));
+                            }
                             ScheduledAction::InvokeEphemeral {
                                 account_id,
                                 owned_agent_id,
@@ -367,12 +400,17 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                 creation_principal: Box::new(worker_creation_principal),
                             }
                         } else {
-                            let (worker, _response_lease) = self
-                                .get_or_create_pending_with_freshness(
-                                    request,
-                                    freshness_disposition,
-                                )
-                                .await?;
+                            let (worker, _response_lease) = match pinned {
+                                Some(pinned) => pinned,
+                                None => {
+                                    self.get_pending_for_invocation(
+                                        request,
+                                        freshness_disposition,
+                                        expected_callee_fingerprint,
+                                    )
+                                    .await?
+                                }
+                            };
                             scope
                                 .bind(&worker.tasks)
                                 .map_err(WorkerExecutorError::runtime)?;
@@ -405,9 +443,17 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         })
                     }
                     None => {
-                        let (worker, _response_lease) = self
-                            .get_or_create_pending_with_freshness(request, freshness_disposition)
-                            .await?;
+                        let (worker, _response_lease) = match pinned {
+                            Some(pinned) => pinned,
+                            None => {
+                                self.get_pending_for_invocation(
+                                    request,
+                                    freshness_disposition,
+                                    expected_callee_fingerprint,
+                                )
+                                .await?
+                            }
+                        };
                         scope
                             .bind(&worker.tasks)
                             .map_err(WorkerExecutorError::runtime)?;

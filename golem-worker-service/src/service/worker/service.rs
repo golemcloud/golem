@@ -1839,6 +1839,7 @@ impl WorkerService {
         principal: golem_api_grpc::proto::golem::component::Principal,
         known_environment_id: Option<EnvironmentId>,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<AgentInvocationOutput> {
         let component = self
             .component_service
@@ -1863,6 +1864,7 @@ impl WorkerService {
             auth_ctx.clone(),
             principal,
             scope_card,
+            expected_fingerprint,
             |final_agent_id| {
                 authorize_agent_permission(
                     &auth_ctx,
@@ -1943,6 +1945,9 @@ impl WorkerService {
                     component.environment_id,
                     &auth_ctx,
                     freshness_disposition,
+                    start
+                        .expected_callee_fingerprint
+                        .map(|fingerprint| AgentFingerprint(fingerprint.into())),
                 )
                 .await?;
             if invocation_method_uses_streams(&invocation_component, &agent_id, method_name)? {
@@ -1970,7 +1975,10 @@ impl WorkerService {
                         start.expected_callee_fingerprint,
                     )
                     .await?;
+                // The resolution created or found the incarnation, so the start names an
+                // existing one, which the executor does not accept as KnownFresh.
                 start.expected_callee_fingerprint = Some(fingerprint.0.into());
+                freshness_disposition = InvocationFreshnessDisposition::MayExist;
             }
         }
 
@@ -2162,7 +2170,7 @@ impl WorkerService {
         let owner_app_name = app_name.clone();
         let owner_env_name = env_name.clone();
         let authorization_method_name = method_name.clone();
-        let (agent_id, idempotency_key, freshness_disposition, observation_only) = self
+        let (agent_id, idempotency_key, mut freshness_disposition, observation_only) = self
             .prepare_agent_invocation_identity(
                 &component,
                 &agent_id,
@@ -2196,6 +2204,7 @@ impl WorkerService {
                 environment_id,
                 &auth,
                 freshness_disposition,
+                None,
             )
             .await?;
         let invocation_agent_type = invocation_component
@@ -2259,6 +2268,9 @@ impl WorkerService {
                     None,
                 )
                 .await?;
+            // The resolution created or found the incarnation, so the start names an existing
+            // one, which the executor does not accept as KnownFresh.
+            freshness_disposition = InvocationFreshnessDisposition::MayExist;
             Some(fingerprint.0.into())
         } else {
             None
@@ -2783,6 +2795,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         principal: golem_api_grpc::proto::golem::component::Principal,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
+        expected_fingerprint: Option<AgentFingerprint>,
         authorize: impl FnOnce(&AgentId) -> WorkerResult<()>,
     ) -> WorkerResult<AgentInvocationOutput> {
         let (agent_id, idempotency_key, freshness_disposition, observation_only) = self
@@ -2806,6 +2819,7 @@ impl WorkerService {
                     environment_id,
                     &auth_ctx,
                     freshness_disposition,
+                    expected_fingerprint,
                 )
                 .await?,
             )
@@ -2844,6 +2858,7 @@ impl WorkerService {
             auth_ctx,
             principal,
             scope_card,
+            expected_fingerprint,
         )
         .await
     }
@@ -2904,6 +2919,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         principal: golem_api_grpc::proto::golem::component::Principal,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<AgentInvocationOutput> {
         let mut output = self
             .worker_client
@@ -2922,6 +2938,7 @@ impl WorkerService {
                 auth_ctx,
                 principal,
                 scope_card,
+                expected_fingerprint,
             )
             .await?;
         output.agent_id.get_or_insert(agent_id);
@@ -2936,17 +2953,34 @@ impl WorkerService {
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<std::borrow::Cow<'a, Component>> {
-        if freshness_disposition == InvocationFreshnessDisposition::KnownFresh {
+        if expected_fingerprint.is_none()
+            && freshness_disposition == InvocationFreshnessDisposition::KnownFresh
+        {
             return Ok(std::borrow::Cow::Borrowed(fallback));
         }
 
+        // A caller that names an incarnation is validated against that incarnation's revision
+        // only: a missing agent or another incarnation is not found before its input is checked
+        // against a component it was never invoked on.
         let component_revision = match self
             .worker_client
             .get_metadata(agent_id, environment_id, auth_ctx.clone())
             .await
         {
-            Ok(metadata) => metadata.component_revision,
+            Ok(metadata)
+                if expected_fingerprint.is_none_or(|expected| metadata.fingerprint == expected) =>
+            {
+                metadata.component_revision
+            }
+            Ok(_) => return Err(WorkerServiceError::AgentNotFound(agent_id.clone())),
+            Err(WorkerServiceError::AgentNotFound(_))
+            | Err(WorkerServiceError::GolemError(WorkerExecutorError::AgentNotFound { .. }))
+                if expected_fingerprint.is_some() =>
+            {
+                return Err(WorkerServiceError::AgentNotFound(agent_id.clone()));
+            }
             Err(WorkerServiceError::AgentNotFound(_))
             | Err(WorkerServiceError::GolemError(WorkerExecutorError::AgentNotFound { .. })) => {
                 return Ok(std::borrow::Cow::Borrowed(fallback));
@@ -3468,6 +3502,7 @@ impl WorkerService {
                 environment_id,
                 &auth,
                 freshness_disposition,
+                None,
             )
             .await?;
 
@@ -3549,6 +3584,7 @@ impl WorkerService {
                 component_owner_account_id,
                 auth.clone(),
                 principal,
+                None,
                 None,
             )
             .await?;
@@ -4291,6 +4327,7 @@ mod tests {
         invocations: Mutex<Vec<(AgentId, IdempotencyKey, InvocationFreshnessDisposition)>>,
         invocation_modes_and_schedules: Mutex<Vec<(i32, Option<::prost_types::Timestamp>)>>,
         invocation_environments: Mutex<Vec<EnvironmentId>>,
+        invocation_expected_fingerprints: Mutex<Vec<Option<AgentFingerprint>>>,
         invocation_session_starts: Mutex<Vec<(AgentId, InvocationStart)>>,
         invocation_session_resumes: Mutex<Vec<(AgentId, ResumeAttach)>>,
         effects: Mutex<Vec<&'static str>>,
@@ -4310,6 +4347,7 @@ mod tests {
                 invocations: Mutex::new(Vec::new()),
                 invocation_modes_and_schedules: Mutex::new(Vec::new()),
                 invocation_environments: Mutex::new(Vec::new()),
+                invocation_expected_fingerprints: Mutex::new(Vec::new()),
                 invocation_session_starts: Mutex::new(Vec::new()),
                 invocation_session_resumes: Mutex::new(Vec::new()),
                 effects: Mutex::new(Vec::new()),
@@ -4332,6 +4370,7 @@ mod tests {
                 invocations: Mutex::new(Vec::new()),
                 invocation_modes_and_schedules: Mutex::new(Vec::new()),
                 invocation_environments: Mutex::new(Vec::new()),
+                invocation_expected_fingerprints: Mutex::new(Vec::new()),
                 invocation_session_starts: Mutex::new(Vec::new()),
                 invocation_session_resumes: Mutex::new(Vec::new()),
                 effects: Mutex::new(Vec::new()),
@@ -4754,7 +4793,12 @@ mod tests {
             _: AuthCtx,
             _: golem_api_grpc::proto::golem::component::Principal,
             _: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
+            expected_fingerprint: Option<AgentFingerprint>,
         ) -> WorkerResult<AgentInvocationOutput> {
+            self.invocation_expected_fingerprints
+                .lock()
+                .unwrap()
+                .push(expected_fingerprint);
             self.invocations.lock().unwrap().push((
                 agent_id.clone(),
                 idempotency_key,
@@ -6083,6 +6127,49 @@ mod tests {
         );
     }
 
+    // The executor's admission refuses KnownFresh together with an expected callee fingerprint,
+    // so a streaming start that the worker service pins must not keep KnownFresh.
+    #[test]
+    async fn pinned_ephemeral_streaming_session_start_is_not_known_fresh() {
+        let harness = RestHarness::new_with_output(
+            AgentMode::Ephemeral,
+            OutputSchema::Single(Box::new(SchemaType::stream(Some(SchemaType::u32())))),
+        );
+        let logical_agent_id = build_public_invocation_agent_id(
+            harness.component_id,
+            harness.agent_type_name.clone(),
+            empty_constructor_parameters(),
+            None,
+        )
+        .unwrap();
+        let start = InvocationStart {
+            agent_id: Some(logical_agent_id.into()),
+            method_name: Some("run".to_string()),
+            idempotency_key: Some(IdempotencyKey::fresh().into()),
+            principal: Some(Default::default()),
+            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+            freshness_disposition:
+                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh
+                    as i32,
+            attempt_id: Some(Uuid::new_v4().into()),
+            ..Default::default()
+        };
+
+        let _responses = harness
+            .worker_service
+            .invoke_agent_session(start, Box::pin(stream::empty()), true, AuthCtx::system())
+            .await
+            .unwrap();
+
+        let (_, admitted) = harness.worker_client.invocation_session_start();
+        assert!(admitted.expected_callee_fingerprint.is_some());
+        assert_eq!(
+            admitted.freshness_disposition(),
+            golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist,
+            "the start combines KnownFresh with an expected callee fingerprint, which the executor refuses"
+        );
+    }
+
     #[test]
     async fn public_resume_reauthorizes_and_preserves_attachment_identity() {
         let harness = RestHarness::new(AgentMode::Durable);
@@ -6333,6 +6420,72 @@ mod tests {
         assert_eq!(harness.worker_client.invocations().len(), 3);
     }
 
+    // A caller that names an incarnation is answered for that incarnation before its input is
+    // validated, so a method that only the incarnation's own revision may have is not reported
+    // as invalid input when the incarnation is gone or was replaced.
+    #[test]
+    async fn invoke_agent_with_expected_fingerprint_checks_the_incarnation_before_the_method() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        let agent_id = AgentId {
+            component_id: harness.component_id,
+            agent_id: "weather-agent()".to_string(),
+        };
+        let invoke = |method: &str, fingerprint| {
+            harness.worker_service.invoke_agent(
+                &agent_id,
+                Some(method.to_string()),
+                Some(SchemaValue::Record { fields: vec![] }.try_into().unwrap()),
+                golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+                None,
+                Some(IdempotencyKey::fresh()),
+                None,
+                true,
+                InvocationFreshnessDisposition::MayExist,
+                Vec::new(),
+                AuthCtx::system(),
+                Principal::anonymous().into(),
+                None,
+                None,
+                fingerprint,
+            )
+        };
+
+        let missing = invoke("no-such-method", Some(harness.worker_client.fingerprint)).await;
+        assert!(
+            matches!(missing, Err(WorkerServiceError::AgentNotFound(_))),
+            "{missing:?}"
+        );
+
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let replaced = invoke("no-such-method", Some(AgentFingerprint::new())).await;
+        assert!(
+            matches!(replaced, Err(WorkerServiceError::AgentNotFound(_))),
+            "{replaced:?}"
+        );
+
+        let unpinned = invoke("no-such-method", None).await;
+        assert!(
+            matches!(unpinned, Err(WorkerServiceError::TypeChecker(_))),
+            "{unpinned:?}"
+        );
+        assert!(harness.worker_client.invocations().is_empty());
+
+        invoke("run", Some(harness.worker_client.fingerprint))
+            .await
+            .unwrap();
+        assert_eq!(
+            *harness
+                .worker_client
+                .invocation_expected_fingerprints
+                .lock()
+                .unwrap(),
+            vec![Some(harness.worker_client.fingerprint)],
+            "the executor must receive the incarnation the caller named"
+        );
+    }
+
     #[test]
     async fn one_shot_native_and_protobuf_inputs_validate_before_dispatch() {
         let harness = RestHarness::new_with_input(
@@ -6401,6 +6554,7 @@ mod tests {
                     Vec::new(),
                     AuthCtx::system(),
                     Principal::anonymous().into(),
+                    None,
                     None,
                     None,
                 )
@@ -6609,6 +6763,7 @@ mod tests {
                     Principal::anonymous().into(),
                     Some(a.environment_id),
                     None,
+                    None,
                 )
                 .await
                 .expect_err(
@@ -6631,6 +6786,7 @@ mod tests {
                     AuthCtx::system(),
                     Principal::anonymous().into(),
                     Some(a.environment_id),
+                    None,
                     None,
                 )
                 .await
@@ -6978,6 +7134,7 @@ mod tests {
                 Vec::new(),
                 AuthCtx::system(),
                 Principal::anonymous().into(),
+                None,
                 None,
                 None,
             )
