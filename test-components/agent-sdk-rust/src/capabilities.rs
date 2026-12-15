@@ -31,6 +31,11 @@ pub trait CapabilityEchoAgent {
     fn new(name: String) -> Self;
 
     fn echo_secret(&self, value: GuestSecretHandle) -> GuestSecretHandle;
+
+    /// Derives a card from the wallet and sends it to `accept_card` of the
+    /// `CapabilityRpcReceiver` named `receiver_name`, whose request then
+    /// carries the card.
+    async fn send_card(&self, receiver_name: String) -> Result<bool, String>;
 }
 
 pub struct CapabilityEchoAgentImpl {
@@ -45,6 +50,13 @@ impl CapabilityEchoAgent for CapabilityEchoAgentImpl {
 
     fn echo_secret(&self, value: GuestSecretHandle) -> GuestSecretHandle {
         value
+    }
+
+    async fn send_card(&self, receiver_name: String) -> Result<bool, String> {
+        let card = permission_card()?;
+        Ok(CapabilityRpcReceiverClient::upsert(receiver_name)
+            .accept_card(card)
+            .await)
     }
 }
 

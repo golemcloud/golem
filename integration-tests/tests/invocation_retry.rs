@@ -18,21 +18,31 @@ use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation, RetryError
 use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use golem_client::api::{AgentClient, InvocationClient, InvocationClientLive};
 use golem_client::model::{
-    InvocationOutcome, InvocationState, NativeToolInvocationMode, NativeToolInvocationRequest,
+    AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome,
+    InvocationState, InvocationSummary, NativeToolInvocationMode, NativeToolInvocationRequest,
 };
+use golem_common::model::AgentStatus;
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::Environment;
+use golem_common::model::quota::{EnforcementAction, TimePeriod};
+use golem_common::model::{AgentId, InvocationId};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, OwnedInvocationId};
+use golem_common::schema::{ExternalSchemaValue, SchemaValue};
 use golem_common::schema::{ExternalTypedSchemaValue, IntoSchema, IntoTypedSchemaValue};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::agents::lookup_keyed_agent;
+use integration_tests::quota::{CallCounter, provision_rate_resource};
 use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use uuid::Uuid;
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
@@ -42,6 +52,14 @@ const PAGE_SIZE: u64 = 100;
 const FAIL_ONCE_VALUE: i64 = 5;
 const STREAMING_TOOL: &str = "streaming";
 const NO_STREAM: &str = "no-stream";
+/// The name of the `CapabilityRpcReceiver` that `send_card` sends a card to.
+const CARD_RECEIVER: &str = "retry-card-receiver";
+const QUOTA_RESOURCE: &str = "retry-rate";
+/// The method of `QuotaRpcReceiver` that receives a quota token.
+const QUOTA_METHOD: &str = "reserve_and_call_in_loop";
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long after the test a scheduled invocation runs.
+const SCHEDULED_LATER: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
 /// An agent whose `fail_once` invocation failed: the method fails on its first run only, so its
 /// retry succeeds.
@@ -272,27 +290,64 @@ async fn hosted_tool_invocation(
     })
 }
 
-/// The number of invocations of the `streaming` tool's `no-stream` command on the agent.
-async fn tool_invocations(
+/// The invocations on `agent` of `operation`, a method name or `tool:<tool>/<command path>`, or
+/// of `kind`.
+async fn invocations_of(
     deps: &EnvBasedTestDependencies,
-    fixture: &HostedToolInvocation,
-) -> anyhow::Result<usize> {
-    Ok(invocation_client(deps, &fixture.user.token)
+    token: &TokenSecret,
+    env: &Environment,
+    agent: &OwnedAgentId,
+    operation: Option<&str>,
+    kind: Option<&InvocationKind>,
+) -> anyhow::Result<Vec<InvocationSummary>> {
+    Ok(invocation_client(deps, token)
         .await
         .list_invocations(
-            &fixture.env.id.0,
-            &fixture.agent.agent_id.0,
-            Some(&format!("tool:{STREAMING_TOOL}/{NO_STREAM}")),
+            &env.id.0,
+            &agent.agent_id.0,
+            operation,
             None,
-            None,
+            kind,
             None,
             None,
             None,
             None,
         )
         .await?
-        .invocations
-        .len())
+        .invocations)
+}
+
+/// The only invocation on `agent` of `operation` or of `kind`.
+async fn only_invocation(
+    deps: &EnvBasedTestDependencies,
+    token: &TokenSecret,
+    env: &Environment,
+    agent: &OwnedAgentId,
+    operation: Option<&str>,
+    kind: Option<&InvocationKind>,
+) -> anyhow::Result<OwnedInvocationId> {
+    let found = invocations_of(deps, token, env, agent, operation, kind).await?;
+    let [summary] = found.as_slice() else {
+        anyhow::bail!("{} invocations of {operation:?} {kind:?}", found.len());
+    };
+    summary.invocation_id.parse().map_err(anyhow::Error::msg)
+}
+
+/// The number of invocations of the `streaming` tool's `no-stream` command on the agent.
+async fn tool_invocations(
+    deps: &EnvBasedTestDependencies,
+    fixture: &HostedToolInvocation,
+) -> anyhow::Result<usize> {
+    Ok(invocations_of(
+        deps,
+        &fixture.user.token,
+        &fixture.env,
+        &fixture.agent,
+        Some(&format!("tool:{STREAMING_TOOL}/{NO_STREAM}")),
+        None,
+    )
+    .await?
+    .len())
 }
 
 /// The server cannot yet bind a retry of a hosted tool to the deployment revision and the agent
@@ -328,6 +383,308 @@ async fn a_hosted_tool_invocation_is_not_retried(
         "the refused retry submits nothing"
     );
     Ok(())
+}
+
+/// Asserts that `refused` is the retry error `expected`.
+fn assert_refused(refused: &anyhow::Error, expected: fn(&RetryError) -> bool, what: &str) {
+    assert!(
+        refused.downcast_ref::<RetryError>().is_some_and(expected),
+        "{what}: {refused:?}"
+    );
+}
+
+/// The record keeps a permission card only as a placeholder, so the retry of a request that
+/// carried one is refused before it sends anything.
+#[test]
+#[timeout("4m")]
+async fn a_request_with_a_card_needs_cards(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_sdk_rust_release")
+        .grant(
+            "CapabilityEchoAgent",
+            ["derive", "inspect"].map(|verb| {
+                parse_polymorphic_permission(&format!(
+                    "card({}) @ * : {verb} : *",
+                    user.account_email
+                ))
+                .expect("valid permission")
+            }),
+        )
+        .store()
+        .await?;
+    let sender = agent_key!("CapabilityEchoAgent", "retry-card");
+    user.start_agent(&component.id, sender.clone()).await?;
+    let accepted = user
+        .invoke_and_await_typed::<Result<bool, String>>(
+            &component,
+            &sender,
+            "send_card",
+            data_value!(CARD_RECEIVER.to_string()),
+        )
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    assert!(accepted, "the receiver accepts the card");
+    let receiver = lookup_keyed_agent(
+        &user,
+        &component,
+        &agent_key!("CapabilityRpcReceiver", CARD_RECEIVER),
+    )
+    .await?;
+    let original = only_invocation(
+        deps,
+        &user.token,
+        &env,
+        &receiver,
+        Some("accept_card"),
+        None,
+    )
+    .await?;
+
+    let refused = retry(deps, &env, &user.token, &original, &IdempotencyKey::fresh())
+        .await
+        .expect_err("a request with a card is not retried");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::NeedsCards { .. }),
+        "the retry refuses a request with a card",
+    );
+    assert_eq!(
+        invocations_of(
+            deps,
+            &user.token,
+            &env,
+            &receiver,
+            Some("accept_card"),
+            None
+        )
+        .await?
+        .len(),
+        1,
+        "the refused retry submits nothing"
+    );
+    Ok(())
+}
+
+/// The record keeps a quota token only as a placeholder, so the retry of a request that carried
+/// one is refused before it sends anything.
+#[test]
+#[timeout("8m")]
+async fn a_request_with_a_quota_token_needs_host_values(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    provision_rate_resource(
+        &user.registry_service_client().await,
+        &env.id.0,
+        QUOTA_RESOURCE,
+        4,
+        4,
+        TimePeriod::Hour,
+        EnforcementAction::Throttle,
+    )
+    .await?;
+    let calls = CallCounter::start().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_sdk_rust_release")
+        .store()
+        .await?;
+    let sender = agent_key!("QuotaRpcSender", "retry-quota");
+    user.start_agent(&component.id, sender.clone()).await?;
+    user.invoke_agent(
+        &component,
+        &sender,
+        "split_and_loop",
+        data_value!(
+            QUOTA_RESOURCE.to_string(),
+            4u64,
+            2u64,
+            "localhost".to_string(),
+            calls.port(),
+            2u64
+        ),
+    )
+    .await?;
+    calls.wait_for(4, CALL_TIMEOUT).await?;
+    let receiver = lookup_keyed_agent(
+        &user,
+        &component,
+        &agent_key!("QuotaRpcReceiver", "retry-quota-receiver"),
+    )
+    .await?;
+    user.wait_for_statuses(
+        &receiver,
+        &[AgentStatus::Idle, AgentStatus::Suspended],
+        CALL_TIMEOUT,
+    )
+    .await?;
+    let original =
+        only_invocation(deps, &user.token, &env, &receiver, Some(QUOTA_METHOD), None).await?;
+
+    let refused = retry(deps, &env, &user.token, &original, &IdempotencyKey::fresh())
+        .await
+        .expect_err("a request with a quota token is not retried");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::NeedsHostValues { .. }),
+        "the retry refuses a request with a quota token",
+    );
+    assert_eq!(
+        invocations_of(deps, &user.token, &env, &receiver, Some(QUOTA_METHOD), None)
+            .await?
+            .len(),
+        1,
+        "the refused retry submits nothing"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn the_constructor_run_is_not_retried(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let failed = failed_invocation(deps, "retry-constructor").await?;
+    let constructor = only_invocation(
+        deps,
+        &failed.user.token,
+        &failed.env,
+        &failed.agent,
+        None,
+        Some(&InvocationKind::Constructor),
+    )
+    .await?;
+
+    let refused = retry(
+        deps,
+        &failed.env,
+        &failed.user.token,
+        &constructor,
+        &IdempotencyKey::fresh(),
+    )
+    .await
+    .expect_err("the constructor run is not retried");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::Constructor),
+        "the retry refuses the constructor run",
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn an_unfinished_invocation_is_not_retried(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let failed = failed_invocation(deps, "retry-unfinished").await?;
+    let scheduled = deps
+        .worker_service()
+        .agent_http_client(&failed.user.token)
+        .await
+        .invoke_agent(
+            &failed.env.id.0,
+            "RustMethodFailure",
+            Some(&IdempotencyKey::fresh().value),
+            &AgentInvocationRequest {
+                agent_id: Some(failed.agent.agent_id.0),
+                parameters: None,
+                method: "fail_once".to_string(),
+                method_parameters: ExternalSchemaValue::try_from(SchemaValue::Record {
+                    fields: vec![SchemaValue::S64(FAIL_ONCE_VALUE)],
+                })
+                .map_err(anyhow::Error::msg)?,
+                mode: AgentInvocationMode::Schedule,
+                schedule_at: Some(jiff::Timestamp::now() + SCHEDULED_LATER),
+                expected_fingerprint: None,
+            },
+        )
+        .await?;
+    let scheduled = OwnedInvocationId::new(
+        AgentId(scheduled.agent_id),
+        InvocationId(scheduled.idempotency_key),
+    );
+    let before = fail_once_invocations(deps, &failed).await?;
+
+    let refused = retry(
+        deps,
+        &failed.env,
+        &failed.user.token,
+        &scheduled,
+        &IdempotencyKey::fresh(),
+    )
+    .await
+    .expect_err("a scheduled invocation is not retried");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::NotFinished { .. }),
+        "the retry refuses an invocation that did not finish",
+    );
+    assert_eq!(
+        fail_once_invocations(deps, &failed).await?,
+        before,
+        "the refused retry submits nothing"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_standalone_tool_invocation_is_not_retried(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let standalone: OwnedInvocationId = format!("{STREAMING_TOOL}.{}", Uuid::new_v4())
+        .parse()
+        .map_err(anyhow::Error::msg)?;
+
+    let refused = retry(
+        deps,
+        &env,
+        &user.token,
+        &standalone,
+        &IdempotencyKey::fresh(),
+    )
+    .await
+    .expect_err("a standalone tool invocation is not retried");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::StandaloneTool),
+        "the retry refuses a standalone tool invocation",
+    );
+    Ok(())
+}
+
+/// The number of `fail_once` invocations on the agent of `failed`.
+async fn fail_once_invocations(
+    deps: &EnvBasedTestDependencies,
+    failed: &FailedInvocation,
+) -> anyhow::Result<usize> {
+    Ok(invocations_of(
+        deps,
+        &failed.user.token,
+        &failed.env,
+        &failed.agent,
+        Some("fail_once"),
+        None,
+    )
+    .await?
+    .len())
 }
 
 #[test]
