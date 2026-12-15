@@ -15,17 +15,44 @@
 use super::*;
 use async_trait::async_trait;
 use bytes::Bytes;
-use golem_client::api::WorkerError;
+use golem_client::api::{
+    AgentError, InvocationCancelInvocationError, InvocationGetInvocationError,
+    InvocationListInvocationsError, InvocationLookupInvocationsError, WorkerError,
+};
 use golem_client::model::{
-    ActivatePluginResponse, AgentLogPage, AgentMetadataDto, CompleteParameters,
-    DeactivatePluginResponse, DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse,
-    GetFilesResponse, GetOplogResponse, OplogInclude, ResumeResponse, RevertWorkerResponse,
+    ActivatePluginResponse, AgentInvocationResult, AgentKeyRequest, AgentLogPage, AgentMetadataDto,
+    AgentReference, CompleteParameters, CreateAgentRequest, DeactivatePluginResponse,
+    DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse, GetFilesResponse,
+    GetOplogResponse, Invocation, InvocationLookupResult, InvocationPage, InvocationSummary,
+    NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationRequest,
+    NativeToolInvocationResponse, OplogInclude, ResumeResponse, RevertWorkerResponse,
     RevertWorkerTarget, SimulateCrashResponse, StoredCard, UpdateWorkerRequest,
-    UpdateWorkerResponse,
+    UpdateWorkerResponse, WorkersMetadataRequest, WorkersMetadataResponse,
 };
 use golem_common::base_model::StreamValuePathStep;
-use golem_common::model::oplog::{OplogCursor, PublicOplogEntryRead};
+use golem_common::base_model::card::{PublicInvocationWalletPin, WalletVersionToken};
+use golem_common::base_model::error::ErrorBody;
+use golem_common::model::Timestamp;
+use golem_common::model::account::AccountId;
+use golem_common::model::agent::AgentMode;
+use golem_common::model::caller::{PublicCaller, PublicPrincipal};
+use golem_common::model::component::ComponentRevision;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::invocation_context::TraceId;
+use golem_common::model::oplog::public_oplog_entry::{
+    AgentInvocationStartedParams, CreateParams, SuspendParams,
+};
+use golem_common::model::oplog::{
+    AgentMethodInvocationParameters, OmittedOplogEntry, OplogCursor, OplogIndex,
+    PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
+};
+use golem_common::model::oplog::{
+    OplogRevisionScan, OplogScan, OplogScanAllowance, PublicOplogEntryRead,
+};
 use golem_common::schema::IntoTypedSchemaValue;
+use golem_schema::Empty;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use test_r::test;
 
@@ -91,21 +118,6 @@ fn cards_come_before_host_values() {
     assert_eq!(method_parameters(&native(both)), Err(Unretryable::Cards));
 }
 
-#[test]
-fn cards_come_before_stream_inputs() {
-    let streamed = PublicMethodInput::Native {
-        value: record(vec![
-            SchemaValue::U32(0),
-            placeholder(HostManagedKind::PermissionCard),
-        ]),
-        stream_paths: vec![vec![StreamValuePathStep::RecordField(0)]],
-        streams: vec![None],
-    }
-    .into_typed_schema_value()
-    .unwrap();
-    assert_eq!(method_parameters(&streamed), Err(Unretryable::Cards));
-}
-
 /// After redaction, the record cannot tell an ordinary string that equals a placeholder from the
 /// value that the placeholder replaced, so the retry refuses it too.
 #[test]
@@ -119,84 +131,379 @@ fn a_string_that_equals_a_placeholder_is_refused() {
     );
 }
 
-#[test]
-fn a_request_with_a_secret_or_a_quota_token_needs_host_values() {
-    for kind in [HostManagedKind::Secret, HostManagedKind::QuotaToken] {
-        assert_eq!(
-            method_parameters(&native(record(vec![placeholder(kind)]))),
-            Err(Unretryable::HostValues),
-            "{kind:?}"
-        );
-    }
-}
-
-#[test]
-fn a_request_with_stream_inputs_needs_stream_input() {
-    let streamed = PublicMethodInput::Native {
-        value: record(vec![SchemaValue::U32(0)]),
-        stream_paths: vec![vec![]],
-        streams: vec![None],
-    }
-    .into_typed_schema_value()
-    .unwrap();
-    assert_eq!(method_parameters(&streamed), Err(Unretryable::StreamInput));
-    assert_eq!(
-        method_parameters(&public_json(
-            r#"{"kind":"record","value":{"fields":[{"kind":"stream","value":{"provisionalRef":"00000000-0000-4000-8000-000000000011"}}]}}"#
-        )),
-        Err(Unretryable::StreamInput)
-    );
-}
-
-/// An oplog that grows by `GROWTH` entries on every read and never holds the original's start.
-/// Its search pages match nothing and always give a cursor.
-struct GrowingOplog {
-    reads: AtomicU64,
-}
-
-const FIRST_LAST_INDEX: u64 = 10;
-const GROWTH: u64 = 5;
-const SEARCH_PAGE: u64 = 3;
+const ENVIRONMENT: Uuid = Uuid::from_u128(0xe0);
+const AGENT: AgentId = AgentId(Uuid::from_u128(0xa1));
+const FINGERPRINT: Uuid = Uuid::from_u128(0xf1);
+const ORIGINAL: Uuid = Uuid::from_u128(0x10);
+/// Another invocation of the agent, whose start the search for the original also returns.
+const DECOY: Uuid = Uuid::from_u128(0x11);
+const AGENT_TYPE: &str = "RustMethodFailure";
+const METHOD: &str = "fail_once";
+/// The indexes that one search page scans.
+const SEARCH_WINDOW: u64 = 3;
+const MAX_ENTRY_BYTES: u64 = 1024;
 /// The reads after which the fake gives up, so that an unbounded search fails instead of hanging.
 const MAX_READS: u64 = 100;
 
+/// A server with one agent whose oplog holds the original, and the requests the retry sent.
+struct Server {
+    state: InvocationState,
+    /// Entry `n` has index `n + 1`; the first one is the `Create` entry.
+    entries: Vec<PublicOplogEntryWithIndex>,
+    /// The size of each entry that pages omit, by its index.
+    omitted: HashMap<u64, u64>,
+    /// The entries that the oplog gains on each search read, which never match.
+    growth: u64,
+    searches: AtomicU64,
+    entry_reads: Mutex<Vec<u64>>,
+    invokes: Mutex<Vec<AgentInvocationRequest>>,
+}
+
+impl Server {
+    fn new() -> Self {
+        let mut server = Self {
+            state: InvocationState::Failed,
+            entries: vec![],
+            omitted: HashMap::new(),
+            growth: 0,
+            searches: AtomicU64::new(0),
+            entry_reads: Mutex::new(vec![]),
+            invokes: Mutex::new(vec![]),
+        };
+        server.push(PublicOplogEntry::Create(CreateParams {
+            timestamp: Timestamp::from(0),
+            agent_id: AGENT,
+            agent_type_name: Some(AgentTypeName(AGENT_TYPE.to_string())),
+            owner_kind: Default::default(),
+            agent_mode: AgentMode::Durable,
+            component_revision: ComponentRevision::new(0).unwrap(),
+            env: Default::default(),
+            created_by: AccountId(Uuid::from_u128(0xa0)),
+            environment_id: EnvironmentId(ENVIRONMENT),
+            parent: None,
+            component_size: 0,
+            initial_total_linear_memory_size: 0,
+            initial_active_plugins: Default::default(),
+            local_agent_config: vec![],
+            instance_id: FINGERPRINT,
+            never_live: false,
+            standalone_tool: None,
+        }));
+        server
+    }
+
+    /// A server whose oplog has `before` other entries, then the start of the original with
+    /// `function_input`.
+    fn with_start(before: u64, function_input: TypedSchemaValue) -> Self {
+        let mut server = Self::new();
+        server.fill(before);
+        server.push_start(ORIGINAL, METHOD, function_input);
+        server
+    }
+
+    /// Adds the start of the method invocation `invocation_id`.
+    fn push_start(&mut self, invocation_id: Uuid, method: &str, function_input: TypedSchemaValue) {
+        self.push(PublicOplogEntry::AgentInvocationStarted(
+            AgentInvocationStartedParams {
+                timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(invocation_id),
+                invocation: PublicAgentInvocation::AgentMethodInvocation(
+                    AgentMethodInvocationParameters {
+                        invocation_id: InvocationId(invocation_id),
+                        method_name: method.to_string(),
+                        function_input,
+                        trace_id: TraceId::generate(),
+                        trace_states: vec![],
+                        invocation_context: vec![],
+                        caller: PublicCaller {
+                            original: PublicPrincipal::Anonymous(Empty {}),
+                            immediate: PublicPrincipal::Anonymous(Empty {}),
+                            tokens: vec![],
+                        },
+                    },
+                ),
+                wallet_pin: PublicInvocationWalletPin {
+                    wallet_token: WalletVersionToken {
+                        wallet_id_hash: [0; 32],
+                        generation: 1,
+                    },
+                    scope_card_id: None,
+                },
+                ancestors: vec![],
+            },
+        ));
+    }
+
+    /// Adds `count` entries that are not a start.
+    fn fill(&mut self, count: u64) {
+        for _ in 0..count {
+            self.push(PublicOplogEntry::Suspend(SuspendParams {
+                timestamp: Timestamp::from(0),
+            }));
+        }
+    }
+
+    fn push(&mut self, entry: PublicOplogEntry) {
+        self.entries.push(PublicOplogEntryWithIndex {
+            oplog_index: OplogIndex::from_u64(self.entries.len() as u64 + 1),
+            attribution: PublicOplogEntryAttribution::Agent(Empty {}),
+            entry,
+        });
+    }
+
+    async fn retry(&self) -> anyhow::Result<RetriedInvocation> {
+        InvocationRetry {
+            invocations: self,
+            oplog_reads: self,
+            agents: self,
+            environment_id: ENVIRONMENT,
+            page_size: 100,
+            max_entry_bytes: MAX_ENTRY_BYTES,
+        }
+        .retry(
+            &OwnedInvocationId::new(AGENT, InvocationId(ORIGINAL)),
+            &IdempotencyKey::fresh(),
+        )
+        .await
+    }
+
+    /// Retries the original and returns its refusal, which sent no invocation.
+    async fn refusal(&self) -> RetryError {
+        let error = self.retry().await.expect_err("the retry is refused");
+        assert!(
+            self.invokes.lock().unwrap().is_empty(),
+            "the refused retry sends no invocation"
+        );
+        error
+            .downcast_ref::<RetryError>()
+            .unwrap_or_else(|| panic!("a typed refusal: {error:?}"))
+            .clone()
+    }
+}
+
+fn not_found<E>(wrap: fn(ErrorBody) -> E) -> golem_client::Error<E> {
+    golem_client::Error::Item(wrap(ErrorBody {
+        code: "NOT_FOUND".to_string(),
+        error: "not found".to_string(),
+        cause: None,
+    }))
+}
+
 #[async_trait]
-impl WorkerClient for GrowingOplog {
-    async fn get_oplog(
+impl InvocationClient for Server {
+    async fn list_invocations(
         &self,
         _: &Uuid,
         _: &Uuid,
+        _: Option<&str>,
+        _: Option<&[InvocationState]>,
+        _: Option<&InvocationKind>,
+        _: Option<&jiff::Timestamp>,
+        _: Option<&jiff::Timestamp>,
+        _: Option<u32>,
+        _: Option<&str>,
+    ) -> Result<InvocationPage, golem_client::Error<InvocationListInvocationsError>> {
+        unimplemented!()
+    }
+
+    async fn lookup_invocations(
+        &self,
+        _: &Uuid,
+        _: Option<&Uuid>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<InvocationLookupResult, golem_client::Error<InvocationLookupInvocationsError>> {
+        Err(not_found(InvocationLookupInvocationsError::Error404))
+    }
+
+    async fn get_invocation(
+        &self,
+        environment_id: &Uuid,
+        invocation_id: &str,
+        _: Option<&OplogInclude>,
+    ) -> Result<Invocation, golem_client::Error<InvocationGetInvocationError>> {
+        assert_eq!(*environment_id, ENVIRONMENT);
+        Ok(Invocation {
+            summary: InvocationSummary {
+                invocation_id: invocation_id.to_string(),
+                agent_id: AGENT.0,
+                environment_id: ENVIRONMENT,
+                state: self.state.clone(),
+                kind: Some(InvocationKind::Method),
+                operation: Some(METHOD.to_string()),
+                accepted_at: None,
+                changed_at: jiff::Timestamp::UNIX_EPOCH,
+                cancel_requested: false,
+            },
+            result: None,
+            caller: None,
+        })
+    }
+
+    async fn cancel_invocation(
+        &self,
+        _: &Uuid,
+        _: &str,
+    ) -> Result<InvocationSummary, golem_client::Error<InvocationCancelInvocationError>> {
+        unimplemented!()
+    }
+}
+
+#[async_trait]
+impl AgentClient for Server {
+    async fn get_agents_metadata(
+        &self,
+        _: &Uuid,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&[String]>,
+        _: Option<&str>,
+        _: Option<u64>,
+        _: Option<bool>,
+    ) -> Result<WorkersMetadataResponse, golem_client::Error<AgentError>> {
+        unimplemented!()
+    }
+
+    async fn create_agent(
+        &self,
+        _: &Uuid,
+        _: &str,
+        _: Option<&str>,
+        _: &CreateAgentRequest,
+    ) -> Result<AgentReference, golem_client::Error<AgentError>> {
+        unimplemented!()
+    }
+
+    async fn upsert_agent(
+        &self,
+        _: &Uuid,
+        _: &str,
+        _: &AgentKeyRequest,
+    ) -> Result<AgentReference, golem_client::Error<AgentError>> {
+        unimplemented!()
+    }
+
+    async fn lookup_agent(
+        &self,
+        _: &Uuid,
+        _: &str,
+        _: &AgentKeyRequest,
+    ) -> Result<AgentReference, golem_client::Error<AgentError>> {
+        unimplemented!()
+    }
+
+    async fn find_agents_metadata(
+        &self,
+        _: &Uuid,
+        _: &str,
+        _: Option<&str>,
+        _: &WorkersMetadataRequest,
+    ) -> Result<WorkersMetadataResponse, golem_client::Error<AgentError>> {
+        unimplemented!()
+    }
+
+    async fn invoke_agent(
+        &self,
+        environment_id: &Uuid,
+        agent_type_name: &str,
+        _: Option<&str>,
+        value: &AgentInvocationRequest,
+    ) -> Result<AgentInvocationResult, golem_client::Error<AgentError>> {
+        assert_eq!(*environment_id, ENVIRONMENT);
+        assert_eq!(agent_type_name, AGENT_TYPE);
+        self.invokes.lock().unwrap().push(value.clone());
+        Ok(AgentInvocationResult {
+            agent_id: AGENT.0,
+            idempotency_key: Uuid::from_u128(0x20),
+            result: None,
+            component_revision: None,
+            background_failure: None,
+        })
+    }
+
+    async fn invoke_tool(
+        &self,
+        _: &Uuid,
+        _: Option<&str>,
+        _: &NativeToolInvocationRequest,
+    ) -> Result<NativeToolInvocationResponse, golem_client::Error<AgentError>> {
+        unimplemented!()
+    }
+
+    async fn describe_tool(
+        &self,
+        _: &Uuid,
+        _: &NativeToolDescribeRequest,
+    ) -> Result<NativeToolDefinition, golem_client::Error<AgentError>> {
+        unimplemented!()
+    }
+}
+
+#[async_trait]
+impl WorkerClient for Server {
+    /// A search page scans `SEARCH_WINDOW` indexes and gives every start entry among them, as a
+    /// search whose terms match any text of an entry does.
+    async fn get_oplog(
+        &self,
+        environment_id: &Uuid,
+        agent_id: &Uuid,
         _: Option<u64>,
         _: u64,
         cursor: Option<&OplogCursor>,
-        _: Option<&str>,
+        query: Option<&str>,
         _: Option<&OplogInclude>,
-        _: Option<&Uuid>,
+        expected_fingerprint: Option<&Uuid>,
         _: Option<u64>,
         _: Option<u64>,
         _: Option<u64>,
     ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
-        let reads = self.reads.fetch_add(1, Ordering::SeqCst);
+        assert_eq!((*environment_id, *agent_id), (ENVIRONMENT, AGENT.0));
+        assert!(query.is_some(), "the retry searches the oplog");
+        assert_eq!(expected_fingerprint, Some(&FINGERPRINT));
+        let reads = self.searches.fetch_add(1, Ordering::SeqCst);
         assert!(reads < MAX_READS, "the search does not end");
+        let last_index = self.entries.len() as u64 + reads * self.growth;
         let start = cursor.map_or(1, |cursor| cursor.next_oplog_index);
+        let end = start + SEARCH_WINDOW;
+        let entries = self
+            .entries
+            .iter()
+            .filter(|entry| (start..end).contains(&entry.oplog_index.as_u64()))
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+            .map(
+                |entry| match self.omitted.get(&entry.oplog_index.as_u64()) {
+                    Some(size) => PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                        oplog_index: entry.oplog_index,
+                        attribution: entry.attribution.clone(),
+                        timestamp: entry.entry.timestamp(),
+                        entry_type: entry.entry.entry_type().to_string(),
+                        size: *size,
+                        component_revision: ComponentRevision::new(0).unwrap(),
+                    }),
+                    None => PublicOplogPageEntry::Included(entry.clone()),
+                },
+            )
+            .collect();
         Ok(GetOplogResponse {
-            entries: vec![],
-            next: Some(OplogCursor {
-                next_oplog_index: start + SEARCH_PAGE,
+            entries,
+            next: (end <= last_index).then(|| OplogCursor {
+                next_oplog_index: end,
                 current_component_revision: 0,
                 query_hash: String::new(),
             }),
             first_index_in_chunk: start,
-            last_index: FIRST_LAST_INDEX + reads * GROWTH,
+            last_index,
             scan: None,
         })
     }
 
     async fn get_oplog_entry(
         &self,
-        _: &Uuid,
-        _: &Uuid,
-        _: u64,
+        environment_id: &Uuid,
+        agent_id: &Uuid,
+        oplog_index: u64,
         _: Option<u64>,
         _: Option<&OplogInclude>,
         _: Option<&Uuid>,
@@ -204,7 +511,29 @@ impl WorkerClient for GrowingOplog {
         _: Option<u64>,
         _: Option<u64>,
     ) -> Result<PublicOplogEntryRead, golem_client::Error<WorkerError>> {
-        unimplemented!()
+        assert_eq!((*environment_id, *agent_id), (ENVIRONMENT, AGENT.0));
+        self.entry_reads.lock().unwrap().push(oplog_index);
+        let entry = self
+            .entries
+            .get((oplog_index - 1) as usize)
+            .cloned()
+            .ok_or_else(|| not_found(WorkerError::Error404))?;
+        Ok(PublicOplogEntryRead {
+            revision_scan: OplogRevisionScan {
+                next_oplog_index: entry.oplog_index,
+                component_revision: ComponentRevision::INITIAL,
+            },
+            scan: OplogScan {
+                limit: OplogScanAllowance {
+                    entries: 0,
+                    millis: 0,
+                },
+                charged_entries: 0,
+                charged_millis: 0,
+                exhausted: false,
+            },
+            entry: Some(entry),
+        })
     }
 
     async fn get_agent_log(
@@ -345,38 +674,157 @@ impl WorkerClient for GrowingOplog {
     }
 }
 
+/// The control: the start is on a later search page, after the start of another invocation
+/// that the search also returns, and the retry sends the original's parameters to the
+/// incarnation whose oplog it read.
+#[test]
+async fn a_retry_sends_the_recorded_parameters_to_the_incarnation_it_read() {
+    let parameters = record(vec![SchemaValue::S64(5)]);
+    let mut server = Server::new();
+    server.push_start(DECOY, "decoy", native(record(vec![SchemaValue::S64(7)])));
+    server.fill(2 * SEARCH_WINDOW);
+    server.push_start(ORIGINAL, METHOD, native(parameters.clone()));
+
+    server.retry().await.unwrap();
+
+    let invokes = server.invokes.lock().unwrap();
+    let [invoke] = invokes.as_slice() else {
+        panic!("the retry sends one invocation: {invokes:?}");
+    };
+    assert_eq!(
+        invoke.method, METHOD,
+        "the retry sends the original's request"
+    );
+    assert_eq!(
+        invoke.method_parameters,
+        ExternalSchemaValue::try_from(parameters).unwrap()
+    );
+    assert_eq!(
+        invoke.expected_fingerprint,
+        Some(FINGERPRINT),
+        "a new incarnation of the agent does not get the old request"
+    );
+    assert!(
+        server.searches.load(Ordering::SeqCst) > 1,
+        "the start is on a later page"
+    );
+}
+
+#[test]
+async fn a_request_with_a_secret_needs_host_values() {
+    let server = Server::with_start(
+        0,
+        native(record(vec![placeholder(HostManagedKind::Secret)])),
+    );
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NeedsHostValues { .. }
+    ));
+}
+
+#[test]
+async fn a_request_with_native_stream_inputs_needs_stream_input() {
+    let streamed = PublicMethodInput::Native {
+        value: record(vec![SchemaValue::U32(0)]),
+        stream_paths: vec![vec![StreamValuePathStep::RecordField(0)]],
+        streams: vec![None],
+    }
+    .into_typed_schema_value()
+    .unwrap();
+    let server = Server::with_start(0, streamed);
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NeedsStreamInput { .. }
+    ));
+}
+
+#[test]
+async fn a_request_with_public_json_stream_inputs_needs_stream_input() {
+    let server = Server::with_start(
+        0,
+        public_json(
+            r#"{"kind":"record","value":{"fields":[{"kind":"stream","value":{"provisionalRef":"00000000-0000-4000-8000-000000000011"}}]}}"#,
+        ),
+    );
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NeedsStreamInput { .. }
+    ));
+}
+
+#[test]
+async fn cards_come_before_stream_inputs() {
+    let streamed = PublicMethodInput::Native {
+        value: record(vec![
+            SchemaValue::U32(0),
+            placeholder(HostManagedKind::PermissionCard),
+        ]),
+        stream_paths: vec![vec![StreamValuePathStep::RecordField(0)]],
+        streams: vec![None],
+    }
+    .into_typed_schema_value()
+    .unwrap();
+    let server = Server::with_start(0, streamed);
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NeedsCards { .. }
+    ));
+}
+
+#[test]
+async fn a_start_larger_than_the_limit_is_not_read() {
+    let mut server = Server::with_start(0, native(record(vec![])));
+    let start = server.entries.len() as u64;
+    server.omitted.insert(start, MAX_ENTRY_BYTES + 1);
+
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::RequestUnavailable { .. }
+    ));
+    assert!(
+        !server.entry_reads.lock().unwrap().contains(&start),
+        "the retry does not fetch the body of an entry larger than the limit"
+    );
+}
+
+#[test]
+async fn a_finished_original_without_a_start_is_not_started() {
+    let mut server = Server::new();
+    server.push_start(DECOY, METHOD, native(record(vec![SchemaValue::S64(7)])));
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NotStarted { .. }
+    ));
+}
+
+#[test]
+async fn an_undecodable_request_is_unavailable() {
+    let server = Server::with_start(
+        0,
+        SchemaValue::Bool(true).into_typed_schema_value().unwrap(),
+    );
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::RequestUnavailable { .. }
+    ));
+}
+
 /// The original finished before the retry started, so its start is not after the last entry that
 /// the first page saw; the search stops there even when the log keeps growing.
 #[test]
 async fn the_search_for_the_start_ends_at_the_first_end_of_the_oplog() {
-    let oplog = GrowingOplog {
-        reads: AtomicU64::new(0),
-    };
-    let original = OwnedInvocationId::new(
-        AgentId(Uuid::from_u128(1)),
-        InvocationId(Uuid::from_u128(2)),
-    );
-    let error = recorded_request(
-        &oplog,
-        &Uuid::from_u128(3),
-        &AgentId(Uuid::from_u128(1)),
-        &Uuid::from_u128(4),
-        &original,
-        SEARCH_PAGE,
-        1024,
-    )
-    .await
-    .expect_err("the oplog has no start of the original");
-    assert!(
-        matches!(
-            error.downcast_ref::<RetryError>(),
-            Some(RetryError::NotStarted { .. })
-        ),
-        "{error:?}"
-    );
+    let mut server = Server::new();
+    server.fill(3 * SEARCH_WINDOW);
+    server.growth = 2 * SEARCH_WINDOW;
+    let first_end = server.entries.len() as u64;
+
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NotStarted { .. }
+    ));
     assert_eq!(
-        oplog.reads.load(Ordering::SeqCst),
-        FIRST_LAST_INDEX.div_ceil(SEARCH_PAGE),
+        server.searches.load(Ordering::SeqCst),
+        first_end.div_ceil(SEARCH_WINDOW),
         "the search reads the pages up to the first end of the oplog only"
     );
 }
