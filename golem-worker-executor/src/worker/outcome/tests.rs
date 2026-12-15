@@ -2298,3 +2298,82 @@ async fn prepared_streaming_tool_retries_must_match_the_accepted_overlay() {
     assert_eq!(resident.oplog.current_oplog_index().await, tail);
     resident.stop().await;
 }
+#[test]
+#[test_r::timeout("60s")]
+async fn a_retry_marker_cached_after_the_status_was_read_stays_pending() {
+    use crate::model::LookupResult;
+    use golem_common::model::oplog::{AgentError, OplogErrorKind};
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let key = InvocationId(uuid::Uuid::from_u128(0x1628_0404));
+
+    let read_before_start = worker.try_get_repaired_status().await.unwrap();
+
+    let started = match crate::services::oplog::retention::test_oplog::invocation_started() {
+        OplogEntry::AgentInvocationStarted {
+            timestamp,
+            operation,
+            payload,
+            trace_id,
+            trace_states,
+            invocation_context,
+            wallet_pin,
+            ..
+        } => OplogEntry::AgentInvocationStarted {
+            timestamp,
+            invocation_id: key,
+            operation,
+            payload,
+            trace_id,
+            trace_states,
+            invocation_context,
+            wallet_pin,
+        },
+        other => panic!("expected an invocation start, got {other:?}"),
+    };
+    let start = resident.oplog.add(started).await.unwrap();
+    resident
+        .oplog
+        .add(OplogEntry::error(
+            None,
+            OplogErrorKind::Invocation,
+            Some(key),
+            AgentError::TransientError("in-function retry".to_string()),
+            start,
+            None,
+            Some(Timestamp::now_utc()),
+            Some(start),
+        ))
+        .await
+        .unwrap();
+    worker
+        .commit_oplog_and_update_state(crate::services::oplog::CommitLevel::Always)
+        .await
+        .unwrap();
+
+    // The concurrent lookup: it reads the folded marker as pending and does not cache it.
+    assert_eq!(
+        worker.try_lookup_invocation_result(&key).await.unwrap(),
+        LookupResult::Pending
+    );
+    assert!(
+        !worker
+            .hydrated_invocation_results
+            .read()
+            .await
+            .contains_key(&key),
+        "a retry marker must not be cached"
+    );
+    // The waiter's lookup, with the status it read before the start. The status has no pending
+    // entry in this fixture, so the answer is `New`; it must never be the marker as a failure.
+    let waiter = worker
+        .lookup_invocation_result_in(read_before_start, &key)
+        .await
+        .unwrap();
+    assert!(
+        !matches!(waiter, LookupResult::Complete(Err(_))),
+        "a stale status read the retry marker as the result: {waiter:?}"
+    );
+    resident.stop().await;
+}
