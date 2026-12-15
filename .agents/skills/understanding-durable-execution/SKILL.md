@@ -5238,23 +5238,25 @@ the guest-requested reason. It becomes `AgentError::DeterministicTrap` and is ne
 This rule does not change the retry-policy handling of generic `AgentError::Unknown` errors.
 Do not predicate retry policies on `is-idempotent`; the host no longer supplies that property.
 
-A failed durable call has two recovery paths (`durable_host/durability.rs`):
+A failed durable call has two retry paths (`durable_host/durability/retry/mod.rs`):
 
 - **In-function retry** re-runs the effect inside the same host call under the same `Start`.
-  `InFunctionRetryState::decide_retry_with_properties` allows it only when the function type is
-  `is_eligible_for_internal_retry` (`ReadLocal`/`ReadRemote`/`WriteLocal`/`WriteRemote`), the resolved
-  `NamedRetryPolicy` still permits an attempt, and the delay is ≤ `max_in_function_retry_delay`
-  or the call waits durably (an accessor call with a runtime activity on a durable agent outside
-  snapshotting mode, which waits on a runtime timer that the suspension coordinator treats as
-  passive). Each attempt appends and commits an
+  A transient failure can enter this loop for any of `ReadLocal`, `ReadRemote`, `WriteLocal`,
+  or `WriteRemote` unless the protocol excludes it. The resolved `NamedRetryPolicy` must permit
+  another attempt. The delay must fit `max_in_function_retry_delay` or, for a call that waits
+  durably, `MAX_DURABLE_RETRY_WAIT`. Each attempt appends and commits an
   `OplogEntry::Error { retry_from, retry_at, retrying_start_index, .. }` hint; repair of a
   `Start` left incomplete during the wait first waits the rest of the backoff until the
   `retry_at` that names it, which its `End` or `Cancelled` ends.
   RDBMS transaction statements bypass this loop: transaction membership and statement retry
   refusal belong to the RDBMS protocol, independently of incomplete-repair authorization.
-- **Trap-based retry** is the fallback (`FallBackToTrap`/`Exhausted` →
-  `try_trigger_host_trap_retry`): the invocation traps, `on_invocation_failure` produces a
-  `RetryDecision`, and the whole worker is reconstructed and replayed to `retry_from`.
+- **Trap-based retry** is the fallback when the controller returns `FallBackToTrap`. If the
+  invocation traps, `on_invocation_failure` decides whether to reconstruct the worker and replay
+  to `retry_from`. On `Exhausted`, the inline loop returns the failure for persistence.
+
+**Incomplete-call repair** is a separate decision during replay. `can_reexecute_on_incomplete_replay`
+allows a top-level call to repair its own `Start`. A child needs authorization from its protocol
+owner, which decides whether to repeat the effect or record typed resource loss.
 
 For a selected policy containing a `TimeBox`, the persisted retry state also carries the
 sequence's first-decision timestamp and a monotonic elapsed high-water mark. Policy evaluation
@@ -5262,15 +5264,14 @@ uses `max(previous_elapsed, now - started_at)`, so restart/replay and a backward
 cannot reset the elapsed budget. The first decision sees zero elapsed, and the canonical
 `elapsed >= limit` boundary gives up. Policies without a `TimeBox` retain their existing state.
 
-In-function retry is the large optimisation over trap-based reconstruction; a new or changed
-durable function must pick its `DurableFunctionType` with that eligibility in mind. Decision
-table and tests: `reference/retries.md`.
+See `reference/retries.md` for the retry rules and tests.
 
 ## Review checklist for executor changes
 
 1. Does every new nondeterministic host interaction go through `begin_durable_function` and a
-   `DurableCallSession`, with a `DurableFunctionType` chosen for both its incomplete-replay
-   re-execution and its in-function retry eligibility (the same predicate)?
+   `DurableCallSession`? Check two decisions independently:
+   - On a transient failure, do the protocol, retry policy and delay permit inline retry?
+   - On replay of an incomplete `Start`, is the call top-level or did its protocol owner authorize child repair?
 2. Does the replay path claim by identity and fail on missing `Start` rather than skipping?
 3. Is guest observation recorded (`CompletionDelivered`/`Discarded`) as the tail op of the host
    function, and is the replay boundary preserved?
