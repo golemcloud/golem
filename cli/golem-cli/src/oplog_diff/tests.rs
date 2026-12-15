@@ -2386,6 +2386,38 @@ async fn a_request_body_whose_named_frames_do_not_hold_its_last_bytes_is_not_com
     }
 }
 
+/// A body holds 16 frames that wait for the bytes before them, also in a cursor between pages,
+/// and is compared when the bytes come: at every page size.
+#[test]
+async fn a_request_body_with_16_waiting_frames_is_compared_across_pages() {
+    let send = "http::client::send";
+    let end = || SerializableP3HttpRequestBodyFrame::End;
+    let block = "x".repeat(64);
+    let run = |first: &str| {
+        let mut run = vec![start(1, send, "POST", None)];
+        for frame in 1..=16 {
+            run.push(body_frame(frame + 1, 1, data(frame * 64, &block)));
+        }
+        run.extend([
+            body_frame(18, 1, data(0, first)),
+            body_frame(19, 1, end()),
+            send_end(20, 1, true),
+        ]);
+        run
+    };
+    let (a, b) = (run(&"y".repeat(64)), run(&"z".repeat(64)));
+
+    let (_, common, pairs) = paged_aligned(DiffAlignment::Call, &a, &b).await;
+
+    assert_eq!((common, pairs.len()), (0, 1), "the first blocks differ");
+    let body = serde_json::to_value(pairs[0].a.as_ref().unwrap()).unwrap()["requestBody"].clone();
+    assert_eq!(
+        (&body["compared"], &body["length"]),
+        (&true.into(), &1088.into()),
+        "{body}"
+    );
+}
+
 /// SHA-256 hashes at most `u64::MAX / 8` bytes. A cursor whose body is longer is refused, and a
 /// body that a frame makes longer is not compared, so the output never computes its length in
 /// bits.

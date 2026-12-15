@@ -3857,6 +3857,41 @@ mod test {
         }
     }
 
+    /// A valid cursor goes through `--cursor` of both diff commands with all its state.
+    #[test]
+    fn a_diff_cursor_that_is_valid_is_parsed_with_its_state() {
+        use crate::command::invocation::InvocationSubcommand;
+        use crate::oplog_diff::DiffCursor;
+        use std::str::FromStr;
+        let given = "entry.5.4.f8.n.20.r.n.n.2:1,6:4.n";
+        let expected = DiffCursor::from_str(given).unwrap();
+
+        let AgentSubcommand::Diff { cursor, .. } =
+            agent_subcommand(["diff", "a", "b", "--cursor", given])
+        else {
+            panic!("expected agent diff");
+        };
+        assert_eq!(cursor.as_deref(), Some(&expected));
+
+        let command = GolemCliCommand::try_parse_from([
+            "golem",
+            "invocation",
+            "diff",
+            "a",
+            "b",
+            "--cursor",
+            given,
+        ])
+        .unwrap_or_else(|error| panic!("{error}"));
+        let GolemCliSubcommand::Invocation {
+            subcommand: InvocationSubcommand::Diff { cursor, .. },
+        } = command.subcommand
+        else {
+            panic!("expected invocation diff");
+        };
+        assert_eq!(cursor.as_deref(), Some(&expected));
+    }
+
     #[test]
     fn agent_stream_ping_interval_rejects_zero_duration() {
         // A syntactically valid ISO-8601 zero would panic `tokio::time::interval`; it must
