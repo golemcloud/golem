@@ -701,6 +701,39 @@ async fn a_tools_task_after_the_result_calls_out_with_the_tool_calls_caller(
     Ok(())
 }
 
+/// A tool call's caller belongs to the tool's entity invocation until the tool's Store removes the
+/// invocation. The body returned, and the Store prepares its parent end: it still holds the caller
+/// of the call, the user as the original caller and the calling agent as the immediate caller.
+/// Once the Store removed the invocation, it holds no caller.
+#[test]
+#[timeout("3m")]
+async fn a_tools_caller_leaves_with_its_entity_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let user = callers::account(AccountId::new());
+    let a = harness.agent("scope-removal-a");
+    let mut removals = harness.executor.probe_entity_scope_removal(&a.agent_id);
+
+    harness.run_mode("scope-removal-a", &user, "caller").await?;
+
+    let removal = tokio::time::timeout(SETTLE_TIMEOUT, removals.recv())
+        .await?
+        .expect("the tool's Store removes its entity invocation");
+    let a_principal = harness.agent_principal(&a).await?;
+    assert_eq!(
+        removal.caller_before,
+        Some(with_immediate(&user, a_principal))
+    );
+    assert_eq!(removal.caller_after, None);
+    Ok(())
+}
+
 /// Agent A runs `bash`, and `bash` runs tool T: T sees A as the immediate caller, never the
 /// shell.
 #[test]

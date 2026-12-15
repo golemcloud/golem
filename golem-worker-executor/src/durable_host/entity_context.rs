@@ -237,6 +237,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         .map_err(outgoing_caller::MissingCaller::into_host_error)
     }
 
+    /// The caller that this Store holds for the invocation that its loop runs, as the executor
+    /// installed it. Tests read it at the Store's cleanup boundary.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn installed_invocation_caller(&self) -> Option<Caller> {
+        let invocations = &self.state.invocations;
+        invocations.get(Some(invocations.loop_key())).caller.clone()
+    }
+
     /// This agent as a principal.
     pub(crate) fn self_principal(&self) -> Principal {
         self.public_state
