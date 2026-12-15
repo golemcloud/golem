@@ -559,6 +559,7 @@ fn a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used() {
         })
     };
     let creator = InvocationId(Uuid::from_u128(11));
+    let orphan = InvocationId(Uuid::from_u128(12));
     let mut entries: BTreeMap<_, _> = [
         OplogEntry::webhook_created(0, WebhookKind::OneShot, options(), None),
         OplogEntry::promise_created(
@@ -568,6 +569,7 @@ fn a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used() {
             None,
         ),
         OplogEntry::webhook_created(2, WebhookKind::Multishot, options(), None),
+        webhook_delivery_entry(orphan, 2, b"late"),
         OplogEntry::promise_completed(1, OplogPayload::Inline(Box::new(promise_value(17)))),
         OplogEntry::webhook_gate(0, false),
         OplogEntry::webhook_closed(0),
@@ -577,11 +579,11 @@ fn a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used() {
     .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
     .collect();
     entries.insert(
-        OplogIndex::from_u64(7),
+        OplogIndex::from_u64(8),
         OplogEntry::revert(
             OplogRegion {
                 start: OplogIndex::from_u64(3),
-                end: OplogIndex::from_u64(6),
+                end: OplogIndex::from_u64(7),
             },
             ComponentRevision::INITIAL,
             Box::new(golem_common::model::caller::Caller::anonymous()),
@@ -619,6 +621,89 @@ fn a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used() {
         status.next_webhook_or_promise_number,
         Some(3),
         "the number of the reverted webhook is not given again"
+    );
+    assert_eq!(
+        status.webhook_deliveries[&orphan].webhook_number, 2,
+        "a delivery outlives the revert of its webhook, as a pending invocation does; the \
+         execution of deliveries removes it"
+    );
+    assert!(
+        status
+            .pending_invocations
+            .iter()
+            .any(|pending| pending.has_idempotency_key(&orphan))
+    );
+}
+
+#[test]
+fn a_reverted_start_drops_a_delivery_and_a_reverted_finish_keeps_it() {
+    use golem_common::base_model::webhook::{WebhookKind, WebhookOptions};
+
+    let never_runs = InvocationId(Uuid::from_u128(21));
+    let runs_again = InvocationId(Uuid::from_u128(22));
+    let mut entries: BTreeMap<_, _> = [
+        OplogEntry::webhook_created(
+            0,
+            WebhookKind::Multishot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".into()],
+                max_body_bytes: 1024,
+                buffered_count: 8,
+            }),
+            None,
+        ),
+        webhook_delivery_entry(never_runs, 0, b"abc"),
+        webhook_delivery_entry(runs_again, 0, b"de"),
+        started_invocation(&runs_again),
+        finished_invocation(&runs_again),
+        started_invocation(&never_runs),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    entries.insert(
+        OplogIndex::from_u64(7),
+        OplogEntry::revert(
+            OplogRegion {
+                start: OplogIndex::from_u64(5),
+                end: OplogIndex::from_u64(6),
+            },
+            ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ),
+    );
+
+    let status = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries,
+        &RetryConfig::default(),
+    )
+    .unwrap();
+
+    assert!(
+        status.pending_invocations.is_empty() && !status.is_executing(&never_runs),
+        "the delivery whose start was reverted never runs"
+    );
+    assert!(
+        !status.webhook_deliveries.contains_key(&never_runs),
+        "so it leaves its webhook"
+    );
+    assert!(
+        status.is_executing(&runs_again),
+        "the delivery whose finish was reverted runs again"
+    );
+    assert!(
+        status.webhook_deliveries.contains_key(&runs_again),
+        "so it still counts"
+    );
+    let webhook = &status.webhooks[&0];
+    assert_eq!(webhook.pending_count, 1);
+    assert_eq!(
+        webhook.pending_bytes,
+        ("POST".len() + b"de".len()) as u64,
+        "only the request that runs again counts"
     );
 }
 

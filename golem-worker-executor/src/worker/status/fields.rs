@@ -1258,8 +1258,10 @@ pub(super) fn calculate_plugin_status(
 ///
 /// A revert undoes the creation, the closing, the gate and the promise send that the reverted
 /// region holds, but the number of a reverted webhook or promise stays used: a number that the
-/// owner handed out must never name a second webhook or promise. A webhook delivery is a pending
-/// invocation and outlives a revert as pending invocations do.
+/// owner handed out must never name a second webhook or promise. A webhook delivery follows its
+/// pending invocation across a revert: a delivery accepted in the reverted region stays queued, a
+/// delivery whose start the revert drops never runs and leaves its webhook, and a delivery whose
+/// finish the revert drops runs again and still counts.
 ///
 /// A delivery's request counts against its webhook until the delivery finishes, which buffers
 /// the request, or until a `CancelPendingInvocation` removes it. A failed delivery runs again,
@@ -1297,6 +1299,14 @@ impl WebhookAndPromiseFields {
                     OplogEntry::WebhookClosed { .. }
                     | OplogEntry::WebhookGate { .. }
                     | OplogEntry::PromiseCompleted { .. } => continue,
+                    // The delivery runs again from its retained start, so it still counts.
+                    OplogEntry::AgentInvocationFinished { .. } => continue,
+                    // The start took the delivery out of the pending invocations, and the
+                    // revert drops the start, so the delivery never runs.
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                        self.dequeue(invocation_id, None);
+                        continue;
+                    }
                     _ => {}
                 }
             }
