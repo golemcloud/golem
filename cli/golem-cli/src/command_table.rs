@@ -115,9 +115,6 @@ pub enum Selector {
     /// that the server has not acknowledged: the CLI sends that start again
     /// (`InvocationStart`), not a resume of an accepted invocation.
     SavedStart(&'static str),
-    /// The record of the invocation with the argument's ID holds a command of a tool hosted
-    /// by an agent: a retry starts that command again (a hosted exec), not a method.
-    RecordsHostedTool(&'static str),
 }
 
 impl Selector {
@@ -127,8 +124,7 @@ impl Selector {
             Selector::Given(arg)
             | Selector::Value(arg, _)
             | Selector::ToolHelp(arg)
-            | Selector::SavedStart(arg)
-            | Selector::RecordsHostedTool(arg) => arg,
+            | Selector::SavedStart(arg) => arg,
         }
     }
 }
@@ -808,28 +804,16 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     // A retry reads the original's record and invokes its method again, on the agent that owns
     // it. The CLI reads the recorded request from the agent's oplog, a request of its own that
-    // needs `oplog : read`. When the record holds a command of a tool hosted by the agent, the
-    // retry starts that command again, a hosted exec; no catalog operation retries a hosted tool,
-    // so the read of the original is a request of its own there too. The CLI refuses the retry
-    // of a tool that can read static `File` config, which needs the pending operation.
+    // needs `oplog : read`. The CLI refuses the retry of a tool invocation hosted by an agent
+    // before it sends anything, so the row has no mode for it.
     CommandRow {
         path: &["invocation", "retry"],
-        modes: &[
-            mode(
-                "method",
-                &[],
-                InvocationGrant,
-                C::RetryAgentInvocation,
-                &[Invocation(InvocationSelector::Id), Agent],
-            ),
-            tool_start(mode(
-                "hosted-tool",
-                &[Selector::RecordsHostedTool("invocation_id")],
-                Exec,
-                C::HostedExec,
-                AGENT_AND_TOOL,
-            )),
-        ],
+        modes: &[only(
+            "method",
+            InvocationGrant,
+            C::RetryAgentInvocation,
+            &[Invocation(InvocationSelector::Id), Agent],
+        )],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
