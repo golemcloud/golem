@@ -951,12 +951,14 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
         ..
     } = cursor;
     let (a_consumed, b_consumed) = (aligned.min(a.items.len()), aligned.min(b.items.len()));
-    // A call that is still open when the diff aligns it has no `End` in the oplog, so the oplog
-    // does not show its request body complete.
-    for (page, consumed) in [(&mut a, a_consumed), (&mut b, b_consumed)] {
-        for item in page.items[..consumed].iter_mut().filter(|item| open(item)) {
-            if let Some(body) = &mut item.request_body {
-                body.finish(None);
+    // Aligned by call, a send that is still open when the diff aligns it has no `End` in the
+    // oplog, so the oplog does not show its request body complete, also before its first frame.
+    if alignment == DiffAlignment::Call {
+        for (page, consumed) in [(&mut a, a_consumed), (&mut b, b_consumed)] {
+            for item in page.items[..consumed].iter_mut().filter(|item| open(item)) {
+                if item.function.as_deref() == Some(SEND) {
+                    item.request_body.get_or_insert_default().finish(None);
+                }
             }
         }
     }

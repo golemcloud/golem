@@ -164,6 +164,17 @@ fn call(
     }
 }
 
+/// The item of a send at `index` with `request` that is still open where the diff aligns it:
+/// its request body is not compared.
+fn open_send(index: u64, request: &str) -> DiffEntry {
+    let mut body = RequestBody::default();
+    body.finish(None);
+    DiffEntry {
+        request_body: Some(body),
+        ..call(index, None, "Start", "http::client::send", request, None)
+    }
+}
+
 fn entry(
     index: u64,
     kind: &str,
@@ -662,7 +673,7 @@ async fn a_call_whose_end_is_on_a_later_page_has_its_result() {
         pairs[0],
         DiffPair {
             position: 1,
-            a: Some(call(1, None, "Start", send, "r", None)),
+            a: Some(open_send(1, "r")),
             b: Some(call(1, Some(4), "End", send, "r", Some("b"))),
         }
     );
@@ -2236,6 +2247,28 @@ async fn a_request_body_recorded_again_after_a_restart_crosses_diff_pages() {
     );
 }
 
+/// A send that is still open where the diff aligns it has no `End`, so the oplog does not show
+/// its request body complete, also before its first frame. The page names its position.
+#[test]
+async fn an_open_send_without_frames_is_not_compared() {
+    let send = "http::client::send";
+    let open = vec![start(1, send, "POST", None)];
+
+    assert_eq!(
+        not_compared_at_every_size(DiffAlignment::Call, &open, &open).await,
+        vec![NotCompared {
+            position: 1,
+            a: at(1),
+            b: at(1),
+        }]
+    );
+    // Aligned by entry, the frames are items of their own, and the `Start` holds no body.
+    assert_eq!(
+        not_compared_at_every_size(DiffAlignment::Entry, &open, &open).await,
+        vec![]
+    );
+}
+
 /// SHA-256 hashes at most `u64::MAX / 8` bytes. A cursor whose body is longer is refused, and a
 /// body that a frame makes longer is not compared, so the output never computes its length in
 /// bits.
@@ -2712,7 +2745,7 @@ async fn an_operand_whose_look_ahead_reached_the_end_stays_ended() {
         assert_eq!(
             pairs.iter().map(|pair| pair.a.clone()).collect::<Vec<_>>(),
             vec![
-                Some(call(1, None, "Start", send, "r", None)),
+                Some(open_send(1, "r")),
                 Some(project(at(2), &item(0xa, "old"))),
                 None,
             ]
