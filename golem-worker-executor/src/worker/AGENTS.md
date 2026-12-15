@@ -23,7 +23,13 @@ rewinding a cursor.
   before it answers. Only after the commit is a running owner signalled or the start of a sleeping
   one requested, without awaiting it. The first send to a promise wins. Unlike other admission, it
   does not refuse a failed owner: the send is kept, the owner is not started for it and stays
-  failed.
+  failed. Recovery after a shard assignment does not start a failed or exited owner for a
+  delivery alone (`AgentStatusRecord::has_pending_work_to_recover`).
+- A webhook delivery is deduplicated like keyed admission. Before the upload,
+  `try_lookup_invocation_result` reads every result of the owner: a known invocation ID with the
+  same request is `AlreadyAccepted`, and another request is an `IdempotencyConflict`. The append
+  job asks for a new lookup when the result generations changed, or another send stored the
+  delivery, after it (`append_delivery_if_version`).
 - Dedupe by invocation ID before appending (`lookup_invocation_result` ≠ `LookupResult::New`
   returns the existing invocation). Same invocation ID = same invocation, never new work. The
   same raw idempotency key from another caller scope or for another operation is a different

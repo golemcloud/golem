@@ -2555,11 +2555,11 @@ fn shard_assignment_recovery_skips_suspended_workers_without_pending_work() {
     assert!(!should_restart_after_shard_assignment_change(&status));
 }
 
-/// A failed owner with one due pending invocation `key`, which is a webhook delivery when
+/// An owner in `status` with one due pending invocation `key`, which is a webhook delivery when
 /// `delivery` is set.
-fn failed_owner_with_pending(key: InvocationId, delivery: bool) -> AgentStatusRecord {
+fn owner_with_pending(status: AgentStatus, key: InvocationId, delivery: bool) -> AgentStatusRecord {
     let mut status = AgentStatusRecord {
-        status: AgentStatus::Failed,
+        status,
         ..AgentStatusRecord::default()
     };
     status.pending_invocations.push(PendingInvocationRef {
@@ -2583,20 +2583,30 @@ fn failed_owner_with_pending(key: InvocationId, delivery: bool) -> AgentStatusRe
 }
 
 #[test]
-fn shard_assignment_recovery_does_not_start_a_failed_owner_for_a_webhook_delivery() {
-    let status = failed_owner_with_pending(InvocationId(uuid::Uuid::from_u128(1)), true);
+fn shard_assignment_recovery_does_not_start_a_failed_or_exited_owner_for_a_webhook_delivery() {
+    for owner_status in [AgentStatus::Failed, AgentStatus::Exited] {
+        let status = owner_with_pending(owner_status, InvocationId(uuid::Uuid::from_u128(1)), true);
 
-    assert!(!should_restart_after_shard_assignment_change(&status));
-    assert!(
-        !crate::services::worker::DefaultWorkerService::should_track_for_assignment_recovery(
-            &status
-        )
-    );
+        assert!(
+            !should_restart_after_shard_assignment_change(&status),
+            "{owner_status:?}"
+        );
+        assert!(
+            !crate::services::worker::DefaultWorkerService::should_track_for_assignment_recovery(
+                &status
+            ),
+            "{owner_status:?}"
+        );
+    }
 }
 
 #[test]
 fn shard_assignment_recovery_restarts_a_failed_owner_with_a_pending_method() {
-    let status = failed_owner_with_pending(InvocationId(uuid::Uuid::from_u128(1)), false);
+    let status = owner_with_pending(
+        AgentStatus::Failed,
+        InvocationId(uuid::Uuid::from_u128(1)),
+        false,
+    );
 
     assert!(should_restart_after_shard_assignment_change(&status));
     assert!(

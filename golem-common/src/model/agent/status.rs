@@ -1756,8 +1756,8 @@ impl AgentStatusRecord {
     }
 
     /// Whether the agent has pending work that a recovery after a shard assignment starts it
-    /// for. A failed or exited agent is not started for a webhook delivery that it keeps: the
-    /// delivery waits until the agent is resumed.
+    /// for. A failed or exited agent is not started for a webhook delivery that it keeps. The
+    /// delivery stays pending until the agent can run again, for example after a revert.
     pub fn has_pending_work_to_recover(&self, now: Timestamp) -> bool {
         if !matches!(self.status, AgentStatus::Failed | AgentStatus::Exited) {
             return self.has_pending_work(now);
