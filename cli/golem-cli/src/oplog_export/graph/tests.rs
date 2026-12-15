@@ -144,6 +144,9 @@ struct FakeAgent {
     /// From this read of the agent on, the agent has this instance.
     recreated: Option<(usize, Uuid)>,
     appended: Option<Appended>,
+    /// Pages without a query do not list the entries from this index on, as a page read that
+    /// lags behind a search.
+    unlisted: Option<u64>,
     reads: usize,
 }
 
@@ -180,6 +183,7 @@ impl Graph {
                 fail_once: None,
                 recreated: None,
                 appended: None,
+                unlisted: None,
                 reads: 0,
             },
         );
@@ -264,9 +268,14 @@ impl AgentReads {
         if expected.is_some_and(|expected| expected != current) {
             return Err(failed(404));
         }
+        let unlisted = match &event {
+            Event::Page { query: None, .. } => agent.unlisted,
+            _ => None,
+        };
         let entries = agent
             .entries
             .iter()
+            .filter(|fake| unlisted.is_none_or(|from| fake.entry.oplog_index.as_u64() < from))
             .cloned()
             .map(|mut fake| {
                 if let PublicOplogEntry::Create(create) = &mut fake.entry.entry {
@@ -988,7 +997,7 @@ async fn a_followed_call_shows_only_the_callee_invocation_nested_at_the_call() {
             settled(4, other),
             started(5, called),
             log(6, "inside"),
-            finished(7, called),
+            awaiting_settlement(finished(7, called)),
             log(8, "drain"),
             settled(9, called),
             log(10, "later"),
@@ -1342,8 +1351,8 @@ async fn a_failed_read_of_a_callee_truncates_only_its_invocation() {
             settled(6, called),
         ],
     );
-    // The pin, the two searches and the first page of the invocation succeed.
-    graph.set(1, |a| a.fail_from = Some((4, 500)));
+    // The pin, the search for the start and the first page of the invocation succeed.
+    graph.set(1, |a| a.fail_from = Some((3, 500)));
 
     let output = run(&graph, follow(1)).await;
     assert_eq!(
@@ -1967,7 +1976,7 @@ async fn an_unread_settlement_ends_the_callee_invocation_and_stays_omitted() {
         1,
         vec![
             started(2, id),
-            finished(3, id),
+            awaiting_settlement(finished(3, id)),
             log(4, "drain"),
             omitted(settled(5, id), MAX + 1),
             log(6, "later"),
@@ -2313,8 +2322,9 @@ async fn a_failed_binding_scan_cuts_only_the_calls_that_need_it() {
     callee.extend(prepare(6, 7, 3, instance(3)));
     callee.extend([invoke(8, 3, 0x30), settled(9, id)]);
     graph.add(1, callee);
-    // The pin, the two searches and the first page of the invocation come before the scan.
-    graph.set(1, |a| a.fail_once = Some((4, 500)));
+    // The pin, the search for the start and the first page of the invocation come before the
+    // scan.
+    graph.set(1, |a| a.fail_once = Some((3, 500)));
     graph.add_in(3, environment(2), invocation(2, 3, 0x30));
 
     let output = run(&graph, follow(2)).await;
@@ -2334,6 +2344,16 @@ async fn a_failed_binding_scan_cuts_only_the_calls_that_need_it() {
     );
 }
 
+/// The terminal `fake`, marked as awaiting an `AgentInvocationSettled` entry.
+fn awaiting_settlement(mut fake: FakeEntry) -> FakeEntry {
+    match &mut fake.entry.entry {
+        PublicOplogEntry::AgentInvocationFinished(finished) => finished.awaits_settlement = true,
+        PublicOplogEntry::AgentInvocationFailed(failed) => failed.awaits_settlement = true,
+        entry => panic!("not a terminal: {entry:?}"),
+    }
+    fake
+}
+
 fn failed(index: u64, invocation_id: InvocationId, start_index: u64) -> FakeEntry {
     full(
         index,
@@ -2348,54 +2368,88 @@ fn failed(index: u64, invocation_id: InvocationId, start_index: u64) -> FakeEntr
 }
 
 #[test]
-async fn an_omitted_terminal_without_a_settlement_ends_the_callee_invocation() {
+async fn an_omitted_terminal_without_a_settlement_leaves_the_callee_invocation_open() {
     let id = derived(1, 0x10, instance(1)).id();
     let other = derived(1, 0x99, instance(1)).id();
-    // The read after the second page of the callee fails: the walk found the end in its searches,
-    // so it makes no read there.
-    for (terminal, after_pages) in [(finished(4, id), 6), (failed(4, id, 2), 7)] {
-        let graph = Graph::default();
-        graph.add(ROOT, vec![invoke(2, 1, 0x10), log(3, "after")]);
-        graph.add(
-            1,
-            vec![
-                started(2, id),
-                log(3, "inside"),
-                omitted(terminal, MAX + 1),
-                started(5, other),
-                log(6, "unrelated"),
-                invoke(7, 2, 0x20),
-                finished(8, other),
-                log(9, "later"),
-            ],
-        );
-        graph.add(2, invocation(2, 2, 0x20));
-        graph.set(1, |callee| callee.fail_once = Some((after_pages, 500)));
+    // The walk cannot read whether an omitted terminal awaits a settlement, so the background
+    // work after it stays in the range whatever the hidden flag says. A full terminal that awaits
+    // a settlement leaves the range open too.
+    for (terminal, search) in [
+        (finished(4, id), "agent-invocation-finished"),
+        (failed(4, id, 2), "agent-invocation-failed"),
+    ] {
+        for (fake, omit) in [
+            (omitted(terminal.clone(), MAX + 1), true),
+            (
+                omitted(awaiting_settlement(terminal.clone()), MAX + 1),
+                true,
+            ),
+            (awaiting_settlement(terminal.clone()), false),
+        ] {
+            let graph = running_callee(vec![
+                fake,
+                invoke(5, 2, 0x20),
+                omitted(finished(6, other), MAX + 1),
+                log(7, "drain"),
+            ]);
 
-        let output = run_with(&graph, ExportMode::Raw, options(), follow(2))
-            .await
-            .ok();
-        assert_eq!(
-            output.sequence(),
-            strings(&[
-                "header",
-                "agent 0 d0",
-                "1",
-                "2",
-                "link 2 rpcInvoke 1 paired 2",
-                "agent 1 d1 from 0#2",
-                "2",
-                "3",
-                "4",
-                "agent 0 d0",
-                "3",
-                "coverage",
-            ])
-        );
-        assert!(!output.text().contains("unrelated"));
-        assert!(output.coverage().incomplete);
-        assert!(output.graph().truncated_agents.shown.is_empty());
+            let output = run(&graph, follow(2)).await.ok();
+            assert_eq!(
+                output.sequence(),
+                strings(&[
+                    "header",
+                    "agent 0 d0",
+                    "1",
+                    "2",
+                    "link 2 rpcInvoke 1 paired 2",
+                    "agent 1 d1 from 0#2",
+                    "2",
+                    "3",
+                    "4",
+                    "5",
+                    "link 5 rpcInvoke 2 paired 2",
+                    "agent 2 d2 from 1#5",
+                    "2",
+                    "3",
+                    "4",
+                    "agent 1 d1 from 0#2",
+                    "6",
+                    "7",
+                    "agent 0 d0",
+                    "coverage",
+                ])
+            );
+            assert!(output.graph().truncated_agents.shown.is_empty());
+            // The walk knows the terminal of the invocation at #4, so the omitted terminal at #6
+            // is another one, and needs no search.
+            let expected = if omit {
+                vec![
+                    "agent-invocation-started",
+                    search,
+                    "agent-invocation-settled",
+                ]
+            } else {
+                vec!["agent-invocation-started"]
+            };
+            assert_eq!(searches(&graph, 1), strings(&expected));
+        }
     }
+}
+
+/// The kinds of the searches that the walk sent to agent `n`, in order.
+fn searches(graph: &Graph, n: u128) -> Vec<String> {
+    graph
+        .reads_of(n)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Page {
+                query: Some(query), ..
+            } if query.starts_with("agent-invocation-") => {
+                query.split(' ').next().map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The callee invocation that the root calls at #2: its start at #2 and a log entry, and then
@@ -2418,11 +2472,14 @@ async fn a_terminal_appended_after_the_searches_ends_the_callee_invocation() {
     let id = derived(1, 0x10, instance(1)).id();
     let concurrent = derived(1, 0x98, instance(1)).id();
     let other = derived(1, 0x99, instance(1)).id();
-    // The terminals stay omitted in the second round, the one of the concurrent invocation too.
+    // The terminal of the concurrent invocation stays omitted in the second round.
     for omit in [false, true] {
         for terminal in [finished(7, id), failed(7, id, 2)] {
-            let kept = |fake: FakeEntry| if omit { omitted(fake, MAX + 1) } else { fake };
-            let (terminal, concurrent_terminal) = (kept(terminal), kept(finished(5, concurrent)));
+            let concurrent_terminal = if omit {
+                omitted(finished(5, concurrent), MAX + 1)
+            } else {
+                finished(5, concurrent)
+            };
             let graph = running_callee(vec![]);
             graph.set(1, |callee| {
                 callee.appended = Some((
@@ -2470,6 +2527,11 @@ async fn a_terminal_appended_after_the_searches_ends_the_callee_invocation() {
                 ])
             );
             assert_eq!(output.coverage().incomplete, omit);
+            let mut expected = vec!["agent-invocation-started"];
+            if omit {
+                expected.push("agent-invocation-finished");
+            }
+            assert_eq!(searches(&graph, 1), strings(&expected));
         }
     }
 }
@@ -2556,9 +2618,9 @@ async fn a_failed_search_for_an_omitted_late_terminal_truncates_the_callee_invoc
                 finished(7, other),
             ],
         ));
-        // The pin, the four searches and the two pages of two entries succeed; the search for
-        // the omitted terminal fails.
-        callee.fail_once = Some((7, 500));
+        // The pin, the search for the start and the two pages of two entries succeed; the search
+        // for the omitted terminal fails.
+        callee.fail_once = Some((4, 500));
     });
 
     let output = run(&graph, follow(2)).await;
@@ -2615,15 +2677,14 @@ async fn a_late_end_that_a_search_finds_ends_the_range_without_another_search() 
                 started(4, concurrent),
                 omitted(finished(5, concurrent), MAX + 1),
                 log(6, "inside"),
-                omitted(finished(7, id), MAX + 1),
+                omitted(awaiting_settlement(finished(7, id)), MAX + 1),
                 started(8, other),
                 invoke(9, 2, 0x20),
                 finished(10, other),
+                settled(11, id),
+                log(12, "later"),
             ],
         ));
-        // The pin, the four searches, three pages of two entries and the search at #5 succeed.
-        // The search at #5 finds the end at #7, so the walk makes no read after the third page.
-        callee.fail_once = Some((9, 500));
     });
 
     let output = run(&graph, follow(2)).await.ok();
@@ -2642,11 +2703,30 @@ async fn a_late_end_that_a_search_finds_ends_the_range_without_another_search() 
             "5",
             "6",
             "7",
+            "8",
+            "9",
+            "link 9 rpcInvoke 2 paired 2",
+            "agent 2 d2 from 1#9",
+            "2",
+            "3",
+            "4",
+            "agent 1 d1 from 0#2",
+            "10",
+            "11",
             "agent 0 d0",
             "coverage",
         ])
     );
-    assert!(output.graph().truncated_agents.shown.is_empty());
+    // The search at #5 finds the terminal at #7, so the walk does not search for it again there,
+    // and the search for the settlement after #7 finds the end at #11.
+    assert_eq!(
+        searches(&graph, 1),
+        strings(&[
+            "agent-invocation-started",
+            "agent-invocation-finished",
+            "agent-invocation-settled",
+        ])
+    );
 }
 
 #[test]
@@ -2695,5 +2775,383 @@ async fn a_failure_that_an_entity_body_records_does_not_end_the_callee_invocatio
                 "coverage",
             ])
         );
+        assert_eq!(searches(&graph, 1), strings(&["agent-invocation-started"]));
+    }
+}
+
+#[test]
+async fn an_omitted_terminal_that_awaits_a_settlement_ends_the_callee_invocation_at_the_settlement()
+{
+    let id = derived(1, 0x10, instance(1)).id();
+    for terminal in [finished(4, id), failed(4, id, 2)] {
+        let graph = running_callee(vec![
+            omitted(awaiting_settlement(terminal), MAX + 1),
+            invoke(5, 2, 0x20),
+            settled(6, id),
+            log(7, "later"),
+        ]);
+
+        let output = run(&graph, follow(2)).await.ok();
+        assert_eq!(
+            output.sequence(),
+            strings(&[
+                "header",
+                "agent 0 d0",
+                "1",
+                "2",
+                "link 2 rpcInvoke 1 paired 2",
+                "agent 1 d1 from 0#2",
+                "2",
+                "3",
+                "4",
+                "5",
+                "link 5 rpcInvoke 2 paired 2",
+                "agent 2 d2 from 1#5",
+                "2",
+                "3",
+                "4",
+                "agent 1 d1 from 0#2",
+                "6",
+                "agent 0 d0",
+                "coverage",
+            ])
+        );
+        assert!(!output.text().contains("later"));
+    }
+}
+
+#[test]
+async fn omitted_end_entries_of_another_invocation_do_not_end_the_callee_invocation() {
+    let id = derived(1, 0x10, instance(1)).id();
+    let other = derived(1, 0x99, instance(1)).id();
+    // The callee invocation returned and still drains: its settlement is not written yet.
+    let graph = running_callee(vec![
+        awaiting_settlement(finished(4, id)),
+        started(5, other),
+        omitted(finished(6, other), MAX + 1),
+        omitted(settled(7, other), MAX + 1),
+        log(8, "drain"),
+    ]);
+
+    let output = run(&graph, follow(1)).await.ok();
+    assert_eq!(
+        output.sequence(),
+        strings(&[
+            "header",
+            "agent 0 d0",
+            "1",
+            "2",
+            "link 2 rpcInvoke 1 paired 2",
+            "agent 1 d1 from 0#2",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "agent 0 d0",
+            "coverage",
+        ])
+    );
+    // The walk read the terminal of the invocation at #4, so the omitted terminal at #6 is
+    // another one, and needs no search.
+    assert_eq!(
+        searches(&graph, 1),
+        strings(&["agent-invocation-started", "agent-invocation-settled"])
+    );
+}
+
+#[test]
+async fn the_settlement_of_another_invocation_does_not_end_the_callee_invocation() {
+    let id = derived(1, 0x10, instance(1)).id();
+    let other = derived(1, 0x99, instance(1)).id();
+    for omit_terminal in [false, true] {
+        for omit_other in [false, true] {
+            let terminal = awaiting_settlement(finished(5, id));
+            let other_settled = settled(7, other);
+            let graph = running_callee(vec![
+                started(4, other),
+                if omit_terminal {
+                    omitted(terminal, MAX + 1)
+                } else {
+                    terminal
+                },
+                awaiting_settlement(finished(6, other)),
+                if omit_other {
+                    omitted(other_settled, MAX + 1)
+                } else {
+                    other_settled
+                },
+                invoke(8, 2, 0x20),
+                omitted(settled(9, id), MAX + 1),
+                log(10, "later"),
+            ]);
+
+            let output = run(&graph, follow(2)).await.ok();
+            assert_eq!(
+                output.sequence(),
+                strings(&[
+                    "header",
+                    "agent 0 d0",
+                    "1",
+                    "2",
+                    "link 2 rpcInvoke 1 paired 2",
+                    "agent 1 d1 from 0#2",
+                    "2",
+                    "3",
+                    "4",
+                    "5",
+                    "6",
+                    "7",
+                    "8",
+                    "link 8 rpcInvoke 2 paired 2",
+                    "agent 2 d2 from 1#8",
+                    "2",
+                    "3",
+                    "4",
+                    "agent 1 d1 from 0#2",
+                    "9",
+                    "agent 0 d0",
+                    "coverage",
+                ])
+            );
+            // The search that finds the settlement at #9 is the only one: the walk keeps the
+            // index that it found.
+            let mut expected = vec!["agent-invocation-started"];
+            if omit_terminal {
+                expected.push("agent-invocation-finished");
+            }
+            expected.push("agent-invocation-settled");
+            assert_eq!(searches(&graph, 1), strings(&expected));
+        }
+    }
+}
+
+#[test]
+async fn a_failed_search_for_the_settlement_of_an_omitted_terminal_truncates_the_callee() {
+    let id = derived(1, 0x10, instance(1)).id();
+    let graph = running_callee(vec![
+        omitted(finished(4, id), MAX + 1),
+        invoke(5, 2, 0x20),
+        log(6, "drain"),
+    ]);
+    // The pin, the search for the start, two pages and the search for the terminal succeed; the
+    // search for its settlement fails.
+    graph.set(1, |callee| callee.fail_once = Some((5, 500)));
+
+    let output = run(&graph, follow(2)).await;
+    assert_eq!(
+        output.error(),
+        &OplogExportError::GraphReadsFailed { count: 1 }
+    );
+    assert_eq!(
+        output.sequence(),
+        strings(&[
+            "header",
+            "agent 0 d0",
+            "1",
+            "2",
+            "link 2 rpcInvoke 1 paired 2",
+            "agent 1 d1 from 0#2",
+            "2",
+            "3",
+            "4",
+            "agent 0 d0",
+            "coverage",
+        ])
+    );
+    assert_eq!(
+        output.graph().truncated_agents.shown,
+        vec![TruncatedAgent {
+            agent_id: agent(1),
+            last_exported_index: Some(4),
+            reason: TruncationReason::ReadFailed,
+        }]
+    );
+}
+
+#[test]
+async fn a_settlement_appended_during_its_search_after_the_last_page_ends_the_callee_there() {
+    let id = derived(1, 0x10, instance(1)).id();
+    for terminal in [finished(4, id), failed(4, id, 2)] {
+        let graph = running_callee(vec![
+            omitted(awaiting_settlement(terminal), MAX + 1),
+            log(5, "drain"),
+        ]);
+        graph.set(1, |callee| {
+            callee.appended = Some((
+                |event| {
+                    matches!(
+                        event,
+                        Event::Page { query: Some(query), .. }
+                            if query.starts_with("agent-invocation-settled")
+                    )
+                },
+                vec![invoke(6, 2, 0x20), settled(7, id), log(8, "later")],
+            ))
+        });
+
+        let output = run(&graph, follow(2)).await.ok();
+        assert_eq!(
+            output.sequence(),
+            strings(&[
+                "header",
+                "agent 0 d0",
+                "1",
+                "2",
+                "link 2 rpcInvoke 1 paired 2",
+                "agent 1 d1 from 0#2",
+                "2",
+                "3",
+                "4",
+                "5",
+                "6",
+                "link 6 rpcInvoke 2 paired 2",
+                "agent 2 d2 from 1#6",
+                "2",
+                "3",
+                "4",
+                "agent 1 d1 from 0#2",
+                "7",
+                "agent 0 d0",
+                "coverage",
+            ])
+        );
+        assert!(!output.text().contains("later"));
+        assert!(output.graph().truncated_agents.shown.is_empty());
+    }
+}
+
+#[test]
+async fn a_terminal_appended_during_its_search_after_the_last_page_ends_the_callee_there() {
+    let id = derived(1, 0x10, instance(1)).id();
+    let other = derived(1, 0x99, instance(1)).id();
+    let graph = running_callee(vec![omitted(finished(4, other), MAX + 1), log(5, "drain")]);
+    graph.set(1, |callee| {
+        callee.appended = Some((
+            |event| {
+                matches!(
+                    event,
+                    Event::Page { query: Some(query), .. }
+                        if query.starts_with("agent-invocation-finished")
+                )
+            },
+            vec![invoke(6, 2, 0x20), finished(7, id), log(8, "later")],
+        ))
+    });
+
+    let output = run(&graph, follow(2)).await.ok();
+    assert_eq!(
+        output.sequence(),
+        strings(&[
+            "header",
+            "agent 0 d0",
+            "1",
+            "2",
+            "link 2 rpcInvoke 1 paired 2",
+            "agent 1 d1 from 0#2",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "link 6 rpcInvoke 2 paired 2",
+            "agent 2 d2 from 1#6",
+            "2",
+            "3",
+            "4",
+            "agent 1 d1 from 0#2",
+            "7",
+            "agent 0 d0",
+            "coverage",
+        ])
+    );
+    assert!(!output.text().contains("later"));
+}
+
+/// The reads of agent `n` that read on after the end of the oplog at `from`.
+fn read_ons(graph: &Graph, n: u128, from: u64) -> usize {
+    graph
+        .reads_of(n)
+        .into_iter()
+        .filter(|event| {
+            matches!(event, Event::Page { from: Some(f), query: None, cursor: None, .. } if *f == from)
+        })
+        .count()
+}
+
+#[test]
+async fn a_read_on_that_finds_no_entry_after_a_found_settlement_truncates_the_callee() {
+    let id = derived(1, 0x10, instance(1)).id();
+    for terminal in [finished(4, id), failed(4, id, 2)] {
+        let graph = running_callee(vec![
+            omitted(awaiting_settlement(terminal), MAX + 1),
+            log(5, "drain"),
+            log(6, "hidden"),
+            settled(7, id),
+        ]);
+        // The search finds the settlement at #7, but the page reads end at #5.
+        graph.set(1, |callee| callee.unlisted = Some(6));
+
+        let output = run(&graph, follow(2)).await;
+        assert_eq!(
+            output.error(),
+            &OplogExportError::GraphReadsFailed { count: 1 }
+        );
+        assert_eq!(
+            output.sequence(),
+            strings(&[
+                "header",
+                "agent 0 d0",
+                "1",
+                "2",
+                "link 2 rpcInvoke 1 paired 2",
+                "agent 1 d1 from 0#2",
+                "2",
+                "3",
+                "4",
+                "5",
+                "agent 0 d0",
+                "coverage",
+            ])
+        );
+        assert_eq!(
+            output.graph().truncated_agents.shown,
+            vec![TruncatedAgent {
+                agent_id: agent(1),
+                last_exported_index: Some(5),
+                reason: TruncationReason::ReadFailed,
+            }]
+        );
+        assert_eq!(read_ons(&graph, 1, 6), 1);
+    }
+}
+
+#[test]
+async fn an_omitted_terminal_at_the_end_of_the_oplog_ends_the_stream_without_reading_on() {
+    let id = derived(1, 0x10, instance(1)).id();
+    for terminal in [finished(4, id), failed(4, id, 2)] {
+        let graph = running_callee(vec![omitted(awaiting_settlement(terminal), MAX + 1)]);
+
+        let output = run(&graph, follow(2)).await.ok();
+        assert_eq!(
+            output.sequence(),
+            strings(&[
+                "header",
+                "agent 0 d0",
+                "1",
+                "2",
+                "link 2 rpcInvoke 1 paired 2",
+                "agent 1 d1 from 0#2",
+                "2",
+                "3",
+                "4",
+                "agent 0 d0",
+                "coverage",
+            ])
+        );
+        assert!(output.graph().truncated_agents.shown.is_empty());
+        assert_eq!(read_ons(&graph, 1, 5), 0);
     }
 }
