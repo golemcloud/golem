@@ -79,8 +79,9 @@ executor changes do not invalidate that application's entry. CLI binary Git-vers
 strings are not input identities.
 
 Fixture applications keep their implementation sources inside their own directory,
-except for component directories that their manifests declare. Copied providers, middleware and transport helpers evolve independently; changing
-the originals does not invalidate their copies. The Git and bounded-stream probes
+except for component directories that their manifests declare. Copied providers,
+middleware and transport helpers evolve independently; changing the originals does
+not invalidate their copies. The Git and bounded-stream probes
 exercise fixture implementations, not the latest built-in tool sources. Copies use
 distinct component identities and exported Wasm names so cache restores cannot
 overwrite another application's output. SDKs, WIT and common recipes remain shared.
