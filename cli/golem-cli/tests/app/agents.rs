@@ -7146,10 +7146,15 @@ async fn test_agent_oplog_served_viewer() {
     );
 
     let second_page: serde_json::Value = get(&format!(
-        "api/oplog?from=1&count=2&cursorIndex={}&cursorRevision={}",
-        cursor["nextOplogIndex"], cursor["currentComponentRevision"]
+        "api/oplog?from=1&count=2&cursorIndex={}&cursorRevision={}&cursorQueryHash={}",
+        cursor["nextOplogIndex"],
+        cursor["currentComponentRevision"],
+        url::form_urlencoded::byte_serialize(cursor["queryHash"].as_str().unwrap().as_bytes())
+            .collect::<String>()
     ))
     .await
+    .unwrap()
+    .error_for_status()
     .unwrap()
     .json()
     .await
