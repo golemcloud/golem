@@ -93,6 +93,7 @@ use crate::timeline::{
 };
 use anyhow::bail;
 use golem_client::api::WorkerClient;
+use golem_common::model::AgentFingerprint;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
     HostStreamKind, OplogCursor, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
@@ -1146,12 +1147,22 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
         query: Option<&str>,
         count: u64,
     ) -> anyhow::Result<(Vec<PageEntry>, Option<OplogCursor>)> {
+        // The diff makes cursors of its own, at the start of an item, and keeps no query hash in
+        // its cursor. The server refuses a cursor whose hash is not the one of the incarnation
+        // and of the query, so every page read gets that hash here.
+        let start = match start {
+            PageStart::Cursor(cursor) => PageStart::Cursor(OplogCursor {
+                query_hash: OplogCursor::query_hash(AgentFingerprint(operand.fingerprint), query),
+                ..cursor.clone()
+            }),
+            start => start.clone(),
+        };
         let mut entries = Vec::new();
         let next = read_page(
             self.0,
             &operand.environment_id,
             &operand.agent_id,
-            start,
+            &start,
             query,
             count,
             Some(&operand.fingerprint),

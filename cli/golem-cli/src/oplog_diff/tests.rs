@@ -3341,7 +3341,8 @@ async fn a_missing_invocation_fails_also_behind_the_scan_budget() {
 /// `entries` from index 2. Its pages omit the entries at `omitted`. Right after the first page
 /// without a query that holds the entry at `recreate_at`, it deletes agent 1 and creates it
 /// again with the same entries. Like the worker service, it fails a read that expects the
-/// fingerprint of another incarnation with `AGENT_NOT_FOUND`.
+/// fingerprint of another incarnation with `AGENT_NOT_FOUND`, and a page whose cursor is of
+/// another query or another incarnation with `STALE_CURSOR`.
 struct RecreatingService {
     entries: Vec<PublicOplogEntry>,
     omitted: Vec<u64>,
@@ -3413,6 +3414,14 @@ impl RecreatingService {
             _ => Ok(()),
         }
     }
+
+    /// The query hash of the cursors of the pages of `query` of agent `agent`.
+    fn query_hash(&self, agent: &Uuid, query: Option<&str>) -> String {
+        OplogCursor::query_hash(
+            golem_common::model::AgentFingerprint(self.fingerprint(agent)),
+            query,
+        )
+    }
 }
 
 #[async_trait::async_trait]
@@ -3435,6 +3444,20 @@ impl WorkerClient for RecreatingService {
         golem_client::Error<golem_client::api::WorkerError>,
     > {
         self.check(agent_id, expected_fingerprint)?;
+        if let Some(cursor) = cursor
+            && cursor.query_hash != self.query_hash(agent_id, query)
+        {
+            return Err(golem_client::Error::Item(
+                golem_client::api::WorkerError::Error400(
+                    golem_common::base_model::error::ErrorsBody {
+                        code: "STALE_CURSOR".to_string(),
+                        errors: vec![format!("the oplog cursor {cursor} is of another query")],
+                        cause: None,
+                    },
+                ),
+            ));
+        }
+        let query_hash = self.query_hash(agent_id, query);
         let last_index = self.entries.len() as u64 + 1;
         let start = cursor
             .map(|cursor| cursor.next_oplog_index)
@@ -3479,7 +3502,7 @@ impl WorkerClient for RecreatingService {
             next: (index <= last_index).then(|| OplogCursor {
                 next_oplog_index: index,
                 current_component_revision: 0,
-                query_hash: String::new(),
+                query_hash,
             }),
             first_index_in_chunk: start,
             last_index,
