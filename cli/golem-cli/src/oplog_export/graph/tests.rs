@@ -39,8 +39,9 @@ use golem_common::model::oplog::{
     HostRequestGolemRpcScheduledInvocation, HostRequestNoInput, HostResponse,
     HostResponseGolemApiFork, HostResponseGolemRpcCreate, HostResponseGolemRpcCreated,
     HostResponseGolemRpcInvocationAccepted, HostResponseGolemRpcPrepareInvocation, LogLevel,
-    OmittedOplogEntry, OplogCursor, OplogScanAllowance, PublicAgentInvocationResult,
-    PublicDurableFunctionType, PublicOplogEntryAttribution,
+    OmittedOplogEntry, OplogCursor, OplogScanAllowance, PublicAgentEntity, PublicAgentEntityKind,
+    PublicAgentInvocationResult, PublicDurableFunctionType, PublicEntityCallMode,
+    PublicEntityInvocation, PublicEntityInvocationContext, PublicOplogEntryAttribution,
 };
 use golem_common::model::{
     ForkResult, IdempotencyKey, InvocationRequestKey, OplogIndex, Timestamp,
@@ -301,7 +302,7 @@ impl OplogReads for AgentReads {
         query: Option<&str>,
         expected_fingerprint: Option<Uuid>,
     ) -> Result<OplogPage, ReadError> {
-        let (_, entries) = self.read(Event::Page {
+        let (current, entries) = self.read(Event::Page {
             agent: self.agent_id,
             environment: self.environment_id,
             from,
@@ -321,7 +322,7 @@ impl OplogReads for AgentReads {
         let next = (matching.len() > taken.len()).then(|| OplogCursor {
             next_oplog_index: taken.last().unwrap().entry.oplog_index.as_u64() + 1,
             current_component_revision: REVISION,
-            query_hash: OplogCursor::query_hash(query),
+            query_hash: OplogCursor::query_hash(AgentFingerprint(current), query),
         });
         Ok(OplogPage {
             entries: taken.into_iter().map(page_entry).collect(),
@@ -434,6 +435,7 @@ fn log(index: u64, message: &str) -> FakeEntry {
             context: String::new(),
             message: message.to_string(),
             trace_context: None,
+            invocation_id: None,
         }),
     )
 }
@@ -594,6 +596,7 @@ fn started(index: u64, invocation_id: InvocationId) -> FakeEntry {
         index,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id,
             invocation: PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {
                     invocation_id,
@@ -666,6 +669,7 @@ fn finished(index: u64, invocation_id: InvocationId) -> FakeEntry {
             method_name: Some(METHOD.into()),
             consumed_fuel: 0,
             component_revision: ComponentRevision::new(REVISION).unwrap(),
+            awaits_settlement: false,
         }),
     )
 }
@@ -2338,6 +2342,7 @@ fn failed(index: u64, invocation_id: InvocationId, start_index: u64) -> FakeEntr
             invocation_id,
             error: "gave up".to_string(),
             start_index: OplogIndex::from_u64(start_index),
+            awaits_settlement: false,
         }),
     )
 }
@@ -2642,4 +2647,53 @@ async fn a_late_end_that_a_search_finds_ends_the_range_without_another_search() 
         ])
     );
     assert!(output.graph().truncated_agents.shown.is_empty());
+}
+
+#[test]
+async fn a_failure_that_an_entity_body_records_does_not_end_the_callee_invocation() {
+    let id = derived(1, 0x10, instance(1)).id();
+    let mut tool_failure = failed(4, id, 3);
+    tool_failure.entry.attribution =
+        PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+            invocation: PublicEntityInvocation {
+                entity: PublicAgentEntity {
+                    kind: PublicAgentEntityKind::Tool,
+                    name: "tool".to_string(),
+                },
+                start_index: OplogIndex::from_u64(3),
+                call_mode: PublicEntityCallMode::Synchronous,
+                operation: None,
+                env_overlay: None,
+            },
+            ancestors: vec![],
+        });
+    for tool_failure in [tool_failure.clone(), omitted(tool_failure, MAX + 1)] {
+        let graph = running_callee(vec![tool_failure, log(5, "inside"), invoke(6, 2, 0x20)]);
+
+        let output = run(&graph, follow(2)).await.ok();
+        assert_eq!(
+            output.sequence(),
+            strings(&[
+                "header",
+                "agent 0 d0",
+                "1",
+                "2",
+                "link 2 rpcInvoke 1 paired 2",
+                "agent 1 d1 from 0#2",
+                "2",
+                "3",
+                "4",
+                "5",
+                "6",
+                "link 6 rpcInvoke 2 paired 2",
+                "agent 2 d2 from 1#6",
+                "2",
+                "3",
+                "4",
+                "agent 1 d1 from 0#2",
+                "agent 0 d0",
+                "coverage",
+            ])
+        );
+    }
 }

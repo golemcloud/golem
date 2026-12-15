@@ -245,7 +245,7 @@ impl OplogReads for FakeReads {
         let cursor_at = |index: u64| OplogCursor {
             next_oplog_index: index,
             current_component_revision: REVISION,
-            query_hash: OplogCursor::query_hash(AgentFingerprint(self.instance_ids[0]), None),
+            query_hash: OplogCursor::query_hash(AgentFingerprint(instance(1)), None),
         };
         let scan = |charged_entries: u64, charged_millis: u64, exhausted: bool| OplogScan {
             limit,
