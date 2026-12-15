@@ -305,7 +305,7 @@ where
 
 type EmptyIter = std::iter::Empty<PathBuf>;
 type EmptyFn = fn() -> EmptyIter;
-type EmptyTaskUpToDateCheck =
+pub(in crate::app) type EmptyTaskUpToDateCheck =
     TaskUpToDateCheck<EmptyIter, EmptyIter, PathBuf, PathBuf, EmptyFn, EmptyFn>;
 
 impl EmptyTaskUpToDateCheck {

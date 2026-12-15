@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::app::build::task_result_marker::ExtractComponentMetadataMarkerHash;
-use crate::app::build::up_to_date_check::new_task_up_to_date_check;
 use crate::app::context::BuildContext;
 use crate::fs;
 use crate::log::{LogColorize, log_action, log_skipping_up_to_date};
@@ -44,8 +43,8 @@ pub async fn extract_and_store_component_metadata(
     let wasm = component.wasm();
     let extracted_component_metadata = component.extracted_component_metadata(&wasm);
 
-    let metadata = new_task_up_to_date_check(ctx.application_context())
-        .with_skip_check(ctx.skip_up_to_date_checks())
+    let metadata = ctx
+        .new_task_up_to_date_check()
         .with_task_result_marker(ExtractComponentMetadataMarkerHash { component_name })?
         .with_sources(|| vec![&wasm])
         .with_targets(|| vec![&extracted_component_metadata])

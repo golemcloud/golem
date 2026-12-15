@@ -21,7 +21,6 @@ use crate::app::build::task_result_marker::{
     NpmInstallDepsMarkerHash, PreinitializeJsCommandMarkerHash, ResolvedExternalCommandMarkerHash,
     TaskResultMarker,
 };
-use crate::app::build::up_to_date_check::new_task_up_to_date_check;
 use crate::app::context::{ApplicationContext, BuildContext};
 use crate::app::error::CustomCommandError;
 use crate::fs;
@@ -86,8 +85,7 @@ fn execute_inject_to_prebuilt_quick_js(
     let js_module = base_build_dir.join(&command.module);
     let target = base_build_dir.join(&command.into);
 
-    new_task_up_to_date_check(ctx.application_context())
-        .with_skip_check(ctx.skip_up_to_date_checks())
+    ctx.new_task_up_to_date_check()
         .with_task_result_marker(InjectToPrebuiltQuickJsCommandMarkerHash {
             build_dir: base_build_dir.as_std_path(),
             command,
@@ -135,8 +133,7 @@ async fn execute_preinitialize_js(
     let js_module = base_build_dir.join(&command.module);
     let output = base_build_dir.join(&command.into);
 
-    new_task_up_to_date_check(ctx.application_context())
-        .with_skip_check(ctx.skip_up_to_date_checks())
+    ctx.new_task_up_to_date_check()
         .with_task_result_marker(PreinitializeJsCommandMarkerHash {
             build_dir: base_build_dir.as_std_path(),
             command,
@@ -314,8 +311,7 @@ fn execute_quickjs_create(
         });
     }
 
-    new_task_up_to_date_check(ctx.application_context())
-        .with_skip_check(ctx.skip_up_to_date_checks())
+    ctx.new_task_up_to_date_check()
         .with_task_result_marker(GenerateQuickJSCrateCommandMarkerHash {
             build_dir: base_build_dir.as_std_path(),
             command,
@@ -359,8 +355,7 @@ fn execute_quickjs_d_ts(
     let wit = &base_build_dir.join(&command.wit);
     let generate_quickjs_dts = &base_build_dir.join(&command.generate_quickjs_dts);
 
-    new_task_up_to_date_check(ctx.application_context())
-        .with_skip_check(ctx.skip_up_to_date_checks())
+    ctx.new_task_up_to_date_check()
         .with_task_result_marker(GenerateQuickJSDTSCommandMarkerHash {
             build_dir: base_build_dir.as_std_path(),
             command,
@@ -458,8 +453,7 @@ async fn execute_external_command(
     };
     let prepared_npm_inputs = std::sync::OnceLock::new();
 
-    new_task_up_to_date_check(ctx.application_context())
-        .with_skip_check(ctx.skip_up_to_date_checks())
+    ctx.new_task_up_to_date_check()
         .with_task_result_marker(marker_source()?)?
         .with_sources(|| sources)
         .with_targets(|| targets)

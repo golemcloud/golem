@@ -1,6 +1,5 @@
 use crate::app::build::extract_component_metadata::extract_and_store_component_metadata;
 use crate::app::build::task_result_marker::GenerateBridgeSdkMarkerHash;
-use crate::app::build::up_to_date_check::new_task_up_to_date_check;
 use crate::app::context::{BuildContext, ResolvedEnvironmentTool};
 use crate::bridge_gen::effect::effect_external::EffectExternalBridgeGenerator;
 use crate::bridge_gen::effect::effect_guest::EffectGuestBridgeGenerator;
@@ -1783,8 +1782,7 @@ async fn gen_bridge_sdk_target(
     let target_kind = target.subject.kind().as_str();
     let output_dir = Utf8PathBuf::try_from(target.output_dir)?;
 
-    new_task_up_to_date_check(ctx.application_context())
-        .with_skip_check(ctx.skip_up_to_date_checks())
+    ctx.new_task_up_to_date_check()
         .with_task_result_marker(GenerateBridgeSdkMarkerHash {
             output_dir: output_dir.as_std_path(),
             source: &target.source,

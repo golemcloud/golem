@@ -14,6 +14,7 @@
 
 use crate::app::build::clean::clean_app;
 use crate::app::build::command::execute_custom_command;
+use crate::app::build::up_to_date_check::{EmptyTaskUpToDateCheck, new_task_up_to_date_check};
 use crate::app::build::{BuildExecution, build_app};
 use crate::app::error::{AppValidationError, CustomCommandError, format_warns};
 use crate::app::manifest_upgrade::{ManifestUpgradeStep, plan_manifest_upgrade_steps};
@@ -262,6 +263,11 @@ impl<'a> BuildContext<'a> {
 
     pub fn skip_up_to_date_checks(&self) -> bool {
         self.build_config.skip_up_to_date_checks
+    }
+
+    pub fn new_task_up_to_date_check(&self) -> EmptyTaskUpToDateCheck {
+        new_task_up_to_date_check(self.application_context())
+            .with_skip_check(self.skip_up_to_date_checks())
     }
 
     pub fn should_colorize(&self) -> bool {
