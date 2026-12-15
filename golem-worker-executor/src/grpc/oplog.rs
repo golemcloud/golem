@@ -18,13 +18,14 @@ use super::{
     HasOplogService, HasWorkerService, LOG_PAGE_CURSOR_QUERY, OplogIndex, OwnedAgentId,
     OwnedSemaphorePermit, PublicOplogPageLimits, SearchOplogRequest, SearchOplogResponse, Status,
     Stream, UsesAllDeps, WorkerCtx, WorkerExecutorError, WorkerExecutorImpl,
-    check_oplog_cursor_query, extract_owned_agent_id, get_public_log_page, get_public_oplog_entry,
-    get_public_oplog_page, get_public_oplog_range_page, golem, min, oplog_page_cursor,
-    oplog_page_start, oplog_range_allowance, search_public_oplog_page,
+    check_oplog_cursor_query, extract_owned_agent_id, get_public_log_page, get_public_oplog_page,
+    get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
+    oplog_range_allowance, read_public_oplog_entry_within, search_public_oplog_page,
 };
 use crate::services::worker::ResolvedAgentIdentity;
 use crate::worker::status::cached_component_revision_at;
 use golem_common::base_model::caller::ClaimVisibility;
+use golem_common::model::oplog::OplogRevisionScan;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -217,7 +218,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     pub(super) async fn get_oplog_entry_internal(
         &self,
         request: GetOplogEntryRequest,
-    ) -> Result<(Vec<u8>, OwnedSemaphorePermit), WorkerExecutorError> {
+    ) -> Result<
+        (
+            golem::workerexecutor::v1::OplogEntryScan,
+            Option<Vec<u8>>,
+            OwnedSemaphorePermit,
+        ),
+        WorkerExecutorError,
+    > {
         let owned_agent_id =
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
@@ -263,11 +271,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     )
                 }),
         };
-        let entry = self
+        let resume = request
+            .revision_scan
+            .map(OplogRevisionScan::try_from)
+            .transpose()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        let allowance = oplog_range_allowance(
+            request.scan_allowance.map(Into::into),
+            self.services.config().limits.scan_budget,
+        );
+        let read = self
             .confirmed(
                 &owned_agent_id,
                 identity.fingerprint,
-                get_public_oplog_entry(
+                read_public_oplog_entry_within(
                     self.component_service(),
                     self.oplog_service(),
                     &owned_agent_id,
@@ -277,14 +294,26 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     agent_type_name.as_ref(),
                     oplog_index,
                     component_revision,
+                    resume,
+                    allowance,
                     ClaimVisibility::from_protobuf(request.claims)
                         .map_err(WorkerExecutorError::invalid_request)?,
                 ),
             )
             .await?;
-        let entry: golem::worker::OplogEntryWithIndex =
-            entry.try_into().map_err(WorkerExecutorError::unknown)?;
-        Ok((prost::Message::encode_to_vec(&entry), admission))
+        let scan = golem::workerexecutor::v1::OplogEntryScan {
+            revision_scan: Some(read.revision_scan.into()),
+            scan: Some(read.scan.into()),
+        };
+        let encoded = read
+            .entry
+            .map(|entry| {
+                let entry: golem::worker::OplogEntryWithIndex =
+                    entry.try_into().map_err(WorkerExecutorError::unknown)?;
+                Ok::<_, WorkerExecutorError>(prost::Message::encode_to_vec(&entry))
+            })
+            .transpose()?;
+        Ok((scan, encoded, admission))
     }
 
     pub(super) async fn search_oplog_internal(
@@ -454,21 +483,28 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 /// The size of the chunks in which `GetOplogEntry` sends an encoded oplog entry.
 pub(super) const OPLOG_ENTRY_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
-/// Splits an encoded oplog entry into `GetOplogEntry` chunk frames. The stream owns the encoded
-/// entry and copies a chunk out of it only when the frame is polled. It also owns `admission`,
-/// which it releases when it is dropped: after the last frame, or when the caller cancels.
+/// The `GetOplogEntry` frames of a read: the `scan` frame, then the encoded oplog entry, if the
+/// read has one, in chunk frames. The stream owns the encoded entry and copies a chunk out of it
+/// only when the frame is polled. It also owns `admission`, which it releases when it is dropped:
+/// after the last frame, or when the caller cancels.
 pub(super) fn oplog_entry_frames<A: Send + 'static>(
-    encoded: Vec<u8>,
+    scan: golem::workerexecutor::v1::OplogEntryScan,
+    encoded: Option<Vec<u8>>,
     chunk_size: usize,
     admission: A,
 ) -> impl Stream<Item = Result<GetOplogEntryResponse, Status>> + Send + 'static {
     use golem::workerexecutor::v1::get_oplog_entry_response::Result as Frame;
+    let encoded = encoded.unwrap_or_default();
     let len = encoded.len();
-    futures::stream::iter((0..len).step_by(chunk_size).map(move |start| {
+    let scan = futures::stream::iter([Ok(GetOplogEntryResponse {
+        result: Some(Frame::Scan(scan)),
+    })]);
+    let chunks = futures::stream::iter((0..len).step_by(chunk_size).map(move |start| {
         let _admission = &admission;
         let end = (start + chunk_size).min(len);
         Ok(GetOplogEntryResponse {
             result: Some(Frame::Chunk(encoded[start..end].to_vec())),
         })
-    }))
+    }));
+    futures::StreamExt::chain(scan, chunks)
 }

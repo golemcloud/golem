@@ -52,7 +52,7 @@ use golem_common::model::oplog::{
     HostResponseP3SocketsUdpReceive, HostResponseP3SocketsUdpSend, HostResponseSecretRevealed,
     HostStreamKind, LogLevel, OplogPayload,
 };
-use golem_common::model::oplog::{OplogCursor, OplogScanAllowance};
+use golem_common::model::oplog::{OplogCursor, OplogRevisionScan, OplogScanAllowance};
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::tool::{
     CompiledToolBinding, SecretKeyScope, ToolFilesystemAccess, ToolName, ToolProvisionConfig,
@@ -4533,14 +4533,119 @@ async fn a_revision_scan_continues_where_its_allowance_ended() {
             .await
             .unwrap()
     );
-    let after_target = RevisionScanProgress {
-        next: target.next(),
-        revision: ComponentRevision::INITIAL,
+    let after_target = OplogRevisionScan {
+        next_oplog_index: target.next(),
+        component_revision: ComponentRevision::INITIAL,
     };
     assert!(matches!(
         scan(Some(after_target)).await,
         Err(WorkerExecutorError::InvalidRequest { .. })
     ));
+}
+
+/// A single-entry read without a component revision scans for it within its allowance. A small
+/// allowance stops the read without an entry, at the point where the scan stopped; reads that
+/// continue from the point charge each entry before the target once, and the last one gives the
+/// entry that an unlimited read gives. A read with the revision charges nothing.
+#[test]
+async fn a_single_entry_read_continues_its_revision_scan_where_its_allowance_ended() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("entry-read-resume").await;
+    let mut indices = Vec::new();
+    for i in 0..600 {
+        let entry = if i == 300 {
+            OplogEntry::SuccessfulUpdate {
+                timestamp: Timestamp::now_utc(),
+                target_revision: ComponentRevision::new(5).unwrap(),
+                new_component_size: 100,
+                new_total_linear_memory_size: None,
+                new_active_plugins: HashSet::new(),
+                snapshot_assisted_details: None,
+                bootstrap: None,
+            }
+        } else {
+            log_entry(i)
+        };
+        indices.push(oplog.add(entry).await.unwrap());
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let target = indices[599];
+    let oplog_service: Arc<dyn OplogService> = oplog_service;
+    let read = |component_revision, resume| {
+        read_public_oplog_entry_within(
+            Arc::new(PanicComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            target,
+            component_revision,
+            resume,
+            OplogScanAllowance {
+                entries: 250,
+                millis: u64::MAX,
+            },
+            ClaimVisibility::Hidden,
+        )
+    };
+
+    let mut resume = None;
+    let mut charged = Vec::new();
+    let read_entry = loop {
+        assert!(
+            charged.len() < 10,
+            "the reads make no progress: {charged:?}"
+        );
+        let result = read(None, resume).await.unwrap();
+        charged.push(result.scan.charged_entries);
+        match result.entry {
+            Some(entry) => {
+                assert!(!result.scan.exhausted);
+                assert_eq!(
+                    result.revision_scan,
+                    OplogRevisionScan {
+                        next_oplog_index: target,
+                        component_revision: ComponentRevision::new(5).unwrap(),
+                    }
+                );
+                break entry;
+            }
+            None => {
+                assert!(result.scan.exhausted);
+                assert!(result.revision_scan.next_oplog_index < target);
+                resume = Some(result.revision_scan);
+            }
+        }
+    };
+
+    assert!(charged.len() > 1, "{charged:?}");
+    assert_eq!(
+        charged.iter().sum::<u64>(),
+        target.as_u64() - 1,
+        "{charged:?}"
+    );
+    let unlimited = get_public_oplog_entry(
+        Arc::new(PanicComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        target,
+        None,
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_entry, unlimited);
+
+    let with_revision = read(Some(ComponentRevision::new(5).unwrap()), None)
+        .await
+        .unwrap();
+    assert_eq!(with_revision.entry, Some(unlimited));
+    assert_eq!(with_revision.scan.charged_entries, 0);
 }
 
 #[test]

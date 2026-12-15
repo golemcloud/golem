@@ -762,12 +762,14 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: OplogIndex,
         _: Option<golem_common::model::component::ComponentRevision>,
+        _: Option<golem_common::model::oplog::OplogRevisionScan>,
+        _: Option<golem_common::model::oplog::OplogScanAllowance>,
         _: golem_common::model::caller::ClaimVisibility,
         _: EnvironmentId,
         _: golem_common::model::AgentFingerprint,
         _: AuthCtx,
     ) -> Result<
-        golem_common::model::oplog::PublicOplogEntryWithIndex,
+        golem_common::model::oplog::PublicOplogEntryRead,
         crate::service::worker::WorkerServiceError,
     > {
         unimplemented!()

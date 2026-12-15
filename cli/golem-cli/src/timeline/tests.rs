@@ -41,7 +41,10 @@ use golem_common::model::oplog::{
     PublicAgentEntity, PublicAgentEntityKind, PublicDurableFunctionType, PublicEntityCallMode,
     PublicEntityInvocation, PublicEntityInvocationContext,
 };
-use golem_common::model::oplog::{OmittedOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{
+    OmittedOplogEntry, OplogRevisionScan, OplogScan, OplogScanAllowance, PublicOplogEntryRead,
+    PublicOplogEntryWithIndex,
+};
 use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_schema::Empty;
 use pretty_assertions::assert_eq;
@@ -635,12 +638,30 @@ impl WorkerClient for RecreatedAgent {
         _: Option<u64>,
         _: Option<&OplogInclude>,
         expected_fingerprint: Option<&Uuid>,
-    ) -> Result<PublicOplogEntryWithIndex, golem_client::Error<WorkerError>> {
+        _: Option<&OplogRevisionScan>,
+        _: Option<u64>,
+        _: Option<u64>,
+    ) -> Result<PublicOplogEntryRead, golem_client::Error<WorkerError>> {
         let oplog = self.oplog(expected_fingerprint)?;
-        Ok(PublicOplogEntryWithIndex {
-            oplog_index: at(oplog_index),
-            attribution: PublicOplogEntryAttribution::agent(),
-            entry: oplog[(oplog_index - 1) as usize].clone(),
+        Ok(PublicOplogEntryRead {
+            entry: Some(PublicOplogEntryWithIndex {
+                oplog_index: at(oplog_index),
+                attribution: PublicOplogEntryAttribution::agent(),
+                entry: oplog[(oplog_index - 1) as usize].clone(),
+            }),
+            revision_scan: OplogRevisionScan {
+                next_oplog_index: at(oplog_index),
+                component_revision: ComponentRevision::INITIAL,
+            },
+            scan: OplogScan {
+                limit: OplogScanAllowance {
+                    entries: 1,
+                    millis: 1,
+                },
+                charged_entries: 0,
+                charged_millis: 0,
+                exhausted: false,
+            },
         })
     }
 
@@ -989,10 +1010,10 @@ fn only_an_expired_anchor_reads_as_no_entry() {
 
     assert_eq!(retained(Ok(entry.clone())).unwrap(), Some(entry));
     assert_eq!(
-        retained(Err(service_error(error_code::OPLOG_EXPIRED))).unwrap(),
+        retained::<PublicOplogEntry>(Err(service_error(error_code::OPLOG_EXPIRED))).unwrap(),
         None
     );
-    let failure = retained(Err(service_error("AGENT_NOT_FOUND"))).unwrap_err();
+    let failure = retained::<PublicOplogEntry>(Err(service_error("AGENT_NOT_FOUND"))).unwrap_err();
     assert_eq!(
         failure.downcast_ref::<ServiceError>().unwrap().error_code(),
         Some("AGENT_NOT_FOUND")

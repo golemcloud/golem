@@ -315,6 +315,8 @@ impl TestWorkerExecutor {
         .await
     }
 
+    /// Reads one oplog entry in full. A read whose scan for the component revision spends the
+    /// executor's allowance gives no entry; the next read continues the scan where it stopped.
     async fn read_oplog_entry(
         &self,
         agent_id: &AgentId,
@@ -323,38 +325,52 @@ impl TestWorkerExecutor {
         component_revision: Option<ComponentRevision>,
         claims: ClaimVisibility,
     ) -> anyhow::Result<PublicOplogEntryWithIndex> {
-        let mut stream = self
-            .client
-            .clone()
-            .get_oplog_entry(GetOplogEntryRequest {
-                agent_id: Some((*agent_id).into()),
-                environment_id: Some(environment_id.into()),
-                auth_ctx: Some(self.auth_ctx().into()),
-                oplog_index: oplog_index.into(),
-                component_revision: component_revision.map(Into::into),
-                claims: claims.to_protobuf(),
-                expected_fingerprint: None,
-            })
-            .await?
-            .into_inner();
+        let mut revision_scan = None;
+        loop {
+            let mut stream = self
+                .client
+                .clone()
+                .get_oplog_entry(GetOplogEntryRequest {
+                    agent_id: Some((*agent_id).into()),
+                    environment_id: Some(environment_id.into()),
+                    auth_ctx: Some(self.auth_ctx().into()),
+                    oplog_index: oplog_index.into(),
+                    component_revision: component_revision.map(Into::into),
+                    claims: claims.to_protobuf(),
+                    expected_fingerprint: None,
+                    revision_scan: revision_scan.take(),
+                    scan_allowance: None,
+                })
+                .await?
+                .into_inner();
 
-        let mut encoded = Vec::new();
-        while let Some(response) = stream.message().await? {
-            match response.result {
-                Some(get_oplog_entry_response::Result::Chunk(chunk)) => encoded.extend(chunk),
-                Some(get_oplog_entry_response::Result::Failure(error)) => {
-                    return Err(oplog_read_failure(
-                        &format!("Failed to get oplog entry {oplog_index}"),
-                        error,
-                    ));
+            let mut scan = None;
+            let mut encoded = Vec::new();
+            while let Some(response) = stream.message().await? {
+                match response.result {
+                    Some(get_oplog_entry_response::Result::Scan(frame)) => scan = Some(frame),
+                    Some(get_oplog_entry_response::Result::Chunk(chunk)) => encoded.extend(chunk),
+                    Some(get_oplog_entry_response::Result::Failure(error)) => {
+                        return Err(oplog_read_failure(
+                            &format!("Failed to get oplog entry {oplog_index}"),
+                            error,
+                        ));
+                    }
+                    None => return Err(anyhow!("Empty oplog entry response")),
                 }
-                None => return Err(anyhow!("Empty oplog entry response")),
             }
+            if encoded.is_empty() {
+                revision_scan = Some(
+                    scan.and_then(|scan| scan.revision_scan)
+                        .ok_or_else(|| anyhow!("Oplog entry response without entry or scan"))?,
+                );
+                continue;
+            }
+            let entry: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex =
+                prost::Message::decode(encoded.as_slice())?;
+            return PublicOplogEntryWithIndex::try_from(entry)
+                .map_err(|err| anyhow!("Failed to convert oplog entry {oplog_index}: {err}"));
         }
-        let entry: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex =
-            prost::Message::decode(encoded.as_slice())?;
-        PublicOplogEntryWithIndex::try_from(entry)
-            .map_err(|err| anyhow!("Failed to convert oplog entry {oplog_index}: {err}"))
     }
 
     /// Opens a session for `start` and reads it to the end, as a non-streaming caller does: it

@@ -507,13 +507,10 @@ impl PageEntries {
     }
 }
 
-/// The entry that a read of an anchor returned: `None` when the anchor is below the retained
-/// start of the oplog.
-fn retained(
-    read: Result<PublicOplogEntry, ServiceError>,
-) -> anyhow::Result<Option<PublicOplogEntry>> {
+/// The value of a read: `None` when the read is below the retained start of the oplog.
+fn retained<T>(read: Result<T, ServiceError>) -> anyhow::Result<Option<T>> {
     match read {
-        Ok(entry) => Ok(Some(entry)),
+        Ok(value) => Ok(Some(value)),
         Err(error) if error.error_code() == Some(error_code::OPLOG_EXPIRED) => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -537,9 +534,21 @@ pub async fn read_timeline_page(
     let fingerprint = match cursor {
         Some(cursor) => cursor.fingerprint,
         None => match client
-            .get_oplog_entry(&environment_id.0, &agent_id.0, 1, None, None, None)
+            .get_oplog_entry(
+                &environment_id.0,
+                &agent_id.0,
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .map_service_error()?
+            .into_entry()
+            .map_err(anyhow::Error::msg)?
             .entry
         {
             PublicOplogEntry::Create(create) => create.instance_id,
@@ -577,29 +586,48 @@ pub async fn read_timeline_page(
                         Some(omitted.component_revision.into()),
                         None,
                         Some(&fingerprint),
+                        None,
+                        None,
+                        None,
                     )
                     .await
-                    .map_service_error()?;
+                    .map_service_error()?
+                    .into_entry()
+                    .map_err(anyhow::Error::msg)?;
                 entries.add(entry.oplog_index, &entry.attribution, &entry.entry);
             }
         }
     }
     let entries = entries
         .into_timeline(*agent_id, invocation, async |index| {
-            retained(
-                client
-                    .get_oplog_entry(
-                        &environment_id.0,
-                        &agent_id.0,
-                        index.as_u64(),
-                        None,
-                        None,
-                        Some(&fingerprint),
-                    )
-                    .await
-                    .map_service_error()
-                    .map(|entry| entry.entry),
-            )
+            // The server scans the oplog for the component revision of the anchor within its
+            // allowance; each read continues the scan where the one before it stopped.
+            let mut revision_scan = None;
+            loop {
+                let Some(read) = retained(
+                    client
+                        .get_oplog_entry(
+                            &environment_id.0,
+                            &agent_id.0,
+                            index.as_u64(),
+                            None,
+                            None,
+                            Some(&fingerprint),
+                            revision_scan.as_ref(),
+                            None,
+                            None,
+                        )
+                        .await
+                        .map_service_error(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                match read.entry {
+                    Some(entry) => return Ok(Some(entry.entry)),
+                    None => revision_scan = Some(read.revision_scan),
+                }
+            }
         })
         .await?;
     Ok(TimelinePage {
