@@ -223,10 +223,29 @@ pub async fn StreamingRpcCaller::benchmark_producer(
 }
 
 ///|
-#derive.golem_schema
-pub(all) struct ProduceInput {
-  chunk_count : UInt32
-  chunk_size : UInt32
+/// The canonical input of the provider's `produce` command: an anonymous
+/// record with its kebab-case field names. The host rejects any other schema.
+fn produce_input(
+  chunk_count : UInt32,
+  chunk_size : UInt32,
+) -> @model.TypedSchemaValue {
+  fn u32_field(name : String) -> @model.NamedFieldType {
+    {
+      name,
+      body: { body: U32(None), metadata: @model.empty_metadata() },
+      metadata: @model.empty_metadata(),
+    }
+  }
+  {
+    graph: {
+      defs: [],
+      root: {
+        body: Record([u32_field("chunk-count"), u32_field("chunk-size")]),
+        metadata: @model.empty_metadata(),
+      },
+    },
+    value: Record([U32(chunk_count), U32(chunk_size)]),
+  }
 }
 
 ///|
@@ -254,9 +273,8 @@ pub async fn ToolStreamingCaller::benchmark_producer(
   let started = @clock.now()
   let client = @tool.ToolClient::new("streaming")
   defer client.drop()
-  let input : ProduceInput = { chunk_count, chunk_size, }
   let invocation : @tool.ToolInvocation[@tool.NoToolError] = match client.start(
-    ["produce"], @model.typed_schema_value_to_wit(@schema.try_into_typed_schema_value(input)),
+    ["produce"], @model.typed_schema_value_to_wit(produce_input(chunk_count, chunk_size)),
     None, true, false, fn(_, _) { None },
   ) { Ok(value) => value; Err(_) => abort("tool start failed") }
   defer invocation.cancel()
