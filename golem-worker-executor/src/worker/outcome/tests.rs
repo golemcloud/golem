@@ -652,7 +652,76 @@ fn monthly_policy_outage_preserves_its_reason_in_ephemeral_suspend_failure() {
 struct WrappedOplogBootstrap(
     Arc<dyn crate::services::oplog::OplogService>,
     crate::storage::keyvalue::fault_injecting::KeyValueStorageFaults,
+    Arc<std::sync::OnceLock<golem_service_base::model::component::Component>>,
 );
+
+/// A component service that knows the metadata of the resident worker's component, as the
+/// registry would, and asks the configured service for everything else.
+struct ResidentComponentService {
+    inner: Arc<dyn crate::services::component::ComponentService>,
+    component: Arc<std::sync::OnceLock<golem_service_base::model::component::Component>>,
+}
+
+#[async_trait::async_trait]
+impl crate::services::component::ComponentService for ResidentComponentService {
+    async fn get(
+        &self,
+        engine: &wasmtime::Engine,
+        component_id: golem_common::model::component::ComponentId,
+        component_revision: ComponentRevision,
+    ) -> Result<
+        (
+            wasmtime::component::Component,
+            golem_service_base::model::component::Component,
+        ),
+        WorkerExecutorError,
+    > {
+        self.inner
+            .get(engine, component_id, component_revision)
+            .await
+    }
+
+    async fn get_metadata(
+        &self,
+        component_id: golem_common::model::component::ComponentId,
+        forced_revision: Option<ComponentRevision>,
+    ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
+        match self.component.get() {
+            Some(component) if component.id == component_id => Ok(component.clone()),
+            _ => self.inner.get_metadata(component_id, forced_revision).await,
+        }
+    }
+
+    async fn resolve_component(
+        &self,
+        component_reference: String,
+        resolving_environment: golem_common::model::environment::EnvironmentId,
+        resolving_application: golem_common::model::application::ApplicationId,
+        resolving_account: golem_common::model::account::AccountId,
+    ) -> Result<Option<golem_common::model::component::ComponentId>, WorkerExecutorError> {
+        self.inner
+            .resolve_component(
+                component_reference,
+                resolving_environment,
+                resolving_application,
+                resolving_account,
+            )
+            .await
+    }
+
+    async fn all_cached_metadata(&self) -> Vec<golem_service_base::model::component::Component> {
+        self.inner.all_cached_metadata().await
+    }
+
+    async fn invalidate_all_metadata_for_environment(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+    ) {
+        self.inner
+            .invalidate_all_metadata_for_environment(environment_id)
+            .await
+    }
+}
 
 #[async_trait::async_trait]
 impl crate::Bootstrap<crate::workerctx::default::Context> for WrappedOplogBootstrap {
@@ -681,6 +750,23 @@ impl crate::Bootstrap<crate::workerctx::default::Context> for WrappedOplogBootst
     ) -> Arc<dyn crate::services::oplog::OplogService> {
         self.0.clone()
     }
+
+    fn create_component_service(
+        &self,
+        golem_config: &GolemConfig,
+        registry_service: Arc<dyn golem_service_base::clients::registry::RegistryService>,
+        blob_storage: Arc<dyn golem_service_base::storage::blob::BlobStorage>,
+    ) -> Arc<dyn crate::services::component::ComponentService> {
+        Arc::new(ResidentComponentService {
+            inner: crate::services::component::configured(
+                &golem_config.component_cache,
+                &golem_config.compiled_component_service,
+                registry_service,
+                blob_storage,
+            ),
+            component: self.2.clone(),
+        })
+    }
 }
 
 /// A resident worker over a primary oplog whose indexed reads a test can fail, and over a
@@ -691,6 +777,9 @@ struct ResidentWorker {
     oplog: Arc<dyn Oplog>,
     indexed: Arc<crate::services::oplog::tests::ReadCountingIndexedStorage>,
     kv_faults: crate::storage::keyvalue::fault_injecting::KeyValueStorageFaults,
+    activator: Arc<
+        crate::services::worker_activator::LazyWorkerActivator<crate::workerctx::default::Context>,
+    >,
     shutdown: crate::services::shutdown::Shutdown,
     _tasks: tokio::task::JoinSet<anyhow::Result<()>>,
 }
@@ -702,17 +791,31 @@ impl ResidentWorker {
 
     /// A resident worker of an executor whose configuration `configure` changes.
     async fn start_with(configure: impl FnOnce(&mut GolemConfig)) -> Self {
-        Self::start_owner(configure, None).await
+        Self::start_owner(configure, None, 0).await
+    }
+
+    /// A resident worker whose oplog buffers its entries until a commit, as the production oplog
+    /// does, and whose account meters compute, so a monthly policy applies to it.
+    async fn start_buffered() -> Self {
+        Self::start_owner(
+            |config| config.resource_usage_metering.compute = true,
+            None,
+            1024,
+        )
+        .await
     }
 
     /// A resident standalone tool owner of the invocation `key`.
     async fn start_standalone(key: InvocationId) -> Self {
-        Self::start_owner(|_| {}, Some(key)).await
+        Self::start_owner(|_| {}, Some(key), 0).await
     }
 
+    /// A resident worker whose oplog commits by itself after `max_operations_before_commit`
+    /// buffered entries; with 0, each entry is written when it is added.
     async fn start_owner(
         configure: impl FnOnce(&mut GolemConfig),
         standalone: Option<InvocationId>,
+        max_operations_before_commit: u64,
     ) -> Self {
         use crate::services::HasShardService;
         use crate::services::golem_config::*;
@@ -749,7 +852,7 @@ impl ResidentWorker {
             PrimaryOplogService::new(
                 indexed.clone(),
                 Arc::new(InMemoryBlobStorage::new()),
-                0,
+                max_operations_before_commit,
                 0,
                 1024,
                 0,
@@ -779,12 +882,18 @@ impl ResidentWorker {
         config.set_golem_issuer(crate::test_callers::TEST_ISSUER.parse().unwrap());
         let shutdown = crate::services::shutdown::Shutdown::new();
         let mut tasks = tokio::task::JoinSet::new();
+        let activator = Arc::new(crate::services::worker_activator::LazyWorkerActivator::new());
+        let resident_component = Arc::new(std::sync::OnceLock::new());
         let (deps, _epoch, _) =
             crate::create_worker_executor_impl::<crate::workerctx::default::Context, _>(
                 config,
-                &WrappedOplogBootstrap(service.clone(), kv_faults.clone()),
+                &WrappedOplogBootstrap(
+                    service.clone(),
+                    kv_faults.clone(),
+                    resident_component.clone(),
+                ),
                 tokio::runtime::Handle::current(),
-                &Arc::new(crate::services::worker_activator::LazyWorkerActivator::new()),
+                &activator,
                 shutdown.clone(),
                 &mut tasks,
                 golem_service_base::storage::blob::s3::ConfiguredS3BlobStorageFactory::default(),
@@ -923,6 +1032,7 @@ impl ResidentWorker {
             package_metadata: None,
             object_store_key: String::new(),
         };
+        resident_component.set(component.clone()).unwrap();
         metadata.last_known_status = status.clone();
         let initial = GetOrCreateWorkerResult {
             initial_worker_metadata: metadata,
@@ -963,6 +1073,7 @@ impl ResidentWorker {
             oplog,
             indexed,
             kv_faults,
+            activator,
             shutdown,
             _tasks: tasks,
         }
@@ -1545,6 +1656,275 @@ async fn a_suspension_decided_while_a_resume_commits_its_record_goes_ahead() {
         matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
         "{recorded:?}"
     );
+    resident.stop().await;
+}
+
+/// An activator that starts its one worker again for each `Resume` delivered to it, as the default
+/// activator starts the cached worker of the agent, and reports what each start returned.
+struct RestartingActivator {
+    worker: Arc<Worker<crate::workerctx::default::Context>>,
+    starts: tokio::sync::mpsc::UnboundedSender<Result<Option<uuid::Uuid>, WorkerExecutorError>>,
+}
+
+#[async_trait::async_trait]
+impl crate::services::worker_activator::WorkerActivator<crate::workerctx::default::Context>
+    for RestartingActivator
+{
+    async fn active_worker_fingerprint(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+    ) -> Option<golem_common::model::AgentFingerprint> {
+        unreachable!()
+    }
+
+    async fn worker_is_cached(&self, _owned_agent_id: &OwnedAgentId) -> bool {
+        unreachable!()
+    }
+
+    async fn activate_worker(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+    ) -> Result<(), WorkerExecutorError> {
+        unreachable!()
+    }
+
+    async fn archive_oplog(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _expected_fingerprint: Option<golem_common::model::AgentFingerprint>,
+        _last_oplog_index: OplogIndex,
+        _wait: crate::services::oplog::ArchiveWait,
+    ) -> Result<Option<bool>, WorkerExecutorError> {
+        unreachable!()
+    }
+
+    async fn delete_finished_invocation(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: golem_common::model::AgentFingerprint,
+    ) -> Result<Option<jiff::Timestamp>, WorkerExecutorError> {
+        unreachable!()
+    }
+
+    async fn expire_durable_stream_session(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _target_agent_fingerprint: golem_common::model::AgentFingerprint,
+        _public_session_id: String,
+        _session_key: InvocationId,
+        _expected_deadline_millis: u64,
+    ) -> Result<(), WorkerExecutorError> {
+        unreachable!()
+    }
+
+    async fn get_or_create_suspended(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _worker_env: Option<Vec<(String, String)>>,
+        _worker_agent_config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        _component_revision: Option<ComponentRevision>,
+        _parent: Option<golem_common::model::AgentId>,
+        _invocation_context: &golem_common::model::invocation_context::InvocationContextStack,
+        _caller: Caller,
+        _create_intent: crate::worker::CreateIntent,
+    ) -> Result<Arc<Worker<crate::workerctx::default::Context>>, WorkerExecutorError> {
+        unreachable!()
+    }
+
+    async fn get_or_create_running(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _worker_env: Option<Vec<(String, String)>>,
+        _worker_agent_config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        _component_revision: Option<ComponentRevision>,
+        _parent: Option<golem_common::model::AgentId>,
+        _invocation_context: &golem_common::model::invocation_context::InvocationContextStack,
+        _caller: Caller,
+    ) -> Result<Arc<Worker<crate::workerctx::default::Context>>, WorkerExecutorError> {
+        unreachable!()
+    }
+
+    async fn enqueue_exact_existing(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: golem_common::model::AgentFingerprint,
+        delivery: crate::services::worker_activator::ExactExistingDelivery,
+    ) -> Result<bool, WorkerExecutorError> {
+        assert_eq!(owned_agent_id, &self.worker.owned_agent_id);
+        assert_eq!(
+            expected_fingerprint,
+            self.worker.get_initial_worker_metadata().fingerprint
+        );
+        assert!(matches!(
+            delivery,
+            crate::services::worker_activator::ExactExistingDelivery::Resume
+        ));
+        let started = Worker::start_if_needed(self.worker.clone()).await;
+        let _ = self.starts.send(started.clone());
+        started.map(|_| true)
+    }
+
+    async fn enqueue_oplog_processor(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _component_id: golem_common::model::component::ComponentId,
+        _component_revision: ComponentRevision,
+        _invocation: golem_common::model::AgentInvocation,
+    ) -> Result<(), WorkerExecutorError> {
+        unreachable!()
+    }
+}
+
+/// Waits for the `WorkerLoaded` of `start_attempt` and returns its result.
+async fn loaded(
+    events: &mut crate::services::events::EventsSubscription,
+    start_attempt: uuid::Uuid,
+) -> Result<(), WorkerExecutorError> {
+    within_five_seconds(
+        "the start attempt publishes its result",
+        events.wait_for(|event| match event {
+            crate::services::events::Event::WorkerLoaded {
+                start_attempt: loaded,
+                result,
+                ..
+            } if *loaded == start_attempt => Some(result.clone()),
+            _ => None,
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+/// A suspension during instantiation whose `resumed_since` check runs while an accepted
+/// management resume commits its record still stops the generation. The test holds the resume
+/// time that the check reads until the resume's commit is held, so the check finds no resume.
+/// The resume holds the instance lock until it publishes, so the stop takes the lock after the
+/// publish, and the recheck after the stop (`restart_if_resumed_since`) starts the agent again.
+/// The resume's own wake goes to the loop that stops, and nothing else wakes the agent.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_published_after_a_suspension_during_instantiation_starts_the_agent_again() {
+    use crate::services::HasEvents;
+
+    // The loop's `Suspend` is written by its commit, so a status read after that commit proves
+    // that the commit ended.
+    let resident = ResidentWorker::start_buffered().await;
+    let worker = &resident.worker;
+    let (starts_sender, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let activator = Arc::new(RestartingActivator {
+        worker: worker.clone(),
+        starts: starts_sender,
+    });
+    resident.activator.set(activator.clone());
+    // No compute is left this month, so each instantiation of the durable agent suspends.
+    assert!(worker.resource_entry.apply_monthly_snapshot_for_test(
+        1,
+        golem_service_base::model::MonthlyResourcePolicy {
+            period: golem_common::model::account_usage::AccountUsagePeriod::current(),
+            mode: golem_common::model::account_usage::MonthlyUsageMode::HardLimit,
+            available_fuel: 0,
+            available_memory_gb_seconds: u64::MAX,
+            available_memory_byte_nanoseconds_remainder: 0,
+            available_durable_storage_byte_seconds: u64::MAX,
+            available_durable_storage_byte_nanoseconds_remainder: 0,
+            available_ephemeral_storage_byte_seconds: u64::MAX,
+            available_ephemeral_storage_byte_nanoseconds_remainder: 0,
+        },
+        0,
+    ));
+    assert!(
+        worker
+            .resource_entry
+            .monthly_resource_capacity(golem_common::model::agent::AgentMode::Durable)
+            .is_err(),
+        "no compute is left this month"
+    );
+    let mut events = worker.events().subscribe();
+    let requester = crate::test_callers::sample_caller();
+    let tail = resident.oplog.current_oplog_index().await;
+
+    let (suspending, release_suspension) = resident.indexed.pause_next_append_many();
+    let first = within_five_seconds(
+        "the unloaded agent starts",
+        Worker::start_if_needed(worker.clone()),
+    )
+    .await
+    .unwrap()
+    .expect("the unloaded agent starts");
+    within_five_seconds("the loop commits its suspension", suspending)
+        .await
+        .unwrap();
+    // The loop took the time of its suspension before it commits the `Suspend`. The resume takes
+    // a later time.
+    let suspension_committing = Timestamp::now_utc();
+    while Timestamp::now_utc() <= suspension_committing {
+        std::hint::spin_loop();
+    }
+    // The loop checks for a resume only once this guard is released.
+    let resume_check = worker.last_resume_request.lock().await;
+    release_suspension.send(()).unwrap();
+    // A status read waits behind the loop's commit, so the `Suspend` is stored before the resume
+    // adds its record.
+    within_five_seconds(
+        "the commit of the suspension ends",
+        worker.state_actor.status(),
+    )
+    .await;
+    let (resume_committing, release_resume) = resident.indexed.pause_next_append_many();
+    let resume = tokio::spawn(worker.clone().start_for_resume(requester.clone()));
+    within_five_seconds("the resume commits its record", resume_committing)
+        .await
+        .unwrap();
+    drop(resume_check);
+    assert!(
+        loaded(&mut events, first).await.is_ok(),
+        "the loop found no resume since its suspension and stops for it"
+    );
+
+    release_resume.send(()).unwrap();
+    let resumed = within_five_seconds("the resume returns", resume)
+        .await
+        .unwrap();
+    assert!(resumed.is_ok(), "{resumed:?}");
+    let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), starts.recv())
+        .await
+        .expect("the recheck after the stop starts the agent again")
+        .unwrap();
+    let second = match restarted {
+        Ok(Some(second)) => second,
+        other => panic!("the stopped agent starts again: {other:?}"),
+    };
+    assert_ne!(second, first);
+    assert!(
+        loaded(&mut events, second).await.is_ok(),
+        "the agent started again suspends again for the exhausted month"
+    );
+
+    let suspension = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(suspension, OplogEntry::Suspend { .. }),
+        "{suspension:?}"
+    );
+    let recorded = resident.oplog.read(tail.next().next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
+        "{recorded:?}"
+    );
+    let again = resident
+        .oplog
+        .read(tail.next().next().next())
+        .await
+        .unwrap();
+    assert!(matches!(again, OplogEntry::Suspend { .. }), "{again:?}");
+    within_five_seconds("the agent started again stops", async {
+        while !matches!(
+            worker.instance.lock().await.state(),
+            WorkerInstance::Unloaded { .. }
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     resident.stop().await;
 }
 
