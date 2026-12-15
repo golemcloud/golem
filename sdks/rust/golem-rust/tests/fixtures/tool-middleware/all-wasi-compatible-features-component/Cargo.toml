@@ -16,6 +16,7 @@ golem-rust = { path = "../../../..", default-features = false, features = [
     "chrono",
     "default",
     "durability",
+    "export_golem_actor",
     "export_golem_agentic",
     "export_load_snapshot",
     "export_oplog_processor",

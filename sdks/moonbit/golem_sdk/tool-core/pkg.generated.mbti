@@ -22,12 +22,14 @@ pub fn decode_invocation_input(@types.TypedSchemaValue, Int32, String) -> Array[
 
 pub fn decode_invocation_result(@golemcloud/golem_sdk/interface/golem/tool/common.InvocationResult) -> Result[InvocationResult, String]
 
+#alias(decode_named_function_error)
 pub fn[E : ToolErrorSchema] decode_named_tool_error(String, @schema_model.TypedSchemaValue) -> Result[E, String]?
 
 pub fn[T : @schema.FromSchema] decode_param(Array[@schema_model.SchemaValue], Int32, String) -> T raise @types.ToolError
 
 pub fn decode_typed_value(@types.TypedSchemaValue, String) -> Result[@schema_model.TypedSchemaValue, String]
 
+#alias(discover_functions)
 pub fn discover_tools() -> Array[@golemcloud/golem_sdk/interface/golem/tool/common.Tool]
 
 pub async fn encode_error_payload(@schema_model.TypedSchemaValue) -> @types.TypedSchemaValue
@@ -42,6 +44,7 @@ pub async fn[T : @schema.WireSchema + @schema.IntoWire] encode_wire_result(T) ->
 
 pub fn forward_canonical_input(Array[CanonicalInputValue], ToolDef, Int32) -> @types.TypedSchemaValue raise @types.ToolError
 
+#alias(get_registered_function)
 pub fn get_registered_tool(String) -> Result[@golemcloud/golem_sdk/interface/golem/tool/common.Tool, @types.ToolError]
 
 pub fn invocation_result_empty() -> @golemcloud/golem_sdk/interface/golem/tool/common.InvocationResult
@@ -92,14 +95,19 @@ pub fn refine_text(@schema_model.SchemaGraph, String?, UInt32?, UInt32?) -> @sch
 
 pub fn refine_url(@schema_model.SchemaGraph, Array[String]?) -> @schema_model.SchemaGraph raise ToolBuildError
 
+#alias(register_subfunction_def)
 pub fn register_subtool_def(ToolDef) -> Unit raise ToolBuildError
 
+#alias(register_function_def)
 pub fn register_tool_def(ToolDef) -> Unit raise ToolBuildError
 
+#alias(register_wire_subfunction)
 pub fn register_wire_subtool(@golemcloud/golem_sdk/interface/golem/tool/common.Tool) -> Unit raise ToolBuildError
 
+#alias(register_wire_function)
 pub fn register_wire_tool(@golemcloud/golem_sdk/interface/golem/tool/common.Tool) -> Unit raise ToolBuildError
 
+#alias(registered_function_def)
 pub fn registered_tool_def(String) -> ToolDef?
 
 pub fn reject_decoded_invocation(Array[CanonicalInputValue], @async-core.Stream[Byte]?, @types.ToolError) -> Result[@golemcloud/golem_sdk/interface/golem/tool/common.InvocationResult, @types.ToolError]
@@ -108,6 +116,7 @@ pub fn reject_undecoded_invocation(@async-core.Stream[Byte]?, @types.ToolError) 
 
 pub fn reject_wire_invocation(@types.TypedSchemaValue, @async-core.Stream[Byte]?, @types.ToolError) -> Result[@golemcloud/golem_sdk/interface/golem/tool/common.InvocationResult, @types.ToolError]
 
+#alias(release_registered_subfunction_input)
 pub fn release_registered_subtool_input(Array[CanonicalInputValue]) -> Unit
 
 pub fn render_argument_help(@golemcloud/golem_sdk/interface/golem/tool/common.Tool, Array[String], String) -> Result[String, ToolBuildError]
@@ -118,6 +127,7 @@ pub fn resolve_command_path(@golemcloud/golem_sdk/interface/golem/tool/common.To
 
 pub fn schema_value_matches_graph(@schema_model.SchemaGraph, @schema_model.SchemaValue) -> Bool
 
+#alias(function_name)
 pub fn tool_name(@golemcloud/golem_sdk/interface/golem/tool/common.Tool) -> Result[String, ToolBuildError]
 
 pub fn value_is_literal_to_schema_value(@schema_model.SchemaGraph, ToolLiteral) -> @schema_model.SchemaValue raise ToolBuildError
@@ -130,13 +140,16 @@ pub fn wire_refine_text(WireToolType, String?, UInt32?, UInt32?) -> WireToolType
 
 pub fn wire_refine_url(WireToolType, Array[String]?) -> WireToolType raise ToolBuildError
 
+#alias(wire_function_literal)
 pub fn wire_tool_literal(WireToolType, ToolLiteral) -> @types.SchemaValueTree raise ToolBuildError
 
+#alias(wire_function_type)
 pub fn[T : @schema.WireSchema] wire_tool_type(@schema.WireTypeEncoder, @schema.TypeTag[T]) -> WireToolType
 
 pub fn wire_value_is_literal(WireToolType, ToolLiteral) -> @types.SchemaValueTree raise ToolBuildError
 
 // Errors
+#alias(FunctionBuildError)
 #derive(Eq, @debug.Debug)
 pub suberror ToolBuildError {
   EmptyCommandTree
@@ -155,6 +168,7 @@ pub suberror ToolBuildError {
 }
 pub fn ToolBuildError::schema_model(String) -> Self
 
+#alias(FunctionStreamError)
 #derive(Eq, @debug.Debug)
 pub(all) suberror ToolStreamError {
   Cancelled
@@ -250,6 +264,7 @@ pub(all) struct InvocationResult {
   stderr : @async-core.Stream[Byte]?
 }
 
+#alias(NoFunctionError)
 pub(all) enum NoToolError {
 }
 
@@ -326,6 +341,7 @@ pub(all) struct TailPositionalDef {
   accepts_stdio : Bool
 }
 
+#alias(FunctionDef)
 pub(all) struct ToolDef {
   version : String
   requires_filesystem : Bool
@@ -337,9 +353,12 @@ pub fn ToolDef::command_index_by_path(Self, Array[String]) -> Int32?
 pub fn ToolDef::from_wire(@golemcloud/golem_sdk/interface/golem/tool/common.Tool) -> Self raise ToolBuildError
 pub fn ToolDef::graft_subtree(Self, Self, String, GlobalsDef, String?, @golemcloud/golem_sdk/interface/golem/tool/common.Doc?, Array[String]?) -> Self raise ToolBuildError
 pub fn ToolDef::normalize_inherited_globals(Self) -> Self raise ToolBuildError
+#alias(to_function)
 pub fn ToolDef::to_tool(Self) -> @golemcloud/golem_sdk/interface/golem/tool/common.Tool raise ToolBuildError
+#alias(function_name)
 pub fn ToolDef::tool_name(Self) -> Result[String, ToolBuildError]
 
+#alias(FunctionLiteral)
 #derive(Eq, @debug.Debug)
 pub(all) enum ToolLiteral {
   Scalar(String)
@@ -357,6 +376,7 @@ pub(all) struct ValueIsRefDef {
   value : ValueIsLiteralDef
 }
 
+#alias(WireFunctionType)
 pub(all) struct WireToolType {
   encoder : @schema.WireTypeEncoder
   index : Int32
@@ -366,6 +386,7 @@ pub(all) struct WireToolType {
 pub using @golemcloud/golem_sdk/interface/golem/agent/common {type Principal}
 
 // Traits
+#alias(FunctionErrorSchema)
 pub(open) trait ToolErrorSchema {
   fn error_cases() -> Result[Array[ErrorCaseDef], ToolBuildError]
   fn to_error_payload_value(Self) -> Result[(String, @schema_model.TypedSchemaValue), String]

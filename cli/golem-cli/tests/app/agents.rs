@@ -70,6 +70,25 @@ pub(super) fn streaming_agent(name: &str) -> String {
     format!(r#"StreamingRpcTarget("{name}")"#)
 }
 
+#[test]
+#[timeout("15 minutes")]
+async fn terminology_synonyms_preserve_deployed_queries() {
+    let ctx = streaming_invocation_context().await;
+    for (old, new, output_type) in [
+        ("agent-type", "actor-type", "agent-type.list"),
+        ("tool", "function", "tool.list"),
+    ] {
+        let old_output = ctx.cli([old, "list", flag::FORMAT, "json"]).await;
+        assert!(old_output.success_or_dump());
+        let new_output = ctx.cli([new, "list", flag::FORMAT, "json"]).await;
+        assert!(new_output.success_or_dump());
+        let old_values = old_output.stdout_json::<serde_json::Value>();
+        let new_values = new_output.stdout_json::<serde_json::Value>();
+        assert!(old_values.iter().any(|value| value["$type"] == output_type));
+        assert_eq!(new_values, old_values);
+    }
+}
+
 async fn start_interrupting_websocket_proxy(
     upstream: &str,
     truncate_accepted_frame: bool,

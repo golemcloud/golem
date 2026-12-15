@@ -181,6 +181,8 @@ describe('tool middleware registry and guest boundary', () => {
     universalToolMiddleware({
       name: 'universal-boundary',
       invoke: async (request, { underlying }) => {
+        expect(request.functionName).toBe(request.toolName);
+        expect(request.functionMetadata).toBe(request.toolMetadata);
         observed(request.toolName, request.toolMetadata, request.principal);
         return underlying.invokeAndAwait(request.commandPath, request.input, undefined);
       },

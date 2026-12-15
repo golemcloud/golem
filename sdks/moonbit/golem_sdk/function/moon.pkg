@@ -1,0 +1,6 @@
+import {
+  "golemcloud/golem_sdk/tool",
+  "golemcloud/golem_sdk/function-core" @core,
+}
+
+supported_targets = "+wasm"

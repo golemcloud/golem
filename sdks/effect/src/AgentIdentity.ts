@@ -110,3 +110,5 @@ export const make = (
   })
 
 export { rawPhantomId }
+/** Actor identity failure; retains its original tag. @since 1.6.0 @category errors */
+export { AgentIdentityError as ActorIdentityError } from "./internal/agentIdentityError.js"

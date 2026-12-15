@@ -1960,6 +1960,7 @@ async fn cancel_output(
 }
 
 ///|
+#alias(invoke_streaming_actor)
 pub async fn invoke_streaming_agent(
   context : StreamEncodeContext,
   constructor_codec : PublicValueCodec,

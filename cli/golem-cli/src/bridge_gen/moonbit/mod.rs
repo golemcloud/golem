@@ -1199,6 +1199,16 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue, allowed : Array[
             writer.dedent();
             writer.line("}");
             writer.blank();
+
+            let actor_id = self.actor_identity_accessor("actor_id");
+            writer.line(format!(
+                "pub fn {agent}::{actor_id}(self : {agent}) -> @runtime.ActorId {{"
+            ));
+            writer.indent();
+            writer.line("self.agent_id()");
+            writer.dedent();
+            writer.line("}");
+            writer.blank();
         }
 
         self.write_constructors(writer, &agent, &agent_type_name)?;
@@ -1232,6 +1242,16 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue, allowed : Array[
             ));
             writer.indent();
             writer.line("self.client.get_agent_id()");
+            writer.dedent();
+            writer.line("}");
+            writer.blank();
+
+            let actor_id = self.actor_identity_accessor("get_actor_id");
+            writer.line(format!(
+                "pub fn {client}::{actor_id}(self : {client}) -> String raise @common.AgentError {{"
+            ));
+            writer.indent();
+            writer.line("self.get_agent_id()");
             writer.dedent();
             writer.line("}");
             writer.blank();
@@ -2550,6 +2570,33 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue, allowed : Array[
             bases.push(candidate);
         }
         bases
+    }
+
+    fn actor_identity_accessor(&self, name: &str) -> String {
+        let mut reserved: Vec<String> = RESERVED_METHOD_NAMES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        reserved.extend(
+            [
+                "get_agent_id",
+                "phantom_id",
+                "drop",
+                "scoped",
+                "set_default_scope_card",
+            ]
+            .map(str::to_string),
+        );
+        for base in self.method_base_idents(&self.agent_type.methods) {
+            reserved.extend([
+                base.clone(),
+                format!("trigger_{base}"),
+                format!("schedule_{base}"),
+                format!("schedule_cancelable_{base}"),
+            ]);
+        }
+        let reserved_refs: Vec<&str> = reserved.iter().map(String::as_str).collect();
+        unique_idents_with_reserved(vec![name.to_string()], &reserved_refs).remove(0)
     }
 
     fn record_field_idents(&self, fields: &[golem_common::schema::NamedFieldType]) -> Vec<String> {
@@ -4035,6 +4082,65 @@ mod tests {
         let client = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
         assert!(!client.contains("pub(all) enum Multimodal0 {"));
         assert!(client.contains("pub(all) enum Multimodal1 {"));
+    }
+
+    #[test]
+    fn moonbit_actor_identity_synonyms_preserve_user_method_allocation() {
+        let agent_type = AgentTypeSchema {
+            kind: golem_common::schema::agent::AgentTypeKind::Regular,
+            type_name: AgentTypeName("IdentityFixture".to_string()),
+            description: String::new(),
+            source_language: "moonbit".to_string(),
+            schema: SchemaGraph::empty(),
+            constructor: AgentConstructorSchema {
+                name: None,
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![]),
+            },
+            methods: ["actor_id", "actor_id_2", "get_actor_id", "get_actor_id_2"]
+                .into_iter()
+                .map(|name| AgentMethodSchema {
+                    name: name.to_string(),
+                    description: String::new(),
+                    prompt_hint: None,
+                    input_schema: InputSchema::parameters(vec![]),
+                    output_schema: OutputSchema::Single(Box::new(SchemaType::string())),
+                    http_endpoint: vec![],
+                    read_only: None,
+                })
+                .collect(),
+            dependencies: vec![],
+            mode: AgentMode::Durable,
+            http_mount: None,
+            snapshotting: Snapshotting::Disabled(Empty {}),
+            config: vec![],
+        };
+        for mode in [
+            MoonBitBridgeMode::ExternalRest,
+            MoonBitBridgeMode::GuestWasmRpc,
+        ] {
+            let dir = TempDir::new().unwrap();
+            let target = Utf8Path::from_path(dir.path()).unwrap();
+            let generator =
+                MoonBitBridgeGenerator::new_with_mode(agent_type.clone(), target, true, mode)
+                    .unwrap();
+            let before = generator.method_base_idents(&agent_type.methods);
+            assert_eq!(
+                before,
+                ["actor_id", "actor_id_2", "get_actor_id", "get_actor_id_2"]
+            );
+            let alias = if mode == MoonBitBridgeMode::ExternalRest {
+                "actor_id"
+            } else {
+                "get_actor_id"
+            };
+            assert_eq!(
+                generator.actor_identity_accessor(alias),
+                format!("{alias}_3")
+            );
+            assert_eq!(generator.method_base_idents(&agent_type.methods), before);
+        }
     }
 
     #[test]

@@ -1,11 +1,13 @@
 ///|
 /// Enumerate the tools this component exposes.
+#alias(discover_functions)
 pub fn discover_tools() -> Result[Array[@common.Tool], @types.ToolError] {
   Ok(@tool.discover_tools())
 }
 
 ///|
 /// Look up a single tool by name.
+#alias(get_function)
 pub fn get_tool(name : String) -> Result[@common.Tool, @types.ToolError] {
   @tool.get_registered_tool(name)
 }

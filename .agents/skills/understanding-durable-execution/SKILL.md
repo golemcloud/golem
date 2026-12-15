@@ -1531,6 +1531,9 @@ Refusal readiness uses `AgentStatusRecord.entity_replay_progress`, folded increm
 the status. Completed entity boundaries freeze the terminal and last required entry; open scopes
 retain the routes needed to continue a later fold. Replay installs horizon-covering evidence
 through the FIFO repaired-status path before exposing its generation or an extended target.
+After the startup commit, both generation installation paths take the replay horizon from the
+same repaired-status snapshot that supplies the entity evidence. They do not sample the mutable
+oplog tip: it can include an append that the status has not folded yet.
 Readiness checks read no oplog entries or payloads: they require the matching boundary, cursor
 progress through its watermark, no retained Start in the entity subtree, and acknowledged guest
 delivery without a latched failure. Missing evidence is not readiness.
@@ -2147,6 +2150,8 @@ supported"); an entity body's synchronous call into its owner must pass
 `OwnerLane::ensure_synchronous_owner_call` (`WouldDeadlock` otherwise).
 
 ## Snapshots and updates
+
+`Idle` is an oplog status and does not imply a resident invocation loop. For an automatic update of an `Idle` or `Running` agent, `Worker::update` requests `Restart` after committing `PendingUpdate`. Unless `disable_wakeup` is set, it also calls `start_if_needed` so an unloaded agent can apply the update without an invocation. Test this with metadata reads alone: invoking a method would wake the agent and hide a missing start.
 
 `EveryNInvocation` counts per agent, not per residency. The status fold increments `AgentStatusRecord::invocations_since_snapshot` for each surviving `AgentInvocationFinished` and resets it at each surviving `Snapshot`. Constructors and returned method errors count; traps, failed manual updates and duplicate queue removal do not. Deleted history does not count, but history skipped during snapshot recovery does. The cached count and checkpoints are reconstructed from the oplog when unavailable, so loop rebuilds and executor restart preserve it. A blocked or failed save retries after the next completed invocation, not in an idle loop. A trapped save reconstructs the Store before the next invocation. The oplog format is unchanged.
 

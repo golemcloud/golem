@@ -77,6 +77,7 @@ pub fn[T : WireSchema] wire_schema(TypeTag[T]) -> @types.SchemaGraph
 pub fn wire_variant(WireReader, Int32, Int32, String) -> @types.VariantValuePayload raise WireError
 
 // Errors
+#alias(ActorStreamReadError)
 #derive(Eq, @debug.Debug)
 pub suberror AgentStreamReadError {
   Ownership(String)
@@ -113,6 +114,7 @@ pub(all) suberror WireError {
 }
 
 // Types and methods
+#alias(ActorBinary)
 #derive(Eq, @debug.Debug)
 pub(all) struct AgentBinary {
   bytes : Bytes
@@ -124,6 +126,7 @@ pub impl IntoSchema for AgentBinary
 pub impl IntoWire for AgentBinary
 pub impl WireSchema for AgentBinary
 
+#alias(ActorStream)
 pub(all) struct AgentStream[T] {
   // private fields
 }
@@ -141,12 +144,14 @@ pub impl[T : IntoSchema] IntoSchema for AgentStream[T]
 pub impl[T] IntoWire for AgentStream[T]
 pub impl[T : WireSchema] WireSchema for AgentStream[T]
 
+#alias(ActorStreamWriteOutcome)
 #derive(Eq, @debug.Debug)
 pub(all) enum AgentStreamWriteOutcome {
   Accepted
   PeerDropped
 }
 
+#alias(ActorStreamWriter)
 pub struct AgentStreamWriter[T] {
   // private fields
 }

@@ -28,6 +28,7 @@ const externalPackages = (id) =>
   id === "node:sqlite" ||
   id === "effect" ||
   id === "effect/http" ||
+  id === "effect/workflow" ||
   id.startsWith("golem:") ||
   id.startsWith("wasi:") ||
   id === "agent-guest"

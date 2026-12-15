@@ -170,10 +170,22 @@ impl RustRuntimeConfig {
                         pub value: T,
                     }
 
+                    impl<T> EphemeralInvocationResult<T> {
+                        pub fn actor_id(&self) -> &golem_client::model::AgentId {
+                            &self.agent_id
+                        }
+                    }
+
                     #[derive(Debug, Clone)]
                     pub struct EphemeralInvocationReceipt {
                         pub agent_id: golem_client::model::AgentId,
                         pub idempotency_key: String,
+                    }
+
+                    impl EphemeralInvocationReceipt {
+                        pub fn actor_id(&self) -> &golem_client::model::AgentId {
+                            &self.agent_id
+                        }
                     }
 
                     pub mod schema {
@@ -661,8 +673,17 @@ impl RustBridgeGenerator {
             quote! { agent_config: Vec<golem_client::model::AgentConfigEntryDto>, }
         });
         let agent_id_accessor = (self.agent_type.mode == AgentMode::Durable).then(|| {
+            let mut names = ParameterNaming::new();
+            for method in &self.agent_type.methods {
+                names.reserve(self.method_ident(method).to_string());
+                names.reserve(self.trigger_method_ident(method).to_string());
+                names.reserve(self.schedule_method_ident(method).to_string());
+                names.reserve(self.internal_method_ident(method).to_string());
+            }
+            let actor_id = Self::ident_from_name(names.fresh("actor_id"));
             quote! {
                 pub fn agent_id(&self) -> &golem_client::model::AgentId { &self.agent_id }
+                pub fn #actor_id(&self) -> &golem_client::model::AgentId { self.agent_id() }
             }
         });
         let ephemeral_local_return = (self.agent_type.mode == AgentMode::Ephemeral).then(|| {
@@ -5017,6 +5038,29 @@ mod tests {
         assert!(rendered.contains("pub use golem_common :: agentic :: *"));
         assert!(rendered.contains("golem_client :: api :: AgentClient :: create_agent"));
         assert!(rendered.contains("reqwest_middleware :: ClientWithMiddleware"));
+    }
+
+    #[test]
+    fn terminology_synonyms_external_actor_identity_avoids_user_methods() {
+        let mut agent_type = minimal_agent_type("AlphaAgent");
+        agent_type.mode = AgentMode::Durable;
+        agent_type.methods.push(AgentMethodSchema {
+            name: "actor_id".into(),
+            description: String::new(),
+            prompt_hint: None,
+            input_schema: InputSchema::parameters(vec![]),
+            output_schema: OutputSchema::Unit,
+            http_endpoint: vec![],
+            read_only: None,
+        });
+        let mut generator = RustBridgeGenerator::new(agent_type, Utf8Path::new("."), true).unwrap();
+        let tokens = generator.generate_lib_rs_tokens().unwrap();
+        let file: syn::File = syn::parse2(tokens).unwrap();
+        let source = prettyplease::unparse(&file);
+        assert!(source.contains("pub async fn actor_id("));
+        assert!(source.contains("pub fn actor_id1("));
+        assert!(source.contains("pub fn agent_id("));
+        assert_eq!(source.matches("pub fn actor_id(&self)").count(), 2);
     }
 
     #[test]

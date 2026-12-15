@@ -109,11 +109,17 @@ try {
     `import { Effect, Schema } from "effect"
 import { WitCodec } from "@golemcloud/effect-golem"
 import { defineAgent } from "@golemcloud/effect-golem/Agent"
+import { defineActor } from "@golemcloud/effect-golem/Actor"
+import * as FunctionApi from "@golemcloud/effect-golem/Function"
+import * as Tool from "@golemcloud/effect-golem/Tool"
 import { method } from "@golemcloud/effect-golem/Method"
 import { UnsupportedSchemaError } from "@golemcloud/effect-golem/WitCodec"
 
 if (WitCodec.UnsupportedSchemaError !== UnsupportedSchemaError)
   throw new Error("WitCodec root and subpath imports have different identities")
+if (defineActor !== defineAgent || FunctionApi.FunctionClient !== Tool.ToolClient ||
+    FunctionApi.FunctionTransport !== Tool.ToolTransport)
+  throw new Error("Actor/function component facades changed runtime identities")
 
 defineAgent({
   name: "PackedCounter",
@@ -348,6 +354,11 @@ export async function load(url, context, nextLoad) {
       "--eval",
       `import assert from "node:assert/strict";
 const root = await import(${JSON.stringify(manifest.name)});
+assert.equal(root.Actor.defineActor, root.Agent.defineAgent);
+assert.equal(root.Function.FunctionClient, root.Tool.ToolClient);
+assert.equal(root.Function.FunctionTransport, root.Tool.ToolTransport);
+assert.equal(root.Ids.ActorId, root.Ids.AgentId);
+assert.equal(root.Schema.ActorStream, root.Schema.AgentStream);
 for (const name of ${JSON.stringify(uniquePublicModules)}) {
   const module = await import(name);
   const namespace = name.slice(${manifest.name.length + 1});

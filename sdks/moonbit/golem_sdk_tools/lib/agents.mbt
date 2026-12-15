@@ -294,7 +294,7 @@ fn extract_agent_mode(attrs : @list.List[@attribute.Attribute]) -> AgentMode {
   let mut result = Durable
   attrs.each(fn(attr) {
     match attr.parsed {
-      Some(Apply({ qual: Some("derive"), name: "agent", }, props)) =>
+      Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) =>
         props.each(fn(prop) {
           match prop {
             Expr(String(s)) =>
@@ -322,7 +322,7 @@ fn extract_agent_snapshotting(
   let mut result = Disabled
   attrs.each(fn(attr) {
     match attr.parsed {
-      Some(Apply({ qual: Some("derive"), name: "agent", }, props)) =>
+      Some(Apply({ qual: Some("derive"), name: "agent" | "actor", }, props)) =>
         props.each(fn(prop) {
           match prop {
             Labeled("snapshotting", String(s)) => {
@@ -641,7 +641,14 @@ pub fn is_multimodal_type(pt : ParamType) -> Bool {
 /// Returns true if the parameter type is `Principal` or `@common.Principal`.
 pub fn is_principal_type(pt : ParamType) -> Bool {
   match pt {
-    Simple(name) => name == "Principal" || name == "@common.Principal"
+    Simple(
+      "Principal"
+      | "@common.Principal"
+      | "@agentCommon.Principal"
+      | "@actorCommon.Principal"
+      | "@tool.Principal"
+      | "@function.Principal",
+    ) => true
     _ => false
   }
 }
@@ -1443,6 +1450,7 @@ fn validate_snapshot_loader(
 ///|
 /// Parses agent definitions from source files. Finds `#derive.agent` structs,
 /// their constructors, and public methods.
+#alias(parse_actors)
 pub fn parse_agents(
   files : Array[(String, String)],
 ) -> Array[AgentInfo] raise AgentParseError {
@@ -1484,8 +1492,7 @@ pub fn parse_agents(
         let router = has_http_annotation(type_decl.attrs, "http_router")
         let mut is_agent = false
         type_decl.attrs.each(fn(attr) {
-          if attr.raw == "#derive.agent" ||
-            attr.raw.has_prefix("#derive.agent(") {
+          if derive_props(attr, "agent") is Some(_) {
             is_agent = true
           }
         })

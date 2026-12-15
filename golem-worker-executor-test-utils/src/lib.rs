@@ -55,9 +55,9 @@ use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
 use golem_common::model::oplog::{
     AgentError, HostResponse, HostResponseEntityInvocation,
     HostResponseP3HttpClientConsumeBodyChunk, OplogEntry, OplogPayload, PayloadId, RawOplogPayload,
-    SnapshotAssistedUpdateDetails, host_functions::HostFunctionName, types::ObjectMetadata,
-    types::SerializableEntityBodyExecution, types::SerializableP3HttpBodyChunk,
-    types::SerializableToolOperationTerminal,
+    SnapshotAssistedUpdateDetails, UpdateDescription, host_functions::HostFunctionName,
+    types::ObjectMetadata, types::SerializableEntityBodyExecution,
+    types::SerializableP3HttpBodyChunk, types::SerializableToolOperationTerminal,
 };
 mod oplog_fixture;
 use golem_common::model::agent::{AgentConfigEntryDto, AgentMetadataDto};
@@ -1542,7 +1542,29 @@ impl TestWorkerExecutor {
             .append_after_commit
             .lock()
             .unwrap()
-            .insert(agent_id.clone());
+            .insert(
+                agent_id.clone(),
+                OplogEntry::Suspend {
+                    timestamp: golem_common::model::Timestamp::now_utc(),
+                },
+            );
+    }
+
+    /// Appends the `PendingUpdate` that an automatic update request writes, buffered after the
+    /// next source commit has flushed.
+    pub fn append_automatic_update_after_next_oplog_commit(
+        &self,
+        agent_id: &AgentId,
+        target_revision: ComponentRevision,
+    ) {
+        self.additional_test_deps
+            .append_after_commit
+            .lock()
+            .unwrap()
+            .insert(
+                agent_id.clone(),
+                OplogEntry::pending_update(UpdateDescription::Automatic { target_revision }, None),
+            );
     }
 
     pub async fn commit_oplog(&self, agent_id: &AgentId) -> anyhow::Result<()> {
@@ -6463,15 +6485,13 @@ impl Oplog for TestOplog {
             .lock()
             .unwrap()
             .remove(&self.owned_agent_id.agent_id);
-        if append {
+        if let Some(entry) = append {
             // The injected entry is the point of the hook, so a refusal fails the test rather
             // than letting it pass against an oplog that never received it.
             self.oplog
-                .add(OplogEntry::Suspend {
-                    timestamp: golem_common::model::Timestamp::now_utc(),
-                })
+                .add(entry)
                 .await
-                .expect("append_after_next_oplog_commit was refused by the oplog");
+                .expect("the entry appended after the next commit was refused by the oplog");
         }
         committed
     }
@@ -7120,7 +7140,7 @@ pub struct AdditionalTestDeps {
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     prepared_instance_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
-    append_after_commit: Arc<std::sync::Mutex<HashSet<AgentId>>>,
+    append_after_commit: Arc<std::sync::Mutex<HashMap<AgentId, OplogEntry>>>,
     rdbms_tx_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
     /// One-shot gates pausing the first consume-body chunk `End` append of an
     /// agent inside the [`TestOplog`] wrapper — after the entry is durable in
@@ -7206,7 +7226,7 @@ impl AdditionalTestDeps {
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prepared_instance_gates: Arc::default(),
-            append_after_commit: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            append_after_commit: Arc::new(std::sync::Mutex::new(HashMap::new())),
             rdbms_tx_failures,
             consume_body_chunk_end_gates: Arc::new(scc::HashMap::new()),
             agent_initialization_enqueue_gates: Arc::new(scc::HashMap::new()),

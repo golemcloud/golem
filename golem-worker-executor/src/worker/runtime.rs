@@ -912,7 +912,7 @@ impl RunningWorker {
             parent
                 .commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
-            let horizon = parent.oplog.current_oplog_index().await;
+            let status = parent.get_repaired_status().await?;
             let snapshot_index = replay.snapshot.map(|(index, _)| index);
             let baseline = owner_wallet::WalletBaseline::new(
                 parent.owned_agent_id.clone(),
@@ -930,7 +930,7 @@ impl RunningWorker {
                     skipped_regions.clone(),
                     snapshot_index,
                     baseline,
-                    horizon,
+                    status,
                     parent.tasks.clone(),
                     &wallet_installation_guard,
                 )

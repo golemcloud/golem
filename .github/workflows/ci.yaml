@@ -1305,7 +1305,7 @@ jobs:
       matrix:
         part:
           - name: check
-            test-args: --lib --bins --test agent --test http_router --test rich_tool_conformance --test tool_canonical --test schema_reexport --test reflection_recipe_compile
+            test-args: --lib --bins --test agent --test http_router --test rich_tool_conformance --test tool_canonical --test schema_reexport --test reflection_recipe_compile --test terminology_synonyms
           - name: tool
             test-args: --test tool
           - name: ui
@@ -1337,6 +1337,7 @@ jobs:
           reflection_recipe_compile
           rich_tool_conformance
           schema_reexport
+          terminology_synonyms
           tool
           tool_canonical
           ui'

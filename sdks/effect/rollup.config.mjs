@@ -20,21 +20,23 @@ const external = (id) =>
   id === "effect" ||
   id === "effect/http" ||
   id === "effect/http-api" ||
+  id === "effect/workflow" ||
   id === "@golemcloud/effect-golem" ||
   id.startsWith("@golemcloud/effect-golem/") ||
   id.startsWith("golem:") ||
   id.startsWith("wasi:")
 
-const httpFacades = [
+const sharedFacades = [
   ["effect/http", "GolemHttp", "effect-http"],
   ["./src/effect-httpapi-shared.mjs", "GolemHttpApi", "effect-httpapi"],
+  ["effect/workflow", "GolemWorkflow", "effect-workflow"],
 ].map(([specifier, namespace, name]) => ({
   input: `\0${name}`,
   output: { file: `dist/${name}.mjs`, format: "esm" },
   external: ["effect"],
   plugins: [
     {
-      name: "shared-effect-http",
+      name: "shared-effect-facade",
       resolveId(id) {
         return id === `\0${name}` ? id : null
       },
@@ -51,7 +53,7 @@ const httpFacades = [
 }))
 
 export default defineConfig([
-  ...httpFacades,
+  ...sharedFacades,
   {
     input: "src/index.ts",
     output: {

@@ -82,6 +82,34 @@ export type {
 export { Uuid } from '../uuid';
 export { ComponentId, AccountId, EnvironmentId } from '../ids';
 
+export {
+  updateAgent as updateActor,
+  forkAgent as forkActor,
+  revertAgent as revertActor,
+} from 'golem:api/host@1.5.0';
+export {
+  resolveAgentId as resolveActorId,
+  resolveAgentIdStrict as resolveActorIdStrict,
+  getAgentMetadata as getActorMetadata,
+  getAgents as getActors,
+  GetAgents as GetActors,
+  getRawSelfAgentId as getRawSelfActorId,
+};
+export type { AgentId as ActorId, AgentMetadata as ActorMetadata };
+export type {
+  AgentStatus as ActorStatus,
+  AgentNameFilter as ActorNameFilter,
+  AgentStatusFilter as ActorStatusFilter,
+  AgentVersionFilter as ActorVersionFilter,
+  AgentCreatedAtFilter as ActorCreatedAtFilter,
+  AgentEnvFilter as ActorEnvFilter,
+  AgentConfigVarsFilter as ActorConfigVarsFilter,
+  AgentPropertyFilter as ActorPropertyFilter,
+  AgentAllFilter as ActorAllFilter,
+  AgentAnyFilter as ActorAnyFilter,
+  RevertAgentTarget as RevertActorTarget,
+} from 'golem:api/host@1.5.0';
+
 /**
  * Represents a Golem agent, consisting of a component ID and the agent's string identifier.
  */

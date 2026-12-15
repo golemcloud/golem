@@ -37,6 +37,16 @@ import scala.scalajs.js.JSConverters._
  */
 object ToolWireInterop {
 
+  def functionMiddlewareToJs(middleware: ToolMiddlewareDescriptor): JsToolMiddleware   = toolMiddlewareToJs(middleware)
+  def functionMiddlewareFromJs(middleware: JsToolMiddleware): ToolMiddlewareDescriptor = toolMiddlewareFromJs(
+    middleware
+  )
+  def functionToJs(function: WitTool): JsTool                          = toolToJs(function)
+  def functionFromJs(function: JsTool): WitTool                        = toolFromJs(function)
+  def functionErrorToJs(error: WitToolError): JsToolError              = toolErrorToJs(error)
+  def functionErrorToJsAsync(error: WitToolError): Future[JsToolError] = toolErrorToJsAsync(error)
+  def functionErrorFromJs(error: JsToolError): WitToolError            = toolErrorFromJs(error)
+
   // ===========================================================================
   // Public entry points
   // ===========================================================================

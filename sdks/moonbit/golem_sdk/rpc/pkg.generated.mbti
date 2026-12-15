@@ -16,6 +16,7 @@ pub fn[T : @schema.IntoSchema] typed_config_value(Array[String], T) -> @common.T
 // Errors
 
 // Types and methods
+#alias(ActorClient)
 pub(all) struct AgentClient {
   agent_type_name : String
   constructor_input : @types.SchemaValueTree
@@ -28,6 +29,7 @@ pub fn AgentClient::drop(Self) -> Unit
 pub fn AgentClient::ephemeral(String, @types.SchemaValueTree) -> Self
 pub fn AgentClient::ephemeral_with_config(String, @types.SchemaValueTree, Array[@common.TypedAgentConfigValue]) -> Self
 pub fn AgentClient::get(String, @types.SchemaValueTree) -> Self
+#alias(get_actor_id)
 pub fn AgentClient::get_agent_id(Self) -> String raise @common.AgentError
 pub fn AgentClient::get_phantom(String, @types.SchemaValueTree, @schema.Uuid) -> Self
 pub fn AgentClient::get_phantom_with_config(String, @types.SchemaValueTree, @schema.Uuid, Array[@common.TypedAgentConfigValue]) -> Self
@@ -63,6 +65,7 @@ pub(all) struct ScheduledInvocationReceipt {
 // Type aliases
 
 // Traits
+#alias(ActorConfigOverrides)
 pub(open) trait AgentConfigOverrides {
   fn typed_values(Self) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError
 }

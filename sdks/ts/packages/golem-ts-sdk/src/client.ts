@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 // Wasm-RPC clients attached to agent definitions. `def.client.get(id)` returns a
 // typed proxy that calls a remote agent declared with the same definition. The wire encoding
 // is built from the LOCAL def's `SchemaCodec`s — the same codecs the exported
@@ -46,6 +47,7 @@ import type {
   FullAgentClientShape,
   MethodOnlyAgentClientDefinition,
   FullAgentClientDefinition,
+  FullAgentClientDefinitionView,
   CallerInput,
   ConfigSpec,
   IdRecord,
@@ -160,6 +162,13 @@ export interface PhantomClientDetails<Methods extends MethodsRecord> {
   readonly phantomId: Uuid;
 }
 
+/** SDK-produced phantom allocation with forwarding actor aliases. */
+export interface PhantomClientDetailsView<
+  Methods extends MethodsRecord,
+> extends PhantomClientDetails<Methods> {
+  readonly actorId: ParsedAgentId;
+}
+
 /** Address existing agents or create a fresh phantom agent client. */
 type ConfigObjectShapeOf<S> = S extends { readonly shape: infer Shape }
   ? Shape
@@ -209,6 +218,19 @@ export interface RemoteClientFactory<
   ): PhantomClientDetails<Methods>;
 }
 
+/** SDK-produced durable factory whose phantom allocations include actor aliases. */
+export interface RemoteClientFactoryView<
+  Id extends IdRecord,
+  Methods extends MethodsRecord,
+  Config extends ConfigSpec = {},
+> extends RemoteClientFactory<Id, Methods, Config> {
+  newPhantom(
+    id: InferRecord<CallerInput<Id>>,
+    config?: ConfigOverrides<Config>,
+    options?: RemoteClientOptions,
+  ): PhantomClientDetailsView<Methods>;
+}
+
 /** Creates logical ephemeral clients whose final identity is allocated per invocation. */
 export interface EphemeralRemoteClientFactory<
   Id extends IdRecord,
@@ -238,6 +260,16 @@ export type FullAgentClientFactory<
 > = Mode extends 'ephemeral'
   ? EphemeralRemoteClientFactory<Id, Methods, Config>
   : RemoteClientFactory<Id, Methods, Config>;
+
+/** SDK-produced lifecycle factory with enriched durable phantom allocations. */
+export type FullAgentClientFactoryView<
+  Id extends IdRecord,
+  Methods extends MethodsRecord,
+  Config extends ConfigSpec,
+  Mode extends 'durable' | 'ephemeral',
+> = Mode extends 'ephemeral'
+  ? EphemeralRemoteClientFactory<Id, Methods, Config>
+  : RemoteClientFactoryView<Id, Methods, Config>;
 
 export type FullAgentClientSpec<
   Id extends IdRecord,
@@ -269,14 +301,14 @@ export function defineAgentClient<
   Config extends ConfigSpec = {},
 >(
   spec: FullAgentClientSpec<Id, Methods, Config, 'ephemeral'>,
-): FullAgentClientDefinition<Id, Methods, Config, 'ephemeral'>;
+): FullAgentClientDefinitionView<Id, Methods, Config, 'ephemeral'>;
 export function defineAgentClient<
   Id extends IdRecord,
   Methods extends MethodsRecord,
   Config extends ConfigSpec = {},
 >(
   spec: FullAgentClientSpec<Id, Methods, Config, 'durable'>,
-): FullAgentClientDefinition<Id, Methods, Config, 'durable'>;
+): FullAgentClientDefinitionView<Id, Methods, Config, 'durable'>;
 export function defineAgentClient<Methods extends MethodsRecord>(
   spec: MethodOnlyAgentClientSpec<Methods>,
 ): MethodOnlyAgentClientDefinition<Methods>;
@@ -310,7 +342,19 @@ function defineAgentClientImpl(spec: {
         config: spec.config,
         mode: spec.mode ?? 'durable',
       };
-    return Object.freeze({ ...full, ...buildAgentClientSurface(full, true) });
+    const surface = buildAgentClientSurface(full, true);
+    return Object.freeze(
+      nonEnumerableAliases(
+        {
+          ...full,
+          ...surface,
+          get actorId() {
+            return surface.agentId;
+          },
+        },
+        'actorId',
+      ),
+    );
   }
   if (
     spec.name !== undefined ||
@@ -668,10 +712,11 @@ export function buildAgentClientSurface<
 ): {
   client: Mode extends 'ephemeral'
     ? EphemeralRemoteClientFactory<Id, Methods, Config>
-    : RemoteClientFactory<Id, Methods, Config>;
+    : RemoteClientFactoryView<Id, Methods, Config>;
   agentId: Mode extends 'ephemeral'
     ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
     : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId;
+  actorId: FullAgentClientDefinition<Id, Methods, Config, Mode>['agentId'];
   [bindAgentClient](
     agentId: ParsedAgentId,
     config?: ConfigOverrides<Config>,
@@ -716,16 +761,23 @@ export function buildAgentClientSurface<
     id: InferRecord<CallerInput<Id>>,
     config?: ConfigOverrides<Config>,
     options?: RemoteClientOptions,
-  ): PhantomClientDetails<Methods> | RemoteClient<Methods, 'ephemeral'> => {
+  ): PhantomClientDetailsView<Methods> | RemoteClient<Methods, 'ephemeral'> => {
     if (def.mode === 'ephemeral') {
       return createClient(id, undefined, config, options) as RemoteClient<Methods, 'ephemeral'>;
     }
     const phantomId = Uuid.generate();
-    return {
-      client: createClient(id, phantomId, config, options) as RemoteClient<Methods>,
-      agentId: createAgentId(id, phantomId),
-      phantomId,
-    };
+    const agentId = createAgentId(id, phantomId);
+    return nonEnumerableAliases(
+      {
+        client: createClient(id, phantomId, config, options) as RemoteClient<Methods>,
+        agentId,
+        get actorId() {
+          return agentId;
+        },
+        phantomId,
+      },
+      'actorId',
+    );
   };
 
   let client;
@@ -742,30 +794,36 @@ export function buildAgentClientSurface<
       getPhantom: (id, phantomId, config, options) =>
         createClient(id, phantomId, config, options) as RemoteClient<Methods>,
       newPhantom,
-    } as RemoteClientFactory<Id, Methods, Config>;
+    } as RemoteClientFactoryView<Id, Methods, Config>;
   }
 
-  return {
-    client: client as Mode extends 'ephemeral'
-      ? EphemeralRemoteClientFactory<Id, Methods, Config>
-      : RemoteClientFactory<Id, Methods, Config>,
-    agentId: createAgentId as Mode extends 'ephemeral'
-      ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
-      : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId,
-    [bindAgentClient](agentId, config, options) {
-      const entries = config
-        ? encodeConfigOverrides(configDecls, config as Record<string, unknown>)
-        : [];
-      return bindExistingAgent(
-        def.name,
-        idCodecs,
-        methodCodecs,
-        fallible,
-        agentId,
-        def.mode,
-        entries,
-        options,
-      );
+  return nonEnumerableAliases(
+    {
+      client: client as Mode extends 'ephemeral'
+        ? EphemeralRemoteClientFactory<Id, Methods, Config>
+        : RemoteClientFactoryView<Id, Methods, Config>,
+      agentId: createAgentId as Mode extends 'ephemeral'
+        ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
+        : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId,
+      get actorId() {
+        return this.agentId;
+      },
+      [bindAgentClient](agentId, config, options) {
+        const entries = config
+          ? encodeConfigOverrides(configDecls, config as Record<string, unknown>)
+          : [];
+        return bindExistingAgent(
+          def.name,
+          idCodecs,
+          methodCodecs,
+          fallible,
+          agentId,
+          def.mode,
+          entries,
+          options,
+        );
+      },
     },
-  };
+    'actorId',
+  );
 }

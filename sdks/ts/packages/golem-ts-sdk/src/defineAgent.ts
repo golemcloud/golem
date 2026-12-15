@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 // The config-object authoring surface. A `defineAgent` definition carries the
 // structural definition (name + identity + methods); the paired
 // `.implement({ init, methods })` carries plain-async handlers whose `this` is
@@ -33,7 +34,7 @@ import type { Secret } from './secret';
 import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { buildAgentClientSurface } from './client';
 import type { RouterMountOptions } from './httpRouterContract';
-import type { FullAgentClientFactory } from './client';
+import type { FullAgentClientFactory, FullAgentClientFactoryView } from './client';
 import type { MultipartSnapshot } from './snapshot';
 
 export type { ConfigSpec } from './config';
@@ -167,12 +168,21 @@ export interface SnapshotRestoreContext<
   readonly agentId: ParsedAgentId;
 }
 
+/** SDK-produced restoration context with forwarding actor aliases. */
+export interface SnapshotRestoreContextView<
+  Id extends IdRecord,
+  Config extends ConfigSpec = {},
+> extends SnapshotRestoreContext<Id, Config> {
+  readonly actorId: ParsedAgentId;
+}
+
 export type AgentImplementation<
   Id extends IdRecord,
   Methods extends MethodsRecord,
   Config extends ConfigSpec,
   State extends object,
   HasSnapshotState extends boolean | StandardSchemaV1 = false,
+  RestoreContext extends SnapshotRestoreContext<Id, Config> = SnapshotRestoreContext<Id, Config>,
 > = {
   init: (ctx: InitContext<Id, Config>) => State | Promise<State>;
   /** One handler per declared method; `this` is bound to `State` + SDK helpers. */
@@ -191,18 +201,14 @@ export type AgentImplementation<
         load: (
           this: void,
           saved: MultipartSnapshot<StandardSchemaV1.InferOutput<HasSnapshotState>>,
-          ctx: SnapshotRestoreContext<Id, Config>,
+          ctx: RestoreContext,
         ) => State | Promise<State>;
       };
     }
   : {
       /** Custom byte hooks, or a restoration factory for automatic typed saving. */
       snapshot?: {
-        load: (
-          this: void,
-          bytes: Uint8Array,
-          ctx: SnapshotRestoreContext<Id, Config>,
-        ) => State | Promise<State>;
+        load: (this: void, bytes: Uint8Array, ctx: RestoreContext) => State | Promise<State>;
       } & (HasSnapshotState extends true
         ? {
             save?: (this: State & AgentContext<Config>) => Uint8Array | Promise<Uint8Array>;
@@ -249,6 +255,7 @@ export interface FullAgentClientDefinition<
   readonly agentId: Mode extends 'ephemeral'
     ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
     : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId;
+  readonly actorId: FullAgentClientDefinition<Id, Methods, Config, Mode>['agentId'];
   /** A client factory compiled from this definition's local schemas. */
   readonly client: FullAgentClientFactory<Id, Methods, Config, Mode>;
   [bindAgentClient](
@@ -256,6 +263,16 @@ export interface FullAgentClientDefinition<
     config?: import('./client').ConfigOverrides<Config>,
     options?: import('./client').RemoteClientOptions,
   ): import('./client').RemoteClient<Methods, Mode>;
+}
+
+/** SDK-produced definition whose durable factory provides actor aliases. */
+export interface FullAgentClientDefinitionView<
+  Id extends IdRecord,
+  Methods extends MethodsRecord,
+  Config extends ConfigSpec = {},
+  Mode extends 'durable' | 'ephemeral' = 'durable',
+> extends FullAgentClientDefinition<Id, Methods, Config, Mode> {
+  readonly client: FullAgentClientFactoryView<Id, Methods, Config, Mode>;
 }
 
 export interface AgentDefinition<
@@ -273,8 +290,27 @@ export interface AgentDefinition<
         ? unknown
         : StandardSchemaV1.InferOutput<StateSchema>),
   >(
-    impl: AgentImplementation<Id, Methods, Config, State, HasSnapshotState>,
+    impl: AgentImplementation<
+      Id,
+      Methods,
+      Config,
+      State,
+      HasSnapshotState,
+      SnapshotRestoreContextView<Id, Config>
+    >,
   ): AgentImpl;
+}
+
+/** SDK-produced agent definition whose durable factory provides actor aliases. */
+export interface AgentDefinitionView<
+  Id extends IdRecord,
+  Methods extends MethodsRecord,
+  Config extends ConfigSpec = {},
+  StateSchema extends StandardSchemaV1 = StandardSchemaV1,
+  Mode extends 'durable' | 'ephemeral' = 'durable',
+  HasSnapshotState extends boolean | StandardSchemaV1 = false,
+> extends AgentDefinition<Id, Methods, Config, StateSchema, Mode, HasSnapshotState> {
+  readonly client: FullAgentClientFactoryView<Id, Methods, Config, Mode>;
 }
 
 /**
@@ -405,7 +441,7 @@ export function defineAgent<
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode> & {
     snapshotting: { policy?: SnapshotPolicy; multipart: { state: StateSchema }; state?: never };
   },
-): AgentDefinition<Id, Methods, Config, StateSchema, Mode, StateSchema>;
+): AgentDefinitionView<Id, Methods, Config, StateSchema, Mode, StateSchema>;
 export function defineAgent<
   Id extends IdRecord,
   Methods extends MethodsRecord,
@@ -418,7 +454,7 @@ export function defineAgent<
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode> & {
     snapshotting: { policy?: SnapshotPolicy; state: StateSchema };
   },
-): AgentDefinition<Id, Methods, Config, StateSchema, Mode, true>;
+): AgentDefinitionView<Id, Methods, Config, StateSchema, Mode, true>;
 export function defineAgent<
   Id extends IdRecord,
   Methods extends MethodsRecord,
@@ -429,7 +465,7 @@ export function defineAgent<
   Mode extends 'durable' | 'ephemeral' = 'durable',
 >(
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode>,
-): AgentDefinition<Id, Methods, Config, StateSchema, Mode, false>;
+): AgentDefinitionView<Id, Methods, Config, StateSchema, Mode, false>;
 export function defineAgent<
   Id extends IdRecord,
   Methods extends MethodsRecord,
@@ -440,7 +476,7 @@ export function defineAgent<
   Mode extends 'durable' | 'ephemeral' = 'durable',
 >(
   spec: AgentSpec<Id, Methods, Config, MV, WV, StateSchema, Mode>,
-): AgentDefinition<Id, Methods, Config, StateSchema, Mode, boolean | StateSchema> {
+): AgentDefinitionView<Id, Methods, Config, StateSchema, Mode, boolean | StateSchema> {
   const name = spec.name;
   let registered: RegisteredAgent | undefined;
   try {
@@ -476,7 +512,7 @@ export function defineAgent<
   let implemented = false;
   let surface:
     | {
-        client: FullAgentClientFactory<Id, Methods, Config, Mode>;
+        client: FullAgentClientFactoryView<Id, Methods, Config, Mode>;
         agentId: FullAgentClientDefinition<Id, Methods, Config, Mode>['agentId'];
         [bindAgentClient]: FullAgentClientDefinition<
           Id,
@@ -487,61 +523,68 @@ export function defineAgent<
       }
     | undefined;
   const getSurface = () => (surface ??= buildAgentClientSurface(clientDefinition, false));
-  return {
-    ...clientDefinition,
-    get agentId() {
-      return getSurface().agentId;
-    },
-    get client() {
-      return getSurface().client;
-    },
-    [bindAgentClient](agentId, config) {
-      return getSurface()[bindAgentClient](agentId, config);
-    },
-    implement(impl) {
-      if (implemented) {
-        AgentTypeRegistry.recordRegistrationError(
-          name,
-          'Implementation failed: implement() was called more than once for this definition',
-        );
-        return { name };
-      }
-      implemented = true;
-      if (registered) {
-        try {
-          const policy = spec.snapshotting;
-          const enabled = policy !== undefined && policy !== 'disabled';
-          const hasStateSchema = typeof policy === 'object' && policy !== null && 'state' in policy;
-          const hasCustomSnapshot = impl.snapshot !== undefined;
-          if (
-            hasCustomSnapshot &&
-            (typeof impl.snapshot?.load !== 'function' ||
-              (typeof impl.snapshot?.save !== 'function' &&
-                !(hasStateSchema && impl.snapshot?.save === undefined)))
-          ) {
-            throw new Error('custom snapshotting requires both snapshot.save and snapshot.load');
-          }
-          if (
-            enabled &&
-            !hasStateSchema &&
-            (!hasCustomSnapshot || typeof impl.snapshot?.save !== 'function')
-          ) {
-            throw new Error(
-              'snapshotting without a state schema requires snapshot.save and snapshot.load',
-            );
-          }
-          registerAgentInitiator(
-            registered,
-            impl as unknown as Parameters<typeof registerAgentInitiator>[1],
-          );
-        } catch (error) {
+  return nonEnumerableAliases(
+    {
+      ...clientDefinition,
+      get agentId() {
+        return getSurface().agentId;
+      },
+      get actorId() {
+        return getSurface().agentId;
+      },
+      get client() {
+        return getSurface().client;
+      },
+      [bindAgentClient](agentId, config) {
+        return getSurface()[bindAgentClient](agentId, config);
+      },
+      implement(impl) {
+        if (implemented) {
           AgentTypeRegistry.recordRegistrationError(
             name,
-            `Implementation failed: ${error instanceof Error ? error.message : String(error)}`,
+            'Implementation failed: implement() was called more than once for this definition',
           );
+          return { name };
         }
-      }
-      return { name };
+        implemented = true;
+        if (registered) {
+          try {
+            const policy = spec.snapshotting;
+            const enabled = policy !== undefined && policy !== 'disabled';
+            const hasStateSchema =
+              typeof policy === 'object' && policy !== null && 'state' in policy;
+            const hasCustomSnapshot = impl.snapshot !== undefined;
+            if (
+              hasCustomSnapshot &&
+              (typeof impl.snapshot?.load !== 'function' ||
+                (typeof impl.snapshot?.save !== 'function' &&
+                  !(hasStateSchema && impl.snapshot?.save === undefined)))
+            ) {
+              throw new Error('custom snapshotting requires both snapshot.save and snapshot.load');
+            }
+            if (
+              enabled &&
+              !hasStateSchema &&
+              (!hasCustomSnapshot || typeof impl.snapshot?.save !== 'function')
+            ) {
+              throw new Error(
+                'snapshotting without a state schema requires snapshot.save and snapshot.load',
+              );
+            }
+            registerAgentInitiator(
+              registered,
+              impl as unknown as Parameters<typeof registerAgentInitiator>[1],
+            );
+          } catch (error) {
+            AgentTypeRegistry.recordRegistrationError(
+              name,
+              `Implementation failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+        return { name };
+      },
     },
-  };
+    'actorId',
+  );
 }

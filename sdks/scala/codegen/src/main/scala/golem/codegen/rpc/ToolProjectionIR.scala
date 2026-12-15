@@ -310,7 +310,9 @@ object ToolProjectionIR {
   private val knownExternalTypes = Set(
     "golem.Principal",
     "golem.tool.ToolInputStream",
-    "golem.tool.ToolOutputStream"
+    "golem.tool.ToolOutputStream",
+    "golem.function.FunctionInputStream",
+    "golem.function.FunctionOutputStream"
   )
 
   private def typeContext(tool: SourceDiscovery.ToolTrait): TypeContext =
@@ -480,6 +482,11 @@ object ToolProjectionIR {
   private def resolvesTo(tool: SourceDiscovery.ToolTrait, expr: String, expectedFqn: String): Boolean =
     parseType(expr)
       .flatMap(resolvedTypeFqn(typeContext(tool), _))
+      .map {
+        case "golem.function.FunctionInputStream"  => "golem.tool.ToolInputStream"
+        case "golem.function.FunctionOutputStream" => "golem.tool.ToolOutputStream"
+        case other                                 => other
+      }
       .contains(expectedFqn)
 
   private def resolveToolTrait(

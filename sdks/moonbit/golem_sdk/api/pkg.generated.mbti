@@ -22,14 +22,17 @@ pub async fn[Request : @schema.IntoSchema, Response : @schema.IntoSchema + @sche
 
 pub fn fork() -> @host.ForkResult
 
+#alias(fork_actor)
 pub fn fork_agent(@types.AgentId, @types.AgentId, UInt64) -> Unit
 
 pub fn generate_idempotency_key() -> @schema.Uuid
 
 pub fn generate_idempotency_key_string() -> String
 
+#alias(get_actor_metadata)
 pub fn get_agent_metadata(@types.AgentId) -> @host.AgentMetadata?
 
+#alias(get_actors)
 pub fn get_agents(@types.ComponentId, @host.AgentAnyFilter?, Bool) -> AgentsPager
 
 pub fn get_promise(@types.PromiseId) -> PromiseResult
@@ -46,8 +49,10 @@ pub fn oplog_commit(Byte) -> Unit
 
 pub fn remove_retry_policy(String) -> Unit
 
+#alias(resolve_actor_id)
 pub fn resolve_agent_id(String, String) -> @types.AgentId?
 
+#alias(resolve_actor_id_strict)
 pub fn resolve_agent_id_strict(String, String) -> @types.AgentId?
 
 pub fn resolve_component_id(String) -> @types.ComponentId?
@@ -56,6 +61,7 @@ pub fn resolve_retry_policy(String, String, Array[(String, @retry.PredicateValue
 
 pub async fn[T, E] retry_local(@retry.RetryPolicy, async () -> Result[T, E], properties? : (E) -> Array[(String, @retry.PredicateValue)]) -> Result[T, E]
 
+#alias(revert_actor)
 pub fn revert_agent(@types.AgentId, @host.RevertAgentTarget) -> Unit
 
 pub fn set_named_policy(NamedPolicy) -> Unit raise RetryBuilderError
@@ -64,6 +70,7 @@ pub fn set_retry_policy(@retry.NamedRetryPolicy) -> Unit
 
 pub fn trap(String) -> Unit
 
+#alias(update_actor)
 pub fn update_agent(@types.AgentId, UInt64, @host.UpdateMode) -> Unit
 
 pub fn use_named_policy(NamedPolicy) -> RetryPolicyGuard raise RetryBuilderError
@@ -91,6 +98,7 @@ pub suberror RetryBuilderError {
 }
 
 // Types and methods
+#alias(ActorsPager)
 pub(all) struct AgentsPager {
   // private fields
 }
@@ -198,6 +206,7 @@ pub fn Props::function() -> Self
 pub fn Props::key(Self) -> String
 pub fn Props::noun_uri() -> Self
 pub fn Props::status_code() -> Self
+#alias(target_actor_type)
 pub fn Props::target_agent_type() -> Self
 pub fn Props::target_component_id() -> Self
 pub fn Props::trap_type() -> Self
@@ -229,6 +238,28 @@ pub fn Value::uint64(UInt64) -> Self
 type ValueRepr
 
 // Type aliases
+pub using @host {type AgentAllFilter as ActorAllFilter}
+
+pub using @host {type AgentAnyFilter as ActorAnyFilter}
+
+pub using @host {type AgentConfigVarsFilter as ActorConfigVarsFilter}
+
+pub using @host {type AgentCreatedAtFilter as ActorCreatedAtFilter}
+
+pub using @host {type AgentEnvFilter as ActorEnvFilter}
+
+pub using @host {type AgentMetadata as ActorMetadata}
+
+pub using @host {type AgentNameFilter as ActorNameFilter}
+
+pub using @host {type AgentPropertyFilter as ActorPropertyFilter}
+
+pub using @host {type AgentStatus as ActorStatus}
+
+pub using @host {type AgentStatusFilter as ActorStatusFilter}
+
+pub using @host {type AgentVersionFilter as ActorVersionFilter}
+
 pub using @host {type AgentAllFilter}
 
 pub using @host {type AgentAnyFilter}
@@ -268,6 +299,8 @@ pub using @types {type PromiseId}
 pub using @retry {type RetryDecision}
 
 pub using @retry {type RetryPolicy}
+
+pub using @host {type RevertAgentTarget as RevertActorTarget}
 
 pub using @host {type RevertAgentTarget}
 
