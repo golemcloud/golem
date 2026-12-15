@@ -1424,8 +1424,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    /// Ends each due pending invocation of `keys` whose call tree lists an invocation that
-    /// occupies the agent, as the invocation loop found them waiting: records its cancellation
+    /// Ends each due pending invocation of `keys` whose caller waits for it and whose call tree
+    /// lists an invocation that occupies the agent, as the invocation loop found them waiting:
+    /// records its cancellation
     /// with the `ReentrantCall` rejection and gives its waiters the `reentrant-call` error. Each
     /// key is checked again against a repaired status under the instance lock, so an entry that a
     /// cancel withdrew or the loop started meanwhile is left alone.
@@ -1450,7 +1451,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let reentrant = status.pending_invocations.iter().any(|pending| {
                     pending.has_idempotency_key(key)
                         && pending.is_due(now)
-                        && self.waited_for(pending)
+                        && pending.caller_waits
                         && super::invocation_loop::occupies(
                             &pending.ancestors_here,
                             &status.running,

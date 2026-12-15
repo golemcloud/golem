@@ -40,11 +40,13 @@ rewinding a cursor.
   The decision is made once, live, and stored as a refusal or an entry; replay never makes it
   again. The selection-time guard (`end_reentrant_pending_invocations`) ends a due entry that the
   loop finds still occupied when it selects `Idle`, with the `CancelPendingInvocation` and
-  rejection `Error` pair, only when a caller waits for it (`Worker::waited_for`: the persisted
-  `caller_waits` of the entry, or the resident mark that an `await()` on its handle takes before
-  its own check). The call tree, `caller_waits`, `AgentWorkWindow`, `HeldInvocations` and the
-  marks of awaited handles are the only inputs; do not add another resident input or decide
-  admission elsewhere.
+  rejection `Error` pair, only when its own caller waits for it (the persisted `caller_waits` of
+  the entry). An `await()` on its handle is a cycle only through the awaiter's call tree: the
+  await is marked with that call tree before its own check (`AwaitedInvocations`), and the guard
+  refuses that awaiter alone with `reentrant-call`, leaving the entry for its other awaiters. The
+  call tree, `caller_waits`, `AgentWorkWindow`, `HeldInvocations` and the marked awaits with
+  their call trees are the only inputs; do not add another resident input or decide admission
+  elsewhere.
 - Successful completion appends `AgentInvocationFinished`, then waits for the state actor's commit
   receipt before notifying waiters (`on_agent_invocation_success`; failures go through
   `on_invocation_failure`). Durable agents use `CommitLevel::Always`, so the receipt follows

@@ -368,8 +368,7 @@ impl AdmissionPolicy {
 /// waiting for the constructor of the agent it creates. No other code of the agent's Store runs
 /// until the import returns, so a call that descends from such an invocation and must start
 /// before the import returns never starts. The set is resident: it describes the running Store,
-/// and a reconstructed Store starts with none. The worker counts the handle awaits of its pending
-/// invocations with the same type.
+/// and a reconstructed Store starts with none.
 #[derive(Debug, Default)]
 pub struct HeldInvocations(std::sync::Mutex<std::collections::BTreeMap<InvocationId, usize>>);
 
@@ -381,11 +380,6 @@ impl HeldInvocations {
             held: self.clone(),
             invocation,
         }
-    }
-
-    /// Whether `invocation` is held.
-    pub fn holds(&self, invocation: &InvocationId) -> bool {
-        self.0.lock().unwrap().contains_key(invocation)
     }
 
     /// Whether one of `ancestors_here` is an invocation held in a synchronous import.
@@ -411,6 +405,99 @@ impl Drop for HeldInvocation {
             *count -= 1;
             if *count == 0 {
                 held.remove(&self.invocation);
+            }
+        }
+    }
+}
+
+/// The `await()` calls on invocation handles that wait for pending invocations of the agent,
+/// with the part of each awaiter's call tree that names the agent. An await is a cycle only
+/// through its own call tree, so the invocation loop refuses a cyclic awaiter alone
+/// ([`Self::refuse_reentrant`]) and leaves the pending invocation for its other awaiters. The set
+/// is resident: an awaiter whose wait broke awaits again and is checked again.
+#[derive(Debug, Default)]
+pub struct AwaitedInvocations(std::sync::Mutex<AwaitersByInvocation>);
+
+#[derive(Debug, Default)]
+struct AwaitersByInvocation {
+    next: u64,
+    awaiters: std::collections::BTreeMap<InvocationId, Vec<Awaiter>>,
+}
+
+#[derive(Debug)]
+struct Awaiter {
+    id: u64,
+    ancestors_here: BTreeSet<AncestorInvocation>,
+    refuse: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl AwaitedInvocations {
+    /// Marks an await on the pending invocation `invocation` from a call tree that lists
+    /// `ancestors_here` on this agent, until the returned guard drops.
+    pub fn begin(
+        self: &std::sync::Arc<Self>,
+        invocation: InvocationId,
+        ancestors_here: BTreeSet<AncestorInvocation>,
+    ) -> Awaiting {
+        let (refuse, refused) = tokio::sync::oneshot::channel();
+        let mut state = self.0.lock().unwrap();
+        let id = state.next;
+        state.next += 1;
+        state.awaiters.entry(invocation).or_default().push(Awaiter {
+            id,
+            ancestors_here,
+            refuse: Some(refuse),
+        });
+        Awaiting {
+            awaited: self.clone(),
+            invocation,
+            id,
+            refused,
+        }
+    }
+
+    /// Refuses each await on `invocation` whose call tree `reenters` reports as occupying the
+    /// agent: the invocation waits for that call tree, which waits for the await.
+    pub fn refuse_reentrant(
+        &self,
+        invocation: &InvocationId,
+        reenters: impl Fn(&BTreeSet<AncestorInvocation>) -> bool,
+    ) {
+        let mut state = self.0.lock().unwrap();
+        for awaiter in state.awaiters.get_mut(invocation).into_iter().flatten() {
+            if reenters(&awaiter.ancestors_here)
+                && let Some(refuse) = awaiter.refuse.take()
+            {
+                let _ = refuse.send(());
+            }
+        }
+    }
+}
+
+/// An await marked in [`AwaitedInvocations`]; dropping it removes the mark.
+pub struct Awaiting {
+    awaited: std::sync::Arc<AwaitedInvocations>,
+    invocation: InvocationId,
+    id: u64,
+    refused: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Awaiting {
+    /// Completes when the invocation loop refuses this await as reentrant.
+    pub async fn refused(&mut self) {
+        if (&mut self.refused).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for Awaiting {
+    fn drop(&mut self) {
+        let mut state = self.awaited.0.lock().unwrap();
+        if let Some(awaiters) = state.awaiters.get_mut(&self.invocation) {
+            awaiters.retain(|awaiter| awaiter.id != self.id);
+            if awaiters.is_empty() {
+                state.awaiters.remove(&self.invocation);
             }
         }
     }
@@ -452,6 +539,35 @@ mod tests {
     };
     use test_r::test;
     use uuid::Uuid;
+
+    /// Two awaits on one pending invocation: only the one whose call tree the loop finds
+    /// occupying the agent is refused, so the invocation stays awaited by the other one. A
+    /// dropped await leaves no mark.
+    #[test]
+    fn only_the_awaiter_whose_call_tree_reenters_is_refused() {
+        use futures::FutureExt;
+
+        let awaited = std::sync::Arc::new(AwaitedInvocations::default());
+        let key = InvocationId(Uuid::from_u128(9));
+        let occupant = AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(1)));
+        let mut cyclic = awaited.begin(key, BTreeSet::from([occupant]));
+        let mut outside = awaited.begin(key, BTreeSet::new());
+
+        awaited.refuse_reentrant(&key, |ancestors_here| ancestors_here.contains(&occupant));
+        assert!(cyclic.refused().now_or_never().is_some());
+        assert!(
+            outside.refused().now_or_never().is_none(),
+            "an awaiter outside the call tree keeps waiting"
+        );
+
+        drop(outside);
+        drop(cyclic);
+        let mut later = awaited.begin(key, BTreeSet::new());
+        awaited.refuse_reentrant(&key, |_| true);
+        assert!(later.refused().now_or_never().is_some());
+        drop(later);
+        assert!(awaited.0.lock().unwrap().awaiters.is_empty());
+    }
 
     fn pending(index: u64, not_before: Option<u64>) -> PendingInvocationRef {
         PendingInvocationRef {

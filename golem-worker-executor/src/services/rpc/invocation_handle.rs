@@ -201,9 +201,10 @@ async fn answer<Ctx: WorkerCtx>(
 
 /// Waits for the invocation's result. An invocation that has not started is refused with
 /// `reentrant-call` when its wait would wait for an invocation of the awaiter's call tree, so it
-/// would never end; a started one is awaited whatever the call tree. The await is marked before
-/// the check, so an invocation that starts to wait after the check is ended by the invocation
-/// loop's guard, which sees the mark.
+/// would never end; a started one is awaited whatever the call tree. The await is marked with its
+/// call tree before the check, so when the invocation starts to wait for that call tree after the
+/// check, the invocation loop refuses this await. The invocation stays pending for its other
+/// awaiters.
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
@@ -211,13 +212,16 @@ async fn awaited<Ctx: WorkerCtx>(
     state: InvocationState,
     ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
-    let _awaiting = worker.await_invocation(key);
+    let mut awaiting = worker.await_invocation(key, ancestors);
+    let reentrant_call = || {
+        invocation_handle_success::Result::InvocationFailure(
+            WorkerExecutorError::reentrant_call(&target.agent_id).into(),
+        )
+    };
     if matches!(state, InvocationState::Pending | InvocationState::Scheduled)
         && worker.await_reenters(&key, ancestors).await?
     {
-        return Ok(invocation_handle_success::Result::InvocationFailure(
-            WorkerExecutorError::reentrant_call(&target.agent_id).into(),
-        ));
+        return Ok(reentrant_call());
     }
     let base = golem_api_grpc::proto::golem::worker::InvocationSessionResult {
         agent_id: Some(target.agent_id.into()),
@@ -225,7 +229,12 @@ async fn awaited<Ctx: WorkerCtx>(
         agent_fingerprint: Some(worker.get_initial_worker_metadata().fingerprint.0.into()),
         ..Default::default()
     };
-    Ok(match worker.observe_invocation_result(&key).await? {
+    let observed = tokio::select! {
+        biased;
+        observed = worker.observe_invocation_result(&key) => observed?,
+        () = awaiting.refused() => return Ok(reentrant_call()),
+    };
+    Ok(match observed {
         Err(error) => invocation_handle_success::Result::InvocationFailure(error.into()),
         Ok(ObservedInvocationResult::NotFound) => not_found_result(),
         Ok(ObservedInvocationResult::Invocation(output)) => {

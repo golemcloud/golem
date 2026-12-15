@@ -758,10 +758,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// The invocations of the running Store that wait in a synchronous import that waits for
     /// another agent, such as `upsert` waiting for the constructor of the agent it creates.
     held_invocations: Arc<invocation_loop::HeldInvocations>,
-    /// The pending invocations of the agent that an `await()` on an invocation handle waits for.
-    /// The awaiters are resident too: an awaiter whose wait broke awaits again and is checked
-    /// again (`Worker::await_reenters`).
-    awaited_invocations: Arc<invocation_loop::HeldInvocations>,
+    /// The `await()` calls on invocation handles that wait for pending invocations of the agent,
+    /// with the call tree of each awaiter.
+    awaited_invocations: Arc<invocation_loop::AwaitedInvocations>,
     /// The read-only cache misses that callers watch, and whether each one ran alone.
     read_only_misses: Arc<read_only_cache::ReadOnlyMisses>,
     /// The filesystem generation that external file reads and listings use while the agent is
@@ -1025,26 +1024,32 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.held_invocations.hold(invocation)
     }
 
-    /// Marks the pending invocation `invocation` as awaited through a handle until the returned
-    /// guard drops.
+    /// Marks an `await()` on the handle of the pending invocation `invocation`, from the call
+    /// tree `ancestors`, until the returned guard drops. The invocation loop refuses the await
+    /// through the guard when the invocation waits for an invocation of that call tree.
     pub(crate) fn await_invocation(
         &self,
         invocation: InvocationId,
-    ) -> invocation_loop::HeldInvocation {
-        self.awaited_invocations.hold(invocation)
+        ancestors: &golem_common::base_model::InvocationAncestors,
+    ) -> invocation_loop::Awaiting {
+        let ancestors_here = ancestors
+            .on(&self.owned_agent_id.agent_id)
+            .cloned()
+            .collect();
+        self.awaited_invocations.begin(invocation, ancestors_here)
     }
 
-    /// Whether a caller waits for the result of the pending invocation: the caller that appended
-    /// it, or an `await()` on its handle. A pending invocation that nobody waits for may wait
-    /// behind the call tree it descends from, because nothing waits for it in turn.
-    pub(in crate::worker) fn waited_for(
+    /// Refuses each `await()` on the handle of the pending invocation `invocation` whose call
+    /// tree `reenters` reports as occupying the agent.
+    pub(in crate::worker) fn refuse_reentrant_awaits(
         &self,
-        pending: &golem_common::model::agent::PendingInvocationRef,
-    ) -> bool {
-        pending.caller_waits
-            || pending
-                .idempotency_key()
-                .is_some_and(|key| self.awaited_invocations.holds(key))
+        invocation: &InvocationId,
+        reenters: impl Fn(
+            &std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+        ) -> bool,
+    ) {
+        self.awaited_invocations
+            .refuse_reentrant(invocation, reenters);
     }
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {

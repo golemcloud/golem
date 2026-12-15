@@ -17,7 +17,12 @@
 //! `agent_sdk_rust` component, which report a refused call as `err:reentrant-call`.
 
 use crate::Tracing;
+use crate::invocation_reads::handle_operation;
 use golem_api_grpc::proto::golem::worker::InvocationRejectionReason;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    InvocationHandleOperation, InvocationHandleSuccess, invocation_handle_response,
+    invocation_handle_success,
+};
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
@@ -25,8 +30,8 @@ use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, IntoSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, within};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
@@ -333,6 +338,147 @@ async fn a_non_serial_agent_runs_a_call_back_only_while_it_has_room(
         );
         drop(executor);
     }
+    Ok(())
+}
+
+/// An `await()` from outside the call tree on a trigger back into a busy agent. A is not serial
+/// and runs one invocation at a time; its running invocation triggers a call back into A and then
+/// waits for a release, so the triggered call waits for the slot. Another agent, which does not
+/// descend from A's invocation, awaits the triggered call's handle. That await closes no cycle,
+/// so when A selects work while its slot stays full, it neither ends the triggered call nor
+/// refuses the await. After the release, the triggered call runs and the awaiter gets its result.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn an_await_from_outside_the_call_tree_keeps_a_waiting_trigger(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The handle await gives no signal when it is registered, and a selection of A gives no
+    // signal when it ran; these bound both before the next step.
+    const REGISTERED: Duration = Duration::from_secs(1);
+    let context = TestContext::new(last_unique_id);
+    // A stays resident while its invocation waits for the release, so the waiting invocation
+    // keeps the slot and A selects work while the slot is full.
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.limits.max_running_invocations_per_agent = NonZeroUsize::new(1).unwrap();
+            config.suspend.wait_suspend_grace = Duration::from_secs(300);
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", true).await?;
+    let outsider = HopAgent::start(&executor, &component, &context, "outsider", false).await?;
+    let release = create_release(&executor, &component, &a).await?;
+
+    let route_params = |path: Vec<Hop>, amount: u64, after: Option<PromiseId>| {
+        data_value!(Option::<PromiseId>::None, path, amount, after)
+    };
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &a.key,
+            &IdempotencyKey::fresh(),
+            "route",
+            route_params(vec![Hop::to(&a).detached()], 1, Some(release.clone())),
+        )
+        .await?;
+    eventually(
+        "A's invocation triggers the call back into A",
+        || pending(&executor, &a, "route"),
+        |pending| *pending == 2,
+    )
+    .await?;
+    let oplog = executor.get_oplog(&a.id, OplogIndex::INITIAL).await?;
+    let triggered = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::PendingAgentInvocation(params) => match &params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == "route" =>
+                {
+                    Some(call.invocation_id)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .nth(1)
+        .expect("the triggered call is pending");
+
+    let awaited = handle_operation(
+        &executor,
+        &a.id,
+        &outsider.id.agent_id,
+        triggered,
+        InvocationHandleOperation::Await,
+    );
+    let drive = async {
+        tokio::time::sleep(REGISTERED).await;
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &a.key,
+                &IdempotencyKey::fresh(),
+                "route",
+                route_params(Vec::new(), 2, None),
+            )
+            .await?;
+        eventually(
+            "A selects work while its slot is full",
+            || pending(&executor, &a, "route"),
+            |pending| *pending == 3,
+        )
+        .await?;
+        tokio::time::sleep(REGISTERED).await;
+        executor
+            .complete_promise(&component.environment_id, &release, vec![1])
+            .await?;
+        anyhow::Ok(())
+    };
+    let (awaited, driven) = within(SETTLE_TIMEOUT, "the await of the triggered call", async {
+        tokio::join!(awaited, drive)
+    })
+    .await?;
+    driven?;
+
+    let awaited = awaited?;
+    assert!(
+        matches!(
+            &awaited,
+            invocation_handle_response::Result::Success(InvocationHandleSuccess {
+                result: Some(invocation_handle_success::Result::Output(_)),
+            })
+        ),
+        "the outside awaiter gets the triggered call's result: {awaited:?}"
+    );
+    eventually(
+        "A runs every accepted call",
+        || total(&executor, &component, &a),
+        |total| *total == 3,
+    )
+    .await?;
+    assert_eq!(
+        outcomes(&executor, &component, &a).await?,
+        vec!["triggered", "ok:1", "ok:3"],
+        "the triggered call ran after the invocation that triggered it, before the later call"
+    );
+    let cancelled = executor
+        .get_oplog(&a.id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::CancelPendingInvocation(_)))
+        .count();
+    assert_eq!(cancelled, 0, "no accepted call was ended");
+
+    drop(executor);
     Ok(())
 }
 

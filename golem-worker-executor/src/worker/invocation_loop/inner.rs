@@ -393,27 +393,36 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     }
 
     /// Every due pending invocation waits when the loop selects no work. One whose call tree
-    /// lists an invocation that occupies the agent, and that a caller waits for, waits for work
-    /// that waits for it, so it is ended with `reentrant-call`. The append job and the await
-    /// check refuse most of them; this catches the ones that became due or started waiting after
-    /// their caller began to wait. One that nobody waits for, such as a trigger, waits for its
-    /// turn and is not ended.
+    /// lists an invocation that occupies the agent, and whose caller waits for it, waits for work
+    /// that waits for it, so it is ended with `reentrant-call`. The append job refuses most of
+    /// them; this catches the ones that became due after their caller began to wait. One whose
+    /// caller does not wait, such as a trigger, waits for its turn and is not ended. An `await()`
+    /// on its handle is a cycle only through the awaiter's own call tree: such an awaiter is
+    /// refused alone, and the invocation stays for its other awaiters.
     async fn end_reentrant_waits(
         &self,
         status: &AgentStatusRecord,
         now: Timestamp,
     ) -> Result<(), WorkerExecutorError> {
         let agent_work_runs = self.parent.agent_work_runs();
-        let reentrant = status
+        let reenters = |ancestors_here: &std::collections::BTreeSet<_>| {
+            occupies(ancestors_here, &status.running, agent_work_runs)
+        };
+        let mut reentrant = Vec::new();
+        for pending in status
             .pending_invocations
             .iter()
-            .filter(|pending| {
-                pending.is_due(now)
-                    && self.parent.waited_for(pending)
-                    && occupies(&pending.ancestors_here, &status.running, agent_work_runs)
-            })
-            .filter_map(|pending| pending.idempotency_key().copied())
-            .collect::<Vec<_>>();
+            .filter(|pending| pending.is_due(now))
+        {
+            let Some(key) = pending.idempotency_key() else {
+                continue;
+            };
+            if pending.caller_waits && reenters(&pending.ancestors_here) {
+                reentrant.push(*key);
+            } else {
+                self.parent.refuse_reentrant_awaits(key, reenters);
+            }
+        }
         if reentrant.is_empty() {
             return Ok(());
         }
