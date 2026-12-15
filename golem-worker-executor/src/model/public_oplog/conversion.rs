@@ -618,7 +618,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 method_name,
                 consumed_fuel,
                 component_revision: entry_component_revision,
-                awaits_settlement: _,
+                awaits_settlement,
             } => {
                 let invocation_result: AgentInvocationResult = match result {
                     golem_common::model::oplog::FinishedResult::Payload(payload) => oplog_service
@@ -671,6 +671,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         method_name,
                         consumed_fuel,
                         component_revision: entry_component_revision,
+                        awaits_settlement,
                     },
                 ))
             }
@@ -679,6 +680,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 invocation_id,
                 error,
                 start_index,
+                awaits_settlement,
                 ..
             } => Ok(PublicOplogEntry::AgentInvocationFailed(
                 AgentInvocationFailedParams {
@@ -686,6 +688,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     invocation_id,
                     error: error.to_string(""),
                     start_index,
+                    awaits_settlement,
                 },
             )),
             OplogEntry::AgentInvocationSettled {

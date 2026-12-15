@@ -67,7 +67,7 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `START` / `END` / `CANCELLED` | Durable host call — `START` shows the function name, input, and parent start index; `END` shows the result and the start index it completes; `CANCELLED` marks a call that will not complete. Span start, finish, and attributes are shown on these entries |
 | `COMPLETION DELIVERED` / `COMPLETION DISCARDED` | Whether a completed host call's result was consumed by the agent |
 | `INVOKE` | Agent method invocation started — shows method name, idempotency key, and input |
-| `INVOKE COMPLETED` | Invocation finished — shows consumed fuel and result |
+| `INVOKE COMPLETED` | Invocation finished — shows consumed fuel, whether its background work still drains until a later `INVOKE SETTLED` (`awaits settlement`), and result |
 | `ENQUEUED INVOCATION` | Pending method invocation — shows method name and idempotency key |
 | `ENQUEUED AGENT INITIALIZATION` | Pending agent initialization |
 | `ENQUEUED SAVE SNAPSHOT` / `ENQUEUED LOAD SNAPSHOT` | Pending snapshot operations |

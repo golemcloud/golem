@@ -332,6 +332,13 @@ declare module 'golem:api/oplog@1.5.0' {
     invocationId: Uuid;
     error: string;
     startIndex: OplogIndex;
+    /**
+     * The error was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
+     */
+    awaitsSettlement: boolean;
   };
   export type AgentInvocationSettledParameters = {
     timestamp: Datetime;
@@ -980,6 +987,12 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
+    /**
+     * The result was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation.
+     */
+    awaitsSettlement: boolean;
   };
   export type PendingAgentInvocationParameters = {
     timestamp: Datetime;
@@ -1371,12 +1384,25 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
+    /**
+     * The result was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation.
+     */
+    awaitsSettlement: boolean;
   };
   export type RawAgentInvocationFailedParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
     error: WorkerError;
     startIndex: OplogIndex;
+    /**
+     * The error was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
+     */
+    awaitsSettlement: boolean;
   };
   export type RawAgentInvocationSettledParameters = {
     timestamp: Datetime;

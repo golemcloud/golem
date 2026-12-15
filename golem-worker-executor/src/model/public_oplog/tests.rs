@@ -440,6 +440,46 @@ fn invocation_return_and_both_finished_results_survive_wit_roundtrips() {
     assert_eq!(Uuid::from(wire.invocation_id), expected.invocation_id.0);
 }
 
+/// An oplog processor receives the raw invocation terminals, and `enrich-oplog-entries` turns
+/// them back into public entries, so both directions keep `awaits_settlement`.
+#[test]
+fn invocation_terminals_keep_awaits_settlement_through_raw_wit_roundtrips() {
+    use crate::preview2::golem_api_1_x::oplog;
+    use golem_common::model::oplog::{AgentError, FinishedResult};
+    let invocation_id = Uuid::from_u128(42).into();
+    for awaits_settlement in [false, true] {
+        let entries = [
+            OplogEntry::AgentInvocationFinished {
+                timestamp: Timestamp::from(1_000),
+                invocation_id,
+                result: FinishedResult::Returned(OplogIndex::from_u64(7)),
+                method_name: Some("stream".into()),
+                consumed_fuel: 19,
+                component_revision: ComponentRevision::INITIAL,
+                awaits_settlement,
+            },
+            OplogEntry::AgentInvocationFailed {
+                timestamp: Timestamp::from(1_000),
+                entity_parent_start_index: None,
+                invocation_id,
+                error: AgentError::InternalError("stream failed".to_string()),
+                start_index: OplogIndex::from_u64(3),
+                awaits_settlement,
+            },
+        ];
+        for entry in entries {
+            let wire: oplog::OplogEntry = entry.clone().try_into().unwrap();
+            let restored =
+                golem_common::model::oplog::OplogEnrichmentEntry::try_from(wire).unwrap();
+            assert_eq!(
+                restored,
+                entry.into(),
+                "awaits_settlement: {awaits_settlement}"
+            );
+        }
+    }
+}
+
 #[test]
 fn raw_stream_telemetry_survives_uncached_payload_roundtrips() {
     use crate::preview2::golem_api_1_x::oplog;
@@ -1361,6 +1401,119 @@ async fn public_oplog_zero_start_reads_from_initial_index() {
         chunk.entries[0].entry,
         PublicOplogEntry::RecoverySucceeded(_)
     ));
+}
+
+#[test]
+async fn public_invocation_terminals_tell_whether_they_await_a_settlement() {
+    use crate::preview2::golem_api_1_x::oplog;
+    use golem_common::model::InvocationId;
+    use golem_common::model::oplog::{AgentError, FinishedResult};
+
+    let oplog_service = Arc::new(
+        PrimaryOplogService::new(
+            Arc::new(InMemoryIndexedStorage::new()),
+            Arc::new(InMemoryBlobStorage::new()),
+            1,
+            1,
+            100,
+            32,
+            RetryConfig::default(),
+        )
+        .await,
+    );
+    let account_id = AccountId::new();
+    let environment_id = EnvironmentId::new();
+    let agent_id = AgentId::from_parts(7, 4);
+    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let agent_oplog = oplog_service
+        .open(
+            &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &owned_agent_id,
+            AgentMode::Durable,
+            None,
+            make_agent_metadata(agent_id, account_id, environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let finished = |awaits_settlement| OplogEntry::AgentInvocationFinished {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: InvocationId::new(),
+        result: FinishedResult::Payload(OplogPayload::SerializedInline {
+            bytes: golem_common::serialization::serialize(
+                &AgentInvocationResult::AgentInitialization,
+            )
+            .unwrap(),
+            cached: None,
+        }),
+        method_name: None,
+        consumed_fuel: 0,
+        component_revision: ComponentRevision::INITIAL,
+        awaits_settlement,
+    };
+    let failed = |awaits_settlement| {
+        OplogEntry::agent_invocation_failed(
+            None,
+            InvocationId::new(),
+            AgentError::InternalError("method gave up".to_string()),
+            OplogIndex::INITIAL,
+            awaits_settlement,
+        )
+    };
+    for entry in [finished(true), finished(false), failed(true), failed(false)] {
+        agent_oplog.add(entry).await.unwrap();
+    }
+    agent_oplog.commit(CommitLevel::Always).await.unwrap();
+
+    let chunk = get_public_oplog_chunk(
+        Arc::new(PanicComponentService),
+        oplog_service,
+        &owned_agent_id,
+        AgentMode::Durable,
+        OplogRetention::FULL,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        ComponentRevision::INITIAL,
+        OplogIndex::INITIAL,
+        4,
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+
+    let public: Vec<_> = chunk
+        .entries
+        .iter()
+        .map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationFinished(params) => {
+                ("finished", params.awaits_settlement)
+            }
+            PublicOplogEntry::AgentInvocationFailed(params) => ("failed", params.awaits_settlement),
+            entry => panic!("unexpected public entry {entry:?}"),
+        })
+        .collect();
+    assert_eq!(
+        public,
+        vec![
+            ("finished", true),
+            ("finished", false),
+            ("failed", true),
+            ("failed", false)
+        ]
+    );
+    let wit: Vec<_> = chunk
+        .entries
+        .into_iter()
+        .map(|entry| match entry.entry.try_into().unwrap() {
+            oplog::PublicOplogEntry::AgentInvocationFinished(params) => params.awaits_settlement,
+            oplog::PublicOplogEntry::AgentInvocationFailed(params) => params.awaits_settlement,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(wit, vec![true, false, true, false]);
 }
 
 #[test]

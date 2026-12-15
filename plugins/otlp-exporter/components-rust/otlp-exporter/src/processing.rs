@@ -1517,6 +1517,7 @@ mod tests {
             method_name: None,
             consumed_fuel: 0,
             component_revision: 0,
+            awaits_settlement: false,
         })
     }
 
@@ -2238,6 +2239,7 @@ mod tests {
                         },
                         error: WorkerError::Unknown("boom".to_string()),
                         start_index: 0,
+                        awaits_settlement: false,
                     },
                 ),
             ],

@@ -356,6 +356,7 @@ mod host_managed_redaction_tests {
             method_name: None,
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
         });
 
         entry.redact_host_managed_values_for_external();
