@@ -2307,6 +2307,22 @@ impl TestWorkerExecutor {
         Ok(worker.owner_execution().test_replay_is_settling().await?)
     }
 
+    /// Prepares the resident worker's real actor admission before a test polls its submission.
+    pub async fn prepare_manual_update_admission(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        target_revision: ComponentRevision,
+    ) -> anyhow::Result<futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>> {
+        let worker = self
+            .additional_test_deps
+            .try_get_worker(owned_agent_id)
+            .await
+            .ok_or_else(|| anyhow!("worker {owned_agent_id} is not currently in ActiveAgents"))?;
+        Ok(worker
+            .prepare_manual_update_admission_for_test(target_revision)
+            .await?)
+    }
+
     /// Waits for the active owner generation to select a tool-owner failure and returns the same
     /// tool-operation metadata exposed through active entity inspection.
     pub async fn wait_for_tool_owner_failure(

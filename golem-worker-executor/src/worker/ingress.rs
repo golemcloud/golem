@@ -911,11 +911,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 return Err(self.retirement_error());
             }
 
-            if let Some(err) = instance_guard.startup_failure() {
+            if let Some(err) = instance_guard.startup_failure().cloned() {
+                drop(instance_guard);
+                if matches!(invocation, AgentInvocation::ManualUpdate { .. }) {
+                    let status = self.get_repaired_status().await?.status;
+                    if matches!(status, AgentStatus::Failed | AgentStatus::Exited) {
+                        return Err(lifecycle::update_refusal(status));
+                    }
+                }
                 if self.agent_mode() == AgentMode::Ephemeral {
                     crate::metrics::ephemeral::record_inactive_invocation_failure();
                 }
-                return Err(err.clone());
+                return Err(err);
             }
 
             if let Some(idempotency_key) = invocation.idempotency_key()
