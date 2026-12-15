@@ -1026,8 +1026,11 @@ async fn scan_component_revision(
     }
     let last = start.previous().min(last_oplog_index);
     const BATCH_SIZE: u64 = 256;
+    let mut advanced = false;
     while let Some(chunk) = OplogReadBatch::within(current, last, BATCH_SIZE) {
-        if scan.is_spent() {
+        // With entries left, the scan reads one batch before the time limit applies, so that a
+        // scan that continues from the point of an earlier one always makes progress.
+        if scan.is_spent() && (advanced || scan.remaining_entries() == 0) {
             return Ok(RevisionScan::Stopped(OplogRevisionScan {
                 next_oplog_index: current,
                 component_revision: revision,
@@ -1044,6 +1047,7 @@ async fn scan_component_revision(
             .unwrap_or(revision);
         scan.charge(count);
         current = OplogIndex::from_u64(chunk.start.as_u64() + count);
+        advanced = true;
     }
 
     Ok(RevisionScan::Found(revision))

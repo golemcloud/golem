@@ -4648,6 +4648,64 @@ async fn a_single_entry_read_continues_its_revision_scan_where_its_allowance_end
     assert_eq!(with_revision.scan.charged_entries, 0);
 }
 
+/// A scan with entries left in its allowance reads at least one batch, also when its time is
+/// spent before it starts, for example by the metadata reads before it. Otherwise each read that
+/// continues from the point of the one before it stops at the same point.
+#[test]
+async fn a_revision_scan_without_time_left_reads_one_batch() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("entry-read-no-time").await;
+    let mut indices = Vec::new();
+    for i in 0..300 {
+        indices.push(oplog.add(log_entry(i)).await.unwrap());
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let target = indices[299];
+    let oplog_service: Arc<dyn OplogService> = oplog_service;
+
+    let mut resume = None;
+    let mut charged = Vec::new();
+    loop {
+        assert!(
+            charged.len() < 10,
+            "the reads make no progress: {charged:?}"
+        );
+        let read = read_public_oplog_entry_within(
+            Arc::new(PanicComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            target,
+            None,
+            resume,
+            OplogScanAllowance {
+                entries: 100,
+                millis: 0,
+            },
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .unwrap();
+        charged.push(read.scan.charged_entries);
+        if read.entry.is_some() {
+            break;
+        }
+        resume = Some(read.revision_scan);
+    }
+
+    assert!(
+        charged.iter().all(|entries| (1..=100).contains(entries)),
+        "{charged:?}"
+    );
+    assert_eq!(
+        charged.iter().sum::<u64>(),
+        target.as_u64() - 1,
+        "{charged:?}"
+    );
+}
+
 #[test]
 async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_refused() {
     let (oplog_service, owned_agent_id, oplog) = open_test_oplog("cursor-rule").await;
