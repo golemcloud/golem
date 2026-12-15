@@ -929,14 +929,39 @@ where
                     .decide_retry_with_properties(&mut retry_task_ctx, retry_label, &properties)
                     .await
                 {
-                    AsyncRetryDecision::RetryAfterDelay(delay)
-                        if physical.body.can_replay_after_send_failure() =>
-                    {
+                    AsyncRetryDecision::RetryAfterDelay(delay) => {
+                        // The failed transport may stop polling before the body terminal.
+                        // Finish recording the body before deciding whether it can be resent.
+                        if !physical.body.can_replay_after_send_failure() {
+                            if !recording_enabled {
+                                break Err(error_code);
+                            }
+                            physical.body.abandon_active_live_view();
+                            let interrupt = store.with(|mut access| {
+                                durable_worker_ctx::<Ctx, U>(access.data_mut())
+                                    .create_interrupt_signal()
+                            });
+                            match select(Box::pin(physical.body.drain_to_terminal()), interrupt)
+                                .await
+                            {
+                                Either::Left((DurableRequestBodyDrainOutcome::Replayable, _)) => {}
+                                Either::Left((
+                                    DurableRequestBodyDrainOutcome::NotReplayable,
+                                    _,
+                                )) => {
+                                    break Err(error_code);
+                                }
+                                Either::Right((kind, _)) => {
+                                    handle.abandon_for_trap();
+                                    let error: anyhow::Error = kind.into();
+                                    return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                        error,
+                                    )));
+                                }
+                            }
+                        }
                         tokio::time::sleep(delay).await;
                         continue;
-                    }
-                    AsyncRetryDecision::RetryAfterDelay(_) => {
-                        break Err(error_code);
                     }
                     AsyncRetryDecision::FallBackToTrap(semantic_override) => {
                         send_semantic_override = semantic_override;

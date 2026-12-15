@@ -23,9 +23,11 @@ use golem_worker_executor_test_utils::{
     WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use test_r::{inherit_test_dep, test};
+use test_r::{inherit_test_dep, test, timeout};
+use tokio::io::AsyncReadExt;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -182,6 +184,167 @@ async fn transport_body_filter_distinguishes_missing_from_nonmatching(
         )
         .await?;
     }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn transport_retry_body_drain_observes_interrupt(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stop_open_transport_retry_body(last_unique_id, deps, http_tests, false).await
+}
+
+#[test]
+#[timeout("2m")]
+async fn transport_retry_body_drain_observes_guest_cancellation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stop_open_transport_retry_body(last_unique_id, deps, http_tests, true).await
+}
+
+async fn stop_open_transport_retry_body(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    guest_cancel: bool,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (failed, failure) = tokio::sync::oneshot::channel();
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+        let attempts = attempts.clone();
+        async move {
+            let (mut stream, _) = listener.accept().await?;
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let mut request = Vec::new();
+            while !request.windows(5).any(|bytes| bytes == b"hello") {
+                let mut buffer = [0; 1024];
+                let read = stream.read(&mut buffer).await?;
+                anyhow::ensure!(read != 0, "upload closed before its first chunk");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            drop(stream);
+            let _ = failed.send(());
+            while let Ok((stream, _)) = listener.accept().await {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+    }));
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(vec![NamedRetryPolicy {
+                name: "open-upload".into(),
+                priority: 20,
+                predicate: Predicate::True,
+                policy: RetryPolicy::CountBox {
+                    max_retries: 1,
+                    inner: Box::new(RetryPolicy::Immediate),
+                },
+            }]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let method = if guest_cancel {
+        "put_with_p3_small_body_open_until_response"
+    } else {
+        "put_with_p3_body_open_until_response_read"
+    };
+    let invocation = executor.invoke_and_await_agent(&component, &name, method, data_value!());
+    tokio::pin!(invocation);
+    tokio::select! {
+        failed = failure => failed?,
+        result = &mut invocation => panic!("upload completed before transport failure: {result:?}"),
+    }
+    if guest_cancel {
+        let result = tokio::time::timeout(Duration::from_secs(10), &mut invocation).await??;
+        assert_eq!(result.into_typed::<String>()?, "timed-out-before-response");
+    } else {
+        let retry = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if count_oplog_errors_containing(&executor, &worker, "in-function retry").await?
+                    == 1
+                {
+                    break Ok::<(), anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::select! {
+            result = retry => result??,
+            result = &mut invocation => panic!("upload drain completed before interruption: {result:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&worker)).await??;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), &mut invocation)
+                .await?
+                .is_err()
+        );
+        executor
+            .wait_for_status(&worker, AgentStatus::Interrupted, Duration::from_secs(10))
+            .await?;
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "an unfinished producer cannot be resent"
+    );
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let send_start = entries
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) if start.function_name == "http::client::send" => {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .expect("the send must be recorded");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        1
+    );
+    assert_eq!(
+        entries.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == send_start)),
+        guest_cancel
+    );
+    assert!(!entries.iter().any(|entry| matches!(
+        &entry.entry,
+        PublicOplogEntry::Restart(_) | PublicOplogEntry::Suspend(_)
+    )));
     Ok(())
 }
 
