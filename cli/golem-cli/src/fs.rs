@@ -24,7 +24,7 @@ use std::time::SystemTime;
 use wax::Glob;
 use wax::walk::{Entry, LinkBehavior, WalkBehavior};
 
-/// The lock file is stable: callers must not unlink or replace it while operations can wait.
+/// The lock file is stable: callers must not unlink or replace it while operations can acquire it.
 pub(crate) async fn lock_file(
     path: &Path,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -37,24 +37,14 @@ pub(crate) async fn lock_file(
         .write(true)
         .open(path)
         .with_context(|| format!("Can't open operation lock {}", path.display()))?;
-    let started = tokio::time::Instant::now();
-    loop {
-        anyhow::ensure!(!cancellation.is_cancelled(), "Operation cancelled");
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                anyhow::ensure!(
-                    started.elapsed() < std::time::Duration::from_secs(10),
-                    "Timed out waiting for operation lock {}; another golem operation may be holding it",
-                    path.display()
-                );
-                tokio::select! {
-                    _ = cancellation.cancelled() => anyhow::bail!("Operation cancelled"),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
-                }
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
+    anyhow::ensure!(!cancellation.is_cancelled(), "Operation cancelled");
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "Another golem operation holds operation lock {}; retry after it finishes",
+            path.display()
+        ),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
 
@@ -759,7 +749,7 @@ mod test {
 
     #[test]
     #[test_r::timeout("5s")]
-    async fn operation_lock_waits_cancels_and_releases_without_unlinking() {
+    async fn operation_lock_rejects_contention_and_releases_without_unlinking() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("operation.lock");
         let cancellation = tokio_util::sync::CancellationToken::new();
@@ -767,15 +757,21 @@ mod test {
         let independent = fs::lock_file(&dir.path().join("other.lock"), &cancellation)
             .await
             .unwrap();
-        let waiting = fs::lock_file(&path, &cancellation);
-        tokio::pin!(waiting);
-        tokio::select! {
-            biased;
-            result = &mut waiting => panic!("The lock is already held: {result:?}"),
-            _ = tokio::task::yield_now() => (),
-        }
+        assert!(
+            fs::lock_file(&path, &cancellation)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Another golem operation")
+        );
         cancellation.cancel();
-        assert!(waiting.await.unwrap_err().to_string().contains("cancelled"));
+        assert!(
+            fs::lock_file(&path, &cancellation)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
         drop(held);
         drop(independent);
         assert!(path.is_file());

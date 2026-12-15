@@ -205,6 +205,7 @@ pub enum PackageAsset {
 #[derive(Clone, Debug, Default)]
 pub struct PackageInspection {
     pins: Pins,
+    cache_repairs: BTreeSet<String>,
     selected_tools: BTreeMap<String, Vec<ToolSelection>>,
     projected: ExpandedPackages,
     assets: BTreeMap<PathBuf, PackageAsset>,
@@ -275,9 +276,12 @@ pub async fn inspect(
         ..Default::default()
     };
     for (name, pin) in lock {
-        let (package, _) = verified_source(name, pin, reader)
+        let (package, uncached) = verified_source(name, pin, reader)
             .await
             .map_err(|cause| entry_error(name, pin, cause))?;
+        if uncached.is_some() {
+            inspection.cache_repairs.insert(name.clone());
+        }
         project_one(
             &mut inspection,
             name,
@@ -288,6 +292,34 @@ pub async fn inspect(
         .map_err(|cause| entry_error(name, pin, cause))?;
     }
     Ok(inspection)
+}
+
+/// Repair cache misses observed during inspection without replacing extracted assets.
+pub async fn populate_cache(
+    inspection: &PackageInspection,
+    effects: &mut impl PackageEffects,
+) -> Result<(), ExpandError> {
+    for (name, pin) in &inspection.pins {
+        effects
+            .authorize(name, pin)
+            .map_err(|cause| ExpandError::Source {
+                name: name.clone(),
+                cause,
+            })?;
+    }
+    for name in &inspection.cache_repairs {
+        let pin = &inspection.pins[name];
+        let result = async {
+            let (_, uncached) = verified_source(name, pin, effects).await?;
+            if let Some(bytes) = uncached {
+                effects.cache(&pin.digest, &bytes).await?;
+            }
+            Ok(())
+        }
+        .await;
+        result.map_err(|cause| entry_error(name, pin, cause))?;
+    }
+    Ok(())
 }
 
 pub async fn materialize(

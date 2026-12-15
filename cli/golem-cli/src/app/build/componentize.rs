@@ -50,17 +50,11 @@ pub async fn build_components(ctx: &BuildContext<'_>, stage: &BuildStage) -> any
         ctx.application_context()
             .ensure_component_npm_common(component_name)?;
         let mut preparations = Vec::new();
-        let mut command_index = 0;
         for action in &stage.actions {
             match &action.operation {
                 BuildOperation::Dependencies(preparation) => preparations.push(preparation.clone()),
                 BuildOperation::Command(command) => {
-                    if command_index >= ctx.execution().executed_commands(component_name) {
-                        execute_build_command(ctx, component_name, command, &preparations).await?;
-                        ctx.execution()
-                            .record_executed_command(component_name.clone(), command_index + 1);
-                    }
-                    command_index += 1;
+                    execute_build_command(ctx, component_name, command, &preparations).await?;
                     preparations.clear();
                 }
                 BuildOperation::Prebuilt

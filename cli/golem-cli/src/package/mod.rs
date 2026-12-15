@@ -480,7 +480,7 @@ mod tests {
 
     #[test]
     #[test_r::timeout("5s")]
-    async fn cache_population_rechecks_after_wait_and_warm_reads_do_not_lock() {
+    async fn cache_population_rejects_contention_and_warm_reads_do_not_lock() {
         use sha2::{Digest, Sha256};
 
         let app = tempfile::tempdir().unwrap();
@@ -541,17 +541,17 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let mut effects =
             LocalEffects::new(app.path(), cache.clone()).with_cache_population(&cancellation);
-        let waiting = materialize(&inspection, &root, &mut effects);
-        tokio::pin!(waiting);
-        tokio::select! {
-            biased;
-            result = &mut waiting => panic!("Cold population must wait: {result:?}"),
-            _ = tokio::task::yield_now() => (),
-        }
+        let error = materialize(&inspection, &root, &mut effects)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("operation lock"));
+        assert!(!destination.exists());
         write_package(&destination, &bytes).unwrap();
         fs::remove_file(&source).unwrap();
         drop(held);
-        waiting.await.unwrap();
+        let mut effects =
+            LocalEffects::new(app.path(), cache.clone()).with_cache_population(&cancellation);
+        materialize(&inspection, &root, &mut effects).await.unwrap();
         assert_eq!(fs::read(&destination).unwrap(), bytes);
 
         let held = crate::fs::lock_file(&destination.with_extension("lock"), &cancellation)

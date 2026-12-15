@@ -421,12 +421,14 @@ async fn execute_external_command(
                 "Build command requires unchecked dependency preparation {preparation:?}"
             );
         }
-        super::inspect::check_requirement(
-            &super::plan::BuildRequirement::Preparation {
-                preparation: preparation.clone(),
-            },
-            ctx.application_config(),
-        )?;
+        if preparations.is_none() {
+            super::inspect::check_requirement(
+                &super::plan::BuildRequirement::Preparation {
+                    preparation: preparation.clone(),
+                },
+                ctx.application_config(),
+            )?;
+        }
     }
     let (sources, targets) = {
         if !command.sources.is_empty() && !command.targets.is_empty() {

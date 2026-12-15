@@ -52,8 +52,8 @@ use crate::model::agent::AgentTypeListView;
 use crate::model::agent::AgentTypeView;
 use crate::model::agent::AgentUpdateMode;
 use crate::model::app::{
-    AppBuildStep, ApplicationComponentSelectMode, BuildConfig, BuildResult, BuildSizeReport,
-    CleanMode, DynamicHelpSections, EnvironmentToolBridgeRequests, WithSource,
+    AppBuildStep, ApplicationComponentSelectMode, BuildConfig, BuildResult, CleanMode,
+    DynamicHelpSections, EnvironmentToolBridgeRequests, WithSource,
 };
 use crate::model::component::{
     PendingRemoteInitialFile, RemoteToolMiddlewareDeploymentPlan,
@@ -1156,14 +1156,18 @@ impl AppCommandHandler {
             build_config
         };
 
-        if !config.skip_build {
+        let checked_build_plan = if !config.skip_build {
             self.must_select_components(vec![], &ApplicationComponentSelectMode::All)
                 .await
                 .map_err(DeployError::BuildError)?;
-            self.inspect_build_requirements(&build_config)
-                .await
-                .map_err(DeployError::BuildError)?;
-        }
+            Some(
+                self.inspect_build_requirements(&build_config)
+                    .await
+                    .map_err(DeployError::BuildError)?,
+            )
+        } else {
+            None
+        };
         let operation = self
             .ctx
             .start_application_operation()
@@ -1307,11 +1311,10 @@ impl AppCommandHandler {
                 .map_err(DeployError::PrepareError)?;
         }
 
-        if !config.skip_build {
+        if let Some(checked_plan) = checked_build_plan {
             self.build_with_resolved_tool_grants(
                 &build_config,
-                vec![],
-                &ApplicationComponentSelectMode::All,
+                checked_plan,
                 &tool_grant_plan.resolved_grants,
                 &tool_middleware_grant_plan.resolved,
             )
@@ -3938,8 +3941,8 @@ impl AppCommandHandler {
         let Some(preparation) = app_ctx.package_preparation() else {
             return Ok(());
         };
-        if let Some(prepared) = app_ctx.prepared_packages() {
-            return prepared.validate(preparation);
+        if app_ctx.prepared_packages().is_some() {
+            return Ok(());
         }
         let (prepared, reused) = preparation.execute(self.ctx.cancellation().token()).await?;
         log_action(
@@ -3962,15 +3965,18 @@ impl AppCommandHandler {
         };
         self.must_select_components(component_names, default_component_select_mode)
             .await?;
+        let checked_plan = self.inspect_build_requirements(build_config).await?;
         let execute = build_config.should_run_step(AppBuildStep::Build)
             || build_config.should_run_step(AppBuildStep::GenBridge);
         let _operation = if execute {
-            self.inspect_build_requirements(build_config).await?;
             self.ctx.start_application_operation().await?
         } else {
             None
         };
-        let Some(checked_plan) = self.prepare_build_project(build_config).await? else {
+        let Some(checked_plan) = self
+            .prepare_build_project(build_config, checked_plan)
+            .await?
+        else {
             return Ok(result);
         };
         if !build_config.should_run_step(AppBuildStep::Build)
@@ -3989,7 +3995,7 @@ impl AppCommandHandler {
             return crate::app::build::sizes::record(
                 app_ctx.application(),
                 &execution.completed_components(),
-                matches!(report, BuildSizeReport::RawAndGzip),
+                report.clone(),
             )
             .await;
         }
@@ -3999,14 +4005,14 @@ impl AppCommandHandler {
     async fn build_with_resolved_tool_grants(
         &self,
         build_config: &BuildConfig,
-        component_names: Vec<ComponentName>,
-        default_component_select_mode: &ApplicationComponentSelectMode,
+        checked_plan: crate::app::build::plan::BuildPlan,
         resolved_tool_grants: &ResolvedToolGrants,
         resolved_tool_middleware_grants: &ResolvedToolMiddlewareGrants,
     ) -> anyhow::Result<()> {
-        self.must_select_components(component_names, default_component_select_mode)
-            .await?;
-        let Some(checked_plan) = self.prepare_build_project(build_config).await? else {
+        let Some(checked_plan) = self
+            .prepare_build_project(build_config, checked_plan)
+            .await?
+        else {
             return Ok(());
         };
         if !build_config.should_run_step(AppBuildStep::Build)
@@ -4022,7 +4028,10 @@ impl AppCommandHandler {
             .await
     }
 
-    async fn inspect_build_requirements(&self, build_config: &BuildConfig) -> anyhow::Result<()> {
+    async fn inspect_build_requirements(
+        &self,
+        build_config: &BuildConfig,
+    ) -> anyhow::Result<crate::app::build::plan::BuildPlan> {
         let execution = crate::app::build::BuildExecution::default();
         let app_ctx = self.ctx.app_context_lock().await;
         crate::app::build::inspect_build_requirements(&BuildContext::new(
@@ -4031,15 +4040,14 @@ impl AppCommandHandler {
             &execution,
         ))
         .await
-        .map(|_| ())
     }
 
     async fn prepare_build_project(
         &self,
         build_config: &BuildConfig,
+        checked_plan: crate::app::build::plan::BuildPlan,
     ) -> anyhow::Result<Option<crate::app::build::plan::BuildPlan>> {
         let execution = crate::app::build::BuildExecution::default();
-        self.inspect_build_requirements(build_config).await?;
         let execute = build_config.should_run_step(AppBuildStep::Build)
             || build_config.should_run_step(AppBuildStep::GenBridge);
         if !execute {
@@ -4067,14 +4075,7 @@ impl AppCommandHandler {
                 );
                 return Ok(None);
             }
-            let app_ctx = self.ctx.app_context_lock().await;
-            return crate::app::build::preflight_build(&BuildContext::new(
-                app_ctx.some_or_err()?,
-                build_config,
-                &execution,
-            ))
-            .await
-            .map(Some);
+            return Ok(Some(checked_plan));
         }
 
         if build_config.should_run_step(AppBuildStep::Check) {
@@ -4085,14 +4086,7 @@ impl AppCommandHandler {
             )?;
         }
         self.prepare_packages().await?;
-        let app_ctx = self.ctx.app_context_lock().await;
-        crate::app::build::preflight_build(&BuildContext::new(
-            app_ctx.some_or_err()?,
-            build_config,
-            &execution,
-        ))
-        .await
-        .map(Some)
+        Ok(Some(checked_plan))
     }
 
     async fn execute_build_plan(
@@ -4112,15 +4106,15 @@ impl AppCommandHandler {
             };
             match advance {
                 BuildAdvance::Complete => return Ok(()),
-                BuildAdvance::Prepare(inputs) => {
-                    self.deliver_build_preparations(checked_plan, execution, &inputs)
+                BuildAdvance::ResolveBridgeDependencies(inputs) => {
+                    self.resolve_bridge_dependencies(checked_plan, execution, &inputs)
                         .await?
                 }
             }
         }
     }
 
-    async fn deliver_build_preparations(
+    async fn resolve_bridge_dependencies(
         &self,
         checked_plan: &crate::app::build::plan::BuildPlan,
         execution: &mut crate::app::build::BuildExecution,

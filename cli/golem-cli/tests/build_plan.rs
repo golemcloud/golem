@@ -232,7 +232,7 @@ fn build_check_upgrades_manifests_only_after_confirmation() {
         );
         assert!(output.status.success(), "{text}");
         assert!(text.contains("Applying"), "{text}");
-        assert!(text.contains("checked host build stages"), "{text}");
+        assert!(!text.contains("checked host build stages"), "{text}");
         for path in ["golem.yaml", "included.yaml"] {
             let source = std::fs::read_to_string(project.path().join(path)).unwrap();
             let manifest: serde_yaml::Value = serde_yaml::from_str(&source).unwrap();
@@ -416,6 +416,84 @@ fn checks_prepare_stale_commons_once_even_when_requirements_fail() {
                         "warm preparation must preserve the marker"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn build_checks_required_tooling_once_before_running_any_recipe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let node = golem_cli::process::which("node").unwrap();
+    for fail in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let probes = tools.path().join("probes");
+        for (program, script) in [
+            (
+                "node",
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo node >> \"$GC03_PROBES\"; echo v24.11.1; else exec '{}' \"$@\"; fi\n",
+                    node.display()
+                ),
+            ),
+            (
+                "npm",
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo npm >> \"$GC03_PROBES\"; {}; else mkdir -p node_modules; fi\n",
+                    if fail { "exit 1" } else { "echo 11.6.2" }
+                ),
+            ),
+        ] {
+            let path = tools.path().join(program);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(root.join("golem.yaml"), "manifestVersion: 2.0.0\napp: one-tool-check\nenvironments:\n  local: {server: local}\ncomponentTemplates:\n  typescript:\n    guestLanguage: ts\ncomponents:\n  app:a:\n    templates: typescript\n    componentWasm: a.wasm\n    build:\n      - command: node build.cjs a\n  app:b:\n    templates: typescript\n    componentWasm: b.wasm\n    build:\n      - command: node build.cjs b\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"tool-check","version":"0.0.0","private":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("build.cjs"), "const fs = require('node:fs'); const name = process.argv[2]; fs.appendFileSync('trace', name + '\\n'); fs.copyFileSync('seed.wasm', name + '.wasm');").unwrap();
+        let seed = wat::parse_str("(component)").unwrap();
+        std::fs::write(root.join("seed.wasm"), &seed).unwrap();
+        let before = snapshot(root);
+        let mut paths = vec![tools.path().to_path_buf()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let output = cli_command()
+            .current_dir(root)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("GC03_PROBES", &probes)
+            .arg("--config-dir")
+            .arg(config.path())
+            .args(["--yes", "build", "--step", "check", "--step", "build"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !fail, "{text}");
+        assert_eq!(std::fs::read_to_string(probes).unwrap(), "node\nnpm\n");
+        if fail {
+            assert_eq!(snapshot(root), before, "{text}");
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(root.join("trace")).unwrap(),
+                "a\nb\n"
+            );
+            for name in ["a", "b"] {
+                assert_eq!(
+                    std::fs::read(root.join(format!("{name}.wasm"))).unwrap(),
+                    seed
+                );
             }
         }
     }
@@ -888,7 +966,7 @@ async fn application_sections_release_after_migration_build_failure_and_success(
 
 #[test]
 #[test_r::timeout("15s")]
-async fn adding_templates_waits_for_ownership() {
+async fn adding_templates_rejects_contention_and_succeeds_after_release() {
     use clap::Parser;
     use golem_cli::command::GolemCliCommand;
     use golem_cli::command_handler::Handlers;
@@ -923,20 +1001,27 @@ async fn adding_templates_waits_for_ownership() {
     held.try_lock().unwrap();
     let before = snapshot(root);
     let handler = ctx.app_handler();
-    let adding = handler.cmd_new(
-        Some(root.to_path_buf()),
-        None,
-        Some(ComponentName("probe:added".into())),
-        vec!["rust".parse().unwrap()],
-    );
-    tokio::pin!(adding);
-    tokio::select! {
-        result = &mut adding => panic!("Template application did not wait for ownership: {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
-    }
+    let error = handler
+        .cmd_new(
+            Some(root.to_path_buf()),
+            None,
+            Some(ComponentName("probe:added".into())),
+            vec!["rust".parse().unwrap()],
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("operation lock"));
     assert_eq!(snapshot(root), before);
     drop(held);
-    adding.await.unwrap();
+    handler
+        .cmd_new(
+            Some(root.to_path_buf()),
+            None,
+            Some(ComponentName("probe:added".into())),
+            vec!["rust".parse().unwrap()],
+        )
+        .await
+        .unwrap();
 
     let updated: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
@@ -1209,15 +1294,14 @@ async fn manifest_loading_locks_only_pending_writes() {
 
     std::fs::remove_dir_all(root.join(Application::on_demand_common_dir())).unwrap();
     let before = snapshot(root);
-    let loading = Context::new(flags, None);
-    tokio::pin!(loading);
-    tokio::select! {
-        result = &mut loading => panic!("Common generation did not wait for ownership; success={}", result.is_ok()),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
-    }
+    let error = Context::new(flags.clone(), None)
+        .await
+        .err()
+        .expect("Common generation requires ownership");
+    assert!(format!("{error:#}").contains("operation lock"));
     assert_eq!(snapshot(root), before);
     drop(held);
-    loading.await.unwrap();
+    Context::new(flags, None).await.unwrap();
     assert!(root.join(Application::on_demand_common_dir()).is_dir());
 }
 
@@ -1283,7 +1367,7 @@ async fn reload_rejects_a_changed_root_before_preparing_commons() {
 
 #[test]
 #[test_r::timeout("15s")]
-async fn adding_templates_rejects_a_new_enclosing_application_after_waiting() {
+async fn adding_templates_rejects_a_new_enclosing_application_before_writes() {
     use clap::Parser;
     use golem_cli::command::GolemCliCommand;
     use golem_cli::command_handler::Handlers;
@@ -1323,11 +1407,6 @@ async fn adding_templates_rejects_a_new_enclosing_application_after_waiting() {
         Some(ComponentName("probe:added".into())),
         vec!["rust".parse().unwrap()],
     );
-    tokio::pin!(adding);
-    tokio::select! {
-        result = &mut adding => panic!("Template application did not wait for ownership: {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
-    }
     std::fs::write(
         root.join("golem.yaml"),
         original.replace("original-inner", "late-outer"),
@@ -1432,7 +1511,7 @@ fn component_directory_clean_preserves_siblings_and_common_outputs() {
 
 #[test]
 #[test_r::timeout("10s")]
-async fn deploy_waits_for_local_ownership_before_contacting_the_server() {
+async fn deploy_rejects_contention_before_contacting_the_server() {
     use clap::Parser;
     use golem_cli::command::GolemCliCommand;
     use golem_cli::command::shared_args::PostDeployArgs;
@@ -1480,21 +1559,12 @@ async fn deploy_waits_for_local_ownership_before_contacting_the_server() {
         repl_bridge_sdk_target: None,
         skip_build: true,
     });
-    tokio::pin!(deploy);
-    tokio::select! {
-        result = &mut deploy => panic!("Deployment did not wait for ownership: {:?}", result.err()),
-        _ = listener.accept() => panic!("Deployment contacted the server before taking local ownership"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
-    }
-    ctx.cancellation().token().cancel();
-    let error = deploy
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), deploy)
         .await
+        .expect("Contended deployment must fail immediately")
         .err()
-        .expect("The cancelled lock wait must stop deployment");
-    assert!(
-        format!("{error:#}").contains("Operation cancelled"),
-        "{error:#}"
-    );
+        .expect("The held lock must stop deployment");
+    assert!(format!("{error:#}").contains("operation lock"), "{error:#}");
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
             .await
@@ -1954,7 +2024,6 @@ fs.appendFileSync('trace', 'X');
 
 #[test]
 fn serial_recipes_share_preparation_and_ignore_manifest_insertion_order() {
-    let mut plans = Vec::new();
     for (reverse, fail) in [(false, false), (true, false), (false, true)] {
         let project = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
@@ -2015,27 +2084,30 @@ if (step === 'second') fs.copyFileSync('seed.wasm', `${name}/component.wasm`);
             String::from_utf8_lossy(&check.stdout),
             String::from_utf8_lossy(&check.stderr)
         );
-        let start = check_text.find("checked host build stages").unwrap();
-        let end = check_text[start..]
-            .find("Preflight checks declared requirements")
-            .unwrap()
-            + start;
-        let dump = &check_text[start..end];
-        let mut remaining = dump;
-        for command in [
-            "node record.cjs a first",
-            "node record.cjs a second",
-            "node record.cjs b first",
-            "node record.cjs b second",
-        ] {
-            let operation = format!("operation: external command {command:?}");
-            remaining = remaining
-                .split_once(&operation)
-                .unwrap_or_else(|| panic!("missing ordered operation {operation} in {dump}"))
-                .1;
-        }
-        assert!(!dump.contains("not-for-plan-output"), "{dump}");
+        assert!(!check_text.contains("checked host build stages"));
+        assert!(!check_text.contains("not-for-plan-output"), "{check_text}");
         assert!(!check_text.contains("Executing external command"));
+        if !reverse && !fail {
+            let debug = cli_command()
+                .current_dir(project.path())
+                .env("GOLEM_LOG_FILTER", "golem_cli::app::build=debug")
+                .arg("--config-dir")
+                .arg(config.path())
+                .args(["--yes", "build", "--step", "check"])
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&debug.stdout),
+                String::from_utf8_lossy(&debug.stderr)
+            );
+            assert!(debug.status.success(), "{text}");
+            assert!(text.contains("Checked build stage"), "{text}");
+            assert!(text.contains("Checked build action"), "{text}");
+            assert!(text.contains("selection_rules"), "{text}");
+            assert!(!text.contains("not-for-plan-output"), "{text}");
+            assert_eq!(snapshot(project.path()), before);
+        }
         let output = cli_command()
             .current_dir(project.path())
             .arg("--config-dir")
@@ -2069,15 +2141,9 @@ if (step === 'second') fs.copyFileSync('seed.wasm', `${name}/component.wasm`);
                     seed
                 );
             }
-            let start = text.find("checked host build stages").unwrap();
-            let end = text[start..]
-                .find("Preflight checks declared requirements")
-                .unwrap()
-                + start;
-            plans.push(text[start..end].replace(project.path().to_str().unwrap(), "<project>"));
+            assert!(!text.contains("checked host build stages"), "{text}");
         }
     }
-    assert_eq!(plans[0], plans[1]);
 }
 
 #[test]

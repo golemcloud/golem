@@ -298,8 +298,6 @@ pub struct BuildPlan {
 #[derive(Clone, Default, Debug)]
 pub struct BuildProgress {
     pub(super) completed: BTreeSet<ComponentName>,
-    pub(super) executed_commands: BTreeMap<ComponentName, usize>,
-    pub(super) built_components: BTreeSet<ComponentName>,
     pub(super) validated_targets: Vec<(super::BridgeRequestId, crate::model::app::BridgeSdkTarget)>,
     pub(super) available_guest_bridge_dependencies: BTreeSet<ComponentDependency>,
     pub(super) generated_guest_target_keys: BTreeSet<super::BridgeSdkTargetKey>,
@@ -402,6 +400,10 @@ impl BuildPlan {
             .collect()
     }
 
+    pub fn initial_middleware_components(&self) -> BTreeSet<ComponentName> {
+        self.required_middleware_components(&BTreeMap::new())
+    }
+
     pub(super) fn with_preparations(
         mut self,
         preparations: super::preparation::BuildPreparations,
@@ -493,20 +495,23 @@ impl BuildPlan {
             .collect()
     }
 
-    pub fn ready(
-        &self,
-        progress: &BuildProgress,
-        values: &BTreeSet<BuildValue>,
-    ) -> Vec<ComponentName> {
-        self.stages
-            .values()
-            .filter(|stage| {
-                !progress.completed.contains(&stage.component)
-                    && stage.dependencies.is_subset(&progress.completed)
-                    && stage.inputs.is_subset(values)
-            })
+    #[cfg(test)]
+    fn ready(&self, progress: &BuildProgress, values: &BTreeSet<BuildValue>) -> Vec<ComponentName> {
+        self.ready_stages(progress, values)
             .map(|stage| stage.component.clone())
             .collect()
+    }
+
+    pub(super) fn ready_stages<'a>(
+        &'a self,
+        progress: &BuildProgress,
+        values: &BTreeSet<BuildValue>,
+    ) -> impl Iterator<Item = &'a BuildStage> {
+        self.stages.values().filter(move |stage| {
+            !progress.completed.contains(&stage.component)
+                && stage.dependencies.is_subset(&progress.completed)
+                && stage.inputs.is_subset(values)
+        })
     }
 
     pub fn complete(
@@ -566,8 +571,6 @@ impl BuildPlan {
             })
             .ok_or_else(|| anyhow::anyhow!("Build plan edge limit exceeded"))?;
         ensure!(edges <= self.limits.edges, "Build plan edge limit exceeded");
-        let mut dependents = BTreeMap::<&ComponentName, Vec<&ComponentName>>::new();
-        let mut remaining = BTreeMap::new();
         for stage in self.stages.values() {
             actions = actions
                 .checked_add(stage.actions.len())
@@ -580,13 +583,31 @@ impl BuildPlan {
                 "Build plan action limit exceeded"
             );
             ensure!(edges <= self.limits.edges, "Build plan edge limit exceeded");
-            remaining.insert(&stage.component, stage.dependencies.len());
             for dependency in &stage.dependencies {
                 ensure!(
                     self.stages.contains_key(dependency),
                     "Build stage '{}' has missing dependency '{dependency}'",
                     stage.component
                 );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_selected_stage_cycles(
+        &self,
+        metadata: &BTreeMap<
+            ComponentName,
+            golem_common::model::agent::extraction::ExtractedComponentMetadata,
+        >,
+    ) -> anyhow::Result<()> {
+        let selected = self.selected_components(metadata);
+        let mut dependents = BTreeMap::<&ComponentName, Vec<&ComponentName>>::new();
+        let mut remaining = BTreeMap::new();
+        for name in &selected {
+            let stage = self.stage(name)?;
+            remaining.insert(&stage.component, stage.dependencies.len());
+            for dependency in &stage.dependencies {
                 dependents
                     .entry(dependency)
                     .or_default()
@@ -609,7 +630,7 @@ impl BuildPlan {
                 }
             }
         }
-        if visited != self.stages.len() {
+        if visited != selected.len() {
             bail!(
                 "Build dependency cycle: {}",
                 remaining
@@ -636,21 +657,29 @@ pub(super) fn selected_components<'a>(
     let stages = stages
         .map(|stage| (&stage.component, stage))
         .collect::<BTreeMap<_, _>>();
+    let mut rules_by_owner = BTreeMap::<_, Vec<_>>::new();
+    for rule in rules {
+        rules_by_owner.entry(&rule.owner).or_default().push(rule);
+    }
+    let mut pending = selected.iter().collect::<Vec<_>>();
     let mut selected = selected.clone();
-    loop {
-        let previous = selected.len();
-        for rule in rules {
-            if rule.is_active(&selected, metadata) {
-                selected.extend(rule.components.iter().cloned());
+    while let Some(name) = pending.pop() {
+        for dependency in &stages[name].dependencies {
+            if selected.insert(dependency.clone()) {
+                pending.push(dependency);
             }
         }
-        for name in selected.clone() {
-            selected.extend(stages[&name].dependencies.iter().cloned());
-        }
-        if selected.len() == previous {
-            return selected;
+        for rule in rules_by_owner.get(name).into_iter().flatten() {
+            if rule.is_active(&selected, metadata) {
+                for component in &rule.components {
+                    if selected.insert(component.clone()) {
+                        pending.push(component);
+                    }
+                }
+            }
         }
     }
+    selected
 }
 
 fn metadata_contains(
@@ -769,6 +798,14 @@ mod tests {
         .unwrap();
         let mut progress = BuildProgress::default();
         let values = BTreeSet::new();
+        let pending = plan.selected_components(&BTreeMap::new());
+        assert_eq!(
+            plan.ready_stages(&progress, &values)
+                .find(|stage| pending.contains(&stage.component))
+                .unwrap()
+                .component,
+            ComponentName("m-other".into())
+        );
         assert_eq!(
             plan.ready(&progress, &values),
             names(&["m-other", "z-provider"])
@@ -796,6 +833,44 @@ mod tests {
             names(&["m-other", "z-provider"])
         );
         assert!(plan.stage(&ComponentName("late".into())).is_err());
+    }
+
+    #[test]
+    fn cycles_are_checked_only_when_their_scope_is_selected() {
+        let plan = BuildPlan::new(
+            vec![stage("owner", &[]), stage("a", &["b"]), stage("b", &["a"])],
+            BuildPlanLimits::default(),
+        )
+        .unwrap()
+        .with_selection(
+            names(&["owner"]).into_iter().collect(),
+            vec![BuildSelectionRule {
+                owner: ComponentName("owner".into()),
+                after_metadata: true,
+                subject: None,
+                components: names(&["a"]).into_iter().collect(),
+            }],
+        )
+        .unwrap();
+        plan.check_selected_stage_cycles(&BTreeMap::new()).unwrap();
+        let metadata = BTreeMap::from([(
+            ComponentName("owner".into()),
+            golem_common::model::agent::extraction::ExtractedComponentMetadata {
+                agent_types: vec![],
+                tools: vec![],
+                tool_middlewares: vec![],
+            },
+        )]);
+        let error = plan.check_selected_stage_cycles(&metadata).unwrap_err();
+        assert_eq!(error.to_string(), "Build dependency cycle: a, b");
+        let selected = plan
+            .with_selection(names(&["a"]).into_iter().collect(), vec![])
+            .unwrap();
+        assert!(
+            selected
+                .check_selected_stage_cycles(&BTreeMap::new())
+                .is_err()
+        );
     }
 
     #[test]

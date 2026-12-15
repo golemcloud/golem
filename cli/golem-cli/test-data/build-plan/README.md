@@ -25,7 +25,8 @@ applying them. It checks the CLI's known toolchain and preparation requirements,
 but does not resolve ordinary external command programs, install dependencies
 or create the Claude skills symlink, even with `--yes`. If repairs
 remain, check reports that it did not construct an executable plan. Otherwise it
-describes the same immutable inventory that execution consumes. Check does not
+checks the same immutable inventory that execution consumes. Internal inventory
+details are available in debug logs only. Check does not
 run recipes or extract future component metadata.
 
 A build checks its known requirements before it applies dependency repairs
@@ -33,8 +34,8 @@ or enters grant preparation. This inspection follows any confirmed startup
 migration; a failed requirement does not roll back that migration. This is not a
 transaction and it does not roll back later build failures.
 
-After confirmation, a build applies project repairs and constructs its executable
-plan using the loaded application. Dependency preparation reads the repaired
+After confirmation, a build applies project repairs and executes the plan inspected
+from the loaded application. Dependency preparation reads the repaired
 project files directly. No unapplied conversion or dependency patch is an input
 to execution. An authorized repair remains persisted if a later recipe fails.
 
@@ -43,7 +44,11 @@ shared dependency preparations, metadata extraction, bridge collections and know
 candidate scopes. Typed inputs refer to future metadata and guest bridges, not
 to additional work discovered during execution. Progress and results are separate
 from the plan. The serial runner chooses ready components in stable name order.
-It retains completed commands, bridge results and preparation results.
+It retains completed component stages, bridge results and preparation results.
+Each stage runs its entire command list before another handler handoff. Stage
+selection uses current metadata; cycle validation runs on the active scope at
+initial inspection and after metadata discovery. Inactive candidate cycles do
+not prevent unrelated builds. Concrete bridge targets are checked when resolved.
 
 Remote tool releases, remote middleware releases and the environment tool
 resolver are fixed preparation entries. The inventory shows release references,
@@ -59,7 +64,7 @@ Selected identities and result bounds are checked before grant writes or the
 next stage. A missing selected environment tool fails before its consumers run.
 Grant reconciliation still needs explicit authorization and keeps its changes
 if a later build fails. A metadata lookup error is a failure, not authority to
-plan another operation. Checks print the inventory without resolving remote
+plan another operation. Checks inspect the inventory without resolving remote
 metadata or changing grants.
 
 Middleware lookup may wait for a pending candidate, use one known matching
@@ -70,7 +75,8 @@ bridge with a middleware chain waits for every required middleware input.
 
 A missing required toolchain or preparation program, or an unclassifiable command,
 fails requirement inspection before the remaining project repairs or recipe
-execution. Ordinary external programs remain in the action inventory and resolve
+execution. Required tooling is deduplicated and checked once for the command,
+including known conditional candidates. Ordinary external programs remain in the action inventory and resolve
 only when their command runs. An earlier command can create a later program,
 without declaring that program as a target. A missing ordinary program fails
 when execution reaches its command, not during check or earlier commands.
@@ -85,7 +91,7 @@ unpack root, replace cache entries or write a generated manifest. Package origin
 are declaration sources, not editable user manifests. Relative asset defaults
 remain anchored to their package declaration source.
 
-The app handler prepares packages automatically before constructing the actual
+The app handler prepares packages automatically before executing the checked
 build plan. Package cache, root and unpack operations are separate from
 `BuildPlan` and `BuildExecution`. The preparation inventory describes package
 assets before they exist. Its concrete namespace derives from the verified
@@ -101,15 +107,25 @@ verification remain separate from this cheap extraction freshness check. Edits
 that preserve both file size and modification time are not detected.
 
 Loading each command or reloading the application verifies package archives.
-Materialization verifies archives again before consuming them. Scheduler advances
-reuse that admitted package inspection: they check the manifest, lock and prepared
-output evidence without reading the archives again.
+Materialization verifies archives again before consuming them. A valid extraction
+is reused even when its missing or corrupt cache archive needs repair. Archive
+repair uses the cache misses observed during inspection; healthy warm archives
+need no second read. Repair leaves the extraction and its completion marker
+unchanged. The scheduler uses the prepared snapshot without rescanning packages
+between stages. Recipes must not change package declarations or prepared assets during execution;
+the next invocation validates reuse and repairs incomplete extraction.
 
 Bridge generation retains the ordinary directory freshness rule: compare the
 source with the newest output file and replace the whole directory when stale.
 Added consumer files do not invalidate a bridge output inventory, because bridges
 do not use one. This does not promise repair of every individually deleted bridge
 file or preservation of consumer files during regeneration.
+
+Recipe steps must declare distinct outputs. A transform should read an intermediate
+output and write a different final output. Steps that overwrite each other's
+declared outputs are unsupported; overlapping globs and undeclared writes are not
+exhaustively detected. The shared-output marker identity still invalidates outputs
+when switching between alternative build configurations.
 
 Task execution takes a closure. It invalidates the previous completion before
 the closure starts and atomically publishes the new result afterwards. A killed
@@ -121,11 +137,11 @@ success. Ordinary build tasks retain their original input identity.
 The bounded preparation sweep admits obsolete candidates during inspection and
 never removes the valid current root or adds newly discovered candidates.
 Build, install, clean and local artifact consumers serialize their local operation
-sections with `golem-temp/operation.lock`. Acquisition has a bounded, cancellable
-wait. A terminated holder releases its OS lock; the next command repairs incomplete
+sections with `golem-temp/operation.lock`. Acquisition fails immediately if another
+operation holds the lock. A terminated holder releases its OS lock; the next command repairs incomplete
 outputs using task markers. Clean does not inspect or unpack package archives.
 It validates explicit targets before deleting anything and preserves the stable
-operation lock so waiters cannot acquire a replaced file.
+operation lock so another operation cannot acquire a replaced file.
 
 Manifest loading reads without the application operation lock. Confirmed migration
 writes and common-file generation acquire their own guarded sections. Warm common

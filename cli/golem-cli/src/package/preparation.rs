@@ -25,9 +25,7 @@ pub(crate) struct PackagePreparation {
     cache_root: PathBuf,
 }
 
-pub(crate) struct PreparedPackages {
-    inputs: PackagePreparation,
-}
+pub(crate) struct PreparedPackages;
 
 impl PackagePreparation {
     pub fn inspection(&self) -> &PackageInspection {
@@ -144,15 +142,7 @@ impl PackagePreparation {
     }
 
     pub fn log(&self) {
-        crate::log::log_action("Planned", "package preparation (not applied)");
-        crate::log::logln(format!(
-            "  package inputs: {}; files={:?}; outputs={:?}; effects=read sources, write cache/assets, remove obsolete roots; conditional cleanup={:?}; assets={:?}",
-            self.identity,
-            self.inputs(),
-            self.outputs(),
-            self.cleanup,
-            self.inspection.assets()
-        ));
+        tracing::debug!(identity = %self.identity, inputs = ?self.inputs(), outputs = ?self.outputs(), cleanup = ?self.cleanup, "Inspected package preparation");
     }
 
     pub fn validate_inputs(&self) -> anyhow::Result<()> {
@@ -215,13 +205,12 @@ impl PackagePreparation {
                     Ok(())
                 })
                 .await?;
+        } else {
+            let mut effects = LocalEffects::new(&self.app_root, self.cache_root.clone())
+                .with_cache_population(cancellation);
+            golem_package::populate_cache(&self.inspection, &mut effects).await?;
         }
-        Ok((
-            Arc::new(PreparedPackages {
-                inputs: self.clone(),
-            }),
-            reused,
-        ))
+        Ok((Arc::new(PreparedPackages), reused))
     }
 
     fn result_marker(&self) -> anyhow::Result<TaskResultMarker> {
@@ -238,17 +227,6 @@ impl PackagePreparation {
             "Package outputs are incomplete or changed"
         );
         Ok(())
-    }
-}
-
-impl PreparedPackages {
-    pub fn validate(&self, current: &PackagePreparation) -> anyhow::Result<()> {
-        ensure!(
-            self.inputs.identity == current.identity && self.inputs.root == current.root,
-            "Prepared package inputs changed; prepare the current packages before building"
-        );
-        current.validate_inputs()?;
-        current.verify_outputs()
     }
 }
 

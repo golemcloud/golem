@@ -290,6 +290,16 @@ async fn expansion_verifies_cache_and_materializes_ordinary_declarations() {
     assert!(effects.files.is_empty());
     assert_eq!(effects.cache[&digest], wrong);
     effects.source = Some(bytes.clone());
+    populate_cache(&inspection, &mut effects).await.unwrap();
+    assert_eq!(effects.cache[&digest], bytes);
+    assert!(effects.files.is_empty());
+    let warm = inspect(&pins, &pins, &BTreeMap::new(), &mut effects)
+        .await
+        .unwrap();
+    let mut no_sources = MemoryEffects::default();
+    populate_cache(&warm, &mut no_sources).await.unwrap();
+    assert!(no_sources.cache.is_empty());
+    assert!(no_sources.files.is_empty());
     materialize(&inspection, root, &mut effects).await.unwrap();
     let expanded = inspection.bind(root);
     assert_eq!(
@@ -326,6 +336,12 @@ async fn expansion_verifies_cache_and_materializes_ordinary_declarations() {
     );
     effects.files.clear();
     effects.deny_source = true;
+    let cached = effects.cache.clone();
+    assert!(matches!(
+        populate_cache(&inspection, &mut effects).await.unwrap_err(),
+        ExpandError::Source { name, .. } if name == "example"
+    ));
+    assert_eq!(effects.cache, cached);
     assert!(
         expand(&pins, &pins, &BTreeMap::new(), root, &mut effects)
             .await

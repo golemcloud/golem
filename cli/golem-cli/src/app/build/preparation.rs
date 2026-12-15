@@ -469,31 +469,6 @@ impl BuildPreparations {
                 })
                 .sum::<usize>()
     }
-
-    pub(super) fn log(&self) {
-        use crate::log::logln;
-        for (id, entry) in &self.entries {
-            logln(format!(
-                "  preparation {id:?} in {:?}: {:?}; effects={:?}",
-                self.environment, entry.operation, entry.effects
-            ));
-        }
-        if !self.entries.is_empty() {
-            logln(format!(
-                "    preparation component inputs: {:?}",
-                self.dependencies
-            ));
-            logln(format!(
-                "    preparation bridge tool selectors: {:?}; component metadata scopes: {:?}",
-                self.manifest_tools, self.manifest_components
-            ));
-            for input in &self.middleware_inputs {
-                if !input.middleware.is_empty() {
-                    logln(format!("    preparation middleware input: {input:?}"));
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

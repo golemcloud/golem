@@ -119,11 +119,11 @@ impl DependencyFixPlan {
 pub fn check_build_tool_requirements<'a>(
     ctx: &BuildContext<'_>,
     components: impl Iterator<Item = &'a golem_common::model::component::ComponentName>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<BTreeSet<&'static str>> {
     let selected_languages = component_languages(ctx, components);
 
     if selected_languages.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
 
     let mut requirements = BTreeMap::<&'static str, ToolRequirement>::new();
@@ -135,6 +135,7 @@ pub fn check_build_tool_requirements<'a>(
 
     let app_root_dir = ctx.application().app_root_dir();
     let mut validation = ValidationBuilder::new();
+    let checked = requirements.keys().copied().collect();
 
     for requirement in requirements.into_values() {
         let result = check_tool_requirement(ctx, app_root_dir, requirement);
@@ -159,7 +160,8 @@ pub fn check_build_tool_requirements<'a>(
         "Build tool requirements check failed",
         validation.build(()),
         None,
-    )
+    )?;
+    Ok(checked)
 }
 
 pub(crate) fn plan_dependency_fixes(

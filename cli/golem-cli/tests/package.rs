@@ -570,7 +570,6 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
         !unpack.exists(),
         "Loading pins must not allocate package roots"
     );
-    let mut package_operations = Vec::new();
     for args in [
         vec!["build", "--step", "check"],
         vec!["--yes", "build", "--step", "check"],
@@ -589,20 +588,10 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
             String::from_utf8_lossy(&checked.stderr),
             String::from_utf8_lossy(&checked.stdout)
         );
-        let operation = dump
-            .lines()
-            .find(|line| line.contains("package inputs:"))
-            .unwrap_or_else(|| {
-                panic!("Separate package preparation inspection is missing: {dump}")
-            });
-        package_operations.push(operation.to_owned());
+        assert!(!dump.contains("package inputs:"));
         assert!(dump.contains("no executable build plan was constructed"));
         assert!(!dump.contains("operation: PackageAssets"));
     }
-    assert_eq!(
-        package_operations[0], package_operations[1],
-        "Unchanged package inputs must produce the same concrete inventory"
-    );
     let dry_run = cli(root, &["publish", "--dry-run"]).await;
     assert!(!root.join("golem-package.tar").exists());
     assert_eq!(cli(root, &["package", "pack"]).await, dry_run);
@@ -648,6 +637,39 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
         assert_eq!(fs::read(&wasm).unwrap(), original_wasm);
     }
     assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+    let installed_pins: serde_yaml::Value = serde_yaml::from_slice(&lock).unwrap();
+    let digest = installed_pins["packages"]["traps"]["digest"]
+        .as_str()
+        .unwrap();
+    let archive = root
+        .join("isolated-config/package-cache")
+        .join(digest.strip_prefix("sha256:").unwrap());
+    let archive_bytes = fs::read(&archive).unwrap();
+    let markers = || {
+        fs::read_dir(root.join("golem-temp/task-results"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = fs::read(&path).unwrap();
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                (path, (bytes, modified))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original_markers = markers();
+    // Cache-only recovery must leave the valid extraction untouched.
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::write(&archive, b"partial archive").unwrap();
+        } else {
+            fs::remove_file(&archive).unwrap();
+        }
+        assert_eq!(cli(root, &["build"]).await["built"], true);
+        assert_eq!(fs::read(&archive).unwrap(), archive_bytes);
+        assert_eq!(fs::metadata(&wasm).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read(&wasm).unwrap(), original_wasm);
+        assert_eq!(markers(), original_markers);
+    }
     assert!(
         prepared.exists(),
         "Prepared outputs persist beyond the command"
@@ -724,15 +746,8 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
 
 #[test]
 #[timeout("45s")]
-async fn package_stages_reuse_prepared_assets_and_reject_changed_inputs_or_outputs() {
-    for change in [
-        "archives",
-        "formatting",
-        "manifest",
-        "tools",
-        "lock",
-        "outputs",
-    ] {
+async fn package_stages_reuse_the_prepared_snapshot() {
+    for change in ["archives", "formatting"] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let wasm = wat::parse_str("(component)").unwrap();
@@ -762,15 +777,6 @@ switch (process.argv[2]) {
         fs.rmSync('isolated-config/package-cache', {recursive: true});
         break;
     case 'formatting': fs.appendFileSync('golem.yaml', '\n# changed\n'); break;
-    case 'manifest': fs.writeFileSync('golem.yaml', fs.readFileSync('golem.yaml', 'utf8').replace('sample.tar', 'different.tar')); break;
-    case 'tools': fs.appendFileSync('golem.yaml', '\ntools:\n  selected: {package: sample}\n'); break;
-    case 'lock': fs.unlinkSync('golem.lock'); break;
-    case 'outputs': {
-        const parent = 'golem-temp/package-unpack';
-        const root = fs.readdirSync(parent).find(name => name.startsWith('root-'));
-        fs.unlinkSync(`${parent}/${root}/package-manifest.json`);
-        break;
-    }
 }
 fs.copyFileSync('seed.wasm', 'a.wasm');
 "#,
@@ -797,34 +803,19 @@ fs.copyFileSync('seed.wasm', 'a.wasm');
         } else {
             run_cli(root, &["build", "--step", "build"]).await
         };
-        let successful = matches!(change, "archives" | "formatting");
         let text = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.success(), successful, "{change}: {text}");
+        assert!(output.status.success(), "{change}: {text}");
         assert_eq!(
             fs::read(root.join("a.wasm")).unwrap(),
             fs::read(root.join("seed.wasm")).unwrap()
         );
+        assert!(root.join("reached").exists(), "{change}: {text}");
         assert_eq!(
-            root.join("reached").exists(),
-            successful,
-            "{change}: {text}"
+            fs::read(root.join("z.wasm")).unwrap(),
+            fs::read(root.join("seed.wasm")).unwrap()
         );
-        if successful {
-            assert_eq!(
-                fs::read(root.join("z.wasm")).unwrap(),
-                fs::read(root.join("seed.wasm")).unwrap()
-            );
-            if change == "archives" {
-                assert_cli_error(root, &["build", "--step", "check"], "Cannot fetch").await;
-            }
-        } else {
-            let expected = match change {
-                "manifest" | "tools" => "Package manifest input changed",
-                "lock" => "has no golem.lock entry",
-                "outputs" => "Package outputs are incomplete or changed",
-                _ => unreachable!(),
-            };
-            assert!(text.contains(expected), "{change}: {text}");
+        if change == "archives" {
+            assert_cli_error(root, &["build", "--step", "check"], "Cannot fetch").await;
         }
     }
 }
@@ -844,7 +835,7 @@ async fn assert_cli_error(dir: &Path, args: &[&str], expected: &str) {
 
 #[test]
 #[timeout("45s")]
-async fn application_operations_serialize_and_clean_preserves_the_lock() {
+async fn application_operations_reject_contention_and_clean_preserves_the_lock() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("golem.yaml"), format!(
@@ -934,6 +925,21 @@ const deadline = setTimeout(() => { throw new Error('Timed out waiting for relea
         assert_cli_error(root, &["clean"], "operation lock").await;
     }
     let shared = fs::read_to_string(root.join("first.ready")).unwrap();
+    let (_, rejected) = children.pop().unwrap();
+    let rejected = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rejected.wait_with_output(),
+    )
+    .await
+    .expect("The overlapping build must fail immediately")
+    .unwrap();
+    assert!(!rejected.status.success());
+    let rejection = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    assert!(rejection.contains("operation lock"), "{rejection}");
     let help = run_cli(root, &["build", "--help"]).await;
     assert!(
         help.status.success(),
@@ -948,7 +954,7 @@ const deadline = setTimeout(() => { throw new Error('Timed out waiting for relea
             }
         })
         .await
-        .expect("The next build must start after the previous build releases its lock");
+        .expect("The first build must retain its prepared package root");
         assert_eq!(
             fs::read_to_string(root.join(format!("{slot}.ready"))).unwrap(),
             shared

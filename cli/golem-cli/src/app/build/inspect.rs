@@ -18,7 +18,6 @@ use super::plan::{
     BuildSelectionRule, BuildStage, BuildValue, CommonDependencies,
 };
 use crate::app::context::BuildContext;
-use crate::log::{log_action, logln};
 use crate::model::app::{AppBuildStep, ApplicationConfig};
 use anyhow::{Context, ensure};
 use golem_common::model::component::ComponentName;
@@ -376,25 +375,6 @@ fn inspect_stage(
     Ok(stage)
 }
 
-/// Host resolution stays at the Standalone boundary. Tool execution must use
-/// the shared program resolver, not reinterpret these host observations.
-pub(super) fn check_host_requirements(
-    plan: &BuildPlan,
-    config: &ApplicationConfig,
-) -> anyhow::Result<()> {
-    let selected = plan.selected_components(&BTreeMap::new());
-    for stage in plan.stages() {
-        for requirement in stage.actions.iter().flat_map(|action| &action.requirements) {
-            if selected.contains(&stage.component)
-                || !matches!(requirement, BuildRequirement::ExistingFile { .. })
-            {
-                check_requirement(requirement, config)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn check_requirement(
     requirement: &BuildRequirement,
     config: &ApplicationConfig,
@@ -457,69 +437,4 @@ pub(super) fn check_requirement(
         }
     }
     Ok(())
-}
-
-pub(super) fn log_build_plan(plan: &BuildPlan) {
-    log_action("Planned", "checked host build stages (no files changed)");
-    plan.preparations().log();
-    for stage in plan.stages() {
-        logln(format!(
-            "  {}: {} actions; dependencies: {}",
-            stage.component,
-            stage.actions.len(),
-            stage
-                .dependencies
-                .iter()
-                .map(ComponentName::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-        for input in &stage.inputs {
-            logln(format!("    awaits {input:?}"));
-        }
-        for action in &stage.actions {
-            match &action.operation {
-                BuildOperation::Command(crate::model::app_raw::BuildCommand::External(command)) => {
-                    logln(format!(
-                        "    operation: external command {:?}",
-                        command.command
-                    ));
-                }
-                BuildOperation::Command(crate::model::app_raw::BuildCommand::QuickJSCrate(
-                    command,
-                )) => {
-                    logln(format!(
-                        "    operation: generate QuickJS crate {:?}; WIT: {:?}; world: {:?}; JS modules: {:?}",
-                        command.generate_quickjs_crate,
-                        command.wit,
-                        command.world,
-                        command.js_modules.iter().collect::<BTreeMap<_, _>>()
-                    ));
-                }
-                operation => logln(format!("    operation: {operation:?}")),
-            }
-            logln(format!(
-                "    inputs: {:?}; outputs: {:?}; effects: {:?}",
-                action.inputs, action.outputs, action.effects
-            ));
-            for requirement in &action.requirements {
-                logln(format!("    requires {requirement:?}"));
-            }
-        }
-    }
-    for rule in plan.selection_rules() {
-        logln(format!(
-            "  candidate scope: {} after metadata={}; subject={:?}; candidates={:?}",
-            rule.owner, rule.after_metadata, rule.subject, rule.components
-        ));
-    }
-    for (request, action) in plan.bridges() {
-        logln(format!(
-            "  bridge {request:?}: inputs={:?}; output scopes={:?}; effects={:?}",
-            action.inputs, action.outputs, action.effects
-        ));
-    }
-    logln(
-        "Preflight checks declared requirements for known tools and operations, not whether arbitrary user build code will succeed. Ordinary external programs resolve when their commands run.",
-    );
 }
