@@ -2081,7 +2081,7 @@
         },
         "kind": { "const": "control" },
         "action": {
-          "enum": ["interrupt", "simulate-crash", "resume", "cancel-invocation", "update", "revert", "activate-processor", "deactivate-processor"]
+          "enum": ["simulate-crash", "resume", "cancel-invocation", "update", "revert", "activate-processor", "deactivate-processor"]
         },
         "actor": { "$ref": "#/definitions/PublicCaller" }
       },

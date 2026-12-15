@@ -7113,7 +7113,6 @@ fn arb_timeline_event() -> BoxedStrategy<crate::timeline::TimelineEvent> {
             .prop_map(|(function, denial)| TimelineEvent::RejectedCall { function, denial }),
         (
             prop_oneof![
-                Just("interrupt"),
                 Just("simulate-crash"),
                 Just("resume"),
                 Just("cancel-invocation"),

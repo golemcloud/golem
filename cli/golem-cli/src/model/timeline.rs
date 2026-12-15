@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn the_text_names_the_acting_principal_and_on_whose_behalf_it_acted() {
         let relayed = TimelineEvent::Control {
-            action: "interrupt".to_string(),
+            action: "simulate-crash".to_string(),
             actor: caller(1, 2),
         };
         let direct = TimelineEvent::Invocation {
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(
             describe(&relayed),
             format!(
-                "control interrupt by {} on behalf of {}",
+                "control simulate-crash by {} on behalf of {}",
                 account(2),
                 account(1)
             )

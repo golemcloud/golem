@@ -20,8 +20,8 @@ use golem_client::api::WorkerError;
 use golem_client::model::{
     ActivatePluginResponse, AgentLogPage, AgentMetadataDto, CompleteParameters,
     DeactivatePluginResponse, DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse,
-    GetFilesResponse, GetOplogResponse, InterruptResponse, OplogInclude, ResumeResponse,
-    RevertWorkerResponse, RevertWorkerTarget, StoredCard, UpdateWorkerRequest,
+    GetFilesResponse, GetOplogResponse, OplogInclude, ResumeResponse, RevertWorkerResponse,
+    RevertWorkerTarget, SimulateCrashResponse, StoredCard, UpdateWorkerRequest,
     UpdateWorkerResponse,
 };
 use golem_common::base_model::AgentFingerprint;
@@ -170,10 +170,9 @@ fn owned_start(
     (index, entry)
 }
 
-fn interrupted(index: u64, actor: Option<u128>) -> (OplogIndex, PublicOplogEntry) {
+fn interrupted(index: u64) -> (OplogIndex, PublicOplogEntry) {
     let entry = PublicOplogEntry::Interrupted(InterruptedParams {
         timestamp: timestamp(index),
-        requester: actor.map(account),
     });
     (at(index), entry)
 }
@@ -731,13 +730,12 @@ impl WorkerClient for RecreatedAgent {
         unimplemented!()
     }
 
-    async fn interrupt_worker(
+    async fn simulate_crash(
         &self,
         _: &Uuid,
         _: &Uuid,
-        _: Option<bool>,
         _: Option<&Uuid>,
-    ) -> Result<InterruptResponse, golem_client::Error<WorkerError>> {
+    ) -> Result<SimulateCrashResponse, golem_client::Error<WorkerError>> {
         unimplemented!()
     }
 
@@ -848,7 +846,7 @@ async fn the_reads_of_a_page_expect_the_incarnation_that_the_page_read() {
     ];
     let later = vec![
         create(0xf2),
-        interrupted(2, None).1,
+        interrupted(2).1,
         started(3, 0xb, "replacement").1,
         start(4, "http::client::send", Some(3)).1,
     ];
@@ -1312,19 +1310,20 @@ fn only_an_expired_anchor_reads_as_no_entry() {
 }
 
 /// A control is the entry of its effect with a requester. The timeline of an invocation has
-/// the entries of that invocation, with the cancel of it and its actor; an interrupt, a resume
-/// and a crash of the agent are the agent's own entries. A resume that writes no `Resumed`
-/// writes a `ResumeRequested`, which is also a resume of the agent. The executor's own
-/// interrupt, resume and cancel have no requester: the interrupt and the resume are not on the
-/// timeline, and the cancel is a step of its invocation.
+/// the entries of that invocation, with the cancel of it and its actor; a resume and a crash of
+/// the agent are the agent's own entries. A resume that writes no `Resumed` writes a
+/// `ResumeRequested`, which is also a resume of the agent. An interrupt never has a requester,
+/// because only Golem interrupts an agent, and is not on the timeline. The executor's own resume
+/// and cancel have no requester: the resume is not on the timeline, and the cancel is a step of
+/// its invocation.
 #[test]
 async fn the_cancel_of_an_invocation_is_on_its_timeline_with_its_actor() {
     let page = vec![
         started(1, 0xa, "first"),
         scheduled(2, 0xd, "later"),
         scheduled(3, 0xe, "other"),
-        interrupted(4, Some(7)),
-        interrupted(5, None),
+        interrupted(4),
+        interrupted(5),
         resumed(6, Some(9)),
         resumed(7, None),
         crashed(8, 6),
@@ -1365,7 +1364,6 @@ async fn the_cancel_of_an_invocation_is_on_its_timeline_with_its_actor() {
                 Some(0xe),
                 step(InvocationPhase::Scheduled, Some("other"))
             ),
-            entry(4, None, control("interrupt", 7)),
             entry(6, None, control("resume", 9)),
             entry(8, None, control("simulate-crash", 6)),
             invocation_entries[1].clone(),
@@ -1447,7 +1445,6 @@ fn the_query_selects_the_shown_entries() {
         started(1, 0xa, "first").1,
         scheduled(2, 0xd, "later").1,
         finished(3, 0xa).1,
-        interrupted(4, Some(7)).1,
         resumed(4, Some(7)).1,
         resume_requested(4, 7).1,
         crashed(4, 7).1,
@@ -1473,7 +1470,7 @@ fn the_query_selects_the_shown_entries() {
         start(7, "golem::api::get_promise_result_of_other", Some(1)).1,
         log("golem::api::get_promise_result"),
         log("control"),
-        interrupted(8, None).1,
+        interrupted(8).1,
         resumed(8, None).1,
     ];
     for entry in &hidden {

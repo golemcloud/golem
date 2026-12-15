@@ -87,8 +87,9 @@ const KINDS: &[&str] = &[
 ];
 
 /// The entry types that a timeline shows only when they have a requester. Without a requester, the
-/// executor wrote them for itself, for example at a suspend.
-const REQUESTED_KINDS: &[&str] = &["Interrupted", "Resumed"];
+/// executor wrote them for itself. An `Interrupted` entry never has a requester, because only
+/// Golem interrupts an agent, so a timeline does not show it.
+const REQUESTED_KINDS: &[&str] = &["Resumed"];
 
 /// The oplog query of a timeline: the entries whose type is in [`KINDS`], the entries whose type is
 /// in [`REQUESTED_KINDS`] and that have a requester, and the `Start` entries whose function is in
@@ -435,7 +436,6 @@ fn classify(
             let owner = owner_of(params).map_or(Owner::Agent, Owner::Anchor);
             (event, owner)
         }
-        E::Interrupted(params) => control("interrupt", params.requester.as_ref()?, Owner::Agent),
         E::Resumed(params) => control("resume", params.requester.as_ref()?, Owner::Agent),
         E::ResumeRequested(params) => control("resume", &params.requester, Owner::Agent),
         E::SimulatedCrash(params) => control("simulate-crash", &params.requester, Owner::Agent),
