@@ -1357,41 +1357,57 @@ mod tests {
     }
 
     #[test]
-    fn tool_generation_omits_eq_for_host_managed_error_payloads() {
-        let mut root = node("echo-secret");
-        root.body = Some(CommandBody {
-            errors: vec![ErrorCase {
-                name: "returned".to_string(),
-                doc: doc("returned"),
-                kind: ErrorKind::RuntimeError,
-                exit_code: 1,
-                payload: Some(SchemaType::secret(SecretSpec::default())),
-            }],
-            ..body()
-        });
-        let tool = Tool {
-            version: "1".to_string(),
-            requires_filesystem: false,
-            http_mount: None,
-            commands: CommandTree { nodes: vec![root] },
-            schema: SchemaGraph::empty(),
-        };
-        validate_tool(&tool).expect("a secret is a valid tool error payload");
+    fn tool_generation_omits_eq_for_error_payloads_without_eq() {
+        for (name, error, payload) in [
+            (
+                "echo-secret",
+                "EchoSecretError",
+                SchemaType::secret(SecretSpec::default()),
+            ),
+            (
+                "echo-stream",
+                "EchoStreamError",
+                SchemaType::stream(Some(SchemaType::u32())),
+            ),
+        ] {
+            let mut root = node(name);
+            root.body = Some(CommandBody {
+                errors: vec![ErrorCase {
+                    name: "returned".to_string(),
+                    doc: doc("returned"),
+                    kind: ErrorKind::RuntimeError,
+                    exit_code: 1,
+                    payload: Some(payload),
+                }],
+                ..body()
+            });
+            let tool = Tool {
+                version: "1".to_string(),
+                requires_filesystem: false,
+                http_mount: None,
+                commands: CommandTree { nodes: vec![root] },
+                schema: SchemaGraph::empty(),
+            };
+            validate_tool(&tool).expect("valid tool error payload");
 
-        let dir = tempfile::TempDir::new().unwrap();
-        let target = Utf8Path::from_path(dir.path()).unwrap();
-        let mut generator = MoonBitToolBridgeGenerator::new(tool, target, true).unwrap();
-        generator.generate().unwrap();
-        let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
-        assert!(source.contains("pub(all) enum EchoSecretError"), "{source}");
-        assert!(
-            !source.contains("#derive(Eq)\npub(all) enum EchoSecretError"),
-            "{source}"
-        );
-        assert!(
-            !source.contains("pub extend EchoSecretError with Eq"),
-            "{source}"
-        );
+            let dir = tempfile::TempDir::new().unwrap();
+            let target = Utf8Path::from_path(dir.path()).unwrap();
+            let mut generator = MoonBitToolBridgeGenerator::new(tool, target, true).unwrap();
+            generator.generate().unwrap();
+            let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
+            assert!(
+                source.contains(&format!("pub(all) enum {error}")),
+                "{source}"
+            );
+            assert!(
+                !source.contains(&format!("#derive(Eq)\npub(all) enum {error}")),
+                "{source}"
+            );
+            assert!(
+                !source.contains(&format!("pub extend {error} with Eq")),
+                "{source}"
+            );
+        }
     }
 
     #[test]
