@@ -37,6 +37,7 @@ mod execution;
 mod start;
 mod state;
 mod terminal;
+mod tool_observer;
 pub(crate) use access_start::access_invocation_id;
 pub(in crate::durable_host::concurrent) use access_start::guest_import_invocation_id;
 pub(crate) use access_start::import_invocation_id;
@@ -61,6 +62,7 @@ pub(crate) use terminal::finish_span_in_memory;
 pub(crate) use terminal::record_released_resource_span;
 #[cfg(test)]
 use terminal::response_has_bounded_encoding_stack;
+pub(crate) use tool_observer::ToolObserverReplayWait;
 
 /// Compile-time policy describing what happens when a [`DurableCallSession`] is dropped without being
 /// explicitly finished or cancelled.

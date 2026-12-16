@@ -376,7 +376,7 @@ test "config projection rejects colliding record names" {
       ["settings"],
     )
   catch {
-    @common.AgentError::InvalidInput(message) => {
+    @types.AgentError::InvalidInput(message) => {
       assert_true(message.contains("settings"))
       assert_true(message.contains("maxChars"))
     }
@@ -391,7 +391,7 @@ test "invalid defaults return diagnostics without preventing later declarations"
   let encoder = @schema.WireTypeEncoder::new()
   let tag = (@schema.type_tag() : @schema.TypeTag[UInt32])
   try local_entry(tag, ["settings", "limit"], default_value="\"wrong\"") catch {
-    @common.AgentError::InvalidInput(message) =>
+    @types.AgentError::InvalidInput(message) =>
       assert_true(message.contains("settings.limit"))
     other => fail(repr(other))
   } noraise {
@@ -405,7 +405,7 @@ test "invalid defaults return diagnostics without preventing later declarations"
       default_value="\"wrong\"",
     )
   catch {
-    @common.AgentError::InvalidInput(message) =>
+    @types.AgentError::InvalidInput(message) =>
       assert_true(message.contains("settings.limit"))
     other => fail(repr(other))
   } noraise {

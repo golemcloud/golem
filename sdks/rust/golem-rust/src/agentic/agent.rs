@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::caller::{InvocationContext, LiveValue, Rule8};
-use crate::golem_agentic::exports::golem::agent::guest::{AgentError, AgentType};
+use crate::golem_agentic::exports::golem::agent::guest::AgentType;
+use crate::schema::wit::wire::AgentError;
 use crate::schema::wit::{direct, wire};
 
 pub struct AgentInvocationResult {

@@ -27,7 +27,7 @@ func TestCancelAfterWaitDoesNotReachTheReleasedFuture(t *testing.T) {
 	released := false
 	cancels := 0
 	call := guardCancel(toolCall{
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			released = true
 			return witTypes.None[types.TypedSchemaValue](), nil
 		},

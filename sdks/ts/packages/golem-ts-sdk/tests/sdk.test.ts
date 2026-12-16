@@ -1089,7 +1089,7 @@ describe('RPC client', () => {
 
   it('rejects a tool invocation output with a typed protocol error', async () => {
     const raw = fakeHostInvocation();
-    raw.await_.mockResolvedValue({ tag: 'tool', val: { tag: 'ok', val: undefined } });
+    raw.await_.mockResolvedValue({ tag: 'tool', val: undefined });
     vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
     const invocation = Invocation.get(sdkInvocationMetadata().invocationId, clientDef.methods.ping);
     await expect(invocation.awaitResult()).rejects.toMatchObject({

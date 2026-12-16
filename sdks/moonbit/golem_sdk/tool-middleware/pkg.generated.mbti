@@ -119,7 +119,11 @@ pub(all) enum ToolInvokeError[E] {
   ProtocolError(String)
   Denied(String)
   InternalError(String)
-  Cancelled
+  NotFound(String)
+  RemoteAgentError(@types.AgentError)
+  Conflict(String)
+  Cancelled(String)
+  CannotCancelRunning(String)
   ResourceExhausted(String)
 }
 pub fn[E, M] ToolInvokeError::map_tool(Self[E], (E) -> M) -> Self[M]

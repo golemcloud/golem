@@ -469,7 +469,7 @@ describe("Client 1.6 durable lifecycle", () => {
     Effect.gen(function* () {
       const raw = {
         id: () => metadata("rebuilt").invocationId,
-        await_: async () => ({ tag: "tool", val: { tag: "ok", val: undefined } }),
+        await_: async () => ({ tag: "tool", val: undefined }),
       }
       const get = vi.spyOn(HostInvocation, "get").mockReturnValue(raw as never)
       yield* Effect.gen(function* () {

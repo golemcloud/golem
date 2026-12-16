@@ -17,12 +17,12 @@ var admitToolCall = admitToolCallHost
 func accepted[O any](ce *commandEntry, target string, ops link.InvocationOps) *golem.Invocation[O] {
 	return golem.NewToolInvocation(ops, strings.Join(ce.node.path, "."), func(result witTypes.Option[types.TypedSchemaValue]) (O, error) {
 		var zero O
-		out, err := ce.finish(target, toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) { return result, nil }})
+		out, err := ce.finish(target, toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) { return result, nil }})
 		if err != nil {
 			return zero, err
 		}
 		return out.Interface().(O), nil
-	}, func(e types.ToolRpcError) error { return toolCallErrorFromWit(target, ce.node.path, e) })
+	}, func(e types.RpcError) error { return toolCallErrorFromWit(target, ce.node.path, e) })
 }
 
 func admit[O any](ce *commandEntry, target string, fill func(reflect.Value), at *time.Time) (*golem.Invocation[O], error) {
@@ -96,7 +96,7 @@ func init() {
 	link.AdmitToolCall = func(name string, path []string, input types.TypedSchemaValue, stdin io.Reader, at *time.Time) (link.InvocationOps, error) {
 		return admitToolCall(name, path, input, stdin, at)
 	}
-	link.ToolCallError = func(name string, path []string, e types.ToolRpcError) error {
+	link.ToolCallError = func(name string, path []string, e types.RpcError) error {
 		return toolCallErrorFromWit(name, path, e)
 	}
 }

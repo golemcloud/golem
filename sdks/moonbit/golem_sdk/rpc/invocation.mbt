@@ -18,6 +18,7 @@ pub struct Invocation[T] {
   priv id : InvocationId
   priv raw : @agentHost.Invocation
   priv decode : (@types.InvocationOutput) -> T raise
+  priv decode_error : (@types.RpcError) -> T raise
 }
 
 ///|
@@ -32,7 +33,7 @@ pub fn[T] Invocation::from_raw(
       Agent(value) => decode(value)
       Tool(value) => {
         release_tool_output(value)
-        raise @agentHost.RpcError::ProtocolError(
+        raise @types.RpcError::ProtocolError(
           "expected an agent invocation output, got tool",
         )
       }
@@ -45,19 +46,16 @@ pub fn[T] Invocation::from_raw(
 pub fn[T] Invocation::from_output(
   raw : @agentHost.Invocation,
   decode : (@types.InvocationOutput) -> T raise,
+  decode_error~ : (@types.RpcError) -> T raise = error => raise error,
 ) -> Invocation[T] {
-  { id: InvocationId::from_wit(raw.id()), raw, decode, }
+  { id: InvocationId::from_wit(raw.id()), raw, decode, decode_error, }
 }
 
 ///|
-fn release_tool_output(
-  value : Result[@types.TypedSchemaValue?, @types.ToolRpcError],
-) -> Unit {
+fn release_tool_output(value : @types.TypedSchemaValue?) -> Unit {
   match value {
-    Ok(Some(value)) => @schema.WireReader::new(value.value).abort()
-    Err(@types.RemoteToolError(@types.CustomError(error))) =>
-      @schema.WireReader::new(error.payload.value).abort()
-    _ => ()
+    Some(value) => @schema.WireReader::new(value.value).abort()
+    None => ()
   }
 }
 
@@ -76,8 +74,13 @@ pub fn[T] Invocation::get(
 pub fn[T] Invocation::get_output(
   id : InvocationId,
   decode : (@types.InvocationOutput) -> T raise,
+  decode_error~ : (@types.RpcError) -> T raise = error => raise error,
 ) -> Invocation[T] {
-  Invocation::from_output(@agentHost.Invocation::get(id.to_wit()), decode)
+  Invocation::from_output(
+    @agentHost.Invocation::get(id.to_wit()),
+    decode,
+    decode_error~,
+  )
 }
 
 ///|
@@ -87,7 +90,12 @@ pub fn[T, U] Invocation::map(
   self : Invocation[T],
   f : (T) -> U raise,
 ) -> Invocation[U] {
-  { id: self.id, raw: self.raw, decode: output => f((self.decode)(output)), }
+  {
+    id: self.id,
+    raw: self.raw,
+    decode: output => f((self.decode)(output)),
+    decode_error: error => f((self.decode_error)(error)),
+  }
 }
 
 ///|
@@ -115,7 +123,7 @@ pub async fn[T] Invocation::status(self : Invocation[T]) -> InvocationStatus {
 pub async fn[T] Invocation::await_result(self : Invocation[T]) -> T {
   match self.raw.await_() {
     Ok(output) => (self.decode)(output)
-    Err(error) => raise error
+    Err(error) => (self.decode_error)(error)
   }
 }
 

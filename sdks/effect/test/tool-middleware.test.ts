@@ -1288,7 +1288,10 @@ describe("typed tool middleware", () => {
         invoke: async () =>
           underlyingResult(undefined).map((value, index) =>
             index === 0
-              ? { ...value, get: async () => Promise.reject({ tag: "tool-error", val: custom }) }
+              ? {
+                  ...value,
+                  get: async () => Promise.reject({ tag: "remote-tool-error", val: custom }),
+                }
               : value,
           ),
       } as never,

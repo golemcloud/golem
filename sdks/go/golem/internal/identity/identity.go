@@ -9,7 +9,6 @@
 package identity
 
 import (
-	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
@@ -29,8 +28,8 @@ const (
 type Failure struct {
 	Stage      Stage
 	TypeName   string
-	AgentError common.AgentError
-	RPCError   host.RpcError
+	AgentError types.AgentError
+	RPCError   types.RpcError
 }
 
 // Connection is a client of one agent.
@@ -44,12 +43,12 @@ type Connection struct {
 
 // Function fields keep native linking independent of generated host imports.
 type operations struct {
-	upsert   func(string, types.SchemaValueTree) witTypes.Result[*host.WasmRpc, host.RpcError]
-	getByID  func(string, types.AgentId) witTypes.Result[*host.WasmRpc, host.RpcError]
-	create   func(string, types.SchemaValueTree, host.CreateOptions) witTypes.Result[host.Created, host.RpcError]
-	lookup   func(string, types.SchemaValueTree) witTypes.Result[witTypes.Option[types.AgentId], host.RpcError]
-	bindSelf func() witTypes.Result[witTypes.Tuple2[types.AgentId, *host.WasmRpc], host.RpcError]
-	agentID  func(*host.WasmRpc) witTypes.Result[types.AgentId, host.RpcError]
+	upsert   func(string, types.SchemaValueTree) witTypes.Result[*host.WasmRpc, types.RpcError]
+	getByID  func(string, types.AgentId) witTypes.Result[*host.WasmRpc, types.RpcError]
+	create   func(string, types.SchemaValueTree, host.CreateOptions) witTypes.Result[host.Created, types.RpcError]
+	lookup   func(string, types.SchemaValueTree) witTypes.Result[witTypes.Option[types.AgentId], types.RpcError]
+	bindSelf func() witTypes.Result[witTypes.Tuple2[types.AgentId, *host.WasmRpc], types.RpcError]
+	agentID  func(*host.WasmRpc) witTypes.Result[types.AgentId, types.RpcError]
 	typeOf   func(types.AgentId) witTypes.Option[string]
 	drop     func(*host.WasmRpc)
 }
@@ -98,7 +97,7 @@ func TypeOf(id types.AgentId) (string, bool) {
 	return name.Some(), true
 }
 
-func rpcFailure(name string, e host.RpcError) *Failure {
+func rpcFailure(name string, e types.RpcError) *Failure {
 	return &Failure{Stage: RPCStage, TypeName: name, RPCError: e}
 }
 
@@ -121,7 +120,7 @@ func (o operations) getClientByID(name string, id types.AgentId) (Connection, *F
 func (o operations) getAnyClientByID(id types.AgentId) (Connection, *Failure) {
 	name := o.typeOf(id)
 	if name.IsNone() {
-		return Connection{}, rpcFailure("", host.MakeRpcErrorNotFound("no deployed agent type has the type tag of the agent ID"))
+		return Connection{}, rpcFailure("", types.MakeRpcErrorNotFound("no deployed agent type has the type tag of the agent ID"))
 	}
 	return o.getClientByID(name.Some(), id)
 }
@@ -157,7 +156,7 @@ func (o operations) self(expectedType string) (Connection, *Failure) {
 			actual = name.Some()
 		}
 		return Connection{}, &Failure{Stage: TypeStage, TypeName: expectedType,
-			AgentError: common.MakeAgentErrorInvalidType("self binding expects " + expectedType + ", identity is " + actual)}
+			AgentError: types.MakeAgentErrorInvalidType("self binding expects " + expectedType + ", identity is " + actual)}
 	}
 	return Connection{TypeName: expectedType, AgentID: witTypes.Some(bound.F0), RPC: bound.F1}, nil
 }

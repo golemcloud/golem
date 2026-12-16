@@ -140,6 +140,48 @@ pub(super) type ToolResultCall = crate::durable_host::concurrent::DurableCallSes
     crate::durable_host::concurrent::Cancellable,
 >;
 
+/// Owns the observer while its host future waits for tool results. Guest cancellation must
+/// resolve a replaying observer asynchronously; abandoning the whole Store must not cancel it.
+struct ToolResultWait<'a, U: Send + 'static, Ctx: WorkerCtx> {
+    call: Option<ToolResultCall>,
+    accessor: &'a Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    attribution: crate::durable_host::attribution::CapturedAttribution,
+    teardown: crate::durable_host::concurrent::TeardownProbe,
+    tool_trap_disposal: Arc<AtomicBool>,
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> Drop for ToolResultWait<'_, U, Ctx> {
+    fn drop(&mut self) {
+        let Some(call) = self.call.take() else {
+            return;
+        };
+        if call.is_live()
+            || self.teardown.is_tearing_down()
+            || self.tool_trap_disposal.load(Ordering::Acquire)
+            || std::thread::panicking()
+        {
+            return;
+        }
+        let attribution = self.attribution.clone();
+        let teardown = self.teardown.clone();
+        let tool_trap_disposal = self.tool_trap_disposal.clone();
+        self.accessor
+            .spawn(async move |accessor| {
+                attribution
+                    .run(async move {
+                        if teardown.is_tearing_down() || tool_trap_disposal.load(Ordering::Acquire)
+                        {
+                            return Ok(());
+                        }
+                        drop(call.start_tool_observer_replay_owned(accessor, accessor.getter())?);
+                        Ok(())
+                    })
+                    .await
+            })
+            .expect("tool result observer cancellation must spawn in its host scope");
+    }
+}
+
 /// Awaits accepted tool results as one guest-facing durable call and finishes them with
 /// `finish` before delivery. The entity `Start` records how a body ended, not when the guest
 /// received that result: a body terminal is selected by host tasks whose timing replay does not
@@ -184,7 +226,7 @@ where
     }
     let request = HostRequestGolemToolAwaitInvokeResults { invocations };
     let expected: HostRequest = request.clone().into();
-    let mut call =
+    let call =
         DurableCallSession::<GolemToolAwaitInvokeResults, Cancellable>::start_access_with_options(
             accessor,
             accessor.getter(),
@@ -196,7 +238,23 @@ where
             request,
         )
         .await?;
-    if !call.is_live() {
+    let (attribution, tool_trap_disposal) =
+        crate::durable_host::attribution::with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (ctx.attribution.capture(), ctx.tool_trap_disposal.clone())
+        });
+    let mut wait = ToolResultWait {
+        teardown: call.teardown_probe(),
+        call: Some(call),
+        accessor,
+        attribution,
+        tool_trap_disposal,
+    };
+    let completed: anyhow::Result<bool> = async {
+        let call = wait.call.as_ref().unwrap();
+        if call.is_live() {
+            return Ok(false);
+        }
         let start = call.start_index();
         let oplog = accessor.with(|mut access| access.get().state.oplog.clone());
         let OplogEntry::Start {
@@ -204,28 +262,30 @@ where
             ..
         } = oplog.read(start).await.map_err(WorkerExecutorError::from)?
         else {
-            return Err(call.trap(anyhow!("tool result await has no recorded request")));
+            return Err(anyhow!("tool result await has no recorded request"));
         };
         let recorded = oplog
             .download_payload(recorded)
             .await
             .map_err(anyhow::Error::msg)?;
         if recorded != expected {
-            return Err(call.trap(anyhow!(
+            return Err(anyhow!(
                 "tool result await awaits different invocations at {start}"
-            )));
+            ));
         }
-    }
-    let completed = if call.is_live() {
-        false
-    } else {
         let replay = accessor.with(|mut access| access.get().state.replay_state.clone());
-        replay.has_visible_terminal(call.start_index()).await?
+        Ok(replay.has_visible_terminal(start).await?)
+    }
+    .await;
+    let completed = match completed {
+        Ok(completed) => completed,
+        Err(error) => return Err(wait.call.take().unwrap().trap(error)),
     };
     let output = match await_tool_invoke_plans(accessor, plans).await {
-        Ok(responses) => finish(responses, Some((&call, completed))).await,
+        Ok(responses) => finish(responses, Some((wait.call.as_ref().unwrap(), completed))).await,
         Err(error) => Err(error),
     };
+    let mut call = wait.call.take().unwrap();
     let output = match output {
         Ok(output) => output,
         Err(error) => return Err(call.trap(error)),
@@ -233,7 +293,8 @@ where
     let delivery = 'delivery: {
         if !call.is_live() {
             match call
-                .replay_access_deferred(accessor, accessor.getter())
+                .start_tool_observer_replay_owned(accessor, accessor.getter())?
+                .wait()
                 .await?
             {
                 DeferredCallReplayOutcome::Replayed(_, delivery) => break 'delivery delivery,

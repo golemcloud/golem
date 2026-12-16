@@ -355,11 +355,11 @@ pub async fn create_counter() -> @schema.AgentId {
   id
 }
 
-// Keyed create fails with `@agentHost.RpcError::Conflict` when the keyed
+// Keyed create fails with `@types.RpcError::Conflict` when the keyed
 // agent already exists
 pub async fn create_keyed_counter() -> Unit {
   let counter = CounterClient::create("my-counter", keyed=true) catch {
-    @agentHost.RpcError::Conflict(_) => return
+    @types.RpcError::Conflict(_) => return
     error => raise error
   }
   counter.drop()

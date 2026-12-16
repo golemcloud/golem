@@ -34,8 +34,9 @@ object WireToolRpcFailure {
   final case class RemoteToolError(error: WireCustomToolError) extends WireToolRpcFailure
   final case class InvalidInput(message: String)               extends WireToolRpcFailure
   final case class InvalidRemoteToolError(message: String)     extends WireToolRpcFailure
-  case object Cancelled                                        extends WireToolRpcFailure
+  final case class Cancelled(message: String)                  extends WireToolRpcFailure
   final case class ResourceExhausted(message: String)          extends WireToolRpcFailure
+  final case class Shared(error: RpcError)                     extends WireToolRpcFailure
 }
 
 final case class WireToolInvokeResult(result: Option[WitTypedSchemaValue])
@@ -189,11 +190,12 @@ object WireToolClientRuntime {
     decode: WireCustomToolError => Either[String, E]
   ): ToolError[E] =
     failure match {
+      case WireToolRpcFailure.Shared(error)             => ToolError.Rpc(error)
       case WireToolRpcFailure.ProtocolError(m)          => ToolError.Rpc(RpcError.Protocol(m))
       case WireToolRpcFailure.Denied(m)                 => ToolError.Rpc(RpcError.Denied(m))
       case WireToolRpcFailure.NotFound(m)               => ToolError.Rpc(RpcError.NotFound(m))
       case WireToolRpcFailure.RemoteInternalError(m)    => ToolError.Rpc(RpcError.RemoteInternal(m))
-      case WireToolRpcFailure.Cancelled                 => ToolError.Rpc(RpcError.Cancelled)
+      case WireToolRpcFailure.Cancelled(m)              => ToolError.Rpc(RpcError.Cancelled(m))
       case WireToolRpcFailure.ResourceExhausted(m)      => ToolError.Rpc(RpcError.ResourceExhausted(m))
       case WireToolRpcFailure.InvalidInput(m)           => ToolError.InvalidInput(m)
       case WireToolRpcFailure.InvalidRemoteToolError(m) => ToolError.Rpc(RpcError.Protocol(m))

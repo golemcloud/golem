@@ -29,6 +29,44 @@ const input: Core.TypedSchemaValue = {
 }
 
 describe("accepted tool invocations", () => {
+  it.each([
+    "protocol-error",
+    "denied",
+    "not-found",
+    "remote-internal-error",
+    "conflict",
+    "cancelled",
+    "cannot-cancel-running",
+    "resource-exhausted",
+  ] as const)("dispatches the outer %s terminal through the tool client", async (tag) => {
+    const error = { tag, val: "terminal details" }
+    const raw = {
+      id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
+      await_: async () => {
+        throw error
+      },
+      [Symbol.dispose]: vi.fn(),
+    }
+    const method = client(toolDefinition("probe").body((body) => body.returns(Schema.Void)))
+    const failure = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const handle = yield* method.trigger({})
+          return yield* Effect.flip(handle.awaitResult)
+        }),
+      ).pipe(
+        Effect.provideService(
+          ToolClient,
+          ToolClient.of({
+            rpc: () => ({ trigger: async () => raw }),
+          } as never),
+        ),
+      ),
+    )
+    expect(failure).toMatchObject({ _tag: "ToolClientError", cause: error })
+    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce()
+  })
+
   it.each(
     ["rpc", "stdin", "host"].flatMap((failure) =>
       [false, true].map((bridge) => ({ failure, bridge })),
@@ -129,16 +167,12 @@ describe("accepted tool invocations", () => {
       }
       const raw = {
         id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-        await_: async () => ({
-          tag: "tool",
-          val: {
-            tag: "err",
-            val: {
-              tag: "remote-tool-error",
-              val: { tag: "custom-error", val: { name: "failed", payload } },
-            },
-          },
-        }),
+        await_: async () => {
+          throw {
+            tag: "remote-tool-error",
+            val: { tag: "custom-error", val: { name: "failed", payload } },
+          }
+        },
         [Symbol.dispose]: vi.fn(),
       }
       const method = client(
@@ -179,7 +213,7 @@ describe("accepted tool invocations", () => {
       status: async () => "completed",
       await_: async (): Promise<Core.InvocationOutput> => ({
         tag: "tool",
-        val: { tag: "ok", val: payload },
+        val: payload,
       }),
       cancel: async () => false,
       [Symbol.dispose]: vi.fn(),
@@ -219,7 +253,7 @@ describe("accepted tool invocations", () => {
     }
     const raw = {
       id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-      await_: async () => ({ tag: "tool", val: { tag: "ok", val: result } }),
+      await_: async () => ({ tag: "tool", val: result }),
       [Symbol.dispose]: vi.fn(),
     }
     const runtime = createToolClientRuntime("probe")
@@ -255,19 +289,15 @@ describe("accepted tool invocations", () => {
   it("decodes a declared error on an accepted invocation", async () => {
     const raw = {
       id: () => ({ owner: { tag: "tool", val: "probe" }, id: uuid }),
-      await_: async (): Promise<Core.InvocationOutput> => ({
-        tag: "tool",
-        val: {
-          tag: "err",
+      await_: async (): Promise<Core.InvocationOutput> => {
+        throw {
+          tag: "remote-tool-error",
           val: {
-            tag: "remote-tool-error",
-            val: {
-              tag: "custom-error",
-              val: { name: "failed", payload },
-            },
+            tag: "custom-error",
+            val: { name: "failed", payload },
           },
-        },
-      }),
+        }
+      },
       [Symbol.dispose]: vi.fn(),
     }
     const host = ToolClient.of({ rpc: () => ({ trigger: async () => raw }) } as never)
@@ -305,7 +335,10 @@ describe("accepted tool invocations", () => {
           )
           yield* started.cancel
           expect(signal?.aborted).toBe(true)
-          expect(yield* Effect.flip(started.result)).toEqual({ tag: "cancelled" })
+          expect(yield* Effect.flip(started.result)).toEqual({
+            tag: "cancelled",
+            val: "tool invocation cancelled",
+          })
           expect(__takeDroppedImports()).toBe(1)
         }),
       ).pipe(Effect.provideService(ToolClient, host)),
@@ -320,7 +353,10 @@ describe("accepted tool invocations", () => {
         Effect.gen(function* () {
           const started = yield* liveToolStart("probe", [], input, undefined, false, false)
           yield* started.cancel
-          expect(yield* Effect.flip(started.result)).toEqual({ tag: "cancelled" })
+          expect(yield* Effect.flip(started.result)).toEqual({
+            tag: "cancelled",
+            val: "tool invocation cancelled",
+          })
           expect(invokeAndAwait).not.toHaveBeenCalled()
         }),
       ).pipe(Effect.provideService(ToolClient, host)),

@@ -16,11 +16,12 @@
 
 package golem.runtime.tool.host
 
-import golem.host.ToolWireInterop
+import golem.host.{ToolWireInterop, SchemaWireInterop}
 import golem.host.js.JsComponentId
 import golem.host.js.schema.JsTypedSchemaValue
-import golem.host.js.tool.{JsInvocationResult, JsTool, JsToolError}
+import golem.host.js.tool.{JsInvocationResult, JsTool}
 import golem.runtime.tool.ToolImplementationRuntime
+import golem.runtime.rpc.host.{JsRpcErrorString, JsRpcErrorRemoteTool}
 import golem.tool.{
   ByteStreamCloseCause,
   ByteStreamFailure,
@@ -34,27 +35,6 @@ import golem.tool.wire.WitTool
 import scala.annotation.unused
 import scala.scalajs.js
 import scala.scalajs.js.annotation.{JSImport, JSName}
-
-// ---------------------------------------------------------------------------
-// `golem:tool/host@0.1.0` `rpc-error` JS facade: the string-carrying cases
-// follow the wasm-rquickjs `{ tag, val }` shape; `remote-tool-error` carries
-// the wire `tool-error` payload.
-// ---------------------------------------------------------------------------
-
-@js.native
-sealed trait JsToolRpcError extends js.Object {
-  def tag: String = js.native
-}
-
-@js.native
-sealed trait JsToolRpcErrorString extends JsToolRpcError {
-  @JSName("val") def value: String = js.native
-}
-
-@js.native
-sealed trait JsToolRpcErrorTool extends JsToolRpcError {
-  @JSName("val") def value: JsToolError = js.native
-}
 
 /** JS shape of the host `registered-tool` record. */
 @js.native
@@ -237,6 +217,31 @@ private[golem] object ToolHostApi {
       if (js.isUndefined(nested)) None else Some(nested)
     } catch { case _: Throwable => None }
 
+  private def sharedFailure(thrown: Any): golem.tool.RpcError = {
+    val detail = String.valueOf(variantValue(thrown).orNull)
+    try
+      variantTag(thrown) match {
+        case Some("conflict")              => golem.tool.RpcError.Conflict(detail)
+        case Some("cannot-cancel-running") => golem.tool.RpcError.CannotCancelRunning(detail)
+        case Some("remote-agent-error")    =>
+          val agent = variantValue(thrown).get
+          val kind  = variantTag(agent).getOrElse("unknown")
+          if (kind == "custom-error")
+            golem.tool.RpcError.RemoteAgent(
+              kind,
+              None,
+              Some(
+                golem.schema.wire.SchemaWire.typedSchemaValueFromWit(
+                  SchemaWireInterop.typedFromJs(variantValue(agent).get.asInstanceOf[JsTypedSchemaValue])
+                )
+              )
+            )
+          else golem.tool.RpcError.RemoteAgent(kind, variantValue(agent).map(String.valueOf), None)
+        case _ => golem.tool.RpcError.Protocol("malformed shared rpc error")
+      }
+    catch { case _: Throwable => golem.tool.RpcError.Protocol("malformed shared rpc error") }
+  }
+
   /**
    * Decodes a thrown or returned `rpc-error` value. A value that is not the
    * expected `{ tag, val }` JS object (e.g. a bare string or a foreign error)
@@ -249,17 +254,19 @@ private[golem] object ToolHostApi {
 
     if (js.typeOf(rawTag) == "string") {
       rawTag.asInstanceOf[String] match {
+        case "conflict" | "cannot-cancel-running" | "remote-agent-error" =>
+          ToolRpcFailure.Shared(sharedFailure(thrown))
         case "protocol-error" =>
-          ToolRpcFailure.ProtocolError(thrown.asInstanceOf[JsToolRpcErrorString].value)
+          ToolRpcFailure.ProtocolError(thrown.asInstanceOf[JsRpcErrorString].value)
         case "denied" =>
-          ToolRpcFailure.Denied(thrown.asInstanceOf[JsToolRpcErrorString].value)
+          ToolRpcFailure.Denied(thrown.asInstanceOf[JsRpcErrorString].value)
         case "not-found" =>
-          ToolRpcFailure.NotFound(thrown.asInstanceOf[JsToolRpcErrorString].value)
+          ToolRpcFailure.NotFound(thrown.asInstanceOf[JsRpcErrorString].value)
         case "remote-internal-error" =>
-          ToolRpcFailure.RemoteInternalError(thrown.asInstanceOf[JsToolRpcErrorString].value)
+          ToolRpcFailure.RemoteInternalError(thrown.asInstanceOf[JsRpcErrorString].value)
         case "remote-tool-error" =>
           try {
-            val wire = ToolWireInterop.toolErrorFromJs(thrown.asInstanceOf[JsToolRpcErrorTool].value)
+            val wire = ToolWireInterop.toolErrorFromJs(thrown.asInstanceOf[JsRpcErrorRemoteTool].value)
             ToolRpcFailure.RemoteToolError(ToolImplementationRuntime.errorFromWire(wire))
           } catch {
             case t: Throwable =>
@@ -267,9 +274,9 @@ private[golem] object ToolHostApi {
                 s"failed to decode remote tool error: ${String.valueOf(t.getMessage)}"
               )
           }
-        case "cancelled"          => ToolRpcFailure.Cancelled
+        case "cancelled"          => ToolRpcFailure.Cancelled(thrown.asInstanceOf[JsRpcErrorString].value)
         case "resource-exhausted" =>
-          ToolRpcFailure.ResourceExhausted(thrown.asInstanceOf[JsToolRpcErrorString].value)
+          ToolRpcFailure.ResourceExhausted(thrown.asInstanceOf[JsRpcErrorString].value)
         case other =>
           ToolRpcFailure.ProtocolError(s"unknown rpc error `$other`")
       }
@@ -285,17 +292,19 @@ private[golem] object ToolHostApi {
   def decodeWireRpcFailure(thrown: Any): WireToolRpcFailure = {
     val rawTag = variantTag(thrown)
     rawTag match {
+      case Some("conflict" | "cannot-cancel-running" | "remote-agent-error") =>
+        WireToolRpcFailure.Shared(sharedFailure(thrown))
       case Some("protocol-error")        => WireToolRpcFailure.ProtocolError(String.valueOf(variantValue(thrown).orNull))
       case Some("denied")                => WireToolRpcFailure.Denied(String.valueOf(variantValue(thrown).orNull))
       case Some("not-found")             => WireToolRpcFailure.NotFound(String.valueOf(variantValue(thrown).orNull))
       case Some("remote-internal-error") =>
         WireToolRpcFailure.RemoteInternalError(String.valueOf(variantValue(thrown).orNull))
-      case Some("cancelled")          => WireToolRpcFailure.Cancelled
+      case Some("cancelled")          => WireToolRpcFailure.Cancelled(String.valueOf(variantValue(thrown).orNull))
       case Some("resource-exhausted") =>
         WireToolRpcFailure.ResourceExhausted(String.valueOf(variantValue(thrown).orNull))
       case Some("remote-tool-error") =>
         try
-          ToolWireInterop.toolErrorFromJs(thrown.asInstanceOf[JsToolRpcErrorTool].value) match {
+          ToolWireInterop.toolErrorFromJs(thrown.asInstanceOf[JsRpcErrorRemoteTool].value) match {
             case golem.tool.wire.WitToolError.CustomError(error) =>
               WireToolRpcFailure.RemoteToolError(WireCustomToolError(error.name, error.payload))
             case golem.tool.wire.WitToolError.InvalidInput(message) =>

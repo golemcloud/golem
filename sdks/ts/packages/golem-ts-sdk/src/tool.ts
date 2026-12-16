@@ -977,11 +977,7 @@ export type ToolClientFailureMapper = (
 
 export type ToolInvokeErrorCause<Errors> =
   | Exclude<WireToolError, { readonly tag: 'custom-error' }>
-  | { readonly tag: 'protocol-error'; readonly val: string }
-  | { readonly tag: 'denied'; readonly val: string }
-  | { readonly tag: 'internal-error'; readonly val: string }
-  | { readonly tag: 'cancelled' }
-  | { readonly tag: 'resource-exhausted'; readonly val: string }
+  | Exclude<import('golem:core/types@2.0.0').RpcError, { readonly tag: 'remote-tool-error' }>
   | { readonly tag: 'tool'; readonly error: Errors }
   | {
       readonly tag: 'unknown-error';
@@ -1985,7 +1981,7 @@ function createToolClientMethod(
         prepared.then(({ input, stdin }) => {
           if (cancelled)
             return withWireValueOwnership(input, () => {
-              throw { tag: 'cancelled' };
+              throw { tag: 'cancelled', val: 'tool invocation cancelled' };
             });
           return startToolClientCall(input, stdin);
         }) as Promise<StartedToolInvocation<unknown>>,
@@ -2593,8 +2589,14 @@ function formatToolInvokeError(cause: ToolInvokeErrorCause<unknown>): string {
       return `protocol error: ${cause.val}`;
     case 'denied':
       return `denied: ${cause.val}`;
-    case 'internal-error':
+    case 'remote-internal-error':
       return `internal error: ${cause.val}`;
+    case 'not-found':
+    case 'conflict':
+    case 'cannot-cancel-running':
+      return `${cause.tag}: ${cause.val}`;
+    case 'remote-agent-error':
+      return `remote agent error: ${cause.val.tag}`;
     case 'cancelled':
       return 'underlying invocation was cancelled';
     case 'resource-exhausted':

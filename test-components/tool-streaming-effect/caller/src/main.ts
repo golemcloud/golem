@@ -278,7 +278,7 @@ defineAgent({
             return yield* Effect.die("completed declared error changed")
           observed = value
           const cancellation = yield* cancelled.awaitResult.pipe(Effect.flip)
-          if (!("_tag" in cancellation) || cancellation._tag !== "RpcCancelled")
+          if (!("tag" in cancellation) || cancellation.tag !== "rpc" || cancellation.error.tag !== "cancelled")
             return yield* Effect.die("expected typed cancellation")
         }
         for (const handle of [successHandle, rejected, cancelled])

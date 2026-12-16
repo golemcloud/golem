@@ -1722,6 +1722,27 @@ fn principal_class(principal: &Principal) -> &'static str {
     principal.kind().as_str()
 }
 
+async fn run_nested_observer_trap() -> ! {
+    wait_at_promise_checkpoint("observer-trap-before-child").await;
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (target, mut stdout) = tool_host::create_output();
+    let nested = rpc.start_nested(
+        &["run".to_string()],
+        raw_run_input("principal"),
+        Some(pump_tool_stdin(nested_input(Vec::new()))),
+        Some(target),
+        None,
+    );
+    spawn_local(async move {
+        while let Some(chunk) = stdout.next().await {
+            chunk.expect("nested principal stdout succeeds");
+        }
+    });
+    nested.started().await;
+    wait_at_promise_checkpoint("observer-trap-before-panic").await;
+    panic!("tool body trapped with a pending nested result observer");
+}
+
 async fn run_nested_principal(
     principal: &Principal,
     mut stdout: OutputStream,
@@ -2531,6 +2552,9 @@ impl Streaming for StreamingImpl {
         }
         if mode == "nested-principal" {
             return run_nested_principal(context.caller().immediate(), stdout).await;
+        }
+        if mode == "nested-observer-trap" {
+            run_nested_observer_trap().await;
         }
         if mode == "nested" {
             return run_nested(stdin, stdout).await;

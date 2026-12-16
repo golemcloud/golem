@@ -37,7 +37,7 @@ pub(super) async fn trigger<U: Send + 'static, Ctx: WorkerCtx>(
     command_path: Vec<String>,
     input: TypedSchemaValue,
     stdin: Option<Resource<ToolStdinEntry>>,
-) -> anyhow::Result<Result<Resource<InvocationEntry>, ToolRpcError>> {
+) -> anyhow::Result<Result<Resource<InvocationEntry>, WitRpcError>> {
     start::<U, Ctx, GolemToolRpcTrigger>(
         accessor,
         this,
@@ -56,7 +56,7 @@ pub(super) async fn schedule<U: Send + 'static, Ctx: WorkerCtx>(
     scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
     command_path: Vec<String>,
     input: TypedSchemaValue,
-) -> anyhow::Result<Result<Resource<InvocationEntry>, ToolRpcError>> {
+) -> anyhow::Result<Result<Resource<InvocationEntry>, WitRpcError>> {
     let scheduled_time: SerializableDateTime = scheduled_time.into();
     start::<U, Ctx, GolemToolRpcSchedule>(
         accessor,
@@ -81,7 +81,7 @@ async fn start<U: Send + 'static, Ctx: WorkerCtx, Pair>(
     stdin: Option<Resource<ToolStdinEntry>>,
     scheduled_time: Option<SerializableDateTime>,
     request: impl FnOnce(HostRequestGolemToolInvoke) -> Pair::Req + Send,
-) -> anyhow::Result<Result<Resource<InvocationEntry>, ToolRpcError>>
+) -> anyhow::Result<Result<Resource<InvocationEntry>, WitRpcError>>
 where
     Pair: HostPayloadPair<Resp = HostResponseGolemToolInvocationAccepted>,
 {
@@ -90,7 +90,7 @@ where
     let input = match accessor.with(|mut access| decode_typed_tool_value(input, access.get())) {
         Ok(input) => input,
         Err(error) => {
-            return Ok(Err(ToolRpcError::ProtocolError(format!(
+            return Ok(Err(WitRpcError::ProtocolError(format!(
                 "invalid tool input: {error:?}"
             ))));
         }
@@ -475,9 +475,125 @@ fn classify_start_error(error: &crate::services::rpc::RpcError) -> HostFailureKi
 fn start_error(error: crate::services::rpc::RpcError) -> SerializableToolRpcError {
     use crate::services::rpc::RpcError;
     match error {
+        RpcError::ProtocolError { details } => SerializableToolRpcError::ProtocolError(details),
         RpcError::Denied { details } => SerializableToolRpcError::Denied(details),
         RpcError::NotFound { details } => SerializableToolRpcError::NotFound(details),
+        RpcError::RemoteInternalError { details } => {
+            SerializableToolRpcError::RemoteInternalError(details)
+        }
+        RpcError::RemoteToolError { error } => SerializableToolRpcError::RemoteToolError(error),
+        RpcError::ResourceExhausted { details } => {
+            SerializableToolRpcError::ResourceExhausted(details)
+        }
         RpcError::Cancelled { .. } => SerializableToolRpcError::Cancelled,
-        error => SerializableToolRpcError::ProtocolError(error.to_string()),
+        error @ (RpcError::RemoteAgentError { .. }
+        | RpcError::Conflict { .. }
+        | RpcError::CannotCancelRunning { .. }) => {
+            SerializableToolRpcError::ProtocolError(error.to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::start_error;
+    use crate::services::rpc::RpcError;
+    use golem_common::model::oplog::payload::types::{
+        SerializableCustomToolError, SerializableToolError, SerializableToolRpcError,
+    };
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
+    use test_r::test;
+
+    #[test]
+    fn tool_start_preserves_rpc_error_categories_and_details() {
+        let details = "original details".to_string();
+        let cases = [
+            (
+                RpcError::ProtocolError {
+                    details: details.clone(),
+                },
+                SerializableToolRpcError::ProtocolError(details.clone()),
+            ),
+            (
+                RpcError::Denied {
+                    details: details.clone(),
+                },
+                SerializableToolRpcError::Denied(details.clone()),
+            ),
+            (
+                RpcError::NotFound {
+                    details: details.clone(),
+                },
+                SerializableToolRpcError::NotFound(details.clone()),
+            ),
+            (
+                RpcError::RemoteInternalError {
+                    details: details.clone(),
+                },
+                SerializableToolRpcError::RemoteInternalError(details.clone()),
+            ),
+            (
+                RpcError::ResourceExhausted {
+                    details: details.clone(),
+                },
+                SerializableToolRpcError::ResourceExhausted(details.clone()),
+            ),
+            (
+                RpcError::Cancelled { details },
+                SerializableToolRpcError::Cancelled,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(start_error(error), expected);
+        }
+    }
+
+    #[test]
+    fn tool_start_preserves_every_tool_error_and_typed_custom_payload() {
+        let errors = [
+            SerializableToolError::InvalidToolName("tool".to_string()),
+            SerializableToolError::InvalidCommandPath(vec!["command".to_string()]),
+            SerializableToolError::InvalidInput("input".to_string()),
+            SerializableToolError::ConstraintViolation("constraint".to_string()),
+            SerializableToolError::InvalidResult("result".to_string()),
+            SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+                name: "declared-error".to_string(),
+                payload: TypedSchemaValue::new(
+                    SchemaGraph::anonymous(SchemaType::string()),
+                    SchemaValue::String("custom details".to_string()),
+                ),
+            })),
+        ];
+        for error in errors {
+            assert_eq!(
+                start_error(RpcError::RemoteToolError {
+                    error: Box::new(error.clone())
+                }),
+                SerializableToolRpcError::RemoteToolError(Box::new(error)),
+            );
+        }
+    }
+
+    #[test]
+    fn tool_start_rejects_invocation_only_errors_as_protocol_errors() {
+        for error in [
+            RpcError::RemoteAgentError {
+                error: Box::new(golem_common::model::agent::AgentError::InvalidInput(
+                    "agent-only error".to_string(),
+                )),
+            },
+            RpcError::Conflict {
+                details: "key conflict".to_string(),
+            },
+            RpcError::CannotCancelRunning {
+                details: "already running".to_string(),
+            },
+        ] {
+            let details = error.to_string();
+            assert_eq!(
+                start_error(error),
+                SerializableToolRpcError::ProtocolError(details)
+            );
+        }
     }
 }

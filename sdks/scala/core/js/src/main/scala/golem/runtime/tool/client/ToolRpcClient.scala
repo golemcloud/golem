@@ -115,10 +115,11 @@ object ToolRpcClient {
     decode: Either[ToolError[E], A] => Either[ToolError[E], B]
   ): Invocation[Either[ToolError[E], B]] = handle.mapResult { terminal =>
     ownedTerminal(terminal match {
-      case Right(value)                                 => discard(value)
-      case Left(ToolError.Tool(error: NamedToolError))  => SchemaWire.releaseOwned(error.payload.value)
-      case Left(ToolError.UnknownToolError(_, payload)) => SchemaWire.releaseOwned(payload.value)
-      case _                                            => ()
+      case Right(value)                                                   => discard(value)
+      case Left(ToolError.Tool(error: NamedToolError))                    => SchemaWire.releaseOwned(error.payload.value)
+      case Left(ToolError.UnknownToolError(_, payload))                   => SchemaWire.releaseOwned(payload.value)
+      case Left(ToolError.Rpc(RpcError.RemoteAgent(_, _, Some(payload)))) => SchemaWire.releaseOwned(payload.value)
+      case _                                                              => ()
     })(decode(terminal))
   }
 
@@ -132,7 +133,7 @@ object ToolRpcClient {
       val result = AgentStreamOwnership.capture(ownership)(decode)
       result match {
         case Right(_) | Left(ToolError.Tool(_)) | Left(ToolError.UnknownToolError(_, _)) |
-            Left(ToolError.RemoteTool(_)) =>
+            Left(ToolError.RemoteTool(_)) | Left(ToolError.Rpc(RpcError.RemoteAgent(_, _, Some(_)))) =>
           ownership.handoff()
         case _ => release()
       }
@@ -144,6 +145,7 @@ object ToolRpcClient {
 
   private def mapModelFailure[E](failure: ToolRpcFailure, decode: NamedToolError => Either[String, E]): ToolError[E] =
     ownedTerminal[E, Nothing](failure match {
+      case ToolRpcFailure.Shared(RpcError.RemoteAgent(_, _, Some(payload)))             => SchemaWire.releaseOwned(payload.value)
       case ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError(_, payload)) =>
         SchemaWire.releaseOwned(payload.value)
       case ToolRpcFailure.RemoteToolError(ToolInvokeError.Tool(payload)) => SchemaWire.releaseOwned(payload.value)
@@ -155,6 +157,8 @@ object ToolRpcClient {
     decode: WireCustomToolError => Either[String, E]
   ): ToolError[E] =
     ownedTerminal[E, Nothing](failure match {
+      case WireToolRpcFailure.Shared(RpcError.RemoteAgent(_, _, Some(payload))) =>
+        SchemaWire.releaseOwned(payload.value)
       case WireToolRpcFailure.RemoteToolError(error) =>
         SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(error.payload).value)
       case _ => ()
@@ -265,76 +269,59 @@ object ToolRpcClient {
     }
   }
 
-  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): js.Dynamic =
-    if (output.tag == "tool") output.value.asInstanceOf[js.Dynamic]
+  private def toolOutput(output: WasmRpcApi.RawInvocationOutput): js.UndefOr[JsTypedSchemaValue] =
+    if (output.tag == "tool") output.value.asInstanceOf[js.UndefOr[JsTypedSchemaValue]]
     else throw AgentRpcException(AgentRpcError.Protocol(s"expected a tool invocation output, got ${output.tag}"))
 
   private def modelHandle[E](raw: WasmRpcApi.RawInvocation, decodeError: NamedToolError => Either[String, E]) =
-    Invocation.fromHostDecoded(raw) { output =>
-      val result  = toolOutput(output)
-      var payload = Option.empty[TypedSchemaValue]
-      Future.successful(ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(value.value))) {
-        result.tag.asInstanceOf[String] match {
-          case "ok" =>
-            Right(
-              ToolInvokeResult(
-                result
-                  .selectDynamic("val")
-                  .asInstanceOf[js.UndefOr[JsTypedSchemaValue]]
-                  .toOption
-                  .map { value =>
-                    val lifted = SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value))
-                    payload = Some(lifted)
-                    lifted
-                  }
-              )
+    Invocation.fromHostDecoded(raw)(
+      output => {
+        val result  = toolOutput(output)
+        var payload = Option.empty[TypedSchemaValue]
+        Future.successful(ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(value.value))) {
+          Right(
+            ToolInvokeResult(
+              result.toOption.map { value =>
+                val lifted = SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value))
+                payload = Some(lifted)
+                lifted
+              }
             )
-          case "err" =>
-            val failure = ToolHostApi.decodeRpcFailure(result.selectDynamic("val"))
-            failure match {
-              case ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError(_, value)) => payload = Some(value)
-              case ToolRpcFailure.RemoteToolError(ToolInvokeError.Tool(value))                => payload = Some(value)
-              case _                                                                          => ()
-            }
-            Left(ToolClientRuntime.mapRpcFailure(failure, decodeError))
-          case other => Left(ToolError.Rpc(RpcError.Protocol(s"unknown tool outcome $other")))
-        }
-      })
-    }
+          )
+        })
+      },
+      error => terminalFailure(error)(mapModelFailure(ToolHostApi.decodeRpcFailure(error), decodeError))
+    )
 
   private def wireHandle[E, A](raw: WasmRpcApi.RawInvocation, decodeError: WireCustomToolError => Either[String, E])(
     decode: WireToolInvokeResult => Either[ToolError[E], A]
-  ): Invocation[Either[ToolError[E], A]] = Invocation.fromHostDecoded(raw) { output =>
-    val result  = toolOutput(output)
-    var payload = Option.empty[WitTypedSchemaValue]
-    Future.successful(
-      ownedTerminal(payload.foreach(value => SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(value).value))) {
-        result.tag.asInstanceOf[String] match {
-          case "ok" =>
-            decode(
-              WireToolInvokeResult(
-                result
-                  .selectDynamic("val")
-                  .asInstanceOf[js.UndefOr[JsTypedSchemaValue]]
-                  .toOption
-                  .map { value =>
-                    val lifted = SchemaWireInterop.typedFromJs(value)
-                    payload = Some(lifted)
-                    lifted
-                  }
-              )
+  ): Invocation[Either[ToolError[E], A]] = Invocation.fromHostDecoded(raw)(
+    output => {
+      val result  = toolOutput(output)
+      var payload = Option.empty[WitTypedSchemaValue]
+      Future.successful(
+        ownedTerminal(
+          payload.foreach(value => SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(value).value))
+        ) {
+          decode(
+            WireToolInvokeResult(
+              result.toOption.map { value =>
+                val lifted = SchemaWireInterop.typedFromJs(value)
+                payload = Some(lifted)
+                lifted
+              }
             )
-          case "err" =>
-            val failure = ToolHostApi.decodeWireRpcFailure(result.selectDynamic("val"))
-            failure match {
-              case WireToolRpcFailure.RemoteToolError(error) => payload = Some(error.payload)
-              case _                                         => ()
-            }
-            Left(WireToolClientRuntime.mapFailure(failure, decodeError))
-          case other => Left(ToolError.Rpc(RpcError.Protocol(s"unknown tool outcome $other")))
+          )
         }
-      }
-    )
+      )
+    },
+    error => terminalFailure(error)(mapWireFailure(ToolHostApi.decodeWireRpcFailure(error), decodeError))
+  )
+
+  private def terminalFailure[E, A](error: Any)(decode: => ToolError[E]): Future[Either[ToolError[E], A]] = {
+    val rpc = WasmRpcApi.decodeRpcError(error)
+    if (rpc.kind == "remote-tool-error") Future.successful(Left(decode))
+    else Future.failed(AgentRpcException(AgentRpcError.fromRpcError(rpc)))
   }
 
   def wireTransport(toolName: String): WireToolRpcTransport =
@@ -409,10 +396,13 @@ private[golem] final class JsWireToolRpcTransport(
             case error => throw error
           },
           {
-            case Right(_) | Left(WireToolRpcFailure.RemoteToolError(_)) => true
-            case _                                                      => false
+            case Left(WireToolRpcFailure.Shared(RpcError.RemoteAgent(_, _, Some(_)))) => true
+            case Right(_) | Left(WireToolRpcFailure.RemoteToolError(_))               => true
+            case _                                                                    => false
           },
           {
+            case Left(WireToolRpcFailure.Shared(RpcError.RemoteAgent(_, _, Some(payload)))) =>
+              SchemaWire.releaseOwned(payload.value)
             case Right(result) =>
               result.result.foreach(value => SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(value).value))
             case Left(WireToolRpcFailure.RemoteToolError(error)) =>
@@ -502,10 +492,13 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
                   case error                         => throw error
                 },
                 {
-                  case Right(_) | Left(ToolRpcFailure.RemoteToolError(_)) => true
-                  case _                                                  => false
+                  case Left(ToolRpcFailure.Shared(RpcError.RemoteAgent(_, _, Some(_)))) => true
+                  case Right(_) | Left(ToolRpcFailure.RemoteToolError(_))               => true
+                  case _                                                                => false
                 },
                 {
+                  case Left(ToolRpcFailure.Shared(RpcError.RemoteAgent(_, _, Some(payload)))) =>
+                    SchemaWire.releaseOwned(payload.value)
                   case Right(result)                                                                               => result.result.foreach(value => SchemaWire.releaseOwned(value.value))
                   case Left(ToolRpcFailure.RemoteToolError(golem.tool.ToolInvokeError.UnknownToolError(_, value))) =>
                     SchemaWire.releaseOwned(value.value)

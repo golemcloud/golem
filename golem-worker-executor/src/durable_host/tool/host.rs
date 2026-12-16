@@ -25,14 +25,14 @@ use super::{
     HostUnderlyingInvokeResultWithStore, HostUnderlyingTool, HostUnderlyingToolWithStore,
     HostWithStore, InvocationResult, NotCancellable, Resource, StreamReader, StreamWriteError,
     ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost, ToolName, ToolOutputEntry,
-    ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError, ToolStdinClosedEntry, ToolStdinEntry,
+    ToolOutputWriterEntry, ToolRpcEntry, ToolStdinClosedEntry, ToolStdinEntry,
     ToolStdinStreamConsumer, ToolStdinStreamPumpTask, ToolStdinWriterEntry, TypedSchemaValue,
-    UnderlyingError, UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool,
-    WorkerCtx, attachment_pair, boundary, cleanup_failed_tool_dispatch, close_stdin,
-    create_output_attachment, create_underlying_stdin, dispatch_tool_attempt, durability, input,
-    invoke_tool_terminal, mpsc, observe_tool_invoke_plans, project_tool_response,
-    read_tool_attempt, reject_output, reserve_invocation_id_before_await, resolve_tool_command,
-    spawn_tool_execution, tool_admission_activity, tool_rpc_for_current_owner, tool_rpc_resource,
+    UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool, WitRpcError, WorkerCtx,
+    attachment_pair, boundary, cleanup_failed_tool_dispatch, close_stdin, create_output_attachment,
+    create_underlying_stdin, dispatch_tool_attempt, durability, input, invoke_tool_terminal, mpsc,
+    observe_tool_invoke_plans, project_tool_response, read_tool_attempt, reject_output,
+    reserve_invocation_id_before_await, resolve_tool_command, spawn_tool_execution,
+    tool_admission_activity, tool_rpc_for_current_owner, tool_rpc_resource,
 };
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostToolStdinWriterWithStore<U>
@@ -524,7 +524,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
     async fn get(
         accessor: &Accessor<U, Self>,
         self_: Resource<UnderlyingInvokeResultEntry>,
-    ) -> anyhow::Result<Result<Option<TypedSchemaValue>, UnderlyingError>> {
+    ) -> anyhow::Result<Result<Option<TypedSchemaValue>, WitRpcError>> {
         reserve_invocation_id_before_await(accessor, accessor.getter())?;
         let accessor = accessor.with_getter::<HasSelf<DurableWorkerCtx<Ctx>>>(accessor.getter());
         let (plan, response_edge) = accessor.with(|mut access| {
@@ -562,24 +562,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
                 Ok(project_tool_response(&accessor, response))
             })
             .await?;
-        match response {
-            Ok(result) => Ok(Ok(result.result)),
-            Err(ToolRpcError::RemoteToolError(error)) => Ok(Err(UnderlyingError::ToolError(error))),
-            Err(ToolRpcError::Cancelled) => Ok(Err(UnderlyingError::Cancelled)),
-            Err(ToolRpcError::ResourceExhausted(message)) => {
-                Ok(Err(UnderlyingError::ResourceExhausted(message)))
-            }
-            Err(ToolRpcError::ProtocolError(message)) => {
-                Ok(Err(UnderlyingError::ProtocolError(message)))
-            }
-            Err(ToolRpcError::Denied(message)) => Ok(Err(UnderlyingError::Denied(message))),
-            Err(ToolRpcError::RemoteInternalError(message)) => {
-                Ok(Err(UnderlyingError::InternalError(message)))
-            }
-            Err(ToolRpcError::NotFound(message)) => {
-                Ok(Err(UnderlyingError::InternalError(message)))
-            }
-        }
+        Ok(response.map(|result| result.result))
     }
 }
 
@@ -590,7 +573,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
         scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
         command_path: Vec<String>,
         input: TypedSchemaValue,
-    ) -> anyhow::Result<Result<Resource<crate::durable_host::rpc::InvocationEntry>, ToolRpcError>>
+    ) -> anyhow::Result<Result<Resource<crate::durable_host::rpc::InvocationEntry>, WitRpcError>>
     {
         super::start::schedule(accessor, self_, scheduled_time, command_path, input).await
     }
@@ -601,7 +584,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
         command_path: Vec<String>,
         input: TypedSchemaValue,
         stdin: Option<Resource<ToolStdinEntry>>,
-    ) -> anyhow::Result<Result<Resource<crate::durable_host::rpc::InvocationEntry>, ToolRpcError>>
+    ) -> anyhow::Result<Result<Resource<crate::durable_host::rpc::InvocationEntry>, WitRpcError>>
     {
         super::start::trigger(accessor, self_, command_path, input, stdin).await
     }
@@ -614,7 +597,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
         stdin: Option<Resource<ToolStdinEntry>>,
         stdout: Option<Resource<ToolOutputEntry>>,
         stderr: Option<Resource<ToolOutputEntry>>,
-    ) -> anyhow::Result<Result<InvocationResult, ToolRpcError>> {
+    ) -> anyhow::Result<Result<InvocationResult, WitRpcError>> {
         reserve_invocation_id_before_await(accessor, accessor.getter())?;
         accessor.with(|mut access| {
             access
@@ -843,15 +826,15 @@ impl<Ctx: WorkerCtx> HostToolRpc for DurableWorkerCtx<Ctx> {
     async fn create(
         &mut self,
         tool_name: String,
-    ) -> anyhow::Result<Result<Resource<ToolRpcEntry>, ToolRpcError>> {
+    ) -> anyhow::Result<Result<Resource<ToolRpcEntry>, WitRpcError>> {
         self.observe_function_call("golem::tool::host::tool-rpc", "create");
         let tool_name = match ToolName::try_from(tool_name) {
             Ok(name) => name,
-            Err(error) => return Ok(Err(ToolRpcError::ProtocolError(error.to_string()))),
+            Err(error) => return Ok(Err(WitRpcError::ProtocolError(error.to_string()))),
         };
         let rpc = match tool_rpc_for_current_owner(self, tool_name) {
             Ok(rpc) => rpc,
-            Err(error) => return Ok(Err(ToolRpcError::ProtocolError(error.to_string()))),
+            Err(error) => return Ok(Err(WitRpcError::ProtocolError(error.to_string()))),
         };
         Ok(Ok(self.table().push(rpc)?))
     }

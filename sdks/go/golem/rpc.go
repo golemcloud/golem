@@ -413,6 +413,10 @@ const (
 	// RemoteCannotCancelRunning means a cancellation found the invocation
 	// already running, which cannot be withdrawn.
 	RemoteCannotCancelRunning
+	// RemoteToolError means the remote returned a tool error; see Cause.
+	RemoteToolError
+	// RemoteResourceExhausted means a quota or limit stopped the call.
+	RemoteResourceExhausted
 )
 
 func (k RemoteCallErrorKind) String() string {
@@ -431,6 +435,10 @@ func (k RemoteCallErrorKind) String() string {
 		return "remote agent error"
 	case RemoteConflict:
 		return "conflict"
+	case RemoteToolError:
+		return "remote tool error"
+	case RemoteResourceExhausted:
+		return "resource exhausted"
 	default:
 		return "protocol error"
 	}
@@ -460,28 +468,38 @@ func (e *RemoteCallError) Error() string {
 
 func (e *RemoteCallError) Unwrap() error { return e.Cause }
 
-func rpcErrorToGo(target, method string, e host.RpcError) error {
+func rpcErrorToGo(target, method string, e types.RpcError) error {
 	err := &RemoteCallError{Target: target, Method: method}
 	switch e.Tag() {
-	case host.RpcErrorProtocolError:
+	case types.RpcErrorProtocolError:
 		err.Kind, err.Message = RemoteProtocolError, e.ProtocolError()
-	case host.RpcErrorDenied:
+	case types.RpcErrorDenied:
 		err.Kind, err.Message = RemoteDenied, e.Denied()
-	case host.RpcErrorNotFound:
+	case types.RpcErrorNotFound:
 		err.Kind, err.Message = RemoteNotFound, e.NotFound()
-	case host.RpcErrorRemoteInternalError:
+	case types.RpcErrorRemoteInternalError:
 		err.Kind, err.Message = RemoteInternalError, e.RemoteInternalError()
-	case host.RpcErrorRemoteAgentError:
+	case types.RpcErrorRemoteAgentError:
 		remote := e.RemoteAgentError()
 		err.Kind = RemoteAgentError
 		err.Cause = agentErrorToGo(remote)
 		err.Message = err.Cause.Error()
-	case host.RpcErrorConflict:
+	case types.RpcErrorConflict:
 		err.Kind, err.Message = RemoteConflict, e.Conflict()
-	case host.RpcErrorCancelled:
+	case types.RpcErrorCancelled:
 		err.Kind, err.Message = RemoteCancelled, e.Cancelled()
-	case host.RpcErrorCannotCancelRunning:
+	case types.RpcErrorCannotCancelRunning:
 		err.Kind, err.Message = RemoteCannotCancelRunning, e.CannotCancelRunning()
+	case types.RpcErrorResourceExhausted:
+		err.Kind, err.Message = RemoteResourceExhausted, e.ResourceExhausted()
+	case types.RpcErrorRemoteToolError:
+		err.Kind = RemoteToolError
+		if link.ToolCallError != nil {
+			err.Cause = link.ToolCallError(target, strings.Split(method, "."), e)
+		} else {
+			err.Cause = toolErrorToGo(e.RemoteToolError())
+		}
+		err.Message = err.Cause.Error()
 	default:
 		panic(fmt.Sprintf("golem: unhandled rpc-error case %d", e.Tag()))
 	}

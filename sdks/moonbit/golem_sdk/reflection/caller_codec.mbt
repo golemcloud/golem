@@ -194,7 +194,7 @@ fn require_unit_output(value : @model.SchemaValue?) -> Unit raise ReflectError {
 /// the invocation once the target has durably accepted it. The handle decodes
 /// the result as `O`; a unit method has the output `Unit`. A trigger never
 /// attaches a scope card, and is unavailable for a streaming method. The
-/// handle's methods raise `@agentHost.RpcError`.
+/// handle's methods raise `@types.RpcError`.
 pub async fn[
   I : @schema.IntoSchema,
   O : @schema.IntoSchema + @schema.FromSchema,

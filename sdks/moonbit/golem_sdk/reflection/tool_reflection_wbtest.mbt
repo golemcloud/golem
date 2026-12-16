@@ -488,8 +488,9 @@ test "repeated reflected convenience calls settle native operations on every exi
   defer set_reflection_tool_host_mode(0)
   run_reflection_tool_async(async fn() {
     for _ in 0..<50 {
+      push_rpc_host_buffer(rpc_guest_malloc(128), 128)
       match command.invoke_value(input) {
-        Err(@tool.ToolError::Rpc(@tool.RpcError::Cancelled)) => ()
+        Err(@tool.ToolError::Rpc(@tool.RpcError::Cancelled(_))) => ()
         _ => fail("expected cancelled tool result")
       }
     }

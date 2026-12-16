@@ -439,6 +439,12 @@ pub enum RpcError {
     RemoteAgentError {
         error: Box<ModelAgentError>,
     },
+    RemoteToolError {
+        error: Box<golem_common::model::tool::SerializableToolError>,
+    },
+    ResourceExhausted {
+        details: String,
+    },
     /// A keyed create found an agent that already has the key, or the agent at the ID that a
     /// key derives has another key.
     Conflict {
@@ -464,6 +470,10 @@ impl From<SerializableRpcError> for RpcError {
                 Self::RemoteInternalError { details }
             }
             SerializableRpcError::RemoteAgentError { error } => Self::RemoteAgentError { error },
+            SerializableRpcError::RemoteToolError { error } => Self::RemoteToolError { error },
+            SerializableRpcError::ResourceExhausted { details } => {
+                Self::ResourceExhausted { details }
+            }
             SerializableRpcError::Conflict { details } => Self::Conflict { details },
             SerializableRpcError::Cancelled { details } => Self::Cancelled { details },
             SerializableRpcError::CannotCancelRunning { details } => {
@@ -485,6 +495,10 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::RemoteAgentError { error } => {
                 SerializableRpcError::RemoteAgentError { error }
             }
+            RpcError::RemoteToolError { error } => SerializableRpcError::RemoteToolError { error },
+            RpcError::ResourceExhausted { details } => {
+                SerializableRpcError::ResourceExhausted { details }
+            }
             RpcError::Conflict { details } => SerializableRpcError::Conflict { details },
             RpcError::Cancelled { details } => SerializableRpcError::Cancelled { details },
             RpcError::CannotCancelRunning { details } => {
@@ -504,6 +518,8 @@ impl Display for RpcError {
                 write!(f, "Remote internal error: {details}")
             }
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
+            RpcError::RemoteToolError { error } => write!(f, "Remote tool error: {error:?}"),
+            RpcError::ResourceExhausted { details } => write!(f, "Resource exhausted: {details}"),
             RpcError::Conflict { details } => write!(f, "Conflict: {details}"),
             RpcError::Cancelled { details } => write!(f, "Cancelled: {details}"),
             RpcError::CannotCancelRunning { details } => {
@@ -590,45 +606,49 @@ impl From<WorkerProxyError> for RpcError {
     }
 }
 
-impl From<crate::preview2::golem::agent::host::RpcError> for RpcError {
-    fn from(value: crate::preview2::golem::agent::host::RpcError) -> Self {
-        use crate::preview2::golem::agent::host::RpcError as WitRpcError;
+impl From<golem_common::model::tool::SerializableToolRpcError> for RpcError {
+    fn from(value: golem_common::model::tool::SerializableToolRpcError) -> Self {
+        use golem_common::model::tool::SerializableToolRpcError;
         match value {
-            WitRpcError::ProtocolError(details) => Self::ProtocolError { details },
-            WitRpcError::Denied(details) => Self::Denied { details },
-            WitRpcError::NotFound(details) => Self::NotFound { details },
-            WitRpcError::RemoteInternalError(details) => Self::RemoteInternalError { details },
-            WitRpcError::Conflict(details) => Self::Conflict { details },
-            WitRpcError::Cancelled(details) => Self::Cancelled { details },
-            WitRpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
-            WitRpcError::RemoteAgentError(err) => {
-                match golem_common::schema::agent::wit::decode_agent_error(err) {
-                    Ok(error) => Self::RemoteAgentError {
-                        error: Box::new(error),
-                    },
-                    Err(err) => Self::RemoteInternalError {
-                        details: format!("Failed to decode remote agent error: {err}"),
-                    },
-                }
+            SerializableToolRpcError::ProtocolError(details) => Self::ProtocolError { details },
+            SerializableToolRpcError::Denied(details) => Self::Denied { details },
+            SerializableToolRpcError::NotFound(details) => Self::NotFound { details },
+            SerializableToolRpcError::RemoteInternalError(details) => {
+                Self::RemoteInternalError { details }
+            }
+            SerializableToolRpcError::RemoteToolError(error) => Self::RemoteToolError { error },
+            SerializableToolRpcError::Cancelled => Self::Cancelled {
+                details: "tool invocation was cancelled".to_string(),
+            },
+            SerializableToolRpcError::ResourceExhausted(details) => {
+                Self::ResourceExhausted { details }
             }
         }
     }
 }
 
-impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
-    fn from(value: RpcError) -> Self {
-        match value {
-            RpcError::ProtocolError { details } => Self::ProtocolError(details),
-            RpcError::Denied { details } => Self::Denied(details),
-            RpcError::NotFound { details } => Self::NotFound(details),
-            RpcError::RemoteInternalError { details } => Self::RemoteInternalError(details),
-            RpcError::Conflict { details } => Self::Conflict(details),
-            RpcError::Cancelled { details } => Self::Cancelled(details),
-            RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),
+impl RpcError {
+    pub fn into_wit<Ctx: WorkerCtx>(
+        self,
+        ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
+    ) -> crate::preview2::golem::core::types::RpcError {
+        use crate::preview2::golem::core::types::RpcError as WitRpcError;
+        match self {
+            RpcError::ProtocolError { details } => WitRpcError::ProtocolError(details),
+            RpcError::Denied { details } => WitRpcError::Denied(details),
+            RpcError::NotFound { details } => WitRpcError::NotFound(details),
+            RpcError::RemoteInternalError { details } => WitRpcError::RemoteInternalError(details),
+            RpcError::Conflict { details } => WitRpcError::Conflict(details),
+            RpcError::Cancelled { details } => WitRpcError::Cancelled(details),
+            RpcError::CannotCancelRunning { details } => WitRpcError::CannotCancelRunning(details),
+            RpcError::ResourceExhausted { details } => WitRpcError::ResourceExhausted(details),
+            RpcError::RemoteToolError { error } => {
+                crate::durable_host::tool::project_tool_error(*error, ctx)
+            }
             RpcError::RemoteAgentError { error } => {
                 match golem_common::schema::agent::wit::encode_agent_error(&error) {
-                    Ok(error) => Self::RemoteAgentError(error),
-                    Err(err) => Self::RemoteInternalError(format!(
+                    Ok(error) => WitRpcError::RemoteAgentError(error),
+                    Err(err) => WitRpcError::RemoteInternalError(format!(
                         "Failed to encode remote agent error: {err}"
                     )),
                 }

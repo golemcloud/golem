@@ -61,7 +61,11 @@ const RPC_HOST_ERROR_MESSAGES = [
   "no agent of the type has the ID",
   "remote failure",
   null,
+  null,
   "the key is current",
+  "invocation was cancelled",
+  "invocation is already running",
+  "resources exhausted",
 ]
 let schemaValueStreamHostMode = 0
 let toolHostMode = 0
@@ -553,12 +557,22 @@ const importObject = {
     },
     "[async-lower][method]invocation.await"(_handle, ret) {
       const memory = new DataView(instance.exports.memory.buffer)
-      new Uint8Array(instance.exports.memory.buffer, ret, 60).fill(0)
+      new Uint8Array(instance.exports.memory.buffer, ret, 52).fill(0)
       if (acceptedToolCancelled) {
         memory.setUint8(ret, 1)
-        memory.setUint8(ret + 4, 6)
+        memory.setUint8(ret + 4, 7)
+        permissionHostWriteString(memory, ret + 8, "invocation was cancelled")
+      } else if (toolHostMode === 15) {
+        memory.setUint8(ret, 1)
+        memory.setUint8(ret + 4, 5) // RpcError::RemoteToolError
+        memory.setUint8(ret + 8, 5) // ToolError::CustomError
+        permissionHostWriteString(memory, ret + 12, "broken")
+        memory.setInt32(ret + 20, toolReplyEmpty[0], true)
+        memory.setInt32(ret + 28, toolReplyEmpty[1], true)
+        memory.setInt32(ret + 40, toolReplyNode, true)
+        memory.setInt32(ret + 44, 1, true)
       } else {
-        memory.setUint8(ret + 4, 1) // InvocationOutput::Tool(Ok(None))
+        memory.setUint8(ret + 4, 1) // InvocationOutput::Tool(None)
       }
       return 2
     },
@@ -1014,7 +1028,7 @@ for (const imported of WebAssembly.Module.imports(module)) {
             const payload = custom ? resultPtr + 20 : resultPtr + 8
             if (custom) {
               memory.setUint8(resultPtr, 1)
-              memory.setUint8(resultPtr + 4, 4)
+              memory.setUint8(resultPtr + 4, 5)
               memory.setUint8(resultPtr + 8, 5)
               memory.setInt32(resultPtr + 12, toolReplyEmpty[2], true)
             } else {
@@ -1037,7 +1051,8 @@ for (const imported of WebAssembly.Module.imports(module)) {
           }
           if (toolHostMode === 1) {
             memory.setUint8(resultPtr, 1)
-            memory.setUint8(resultPtr + 4, 5)
+            memory.setUint8(resultPtr + 4, 7)
+            permissionHostWriteString(memory, resultPtr + 8, "invocation was cancelled")
           } else {
             memory.setUint8(resultPtr, 0)
             memory.setUint8(resultPtr + 4, 0)
@@ -1054,11 +1069,12 @@ for (const imported of WebAssembly.Module.imports(module)) {
             if (memory.getBigInt64(args[0] + 8, true) !== 123n) throw new Error("schedule deadline changed")
           }
           resourceDrops["accepted-tool-call"]++
-          new Uint8Array(instance.exports.memory.buffer, args[1], 56).fill(0)
+          new Uint8Array(instance.exports.memory.buffer, args[1], 52).fill(0)
           memory.setInt32(args[1] + 4, 7001, true)
           if (toolHostMode === 13) {
             memory.setUint8(args[1], 1)
-            memory.setUint8(args[1] + 4, 5)
+            memory.setUint8(args[1] + 4, 7)
+            permissionHostWriteString(memory, args[1] + 8, "invocation was cancelled")
           }
           if (toolHostMode >= 12) {
             toolPendingGet = true

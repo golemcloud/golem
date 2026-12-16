@@ -12,7 +12,7 @@ import {
 }
 
 // Values
-pub fn[T : @schema.IntoSchema] typed_config_value(Array[String], T) -> @common.TypedAgentConfigValue raise @common.AgentError
+pub fn[T : @schema.IntoSchema] typed_config_value(Array[String], T) -> @common.TypedAgentConfigValue raise @types.AgentError
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -34,12 +34,12 @@ pub fn AgentClient::bind_self(String) -> Self raise
 pub fn AgentClient::check_scope_card(Self, scope_card? : @permissions.ScopeCard) -> Unit
 pub async fn AgentClient::create(String, @types.SchemaValueTree, keyed? : Bool, config? : Array[@common.TypedAgentConfigValue], env? : Array[(String, String)]) -> Self
 pub fn AgentClient::drop(Self) -> Unit
-pub fn AgentClient::get_by_id(String, @schema.AgentId) -> Self raise @host.RpcError
+pub fn AgentClient::get_by_id(String, @schema.AgentId) -> Self raise @types.RpcError
 pub async fn AgentClient::invoke_and_await(Self, String, @types.SchemaValueTree, scope_card? : @permissions.ScopeCard) -> InvocationResult[@types.SchemaValueTree?]
 pub async fn[T] AgentClient::schedule(Self, @system-clock.Instant, String, @types.SchemaValueTree, (@types.SchemaValueTree?) -> T raise) -> Invocation[T]
 pub fn AgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
 pub async fn[T] AgentClient::trigger(Self, String, @types.SchemaValueTree, (@types.SchemaValueTree?) -> T raise) -> Invocation[T]
-pub fn AgentClient::upsert(String, @types.SchemaValueTree) -> Self raise @host.RpcError
+pub fn AgentClient::upsert(String, @types.SchemaValueTree) -> Self raise @types.RpcError
 
 pub struct Invocation[T] {
   // private fields
@@ -47,10 +47,10 @@ pub struct Invocation[T] {
 pub async fn[T] Invocation::await_result(Self[T]) -> T
 pub async fn[T] Invocation::cancel(Self[T]) -> Bool
 pub fn[T] Invocation::drop(Self[T]) -> Unit
-pub fn[T] Invocation::from_output(@host.Invocation, (@types.InvocationOutput) -> T raise) -> Self[T]
+pub fn[T] Invocation::from_output(@host.Invocation, (@types.InvocationOutput) -> T raise, decode_error? : (@types.RpcError) -> T raise) -> Self[T]
 pub fn[T] Invocation::from_raw(@host.Invocation, (@types.SchemaValueTree?) -> T raise) -> Self[T]
 pub fn[T] Invocation::get(InvocationId, (@types.SchemaValueTree?) -> T raise) -> Self[T]
-pub fn[T] Invocation::get_output(InvocationId, (@types.InvocationOutput) -> T raise) -> Self[T]
+pub fn[T] Invocation::get_output(InvocationId, (@types.InvocationOutput) -> T raise, decode_error? : (@types.RpcError) -> T raise) -> Self[T]
 pub fn[T] Invocation::id(Self[T]) -> InvocationId
 pub fn[T, U] Invocation::map(Self[T], (T) -> U raise) -> Self[U]
 pub async fn[T] Invocation::status(Self[T]) -> InvocationStatus
@@ -120,5 +120,5 @@ pub fn InvocationStatus::to_repr(Self) -> @debug.Repr
 
 // Traits
 pub(open) trait AgentConfigOverrides {
-  fn typed_values(Self) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError
+  fn typed_values(Self) -> Array[@common.TypedAgentConfigValue] raise @types.AgentError
 }

@@ -119,7 +119,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
         _       = started.cancel()
         result <- ZIO.fromFuture(_ => started.result)
         _       = owner.success(JsInvocationResult(js.undefined))
-      } yield assertTrue(narrow, result == Left(ToolRpcFailure.Cancelled), aborted == 1)
+      } yield assertTrue(narrow, result == Left(ToolRpcFailure.Cancelled("tool invocation cancelled")), aborted == 1)
     },
     test("explicit cancellation aborts the import, not independent output readers") {
       val fixture = new Fixture()
@@ -129,7 +129,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
         result <- ZIO.fromFuture(_ => fixture.started.result)
         _       = fixture.finish()
       } yield assertTrue(
-        result == Left(WireToolRpcFailure.Cancelled),
+        result == Left(WireToolRpcFailure.Cancelled("tool invocation cancelled")),
         fixture.cancellations == 1,
         fixture.readerCancellations == 0
       )
@@ -190,7 +190,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
             fixture.targetDrops == 2,
             fixture.cancellations == 0,
             if (detach) result.left.exists(_.isInstanceOf[ToolResultDetached])
-            else result == Right(Left(WireToolRpcFailure.Cancelled))
+            else result == Right(Left(WireToolRpcFailure.Cancelled("tool invocation cancelled")))
           )
         }
         .map(_.reduce(_ && _))
@@ -217,7 +217,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
       for {
         result <- ZIO.fromFuture(_ => started.result)
         _      <- ZIO.fromFuture(_ => released.future)
-      } yield assertTrue(result == Left(WireToolRpcFailure.Cancelled), imports == 0)
+      } yield assertTrue(result == Left(WireToolRpcFailure.Cancelled("tool invocation cancelled")), imports == 0)
     },
     test("encoding failure cleans endpoints without replacing an earlier detach terminal") {
       val fixture = new Fixture(deferEncoding = true)

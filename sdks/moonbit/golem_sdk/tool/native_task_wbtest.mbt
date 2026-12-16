@@ -107,10 +107,17 @@ test "cancelled nested tool input releases unstarted sibling producers" {
 }
 
 ///|
-test "prehost model encoding cancellation drops required and optional unstarted stdin once" {
-  for optional in [false, true] {
+test "prehost model encoding cancellation closes required and optional stdin once" {
+  for
+    (optional, source_backed) in [
+      (false, false),
+      (true, false),
+      (false, true),
+      (true, true),
+    ] {
     let cleaned = Ref(0)
     let started = Ref(false)
+    let sync_closed = Ref(0)
     run_tool_client_stream_async(() => {
       set_tool_client_stream_host_mode(3)
       defer set_tool_client_stream_host_mode(0)
@@ -119,13 +126,31 @@ test "prehost model encoding cancellation drops required and optional unstarted 
         },
       )
       let input = @schema.try_into_typed_schema_value(structured)
-      let stdin : @async-core.Stream[Byte] = @async-core.Stream::produce(
-        sink => {
-          started.val = true
-          sink.close()
-        },
-        on_unstarted_drop=() => cleaned.val += 1,
-      )
+      let stdin : @async-core.Stream[Byte] = if source_backed {
+        @async-core.Stream::from_source(
+          _ => {
+            started.val = true
+            None
+          },
+          () => {
+            @async-core.with_task_group(group => {
+              let (turn, signal) = @async-core.Future::new()
+              group.spawn_bg(() => ignore(signal.complete(())))
+              turn.get()
+            })
+            cleaned.val += 1
+          },
+          () => sync_closed.val += 1,
+        )
+      } else {
+        @async-core.Stream::produce(
+          sink => {
+            started.val = true
+            sink.close()
+          },
+          on_unstarted_drop=() => cleaned.val += 1,
+        )
+      }
       let (entered, signal) = @async-core.Future::new()
       @async-core.with_task_group(group => {
         let encode = group.spawn(() => {
@@ -135,10 +160,10 @@ test "prehost model encoding cancellation drops required and optional unstarted 
             if optional {
               let optional_stdin = Some(stdin)
               if optional_stdin is Some(stream) {
-                stream.drop_sync()
+                @async-core.protect_from_cancel(() => stream.drop())
               }
             } else {
-              stdin.drop_sync()
+              @async-core.protect_from_cancel(() => stdin.drop())
             }
           }
           @model.typed_schema_value_to_wit_async(input)
@@ -155,5 +180,6 @@ test "prehost model encoding cancellation drops required and optional unstarted 
     })
     assert_false(started.val)
     assert_eq(cleaned.val, 1)
+    assert_eq(sync_closed.val, 0)
   }
 }

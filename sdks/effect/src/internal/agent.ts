@@ -564,7 +564,7 @@ export type ImplementedAgent<
  * `DuplicateAgentNameError`, or any other typed failure / defect)
  * are NOT thrown synchronously. Instead the failure is captured in
  * {@link pendingRegistrationErrors} and re-emitted as a typed
- * `golem:agent/common@2.0.0.agent-error` (`invalid-type` variant)
+ * `golem:core/types@2.0.0.agent-error` (`invalid-type` variant)
  * thrown from the WIT-exported
  * {@link dispatchDiscoverAgentTypes} host call. This lets the
  * Golem CLI's metadata-extraction step surface misconfigurations
@@ -1287,7 +1287,7 @@ export const dispatchInvoke = async (
               graph: { defs: new Map(), root: t.string() },
               value: v.string(Cause.pretty(cause)),
             }),
-          } satisfies AgentCommon.AgentError)
+          } satisfies CoreTypes.AgentError)
         }),
       ),
     input,
@@ -1333,7 +1333,7 @@ export const dispatchDiscoverAgentTypes = (): Array<AgentCommon.AgentType> => {
 /**
  * Render the stashed `defineAgent` registration failures as the
  * `invalid-type` variant of the WIT
- * `golem:agent/common@2.0.0.agent-error` ADT — that's the closest
+ * `golem:core/types@2.0.0.agent-error` ADT — that's the closest
  * variant to "this component's declared agent types could not be
  * built". The `val` string concatenates one section per failing agent
  * (the agent name, plus `Cause.pretty` of its underlying Effect
@@ -1343,7 +1343,7 @@ export const dispatchDiscoverAgentTypes = (): Array<AgentCommon.AgentType> => {
  */
 const makeRegistrationAgentError = (
   errors: ReadonlyArray<{ readonly agentName: string; readonly cause: Cause.Cause<unknown> }>,
-): AgentCommon.AgentError => {
+): CoreTypes.AgentError => {
   const sections = errors.map(
     ({ agentName, cause }) => `agent '${agentName}': ${Cause.pretty(cause)}`,
   )

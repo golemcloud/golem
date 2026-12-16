@@ -173,6 +173,8 @@ mod standalone_and_ephemeral_owners;
 pub mod standalone_fixture;
 mod standalone_middleware;
 pub(crate) mod support;
+mod tool_observer_replay;
+mod tool_observer_trap;
 mod tool_result_delivery;
 mod trapped_leaf_observers;
 mod traps_and_stdin_reconstruction;

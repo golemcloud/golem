@@ -353,34 +353,109 @@ fn a_bound_tool_that_declares_an_error_with_exit_code_zero_is_refused() {
 
 #[test]
 fn tool_failures_map_to_shell_statuses_and_messages() {
-    use golem_rust::schema::wit::wire::{CustomToolError, ToolError, ToolRpcError};
+    use golem_rust::schema::wit::wire::{AgentError, CustomToolError, RpcError, ToolError};
     let declared: BTreeMap<String, u8> = [("quota".to_string(), 42)].into();
     let custom = |name: &str| {
         let payload = golem_rust::encode_typed_schema_value(
             &golem_schema::try_into_typed_schema_value(&"over".to_string()).unwrap(),
         )
         .unwrap();
-        ToolRpcError::RemoteToolError(ToolError::CustomError(CustomToolError {
+        RpcError::RemoteToolError(ToolError::CustomError(CustomToolError {
             name: name.into(),
             payload,
         }))
     };
     let cases = [
-        (ToolRpcError::Denied("no grant".into()), 3, "no grant"),
-        (ToolRpcError::NotFound("gone".into()), 127, "gone"),
-        (ToolRpcError::Cancelled, 130, "Cancelled"),
+        (RpcError::Denied("no grant".into()), 3, "no grant"),
+        (RpcError::NotFound("gone".into()), 127, "gone"),
         (
-            ToolRpcError::RemoteToolError(ToolError::InvalidInput("bad".into())),
+            RpcError::Cancelled("tool invocation was cancelled".into()),
+            130,
+            "tool invocation was cancelled",
+        ),
+        (
+            RpcError::Cancelled("tool invocation cancelled".into()),
+            130,
+            "tool invocation cancelled",
+        ),
+        (
+            RpcError::RemoteToolError(ToolError::InvalidInput("bad".into())),
             2,
             "bad",
         ),
         (
-            ToolRpcError::RemoteToolError(ToolError::ConstraintViolation("too big".into())),
+            RpcError::RemoteToolError(ToolError::ConstraintViolation("too big".into())),
             2,
             "too big",
         ),
-        (ToolRpcError::ProtocolError("broken".into()), 1, "broken"),
-        (ToolRpcError::ResourceExhausted("limit".into()), 1, "limit"),
+        (
+            RpcError::RemoteToolError(ToolError::InvalidToolName("missing-tool".into())),
+            1,
+            "invalid tool name: missing-tool",
+        ),
+        (
+            RpcError::RemoteToolError(ToolError::InvalidCommandPath(vec![
+                "remote".into(),
+                "add".into(),
+            ])),
+            1,
+            "invalid command path: remote add",
+        ),
+        (
+            RpcError::RemoteToolError(ToolError::InvalidResult("invalid output".into())),
+            1,
+            "invalid output",
+        ),
+        (RpcError::ProtocolError("broken".into()), 1, "broken"),
+        (
+            RpcError::RemoteInternalError("crashed".into()),
+            1,
+            "crashed",
+        ),
+        (RpcError::ResourceExhausted("limit".into()), 1, "limit"),
+        (
+            RpcError::Conflict("key already exists".into()),
+            1,
+            "key already exists",
+        ),
+        (
+            RpcError::CannotCancelRunning("invocation already running".into()),
+            1,
+            "invocation already running",
+        ),
+        (
+            RpcError::RemoteAgentError(AgentError::InvalidInput("agent input".into())),
+            1,
+            "agent input",
+        ),
+        (
+            RpcError::RemoteAgentError(AgentError::InvalidMethod("agent method".into())),
+            1,
+            "agent method",
+        ),
+        (
+            RpcError::RemoteAgentError(AgentError::InvalidType("agent type".into())),
+            1,
+            "agent type",
+        ),
+        (
+            RpcError::RemoteAgentError(AgentError::InvalidAgentId("agent id".into())),
+            1,
+            "agent id",
+        ),
+        (
+            RpcError::RemoteAgentError(AgentError::CustomError(
+                golem_rust::encode_typed_schema_value(
+                    &"private payload"
+                        .to_string()
+                        .into_typed_schema_value()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )),
+            1,
+            "unexpected remote agent custom error",
+        ),
         (custom("quota"), 42, "tool error: quota: \"over\""),
         // A name the tool did not declare still fails, with the generic status.
         (custom("surprise"), 1, "tool error: surprise: \"over\""),
@@ -388,6 +463,23 @@ fn tool_failures_map_to_shell_statuses_and_messages() {
     for (error, code, message) in cases {
         assert_eq!(rpc_failure(error, &declared), (code, message.to_string()));
     }
+
+    let mut payload = golem_rust::encode_typed_schema_value(
+        &"private payload"
+            .to_string()
+            .into_typed_schema_value()
+            .unwrap(),
+    )
+    .unwrap();
+    payload.value.root = i32::MAX;
+    let error = RpcError::RemoteToolError(ToolError::CustomError(CustomToolError {
+        name: "quota".into(),
+        payload,
+    }));
+    assert_eq!(
+        rpc_failure(error, &declared),
+        (42, "tool error: quota".into()),
+    );
 }
 
 #[test]

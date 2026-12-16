@@ -2,12 +2,10 @@
 /// Decodes a shared tool outcome, retaining declared errors as typed data.
 pub fn[T, E] decode_invocation_output(
   output : @types.InvocationOutput,
-  decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
   decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
 ) -> Result[T, ToolError[E]] {
   match output {
-    Tool(Ok(value)) => decode({ result: value, stdout: None, stderr: None, })
-    Tool(Err(error)) => Err(map_wire_rpc_error(error, decode_error))
+    Tool(value) => decode({ result: value, stdout: None, stderr: None, })
     Agent(value) => {
       if value is Some(value) {
         @schema.WireReader::new(value).abort()
@@ -23,9 +21,11 @@ pub fn[T, E] get_invocation(
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
   decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
 ) -> @rpc.Invocation[Result[T, ToolError[E]]] {
-  @rpc.Invocation::get_output(id, output => {
-    decode_invocation_output(output, decode_error, decode)
-  })
+  @rpc.Invocation::get_output(
+    id,
+    output => decode_invocation_output(output, decode),
+    decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
+  )
 }
 
 ///|
@@ -98,9 +98,11 @@ pub async fn[T, E] ToolClient::trigger_wire(
   match self.rpc.trigger(command_path, input, prepare_stdin(stdin)) {
     Ok(raw) =>
       Ok(
-        @rpc.Invocation::from_output(raw, output => {
-          decode_invocation_output(output, decode_error, decode)
-        }),
+        @rpc.Invocation::from_output(
+          raw,
+          output => decode_invocation_output(output, decode),
+          decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
+        ),
       )
     Err(error) => Err(map_wire_rpc_error(error, decode_error))
   }
@@ -129,9 +131,11 @@ pub async fn[T, E] ToolClient::schedule_wire(
   match self.rpc.schedule(scheduled_at, command_path, input) {
     Ok(raw) =>
       Ok(
-        @rpc.Invocation::from_output(raw, output => {
-          decode_invocation_output(output, decode_error, decode)
-        }),
+        @rpc.Invocation::from_output(
+          raw,
+          output => decode_invocation_output(output, decode),
+          decode_error=error => Err(map_wire_rpc_error(error, decode_error)),
+        ),
       )
     Err(error) => Err(map_wire_rpc_error(error, decode_error))
   }
@@ -189,7 +193,7 @@ pub async fn[E] ToolClient::invoke_and_await_wire(
 /// A decoder returning Some owns the error payload, including failure cleanup.
 /// None leaves ownership with the returned unknown error.
 fn[E] map_wire_rpc_error(
-  error : @types.ToolRpcError,
+  error : @types.RpcError,
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
 ) -> ToolError[E] {
   match error {
@@ -197,7 +201,11 @@ fn[E] map_wire_rpc_error(
     @types.Denied(message) => Rpc(Denied(message))
     @types.NotFound(message) => Rpc(NotFound(message))
     @types.RemoteInternalError(message) => Rpc(RemoteInternal(message))
-    @types.Cancelled => Rpc(Cancelled)
+    @types.RemoteAgentError(error) =>
+      Rpc(RemoteAgent(@model.sanitize_agent_error(error)))
+    @types.Conflict(message) => Rpc(Conflict(message))
+    @types.Cancelled(message) => Rpc(Cancelled(message))
+    @types.CannotCancelRunning(message) => Rpc(CannotCancelRunning(message))
     @types.ResourceExhausted(message) => Rpc(ResourceExhausted(message))
     @types.RemoteToolError(@types.CustomError(error)) =>
       match decode_error(error.name, error.payload) {

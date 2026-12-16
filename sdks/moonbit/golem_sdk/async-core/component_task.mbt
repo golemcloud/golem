@@ -1,6 +1,7 @@
 ///|
 /// Starts bridge work in the current component task and returns its explicit
 /// cancellation action. Waiting callers do not own this coroutine.
+#warnings("-fragile_catch_all")
 #doc(hidden)
 pub fn spawn_cancellable_component_task(f : async () -> Unit) -> () -> Unit {
   let waitable_set = current_waitableset()

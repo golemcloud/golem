@@ -492,7 +492,7 @@ fn unpack_output_json(
 /// the invocation once the target has durably accepted it. The handle's result
 /// is validated against the snapshot. A trigger never attaches a scope card,
 /// and is unavailable for a streaming method. The handle's methods raise
-/// `@agentHost.RpcError`.
+/// `@types.RpcError`.
 pub async fn ReflectedAgentClient::trigger_value(
   self : ReflectedAgentClient,
   method_name : String,

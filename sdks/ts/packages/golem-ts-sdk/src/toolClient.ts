@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import type { ToolRpcError } from 'golem:core/types@2.0.0';
+import type { RpcError } from 'golem:core/types@2.0.0';
 import { createToolClientTransport, isRpcError } from './bridge/tool';
 import { decodedToolError } from './internal/tool/startedToolInvocation';
 import {
@@ -60,7 +60,7 @@ export function toolClientDefinition<Definition extends AnyToolDefinition>(
 }
 
 export type ToolCallErrorCause<Errors> =
-  | { readonly tag: 'rpc'; readonly error: ToolRpcError }
+  | { readonly tag: 'rpc'; readonly error: RpcError }
   | { readonly tag: 'tool'; readonly error: Errors }
   | {
       readonly tag: 'unknown-error';
@@ -97,7 +97,7 @@ function mapToolClientFailure(
   { body, callName }: ToolClientFailureContext,
 ): ToolCallError<unknown> | Promise<ToolCallError<unknown>> {
   if (error instanceof ToolCallError) return error;
-  const rpc = error as ToolRpcError | null | undefined;
+  const rpc = error as RpcError | null | undefined;
   // Custom payload validation must run inside the terminal ownership boundary.
   if (rpc?.tag === 'remote-tool-error' && rpc.val?.tag === 'custom-error')
     return mapToolRpcError(body, rpc, callName);
@@ -107,7 +107,7 @@ function mapToolClientFailure(
 
 function mapToolRpcError(
   body: ToolClientFailureContext['body'],
-  error: ToolRpcError,
+  error: RpcError,
   callName: string,
 ): ToolCallError<unknown> | Promise<ToolCallError<unknown>> {
   if (error.tag !== 'remote-tool-error' || error.val.tag !== 'custom-error') {

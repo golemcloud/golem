@@ -193,7 +193,7 @@ export const liveToolStart = (
     })
     const future = {
       get: () => pending,
-      cancel: () => controller.abort({ tag: "cancelled" }),
+      cancel: () => controller.abort({ tag: "cancelled", val: "tool invocation cancelled" }),
     }
     if (inputEndpoints && stdin) {
       const [writer, , closed] = inputEndpoints
@@ -529,7 +529,7 @@ function clientCompiled(
     const decode = (
       terminal: import("golem:core/types@2.0.0").Result<
         Common.TypedSchemaValue | undefined,
-        Host.ToolRpcError
+        import("golem:core/types@2.0.0").RpcError
       >,
     ): Effect.Effect<any, any, any> => {
       const error = terminal.tag === "err" ? remoteToolError(terminal.val) : undefined

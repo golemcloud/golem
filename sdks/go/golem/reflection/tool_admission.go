@@ -16,7 +16,7 @@ import (
 
 func reflectedToolInvocation[O any](ops link.InvocationOps, name string, path []string, decode func(witTypes.Option[types.TypedSchemaValue]) (O, error)) *golem.Invocation[O] {
 	path = append([]string(nil), path...)
-	return golem.NewToolInvocation(ops, strings.Join(path, "."), decode, func(e types.ToolRpcError) error { return link.ToolCallError(name, path, e) })
+	return golem.NewToolInvocation(ops, strings.Join(path, "."), decode, func(e types.RpcError) error { return link.ToolCallError(name, path, e) })
 }
 
 // Trigger accepts independent tool work, with optional stdin. Outputs are discarded.

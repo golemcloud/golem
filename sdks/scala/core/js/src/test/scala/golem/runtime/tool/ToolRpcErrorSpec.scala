@@ -54,6 +54,22 @@ object ToolRpcErrorSpec extends ZIOSpecDefault {
     implicitly[IntoSchema[String]].toTyped(text)
 
   def spec = suite("ToolRpcErrorSpec")(
+    test("shared errors retain conflict, running cancellation and agent custom payloads") {
+      val original = payload("agent failure")
+      val custom   = golem.host.SchemaWireInterop.typedToJs(SchemaWire.typedSchemaValueToWit(original))
+      val remote   = variant("remote-agent-error", variant("custom-error", custom))
+      val expected = golem.tool.RpcError.RemoteAgent("custom-error", None, Some(original))
+      assertTrue(
+        ToolHostApi.decodeRpcFailure(variant("conflict", "duplicate")) ==
+          ToolRpcFailure.Shared(golem.tool.RpcError.Conflict("duplicate")),
+        ToolHostApi.decodeWireRpcFailure(variant("cannot-cancel-running", "running")) ==
+          WireToolRpcFailure.Shared(golem.tool.RpcError.CannotCancelRunning("running")),
+        ToolHostApi.decodeRpcFailure(remote) == ToolRpcFailure.Shared(expected),
+        ToolHostApi.decodeWireRpcFailure(remote) == WireToolRpcFailure.Shared(expected),
+        ToolHostApi.decodeRpcFailure(variant("cancelled", "withdrawn")) == ToolRpcFailure.Cancelled("withdrawn"),
+        ToolHostApi.decodeWireRpcFailure(variant("cancelled", "withdrawn")) == WireToolRpcFailure.Cancelled("withdrawn")
+      )
+    },
     test("decodes the string-carrying error cases") {
       assertTrue(
         ToolHostApi.decodeRpcFailure(variant("protocol-error", "bad frame")) ==

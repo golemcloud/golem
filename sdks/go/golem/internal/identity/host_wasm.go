@@ -16,7 +16,7 @@ import (
 var platform = operations{
 	upsert: host.WasmRpcUpsert, getByID: host.WasmRpcGetById, create: host.WasmRpcCreate,
 	lookup: host.LookupAgentId, bindSelf: host.WasmRpcBindSelf,
-	agentID: func(rpc *host.WasmRpc) witTypes.Result[types.AgentId, host.RpcError] { return rpc.AgentId() },
+	agentID: func(rpc *host.WasmRpc) witTypes.Result[types.AgentId, types.RpcError] { return rpc.AgentId() },
 	typeOf: func(id types.AgentId) witTypes.Option[string] {
 		found := host.GetAgentTypeByAgentId(id)
 		if found.IsNone() {

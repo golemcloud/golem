@@ -1,16 +1,16 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{InputStream, spawn_local};
 use golem_rust::golem_agentic::golem::tool::host::{
-    self as host, InvocationResult, ToolOutput, ToolRpc, ToolRpcError, ToolStdin,
+    self as host, InvocationResult, ToolOutput, ToolRpc, ToolStdin,
 };
-use golem_rust::schema::wit::wire::TypedSchemaValue;
+use golem_rust::schema::wit::wire::{RpcError, TypedSchemaValue};
 use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-type Terminal = Result<Rc<InvocationResult>, Rc<ToolRpcError>>;
-type CallTask = wit_bindgen::JoinHandle<Result<InvocationResult, ToolRpcError>>;
+type Terminal = Result<Rc<InvocationResult>, Rc<RpcError>>;
+type CallTask = wit_bindgen::JoinHandle<Result<InvocationResult, RpcError>>;
 
 #[derive(Default)]
 struct State {
@@ -75,7 +75,7 @@ impl NestedCall {
 pub(super) struct Rpc;
 
 impl Rpc {
-    pub(super) fn create(name: &str) -> Result<Rc<ToolRpc>, ToolRpcError> {
+    pub(super) fn create(name: &str) -> Result<Rc<ToolRpc>, RpcError> {
         ToolRpc::create(name).map(Rc::new)
     }
 }
@@ -149,7 +149,7 @@ impl NestedRpc for Rc<ToolRpc> {
                 std::pin::Pin::new(driver.task.borrow_mut().as_mut().expect("native task")).poll(cx)
             })
             .await
-            .unwrap_or(Err(ToolRpcError::Cancelled));
+            .unwrap_or(Err(RpcError::Cancelled("tool invocation cancelled".into())));
             driver.task.borrow_mut().take();
             *driver.terminal.borrow_mut() = Some(result.map(Rc::new).map_err(Rc::new));
             driver.wake_observers();

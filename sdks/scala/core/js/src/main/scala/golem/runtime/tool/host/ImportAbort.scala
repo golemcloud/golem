@@ -24,7 +24,7 @@ private[golem] final class ImportCancellation {
   private var listeners  = List.empty[js.Function0[Unit]]
   val signal: js.Dynamic = js.Dynamic.literal(
     aborted = false,
-    reason = js.Dynamic.literal(tag = "cancelled"),
+    reason = js.Dynamic.literal(tag = "cancelled", `val` = "tool invocation cancelled"),
     addEventListener = (
       (_: String, listener: js.Function0[Unit], _: js.UndefOr[js.Object]) => {
         listeners = listener :: listeners

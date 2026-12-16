@@ -13,6 +13,7 @@ import (
 	stdinprobe "golem.local/bridge/stdin-probe-tool-guest-client"
 
 	"github.com/golemcloud/golem/sdks/go/golem"
+	"github.com/golemcloud/golem/sdks/go/golem/tool"
 )
 
 type ID struct{ Name string }
@@ -166,8 +167,8 @@ func init() {
 			}
 			observation = current
 			_, err = handles[2].AwaitResult()
-			var remote *golem.RemoteCallError
-			if !errors.As(err, &remote) || remote.Kind != golem.RemoteCancelled {
+			var remote *tool.CallError
+			if !errors.As(err, &remote) || remote.Kind != tool.CallCancelled {
 				panic(fmt.Sprintf("cancelled matrix invocation: %v", err))
 			}
 			if attempt != 0 && remote.Error() != cancelledTerminal {

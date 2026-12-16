@@ -322,13 +322,83 @@ fn remote_agent_error_survives_serializable_roundtrip() {
 }
 
 #[test]
-fn remote_agent_error_survives_wit_roundtrip() {
-    let error = RpcError::RemoteAgentError {
-        error: Box::new(ModelAgentError::InvalidAgentId("invalid".to_string())),
+fn tool_rpc_errors_convert_to_shared_errors_without_losing_payloads() {
+    use golem_common::model::tool::{
+        SerializableCustomToolError, SerializableToolError, SerializableToolRpcError,
     };
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 
-    let wit = crate::preview2::golem::agent::host::RpcError::from(error.clone());
-    assert_eq!(RpcError::from(wit), error);
+    for (internal, expected) in [
+        (
+            SerializableToolRpcError::ProtocolError("protocol".into()),
+            RpcError::ProtocolError {
+                details: "protocol".into(),
+            },
+        ),
+        (
+            SerializableToolRpcError::Denied("denied".into()),
+            RpcError::Denied {
+                details: "denied".into(),
+            },
+        ),
+        (
+            SerializableToolRpcError::NotFound("missing".into()),
+            RpcError::NotFound {
+                details: "missing".into(),
+            },
+        ),
+        (
+            SerializableToolRpcError::RemoteInternalError("internal".into()),
+            RpcError::RemoteInternalError {
+                details: "internal".into(),
+            },
+        ),
+        (
+            SerializableToolRpcError::Cancelled,
+            RpcError::Cancelled {
+                details: "tool invocation was cancelled".into(),
+            },
+        ),
+        (
+            SerializableToolRpcError::ResourceExhausted("quota".into()),
+            RpcError::ResourceExhausted {
+                details: "quota".into(),
+            },
+        ),
+    ] {
+        let shared = RpcError::from(internal);
+        assert_eq!(shared, expected);
+        assert_eq!(RpcError::from(SerializableRpcError::from(shared)), expected);
+    }
+
+    for error in [
+        SerializableToolError::InvalidToolName("missing".into()),
+        SerializableToolError::InvalidCommandPath(vec!["a".into(), "b".into()]),
+        SerializableToolError::InvalidInput("input".into()),
+        SerializableToolError::ConstraintViolation("constraint".into()),
+        SerializableToolError::InvalidResult("result".into()),
+        SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+            name: "secret-error".into(),
+            payload: TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+                SchemaValue::Secret(golem_common::schema::schema_value::SecretValuePayload {
+                    secret_id: uuid::Uuid::from_u128(71),
+                    environment_id: uuid::Uuid::from_u128(29).into(),
+                    owner: golem_common::schema::schema_value::SecretOwner::Environment,
+                    config_key: Some(vec!["credential".into()]),
+                    resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                    category: None,
+                }),
+            ),
+        })),
+    ] {
+        let expected = RpcError::RemoteToolError {
+            error: Box::new(error.clone()),
+        };
+        let shared = RpcError::from(SerializableToolRpcError::RemoteToolError(Box::new(error)));
+        assert_eq!(shared, expected);
+        assert_eq!(RpcError::from(SerializableRpcError::from(shared)), expected);
+    }
 }
 
 #[test]

@@ -724,9 +724,10 @@ mod constructor_probe {
     };
     use golem_rust::caller::InvocationContext;
     use golem_rust::golem_agentic::golem::agent::common::{
-        AgentConstructor, AgentError, AgentMethod, AgentMode, AgentType, AgentTypeKind,
-        InputSchema, OutputSchema, Snapshotting,
+        AgentConstructor, AgentMethod, AgentMode, AgentType, AgentTypeKind, InputSchema,
+        OutputSchema, Snapshotting,
     };
+    use golem_rust::schema::wit::wire::AgentError;
     use golem_rust::schema::wit::{direct, wire};
     use golem_rust::{PromiseId, agent_client, agent_definition, agent_implementation};
     use std::marker::PhantomData;

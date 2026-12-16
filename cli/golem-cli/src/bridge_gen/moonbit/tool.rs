@@ -510,9 +510,9 @@ impl MoonBitToolBridgeGenerator {
             writer.line("input.value.rollback_input_resources(@model_host.resource_drops())");
             if let Some(spec) = &body.stdin {
                 writer.line(if spec.required {
-                    "stdin.drop_sync()"
+                    "@asyncCore.protect_from_cancel(() => { stdin.drop() })"
                 } else {
-                    "if stdin is Some(stream) { stream.drop_sync() }"
+                    "if stdin is Some(stream) { @asyncCore.protect_from_cancel(() => { stream.drop() }) }"
                 });
             }
             writer.dedent();
@@ -1447,12 +1447,13 @@ mod tests {
             assert!(prehost.contains("errdefer {"), "{prehost}");
             assert!(
                 prehost.contains(if required {
-                    "stdin.drop_sync()"
+                    "@asyncCore.protect_from_cancel(() => { stdin.drop() })"
                 } else {
-                    "if stdin is Some(stream) { stream.drop_sync() }"
+                    "if stdin is Some(stream) { @asyncCore.protect_from_cancel(() => { stream.drop() }) }"
                 }),
                 "{prehost}"
             );
+            assert!(!prehost.contains("drop_sync"), "{prehost}");
             assert!(
                 source.contains(".contains(name) { return None }"),
                 "{source}"

@@ -217,10 +217,7 @@ func init() {
 			panic("scheduled invocation was not cancelled")
 		}
 		_, err := rebuilt.AwaitResult()
-		var remote *golem.RemoteCallError
-		if !errors.As(err, &remote) || remote.Kind != golem.RemoteCancelled {
-			panic(fmt.Sprintf("scheduled result: %v", err))
-		}
+		requireCancelled(err)
 		executed := golem.Must(client.Schedule(time.Now().Add(25*time.Millisecond), []string{"no-stream"}, golem.EncodeTypedValue(nativeStringInput{Value: "scheduled-accepted"})))
 		executedID := golem.Must(golem.ParseInvocationID(executed.ID().String()))
 		failed := golem.Must(nativeMatrixClient().Trigger([]string{"artifact", "inspect"}, map[string]any{

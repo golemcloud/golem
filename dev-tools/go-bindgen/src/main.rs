@@ -122,8 +122,7 @@ fn adapt_runtime(source: &str) -> Result<String> {
     let (signature, body) = original
         .split_once('{')
         .context("native tool binding has no body")?;
-    let result =
-        "witTypes.Result[golem_tool_common.InvocationResult, golem_core_types.ToolRpcError]";
+    let result = "witTypes.Result[golem_tool_common.InvocationResult, golem_core_types.RpcError]";
     if !signature.trim_end().ends_with(result)
         || !signature.contains("commandPath []string, input golem_core_types.TypedSchemaValue, stdin witTypes.Option[*ToolStdin], stdout witTypes.Option[*ToolOutput], stderr witTypes.Option[*ToolOutput]")
     {
@@ -288,7 +287,7 @@ mod tests {
 
     #[test]
     fn native_tool_binding_preserves_lowering_and_rejects_drift() {
-        let source = "//go:wasmimport golem:tool/host [async-lower][method]tool-rpc.invoke-and-await\nfunc raw()\nfunc (self *ToolRpc) InvokeAndAwait(commandPath []string, input golem_core_types.TypedSchemaValue, stdin witTypes.Option[*ToolStdin], stdout witTypes.Option[*ToolOutput], stderr witTypes.Option[*ToolOutput]) witTypes.Result[golem_tool_common.InvocationResult, golem_core_types.ToolRpcError] {\npinner := &runtime.Pinner{}\ndefer pinner.Unpin()\nfor _, value := range commandPath {\nlower(value)\n}\nwitAsync.SubtaskWait(uint32(wasm_import_method_tool_rpc_invoke_and_await(params, returnArea)))\nresult := lift(returnArea)\nreturn result\n}\n//go:wasmimport next next\nfunc next()\n";
+        let source = "//go:wasmimport golem:tool/host [async-lower][method]tool-rpc.invoke-and-await\nfunc raw()\nfunc (self *ToolRpc) InvokeAndAwait(commandPath []string, input golem_core_types.TypedSchemaValue, stdin witTypes.Option[*ToolStdin], stdout witTypes.Option[*ToolOutput], stderr witTypes.Option[*ToolOutput]) witTypes.Result[golem_tool_common.InvocationResult, golem_core_types.RpcError] {\npinner := &runtime.Pinner{}\ndefer pinner.Unpin()\nfor _, value := range commandPath {\nlower(value)\n}\nwitAsync.SubtaskWait(uint32(wasm_import_method_tool_rpc_invoke_and_await(params, returnArea)))\nresult := lift(returnArea)\nreturn result\n}\n//go:wasmimport next next\nfunc next()\n";
         let source = format!(
             "{source}\nfunc wasm_lower_schema_node() {{\ncase golem_core_types.SchemaValueNodeSecretValue: secret.TakeHandle()\ncase golem_core_types.SchemaValueNodeQuotaTokenHandle: token.TakeHandle()\ncase golem_core_types.SchemaValueNodePermissionCardHandle: card.TakeHandle()\ncase golem_core_types.SchemaValueNodeStreamValue: stream.TakeHandle()\n}}\n"
         );

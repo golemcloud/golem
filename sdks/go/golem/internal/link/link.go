@@ -68,9 +68,9 @@ var (
 	// returned a stream ends with true: the end reads the caller for its producer.
 	Caller func() (read any, end func(returnedStream bool))
 	// AgentError converts a host agent-error into a *golem.AgentError.
-	AgentError func(common.AgentError) error
+	AgentError func(types.AgentError) error
 	// RemoteCallError converts a host rpc-error into a *golem.RemoteCallError.
-	RemoteCallError func(target, method string, e host.RpcError) error
+	RemoteCallError func(target, method string, e types.RpcError) error
 	// LocalAgentTypes derives the agent types this component defines, as
 	// discovery publishes them.
 	LocalAgentTypes func() ([]common.AgentType, error)
@@ -103,11 +103,11 @@ type InvocationOps struct {
 	// ID is the ID of the invocation.
 	ID types.InvocationId
 	// Status reads the invocation's lifecycle state.
-	Status func() witTypes.Result[host.InvocationStatus, host.RpcError]
+	Status func() witTypes.Result[host.InvocationStatus, types.RpcError]
 	// Await waits for the invocation's result.
-	Await func() witTypes.Result[types.InvocationOutput, host.RpcError]
+	Await func() witTypes.Result[types.InvocationOutput, types.RpcError]
 	// Cancel withdraws the invocation if it has not started.
-	Cancel func() witTypes.Result[bool, host.RpcError]
+	Cancel func() witTypes.Result[bool, types.RpcError]
 }
 
 // Tools, set by the tool package when a component uses it.
@@ -129,5 +129,5 @@ var (
 	// AdmitToolCall accepts independent work through the tool host.
 	AdmitToolCall func(string, []string, types.TypedSchemaValue, io.Reader, *time.Time) (InvocationOps, error)
 	// ToolCallError decodes the host's typed tool error.
-	ToolCallError func(string, []string, types.ToolRpcError) error
+	ToolCallError func(string, []string, types.RpcError) error
 )

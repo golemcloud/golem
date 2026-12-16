@@ -1149,6 +1149,12 @@ pub enum SerializableRpcError {
     RemoteAgentError {
         error: Box<crate::model::agent::AgentError>,
     },
+    RemoteToolError {
+        error: Box<crate::model::tool::SerializableToolError>,
+    },
+    ResourceExhausted {
+        details: String,
+    },
     Conflict {
         details: String,
     },
@@ -1242,7 +1248,7 @@ pub struct SerializableToolStructuredResult {
 #[desert(evolution())]
 pub enum SerializableInvocationOutput {
     Agent(SchemaValue),
-    Tool(Result<SerializableToolInvocationResult, SerializableToolRpcError>),
+    Tool(SerializableToolInvocationResult),
 }
 
 #[derive(

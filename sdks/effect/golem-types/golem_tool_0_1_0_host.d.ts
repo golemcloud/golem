@@ -84,19 +84,19 @@ declare module 'golem:tool/host@0.1.0' {
     constructor(toolName: string);
     /**
      * Creates a tool RPC resource without trapping on invalid caller input.
-     * @throws ToolRpcError
+     * @throws RpcError
      */
     static create(toolName: string): ToolRpc;
     /**
      * Returns after independent top-level work is durably accepted. Dropping
      * the handle detaches observation without cancelling the work.
-     * @throws ToolRpcError
+     * @throws RpcError
      */
     trigger(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined): Promise<Invocation>;
     /**
      * Durably accepts structured work for execution no earlier than the
      * deadline. The invocation handle can cancel the work before it starts.
-     * @throws ToolRpcError
+     * @throws RpcError
      */
     schedule(scheduledTime: Datetime, commandPath: string[], input: TypedSchemaValue): Promise<Invocation>;
     /**
@@ -104,7 +104,7 @@ declare module 'golem:tool/host@0.1.0' {
      * stderr must drive this wait and every already-created reader
      * concurrently. Callers that manually created an open stdin must likewise
      * drive its writer concurrently; see `create-stdin`.
-     * @throws ToolRpcError
+     * @throws RpcError
      */
     invokeAndAwait(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined, stdout: ToolOutput | undefined, stderr: ToolOutput | undefined): Promise<InvocationResult>;
   }
@@ -116,7 +116,7 @@ declare module 'golem:tool/host@0.1.0' {
   export type StreamWriteError = golemTool010Streams.StreamWriteError;
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
   export type ComponentId = golemCore200Types.ComponentId;
-  export type ToolRpcError = golemCore200Types.ToolRpcError;
+  export type RpcError = golemCore200Types.RpcError;
   export type Invocation = golemAgent200Host.Invocation;
   export type Datetime = wasiClocks030SystemClock.Instant;
   /**

@@ -19,6 +19,9 @@ test "pending trigger and schedule retain a dropped client through success error
         if mode == 12 {
           prepare_accepted_id()
         }
+        if mode == 13 {
+          accepted_id_buffer(@gen.mbt_ffi_cabi_realloc(0, 0, 2, 128), 128)
+        }
         let (entered, signal) = @async-core.Future::new()
         @async-core.with_task_group(group => {
           let call = group.spawn(() => {
@@ -60,7 +63,7 @@ test "pending trigger and schedule retain a dropped client through success error
                 assert_eq(mode, 12)
                 handle.drop()
               }
-              Err(Rpc(Cancelled)) => assert_eq(mode, 13)
+              Err(Rpc(Cancelled(_))) => assert_eq(mode, 13)
               _ => fail("unexpected acceptance result")
             }
           }
@@ -144,6 +147,11 @@ test "accepted tool trigger and schedule preserve host IDs and independent obser
     assert_true(scheduled.cancel())
     assert_false(scheduled.cancel())
     assert_eq(scheduled.status(), @rpc.InvocationStatus::Cancelled)
+    accepted_id_buffer(@gen.mbt_ffi_cabi_realloc(0, 0, 2, 128), 128)
+    assert_true(
+      scheduled.await_result()
+      is Err(Rpc(Cancelled("invocation was cancelled"))),
+    )
     scheduled.drop()
   })
   assert_eq(tool_client_host_count(11), 2)
@@ -158,12 +166,8 @@ test "shared tool outcomes retain declared errors and release wrong agent payloa
     graph: { type_nodes: [], defs: [], root: 0, },
     value: @schema.into_wire("declared payload"),
   }
-  let decoded : Result[Unit, ToolError[String]] = decode_invocation_output(
-    @types.Tool(
-      Err(
-        @types.RemoteToolError(@types.CustomError({ name: "broken", payload, })),
-      ),
-    ),
+  let decoded : ToolError[String] = map_wire_rpc_error(
+    @types.RemoteToolError(@types.CustomError({ name: "broken", payload, })),
     fn(name, payload) {
       if name != "broken" {
         return Some(Err("wrong declared error name"))
@@ -176,9 +180,8 @@ test "shared tool outcomes retain declared errors and release wrong agent payloa
         ),
       )
     },
-    decode_wire_result_empty,
   )
-  assert_true(decoded is Err(Tool("declared payload")))
+  assert_true(decoded is Tool("declared payload"))
   reset_tool_client_resource_drop_counts()
   let wrong : Result[Unit, ToolError[NoToolError]] = decode_invocation_output(
     @types.Agent(
@@ -187,7 +190,6 @@ test "shared tool outcomes retain declared errors and release wrong agent payloa
         root: 0,
       }),
     ),
-    fn(_, _) { None },
     decode_wire_result_empty,
   )
   assert_true(wrong is Err(Rpc(Protocol(_))))
@@ -220,5 +222,92 @@ test "model accepted error adapters release rejected and unknown permission card
       @schema.WireReader::new(payload.value).abort()
     }
     assert_eq(tool_client_host_count(2), 1)
+  }
+}
+
+///|
+test "accepted outer tool errors dispatch through trigger schedule reconstruction and map" {
+  for route in 0..<3 {
+    for declared in [false, true] {
+      reset_tool_client_resource_drop_counts()
+      set_tool_client_host_mode(11)
+      defer set_tool_client_host_mode(0)
+      run_tool_client_stream_async(() => {
+        let client = ToolClient::new("sample")
+        defer client.drop()
+        let decode_error = fn(
+          name : String,
+          payload : @types.TypedSchemaValue,
+        ) -> Result[String, String]? {
+          if !declared {
+            return None
+          }
+          let valid = name == "broken" &&
+            payload.value.value_nodes[0]
+            is @types.SecretValue(@types.Secret(42))
+          @schema.WireReader::new(payload.value).abort()
+          Some(
+            if valid {
+              Ok("declared secret error")
+            } else {
+              Err("wrong custom error payload")
+            },
+          )
+        }
+        prepare_accepted_id()
+        let handle = if route == 1 {
+          client
+          .schedule_wire(
+            { seconds: 123L, nanoseconds: 0U, },
+            [],
+            empty_tool_input(),
+            decode_error,
+            decode_wire_result_empty,
+          )
+          .unwrap()
+        } else {
+          client
+          .trigger_wire(
+            [],
+            empty_tool_input(),
+            None,
+            decode_error,
+            decode_wire_result_empty,
+          )
+          .unwrap()
+        }
+        let handle = if route == 2 {
+          let id = handle.id()
+          handle.drop()
+          prepare_accepted_id()
+          get_invocation(id, decode_error, decode_wire_result_empty)
+        } else {
+          handle
+        }
+        let handle = handle.map(result => result.map(_ => 42))
+        defer handle.drop()
+        tool_client_reply_secret()
+        set_tool_client_host_mode(15)
+        accepted_id_buffer(@gen.mbt_ffi_cabi_realloc(0, 0, 2, 128), 128)
+        match handle.await_result() {
+          Err(Tool(message)) => {
+            assert_true(declared)
+            assert_eq(message, "declared secret error")
+          }
+          Err(UnknownToolError(name, payload)) => {
+            assert_false(declared)
+            assert_eq(name, "broken")
+            assert_true(
+              payload.value.value_nodes[0]
+              is @types.SecretValue(@types.Secret(42)),
+            )
+            assert_eq(tool_client_host_count(0), 0)
+            @schema.WireReader::new(payload.value).abort()
+          }
+          _ => fail("outer RPC failure did not use the tool error decoder")
+        }
+        assert_eq(tool_client_host_count(0), 1)
+      })
+    }
   }
 }

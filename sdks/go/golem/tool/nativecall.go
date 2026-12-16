@@ -46,7 +46,7 @@ func nativeCallExecution(run func() toolOutcome, cancel func(), stdout, stderr *
 	}()
 	return toolCall{
 		stdout: stdout, stderr: stderr,
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			<-done
 			mu.Lock()
 			defer mu.Unlock()

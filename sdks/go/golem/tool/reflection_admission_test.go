@@ -31,15 +31,18 @@ func TestReflectedAndDynamicToolAdmissionAndReconstruction(t *testing.T) {
 		id := types.InvocationId{Owner: owner}
 		admissions, reconstructions := 0, 0
 		var scheduled *time.Time
-		output := witTypes.Ok[witTypes.Option[types.TypedSchemaValue], types.ToolRpcError](witTypes.Some(witOf(golem.EncodeTypedValue("/result"))))
+		output := witTypes.Ok[witTypes.Option[types.TypedSchemaValue], types.RpcError](witTypes.Some(witOf(golem.EncodeTypedValue("/result"))))
 		ops := link.InvocationOps{
 			ID: id,
-			Status: func() witTypes.Result[host.InvocationStatus, host.RpcError] {
-				return witTypes.Ok[host.InvocationStatus, host.RpcError](host.InvocationStatusCompleted)
+			Status: func() witTypes.Result[host.InvocationStatus, types.RpcError] {
+				return witTypes.Ok[host.InvocationStatus, types.RpcError](host.InvocationStatusCompleted)
 			},
-			Cancel: func() witTypes.Result[bool, host.RpcError] { return witTypes.Ok[bool, host.RpcError](false) },
-			Await: func() witTypes.Result[types.InvocationOutput, host.RpcError] {
-				return witTypes.Ok[types.InvocationOutput, host.RpcError](types.MakeInvocationOutputTool(output))
+			Cancel: func() witTypes.Result[bool, types.RpcError] { return witTypes.Ok[bool, types.RpcError](false) },
+			Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
+				if output.IsErr() {
+					return witTypes.Err[types.InvocationOutput](output.Err())
+				}
+				return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputTool(output.Ok()))
 			},
 		}
 		link.AdmitToolCall = func(name string, gotPath []string, _ types.TypedSchemaValue, stdin io.Reader, at *time.Time) (link.InvocationOps, error) {
@@ -95,7 +98,7 @@ func TestReflectedAndDynamicToolAdmissionAndReconstruction(t *testing.T) {
 		if admissions != 4 || reconstructions != 2 {
 			t.Fatalf("admissions %d, reconstructions %d", admissions, reconstructions)
 		}
-		output = witTypes.Err[witTypes.Option[types.TypedSchemaValue]](types.MakeToolRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{Name: "not-found", Payload: witOf(golem.EncodeTypedValue("missing"))})))
+		output = witTypes.Err[witTypes.Option[types.TypedSchemaValue]](types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{Name: "not-found", Payload: witOf(golem.EncodeTypedValue("missing"))})))
 		for _, await := range []func() error{
 			func() error { _, err := rebuilt.AwaitResult(); return err },
 			func() error { _, err := dh.AwaitResult(); return err },
@@ -108,7 +111,7 @@ func TestReflectedAndDynamicToolAdmissionAndReconstruction(t *testing.T) {
 				t.Fatalf("error payload %q, %v", payload, err)
 			}
 		}
-		output = witTypes.Ok[witTypes.Option[types.TypedSchemaValue], types.ToolRpcError](witTypes.Some(witOf(golem.EncodeTypedValue(int32(7)))))
+		output = witTypes.Ok[witTypes.Option[types.TypedSchemaValue], types.RpcError](witTypes.Some(witOf(golem.EncodeTypedValue(int32(7)))))
 		var ce *tool.CallError
 		if _, err := rebuilt.AwaitResult(); !errors.As(err, &ce) || ce.Kind != tool.CallInvalidResult {
 			t.Fatalf("invalid result %v", err)

@@ -48,6 +48,7 @@ pub enum RpcCallOutcome {
     NotFound { details: String },
     ProtocolError { details: String },
     RemoteInternalError { details: String },
+    ResourceExhausted { details: String },
     Conflict { details: String },
     Cancelled { details: String },
     CannotCancelRunning { details: String },
@@ -55,11 +56,26 @@ pub enum RpcCallOutcome {
 
 #[derive(Debug, Clone, PartialEq, FromSchema)]
 pub enum HandleAnswer {
-    Status { status: String },
-    Value { value: u64 },
+    Status {
+        status: String,
+    },
+    Value {
+        value: u64,
+    },
     Unit,
-    Cancel { withdrawn: bool },
-    Error { error: RpcCallOutcome },
+    Cancel {
+        withdrawn: bool,
+    },
+    Error {
+        error: RpcCallOutcome,
+    },
+    RemoteToolError {
+        details: String,
+    },
+    ToolPayload {
+        error: Option<String>,
+        secret_id: Vec<u8>,
+    },
 }
 
 impl HandleAnswer {
@@ -388,6 +404,7 @@ fn started_invocation_ids(oplog: &[PublicOplogEntryWithIndex], method: &str) -> 
 struct ToolHandleTerminal {
     target: Mutex<Option<OwnedInvocationId>>,
     terminal: golem_common::model::oplog::PublicExternalToolResult,
+    await_calls: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -410,6 +427,8 @@ impl RpcDecorator for ToolHandleTerminal {
         if operation == InvocationHandleOperation::Await
             && self.target.lock().unwrap().as_ref() == Some(id)
         {
+            self.await_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let Some(invocation_handle_success::Result::Output(output)) = &mut result.result else {
                 panic!("the real handle must authorize and return its result: {result:?}");
             };
@@ -422,7 +441,7 @@ impl RpcDecorator for ToolHandleTerminal {
 }
 
 #[test]
-#[timeout("3m")]
+#[timeout("5m")]
 async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -450,6 +469,7 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
             let authority = Arc::new(ScopeCardAuthority::default());
             let environments = Arc::new(TestEnvironmentStateService::default());
             let secret_environment = EnvironmentId::new();
+            let secret_id = uuid::Uuid::new_v4();
             environments.set_environment_owner(
                 secret_environment,
                 EnvironmentOwnerPattern::Environment {
@@ -465,7 +485,7 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
                 })])),
                 SchemaValue::Tuple {
                     elements: vec![SchemaValue::Secret(SecretValuePayload {
-                        secret_id: uuid::Uuid::new_v4(),
+                        secret_id,
                         environment_id: secret_environment.0.into(),
                         owner: SecretOwner::Environment,
                         config_key: Some(vec!["secretPath".into()]),
@@ -491,6 +511,7 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
             let decorator = Arc::new(ToolHandleTerminal {
                 target: Mutex::new(None),
                 terminal: terminal.clone(),
+                await_calls: std::sync::atomic::AtomicUsize::new(0),
             });
             let mut overrides =
                 scope_card_overrides(&authority).with_environment_state(&environments);
@@ -530,8 +551,15 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
                 )
                 .await?;
             *decorator.target.lock().unwrap() = Some(id.parse().map_err(anyhow::Error::msg)?);
-            let answer: HandleAnswer = f.call(&probe, "await_value", data_value!(id)).await?;
-            if allowed {
+            let answer: HandleAnswer = f
+                .call(&probe, "await_value", data_value!(id.clone()))
+                .await?;
+            if allowed && declared_error {
+                assert!(
+                    matches!(answer, HandleAnswer::RemoteToolError { .. }),
+                    "{answer:?}"
+                );
+            } else if allowed {
                 assert!(
                     matches!(
                         answer,
@@ -544,9 +572,23 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
             } else {
                 assert!(answer.is_denied(), "{answer:?}");
             }
+            let answer: HandleAnswer = f
+                .call(&probe, "await_tool_payload", data_value!(id.clone()))
+                .await?;
+            if allowed {
+                assert_eq!(
+                    answer,
+                    HandleAnswer::ToolPayload {
+                        error: declared_error.then(|| "missing-credential".into()),
+                        secret_id: secret_id.as_bytes().to_vec(),
+                    }
+                );
+            } else {
+                assert!(answer.is_denied(), "{answer:?}");
+            }
             let oplog = f.oplog(&owner).await?;
             let starts = starts_of(&oplog, HANDLE_AWAIT);
-            assert_eq!(starts.len(), 1);
+            assert_eq!(starts.len(), 2);
             let response = oplog
                 .iter()
                 .find_map(|entry| match &entry.entry {
@@ -559,13 +601,17 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
             let response = HostResponseGolemRpcInvocationAwait::from_value(response.value())?;
             if allowed {
                 let expected = match terminal {
-                    PublicExternalToolResult::Success(value) => Ok(value),
-                    PublicExternalToolResult::Failure(error) => Err(error),
+                    PublicExternalToolResult::Success(value) => {
+                        Ok(SerializableInvocationOutput::Tool(value))
+                    }
+                    PublicExternalToolResult::Failure(
+                        SerializableToolRpcError::RemoteToolError(error),
+                    ) => Err(SerializableRpcError::RemoteToolError { error }),
+                    PublicExternalToolResult::Failure(error) => {
+                        panic!("unexpected terminal: {error:?}")
+                    }
                 };
-                assert_eq!(
-                    response.result,
-                    Ok(SerializableInvocationOutput::Tool(expected))
-                );
+                assert_eq!(response.result, expected);
             } else {
                 assert!(
                     matches!(response.result, Err(SerializableRpcError::Denied { .. })),
@@ -575,6 +621,18 @@ async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
             assert!(oplog.iter().any(|entry| matches!(&entry.entry,
                 PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == starts[0]
             )), "the recorded result must reach the guest");
+            let mut overrides =
+                scope_card_overrides(&authority).with_environment_state(&environments);
+            overrides.wrap_rpc = Some(decorator.clone().wrap_rpc());
+            let f = f.restart(deps, &context, overrides).await?;
+            let _: Option<String> = f.call(&probe, "kept", data_value!()).await?;
+            assert_eq!(
+                decorator
+                    .await_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "completed replay must rebuild secret handles without querying the target again"
+            );
         }
     }
     Ok(())

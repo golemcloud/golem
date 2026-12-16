@@ -33,7 +33,7 @@ func TestNativeCallCancelSettlesWaitAndTerminalCacheIsImmutable(t *testing.T) {
 	call := guardCancel(nativeCall(func() toolOutcome {
 		close(entered)
 		<-settle
-		e := types.MakeToolRpcErrorCancelled()
+		e := types.MakeRpcErrorCancelled("cancelled")
 		return toolOutcome{err: &e}
 	}, func() { close(settle) }, nil, nil))
 	i := newInvocation(call, func(c toolCall) (int, error) {
@@ -90,7 +90,7 @@ func TestNativeCallPanicHasExactlyOneOwner(t *testing.T) {
 								t.Errorf("observed panic %v, want %v", got, failure)
 							}
 						}()
-						inv.Wait()
+						_, _ = inv.Wait()
 					}()
 				}
 				inv.Detach()

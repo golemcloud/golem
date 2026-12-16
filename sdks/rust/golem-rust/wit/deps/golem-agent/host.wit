@@ -1,9 +1,9 @@
 package golem:agent@2.0.0;
 
 interface host {
-    use golem:core/types@2.0.0.{agent-id, promise-id, schema-graph, schema-value-tree, permission-card, invocation-id, invocation-output};
+    use golem:core/types@2.0.0.{agent-id, promise-id, schema-graph, schema-value-tree, permission-card, invocation-id, invocation-output, rpc-error};
     use wasi:clocks/system-clock@0.3.0.{instant as datetime};
-    use common.{agent-error, agent-type, registered-agent-type, typed-agent-config-value};
+    use common.{agent-type, registered-agent-type, typed-agent-config-value};
 
     /// Gets all the registered agent types
     get-all-agent-types: func() -> list<registered-agent-type>;
@@ -28,27 +28,6 @@ interface host {
     }
 
     create-webhook: func(promise-id: promise-id) -> result<string, webhook-error>;
-
-    /// Possible failures of an RPC call
-    variant rpc-error {
-      /// Protocol level error
-      protocol-error(string),
-      /// Access denied
-      denied(string),
-      /// Target agent or function not found
-      not-found(string),
-      /// Internal error on the remote side
-      remote-internal-error(string),
-      /// The remote endpoint returned an agent-domain error
-      remote-agent-error(agent-error),
-      /// A keyed create found an agent that already has the key, or the agent at the ID
-      /// that a key derives has another key
-      conflict(string),
-      /// The awaited invocation was cancelled before it started
-      cancelled(string),
-      /// A cancellation found the invocation already running
-      cannot-cancel-running(string)
-    }
 
     /// Gets the ID of the keyed agent of the given type and constructor parameters, or
     /// `none` when no such agent exists. Never creates the agent.

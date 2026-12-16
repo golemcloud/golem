@@ -8,16 +8,14 @@ use environment_probe_tool_guest_client::{
 };
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{
-    AgentStream, Config, InputStream, InvocationContext, RpcError, Secret, ToolError,
-    ToolInvocation, ToolInvocationOutput, pump_tool_stdin, spawn_local, tool_protocol_error,
+    AgentStream, Config, InputStream, InvocationContext, Secret, ToolError, ToolInvocation,
+    ToolInvocationOutput, pump_tool_stdin, spawn_local, tool_protocol_error,
 };
 use golem_rust::durability::{Durability, DurableFunctionType};
-use golem_rust::golem_agentic::golem::tool::host::{
-    self as tool_host, ByteStreamFailure, ToolRpcError,
-};
+use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure};
 use golem_rust::quota::QuotaToken;
 use golem_rust::schema::wit::GuestPermissionCardHandle;
-use golem_rust::schema::wit::wire::ToolError as WireToolError;
+use golem_rust::schema::wit::wire::{RpcError, ToolError as WireToolError};
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, SchemaGraph,
     SchemaType, SchemaValue, TypedSchemaValue, WireSchema, agent_definition, agent_implementation,
@@ -928,6 +926,7 @@ pub trait ToolStreamingCaller {
         gate: golem_rust::PromiseId,
     ) -> bool;
     async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String;
+    async fn cancel_principal_after_checkpoint(&self) -> bool;
     async fn filesystem_policy_write_read(
         &self,
         path: String,
@@ -1331,9 +1330,9 @@ async fn try_invoke_filesystem_tool<T: FromSchema>(
         .map_err(|error| format!("convert filesystem tool '{name}' result: {error}"))
 }
 
-fn describe_filesystem_error(error: ToolRpcError) -> String {
+fn describe_filesystem_error(error: RpcError) -> String {
     match error {
-        ToolRpcError::RemoteToolError(WireToolError::CustomError(error))
+        RpcError::RemoteToolError(WireToolError::CustomError(error))
             if error.name == "path-policy-denied" =>
         {
             let value =
@@ -1359,7 +1358,7 @@ fn describe_filesystem_error(error: ToolRpcError) -> String {
                 payload.reason,
             )
         }
-        ToolRpcError::RemoteToolError(WireToolError::CustomError(error)) => {
+        RpcError::RemoteToolError(WireToolError::CustomError(error)) => {
             format!("custom-tool-error:{}", error.name)
         }
         other => format!("unexpected-tool-rpc-error:{other:?}"),
@@ -1437,7 +1436,7 @@ fn closed_raw_stdin() -> tool_host::ToolStdin {
 
 async fn raw_result(
     future: &NestedCall,
-) -> Result<std::rc::Rc<tool_host::InvocationResult>, std::rc::Rc<ToolRpcError>> {
+) -> Result<std::rc::Rc<tool_host::InvocationResult>, std::rc::Rc<RpcError>> {
     future.observe().await
 }
 
@@ -1790,9 +1789,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .await
         {
             Ok(invocation) => invocation,
-            Err(ToolRpcError::Denied(_)) => return Err("denied".into()),
-            Err(ToolRpcError::NotFound(_)) => return Err("not-found".into()),
-            Err(ToolRpcError::RemoteToolError(WireToolError::InvalidCommandPath(_))) => {
+            Err(RpcError::Denied(_)) => return Err("denied".into()),
+            Err(RpcError::NotFound(_)) => return Err("not-found".into()),
+            Err(RpcError::RemoteToolError(WireToolError::InvalidCommandPath(_))) => {
                 return Err("invalid-command-path".into());
             }
             Err(error) => panic!("unexpected trigger failure: {error:?}"),
@@ -1866,12 +1865,12 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .await
         {
             Ok(invocation) => invocation,
-            Err(ToolRpcError::Denied(_)) => return Err("denied".into()),
-            Err(ToolRpcError::NotFound(_)) => return Err("not-found".into()),
-            Err(ToolRpcError::RemoteToolError(WireToolError::InvalidCommandPath(_))) => {
+            Err(RpcError::Denied(_)) => return Err("denied".into()),
+            Err(RpcError::NotFound(_)) => return Err("not-found".into()),
+            Err(RpcError::RemoteToolError(WireToolError::InvalidCommandPath(_))) => {
                 return Err("invalid-command-path".into());
             }
-            Err(ToolRpcError::ProtocolError(_)) => return Err("protocol-error".into()),
+            Err(RpcError::ProtocolError(_)) => return Err("protocol-error".into()),
             Err(error) => panic!("unexpected schedule failure: {error:?}"),
         };
         let id = invocation.id();
@@ -2608,7 +2607,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let cancellation = cancelled.result().await;
         assert!(matches!(
             cancellation,
-            Err(ToolError::Rpc(RpcError::Cancelled))
+            Err(ToolError::Rpc(golem_rust::agentic::RpcError::Cancelled))
         ));
         let cancellation_result = format!("{cancellation:?}");
         // The SDK result resolves locally; the output terminal observes host cleanup.
@@ -3245,7 +3244,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 None,
             )
             .await;
-        assert!(matches!(rejected, Err(ToolRpcError::ProtocolError(_))));
+        assert!(matches!(rejected, Err(RpcError::ProtocolError(_))));
         assert!(matches!(
             rejected_stdout.next().await,
             Some(Err(ByteStreamFailure::Failed(_)))
@@ -3375,14 +3374,13 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .await;
         if value == "parent-trap" {
             let failure = result.expect_err("middleware must trap");
-            let tool_host::ToolRpcError::RemoteInternalError(_) = failure else {
+            let RpcError::RemoteInternalError(_) = failure else {
                 panic!("expected remote internal error, got {failure:?}");
             };
             "parent-trap-handled".to_string()
         } else if value.starts_with("cascade(") {
             let failure = result.expect_err("middleware forwards the child failure");
-            let ToolRpcError::RemoteToolError(WireToolError::InvalidResult(details)) = failure
-            else {
+            let RpcError::RemoteToolError(WireToolError::InvalidResult(details)) = failure else {
                 panic!("expected forwarded middleware error, got {failure:?}");
             };
             details
@@ -3872,12 +3870,41 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (result, ()) = (raw_result(&invocation), cancel).join().await;
         matches!(
             result.as_ref().map_err(|error| error.as_ref()),
-            Err(ToolRpcError::Cancelled)
+            Err(RpcError::Cancelled(_))
         )
     }
 
     async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String {
         cancel_run_then_receive(mode, websocket_url).await
+    }
+
+    async fn cancel_principal_after_checkpoint(&self) -> bool {
+        let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+        let (target, stdout) = tool_host::create_output();
+        let invocation = rpc.start_nested(
+            &["run".to_string()],
+            raw_input("principal"),
+            Some(closed_raw_stdin()),
+            Some(target),
+            None,
+        );
+        spawn_local(async move {
+            let _ = read_all(stdout).await;
+        });
+        invocation.started().await;
+        wait_at_promise_checkpoint("observer-before-cancel").await;
+        invocation.cancel();
+        let result = raw_result(&invocation).await;
+        let cancelled = matches!(
+            result.as_ref().map_err(|error| error.as_ref()),
+            Err(RpcError::Cancelled(_))
+        );
+        assert!(
+            cancelled || result.is_ok(),
+            "unexpected tool result: {result:?}"
+        );
+        wait_at_promise_checkpoint("observer-after-cancel").await;
+        cancelled
     }
 
     async fn filesystem_policy_write_read(
@@ -4139,7 +4166,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .await
                 .as_ref()
                 .map_err(|error| error.as_ref()),
-            Err(ToolRpcError::Cancelled)
+            Err(RpcError::Cancelled(_))
         )
     }
 
@@ -4175,7 +4202,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert!(
             matches!(
                 result.as_ref().map_err(|error| error.as_ref()),
-                Err(ToolRpcError::Cancelled)
+                Err(RpcError::Cancelled(_))
             ),
             "explicit native cancellation must select cancelled"
         );
@@ -4359,7 +4386,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .await
                 .as_ref()
                 .map_err(|error| error.as_ref()),
-            Err(ToolRpcError::ResourceExhausted(_))
+            Err(RpcError::ResourceExhausted(_))
         ));
         for output in [&mut stdout, &mut stderr] {
             assert!(matches!(
@@ -4663,7 +4690,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .await
                 .as_ref()
                 .map_err(|error| error.as_ref()),
-            Err(ToolRpcError::Cancelled)
+            Err(RpcError::Cancelled(_))
         ));
         wait_at_promise_checkpoint("unread-after-cancel").await;
         let mut output = Vec::new();
@@ -4886,7 +4913,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                     .await
                     .as_ref()
                     .map_err(|error| error.as_ref()),
-                Err(ToolRpcError::Cancelled)
+                Err(RpcError::Cancelled(_))
             ),
             "explicit future cancellation must select cancelled"
         );
@@ -5726,7 +5753,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .await;
             assert!(matches!(
                 result.as_ref().map_err(|error| error.as_ref()),
-                Err(ToolRpcError::RemoteInternalError(_))
+                Err(RpcError::RemoteInternalError(_))
             ));
         });
     }
@@ -6010,7 +6037,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let mut stderr = invocation.stderr.expect("dual-pressure tool has stderr");
         assert!(matches!(
             result.await,
-            Err(ToolError::Rpc(RpcError::ResourceExhausted(_)))
+            Err(ToolError::Rpc(
+                golem_rust::agentic::RpcError::ResourceExhausted(_)
+            ))
         ));
         assert!(matches!(
             stdout.next().await,

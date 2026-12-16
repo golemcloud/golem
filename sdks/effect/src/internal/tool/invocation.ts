@@ -38,7 +38,7 @@ export const withUnsentToolInput = <A, E, R, E2, R2>(
 export const toolInvocation = <A, E, E2, R>(
   acquire: Effect.Effect<Host.Invocation, E>,
   decode: (
-    output: Core.Result<Core.TypedSchemaValue | undefined, Core.ToolRpcError>,
+    output: Core.Result<Core.TypedSchemaValue | undefined, Core.RpcError>,
   ) => Effect.Effect<A, E2, R>,
 ) =>
   Effect.acquireRelease(acquire, (raw) =>
@@ -49,25 +49,30 @@ export const toolInvocation = <A, E, E2, R>(
         {
           id: raw.id(),
           status: () => raw.status(),
-          await: (signal) => withSignal(signal, () => raw.await_()),
+          await: async (
+            signal,
+          ): Promise<Core.Result<Core.TypedSchemaValue | undefined, Core.RpcError>> => {
+            try {
+              const output = await withSignal(signal, () => raw.await_())
+              if (output.tag !== "tool")
+                throw { tag: "protocol-error", val: "expected a tool invocation output" }
+              return { tag: "ok", val: output.val }
+            } catch (cause) {
+              return { tag: "err", val: cause as Core.RpcError }
+            }
+          },
           cancel: () => raw.cancel(),
           drop: () => {},
         },
         (output) =>
-          output.tag === "tool"
-            ? discardRejectedPayload(
-                output.val.tag === "ok"
-                  ? output.val.val
-                  : output.val.val.tag === "remote-tool-error" &&
-                      output.val.val.val.tag === "custom-error"
-                    ? output.val.val.val.val.payload
-                    : undefined,
-                Effect.suspend(() => decode(output.val)),
-              )
-            : Effect.fail({
-                _tag: "RpcCallError" as const,
-                cause: { tag: "protocol-error" as const, val: "expected a tool invocation output" },
-              }),
+          discardRejectedPayload(
+            output.tag === "ok"
+              ? output.val
+              : output.val?.tag === "remote-tool-error" && output.val.val.tag === "custom-error"
+                ? output.val.val.val.payload
+                : undefined,
+            Effect.suspend(() => decode(output)),
+          ),
       ),
     ),
   )

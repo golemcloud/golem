@@ -360,7 +360,7 @@ final class ScalaToolStreamingCallerImpl(name: String) extends ScalaToolStreamin
               _ = if (detach) invocation.detach()
               _ = invocation.cancel()
               _ <- if (detach) invocation.result.failed.map(error => require(error.isInstanceOf[IllegalStateException] && error.getMessage == "tool result observer detached"))
-                else invocation.result.map(result => require(result == Left(ToolError.Rpc(RpcError.Cancelled)), s"unexpected cancel result: $result"))
+                else invocation.result.map(result => require(result == Left(ToolError.Rpc(RpcError.Cancelled("tool invocation cancelled"))), s"unexpected cancel result: $result"))
               _ <- cancelled.future
               _ <- output.cancel()
             } yield ()

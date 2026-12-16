@@ -36,17 +36,20 @@ use crate::bindings::golem::tool::host::{
 };
 use crate::golem_agentic::golem::tool::host as agentic_host_api;
 use crate::schema::validation::subtyping::is_equivalent_cross_graph;
-use crate::schema::wit::wire::{ToolError as WitToolError, ToolRpcError as WitRpcError};
+use crate::schema::wit::wire::{RpcError as WitRpcError, ToolError as WitToolError};
 use crate::schema::{FromSchema, FromSchemaError, IntoSchema};
 use crate::tool::RawCustomToolError;
 
 /// RPC-level failures reported while invoking a remote tool.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RpcError {
     Protocol(String),
     Denied(String),
     NotFound(String),
     RemoteInternal(String),
+    RemoteAgent(super::reflection::RemoteAgentError),
+    Conflict(String),
+    CannotCancelRunning(String),
     Cancelled,
     ResourceExhausted(String),
 }
@@ -58,6 +61,9 @@ impl Display for RpcError {
             RpcError::Denied(message) => write!(f, "denied: {message}"),
             RpcError::NotFound(message) => write!(f, "not found: {message}"),
             RpcError::RemoteInternal(message) => write!(f, "remote internal error: {message}"),
+            RpcError::RemoteAgent(error) => write!(f, "remote agent error: {error}"),
+            RpcError::Conflict(message) => write!(f, "conflict: {message}"),
+            RpcError::CannotCancelRunning(message) => write!(f, "cannot cancel running: {message}"),
             RpcError::Cancelled => write!(f, "cancelled"),
             RpcError::ResourceExhausted(message) => {
                 write!(f, "resource exhausted: {message}")
@@ -1188,7 +1194,14 @@ pub(crate) fn map_rpc_error<E>(
             ToolError::Rpc(RpcError::RemoteInternal(message))
         }
         WitRpcError::RemoteToolError(error) => map_remote_tool_error(error, decode_error),
-        WitRpcError::Cancelled => ToolError::Rpc(RpcError::Cancelled),
+        WitRpcError::RemoteAgentError(error) => ToolError::Rpc(RpcError::RemoteAgent(
+            super::reflection::remote_agent_error(error),
+        )),
+        WitRpcError::Conflict(message) => ToolError::Rpc(RpcError::Conflict(message)),
+        WitRpcError::CannotCancelRunning(message) => {
+            ToolError::Rpc(RpcError::CannotCancelRunning(message))
+        }
+        WitRpcError::Cancelled(_) => ToolError::Rpc(RpcError::Cancelled),
         WitRpcError::ResourceExhausted(message) => {
             ToolError::Rpc(RpcError::ResourceExhausted(message))
         }
@@ -1196,19 +1209,7 @@ pub(crate) fn map_rpc_error<E>(
 }
 
 fn map_infallible_rpc_error<E>(error: WitRpcError) -> ToolError<E> {
-    match error {
-        WitRpcError::ProtocolError(message) => ToolError::Rpc(RpcError::Protocol(message)),
-        WitRpcError::Denied(message) => ToolError::Rpc(RpcError::Denied(message)),
-        WitRpcError::NotFound(message) => ToolError::Rpc(RpcError::NotFound(message)),
-        WitRpcError::RemoteInternalError(message) => {
-            ToolError::Rpc(RpcError::RemoteInternal(message))
-        }
-        WitRpcError::RemoteToolError(error) => map_remote_tool_error(error, &|_, _| Ok(None)),
-        WitRpcError::Cancelled => ToolError::Rpc(RpcError::Cancelled),
-        WitRpcError::ResourceExhausted(message) => {
-            ToolError::Rpc(RpcError::ResourceExhausted(message))
-        }
-    }
+    map_rpc_error(error, &|_, _| Ok(None))
 }
 
 async fn join<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B>) -> (A, B) {
@@ -2012,8 +2013,8 @@ mod tests {
             name: "usage".to_string(),
             payload: crate::encode_typed_schema_value(&payload).unwrap(),
         }));
-        let error: host::ToolRpcError = error;
-        let error: agentic_host_api::ToolRpcError = error;
+        let error: host::RpcError = error;
+        let error: agentic_host_api::RpcError = error;
         let recorded = oplog::ExternalToolResultParameters { result: Err(error) };
         let error = recorded.result.unwrap_err();
         let decoded = map_rpc_error(error, &|name, value| {
@@ -2038,7 +2039,7 @@ mod tests {
     #[test]
     fn rpc_cancellation_and_resource_exhaustion_remain_distinct() {
         assert_eq!(
-            map_infallible_rpc_error::<Infallible>(WitRpcError::Cancelled),
+            map_infallible_rpc_error::<Infallible>(WitRpcError::Cancelled("cancelled".to_string())),
             ToolError::Rpc(RpcError::Cancelled)
         );
         assert_eq!(

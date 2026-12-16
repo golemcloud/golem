@@ -79,6 +79,12 @@ const (
 	CallProtocolError
 	// CallInternalError means the tool's component failed.
 	CallInternalError
+	// CallConflict means the invocation conflicts with existing work.
+	CallConflict
+	// CallCannotCancelRunning means the invocation is already running.
+	CallCannotCancelRunning
+	// CallRemoteAgentError means the remote returned an agent error; see Cause.
+	CallRemoteAgentError
 )
 
 func (k CallErrorKind) String() string {
@@ -105,6 +111,12 @@ func (k CallErrorKind) String() string {
 		return "protocol error"
 	case CallInternalError:
 		return "internal error"
+	case CallConflict:
+		return "conflict"
+	case CallCannotCancelRunning:
+		return "cannot cancel running"
+	case CallRemoteAgentError:
+		return "remote agent error"
 	}
 	return "failed"
 }
@@ -118,7 +130,9 @@ type CallError struct {
 	Message string
 	// ErrorName is the declared error case, for [CallDeclaredError].
 	ErrorName string
-	payload   golem.TypedValue
+	// Cause is the remote agent error, for [CallRemoteAgentError].
+	Cause   error
+	payload golem.TypedValue
 	// decoded holds the payload as each successful Match decoded it, by Go
 	// type. Decoding moves a permission card out of the payload, so every
 	// later Match for that type, and every copy of the error, reads it from
@@ -191,23 +205,32 @@ func (e *CallError) Error() string {
 	return msg
 }
 
+func (e *CallError) Unwrap() error { return e.Cause }
+
 // toolCallErrorFromWit classifies the host's tool RPC failure.
-func toolCallErrorFromWit(tool string, path []string, e types.ToolRpcError) *CallError {
+func toolCallErrorFromWit(tool string, path []string, e types.RpcError) *CallError {
 	out := &CallError{Tool: tool, CommandPath: slices.Clone(path)}
 	switch e.Tag() {
-	case types.ToolRpcErrorProtocolError:
+	case types.RpcErrorProtocolError:
 		out.Kind, out.Message = CallProtocolError, e.ProtocolError()
-	case types.ToolRpcErrorDenied:
+	case types.RpcErrorDenied:
 		out.Kind, out.Message = CallDenied, e.Denied()
-	case types.ToolRpcErrorNotFound:
+	case types.RpcErrorNotFound:
 		out.Kind, out.Message = CallUnknownTool, e.NotFound()
-	case types.ToolRpcErrorRemoteInternalError:
+	case types.RpcErrorRemoteInternalError:
 		out.Kind, out.Message = CallInternalError, e.RemoteInternalError()
-	case types.ToolRpcErrorCancelled:
-		out.Kind = CallCancelled
-	case types.ToolRpcErrorResourceExhausted:
+	case types.RpcErrorCancelled:
+		out.Kind, out.Message = CallCancelled, e.Cancelled()
+	case types.RpcErrorResourceExhausted:
 		out.Kind, out.Message = CallResourceExhausted, e.ResourceExhausted()
-	case types.ToolRpcErrorRemoteToolError:
+	case types.RpcErrorConflict:
+		out.Kind, out.Message = CallConflict, e.Conflict()
+	case types.RpcErrorCannotCancelRunning:
+		out.Kind, out.Message = CallCannotCancelRunning, e.CannotCancelRunning()
+	case types.RpcErrorRemoteAgentError:
+		out.Kind, out.Cause = CallRemoteAgentError, link.AgentError(e.RemoteAgentError())
+		out.Message = out.Cause.Error()
+	case types.RpcErrorRemoteToolError:
 		te := e.RemoteToolError()
 		out.wire = &te
 		switch te.Tag() {
@@ -239,14 +262,14 @@ func toolCallErrorFromWit(tool string, path []string, e types.ToolRpcError) *Cal
 type toolCall struct {
 	stdout *byteReader
 	stderr *byteReader
-	wait   func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError)
+	wait   func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError)
 	cancel func()
 	drop   func()
 }
 
 type toolOutcome struct {
 	result   witTypes.Option[types.TypedSchemaValue]
-	err      *types.ToolRpcError
+	err      *types.RpcError
 	relayErr error
 }
 
@@ -254,10 +277,16 @@ func (r toolOutcome) dispose() {
 	if r.result.IsSome() {
 		witschema.ReleaseTree(r.result.Some().Value)
 	}
-	if r.err != nil && r.err.Tag() == types.ToolRpcErrorRemoteToolError {
+	if r.err != nil && r.err.Tag() == types.RpcErrorRemoteToolError {
 		e := r.err.RemoteToolError()
 		if e.Tag() == types.ToolErrorCustomError {
 			witschema.ReleaseTree(e.CustomError().Payload.Value)
+		}
+	}
+	if r.err != nil && r.err.Tag() == types.RpcErrorRemoteAgentError {
+		e := r.err.RemoteAgentError()
+		if e.Tag() == types.AgentErrorCustomError {
+			witschema.ReleaseTree(e.CustomError().Value)
 		}
 	}
 }
@@ -283,7 +312,7 @@ func guardCancel(c toolCall) toolCall {
 			}
 		}
 	}
-	c.wait = func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+	c.wait = func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 		defer func() {
 			r := recover()
 			func() {
@@ -532,7 +561,7 @@ func newInvocation[O any](call toolCall, finish func(toolCall) (O, error)) *Invo
 			return zero, r.relayErr
 		}
 		c := call
-		c.wait = func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) { return r.result, r.err }
+		c.wait = func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) { return r.result, r.err }
 		return finish(c)
 	}
 	i.result.Dispose = func(r toolOutcome) { r.dispose() }

@@ -172,14 +172,26 @@ object Invocation {
     }
 
   private[golem] def fromHostDecoded[Out](raw: WasmRpcApi.RawInvocation)(
-    decode: WasmRpcApi.RawInvocationOutput => Future[Out]
+    decode: WasmRpcApi.RawInvocationOutput => Future[Out],
+    reject: Any => Future[Out] = error =>
+      Future.failed(AgentRpcException(AgentRpcError.fromRpcError(WasmRpcApi.decodeRpcError(error))))
   ): Invocation[Out] =
     apply(
       WasmRpcApi.invocationIdFromJs(raw.id()),
       new Backend[Out] {
         def status(): Future[InvocationStatus] =
           call(raw.status()).map(InvocationStatus.fromHost)(GolemExecutionContext.global)
-        def awaitRaw(): Future[Out]   = call(raw.await_()).flatMap(decode)(GolemExecutionContext.global)
+        def awaitRaw(): Future[Out] = {
+          implicit val ec = GolemExecutionContext.global
+          val awaited     =
+            try golem.FutureInterop.fromPromise(raw.await_())
+            catch { case NonFatal(error) => Future.failed(error) }
+          awaited.transformWith {
+            case scala.util.Success(output)                        => decode(output)
+            case scala.util.Failure(js.JavaScriptException(error)) => reject(error)
+            case scala.util.Failure(error)                         => Future.failed(error)
+          }
+        }
         def cancel(): Future[Boolean] = call(raw.cancel())
       }
     )

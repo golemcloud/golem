@@ -5,7 +5,10 @@ pub(all) enum RpcError {
   Denied(String)
   NotFound(String)
   RemoteInternal(String)
-  Cancelled
+  RemoteAgent(@types.AgentError)
+  Conflict(String)
+  Cancelled(String)
+  CannotCancelRunning(String)
   ResourceExhausted(String)
 }
 
@@ -75,9 +78,7 @@ priv struct ToolInvocationObserver[E] {
   cancel_operation : Ref[() -> Unit]
   decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?
   changed : @async-core.CondVar
-  cached_result : Ref[
-    Result[@toolCommon.InvocationResult, @types.ToolRpcError]?,
-  ]
+  cached_result : Ref[Result[@toolCommon.InvocationResult, @types.RpcError]?]
   delivered_result : Ref[Result[@toolCommon.InvocationResult, ToolError[E]]?]
   detached : Ref[Bool]
   observing : Ref[Bool]
@@ -146,6 +147,9 @@ fn[E] ToolInvocationObserver::dispose(self : ToolInvocationObserver[E]) -> Unit 
         }
         Some(Err(@types.RemoteToolError(@types.CustomError(error)))) =>
           @model.drop_wit_capabilities(error.payload.value)
+        Some(
+          Err(@types.RemoteAgentError(@types.AgentError::CustomError(payload))),
+        ) => @model.drop_wit_capabilities(payload.value)
         _ => ()
       }
     }
@@ -473,7 +477,9 @@ pub async fn[E] ToolClient::start(
       }
       observer.observing.val = false
       if observer.cached_result.val is None {
-        observer.cached_result.val = Some(Err(@types.Cancelled))
+        observer.cached_result.val = Some(
+          Err(@types.Cancelled("tool invocation was cancelled")),
+        )
       }
       observer.changed.broadcast()
       if observer.detached.val {
@@ -892,22 +898,29 @@ fn[E : @schema.FromSchema] decode_custom_tool_error(
 
 ///|
 fn[E] map_rpc_error(
-  error : @types.ToolRpcError,
+  error : @types.RpcError,
   decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
 ) -> ToolError[E] {
   match error {
-    @types.ToolRpcError::ProtocolError(message) =>
+    @types.RpcError::ProtocolError(message) =>
       ToolError::Rpc(RpcError::Protocol(message))
-    @types.ToolRpcError::Denied(message) =>
+    @types.RpcError::Denied(message) =>
       ToolError::Rpc(RpcError::Denied(message))
-    @types.ToolRpcError::NotFound(message) =>
+    @types.RpcError::NotFound(message) =>
       ToolError::Rpc(RpcError::NotFound(message))
-    @types.ToolRpcError::RemoteInternalError(message) =>
+    @types.RpcError::RemoteInternalError(message) =>
       ToolError::Rpc(RpcError::RemoteInternal(message))
-    @types.ToolRpcError::Cancelled => ToolError::Rpc(RpcError::Cancelled)
-    @types.ToolRpcError::ResourceExhausted(message) =>
+    @types.RpcError::RemoteAgentError(error) =>
+      ToolError::Rpc(RpcError::RemoteAgent(@model.sanitize_agent_error(error)))
+    @types.RpcError::Conflict(message) =>
+      ToolError::Rpc(RpcError::Conflict(message))
+    @types.RpcError::Cancelled(message) =>
+      ToolError::Rpc(RpcError::Cancelled(message))
+    @types.RpcError::CannotCancelRunning(message) =>
+      ToolError::Rpc(RpcError::CannotCancelRunning(message))
+    @types.RpcError::ResourceExhausted(message) =>
       ToolError::Rpc(RpcError::ResourceExhausted(message))
-    @types.ToolRpcError::RemoteToolError(error) =>
+    @types.RpcError::RemoteToolError(error) =>
       map_remote_tool_error(error, decode_error)
   }
 }

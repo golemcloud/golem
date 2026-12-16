@@ -956,7 +956,34 @@ declare module 'golem:core/types@2.0.0' {
     tag: 'custom-error'
     val: CustomToolError
   };
-  export type ToolRpcError =
+  /**
+   * Agent-level failures returned by an agent export.
+   */
+  export type AgentError =
+  {
+    tag: 'invalid-input'
+    val: string
+  } |
+  {
+    tag: 'invalid-method'
+    val: string
+  } |
+  {
+    tag: 'invalid-type'
+    val: string
+  } |
+  {
+    tag: 'invalid-agent-id'
+    val: string
+  } |
+  {
+    tag: 'custom-error'
+    val: TypedSchemaValue
+  };
+  /**
+   * Failures of an agent or tool RPC operation, including its remote outcome.
+   */
+  export type RpcError =
   {
     tag: 'protocol-error'
     val: string
@@ -974,12 +1001,30 @@ declare module 'golem:core/types@2.0.0' {
     val: string
   } |
   {
+    tag: 'remote-agent-error'
+    val: AgentError
+  } |
+  {
     tag: 'remote-tool-error'
     val: ToolError
   } |
-  /** The operation's explicit cancellation won terminal arbitration. */
+  /** A keyed create found an agent that already has the key. */
+  {
+    tag: 'conflict'
+    val: string
+  } |
+  /**
+   * The invocation was withdrawn before starting, or explicit nested-call
+   * cancellation won terminal arbitration.
+   */
   {
     tag: 'cancelled'
+    val: string
+  } |
+  /** Cancellation found an accepted invocation already running. */
+  {
+    tag: 'cannot-cancel-running'
+    val: string
   } |
   /**
    * A filesystem-capable input or output attachment exceeded the
@@ -990,8 +1035,8 @@ declare module 'golem:core/types@2.0.0' {
     val: string
   };
   /**
-   * The structured terminal of an accepted invocation. Tool results retain
-   * their schema and declared failure payload, independently of attachments.
+   * The successful structured output of an accepted invocation, independent
+   * of its attachments. Failures are returned through rpc-error.
    */
   export type InvocationOutput =
   {
@@ -1000,7 +1045,7 @@ declare module 'golem:core/types@2.0.0' {
   } |
   {
     tag: 'tool'
-    val: Result<TypedSchemaValue | undefined, ToolRpcError>
+    val: TypedSchemaValue | undefined
   };
   export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };
 }

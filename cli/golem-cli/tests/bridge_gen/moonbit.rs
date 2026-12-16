@@ -661,9 +661,9 @@ fn guest_tool_mode_generates_schema_complete_buildable_consumer_module() {
     assert!(!source.contains("@runtime"));
     for expected in [
         "pub(all) struct NewClient",
-        "pub fn NewClient::new_2(",
-        "pub fn NewClient::drop_2(",
-        "pub fn NewClient::new_3(",
+        "pub async fn NewClient::new_2(",
+        "pub async fn NewClient::drop_2(",
+        "pub async fn NewClient::new_3(",
         "pub async fn NewClient::client(",
         "@tool.TypedToolInvocation[String, NewError]",
         "@tool.TypedToolInvocation[Unit, @tool.NoToolError]",

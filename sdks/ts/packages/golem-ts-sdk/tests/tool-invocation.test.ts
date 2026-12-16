@@ -21,6 +21,34 @@ const text = (value: string) =>
 const uuid = { highBits: 1n, lowBits: 2n };
 
 describe('tool invocation handles and native calls', () => {
+  it.each([
+    'protocol-error',
+    'denied',
+    'not-found',
+    'remote-internal-error',
+    'conflict',
+    'cancelled',
+    'cannot-cancel-running',
+    'resource-exhausted',
+  ] as const)('dispatches the outer %s terminal through the tool client', async (tag) => {
+    const error = { tag, val: 'terminal details' };
+    const raw = {
+      id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
+      await_: async () => {
+        throw error;
+      },
+      [Symbol.dispose]: vi.fn(),
+    };
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return { trigger: async () => raw } as never;
+    });
+    const method = client(toolDefinition('probe').body((body) => body.returns(z.void()))).probe;
+    const handle = await method.trigger({});
+    await expect(handle.awaitResult()).rejects.toMatchObject({ cause: { tag: 'rpc', error } });
+    handle[Symbol.dispose]();
+    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
+  });
+
   it.each(
     ['accepted', 'reconstructed'].flatMap((mode) =>
       ['wrongGraph', 'unit', 'malformedError', 'json'].flatMap((failure) =>
@@ -63,20 +91,18 @@ describe('tool invocation handles and native calls', () => {
     if (failure === 'wrongGraph' || failure === 'malformedError') payload.graph = text('').graph;
     const terminal: InvocationOutput = {
       tag: 'tool',
-      val:
-        failure === 'malformedError'
-          ? {
-              tag: 'err',
-              val: {
-                tag: 'remote-tool-error',
-                val: { tag: 'custom-error', val: { name: 'failed', payload } },
-              },
-            }
-          : { tag: 'ok', val: payload },
+      val: payload,
     };
     const invocation = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      await_: async () => terminal,
+      await_: async () => {
+        if (failure === 'malformedError')
+          throw {
+            tag: 'remote-tool-error',
+            val: { tag: 'custom-error', val: { name: 'failed', payload } },
+          };
+        return terminal;
+      },
       [Symbol.dispose]: vi.fn(),
     };
     vi.mocked(ToolRpc.create).mockReturnValue({ trigger: async () => invocation } as never);
@@ -181,7 +207,7 @@ describe('tool invocation handles and native calls', () => {
       await_: vi.fn(
         async (): Promise<InvocationOutput> => ({
           tag: 'tool',
-          val: { tag: 'ok', val: text('done') },
+          val: text('done'),
         }),
       ),
       cancel: vi.fn(async () => false),
@@ -213,16 +239,12 @@ describe('tool invocation handles and native calls', () => {
   it('decodes the command-specific declared error from an accepted terminal', async () => {
     const raw = {
       id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
-      await_: async (): Promise<InvocationOutput> => ({
-        tag: 'tool',
-        val: {
-          tag: 'err',
-          val: {
-            tag: 'remote-tool-error',
-            val: { tag: 'custom-error', val: { name: 'failed', payload: text('declared') } },
-          },
-        },
-      }),
+      await_: async (): Promise<InvocationOutput> => {
+        throw {
+          tag: 'remote-tool-error',
+          val: { tag: 'custom-error', val: { name: 'failed', payload: text('declared') } },
+        };
+      },
     };
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return { trigger: async () => raw } as never;

@@ -1,14 +1,16 @@
 ///|
 test "collect preserves every result and output outcome" {
   let result : Result[InvocationResult, ToolError[NoToolError]] = Err(
-    ToolError::Rpc(RpcError::Cancelled),
+    ToolError::Rpc(RpcError::Cancelled("withdrawn")),
   )
   let collected = select_collected_terminals(
     result,
     Err(ToolStreamError::Failed("stdout failed")),
     Ok(Some(b"stderr")),
   )
-  assert_true(collected.result is Err(ToolError::Rpc(RpcError::Cancelled)))
+  assert_true(
+    collected.result is Err(ToolError::Rpc(RpcError::Cancelled("withdrawn"))),
+  )
   assert_true(collected.stdout is Err(ToolStreamError::Failed("stdout failed")))
   assert_eq(collected.stderr, Ok(Some(b"stderr")))
 }
@@ -19,7 +21,7 @@ fn assert_remote_tool_error(
   expected : RemoteToolError,
 ) -> Unit raise {
   let result : ToolError[NoToolError] = map_rpc_error(
-    @types.ToolRpcError::RemoteToolError(wire),
+    @types.RpcError::RemoteToolError(wire),
     fn(_, _) { None },
   )
   match result {

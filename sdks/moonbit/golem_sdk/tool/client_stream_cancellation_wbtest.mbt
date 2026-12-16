@@ -254,7 +254,7 @@ test "explicit invocation cancellation is distinct from observer and output drop
     assert_eq(tool_client_resource_drop_count(4), 0)
     assert_eq(tool_client_resource_drop_count(6), 0)
     match invocation.get() {
-      Err(ToolError::Rpc(RpcError::Cancelled)) => ()
+      Err(ToolError::Rpc(RpcError::Cancelled(_))) => ()
       _ => fail("explicit cancellation did not select cancelled result")
     }
     assert_eq(tool_client_resource_drop_count(5), 1)

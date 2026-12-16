@@ -48,7 +48,7 @@ type Invocation[Out any] struct {
 	ops        link.InvocationOps
 	decode     func(witTypes.Option[types.SchemaValueTree]) (Out, error)
 	decodeTool func(witTypes.Option[types.TypedSchemaValue]) (Out, error)
-	toolError  func(types.ToolRpcError) error
+	toolError  func(types.RpcError) error
 }
 
 // invocationish recognises an Invocation of any result type, which the codec
@@ -72,7 +72,7 @@ func newInvocation[Out any](ops link.InvocationOps, method string, decode func(t
 
 // NewToolInvocation binds the SDK tool decoder to an accepted invocation.
 // SDK tool clients use this constructor for both admission and reconstruction.
-func NewToolInvocation[Out any](ops link.InvocationOps, command string, decode func(witTypes.Option[types.TypedSchemaValue]) (Out, error), toolError func(types.ToolRpcError) error) *Invocation[Out] {
+func NewToolInvocation[Out any](ops link.InvocationOps, command string, decode func(witTypes.Option[types.TypedSchemaValue]) (Out, error), toolError func(types.RpcError) error) *Invocation[Out] {
 	return &Invocation[Out]{id: invocationIDFromWit(ops.ID), method: command, ops: ops, decodeTool: decode, toolError: toolError}
 }
 
@@ -87,11 +87,11 @@ func (i *Invocation[Out]) ID() InvocationID { return i.id }
 
 // Status reads the current lifecycle state of the invocation. It fails with a
 // [RemoteCallError] of kind [RemoteNotFound] when the invocation or its agent
-// no longer exists.
+// no longer exists. A tool handle returns the tool package's CallError instead.
 func (i *Invocation[Out]) Status() (InvocationStatus, error) {
 	res := i.ops.Status()
 	if res.IsErr() {
-		return 0, rpcErrorToGo(i.target(), i.method, res.Err())
+		return 0, i.rpcError(res.Err())
 	}
 	return invocationStatusFromWit(res.Ok()), nil
 }
@@ -103,13 +103,16 @@ func (i *Invocation[Out]) Status() (InvocationStatus, error) {
 // [RemoteCancelled]. Every call asks the host again, so several goroutines may
 // await the same handle.
 //
+// A tool handle decodes the shared RPC error as the tool package's CallError,
+// including its declared error payload.
+//
 // A goroutine that stops waiting only detaches: Go cannot withdraw one awaited
 // call, and the invocation keeps running in either case.
 func (i *Invocation[Out]) AwaitResult() (Out, error) {
 	res := i.ops.Await()
 	if res.IsErr() {
 		var zero Out
-		return zero, rpcErrorToGo(i.target(), i.method, res.Err())
+		return zero, i.rpcError(res.Err())
 	}
 	output := res.Ok()
 	if i.decodeTool != nil {
@@ -120,23 +123,12 @@ func (i *Invocation[Out]) AwaitResult() (Out, error) {
 			var zero Out
 			return zero, &RemoteCallError{Target: i.target(), Method: i.method, Kind: RemoteProtocolError, Message: "expected a tool invocation output, got agent"}
 		}
-		result := output.Tool()
-		if result.IsErr() {
-			var zero Out
-			return zero, i.toolError(result.Err())
-		}
-		return i.decodeTool(result.Ok())
+		return i.decodeTool(output.Tool())
 	}
 	if output.Tag() != types.InvocationOutputAgent {
 		result := output.Tool()
-		if result.IsOk() && result.Ok().IsSome() {
-			witschema.ReleaseTree(result.Ok().Some().Value)
-		}
-		if result.IsErr() && result.Err().Tag() == types.ToolRpcErrorRemoteToolError {
-			e := result.Err().RemoteToolError()
-			if e.Tag() == types.ToolErrorCustomError {
-				witschema.ReleaseTree(e.CustomError().Payload.Value)
-			}
+		if result.IsSome() {
+			witschema.ReleaseTree(result.Some().Value)
 		}
 		var zero Out
 		return zero, &RemoteCallError{
@@ -151,13 +143,20 @@ func (i *Invocation[Out]) AwaitResult() (Out, error) {
 // It returns false when the invocation already finished or was already
 // cancelled, and fails with a [RemoteCallError] of kind
 // [RemoteCannotCancelRunning] when it is running: a running invocation cannot
-// be cancelled.
+// be cancelled. A tool handle returns the tool package's CallError instead.
 func (i *Invocation[Out]) Cancel() (bool, error) {
 	res := i.ops.Cancel()
 	if res.IsErr() {
-		return false, rpcErrorToGo(i.target(), i.method, res.Err())
+		return false, i.rpcError(res.Err())
 	}
 	return res.Ok(), nil
+}
+
+func (i *Invocation[Out]) rpcError(e types.RpcError) error {
+	if i.toolError != nil {
+		return i.toolError(e)
+	}
+	return rpcErrorToGo(i.target(), i.method, e)
 }
 
 // target names the invocation's agent in errors.

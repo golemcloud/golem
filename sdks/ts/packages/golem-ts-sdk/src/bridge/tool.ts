@@ -14,7 +14,7 @@ import type { InvocationId } from '../invocationId';
 import { Invocation } from './agent';
 export { InvocationId } from '../invocationId';
 export type ToolError = import('golem:core/types@2.0.0').ToolError;
-export type ToolRpcError = import('golem:core/types@2.0.0').ToolRpcError;
+export type RpcError = import('golem:core/types@2.0.0').RpcError;
 import {
   preflightWitTypedSchemaValue,
   typedSchemaValueFromWit,
@@ -191,9 +191,7 @@ export function createToolClientTransport(
       const settledResult = ownToolResult(
         settleToolResult(result).then((outcome) => {
           const error =
-            outcome.status === 'rejected'
-              ? (outcome.reason as ToolRpcError | undefined)
-              : undefined;
+            outcome.status === 'rejected' ? (outcome.reason as RpcError | undefined) : undefined;
           const value =
             outcome.status === 'fulfilled'
               ? outcome.value.result
@@ -222,7 +220,7 @@ export function createToolClientTransport(
         stderr: stderrEndpoints?.[1],
         settledResult,
         cancel: () => {
-          if (!disposed) controller.abort({ tag: 'cancelled' });
+          if (!disposed) controller.abort({ tag: 'cancelled', val: 'tool invocation cancelled' });
         },
       };
     },
@@ -371,12 +369,12 @@ export function createToolClientRuntime(
       function start(wireInput: Parameters<ToolClientTransport['start']>[1]) {
         if (cancelled) {
           void withWireValueOwnership(wireInput, () => {
-            throw { tag: 'cancelled' };
+            throw { tag: 'cancelled', val: 'tool invocation cancelled' };
           }).catch(() => {});
           return {
             settledResult: Promise.resolve({
               status: 'rejected' as const,
-              reason: { tag: 'cancelled' },
+              reason: { tag: 'cancelled', val: 'tool invocation cancelled' },
             }),
             cancel() {},
           };
@@ -449,7 +447,7 @@ function requiresAsyncSchemaStreamEncoding(error: unknown): boolean {
 }
 
 export type ToolRuntimeError<Declared> =
-  | { readonly tag: 'rpc'; readonly error: ToolRpcError }
+  | { readonly tag: 'rpc'; readonly error: RpcError }
   | { readonly tag: 'tool'; readonly error: Declared };
 
 function implementationObject(value: unknown): value is Record<string, unknown> {
@@ -493,11 +491,12 @@ function isToolError(value: unknown): value is ToolError {
       return false;
   }
 }
-export function isRpcError(value: unknown): value is ToolRpcError {
+export function isRpcError(value: unknown): value is RpcError {
   if (!implementationObject(value) || typeof value.tag !== 'string') return false;
   switch (value.tag) {
     case 'cancelled':
-      return true;
+    case 'conflict':
+    case 'cannot-cancel-running':
     case 'protocol-error':
     case 'denied':
     case 'not-found':
@@ -506,12 +505,25 @@ export function isRpcError(value: unknown): value is ToolRpcError {
       return hasOwn(value, 'val') && typeof value.val === 'string';
     case 'remote-tool-error':
       return hasOwn(value, 'val') && isToolError(value.val);
+    case 'remote-agent-error':
+      if (!implementationObject(value.val) || !hasOwn(value.val, 'val')) return false;
+      switch (value.val.tag) {
+        case 'invalid-input':
+        case 'invalid-method':
+        case 'invalid-type':
+        case 'invalid-agent-id':
+          return typeof value.val.val === 'string';
+        case 'custom-error':
+          return isTypedSchemaValue(value.val.val);
+        default:
+          return false;
+      }
     default:
       return false;
   }
 }
 export function splitToolRpcError<Declared>(
-  error: ToolRpcError,
+  error: RpcError,
   decodeCustomError: (name: string, payload: TypedSchemaValue) => Declared,
 ): ToolRuntimeError<Declared> {
   if (error.tag !== 'remote-tool-error' || error.val.tag !== 'custom-error')

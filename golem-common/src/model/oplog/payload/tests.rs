@@ -17,24 +17,34 @@ use test_r::test;
 #[test]
 fn invocation_handle_terminals_roundtrip_without_losing_tool_schemas() {
     use super::types::{
-        SerializableCustomToolError, SerializableInvocationOutput, SerializableToolError,
-        SerializableToolInvocationResult, SerializableToolRpcError,
+        SerializableCustomToolError, SerializableInvocationOutput, SerializableRpcError,
+        SerializableToolError, SerializableToolInvocationResult,
     };
-    use crate::schema::{FromSchema, IntoTypedSchemaValue, SchemaValue};
+    use crate::schema::{
+        FromSchema, IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
+    };
 
     for result in [
-        SerializableInvocationOutput::Agent(SchemaValue::String("agent-value".into())),
-        SerializableInvocationOutput::Agent(SchemaValue::Tuple { elements: vec![] }),
-        SerializableInvocationOutput::Tool(Ok(SerializableToolInvocationResult { result: None })),
-        SerializableInvocationOutput::Tool(Ok(SerializableToolInvocationResult {
-            result: Some(Box::new(
-                ("tool-value".to_string(), 71_u32)
-                    .into_typed_schema_value()
-                    .unwrap(),
-            )),
+        Ok(SerializableInvocationOutput::Agent(SchemaValue::String(
+            "agent-value".into(),
+        ))),
+        Ok(SerializableInvocationOutput::Agent(SchemaValue::Tuple {
+            elements: vec![],
         })),
-        SerializableInvocationOutput::Tool(Err(SerializableToolRpcError::RemoteToolError(
-            Box::new(SerializableToolError::CustomError(Box::new(
+        Ok(SerializableInvocationOutput::Tool(
+            SerializableToolInvocationResult { result: None },
+        )),
+        Ok(SerializableInvocationOutput::Tool(
+            SerializableToolInvocationResult {
+                result: Some(Box::new(
+                    ("tool-value".to_string(), 71_u32)
+                        .into_typed_schema_value()
+                        .unwrap(),
+                )),
+            },
+        )),
+        Err(SerializableRpcError::RemoteToolError {
+            error: Box::new(SerializableToolError::CustomError(Box::new(
                 SerializableCustomToolError {
                     name: "missing-record".into(),
                     payload: (29_u64, "reason".to_string())
@@ -42,9 +52,30 @@ fn invocation_handle_terminals_roundtrip_without_losing_tool_schemas() {
                         .unwrap(),
                 },
             ))),
-        ))),
+        }),
+        Err(SerializableRpcError::ResourceExhausted {
+            details: "attachment limit".into(),
+        }),
+        Err(SerializableRpcError::RemoteToolError {
+            error: Box::new(SerializableToolError::CustomError(Box::new(
+                SerializableCustomToolError {
+                    name: "secret-error".into(),
+                    payload: TypedSchemaValue::new(
+                        SchemaGraph::anonymous(SchemaType::secret(Default::default())),
+                        SchemaValue::Secret(crate::schema::schema_value::SecretValuePayload {
+                            secret_id: uuid::Uuid::from_u128(71),
+                            environment_id: uuid::Uuid::from_u128(29).into(),
+                            owner: crate::schema::schema_value::SecretOwner::Environment,
+                            config_key: Some(vec!["credential".into()]),
+                            resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                            category: None,
+                        }),
+                    ),
+                },
+            ))),
+        }),
     ] {
-        let response = super::HostResponseGolemRpcInvocationAwait { result: Ok(result) };
+        let response = super::HostResponseGolemRpcInvocationAwait { result };
         let bytes =
             desert_rust::serialize_to_byte_vec(&super::HostResponse::from(response.clone()))
                 .unwrap();

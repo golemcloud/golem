@@ -65,8 +65,8 @@ const INVOCATION_REJECTED_FN: &str = "golem::tool::internal::invocation-rejected
 const PRODUCER_GATE_WINDOW: Duration = Duration::from_millis(200);
 /// How long a test waits for the result of a tool call whose body is cancelled.
 const CANCELLED_CALL_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the replayed caller must not claim its receive while the body's receive is held.
-const CLAIM_ORDER_WINDOW: Duration = Duration::from_secs(5);
+/// How long reconstruction must stay pending while the body's receive claim is held.
+const RECONSTRUCTION_WINDOW: Duration = Duration::from_secs(5);
 /// How long the native veto test watches the executing native tool keep its owner loaded.
 const VETO_WINDOW: Duration = Duration::from_secs(3);
 /// How often the native veto test samples the owner during [`VETO_WINDOW`].
@@ -1547,7 +1547,10 @@ async fn cancel_body_while_receive_is_open(
     let result = within(CANCELLED_CALL_TIMEOUT, "the cancelled tool call", call)
         .await???
         .into_typed::<String>()?;
-    assert_eq!(result, "open-call-held:Err(ToolRpcError::Cancelled):None");
+    assert_eq!(
+        result,
+        "open-call-held:Err(RpcError::Cancelled(\"tool invocation cancelled\")):None"
+    );
 
     let live = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
     assert_cancelled_open_call_history(&live, body, open_call);
@@ -1572,10 +1575,8 @@ async fn cancel_body_while_receive_is_open(
     })
 }
 
-/// During the first replay, holds the body's receive and checks that the caller does not claim
-/// its own receive, which follows the body's `Cancelled`, within [`CLAIM_ORDER_WINDOW`]; then
-/// releases the body's receive and lets the caller claim its receive. Fails when `probe`, the
-/// fresh invocation that drives the replay, ends first.
+/// Holds the body's receive during the first replay. Other owners may claim later Starts,
+/// but the fresh invocation cannot finish until reconstruction claims the body's receive.
 async fn hold_body_receive_during_replay<F>(
     probe: &mut F,
     body_receive: &mut ReplayAdmissionGateHandle,
@@ -1597,35 +1598,15 @@ where
              {result:?}"
         ),
     }
+    caller_receive.release();
     tokio::select! {
-        entered = tokio::time::timeout(CLAIM_ORDER_WINDOW, caller_receive.entered()) => {
-            if entered.is_ok() {
-                anyhow::bail!(
-                    "the replayed caller claimed its receive, which follows the body's \
-                     Cancelled, before the body claimed its in-flight receive"
-                );
-            }
-        }
+        _ = tokio::time::sleep(RECONSTRUCTION_WINDOW) => {}
         result = &mut *probe => anyhow::bail!(
             "the fresh invocation ended while the body's in-flight receive was held: \
              {result:?}"
         ),
     }
     body_receive.release();
-    tokio::select! {
-        entered = within(
-            SETTLE_TIMEOUT,
-            "the replayed caller to claim its receive after the body's receive was released",
-            caller_receive.entered(),
-        ) => {
-            entered?;
-        }
-        result = &mut *probe => anyhow::bail!(
-            "the fresh invocation ended before the replayed caller claimed its receive: \
-             {result:?}"
-        ),
-    }
-    caller_receive.release();
     Ok(())
 }
 

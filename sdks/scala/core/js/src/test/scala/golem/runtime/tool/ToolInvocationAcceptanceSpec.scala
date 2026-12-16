@@ -44,7 +44,7 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
     val id                             = InvocationId(owner, uuid)
     var calls                          = List.empty[(String, List[String])]
     var lookedUp: Option[InvocationId] = None
-    var toolOutcome: js.Any            = variant("ok", encoded)
+    var toolOutcome: js.Any            = encoded
     var outerFailure: Option[js.Any]   = None
     private val rawId                  = js.Dynamic.literal(
       owner = owner match {
@@ -86,7 +86,7 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
       )
     def declared(name: String): Unit = {
       val custom = ToolWireInterop.toolErrorToJs(WitToolError.CustomError(WitCustomToolError(name, wireInput)))
-      toolOutcome = variant("err", variant("remote-tool-error", custom))
+      outerFailure = Some(variant("remote-tool-error", custom))
     }
   }
 
@@ -155,16 +155,16 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
             val payload = SchemaWire.typedSchemaValueToWit(IntoSchema[AgentStream[String]].toTyped(stream))
             for {
               encoded <- ZIO.fromFuture(_ => SchemaWireInterop.typedToJsAsync(payload))
-              _        = host.toolOutcome =
+              _        = host.toolOutcome = encoded
+              _        = host.outerFailure =
                     if (mode.endsWith("unknown") || mode == "model-error-throw")
-                      variant(
-                        "err",
+                      Some(
                         variant(
                           "remote-tool-error",
                           variant("custom-error", js.Dynamic.literal(name = "unknown", payload = encoded))
                         )
                       )
-                    else variant("ok", encoded)
+                    else None
               result <- ZIO.fromFuture { _ =>
                           if (mode.startsWith("wire"))
                             ToolRpcClient
@@ -223,11 +223,11 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
           val payload = SchemaWire.typedSchemaValueToWit(IntoSchema[AgentStream[String]].toTyped(stream))
           for {
             encoded <- ZIO.fromFuture(_ => SchemaWireInterop.typedToJsAsync(payload))
-            _        = host.toolOutcome =
-                  if (mode.endsWith("success")) variant("ok", encoded)
+            _        = host.toolOutcome = encoded
+            _        = host.outerFailure =
+                  if (mode.endsWith("success")) None
                   else
-                    variant(
-                      "err",
+                    Some(
                       variant(
                         "remote-tool-error",
                         variant("custom-error", js.Dynamic.literal(name = "retained", payload = encoded))

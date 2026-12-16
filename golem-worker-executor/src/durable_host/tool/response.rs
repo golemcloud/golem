@@ -18,10 +18,10 @@ use super::{
     SerializableCustomToolError, SerializableEntityBodyExecution, SerializableToolError,
     SerializableToolInvocationResult, SerializableToolOperationTerminal,
     SerializableToolResultValue, SerializableToolRpcError, SerializableToolStructuredResult,
-    ToolError, ToolInputDecodeFailure, ToolInvokeResponse, ToolOutputContract, ToolRpcError,
-    TypedSchemaValue, WorkerCtx, WorkerExecutorError, decode_graph, decode_value_with,
-    encode_graph, encode_tool_terminal, encode_value_with_streams, is_equivalent_cross_graph,
-    validate_graph, validate_value,
+    ToolError, ToolInputDecodeFailure, ToolInvokeResponse, ToolOutputContract, TypedSchemaValue,
+    WitRpcError, WorkerCtx, WorkerExecutorError, decode_graph, decode_value_with, encode_graph,
+    encode_tool_terminal, encode_value_with_streams, is_equivalent_cross_graph, validate_graph,
+    validate_value,
 };
 
 pub(super) fn decode_typed_tool_value<Ctx: WorkerCtx>(
@@ -45,10 +45,10 @@ pub(super) fn encode_typed_tool_value<Ctx: WorkerCtx>(
     })
 }
 
-pub(super) fn project_tool_error<Ctx: WorkerCtx>(
+pub(crate) fn project_tool_error<Ctx: WorkerCtx>(
     error: SerializableToolError,
     ctx: &mut DurableWorkerCtx<Ctx>,
-) -> ToolRpcError {
+) -> WitRpcError {
     let error = match error {
         SerializableToolError::InvalidToolName(value) => ToolError::InvalidToolName(value),
         SerializableToolError::InvalidCommandPath(value) => ToolError::InvalidCommandPath(value),
@@ -63,36 +63,36 @@ pub(super) fn project_tool_error<Ctx: WorkerCtx>(
                         payload,
                     })
                 }
-                Err(error) => return ToolRpcError::ProtocolError(error),
+                Err(error) => return WitRpcError::ProtocolError(error),
             }
         }
     };
-    ToolRpcError::RemoteToolError(error)
+    WitRpcError::RemoteToolError(error)
 }
 
 pub(super) fn project_tool_rpc_error<Ctx: WorkerCtx>(
     error: SerializableToolRpcError,
     ctx: &mut DurableWorkerCtx<Ctx>,
-) -> ToolRpcError {
+) -> WitRpcError {
     match error {
-        SerializableToolRpcError::ProtocolError(value) => ToolRpcError::ProtocolError(value),
-        SerializableToolRpcError::Denied(value) => ToolRpcError::Denied(value),
-        SerializableToolRpcError::NotFound(value) => ToolRpcError::NotFound(value),
+        SerializableToolRpcError::ProtocolError(value) => WitRpcError::ProtocolError(value),
+        SerializableToolRpcError::Denied(value) => WitRpcError::Denied(value),
+        SerializableToolRpcError::NotFound(value) => WitRpcError::NotFound(value),
         SerializableToolRpcError::RemoteInternalError(value) => {
-            ToolRpcError::RemoteInternalError(value)
+            WitRpcError::RemoteInternalError(value)
         }
         SerializableToolRpcError::RemoteToolError(error) => project_tool_error(*error, ctx),
-        SerializableToolRpcError::Cancelled => ToolRpcError::Cancelled,
-        SerializableToolRpcError::ResourceExhausted(value) => {
-            ToolRpcError::ResourceExhausted(value)
+        SerializableToolRpcError::Cancelled => {
+            WitRpcError::Cancelled("tool invocation was cancelled".to_string())
         }
+        SerializableToolRpcError::ResourceExhausted(value) => WitRpcError::ResourceExhausted(value),
     }
 }
 
 pub(crate) fn project_tool_response_value<Ctx: WorkerCtx>(
     response: ToolInvokeResponse,
     ctx: &mut DurableWorkerCtx<Ctx>,
-) -> Result<Option<TypedSchemaValue>, ToolRpcError> {
+) -> Result<Option<TypedSchemaValue>, WitRpcError> {
     response
         .map_err(|error| project_tool_rpc_error(error, ctx))
         .and_then(|response| {
@@ -101,14 +101,14 @@ pub(crate) fn project_tool_response_value<Ctx: WorkerCtx>(
                 .as_ref()
                 .map(|value| encode_typed_tool_value(value, ctx))
                 .transpose()
-                .map_err(ToolRpcError::ProtocolError)
+                .map_err(WitRpcError::ProtocolError)
         })
 }
 
 pub(super) fn project_tool_response<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     response: ToolInvokeResponse,
-) -> Result<InvocationResult, ToolRpcError>
+) -> Result<InvocationResult, WitRpcError>
 where
     U: Send + 'static,
     Ctx: WorkerCtx,

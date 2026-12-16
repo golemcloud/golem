@@ -4,7 +4,6 @@ import {
   client,
   defineAgent,
   InvocationId,
-  isRemoteCallError,
   method,
   processExitStatusSchema,
   Result,
@@ -688,7 +687,8 @@ Caller.implement({
             await cancelled!.awaitResult();
             throw new Error('expected cancellation');
           } catch (error) {
-            if (!isRemoteCallError(error) || error.cause.tag !== 'cancelled') throw error;
+            const failure = error as { tag?: string; error?: { tag?: string } };
+            if (failure.tag !== 'rpc' || failure.error?.tag !== 'cancelled') throw error;
           }
         }
         for (const handle of handles)

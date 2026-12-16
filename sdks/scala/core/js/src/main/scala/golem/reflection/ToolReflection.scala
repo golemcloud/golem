@@ -384,11 +384,12 @@ final class ToolCommand private[reflection] (
   }
 
   private[reflection] def mapFailure(failure: ToolRpcFailure): ToolError[NamedToolError] = failure match {
+    case ToolRpcFailure.Shared(error)                                                    => ToolError.Rpc(error)
     case ToolRpcFailure.ProtocolError(message)                                           => ToolError.Rpc(RpcError.Protocol(message))
     case ToolRpcFailure.Denied(message)                                                  => ToolError.Rpc(RpcError.Denied(message))
     case ToolRpcFailure.NotFound(message)                                                => ToolError.Rpc(RpcError.NotFound(message))
     case ToolRpcFailure.RemoteInternalError(message)                                     => ToolError.Rpc(RpcError.RemoteInternal(message))
-    case ToolRpcFailure.Cancelled                                                        => ToolError.Rpc(RpcError.Cancelled)
+    case ToolRpcFailure.Cancelled(message)                                               => ToolError.Rpc(RpcError.Cancelled(message))
     case ToolRpcFailure.ResourceExhausted(message)                                       => ToolError.Rpc(RpcError.ResourceExhausted(message))
     case ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError(name, payload)) =>
       errors.find(_._1 == name) match {
@@ -596,11 +597,12 @@ final class DynamicToolClient(val toolName: String) {
   private implicit val ec: ExecutionContext = ToolInvokerRuntime.executionContext
 
   private def mapFailure(failure: ToolRpcFailure): ToolError[NamedToolError] = failure match {
+    case ToolRpcFailure.Shared(error)                                                    => ToolError.Rpc(error)
     case ToolRpcFailure.ProtocolError(message)                                           => ToolError.Rpc(RpcError.Protocol(message))
     case ToolRpcFailure.Denied(message)                                                  => ToolError.Rpc(RpcError.Denied(message))
     case ToolRpcFailure.NotFound(message)                                                => ToolError.Rpc(RpcError.NotFound(message))
     case ToolRpcFailure.RemoteInternalError(message)                                     => ToolError.Rpc(RpcError.RemoteInternal(message))
-    case ToolRpcFailure.Cancelled                                                        => ToolError.Rpc(RpcError.Cancelled)
+    case ToolRpcFailure.Cancelled(message)                                               => ToolError.Rpc(RpcError.Cancelled(message))
     case ToolRpcFailure.ResourceExhausted(message)                                       => ToolError.Rpc(RpcError.ResourceExhausted(message))
     case ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError(name, payload)) =>
       ToolError.Tool(NamedToolError(name, payload))

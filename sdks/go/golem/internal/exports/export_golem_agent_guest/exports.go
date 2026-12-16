@@ -34,10 +34,10 @@ import (
 
 // Exports is the set of slots the SDK must fill before the component is invoked.
 var Exports struct {
-	Initialize         func(agentType string, input types.SchemaValueTree) witTypes.Result[witTypes.Unit, common.AgentError]
-	Invoke             func(methodName string, input types.SchemaValueTree) witTypes.Result[witTypes.Option[types.SchemaValueTree], common.AgentError]
+	Initialize         func(agentType string, input types.SchemaValueTree) witTypes.Result[witTypes.Unit, types.AgentError]
+	Invoke             func(methodName string, input types.SchemaValueTree) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.AgentError]
 	GetDefinition      func() common.AgentType
-	DiscoverAgentTypes func() witTypes.Result[[]common.AgentType, common.AgentError]
+	DiscoverAgentTypes func() witTypes.Result[[]common.AgentType, types.AgentError]
 }
 
 func mustBeSet(name string, set bool) {
@@ -46,12 +46,12 @@ func mustBeSet(name string, set bool) {
 	}
 }
 
-func Initialize(agentType string, input types.SchemaValueTree) witTypes.Result[witTypes.Unit, common.AgentError] {
+func Initialize(agentType string, input types.SchemaValueTree) witTypes.Result[witTypes.Unit, types.AgentError] {
 	mustBeSet("initialize", Exports.Initialize != nil)
 	return Exports.Initialize(agentType, input)
 }
 
-func Invoke(methodName string, input types.SchemaValueTree) witTypes.Result[witTypes.Option[types.SchemaValueTree], common.AgentError] {
+func Invoke(methodName string, input types.SchemaValueTree) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.AgentError] {
 	mustBeSet("invoke", Exports.Invoke != nil)
 	return Exports.Invoke(methodName, input)
 }
@@ -61,7 +61,7 @@ func GetDefinition() common.AgentType {
 	return Exports.GetDefinition()
 }
 
-func DiscoverAgentTypes() witTypes.Result[[]common.AgentType, common.AgentError] {
+func DiscoverAgentTypes() witTypes.Result[[]common.AgentType, types.AgentError] {
 	mustBeSet("discover-agent-types", Exports.DiscoverAgentTypes != nil)
 	return Exports.DiscoverAgentTypes()
 }

@@ -31,19 +31,19 @@ func TestUpsertCallsTheHostUpsertAndLeavesTheIDToTheHost(t *testing.T) {
 	rpc := &host.WasmRpc{}
 	var calls []string
 	o := operations{
-		upsert: func(name string, ctor types.SchemaValueTree) witTypes.Result[*host.WasmRpc, host.RpcError] {
+		upsert: func(name string, ctor types.SchemaValueTree) witTypes.Result[*host.WasmRpc, types.RpcError] {
 			calls = append(calls, "upsert")
 			if name != "Counter" || !reflect.DeepEqual(ctor, testCtor) {
 				t.Fatal("upsert arguments changed")
 			}
-			return witTypes.Ok[*host.WasmRpc, host.RpcError](rpc)
+			return witTypes.Ok[*host.WasmRpc, types.RpcError](rpc)
 		},
-		agentID: func(got *host.WasmRpc) witTypes.Result[types.AgentId, host.RpcError] {
+		agentID: func(got *host.WasmRpc) witTypes.Result[types.AgentId, types.RpcError] {
 			calls = append(calls, "agent-id")
 			if got != rpc {
 				t.Fatal("asked another client for its ID")
 			}
-			return witTypes.Ok[types.AgentId, host.RpcError](testID)
+			return witTypes.Ok[types.AgentId, types.RpcError](testID)
 		},
 	}
 	conn, failure := o.upsertClient("Counter", testCtor)
@@ -58,11 +58,11 @@ func TestUpsertCallsTheHostUpsertAndLeavesTheIDToTheHost(t *testing.T) {
 
 func TestUpsertAndAgentIDFailuresKeepTheRPCError(t *testing.T) {
 	o := operations{
-		upsert: func(string, types.SchemaValueTree) witTypes.Result[*host.WasmRpc, host.RpcError] {
-			return witTypes.Err[*host.WasmRpc](host.MakeRpcErrorConflict("key has another agent"))
+		upsert: func(string, types.SchemaValueTree) witTypes.Result[*host.WasmRpc, types.RpcError] {
+			return witTypes.Err[*host.WasmRpc](types.MakeRpcErrorConflict("key has another agent"))
 		},
-		agentID: func(*host.WasmRpc) witTypes.Result[types.AgentId, host.RpcError] {
-			return witTypes.Err[types.AgentId](host.MakeRpcErrorDenied("no view"))
+		agentID: func(*host.WasmRpc) witTypes.Result[types.AgentId, types.RpcError] {
+			return witTypes.Err[types.AgentId](types.MakeRpcErrorDenied("no view"))
 		},
 	}
 	if _, failure := o.upsertClient("Counter", testCtor); failure == nil || failure.Stage != RPCStage ||
@@ -84,13 +84,13 @@ func TestCreatePassesKeyedConfigAndEnvAndKeepsTheIssuedID(t *testing.T) {
 		}
 		rpc := &host.WasmRpc{}
 		o := operations{
-			create: func(name string, ctor types.SchemaValueTree, got host.CreateOptions) witTypes.Result[host.Created, host.RpcError] {
+			create: func(name string, ctor types.SchemaValueTree, got host.CreateOptions) witTypes.Result[host.Created, types.RpcError] {
 				if name != "Counter" || !reflect.DeepEqual(ctor, testCtor) || !reflect.DeepEqual(got, options) {
 					t.Fatalf("create arguments = %q %+v %+v", name, ctor, got)
 				}
-				return witTypes.Ok[host.Created, host.RpcError](host.Created{Client: rpc, AgentId: testID})
+				return witTypes.Ok[host.Created, types.RpcError](host.Created{Client: rpc, AgentId: testID})
 			},
-			agentID: func(*host.WasmRpc) witTypes.Result[types.AgentId, host.RpcError] {
+			agentID: func(*host.WasmRpc) witTypes.Result[types.AgentId, types.RpcError] {
 				t.Fatal("a created client asked the host for its ID")
 				panic("unreachable")
 			},
@@ -106,11 +106,11 @@ func TestCreatePassesKeyedConfigAndEnvAndKeepsTheIssuedID(t *testing.T) {
 }
 
 func TestKeyedCreateConflictIsTheRPCError(t *testing.T) {
-	o := operations{create: func(string, types.SchemaValueTree, host.CreateOptions) witTypes.Result[host.Created, host.RpcError] {
-		return witTypes.Err[host.Created](host.MakeRpcErrorConflict("the key is current"))
+	o := operations{create: func(string, types.SchemaValueTree, host.CreateOptions) witTypes.Result[host.Created, types.RpcError] {
+		return witTypes.Err[host.Created](types.MakeRpcErrorConflict("the key is current"))
 	}}
 	_, failure := o.createClient("Counter", testCtor, host.CreateOptions{Keyed: true})
-	if failure == nil || failure.TypeName != "Counter" || failure.RPCError.Tag() != host.RpcErrorConflict ||
+	if failure == nil || failure.TypeName != "Counter" || failure.RPCError.Tag() != types.RpcErrorConflict ||
 		failure.RPCError.Conflict() != "the key is current" {
 		t.Fatalf("failure = %+v", failure)
 	}
@@ -119,18 +119,18 @@ func TestKeyedCreateConflictIsTheRPCError(t *testing.T) {
 func TestGetByIDPassesTheTypeAndIDAndKeepsNotFound(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		rpc := &host.WasmRpc{}
-		o := operations{getByID: func(name string, id types.AgentId) witTypes.Result[*host.WasmRpc, host.RpcError] {
+		o := operations{getByID: func(name string, id types.AgentId) witTypes.Result[*host.WasmRpc, types.RpcError] {
 			if name != "Counter" || id != testID {
 				t.Fatalf("get-by-id arguments = %q %+v", name, id)
 			}
 			if missing {
-				return witTypes.Err[*host.WasmRpc](host.MakeRpcErrorNotFound("no agent of Counter has the ID"))
+				return witTypes.Err[*host.WasmRpc](types.MakeRpcErrorNotFound("no agent of Counter has the ID"))
 			}
-			return witTypes.Ok[*host.WasmRpc, host.RpcError](rpc)
+			return witTypes.Ok[*host.WasmRpc, types.RpcError](rpc)
 		}}
 		conn, failure := o.getClientByID("Counter", testID)
 		if missing {
-			if failure == nil || failure.RPCError.Tag() != host.RpcErrorNotFound {
+			if failure == nil || failure.RPCError.Tag() != types.RpcErrorNotFound {
 				t.Fatalf("failure = %+v", failure)
 			}
 			continue
@@ -145,15 +145,15 @@ func TestGetAnyByIDReadsTheTypeFromTheTag(t *testing.T) {
 	var asked []string
 	o := operations{
 		typeOf: typeOfCounter,
-		getByID: func(name string, _ types.AgentId) witTypes.Result[*host.WasmRpc, host.RpcError] {
+		getByID: func(name string, _ types.AgentId) witTypes.Result[*host.WasmRpc, types.RpcError] {
 			asked = append(asked, name)
-			return witTypes.Ok[*host.WasmRpc, host.RpcError](&host.WasmRpc{})
+			return witTypes.Ok[*host.WasmRpc, types.RpcError](&host.WasmRpc{})
 		},
 	}
 	if conn, failure := o.getAnyClientByID(testID); failure != nil || conn.TypeName != "Counter" {
 		t.Fatalf("connection = %+v, failure = %+v", conn, failure)
 	}
-	if _, failure := o.getAnyClientByID(types.AgentId{}); failure == nil || failure.RPCError.Tag() != host.RpcErrorNotFound {
+	if _, failure := o.getAnyClientByID(types.AgentId{}); failure == nil || failure.RPCError.Tag() != types.RpcErrorNotFound {
 		t.Fatalf("an unknown tag gave %+v", failure)
 	}
 	if !reflect.DeepEqual(asked, []string{"Counter"}) {
@@ -163,19 +163,19 @@ func TestGetAnyByIDReadsTheTypeFromTheTag(t *testing.T) {
 
 func TestLookupNeverConnects(t *testing.T) {
 	for _, found := range []witTypes.Option[types.AgentId]{witTypes.None[types.AgentId](), witTypes.Some(testID)} {
-		o := operations{lookup: func(name string, ctor types.SchemaValueTree) witTypes.Result[witTypes.Option[types.AgentId], host.RpcError] {
+		o := operations{lookup: func(name string, ctor types.SchemaValueTree) witTypes.Result[witTypes.Option[types.AgentId], types.RpcError] {
 			if name != "Counter" || !reflect.DeepEqual(ctor, testCtor) {
 				t.Fatal("lookup arguments changed")
 			}
-			return witTypes.Ok[witTypes.Option[types.AgentId], host.RpcError](found)
+			return witTypes.Ok[witTypes.Option[types.AgentId], types.RpcError](found)
 		}}
 		got, failure := o.lookupID("Counter", testCtor)
 		if failure != nil || got != found {
 			t.Fatalf("lookup = %+v, failure = %+v", got, failure)
 		}
 	}
-	o := operations{lookup: func(string, types.SchemaValueTree) witTypes.Result[witTypes.Option[types.AgentId], host.RpcError] {
-		return witTypes.Err[witTypes.Option[types.AgentId]](host.MakeRpcErrorDenied("denied"))
+	o := operations{lookup: func(string, types.SchemaValueTree) witTypes.Result[witTypes.Option[types.AgentId], types.RpcError] {
+		return witTypes.Err[witTypes.Option[types.AgentId]](types.MakeRpcErrorDenied("denied"))
 	}}
 	if _, failure := o.lookupID("Counter", testCtor); failure == nil || failure.RPCError.Denied() != "denied" {
 		t.Fatalf("failure = %+v", failure)
@@ -192,11 +192,11 @@ func TestSelfBindingPreservesRecordedIdentityAndRefusesWrongTypes(t *testing.T) 
 			}
 			drops := 0
 			o := operations{
-				bindSelf: func() witTypes.Result[witTypes.Tuple2[types.AgentId, *host.WasmRpc], host.RpcError] {
+				bindSelf: func() witTypes.Result[witTypes.Tuple2[types.AgentId, *host.WasmRpc], types.RpcError] {
 					if failAt == "host" {
-						return witTypes.Err[witTypes.Tuple2[types.AgentId, *host.WasmRpc]](host.MakeRpcErrorDenied("ephemeral owner"))
+						return witTypes.Err[witTypes.Tuple2[types.AgentId, *host.WasmRpc]](types.MakeRpcErrorDenied("ephemeral owner"))
 					}
-					return witTypes.Ok[witTypes.Tuple2[types.AgentId, *host.WasmRpc], host.RpcError](
+					return witTypes.Ok[witTypes.Tuple2[types.AgentId, *host.WasmRpc], types.RpcError](
 						witTypes.Tuple2[types.AgentId, *host.WasmRpc]{F0: bound, F1: rpc})
 				},
 				typeOf: typeOfCounter,

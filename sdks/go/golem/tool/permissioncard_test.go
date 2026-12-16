@@ -67,7 +67,7 @@ type CardPayload struct{ Card golem.PermissionCard }
 // error or a copy of it, returns the same card.
 func TestMatchDecodesACardPayloadOnce(t *testing.T) {
 	payload := hostValue(t, func(card func() golem.PermissionCard) CardPayload { return CardPayload{Card: card()} })
-	err := toolCallErrorFromWit("keys", []string{"get"}, types.MakeToolRpcErrorRemoteToolError(
+	err := toolCallErrorFromWit("keys", []string{"get"}, types.MakeRpcErrorRemoteToolError(
 		types.MakeToolErrorCustomError(types.CustomToolError{Name: "locked", Payload: witOf(payload)})))
 	locked := &ErrorCase[CardPayload, struct{}]{info: &toolErrorInfo{tool: "keys", name: "locked", payload: reflect.TypeFor[CardPayload]()}}
 
@@ -243,7 +243,7 @@ func TestAToolResultThatDoesNotDecodeReleasesItsCards(t *testing.T) {
 		}
 	}
 	ce := &commandEntry{node: cmd.ce.node, outType: reflect.TypeFor[KeysResult]()}
-	_, err := ce.finish("keys", toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+	_, err := ce.finish("keys", toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 		return witTypes.Some(witOf(result)), nil
 	}})
 	if err == nil {
@@ -289,7 +289,7 @@ func recordReleases(t *testing.T) *[]*types.PermissionCard {
 func TestADeclaredErrorWhosePayloadWasMatchedIsNotPassedOn(t *testing.T) {
 	released := recordReleases(t)
 	payload, live := partlyTaken(t)
-	err := toolCallErrorFromWit("keys", []string{"get"}, types.MakeToolRpcErrorRemoteToolError(
+	err := toolCallErrorFromWit("keys", []string{"get"}, types.MakeRpcErrorRemoteToolError(
 		types.MakeToolErrorCustomError(types.CustomToolError{Name: "locked", Payload: witOf(payload)})))
 	got := passThroughToolError(fmt.Errorf("handler: %w", err))
 	if got.Tag() != types.ToolErrorInvalidResult || !strings.Contains(got.InvalidResult(), "locked") {
@@ -300,7 +300,7 @@ func TestADeclaredErrorWhosePayloadWasMatchedIsNotPassedOn(t *testing.T) {
 	}
 
 	whole := hostValue(t, func(card func() golem.PermissionCard) CardPayload { return CardPayload{Card: card()} })
-	intact := toolCallErrorFromWit("keys", nil, types.MakeToolRpcErrorRemoteToolError(
+	intact := toolCallErrorFromWit("keys", nil, types.MakeRpcErrorRemoteToolError(
 		types.MakeToolErrorCustomError(types.CustomToolError{Name: "locked", Payload: witOf(whole)})))
 	if got := passThroughToolError(intact); got.Tag() != types.ToolErrorCustomError {
 		t.Errorf("an unmatched error passed on as %+v", got)
@@ -314,7 +314,7 @@ func TestAnInputIsHandedOnOnce(t *testing.T) {
 	starts := 0
 	inv := &middlewareInvocation{toolName: "keys", input: witOf(input), under: underlyingLayer{start: func([]string, types.TypedSchemaValue, io.Reader) (toolCall, error) {
 		starts++
-		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			return witTypes.None[types.TypedSchemaValue](), nil
 		}, cancel: func() {}}, nil
 	}}}
@@ -431,7 +431,7 @@ func TestAValueForAUnitCommandReleasesItsCards(t *testing.T) {
 	released := recordReleases(t)
 	cmd, _, _ := declareKeys(t)
 	result, live := liveCardValue(t)
-	_, err := cmd.ce.finish("keys", toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+	_, err := cmd.ce.finish("keys", toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 		return witTypes.Some(result), nil
 	}})
 	var ce *CallError
@@ -470,7 +470,7 @@ func TestAReturnedValueIsSentOnce(t *testing.T) {
 	}
 
 	payload, _ := liveCardValue(t)
-	err := toolCallErrorFromWit("keys", nil, types.MakeToolRpcErrorRemoteToolError(
+	err := toolCallErrorFromWit("keys", nil, types.MakeRpcErrorRemoteToolError(
 		types.MakeToolErrorCustomError(types.CustomToolError{Name: "locked", Payload: payload})))
 	if got := passThroughToolError(err); got.Tag() != types.ToolErrorCustomError || engine.CheckCardsPresent(got.CustomError().Payload.Value) != nil {
 		t.Fatalf("the first pass-through gave %+v", got)

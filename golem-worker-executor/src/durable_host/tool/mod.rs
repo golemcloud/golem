@@ -93,6 +93,7 @@ use response::decode_typed_tool_value;
 use response::encode_tool_operation_terminal;
 use response::encode_typed_tool_value;
 use response::first_output_limit_error;
+pub(crate) use response::project_tool_error;
 use response::project_tool_response;
 pub(crate) use response::project_tool_response_value;
 use response::publish_output_completions;
@@ -144,18 +145,19 @@ use crate::durable_host::{
     StoreReplayState,
 };
 use crate::native_tool::{NativeToolInvocation, NativeToolKey, NativeToolOutput, NativeToolStdin};
+use crate::preview2::golem::core::types::RpcError as WitRpcError;
 use crate::preview2::golem::tool::host::{
     ByteStreamCloseCause, ByteStreamFailure, Host, HostToolOutput, HostToolRpc,
     HostToolRpcWithStore, HostToolStdin, HostToolStdinClosed, HostToolStdinClosedWithStore,
     HostToolStdinWriter, HostToolStdinWriterWithStore, HostWithStore, InvocationResult,
-    RegisteredTool as WitRegisteredTool, StreamWriteError, ToolRpcError, TypedSchemaValue,
+    RegisteredTool as WitRegisteredTool, StreamWriteError, TypedSchemaValue,
 };
 use crate::preview2::golem::tool::streams::{
     Host as HostToolStreams, HostToolOutputWriter, HostToolOutputWriterWithStore,
 };
 use crate::preview2::golem::tool::underlying::{
     Host as HostUnderlying, HostUnderlyingInvokeResult, HostUnderlyingInvokeResultWithStore,
-    HostUnderlyingTool, HostUnderlyingToolWithStore, UnderlyingError,
+    HostUnderlyingTool, HostUnderlyingToolWithStore,
 };
 use crate::preview2::tool_guest::exports::golem::tool::guest as tool_guest_exports;
 use crate::preview2::tool_middleware_guest::exports::golem::tool::tool_middleware_guest as tool_middleware_guest_exports;

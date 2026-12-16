@@ -32,6 +32,8 @@ const RPC_TAGS: ReadonlySet<string> = new Set(
     "not-found": true,
     "remote-internal-error": true,
     "remote-agent-error": true,
+    "remote-tool-error": true,
+    "resource-exhausted": true,
     conflict: true,
     cancelled: true,
     "cannot-cancel-running": true,

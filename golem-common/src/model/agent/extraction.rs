@@ -23,6 +23,7 @@ use crate::schema::tool::{Tool, ToolMiddleware};
 use crate::wasmtime_config::create_wasmtime_config;
 use anyhow::anyhow;
 use golem_schema::schema::SchemaValueStreamHandleRep;
+use golem_schema::schema::wit::wire as core_wire;
 use golem_schema::schema::wit::{
     PermissionCardHandleDropper, PermissionCardHandleRep, QuotaTokenHandleDropper,
     QuotaTokenHandleRep, SecretHandleDropper, SecretHandleRep,
@@ -353,7 +354,7 @@ async fn discover_agent_types(
     func: Func,
 ) -> anyhow::Result<Vec<AgentTypeSchema>> {
     let typed_func = func
-        .typed::<(), (Result<Vec<wire::AgentType>, wire::AgentError>,)>(&mut *store)
+        .typed::<(), (Result<Vec<wire::AgentType>, core_wire::AgentError>,)>(&mut *store)
         .map_err(|e| {
             anyhow::anyhow!(
         "The component's golem:agent/guest interface does not match the expected type signature. \

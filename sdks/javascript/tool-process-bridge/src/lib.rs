@@ -14,7 +14,7 @@ use golem_rust::{
         },
         wit::decode_tool,
     },
-    schema::wit::wire::ToolRpcError,
+    schema::wit::wire::RpcError,
 };
 use rquickjs::{
     Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, TypedArray, Value,
@@ -82,7 +82,7 @@ pub struct Output {
 }
 
 struct Call {
-    future: RefCell<Option<LocalBoxFuture<'static, Result<host::InvocationResult, ToolRpcError>>>>,
+    future: RefCell<Option<LocalBoxFuture<'static, Result<host::InvocationResult, RpcError>>>>,
     cancel: AbortHandle,
     command: Rc<Command>,
     input: Option<Rc<InputState>>,
@@ -286,7 +286,7 @@ fn invoke(
             registration,
         )
         .await
-        .unwrap_or(Err(ToolRpcError::Cancelled))
+        .unwrap_or(Err(RpcError::Cancelled("Cancelled".into())))
     }
     .boxed_local();
     Ok(Process {
@@ -304,7 +304,7 @@ fn invoke(
 }
 
 /// A call the host rejects before it starts completes with the rendered exit code.
-fn rejected(ctx: &Ctx<'_>, command: &Command, reason: ToolRpcError) -> rquickjs::Error {
+fn rejected(ctx: &Ctx<'_>, command: &Command, reason: RpcError) -> rquickjs::Error {
     let (code, message, _) = rpc_error(reason, &command.errors);
     let value = match Object::new(ctx.clone()).and_then(|value| {
         value.set("tag", "rejected")?;
@@ -538,29 +538,36 @@ async fn drain<'js>(
     result
 }
 
-fn rpc_error(error: ToolRpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &'static str) {
+fn rpc_error(error: RpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &'static str) {
     use golem_rust::schema::wit::wire::ToolError;
     match error {
-        ToolRpcError::Cancelled => (130, "Cancelled".into(), "cancelled"),
-        ToolRpcError::Denied(message) => (3, message, "denied"),
-        ToolRpcError::NotFound(message) => (127, message, "not-found"),
-        ToolRpcError::RemoteToolError(
+        RpcError::Cancelled(message) => (130, message, "cancelled"),
+        RpcError::Denied(message) => (3, message, "denied"),
+        RpcError::NotFound(message) => (127, message, "not-found"),
+        RpcError::RemoteToolError(
             ToolError::InvalidInput(message) | ToolError::ConstraintViolation(message),
         ) => (2, message, "remote-tool-error"),
-        ToolRpcError::RemoteToolError(ToolError::CustomError(custom)) => {
-            let payload = golem_rust::decode_typed_schema_value(&custom.payload).ok();
+        RpcError::RemoteToolError(ToolError::CustomError(custom)) => {
+            let payload = golem_rust::decode_typed_schema_value_owned(custom.payload).ok();
             let (code, message) = render_custom_error(&custom.name, payload.as_ref(), declared);
             (code, message, "remote-tool-error")
         }
-        ToolRpcError::ProtocolError(message)
-        | ToolRpcError::RemoteInternalError(message)
-        | ToolRpcError::ResourceExhausted(message) => (1, message, "rpc-error"),
-        _ => (1, "tool call failed".into(), "rpc-error"),
+        RpcError::ProtocolError(message)
+        | RpcError::RemoteInternalError(message)
+        | RpcError::Conflict(message)
+        | RpcError::CannotCancelRunning(message)
+        | RpcError::ResourceExhausted(message) => (1, message, "rpc-error"),
+        RpcError::RemoteAgentError(_)
+        | RpcError::RemoteToolError(
+            ToolError::InvalidToolName(_)
+            | ToolError::InvalidCommandPath(_)
+            | ToolError::InvalidResult(_),
+        ) => (1, "tool call failed".into(), "rpc-error"),
     }
 }
 
 struct Collection {
-    terminal: Result<host::InvocationResult, ToolRpcError>,
+    terminal: Result<host::InvocationResult, RpcError>,
     pumped: Result<(), &'static str>,
     stdout: Collected,
     stderr: Collected,
@@ -808,5 +815,118 @@ impl ModuleDef for ToolProcessBridge {
         exports.export("collectAsync", js_collect_async)?;
         exports.export("readOutput", js_read_output)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_rust::IntoTypedSchemaValue;
+    use golem_rust::schema::wit::wire::{AgentError, CustomToolError, ToolError};
+
+    #[test]
+    fn shared_rpc_failures_keep_process_exit_categories() {
+        let cases = [
+            (
+                RpcError::Cancelled("Cancelled".into()),
+                130,
+                "Cancelled",
+                "cancelled",
+            ),
+            (RpcError::Denied("denied".into()), 3, "denied", "denied"),
+            (
+                RpcError::NotFound("missing".into()),
+                127,
+                "missing",
+                "not-found",
+            ),
+            (
+                RpcError::ProtocolError("protocol".into()),
+                1,
+                "protocol",
+                "rpc-error",
+            ),
+            (
+                RpcError::RemoteInternalError("internal".into()),
+                1,
+                "internal",
+                "rpc-error",
+            ),
+            (
+                RpcError::Conflict("conflict".into()),
+                1,
+                "conflict",
+                "rpc-error",
+            ),
+            (
+                RpcError::CannotCancelRunning("running".into()),
+                1,
+                "running",
+                "rpc-error",
+            ),
+            (
+                RpcError::ResourceExhausted("limit".into()),
+                1,
+                "limit",
+                "rpc-error",
+            ),
+            (
+                RpcError::RemoteAgentError(AgentError::InvalidInput("agent input".into())),
+                1,
+                "tool call failed",
+                "rpc-error",
+            ),
+            (
+                RpcError::RemoteToolError(ToolError::InvalidInput("tool input".into())),
+                2,
+                "tool input",
+                "remote-tool-error",
+            ),
+            (
+                RpcError::RemoteToolError(ToolError::ConstraintViolation("constraint".into())),
+                2,
+                "constraint",
+                "remote-tool-error",
+            ),
+        ];
+        for (error, code, message, category) in cases {
+            assert_eq!(
+                rpc_error(error, &BTreeMap::new()),
+                (code, message.into(), category)
+            );
+        }
+    }
+
+    #[test]
+    fn other_tool_protocol_failures_keep_the_generic_exit() {
+        for error in [
+            ToolError::InvalidToolName("missing".into()),
+            ToolError::InvalidCommandPath(vec!["invalid".into()]),
+            ToolError::InvalidResult("invalid".into()),
+        ] {
+            assert_eq!(
+                rpc_error(RpcError::RemoteToolError(error), &BTreeMap::new()),
+                (1, "tool call failed".into(), "rpc-error"),
+            );
+        }
+    }
+
+    #[test]
+    fn custom_errors_keep_the_name_payload_and_declared_exit_status() {
+        for (name, code) in [("declared", 42), ("unknown", 1)] {
+            let payload = "bad value".to_string().into_typed_schema_value().unwrap();
+            let error = RpcError::RemoteToolError(ToolError::CustomError(CustomToolError {
+                name: name.into(),
+                payload: golem_rust::encode_typed_schema_value_owned(payload).unwrap(),
+            }));
+            assert_eq!(
+                rpc_error(error, &BTreeMap::from([("declared".into(), 42)])),
+                (
+                    code,
+                    format!("tool error: {name}: \"bad value\""),
+                    "remote-tool-error"
+                ),
+            );
+        }
     }
 }

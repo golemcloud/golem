@@ -7,10 +7,13 @@ use golem_rust::agentic::{
     register_agent_initiator, register_agent_type,
 };
 use golem_rust::golem_agentic::golem::agent::common::{
-    AgentError, AgentMode, AgentType, AgentTypeKind, Snapshotting,
+    AgentMode, AgentType, AgentTypeKind, Snapshotting,
 };
 use golem_rust::golem_agentic::golem::agent::host::WasmRpc;
-use golem_rust::schema::wit::{direct, wire::SchemaValueTree};
+use golem_rust::schema::wit::{
+    direct,
+    wire::{AgentError, SchemaValueTree},
+};
 
 struct MethodFailure {
     count: i64,

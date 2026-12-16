@@ -38,6 +38,11 @@ export type RemoteAgentError<Value = TypedSchemaValue> =
   | { readonly tag: 'custom-error'; readonly value: Value };
 
 export type RemoteCallErrorCause<Value = TypedSchemaValue> =
+  | {
+      readonly tag: 'remote-tool-error';
+      readonly error: import('golem:core/types@2.0.0').ToolError;
+    }
+  | { readonly tag: 'resource-exhausted'; readonly details: string }
   | { readonly tag: 'protocol-error'; readonly details: string }
   | { readonly tag: 'denied'; readonly details: string }
   | { readonly tag: 'not-found'; readonly details: string }
@@ -186,11 +191,19 @@ export class Invocation<T> {
         invocation.#resource,
         async (output) => f(await decode(output)),
         invocation.id,
+        invocation.decodeFailure
+          ? async (error) => f(await invocation.decodeFailure!(error))
+          : undefined,
       );
     };
   }
 
-  private constructor(resource: InvocationResource, decode: DecodeTerminal<T>, id: InvocationId) {
+  private constructor(
+    resource: InvocationResource,
+    decode: DecodeTerminal<T>,
+    id: InvocationId,
+    private readonly decodeFailure?: (error: RpcError) => T | Promise<T>,
+  ) {
     this.#resource = resource;
     this.#decode = decode;
     this.id = id;
@@ -202,7 +215,7 @@ export class Invocation<T> {
     decode: (
       result: import('golem:core/types@2.0.0').Result<
         import('golem:core/types@2.0.0').TypedSchemaValue | undefined,
-        import('golem:core/types@2.0.0').ToolRpcError
+        import('golem:core/types@2.0.0').RpcError
       >,
     ) => T | Promise<T>,
   ): Invocation<T> {
@@ -210,9 +223,10 @@ export class Invocation<T> {
       { raw, disposed: false, released: false, pending: 0 },
       (output) => {
         if (output.tag !== 'tool') throw new Error('Expected a tool invocation output');
-        return decode(output.val);
+        return decode({ tag: 'ok', val: output.val });
       },
       invocationIdFromHost(raw.id()),
+      (error) => decode({ tag: 'err', val: error }),
     );
   }
 
@@ -259,16 +273,20 @@ export class Invocation<T> {
     try {
       output = await this.#use((raw) => withSignal(signal, () => raw.await_()));
     } catch (error) {
+      if (this.decodeFailure) {
+        const rpc = error as RpcError;
+        const payload =
+          rpc?.tag === 'remote-tool-error' && rpc.val.tag === 'custom-error'
+            ? rpc.val.val.payload
+            : undefined;
+        return payload
+          ? withWireValueOwnership(payload, () => this.decodeFailure!(rpc))
+          : this.decodeFailure(rpc);
+      }
       throw invocationFailure(`Awaiting invocation ${this.id.toString()} failed`, error);
     }
     if (output.tag === 'tool') {
-      const terminal = output.val;
-      const payload =
-        terminal.tag === 'ok'
-          ? terminal.val
-          : terminal.val.tag === 'remote-tool-error' && terminal.val.val.tag === 'custom-error'
-            ? terminal.val.val.val.payload
-            : undefined;
+      const payload = output.val;
       if (payload) return withWireValueOwnership(payload, () => this.#decode(output));
     }
     return this.#decode(output);
@@ -436,6 +454,8 @@ function isRpcError(error: unknown): error is RpcError {
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'remote-tool-error':
+    case 'resource-exhausted':
       return true;
     default:
       return false;
@@ -458,9 +478,12 @@ function mapRemoteCallErrorCause<Value>(
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'resource-exhausted':
       return { tag: error.tag, details: error.val };
     case 'remote-agent-error':
       return { tag: error.tag, error: mapRemoteAgentError(error.val, decode) };
+    case 'remote-tool-error':
+      return { tag: error.tag, error: error.val };
   }
 }
 
@@ -475,7 +498,10 @@ function isRemoteCallErrorCause(cause: unknown): cause is RemoteCallErrorCause {
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'resource-exhausted':
       return typeof tagged.details === 'string';
+    case 'remote-tool-error':
+      return typeof tagged.error === 'object' && tagged.error !== null && 'tag' in tagged.error;
     case 'remote-agent-error':
       return isRemoteAgentError(tagged.error);
     default:
@@ -515,6 +541,7 @@ function mapRemoteAgentError<Value>(
 }
 
 function formatRemoteCallErrorCause(cause: RemoteCallErrorCause<unknown>): string {
+  if (cause.tag === 'remote-tool-error') return `${cause.tag}: ${cause.error.tag}`;
   if (cause.tag !== 'remote-agent-error') return `${cause.tag}: ${cause.details}`;
   return cause.error.tag === 'custom-error'
     ? 'remote-agent-error: custom-error'

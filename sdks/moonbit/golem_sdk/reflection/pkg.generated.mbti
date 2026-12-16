@@ -64,6 +64,8 @@ pub(all) enum AgentRpcError {
   Denied(String)
   NotFound(String)
   RemoteInternal(String)
+  RemoteTool(@types.ToolError)
+  ResourceExhausted(String)
   InvalidInput(String)
   InvalidMethod(String)
   InvalidType(String)

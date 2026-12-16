@@ -73,7 +73,7 @@ fn register_load_test_agent(restored : Array[LoadTestAgent]) -> Unit raise {
     name: "LoadTestAgent",
     agent_type: def.to_agent_type(),
     construct: (_input, _principal) => {
-      Err(@common.AgentError::InvalidInput("constructor must not run"))
+      Err(@types.AgentError::InvalidInput("constructor must not run"))
     },
     load_snapshot: Some((snapshot, context) => {
       guard snapshot is Binary(state) else {

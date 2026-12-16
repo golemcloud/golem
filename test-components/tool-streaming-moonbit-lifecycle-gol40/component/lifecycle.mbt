@@ -272,7 +272,7 @@ pub async fn MoonBitLifecycleGol40Caller::accepted_observe(
       abort("reconstructed scheduled invocation lost its cancellation terminal")
     }
     try cancelled.await_result() catch {
-      @agentHost.RpcError::Cancelled => ()
+      @types.RpcError::Cancelled(_) => ()
       error => raise error
     } noraise {
       _ => abort("cancelled scheduled invocation returned a result")
@@ -409,7 +409,7 @@ pub async fn MoonBitLifecycleGol40Caller::explicit_cancellation(
   }
   invocation.cancel()
   let resultTerminal = match invocation.get() {
-    Err(@tool.ToolError::Rpc(@tool.RpcError::Cancelled)) => "cancelled"
+    Err(@tool.ToolError::Rpc(@tool.RpcError::Cancelled(_))) => "cancelled"
     Ok(value) => "unexpected-ok:" + value.to_string()
     Err(_) => "unexpected"
   }

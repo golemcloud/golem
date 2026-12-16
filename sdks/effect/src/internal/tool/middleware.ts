@@ -1,4 +1,5 @@
 import type * as Common from "golem:tool/common@0.1.0"
+import type { RpcError } from "golem:core/types@2.0.0"
 import type * as UnderlyingWit from "golem:tool/underlying@0.1.0"
 import type * as StreamsWit from "golem:tool/streams@0.1.0"
 import type { Caller } from "../../InvocationContext.js"
@@ -30,9 +31,7 @@ import {
 } from "./model.js"
 
 /** Middleware invocation error. @since 1.6.0 @category errors */
-type MiddlewareErrorCause =
-  | Common.ToolError
-  | Exclude<UnderlyingWit.UnderlyingError, { tag: "tool-error" }>
+type MiddlewareErrorCause = Common.ToolError | Exclude<RpcError, { tag: "remote-tool-error" }>
 
 export class MiddlewareError extends Error {
   readonly _tag = "MiddlewareError"
@@ -926,13 +925,17 @@ export const toolMiddlewareGuest = {
 }
 
 const underlyingError = (cause: unknown): MiddlewareError => {
-  const error = cause as UnderlyingWit.UnderlyingError
+  const error = cause as RpcError
   switch (error?.tag) {
-    case "tool-error":
+    case "remote-tool-error":
       return new MiddlewareError(error.val)
     case "protocol-error":
     case "denied":
-    case "internal-error":
+    case "remote-internal-error":
+    case "remote-agent-error":
+    case "not-found":
+    case "conflict":
+    case "cannot-cancel-running":
     case "cancelled":
     case "resource-exhausted":
       return new MiddlewareError(error)
@@ -951,8 +954,13 @@ const underlyingError = (cause: unknown): MiddlewareError => {
 const exportMiddlewareError = (cause: MiddlewareErrorCause): Common.ToolError => {
   switch (cause.tag) {
     case "protocol-error":
-    case "internal-error":
+    case "remote-internal-error":
+    case "not-found":
+    case "conflict":
+    case "cannot-cancel-running":
       return { tag: "invalid-result", val: `${cause.tag}: ${cause.val}` }
+    case "remote-agent-error":
+      return { tag: "invalid-result", val: `remote agent error: ${cause.val.tag}` }
     case "denied":
       return { tag: "constraint-violation", val: cause.val }
     case "cancelled":

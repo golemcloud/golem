@@ -60,7 +60,7 @@ func startToolCallHost(
 		defer rpc.Drop()
 		res, returned := rpc.InvokeAndAwaitCancelable(&cancellation, path, input, stdinArg, stdoutArg, stderrArg)
 		if !returned {
-			e := types.MakeToolRpcErrorCancelled()
+			e := types.MakeRpcErrorCancelled("cancelled")
 			return toolOutcome{err: &e}
 		}
 		if res.Tag() == witTypes.ResultErr {

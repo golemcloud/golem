@@ -27,6 +27,7 @@ use crate::schema::render::{
     RenderError, from_json_value, to_json_value, to_reflection_json_schema,
 };
 use crate::schema::validation::validate_value;
+use crate::schema::wit::wire::AgentError;
 use crate::schema::{
     MetadataEnvelope, NamedFieldType, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
 };
@@ -240,6 +241,8 @@ pub enum GolemReflectError {
     RemoteNotFound(String),
     RemoteInternalError(String),
     RemoteAgent(RemoteAgentError),
+    RemoteTool(super::tool_client::ToolError<std::convert::Infallible>),
+    ResourceExhausted(String),
     Conflict(String),
     /// The awaited invocation was cancelled before it started.
     Cancelled(String),
@@ -247,7 +250,7 @@ pub enum GolemReflectError {
     CannotCancelRunning(String),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RemoteAgentError {
     InvalidInput(String),
     InvalidMethod(String),
@@ -289,6 +292,8 @@ impl Display for GolemReflectError {
                 write!(f, "remote internal error: {message}")
             }
             Self::RemoteAgent(error) => write!(f, "remote agent error: {error}"),
+            Self::RemoteTool(error) => write!(f, "remote tool error: {error}"),
+            Self::ResourceExhausted(message) => write!(f, "resource exhausted: {message}"),
             Self::Conflict(message) => write!(f, "agent conflict: {message}"),
             Self::Cancelled(message) => write!(f, "invocation cancelled: {message}"),
             Self::CannotCancelRunning(message) => {
@@ -1334,20 +1339,32 @@ impl From<host::InvocationStatus> for InvocationStatus {
 }
 
 type WireOutput = Option<crate::schema::wit::wire::SchemaValueTree>;
-pub(crate) type ToolWireResult = Result<
-    Option<crate::schema::wit::wire::TypedSchemaValue>,
-    crate::schema::wit::wire::ToolRpcError,
->;
-type DecodeOutput<T> = Rc<dyn Fn(host::InvocationOutput) -> Result<T, GolemReflectError>>;
+pub(crate) type ToolWireResult =
+    Result<Option<crate::schema::wit::wire::TypedSchemaValue>, crate::schema::wit::wire::RpcError>;
+type DecodeOutput<T> =
+    Rc<dyn Fn(Result<host::InvocationOutput, host::RpcError>) -> Result<T, GolemReflectError>>;
 
 fn decode_agent_output<T>(
-    output: host::InvocationOutput,
+    output: Result<host::InvocationOutput, host::RpcError>,
     decode: &impl Fn(WireOutput) -> Result<T, GolemReflectError>,
 ) -> Result<T, GolemReflectError> {
-    match output {
+    match output.map_err(rpc_error_to_reflect)? {
         host::InvocationOutput::Agent(value) => decode(value),
         host::InvocationOutput::Tool(_) => Err(GolemReflectError::ProtocolError(
             "expected an agent invocation output, got tool".to_string(),
+        )),
+    }
+}
+
+fn decode_tool_output<T>(
+    output: Result<host::InvocationOutput, host::RpcError>,
+    decode: &impl Fn(ToolWireResult) -> T,
+) -> Result<T, GolemReflectError> {
+    match output {
+        Ok(host::InvocationOutput::Tool(value)) => Ok(decode(Ok(value))),
+        Err(error) => Ok(decode(Err(error))),
+        Ok(host::InvocationOutput::Agent(_)) => Err(GolemReflectError::ProtocolError(
+            "expected a tool invocation output, got agent".to_string(),
         )),
     }
 }
@@ -1419,12 +1436,7 @@ impl<T> Invocation<T> {
         Ok(Self {
             id: OwnedInvocationId::from_wire(raw.id())?,
             raw,
-            decode: Rc::new(move |output| match output {
-                host::InvocationOutput::Tool(value) => Ok(decode(value)),
-                host::InvocationOutput::Agent(_) => Err(GolemReflectError::ProtocolError(
-                    "expected a tool invocation output, got agent".to_string(),
-                )),
-            }),
+            decode: Rc::new(move |output| decode_tool_output(output, &decode)),
         })
     }
 
@@ -1484,7 +1496,7 @@ impl<T> Invocation<T> {
     /// Fails with [`GolemReflectError::Cancelled`] when the invocation was cancelled before it
     /// started.
     pub async fn await_result(&self) -> Result<T, GolemReflectError> {
-        let output = self.raw.await_().await.map_err(rpc_error_to_reflect)?;
+        let output = self.raw.await_().await;
         (self.decode)(output)
     }
 
@@ -1653,6 +1665,12 @@ pub fn rpc_error_to_reflect(error: host::RpcError) -> GolemReflectError {
         host::RpcError::RemoteAgentError(error) => {
             GolemReflectError::RemoteAgent(remote_agent_error(error))
         }
+        host::RpcError::RemoteToolError(error) => GolemReflectError::RemoteTool(
+            super::tool_client::map_rpc_error(host::RpcError::RemoteToolError(error), &|_, _| {
+                Ok(None)
+            }),
+        ),
+        host::RpcError::ResourceExhausted(message) => GolemReflectError::ResourceExhausted(message),
         host::RpcError::Conflict(message) => GolemReflectError::Conflict(message),
         host::RpcError::Cancelled(message) => GolemReflectError::Cancelled(message),
         host::RpcError::CannotCancelRunning(message) => {
@@ -1663,45 +1681,13 @@ pub fn rpc_error_to_reflect(error: host::RpcError) -> GolemReflectError {
 
 #[doc(hidden)]
 pub fn agentic_rpc_error_to_reflect(
-    error: crate::golem_agentic::golem::agent::host::RpcError,
+    error: crate::schema::wit::wire::RpcError,
 ) -> GolemReflectError {
-    use crate::golem_agentic::golem::agent::host::RpcError;
-    match error {
-        RpcError::ProtocolError(message) => GolemReflectError::ProtocolError(message),
-        RpcError::Denied(message) => GolemReflectError::Denied(message),
-        RpcError::NotFound(message) => GolemReflectError::RemoteNotFound(message),
-        RpcError::RemoteInternalError(message) => GolemReflectError::RemoteInternalError(message),
-        RpcError::RemoteAgentError(error) => {
-            GolemReflectError::RemoteAgent(agentic_remote_agent_error(error))
-        }
-        RpcError::Conflict(message) => GolemReflectError::Conflict(message),
-        RpcError::Cancelled(message) => GolemReflectError::Cancelled(message),
-        RpcError::CannotCancelRunning(message) => GolemReflectError::CannotCancelRunning(message),
-    }
+    rpc_error_to_reflect(error)
 }
 
 #[doc(hidden)]
-pub fn agent_error_to_reflect(error: wire_common::AgentError) -> GolemReflectError {
-    match error {
-        wire_common::AgentError::InvalidInput(message) => GolemReflectError::InvalidInput(message),
-        wire_common::AgentError::InvalidMethod(message) => {
-            GolemReflectError::RemoteAgent(RemoteAgentError::InvalidMethod(message))
-        }
-        wire_common::AgentError::InvalidType(message) => GolemReflectError::InvalidType(message),
-        wire_common::AgentError::InvalidAgentId(message) => {
-            GolemReflectError::InvalidAgentId(message)
-        }
-        wire_common::AgentError::CustomError(value) => {
-            GolemReflectError::RemoteAgent(decode_custom_error(value))
-        }
-    }
-}
-
-#[doc(hidden)]
-pub fn agentic_agent_error_to_reflect(
-    error: crate::golem_agentic::golem::agent::common::AgentError,
-) -> GolemReflectError {
-    use crate::golem_agentic::golem::agent::common::AgentError;
+pub fn agent_error_to_reflect(error: AgentError) -> GolemReflectError {
     match error {
         AgentError::InvalidInput(message) => GolemReflectError::InvalidInput(message),
         AgentError::InvalidMethod(message) => {
@@ -1715,22 +1701,14 @@ pub fn agentic_agent_error_to_reflect(
     }
 }
 
-fn remote_agent_error(error: wire_common::AgentError) -> RemoteAgentError {
-    match error {
-        wire_common::AgentError::InvalidInput(message) => RemoteAgentError::InvalidInput(message),
-        wire_common::AgentError::InvalidMethod(message) => RemoteAgentError::InvalidMethod(message),
-        wire_common::AgentError::InvalidType(message) => RemoteAgentError::InvalidType(message),
-        wire_common::AgentError::InvalidAgentId(message) => {
-            RemoteAgentError::InvalidAgentId(message)
-        }
-        wire_common::AgentError::CustomError(value) => decode_custom_error(value),
-    }
+#[doc(hidden)]
+pub fn agentic_agent_error_to_reflect(
+    error: crate::schema::wit::wire::AgentError,
+) -> GolemReflectError {
+    agent_error_to_reflect(error)
 }
 
-fn agentic_remote_agent_error(
-    error: crate::golem_agentic::golem::agent::common::AgentError,
-) -> RemoteAgentError {
-    use crate::golem_agentic::golem::agent::common::AgentError;
+pub(crate) fn remote_agent_error(error: AgentError) -> RemoteAgentError {
     match error {
         AgentError::InvalidInput(message) => RemoteAgentError::InvalidInput(message),
         AgentError::InvalidMethod(message) => RemoteAgentError::InvalidMethod(message),
@@ -1741,7 +1719,7 @@ fn agentic_remote_agent_error(
 }
 
 fn decode_custom_error(value: crate::schema::wit::wire::TypedSchemaValue) -> RemoteAgentError {
-    match crate::decode_typed_schema_value(&value) {
+    match crate::decode_typed_schema_value_owned(value) {
         Ok(value) => RemoteAgentError::Custom(Box::new(value)),
         Err(error) => RemoteAgentError::MalformedCustomError(error.to_string()),
     }
@@ -1767,6 +1745,42 @@ mod tests {
     use std::collections::HashSet;
     use std::rc::Rc;
     use test_r::test;
+
+    #[test]
+    fn accepted_tool_terminal_failures_reach_the_typed_decoder() {
+        use crate::agentic::tool_client::{ToolError, model_tool_decoder};
+        use crate::schema::wit::wire::{CustomToolError, RpcError, ToolError as WireToolError};
+        use crate::{FromSchema, IntoTypedSchemaValue};
+
+        let decoder = model_tool_decoder(
+            |_| Ok::<_, ToolError<String>>(()),
+            |name, value| {
+                assert_eq!(name, "declared-failure");
+                String::from_value(value.value())
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            },
+        );
+        let payload = "failure payload"
+            .to_string()
+            .into_typed_schema_value()
+            .unwrap();
+        let error = RpcError::RemoteToolError(WireToolError::CustomError(CustomToolError {
+            name: "declared-failure".to_string(),
+            payload: crate::encode_typed_schema_value_owned(payload).unwrap(),
+        }));
+        let decoded = super::decode_tool_output(Err(error), &decoder).unwrap();
+        assert_eq!(decoded, Err(ToolError::Tool("failure payload".to_string())));
+        assert!(
+            super::decode_tool_output(Ok(super::host::InvocationOutput::Tool(None)), &decoder)
+                .unwrap()
+                .is_ok()
+        );
+        assert!(matches!(
+            super::decode_tool_output(Ok(super::host::InvocationOutput::Agent(None)), &decoder),
+            Err(GolemReflectError::ProtocolError(_))
+        ));
+    }
 
     #[test]
     fn invocation_ids_preserve_agent_and_standalone_tool_owners() {

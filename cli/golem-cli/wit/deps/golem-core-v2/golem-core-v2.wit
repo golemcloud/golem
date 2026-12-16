@@ -704,24 +704,40 @@ interface types {
         custom-error(custom-tool-error),
     }
 
-    variant tool-rpc-error {
+    /// Agent-level failures returned by an agent export.
+    variant agent-error {
+        invalid-input(string),
+        invalid-method(string),
+        invalid-type(string),
+        invalid-agent-id(string),
+        custom-error(typed-schema-value),
+    }
+
+    /// Failures of an agent or tool RPC operation, including its remote outcome.
+    variant rpc-error {
         protocol-error(string),
         denied(string),
         not-found(string),
         remote-internal-error(string),
+        remote-agent-error(agent-error),
         remote-tool-error(tool-error),
-        /// The operation's explicit cancellation won terminal arbitration.
-        cancelled,
+        /// A keyed create found an agent that already has the key.
+        conflict(string),
+        /// The invocation was withdrawn before starting, or explicit nested-call
+        /// cancellation won terminal arbitration.
+        cancelled(string),
+        /// Cancellation found an accepted invocation already running.
+        cannot-cancel-running(string),
         /// A filesystem-capable input or output attachment exceeded the
         /// configured per-direction retained-byte limit.
         resource-exhausted(string),
     }
 
-    /// The structured terminal of an accepted invocation. Tool results retain
-    /// their schema and declared failure payload, independently of attachments.
+    /// The successful structured output of an accepted invocation, independent
+    /// of its attachments. Failures are returned through rpc-error.
     variant invocation-output {
         agent(option<schema-value-tree>),
-        tool(result<option<typed-schema-value>, tool-rpc-error>),
+        tool(option<typed-schema-value>),
     }
 
 }

@@ -36,11 +36,11 @@ func HostInvocationOps(raw *host.Invocation) InvocationOps {
 	runtime.AddCleanup(h, func(r *host.Invocation) { r.Drop() }, raw)
 	return InvocationOps{
 		ID:     raw.Id(),
-		Status: func() witTypes.Result[host.InvocationStatus, host.RpcError] { return h.raw.Status() },
-		Await: func() witTypes.Result[types.InvocationOutput, host.RpcError] {
+		Status: func() witTypes.Result[host.InvocationStatus, types.RpcError] { return h.raw.Status() },
+		Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
 			return h.raw.Await()
 		},
-		Cancel: func() witTypes.Result[bool, host.RpcError] { return h.raw.Cancel() },
+		Cancel: func() witTypes.Result[bool, types.RpcError] { return h.raw.Cancel() },
 	}
 }
 

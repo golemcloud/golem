@@ -191,7 +191,9 @@ fn await_preserves_tool_result_schemas_and_declared_errors() {
                 )),
             ))))
             .unwrap(),
-            Ok(SerializableInvocationOutput::Tool(expected)),
+            expected
+                .map(SerializableInvocationOutput::Tool)
+                .map_err(RpcError::from),
         );
     }
     assert!(

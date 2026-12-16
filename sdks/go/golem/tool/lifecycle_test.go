@@ -45,7 +45,7 @@ func TestCloseDuringReadIsPermanentAndIndependent(t *testing.T) {
 	var drops, cancels atomic.Int32
 	stdout := &byteReader{src: s, release: func() { drops.Add(1) }}
 	stderr := &byteReader{src: &fakeSource{items: []streamItem{chunk("sibling")}}}
-	i := newInvocation(toolCall{stdout: stdout, stderr: stderr, cancel: func() { cancels.Add(1) }, wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+	i := newInvocation(toolCall{stdout: stdout, stderr: stderr, cancel: func() { cancels.Add(1) }, wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 		return witTypes.None[types.TypedSchemaValue](), nil
 	}}, func(toolCall) (int, error) { return 71, nil })
 	r := i.Stdout()
@@ -86,7 +86,7 @@ func TestInvocationConcurrentWaitCancelDetach(t *testing.T) {
 		entered, settle := make(chan struct{}), make(chan struct{})
 		var gets, drops, cancels, decodes, disposes atomic.Int32
 		call := guardCancel(toolCall{
-			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 				gets.Add(1)
 				close(entered)
 				<-settle
@@ -153,7 +153,7 @@ func TestDetachBeforeWaitDoesNotCancelOrCloseOutputs(t *testing.T) {
 	var drops int
 	i := newInvocation(guardCancel(toolCall{
 		stdout: &byteReader{src: &fakeSource{items: []streamItem{chunk("still running")}}},
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			t.Fatal("detached Get reached host")
 			return witTypes.None[types.TypedSchemaValue](), nil
 		},
@@ -197,7 +197,7 @@ func TestDetachedWaitDrainsUntakenOutputs(t *testing.T) {
 			i := newInvocation(guardCancel(toolCall{
 				stdout: &byteReader{src: stdout, release: func() { close(stdoutDone) }},
 				stderr: &byteReader{src: stderr, release: func() { close(stderrDone) }},
-				wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+				wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 					t.Error("detached Wait observed the result")
 					return witTypes.None[types.TypedSchemaValue](), nil
 				},
@@ -251,7 +251,7 @@ func TestClosedMiddlewareOutputKeepsSiblingAndResult(t *testing.T) {
 		i := newInvocation(guardCancel(toolCall{
 			stdout: &byteReader{src: &fakeSource{items: []streamItem{chunk("closed bytes")}}, release: func() { releases++ }},
 			stderr: &byteReader{src: &fakeSource{items: []streamItem{chunk("kept bytes")}}},
-			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 				return witTypes.None[types.TypedSchemaValue](), nil
 			},
 			cancel: func() { t.Error("output closure cancelled invocation") },
@@ -353,10 +353,10 @@ func TestToolUnitResultRejectsUnexpectedPayloadAndPreservesDeclaredErrors(t *tes
 			gets, drops := 0, 0
 			startToolCall = func(string, []string, types.TypedSchemaValue, io.Reader, Streams) (toolCall, error) {
 				return guardCancel(toolCall{
-					wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+					wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 						gets++
 						if declaredError {
-							err := types.MakeToolRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{Name: "expected", Payload: payload}))
+							err := types.MakeRpcErrorRemoteToolError(types.MakeToolErrorCustomError(types.CustomToolError{Name: "expected", Payload: payload}))
 							return witTypes.None[types.TypedSchemaValue](), &err
 						}
 						return witTypes.Some(payload), nil
@@ -401,7 +401,7 @@ func TestToolUnitResultRejectsUnexpectedPayloadAndPreservesDeclaredErrors(t *tes
 
 func TestInvocationDropPanicPreservesWaitPanic(t *testing.T) {
 	i := newInvocation(guardCancel(toolCall{
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) { panic("original") },
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) { panic("original") },
 		drop: func() { panic("drop") },
 	}), func(toolCall) (int, error) { return 0, nil })
 	var wg sync.WaitGroup
@@ -434,7 +434,7 @@ func TestDetachReleasesCachedRawResultWithoutWaitingForOutput(t *testing.T) {
 	ready, disposed, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	i := newInvocation(guardCancel(toolCall{
 		stdout: &byteReader{src: s},
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			close(ready)
 			return witTypes.Some(types.TypedSchemaValue{}), nil
 		},
@@ -491,7 +491,7 @@ func TestDetachedMiddlewareDoesNotDropActiveWriter(t *testing.T) {
 	ready, disposed, handlerDone, cleanupStarted := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	i := newInvocation(guardCancel(toolCall{
 		stdout: &byteReader{src: &fakeSource{items: []streamItem{chunk("kept")}}},
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			close(ready)
 			return witTypes.Some(types.TypedSchemaValue{}), nil
 		},

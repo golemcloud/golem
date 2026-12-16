@@ -112,7 +112,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
             |result| HostResponseGolemRpcInvocationStatus { result },
         )
         .await?;
-        Ok(status_to_wire(response.result))
+        Ok(accessor.with(|mut access| status_to_wire(response.result, access.get())))
     }
 
     async fn await_(
@@ -172,7 +172,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
             |result| HostResponseGolemRpcInvocationCancel { result },
         )
         .await?;
-        Ok(rpc_result_to_wire(response.result))
+        Ok(accessor.with(|mut access| rpc_result_to_wire(response.result, access.get())))
     }
 }
 
@@ -425,10 +425,14 @@ fn awaited_output(
         Some(invocation_session_result::Result::ToolResult(value)) => {
             let result = golem_common::model::oplog::PublicExternalToolResult::try_from(value)
                 .map_err(WorkerExecutorError::runtime)?;
-            Ok(Ok(SerializableInvocationOutput::Tool(match result {
-                golem_common::model::oplog::PublicExternalToolResult::Success(value) => Ok(value),
-                golem_common::model::oplog::PublicExternalToolResult::Failure(error) => Err(error),
-            })))
+            Ok(match result {
+                golem_common::model::oplog::PublicExternalToolResult::Success(value) => {
+                    Ok(SerializableInvocationOutput::Tool(value))
+                }
+                golem_common::model::oplog::PublicExternalToolResult::Failure(error) => {
+                    Err(error.into())
+                }
+            })
         }
         None => Err(WorkerExecutorError::runtime(
             "invocation handle returned an output without a result",
@@ -442,16 +446,12 @@ async fn admit_output_secret_holds<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     result: Result<SerializableInvocationOutput, InternalRpcError>,
 ) -> Result<Result<SerializableInvocationOutput, InternalRpcError>, WorkerExecutorError> {
-    use golem_common::model::oplog::types::{SerializableToolError, SerializableToolRpcError};
+    use golem_common::model::oplog::types::SerializableToolError;
 
     let value = match &result {
         Ok(SerializableInvocationOutput::Agent(value)) => Some(value),
-        Ok(SerializableInvocationOutput::Tool(Ok(value))) => {
-            value.result.as_ref().map(|v| v.value())
-        }
-        Ok(SerializableInvocationOutput::Tool(Err(SerializableToolRpcError::RemoteToolError(
-            error,
-        )))) => match error.as_ref() {
+        Ok(SerializableInvocationOutput::Tool(value)) => value.result.as_ref().map(|v| v.value()),
+        Err(InternalRpcError::RemoteToolError { error }) => match error.as_ref() {
             SerializableToolError::CustomError(error) => Some(error.payload.value()),
             _ => None,
         },
@@ -473,12 +473,11 @@ fn output_to_wire<Ctx: WorkerCtx>(
         Ok(SerializableInvocationOutput::Agent(value)) => Ok(Ok(
             core_wire::InvocationOutput::Agent(schema_value_to_wire_output(&value, ctx)?),
         )),
-        Ok(SerializableInvocationOutput::Tool(result)) => {
-            Ok(Ok(core_wire::InvocationOutput::Tool(
-                crate::durable_host::tool::project_tool_response_value(result, ctx),
-            )))
-        }
-        Err(error) => Ok(Err(InternalRpcError::from(error).into())),
+        Ok(SerializableInvocationOutput::Tool(result)) => Ok(
+            crate::durable_host::tool::project_tool_response_value(Ok(result), ctx)
+                .map(core_wire::InvocationOutput::Tool),
+        ),
+        Err(error) => Ok(Err(InternalRpcError::from(error).into_wit(ctx))),
     }
 }
 
@@ -517,10 +516,11 @@ fn lifecycle_status(state: i32) -> Result<SerializableInvocationStatus, WorkerEx
     })
 }
 
-fn status_to_wire(
+fn status_to_wire<Ctx: WorkerCtx>(
     result: Result<SerializableInvocationStatus, SerializableRpcError>,
+    ctx: &mut DurableWorkerCtx<Ctx>,
 ) -> Result<InvocationStatus, RpcError> {
-    rpc_result_to_wire(result).map(|status| match status {
+    rpc_result_to_wire(result, ctx).map(|status| match status {
         SerializableInvocationStatus::Pending => InvocationStatus::Pending,
         SerializableInvocationStatus::Scheduled => InvocationStatus::Scheduled,
         SerializableInvocationStatus::Running => InvocationStatus::Running,
@@ -534,8 +534,11 @@ fn status_to_wire(
     })
 }
 
-fn rpc_result_to_wire<T>(result: Result<T, SerializableRpcError>) -> Result<T, RpcError> {
-    result.map_err(|error| InternalRpcError::from(error).into())
+fn rpc_result_to_wire<T, Ctx: WorkerCtx>(
+    result: Result<T, SerializableRpcError>,
+    ctx: &mut DurableWorkerCtx<Ctx>,
+) -> Result<T, RpcError> {
+    result.map_err(|error| InternalRpcError::from(error).into_wit(ctx))
 }
 
 #[cfg(test)]

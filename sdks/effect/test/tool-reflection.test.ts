@@ -33,7 +33,7 @@ describe("native tool reflection", () => {
         owner: { tag: "tool", val: "effect-reflection" },
         id: { highBits: 1n, lowBits: 2n },
       }),
-      await_: async () => ({ tag: "tool", val: { tag: "ok", val: payload } }),
+      await_: async () => ({ tag: "tool", val: payload }),
       [Symbol.dispose]: vi.fn(),
     }
     const trigger = vi.fn(async () => raw)
@@ -113,18 +113,14 @@ describe("native tool reflection", () => {
       payload.graph = schemaGraphToWit({ defs: new Map(), root: t.bool() })
     const rawInvocation = {
       id: () => ({ owner: { tag: "tool", val: "ownership" }, id: { highBits: 1n, lowBits: 2n } }),
-      await_: async () => ({
-        tag: "tool",
-        val: mode.endsWith("MalformedError")
-          ? {
-              tag: "err",
-              val: {
-                tag: "remote-tool-error",
-                val: { tag: "custom-error", val: { name: "custom", payload } },
-              },
-            }
-          : { tag: "ok", val: payload },
-      }),
+      await_: async () => {
+        if (mode.endsWith("MalformedError"))
+          throw {
+            tag: "remote-tool-error",
+            val: { tag: "custom-error", val: { name: "custom", payload } },
+          }
+        return { tag: "tool", val: payload }
+      },
       [Symbol.dispose]: vi.fn(),
     }
     const failedOutput = async function* () {

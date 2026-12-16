@@ -13,7 +13,7 @@ import {
   mapSettledToolResult,
   splitToolRpcError,
   startedToolInvocation,
-  type ToolRpcError,
+  type RpcError,
 } from '../src/bridge/tool';
 import { permissionCardFromSchemaValue, secretHandleFromSchemaValue } from '../src/bridge/schema';
 import { ToolRegistry } from '../src/internal/registry/toolRegistry';
@@ -46,7 +46,7 @@ function nativeCall(operation: {
   const abort = () => operation.cancel();
   signal?.addEventListener('abort', abort, { once: true });
   const discard = async (result?: InvocationResult, error?: unknown) => {
-    const rpc = error as ToolRpcError | undefined;
+    const rpc = error as RpcError | undefined;
     const payload =
       result?.result ??
       (rpc?.tag === 'remote-tool-error' && rpc.val.tag === 'custom-error'
@@ -155,7 +155,7 @@ describe('GOL-40 TypeScript SDK terminal acceptance', () => {
         },
         (error) => {
           if (kind === 'decoded-error')
-            throw splitToolRpcError(error as ToolRpcError, (_name, typed) => ({
+            throw splitToolRpcError(error as RpcError, (_name, typed) => ({
               tag: 'denied',
               value: secretHandleFromSchemaValue(typed.value),
             }));

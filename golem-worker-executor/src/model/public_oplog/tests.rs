@@ -3231,31 +3231,33 @@ fn invocation_handle_public_result_retains_tool_values_and_errors() {
     use golem_common::model::oplog::payload::HostResponseGolemRpcInvocationAwait;
     use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
     use golem_common::model::oplog::types::{
-        SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
-        SerializableToolRpcError,
+        SerializableCustomToolError, SerializableRpcError, SerializableToolError,
+        SerializableToolInvocationResult,
     };
     use golem_common::schema::FromSchema;
 
     for result in [
-        Ok(SerializableToolInvocationResult {
-            result: Some(Box::new(
-                ("found".to_string(), 83_u32)
-                    .into_typed_schema_value()
-                    .unwrap(),
-            )),
+        Ok(SerializableInvocationOutput::Tool(
+            SerializableToolInvocationResult {
+                result: Some(Box::new(
+                    ("found".to_string(), 83_u32)
+                        .into_typed_schema_value()
+                        .unwrap(),
+                )),
+            },
+        )),
+        Err(SerializableRpcError::RemoteToolError {
+            error: Box::new(SerializableToolError::CustomError(Box::new(
+                SerializableCustomToolError {
+                    name: "missing-record".into(),
+                    payload: (41_u64, "reason".to_string())
+                        .into_typed_schema_value()
+                        .unwrap(),
+                },
+            ))),
         }),
-        Err(SerializableToolRpcError::RemoteToolError(Box::new(
-            SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
-                name: "missing-record".into(),
-                payload: (41_u64, "reason".to_string())
-                    .into_typed_schema_value()
-                    .unwrap(),
-            })),
-        ))),
     ] {
-        let expected = HostResponseGolemRpcInvocationAwait {
-            result: Ok(SerializableInvocationOutput::Tool(result)),
-        };
+        let expected = HostResponseGolemRpcInvocationAwait { result };
         let public = host_response_to_public_value(expected.clone().into()).unwrap();
         let restored = HostResponseGolemRpcInvocationAwait::from_value(public.value()).unwrap();
         assert_eq!(restored, expected);

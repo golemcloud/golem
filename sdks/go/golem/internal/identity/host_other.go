@@ -16,22 +16,22 @@ import (
 const offWasm = "golem: identity operations are only available on the wasm target"
 
 var platform = operations{
-	upsert: func(string, types.SchemaValueTree) witTypes.Result[*host.WasmRpc, host.RpcError] {
+	upsert: func(string, types.SchemaValueTree) witTypes.Result[*host.WasmRpc, types.RpcError] {
 		panic(offWasm)
 	},
-	getByID: func(string, types.AgentId) witTypes.Result[*host.WasmRpc, host.RpcError] {
+	getByID: func(string, types.AgentId) witTypes.Result[*host.WasmRpc, types.RpcError] {
 		panic(offWasm)
 	},
-	create: func(string, types.SchemaValueTree, host.CreateOptions) witTypes.Result[host.Created, host.RpcError] {
+	create: func(string, types.SchemaValueTree, host.CreateOptions) witTypes.Result[host.Created, types.RpcError] {
 		panic(offWasm)
 	},
-	lookup: func(string, types.SchemaValueTree) witTypes.Result[witTypes.Option[types.AgentId], host.RpcError] {
+	lookup: func(string, types.SchemaValueTree) witTypes.Result[witTypes.Option[types.AgentId], types.RpcError] {
 		panic(offWasm)
 	},
-	bindSelf: func() witTypes.Result[witTypes.Tuple2[types.AgentId, *host.WasmRpc], host.RpcError] {
+	bindSelf: func() witTypes.Result[witTypes.Tuple2[types.AgentId, *host.WasmRpc], types.RpcError] {
 		panic(offWasm)
 	},
-	agentID: func(*host.WasmRpc) witTypes.Result[types.AgentId, host.RpcError] {
+	agentID: func(*host.WasmRpc) witTypes.Result[types.AgentId, types.RpcError] {
 		panic(offWasm)
 	},
 	typeOf: func(types.AgentId) witTypes.Option[string] { panic(offWasm) },

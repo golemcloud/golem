@@ -19,6 +19,7 @@ package golem.runtime.rpc.host
 import golem.{Datetime, FutureInterop, InvocationId}
 import golem.host.js.{JsAgentId, JsDatetime}
 import golem.host.js.schema.{JsAgentError, JsSchemaValueTree, JsTypedAgentConfigValue, JsUuid}
+import golem.host.js.tool.JsToolError
 import golem.runtime.rpc.{InvocationMetadata, InvocationResult}
 
 import scala.concurrent.Future
@@ -28,7 +29,7 @@ import scala.util.control.NonFatal
 import scala.scalajs.js.annotation.{JSImport, JSName}
 
 // ---------------------------------------------------------------------------
-// `golem:agent/host@2.0.0` `rpc-error` JS facade (schema-native variant).
+// `golem:core/types@2.0.0` `rpc-error` JS facade (schema-native variant).
 //
 // The `remote-agent-error` payload carries the schema `JsAgentError` (whose
 // `custom-error` is a `JsTypedSchemaValue`); the string-carrying cases follow
@@ -48,6 +49,11 @@ sealed trait JsRpcErrorString extends JsRpcError {
 @js.native
 sealed trait JsRpcErrorRemoteAgent extends JsRpcError {
   @JSName("val") def value: JsAgentError = js.native
+}
+
+@js.native
+sealed trait JsRpcErrorRemoteTool extends JsRpcError {
+  @JSName("val") def value: JsToolError = js.native
 }
 
 private[golem] object WasmRpcApi {
@@ -133,12 +139,16 @@ private[golem] object WasmRpcApi {
           RpcError("remote-internal-error", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "remote-agent-error" =>
           RpcError("remote-agent-error", None, Some(value.asInstanceOf[JsRpcErrorRemoteAgent].value))
+        case "remote-tool-error" =>
+          RpcError("remote-tool-error", toolError = Some(value.asInstanceOf[JsRpcErrorRemoteTool].value))
         case "conflict" =>
           RpcError("conflict", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "cancelled" =>
           RpcError("cancelled", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "cannot-cancel-running" =>
           RpcError("cannot-cancel-running", Some(value.asInstanceOf[JsRpcErrorString].value))
+        case "resource-exhausted" =>
+          RpcError("resource-exhausted", Some(value.asInstanceOf[JsRpcErrorString].value))
         case other =>
           RpcError(other, None)
       }
@@ -203,10 +213,11 @@ private[golem] object WasmRpcApi {
   final case class RpcError(
     kind: String,
     message: Option[String] = None,
-    agentError: Option[JsAgentError] = None
+    agentError: Option[JsAgentError] = None,
+    toolError: Option[JsToolError] = None
   ) {
     override def toString: String =
-      agentError match {
+      agentError.orElse(toolError) match {
         case Some(err) =>
           val rendered =
             try js.JSON.stringify(err.asInstanceOf[js.Any])

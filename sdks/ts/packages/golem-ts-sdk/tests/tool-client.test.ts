@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { PermissionCard as RawPermissionCard } from 'golem:core/types@2.0.0';
-import type { ToolRpcError as RpcError } from 'golem:core/types@2.0.0';
+import type { RpcError } from 'golem:core/types@2.0.0';
 import { createStdin, createOutput, ToolRpc } from 'golem:tool/host@0.1.0';
 import { type as arkType } from 'arktype';
 import { describe, expect, it, vi } from 'vitest';
