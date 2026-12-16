@@ -23,9 +23,9 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const MAX_PACKET_BYTES: usize = 48_000;
-pub const MAX_CHECKS: usize = 64;
-const MAX_SOURCE_BYTES: usize = 1_000_000;
+mod config;
+use config::{Config, Execution, Preparation, calibration_hash, merge};
+
 const AST_GREP_VERSION: &str = "ast-grep 0.51.4";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -37,11 +37,25 @@ pub struct Scope {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ContextRule {
     pub role: String,
+    #[serde(default)]
     pub paths: Vec<String>,
-    pub selector: Value,
+    pub selector: Option<Value>,
+    #[serde(default = "nodes")]
+    pub selection: String,
+    #[serde(default = "candidate_source")]
+    pub source: String,
+    pub lines: Option<[usize; 2]>,
+    pub max_distance: Option<usize>,
+}
+
+fn nodes() -> String {
+    "nodes".into()
+}
+fn candidate_source() -> String {
+    "candidate".into()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -54,6 +68,8 @@ pub struct Rule {
     pub policy: String,
     pub exceptions: Vec<String>,
     pub context: Vec<ContextRule>,
+    #[serde(default)]
+    pub execution: BTreeMap<String, Value>,
 }
 
 fn globs(patterns: &[String]) -> Result<GlobSet> {
@@ -129,8 +145,43 @@ pub fn parse_rule(text: &str) -> Result<Rule> {
             "Duplicate or empty context role"
         );
         ensure!(
-            !context.paths.is_empty() && context.selector.is_object(),
-            "A context role needs paths and a selector"
+            !context.paths.is_empty()
+                && (context.selection == "text"
+                    || context.selector.as_ref().is_some_and(Value::is_object)),
+            "A context role needs paths and a selector (except text)"
+        );
+        ensure!(
+            ["nodes", "enclosing", "nearby", "text"].contains(&context.selection.as_str()),
+            "Unknown context selection"
+        );
+        ensure!(
+            ["candidate", "base"].contains(&context.source.as_str()),
+            "Unknown context source"
+        );
+        ensure!(
+            context.selection != "text" || context.selector.is_none(),
+            "Text context cannot have a selector"
+        );
+        ensure!(
+            context.lines.is_none() || context.selection == "text",
+            "lines only applies to text context"
+        );
+        ensure!(
+            context.lines.is_none_or(|[a, b]| a > 0 && b >= a),
+            "Invalid text line range"
+        );
+        ensure!(
+            context.max_distance.is_none() || context.selection == "nearby",
+            "maxDistance only applies to nearby context"
+        );
+        ensure!(
+            context.selection != "nearby" || context.max_distance.is_some_and(|v| v > 0),
+            "Nearby context needs a positive maxDistance"
+        );
+        ensure!(
+            !["nearby", "enclosing"].contains(&context.selection.as_str())
+                || (context.source == "candidate" && context.paths == ["$FILE"]),
+            "Enclosing/nearby context requires candidate $FILE"
         );
         globs(
             &context
@@ -158,6 +209,10 @@ pub struct Evidence {
     pub start_line: usize,
     pub end_line: usize,
     pub text: String,
+    pub snapshot: String,
+    pub selection_reason: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
 }
 
 pub fn packet(
@@ -165,6 +220,8 @@ pub fn packet(
     candidate: Evidence,
     context: Vec<Evidence>,
     mut missing: Vec<String>,
+    execution: &Execution,
+    limits: &Preparation,
 ) -> Result<Value> {
     for role in &rule.context {
         if !context.iter().any(|e| e.role == role.role) {
@@ -173,14 +230,17 @@ pub fn packet(
     }
     let state = json!({"rule":rule, "candidate":candidate, "context":context});
     let bytes = serde_json::to_vec(&state)?;
-    if bytes.len() > MAX_PACKET_BYTES {
+    if bytes.len() > limits.max_packet_bytes {
         missing.push(format!(
-            "Packet exceeds {MAX_PACKET_BYTES} UTF-8 bytes; no truncation or inference"
+            "Packet exceeds {} UTF-8 bytes; no truncation or inference",
+            limits.max_packet_bytes
         ));
     }
     missing.sort();
     missing.dedup();
-    Ok(json!({"id":sha256(&bytes), "state":state, "incomplete":missing}))
+    Ok(
+        json!({"id":sha256(&bytes), "state":state, "incomplete":missing, "execution":execution, "calibrationHash":calibration_hash(rule, execution)?}),
+    )
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -228,6 +288,7 @@ struct Source<'a> {
     root: &'a Path,
     head: Option<&'a str>,
     cache: BTreeMap<String, String>,
+    max_bytes: usize,
 }
 
 impl Source<'_> {
@@ -248,13 +309,13 @@ impl Source<'_> {
                 ancestor = ancestor.parent().context("Path escapes repository")?;
             }
             ensure!(
-                fs::metadata(&target)?.len() <= MAX_SOURCE_BYTES as u64,
+                fs::metadata(&target)?.len() <= self.max_bytes as u64,
                 "Source exceeds byte limit: {path}"
             );
             fs::read(target)?
         };
         ensure!(
-            bytes.len() <= MAX_SOURCE_BYTES,
+            bytes.len() <= self.max_bytes,
             "Source exceeds byte limit: {path}"
         );
         let text = String::from_utf8(bytes).context("Source is not UTF-8")?;
@@ -336,13 +397,20 @@ impl Scanner {
                     "Scanner/source mismatch"
                 );
                 Ok(Evidence {
-                    id: sha256(format!("{path}\0{start}\0{end}\0{text}")),
+                    id: sha256(format!(
+                        "{}\0{role}\0{path}\0{start}\0{end}\0{text}",
+                        source.head.unwrap_or("worktree")
+                    )),
                     role: role.to_owned(),
                     path: path.to_owned(),
                     source_sha256: sha256(&text),
                     start_line: text[..start].bytes().filter(|b| *b == b'\n').count() + 1,
                     end_line: text[..end].bytes().filter(|b| *b == b'\n').count() + 1,
                     text: excerpt.to_owned(),
+                    snapshot: source.head.unwrap_or("worktree").to_owned(),
+                    selection_reason: format!("Syntax selector for {role}"),
+                    start_byte: start,
+                    end_byte: end,
                 })
             })
             .collect()
@@ -351,14 +419,16 @@ impl Scanner {
 
 fn context_for(
     rule: &Rule,
-    path: &str,
+    candidate: &Evidence,
     all: &BTreeSet<String>,
     source: &mut Source<'_>,
     scanner: &mut Scanner,
+    limit: usize,
+    source_kind: &str,
 ) -> Result<(Vec<Evidence>, Vec<String>)> {
     let mut context = Vec::new();
     let mut missing = Vec::new();
-    for definition in &rule.context {
+    for definition in rule.context.iter().filter(|d| d.source == source_kind) {
         let patterns = globs(
             &definition
                 .paths
@@ -371,27 +441,96 @@ fn context_for(
             .iter()
             .filter(|p| {
                 patterns.is_match(p)
-                    || p.as_str() == path && definition.paths.iter().any(|p| p == "$FILE")
+                    || p.as_str() == candidate.path && definition.paths.iter().any(|p| p == "$FILE")
             })
             .collect();
-        if selected.len() > 32 {
-            missing.push(format!("Context role {} exceeds 32 files", definition.role));
+        if selected.len() > limit {
+            missing.push(format!(
+                "Context role {} exceeds {limit} files",
+                definition.role
+            ));
             continue;
         }
         for path in selected {
-            match scanner.evidence(
-                source,
-                &rule.language,
-                &definition.selector,
-                path,
-                &definition.role,
-            ) {
-                Ok(nodes) => context.extend(nodes),
+            let result = if definition.selection == "text" {
+                text_evidence(source, path, definition)
+            } else {
+                scanner.evidence(
+                    source,
+                    &rule.language,
+                    definition.selector.as_ref().unwrap(),
+                    path,
+                    &definition.role,
+                )
+            };
+            match result {
+                Ok(nodes) => context.extend(
+                    nodes
+                        .into_iter()
+                        .filter(|node| match definition.selection.as_str() {
+                            "enclosing" => {
+                                node.start_byte <= candidate.start_byte
+                                    && node.end_byte >= candidate.end_byte
+                            }
+                            "nearby" => {
+                                (node.end_byte <= candidate.start_byte
+                                    || node.start_byte >= candidate.end_byte)
+                                    && node.start_line.abs_diff(candidate.start_line)
+                                        <= definition.max_distance.unwrap()
+                            }
+                            _ => true,
+                        })
+                        .map(|mut node| {
+                            node.selection_reason = format!(
+                                "{}: {} context from {}",
+                                definition.role, definition.selection, definition.source
+                            );
+                            node
+                        }),
+                ),
                 Err(error) => missing.push(format!("Context {}: {error:#}", definition.role)),
             }
         }
     }
     Ok((context, missing))
+}
+
+fn text_evidence(
+    source: &mut Source<'_>,
+    path: &str,
+    definition: &ContextRule,
+) -> Result<Vec<Evidence>> {
+    let text = source.read(path)?;
+    let lines: Vec<_> = text.lines().collect();
+    let [start, end] = definition.lines.unwrap_or([1, lines.len()]);
+    ensure!(
+        start > 0 && end >= start && end <= lines.len(),
+        "Text context line range unavailable: {path}"
+    );
+    let start_byte = text
+        .split_inclusive('\n')
+        .take(start - 1)
+        .map(str::len)
+        .sum();
+    let end_byte = text.split_inclusive('\n').take(end).map(str::len).sum();
+    let excerpt = text[start_byte..end_byte].to_owned();
+    Ok(vec![Evidence {
+        id: sha256(format!(
+            "{}\0{}\0{path}\0{start}\0{end}\0{text}",
+            source.head.unwrap_or("worktree"),
+            definition.role
+        )),
+        role: definition.role.clone(),
+        path: path.into(),
+        source_sha256: sha256(&text),
+        start_line: start,
+        end_line: end,
+        text: excerpt,
+        snapshot: source.head.unwrap_or("worktree").into(),
+        selection_reason: "Text guidance".into(),
+        start_byte,
+        end_byte,
+    }])
 }
 
 #[derive(Deserialize)]
@@ -401,6 +540,8 @@ struct Fixture {
     rule: String,
     path: String,
     sources: BTreeMap<String, String>,
+    #[serde(default)]
+    base_sources: BTreeMap<String, String>,
     candidates: usize,
     incomplete: bool,
     policy_label: String,
@@ -411,6 +552,7 @@ fn fixtures(
     directory: &Path,
     rules: &[Rule],
     scanner: &mut Scanner,
+    config: &Config,
 ) -> Result<String> {
     let mut files = fs::read_dir(directory)?
         .map(|e| e.map(|e| e.path()))
@@ -445,14 +587,23 @@ fn fixtures(
                 fixture
                     .sources
                     .values()
-                    .all(|text| text.len() <= MAX_SOURCE_BYTES),
+                    .chain(fixture.base_sources.values())
+                    .all(|text| text.len() <= config.preparation.max_source_bytes),
                 "Fixture source too large"
             );
             let all = fixture.sources.keys().cloned().collect();
+            let base_all = fixture.base_sources.keys().cloned().collect();
+            let mut base_source = Source {
+                root,
+                head: Some("fixture-base"),
+                cache: fixture.base_sources,
+                max_bytes: config.preparation.max_source_bytes,
+            };
             let mut source = Source {
                 root,
                 head: None,
                 cache: fixture.sources,
+                max_bytes: config.preparation.max_source_bytes,
             };
             let candidates = scanner.evidence(
                 &mut source,
@@ -461,10 +612,32 @@ fn fixtures(
                 &fixture.path,
                 "candidate",
             )?;
-            let (context, missing) = context_for(rule, &fixture.path, &all, &mut source, scanner)?;
+            let execution = resolve_rule(config, rule, &BTreeMap::new())?;
             let checks = candidates
                 .into_iter()
-                .map(|c| packet(rule, c, context.clone(), missing.clone()))
+                .map(|c| {
+                    let (mut context, mut missing) = context_for(
+                        rule,
+                        &c,
+                        &all,
+                        &mut source,
+                        scanner,
+                        config.preparation.max_context_files,
+                        "candidate",
+                    )?;
+                    let (base_context, base_missing) = context_for(
+                        rule,
+                        &c,
+                        &base_all,
+                        &mut base_source,
+                        scanner,
+                        config.preparation.max_context_files,
+                        "base",
+                    )?;
+                    context.extend(base_context);
+                    missing.extend(base_missing);
+                    packet(rule, c, context, missing, &execution, &config.preparation)
+                })
                 .collect::<Result<Vec<_>>>()?;
             ensure!(
                 checks.len() == fixture.candidates,
@@ -496,7 +669,7 @@ pub fn run(args: Vec<String>) -> Result<String> {
         return Ok(help());
     }
     ensure!(
-        ["validate", "prepare", "fixtures"].contains(&command.as_str()),
+        ["validate", "prepare", "fixtures", "explain"].contains(&command.as_str()),
         "Unknown command; use --help"
     );
     let mut options = BTreeMap::new();
@@ -506,7 +679,21 @@ pub fn run(args: Vec<String>) -> Result<String> {
     );
     for pair in args[1..].chunks(2) {
         ensure!(
-            ["--base", "--head", "--ast-grep", "--rules", "--fixtures"].contains(&pair[0].as_str()),
+            [
+                "--base",
+                "--head",
+                "--ast-grep",
+                "--rules",
+                "--fixtures",
+                "--config",
+                "--preset",
+                "--execution",
+                "--max-calls",
+                "--mode",
+                "--pr",
+                "--file"
+            ]
+            .contains(&pair[0].as_str()),
             "Unknown option {}",
             pair[0]
         );
@@ -519,10 +706,41 @@ pub fn run(args: Vec<String>) -> Result<String> {
     let root = PathBuf::from(
         String::from_utf8(git(Path::new("."), &["rev-parse", "--show-toplevel"])?)?.trim(),
     );
-    let rules_path = root.join(options.get("--rules").copied().unwrap_or("jev-lint/rules"));
-    let mut files = fs::read_dir(&rules_path)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut config: Config = serde_yaml::from_str(&fs::read_to_string(
+        root.join(
+            options
+                .get("--config")
+                .copied()
+                .unwrap_or("jev-lint/config.yaml"),
+        ),
+    )?)?;
+    if let Some(max_calls) = options.get("--max-calls") {
+        config.run.max_calls = max_calls.parse()?;
+    }
+    config.validate()?;
+    for value in config.context_presets.values() {
+        let mut value = value.clone();
+        value
+            .as_object_mut()
+            .context("Context preset must be an object")?
+            .insert("role".into(), json!("validation"));
+        let mut rule = json!({"id":"validate", "language":"Rust", "scope":{"paths":["**/*.rs"]}, "selector":{"kind":"function_item"}, "policy":"validate", "exceptions":[], "context":[]});
+        rule["context"] = json!([value]);
+        parse_rule(&serde_json::to_string(&rule)?)?;
+    }
+    let directories = options
+        .get("--rules")
+        .map(|p| vec![p.to_string()])
+        .unwrap_or_else(|| config.rule_dirs.clone());
+    ensure!(!directories.is_empty(), "Configure ruleDirs");
+    let mut files = Vec::new();
+    for directory in directories {
+        files.extend(
+            fs::read_dir(root.join(directory))?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()?,
+        );
+    }
     files.sort();
     let mut rules = Vec::new();
     let mut ids = BTreeSet::new();
@@ -547,16 +765,42 @@ pub fn run(args: Vec<String>) -> Result<String> {
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
     {
-        let rule = parse_rule(&fs::read_to_string(&file)?)
+        let mut raw: Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
+        if let Some(context) = raw["context"].as_array_mut() {
+            for definition in context {
+                if let Some(name) = definition.as_object_mut().and_then(|d| d.remove("preset")) {
+                    let preset = config
+                        .context_presets
+                        .get(name.as_str().context("Context preset must be a name")?)
+                        .context("Unknown context preset")?;
+                    let mut expanded = preset.clone();
+                    merge(&mut expanded, definition);
+                    *definition = expanded;
+                }
+            }
+        }
+        let rule = parse_rule(&serde_json::to_string(&raw)?)
             .with_context(|| format!("Invalid rule {}", file.display()))?;
         ensure!(ids.insert(rule.id.clone()), "Duplicate rule ID {}", rule.id);
         scanner.scan(&rule.language, &rule.selector, "")?;
         for context in &rule.context {
-            scanner.scan(&rule.language, &context.selector, "")?;
+            if let Some(selector) = &context.selector {
+                scanner.scan(&rule.language, selector, "")?;
+            }
         }
+        resolve_rule(&config, &rule, &options)?;
         rules.push(rule);
     }
     ensure!(!rules.is_empty(), "No YAML rules found");
+    if command == "explain" {
+        let path = options
+            .get("--file")
+            .context("explain requires --file PATH")?;
+        let rules = rules.iter().map(|rule| Ok(json!({"rule":rule, "applies":applies(rule, path)?, "execution":resolve_rule(&config, rule, &options)?, "calibrationHash":calibration_hash(rule, &resolve_rule(&config, rule, &options)?)?}))).collect::<Result<Vec<Value>>>()?;
+        return Ok(serde_json::to_string_pretty(
+            &json!({"path":path,"config":config,"rules":rules,"precedence":["tool defaults","project defaults","selected preset","rule overrides","run overrides"]}),
+        )?);
+    }
     if command == "validate" {
         return Ok(serde_json::to_string_pretty(
             &json!({"rules":rules.iter().map(|r| &r.id).collect::<Vec<_>>(),"astGrep":AST_GREP_VERSION}),
@@ -573,13 +817,110 @@ pub fn run(args: Vec<String>) -> Result<String> {
             ),
             &rules,
             &mut scanner,
+            &config,
         );
     }
-    let base = revision(&root, options.get("--base").copied().unwrap_or("HEAD"))?;
-    let head = options
-        .get("--head")
-        .map(|h| revision(&root, h))
-        .transpose()?;
+    let mode = options
+        .get("--mode")
+        .copied()
+        .unwrap_or(if options.contains_key("--head") {
+            "range"
+        } else {
+            "worktree"
+        });
+    ensure!(
+        ["worktree", "staged", "range", "pr"].contains(&mode),
+        "Unknown source mode"
+    );
+    ensure!(
+        mode == "pr" || !options.contains_key("--pr"),
+        "--pr needs --mode pr"
+    );
+    ensure!(
+        mode == "range" || !options.contains_key("--head"),
+        "--head needs range mode"
+    );
+    let (base, head, pr) = if mode == "pr" {
+        ensure!(
+            !options.contains_key("--base"),
+            "PR mode resolves its own base"
+        );
+        let number = options
+            .get("--pr")
+            .context("PR mode requires --pr NUMBER or URL")?;
+        let number = number
+            .strip_prefix("https://github.com/golemcloud/golem/pull/")
+            .unwrap_or(number);
+        ensure!(
+            !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()),
+            "Expected a Golem PR number or URL"
+        );
+        let output = Command::new("gh")
+            .current_dir(&root)
+            .args([
+                "pr",
+                "view",
+                number,
+                "--repo",
+                "golemcloud/golem",
+                "--json",
+                "baseRefOid,headRefOid,url",
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Cannot resolve PR: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let pr: Value = serde_json::from_slice(&output.stdout)?;
+        let base = pr["baseRefOid"].as_str().context("Missing PR base")?;
+        let head = pr["headRefOid"].as_str().context("Missing PR head")?;
+        for sha in [base, head] {
+            ensure!(
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Invalid PR revision"
+            );
+            if revision(&root, sha).is_err() {
+                git(
+                    &root,
+                    &[
+                        "fetch",
+                        "--no-tags",
+                        "https://github.com/golemcloud/golem.git",
+                        sha,
+                    ],
+                )?;
+            }
+        }
+        let merge_base = String::from_utf8(
+            git(&root, &["merge-base", base, head])
+                .context("PR history unavailable; fetch sufficient history")?,
+        )?
+        .trim()
+        .to_owned();
+        ensure!(
+            !merge_base.is_empty(),
+            "PR history unavailable; fetch sufficient history"
+        );
+        (merge_base, Some(head.to_owned()), Some(pr))
+    } else {
+        let base = revision(&root, options.get("--base").copied().unwrap_or("HEAD"))?;
+        let head = match mode {
+            "staged" => Some(
+                String::from_utf8(git(&root, &["write-tree"])?)?
+                    .trim()
+                    .to_owned(),
+            ),
+            "range" => Some(revision(
+                &root,
+                options
+                    .get("--head")
+                    .context("Range mode requires --head")?,
+            )?),
+            _ => None,
+        };
+        (base, head, None)
+    };
     let mut diff_args = vec![
         "diff",
         "--no-ext-diff",
@@ -619,6 +960,19 @@ pub fn run(args: Vec<String>) -> Result<String> {
         root: &root,
         head: head.as_deref(),
         cache: BTreeMap::new(),
+        max_bytes: config.preparation.max_source_bytes,
+    };
+    let base_all: BTreeSet<_> = paths(&git(
+        &root,
+        &["ls-tree", "-rz", "--name-only", "--full-tree", &base],
+    )?)?
+    .into_iter()
+    .collect();
+    let mut base_source = Source {
+        root: &root,
+        head: Some(&base),
+        cache: BTreeMap::new(),
+        max_bytes: config.preparation.max_source_bytes,
     };
     let mut checks = Vec::new();
     let mut ledger = Vec::new();
@@ -633,6 +987,7 @@ pub fn run(args: Vec<String>) -> Result<String> {
             .collect::<Result<_>>()?;
         let mut entry = json!({"path":path,"rules":matched.iter().map(|r| &r.id).collect::<Vec<_>>(),"checks":[],"unavailable":[],"coverage":"No applicable rule; not reviewed"});
         for rule in matched {
+            let execution = resolve_rule(&config, rule, &options)?;
             let candidates = match scanner.evidence(
                 &mut source,
                 &rule.language,
@@ -652,19 +1007,45 @@ pub fn run(args: Vec<String>) -> Result<String> {
             if candidates.is_empty() {
                 continue;
             }
-            let (context, missing) = context_for(rule, &path, &all, &mut source, &mut scanner)?;
             for candidate in candidates {
-                if checks.len() == MAX_CHECKS {
+                if checks.len() == config.preparation.max_checks {
                     entry["unavailable"]
                         .as_array_mut()
                         .unwrap()
                         .push(json!(format!(
-                            "{}: check limit {MAX_CHECKS} reached",
-                            rule.id
+                            "{}: check limit {} reached",
+                            rule.id, config.preparation.max_checks
                         )));
                     break;
                 }
-                let check = packet(rule, candidate, context.clone(), missing.clone())?;
+                let (mut context, mut missing) = context_for(
+                    rule,
+                    &candidate,
+                    &all,
+                    &mut source,
+                    &mut scanner,
+                    config.preparation.max_context_files,
+                    "candidate",
+                )?;
+                let (base_context, base_missing) = context_for(
+                    rule,
+                    &candidate,
+                    &base_all,
+                    &mut base_source,
+                    &mut scanner,
+                    config.preparation.max_context_files,
+                    "base",
+                )?;
+                context.extend(base_context);
+                missing.extend(base_missing);
+                let check = packet(
+                    rule,
+                    candidate,
+                    context,
+                    missing,
+                    &execution,
+                    &config.preparation,
+                )?;
                 entry["checks"]
                     .as_array_mut()
                     .unwrap()
@@ -688,12 +1069,31 @@ pub fn run(args: Vec<String>) -> Result<String> {
     }
     let sources: BTreeMap<_, _> = source.cache.iter().map(|(p, t)| (p, sha256(t))).collect();
     Ok(serde_json::to_string_pretty(
-        &json!({"base":base,"head":head,"sourceMode":if head.is_some(){"revision"}else{"worktree"},"rulesSHA256":sha256(serde_json::to_vec(&rules)?),"astGrep":AST_GREP_VERSION,"sources":sources,"checks":checks,"ledger":ledger,"limits":{"packetBytes":MAX_PACKET_BYTES,"checks":MAX_CHECKS}}),
+        &json!({"base":base,"head":head,"sourceMode":mode,"pr":pr,"config":config,"configSHA256":sha256(serde_json::to_vec(&json!({"config":config,"rules":rules,"overrides":options}))?),"rulesSHA256":sha256(serde_json::to_vec(&rules)?),"astGrep":AST_GREP_VERSION,"sources":sources,"baseSources":base_source.cache.iter().map(|(p,t)| (p,sha256(t))).collect::<BTreeMap<_,_>>(),"checks":checks,"ledger":ledger}),
     )?)
 }
 
 fn help() -> String {
-    "jev-lint validate|fixtures|prepare [--base REV] [--head REV] [--rules DIR] [--fixtures DIR] [--ast-grep PATH]\nDefault: compare HEAD to tracked, staged, unstaged and untracked working-tree files.\n--head selects immutable committed source. Output is JSON; no inference is performed.\nSelectors inspect every matching declaration in changed files, not only changed lines.\nfixtures checks selection/completeness only, not provisional semantic labels.\n".to_owned()
+    "jev-lint validate|fixtures|prepare|explain [--config PATH] [--mode worktree|staged|range|pr] [--base REV] [--head REV] [--pr NUMBER_OR_URL] [--preset NAME] [--execution JSON] [--max-calls N] [--file PATH] [--rules DIR] [--fixtures DIR] [--ast-grep PATH]\nDefault: HEAD versus tracked, staged, unstaged and untracked worktree files. Staged reads an immutable index tree; range requires --head; pr resolves the merge base and exact head. PR mode can fetch objects but never checks out source. Rules/config come from the local checkout. explain requires --file and makes no model calls. All commands emit JSON; no inference. Selectors inspect all matching declarations in changed files. fixtures checks selection/completeness, not semantic labels.\n".to_owned()
+}
+
+fn resolve_rule(config: &Config, rule: &Rule, options: &BTreeMap<&str, &str>) -> Result<Execution> {
+    let mut patch = serde_json::to_value(&rule.execution)?;
+    let preset = patch.as_object_mut().unwrap().remove("preset");
+    let preset = preset
+        .as_ref()
+        .map(|v| v.as_str().context("Execution preset must be a name"))
+        .transpose()?;
+    let overrides = options
+        .get("--execution")
+        .map(|v| serde_json::from_str(v))
+        .transpose()?
+        .unwrap_or(json!({}));
+    config.resolve(
+        options.get("--preset").copied().or(preset),
+        &patch,
+        &overrides,
+    )
 }
 
 #[cfg(test)]
@@ -713,6 +1113,10 @@ mod tests {
             start_line: 1,
             end_line: 1,
             text: text.into(),
+            snapshot: "fixture".into(),
+            selection_reason: "Fixture".into(),
+            start_byte: 0,
+            end_byte: text.len(),
         }
     }
 
@@ -747,6 +1151,8 @@ mod tests {
             evidence("candidate", "pub struct Context;"),
             vec![],
             vec![],
+            &Execution::default(),
+            &Preparation::default(),
         )
         .unwrap();
         assert_eq!(
@@ -758,15 +1164,19 @@ mod tests {
             evidence("candidate", "pub struct Context;"),
             vec![evidence("owner", "impl Context {}")],
             vec![],
+            &Execution::default(),
+            &Preparation::default(),
         )
         .unwrap();
         assert_eq!(complete["incomplete"], json!([]));
-        let text = "é".repeat(MAX_PACKET_BYTES / 2);
+        let text = "é".repeat(Preparation::default().max_packet_bytes / 2);
         let large = packet(
             &r,
             evidence("candidate", &text),
             vec![evidence("owner", "impl Context {}")],
             vec![],
+            &Execution::default(),
+            &Preparation::default(),
         )
         .unwrap();
         assert!(!large["incomplete"].as_array().unwrap().is_empty());
@@ -788,6 +1198,53 @@ mod tests {
                     .replace("cli/**/*.rs", "[invalid")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn settings_resolve_presets_rule_and_run_overrides_without_merging_answers() {
+        let config: Config = serde_yaml::from_str("defaultPreset: shadow\ndefaults:\n  reasoning: {effort: low, maxTokens: 1024}\npresets:\n  shadow:\n    reasoning: {effort: high, maxTokens: 2048}\n").unwrap();
+        config.validate().unwrap();
+        let mut r = rule();
+        r.execution
+            .insert("reasoning".into(), json!({"effort":"medium"}));
+        let execution = resolve_rule(
+            &config,
+            &r,
+            &BTreeMap::from([("--execution", "{\"reasoning\":{\"maxTokens\":3072}}")]),
+        )
+        .unwrap();
+        assert_eq!(execution.reasoning.effort, "medium");
+        assert_eq!(execution.reasoning.max_tokens, 3072);
+        let choices = json!({"decision":{"choices":{"routed":"Uses helpers","direct":"Bypasses helpers","unclear":"Missing evidence"},"outcomes":{"routed":"compliant","direct":"violation","unclear":"insufficient_context"}}});
+        let custom = config.resolve(None, &choices, &json!({})).unwrap();
+        assert_eq!(custom.decision.choices.len(), 3);
+        assert!(!custom.decision.choices.contains_key("compliant"));
+        let hash = calibration_hash(&r, &custom).unwrap();
+        r.policy.push_str(" with documented exceptions");
+        assert_ne!(hash, calibration_hash(&r, &custom).unwrap());
+        for patch in [
+            json!({"run":{"maxCalls":100}}),
+            json!({"reasoning":{"effrot":"high"}}),
+            json!({"decision":{"outcomes":{"missing":"compliant"}}}),
+            json!({"decision":{"choices":{"yes":"Fits","no":"Does not fit"},"outcomes":{"yes":"compliant","no":"violation"}}}),
+            json!({"routing":{"skipCompliant":true}}),
+        ] {
+            assert!(config.resolve(None, &patch, &json!({})).is_err(), "{patch}");
+        }
+        assert!(
+            config
+                .resolve(
+                    None,
+                    &json!({"reasoning":false}),
+                    &json!({"reasoning":{"effort":"low"}})
+                )
+                .is_err()
+        );
+        assert!(
+            config
+                .resolve(Some("missing"), &json!({}), &json!({}))
+                .is_err()
         );
     }
 }

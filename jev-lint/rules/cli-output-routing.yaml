@@ -17,6 +17,20 @@ policy: >-
 exceptions:
   - An explicitly owned raw or streaming output path can write directly when ordinary log routing would change its protocol or contents.
   - A test-only capture or fixture can use direct output when it is not a production command path.
+execution:
+  preset: policy-check
+  decision:
+    question: Which output route does the candidate use, considering the stated exceptions?
+    choices:
+      helpers: User-facing output uses the CLI output infrastructure.
+      raw_protocol: Direct output implements an explicitly owned raw or streaming protocol, or the stated test exception.
+      bypass: Ordinary user-facing output bypasses the CLI output infrastructure.
+      unclear: The evidence does not establish the role of the output or its required routing.
+    outcomes:
+      helpers: compliant
+      raw_protocol: compliant
+      bypass: violation
+      unclear: insufficient_context
 context:
   - role: output-helpers
     paths: ['cli/golem-cli/src/log.rs']

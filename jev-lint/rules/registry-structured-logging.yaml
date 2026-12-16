@@ -14,4 +14,6 @@ policy: >-
 exceptions:
   - A literal message without dynamic values needs no attributes.
   - A required external logging API can use its own format at the adapter boundary when the supplied source establishes that requirement.
-context: []
+context:
+  - role: enclosing-function
+    preset: rust-enclosing-function
