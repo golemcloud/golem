@@ -1801,52 +1801,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     number: webhook_number,
                     invocation_id,
                 };
-                let caller_payload = invocation.clone().into_parts().1;
-                let mut entry = None;
-                // Deduplicated like keyed admission: the lookup reads every result of the owner,
-                // and the append is retried when a result changed, or another send stored the
-                // delivery, after the lookup.
-                loop {
-                    let status = self.try_get_last_known_status().await?;
-                    let recorded = self.try_lookup_invocation_result(&invocation_id).await?;
-                    if recorded != LookupResult::New {
-                        self.ensure_matching_invocation_payload(
-                            &invocation_id,
-                            &caller_payload,
-                            recorded.recorded_revision(),
-                        )
-                        .await?;
-                        return Ok(SendOutcome::AlreadyAccepted);
-                    }
-                    // A never-live agent accepts no new work.
-                    if self.never_live() {
-                        return Err(WorkerExecutorError::AgentNeverLive {
-                            agent_id: self.owned_agent_id.agent_id,
-                        });
-                    }
-                    let delivery = match &entry {
-                        Some(entry) => entry,
-                        None => {
-                            let (_, uploaded) = self
-                                .pending_invocation_entry(&self.oplog, invocation.clone(), None)
-                                .await?;
-                            entry.insert(uploaded)
-                        }
-                    };
-                    match self
-                        .state_actor
-                        .append_delivery_if_version(
-                            delivery.clone(),
-                            target,
-                            ResultGenerations::of(&status),
-                            self.lock_for_send().await?,
-                        )
-                        .await?
-                    {
-                        DeliveryAppendOutcome::Retry => continue,
-                        DeliveryAppendOutcome::Decided(outcome) => return Ok(outcome),
-                    }
+                let mut uploaded = None;
+                let result = self
+                    .append_delivery(invocation_id, invocation, target, &mut uploaded)
+                    .await;
+                if let Some(entry) = uploaded {
+                    self.delete_unappended_delivery(entry).await;
                 }
+                result
             }
             OwnerSend::PromiseValue { number, value } => {
                 // A never-live agent accepts no new work.
@@ -1896,6 +1858,103 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .append_send(entry, target, self.lock_for_send().await?)
                     .await
             }
+        }
+    }
+
+    /// Appends the webhook delivery `invocation`, deduplicated like keyed admission: the lookup
+    /// reads every result of the owner, and the append is retried when a result changed, or
+    /// another send stored the delivery, after the lookup. A known invocation ID answers before
+    /// a never-live owner or the webhook's record refuses the delivery, and both refuse it before
+    /// its request is uploaded.
+    ///
+    /// `uploaded` holds the uploaded delivery while no append can have stored it. It is empty
+    /// after the append stored the delivery or failed, because a failed commit can still have
+    /// stored it.
+    async fn append_delivery(
+        &self,
+        invocation_id: InvocationId,
+        invocation: AgentInvocation,
+        target: SendTarget,
+        uploaded: &mut Option<OplogEntry>,
+    ) -> Result<SendOutcome, WorkerExecutorError> {
+        let caller_payload = invocation.clone().into_parts().1;
+        loop {
+            let status = self.try_get_repaired_status().await?;
+            let recorded = self.try_lookup_invocation_result(&invocation_id).await?;
+            if recorded != LookupResult::New {
+                self.ensure_matching_invocation_payload(
+                    &invocation_id,
+                    &caller_payload,
+                    recorded.recorded_revision(),
+                )
+                .await?;
+                return Ok(SendOutcome::AlreadyAccepted);
+            }
+            if self.never_live() {
+                return Err(WorkerExecutorError::AgentNeverLive {
+                    agent_id: self.owned_agent_id.agent_id,
+                });
+            }
+            match send_decision(&status, &target) {
+                // Another send stored the delivery after the status read: look it up again.
+                Some(SendOutcome::AlreadyAccepted) => continue,
+                Some(outcome) => return Ok(outcome),
+                None => {}
+            }
+            let delivery = match uploaded.as_ref() {
+                Some(entry) => entry.clone(),
+                None => {
+                    let (_, entry) = self
+                        .pending_invocation_entry(&self.oplog, invocation.clone(), None)
+                        .await?;
+                    *uploaded = Some(entry.clone());
+                    entry
+                }
+            };
+            let appended = self
+                .state_actor
+                .append_delivery_if_version(
+                    delivery,
+                    target,
+                    ResultGenerations::of(&status),
+                    self.lock_for_send().await?,
+                )
+                .await;
+            match appended {
+                Ok(DeliveryAppendOutcome::Retry) => continue,
+                Ok(DeliveryAppendOutcome::Decided(outcome)) => {
+                    if outcome == SendOutcome::Accepted {
+                        *uploaded = None;
+                    }
+                    return Ok(outcome);
+                }
+                Err(error) => {
+                    *uploaded = None;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Deletes the external request of a delivery that no append stored, so a refused delivery
+    /// leaves no payload behind.
+    async fn delete_unappended_delivery(&self, entry: OplogEntry) {
+        if let OplogEntry::PendingAgentInvocation {
+            payload:
+                OplogPayload::External {
+                    payload_id,
+                    md5_hash,
+                    ..
+                },
+            ..
+        } = entry
+            && let Err(error) = self.oplog.delete_raw_payload(payload_id, md5_hash).await
+        {
+            warn!(
+                agent_id = %self.owned_agent_id,
+                error = %error,
+                "Failed to delete the request of a delivery that was not stored"
+            );
         }
     }
 

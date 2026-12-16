@@ -1377,6 +1377,16 @@ impl Oplog for EphemeralOplog {
             .await
     }
 
+    async fn delete_raw_payload(
+        &self,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        self.primary_service
+            .delete_raw_payload(&self.owned_agent_id, self.agent_mode, payload_id, md5_hash)
+            .await
+    }
+
     async fn download_raw_payload_classified(
         &self,
         payload_id: PayloadId,

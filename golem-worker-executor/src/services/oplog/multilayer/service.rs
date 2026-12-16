@@ -853,6 +853,18 @@ impl OplogService for MultiLayerOplogService {
             .await
     }
 
+    async fn delete_raw_payload(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        self.primary
+            .delete_raw_payload(owned_agent_id, agent_mode, payload_id, md5_hash)
+            .await
+    }
+
     async fn download_raw_payload_classified(
         &self,
         owned_agent_id: &OwnedAgentId,
