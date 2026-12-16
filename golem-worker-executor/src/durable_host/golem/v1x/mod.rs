@@ -795,12 +795,24 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         {
                             Ok(resolved) => Some(resolved),
                             Err(error) => {
-                                let error = match error {
-                                    WorkerExecutorError::AgentNotFound { .. }
-                                    | WorkerExecutorError::InvalidRequest { .. } => {
-                                        AGENT_OPERATION_PERMISSION_DENIED.to_string()
+                                // The resolution failure describes the target's history, so
+                                // only a caller that may revert the target at any cutoff sees it.
+                                let error = if agent_operation_denied(
+                                    self,
+                                    &agent_id,
+                                    AgentVerb::Revert,
+                                    AgentResourcePattern::Any,
+                                )
+                                .await?
+                                {
+                                    AGENT_OPERATION_PERMISSION_DENIED.to_string()
+                                } else {
+                                    match error {
+                                        WorkerExecutorError::AgentNotFound { .. } => {
+                                            format!("agent {owned_agent_id} does not exist")
+                                        }
+                                        error => error.to_string(),
                                     }
-                                    error => error.to_string(),
                                 };
                                 // Freeze the refusal in Start too: incomplete recovery must
                                 // not resolve a formerly invalid target against newer history.

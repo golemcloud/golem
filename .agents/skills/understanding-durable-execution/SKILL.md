@@ -4285,14 +4285,14 @@ dispatch of a resolution that an earlier dispatch already applied (the last `Rev
 everything after the resolved cut, and no invocation started after it) succeeds without
 writing, so a repaired or retried revert reports the revert it applied.
 
-For new guest count-based revert calls, resolution `AgentNotFound` and `InvalidRequest` become
-`PermissionDenied` for every caller. A denied request records no resolved cut, so missing
-targets and insufficient history leave the same result, `Start` and `End` as an existing target
-denied by authorization. Authorized callers also lose those resolution details. Other
-resolution errors retain their text. The rejected-call path freezes the error in `Start.denial`
-and returns it in `End`. Recovery preserves that recorded result, including historical
-missing-target backend errors. It never resolves the target again or dispatches the rejected
-revert, even when the recorded `Start` has no `End`.
+A failed count resolution of a new guest call is a refusal. As in the worker service, only a
+caller that may revert the target at any cutoff (`AgentResourcePattern::Any`) sees its error
+text; every other caller gets `PermissionDenied`. A denied request records no resolved cut, so
+for such a caller missing targets and insufficient history leave the same result, `Start` and
+`End` as an existing target denied by authorization. The rejected-call path freezes the error
+in `Start.denial` and returns it in `End`. Recovery preserves that recorded result, including
+historical missing-target backend errors. It never resolves the target again or dispatches the
+rejected revert, even when the recorded `Start` has no `End`.
 
 Filesystem metadata has one deliberately deterministic exception to ordinary durable host-call
 recording. P2/P3 `stat` and `stat-at` of Golem's file at the exact path of a **read-only** component

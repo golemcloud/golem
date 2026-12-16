@@ -307,6 +307,13 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
         target_before.last().unwrap().oplog_index,
         target_after.last().unwrap().oplog_index
     );
+    let missing_target_id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("GolemHostApi", "revert-index-missing"),
+        )
+        .await?;
+    executor.delete_worker(&missing_target_id).await?;
 
     for (name, granted_index, allowed) in [
         ("adjacent-index", retained.next(), false),
@@ -388,6 +395,21 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
             assert_eq!(target_after, target_before, "a denial must not revert");
         }
         OplogShape::of(&oplog).assert_settled();
+
+        let missing_result = executor
+            .invoke_and_await_agent(
+                &component,
+                &caller,
+                "revert_last_invocations_result",
+                data_value!(missing_target_id.agent_id, 1u64),
+            )
+            .await?
+            .into_typed::<Result<(), String>>()?;
+        assert_eq!(
+            missing_result,
+            Err("AgentOperationError::PermissionDenied".to_string()),
+            "a grant for one oplog index must not reveal a resolution error"
+        );
     }
     Ok(())
 }
@@ -413,6 +435,13 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             executor.delete_worker(&target_id).await?;
         }
         let count = if missing { 1u64 } else { 4u64 };
+        // The default card may revert every agent at any cutoff, so the caller sees the
+        // resolution error.
+        let resolution_error = if missing {
+            format!("agent {target_id} does not exist")
+        } else {
+            "Invalid request: Could not find 4 invocations to revert".to_string()
+        };
         let caller = agent_key!("GolemHostApi", format!("resolution-caller-{missing}"));
         let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
         let error = executor
@@ -425,7 +454,10 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             .await?
             .into_typed::<Result<(), String>>()?
             .expect_err("count resolution must fail");
-        assert_eq!(error, "AgentOperationError::PermissionDenied");
+        assert_eq!(
+            error,
+            format!("AgentOperationError::BackendError({resolution_error:?})")
+        );
         let before = settled_oplog(&executor, &caller_id).await?;
         OplogShape::of(&before).assert_settled();
         let live_starts = before.starts_of("golem::api::revert_worker");
@@ -433,16 +465,13 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
         let PublicOplogEntry::Start(live_start) = &live_starts[0].entry else {
             unreachable!();
         };
-        assert_eq!(
-            live_start.denial.as_deref(),
-            Some("agent operation permission denied")
-        );
+        assert_eq!(live_start.denial.as_ref(), Some(&resolution_error));
         assert_eq!(
             before
                 .call(live_starts[0].oplog_index)
                 .end_response::<HostResponseGolemApiUnit>()?
                 .result,
-            Err("agent operation permission denied".to_string())
+            Err(resolution_error.clone())
         );
         let invocation = before
             .iter()
@@ -475,16 +504,13 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
         let PublicOplogEntry::Start(replayed_start) = &start.entry else {
             unreachable!();
         };
-        assert_eq!(
-            replayed_start.denial.as_deref(),
-            Some("agent operation permission denied")
-        );
+        assert_eq!(replayed_start.denial.as_ref(), Some(&resolution_error));
         assert_eq!(
             after
                 .call(start.oplog_index)
                 .end_response::<HostResponseGolemApiUnit>()?
                 .result,
-            Err("agent operation permission denied".to_string())
+            Err(resolution_error.clone())
         );
 
         // Both failures would now resolve successfully. Historical replay must not consult
@@ -536,13 +562,10 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             else {
                 unreachable!();
             };
-            assert_eq!(
-                retained_start.denial.as_deref(),
-                Some("agent operation permission denied")
-            );
+            assert_eq!(retained_start.denial.as_ref(), Some(&resolution_error));
             assert_eq!(
                 call.end_response::<HostResponseGolemApiUnit>()?.result,
-                Err("agent operation permission denied".to_string())
+                Err(resolution_error.clone())
             );
             OplogShape::of(&recovered).assert_settled();
             let target_after = settled_oplog(&executor, &target_id).await?;
@@ -554,7 +577,7 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
 }
 
 struct RecordedRevertRefusal {
-    component: ComponentDto,
+    caller_component: ComponentDto,
     caller: ParsedAgentKey,
     caller_id: OwnedAgentId,
     target_id: OwnedAgentId,
@@ -564,26 +587,35 @@ struct RecordedRevertRefusal {
     denial: String,
 }
 
+/// Records the refusal that a caller without the revert permission got for a missing target
+/// before the any-cutoff check: the missing-target backend error, which this caller now never
+/// gets live.
 async fn record_historical_revert_refusal(
     executor: TestWorkerExecutor,
     component: ComponentDto,
+    caller_component: ComponentDto,
     indexed_database: &str,
 ) -> anyhow::Result<RecordedRevertRefusal> {
     let target = agent_key!("GolemHostApi", "historical-refusal-target");
     let target_id = executor.start_agent(&component.id, target.clone()).await?;
     executor.delete_worker(&target_id).await?;
     let caller = agent_key!("GolemHostApi", "historical-refusal-caller");
-    let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
-    executor
+    let caller_id = executor
+        .start_agent(&caller_component.id, caller.clone())
+        .await?;
+    let refused = executor
         .invoke_and_await_agent(
-            &component,
+            &caller_component,
             &caller,
             "revert_last_invocations_result",
             data_value!(target_id.agent_id, 1u64),
         )
         .await?
-        .into_typed::<Result<(), String>>()?
-        .expect_err("the missing target must be refused");
+        .into_typed::<Result<(), String>>()?;
+    assert_eq!(
+        refused,
+        Err("AgentOperationError::PermissionDenied".to_string())
+    );
     let oplog = settled_oplog(&executor, &caller_id).await?;
     OplogShape::of(&oplog).assert_settled();
     let starts = oplog.starts_of("golem::api::revert_worker");
@@ -591,7 +623,8 @@ async fn record_historical_revert_refusal(
     let start_index = starts[0].oplog_index;
     let discarded_end = oplog.last().unwrap().oplog_index;
 
-    // The target must resolve successfully before the caller can recover the retained refusal.
+    // Recreate the target, so a recovery that resolved the count again would not return the
+    // recorded refusal.
     executor.start_agent(&component.id, target.clone()).await?;
     executor
         .invoke_and_await_agent(
@@ -628,7 +661,7 @@ async fn record_historical_revert_refusal(
     let OplogEntry::Start { denial, .. } = &mut entry else {
         panic!("the retained entry must be Start");
     };
-    assert!(denial.is_some());
+    assert_eq!(denial.as_deref(), Some("agent operation permission denied"));
     let historical_denial = format!("agent {target_id} does not exist");
     *denial = Some(historical_denial.clone());
     let bytes = serialize(&entry).map_err(anyhow::Error::msg)?;
@@ -644,7 +677,7 @@ async fn record_historical_revert_refusal(
     );
     pool.close().await;
     Ok(RecordedRevertRefusal {
-        component,
+        caller_component,
         caller,
         caller_id,
         target_id,
@@ -664,21 +697,36 @@ async fn recorded_revert_resolution_refusal_survives_reconstruction(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
+    let registry = EmulatedRegistryService::start().await?;
     let overrides = TestExecutorOverrides::configured(|config| {
         config.oplog.indexed_storage_layers = 1;
         config.oplog.blob_storage_layers = 0;
-    });
+    })
+    .with_registry(&registry);
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
+    registry.add_card(initial_card(&component, "GolemHostApi")?);
+    let caller_component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .name("historical-refusal-caller")
+        .without_default_host_permissions("GolemHostApi")
+        .store()
+        .await?;
+    registry.add_card(initial_card(&caller_component, "GolemHostApi")?);
     let indexed_config = golem_worker_executor::derive_disjoint_sqlite_config(
         &sqlite_storage_config(deps, &context),
         "indexed",
     );
-    let refusal =
-        record_historical_revert_refusal(executor, component, &indexed_config.database).await?;
+    let refusal = record_historical_revert_refusal(
+        executor,
+        component,
+        caller_component,
+        &indexed_config.database,
+    )
+    .await?;
 
     let mut executor = start_with_overrides(deps, &context, overrides).await?;
     for completed_replay in [false, true] {
@@ -687,7 +735,7 @@ async fn recorded_revert_resolution_refusal_survives_reconstruction(
         }
         executor
             .invoke_and_await_agent(
-                &refusal.component,
+                &refusal.caller_component,
                 &refusal.caller,
                 "get_self_metadata_result",
                 data_value!(),
