@@ -1325,7 +1325,7 @@ impl LogLines {
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|event| event["target"] == "golem_common::retries")
+            .filter(|event| event["target"] == "golem_service_support::retries")
             .map(|event| {
                 event["fields"]["op_label"]
                     .as_str()

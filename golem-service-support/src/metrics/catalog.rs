@@ -297,7 +297,7 @@ pub fn register_process_metrics(registry: &Registry) {
             .all(|desc| desc.fq_name.starts_with(PROCESS.prefix))
     );
     if let Err(err) = registry.register(Box::new(collector)) {
-        tracing::warn!(target: "golem_common::metrics::catalog", "Failed to register the process metrics: {err}");
+        tracing::warn!("Failed to register the process metrics: {err}");
     }
 }
 

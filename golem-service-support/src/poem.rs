@@ -351,7 +351,7 @@ impl<E: Endpoint> Endpoint for CliClientInfoEndpoint<E> {
         req.set_data(client_info.clone());
 
         if has_client_headers {
-            let span = tracing::info_span!(target: "golem_common::poem",
+            let span = tracing::info_span!(
                 "cli_client",
                 client_version = client_info.client_version.as_deref().unwrap_or(""),
                 client_platform = client_info.client_platform.as_deref().unwrap_or(""),

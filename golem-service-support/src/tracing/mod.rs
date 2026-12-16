@@ -749,7 +749,7 @@ where
 
     std::panic::set_hook({
         Box::new(|panic_info| {
-            error!(target: "golem_common::tracing", panic_info = %panic_info, panic_backtrace=%Backtrace::force_capture() , "panic");
+            error!(panic_info = %panic_info, panic_backtrace = %Backtrace::force_capture(), "panic");
         })
     });
 
@@ -757,14 +757,14 @@ where
     if otlp_filter_env.as_ref().map(|(_, name)| *name) == Some(DEPRECATED_OTLP_FILTER_VAR)
         && !config.dtor_friendly
     {
-        warn!(target: "golem_common::tracing",
+        warn!(
             "{DEPRECATED_OTLP_FILTER_VAR} is deprecated and will be removed; \
              set {OTLP_FILTER_VAR} instead. It filters traces, not logs."
         );
     }
 
     if !config.dtor_friendly {
-        info!(target: "golem_common::tracing",
+        info!(
             // NOTE: intentionally logged as string and not as structured
             tracing_config = serde_json::to_string(&config).expect("cannot serialize log config"),
             // What `GOLEM_OTLP_FILTER` resolves to, and where it came from, so an

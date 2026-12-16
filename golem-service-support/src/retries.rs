@@ -112,7 +112,7 @@ where
         let end = Instant::now();
         let duration = end.duration_since(start);
 
-        let span = tracing::span!(target: "golem_common::retries",
+        let span = tracing::span!(
             Level::INFO,
             "retry",
             target = target_label,
@@ -125,7 +125,7 @@ where
         let delay = match r {
             Ok(result) => {
                 if !silent {
-                    info!(target: "golem_common::retries",
+                    info!(
                         duration_ms = duration.as_millis(),
                         target_label, op_label, op_id, "op success"
                     );
@@ -137,7 +137,7 @@ where
                 if let Some(delay) = get_delay(config, attempts) {
                     if let Some(error_string) = as_loggable(&error) {
                         if !silent {
-                            warn!(target: "golem_common::retries",
+                            warn!(
                                 delay_ms = delay.as_millis(),
                                 target_label,
                                 op_label,
@@ -152,7 +152,7 @@ where
                 } else {
                     if let Some(error_string) = as_loggable(&error) {
                         if !silent {
-                            error!(target: "golem_common::retries",
+                            error!(
                                 error = error_string,
                                 target_label, op_label, op_id, "op failure - no more retries"
                             );
@@ -164,7 +164,7 @@ where
             }
             Err(error) => {
                 if let Some(error_string) = as_loggable(&error) {
-                    error!(target: "golem_common::retries",
+                    error!(
                         error = error_string,
                         target_label, op_label, op_id, "op failure - non-retriable"
                     );

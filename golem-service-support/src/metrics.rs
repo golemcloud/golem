@@ -269,7 +269,7 @@ pub mod api {
             if let Some(start) = self.start_time.take() {
                 self.span.in_scope(|| {
                     let elapsed = start.elapsed();
-                    debug!(target: "golem_common::metrics::api", elapsed_ms = elapsed.as_millis(), "API request succeeded");
+                    debug!(elapsed_ms = elapsed.as_millis(), "API request succeeded");
 
                     record_api_success(self.api_name, self.api_type, elapsed);
                 })
@@ -285,13 +285,13 @@ pub mod api {
                         // expected error, no need to display cause.
                         // TODO: make this nicer
                         error.take_cause();
-                        debug!(target: "golem_common::metrics::api",
+                        debug!(
                             elapsed_ms = elapsed.as_millis(),
                             error = format!("{:?}", error),
                             "API request failed",
                         );
                     } else {
-                        error!(target: "golem_common::metrics::api",
+                        error!(
                             elapsed_ms = elapsed.as_millis(),
                             error = format!("{:?}", error),
                             "API request failed",
