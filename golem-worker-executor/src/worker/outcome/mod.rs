@@ -1082,7 +1082,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     InvocationResult::lazy(&position)
                 })
         };
-        let result = if let Some((mut result, result_oplog_idx)) = maybe_result {
+        // The persisted index may have advanced beyond this status. A newer retry marker
+        // cannot prove a failure, and a known pending marker needs no error-history read.
+        let pending_retry = at_retry_marker
+            && maybe_result.as_ref().is_some_and(|(_, index)| {
+                *index > status.oplog_idx || invocation_error_is_pending(&status, key)
+            });
+        let result = if pending_retry {
+            LookupResult::Pending
+        } else if let Some((mut result, result_oplog_idx)) = maybe_result {
             if matches!(result.as_ref(), InvocationResult::Lazy { .. }) {
                 Arc::make_mut(&mut result)
                     .cache(
@@ -1292,6 +1300,13 @@ pub(in crate::worker) fn is_infrastructure_recovery_error(error: &WorkerExecutor
     }
 }
 
+fn invocation_error_is_pending(status: &AgentStatusRecord, key: &InvocationId) -> bool {
+    status.is_executing(key)
+        && (status.status != AgentStatus::Failed
+            || status.last_error_kind == Some(OplogErrorKind::Recovery))
+        && status.status != AgentStatus::Exited
+}
+
 pub(in crate::worker) fn lookup_result_from_cached_result(
     status: &AgentStatusRecord,
     key: &InvocationId,
@@ -1318,13 +1333,7 @@ pub(in crate::worker) fn lookup_result_from_cached_result(
                     trap_type: TrapType::Error { .. },
                     ..
                 }),
-        } if status.is_executing(key)
-            && (status.status != AgentStatus::Failed
-                || status.last_error_kind == Some(OplogErrorKind::Recovery))
-            && status.status != AgentStatus::Exited =>
-        {
-            LookupResult::Pending
-        }
+        } if invocation_error_is_pending(status, key) => LookupResult::Pending,
         InvocationResult::Cached {
             result:
                 Err(FailedInvocationResult::Trap {
