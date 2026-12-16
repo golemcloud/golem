@@ -90,9 +90,9 @@ impl DiffPageView {
                 .collect::<Vec<_>>()
                 .join(", ");
             text.push(format!(
-                "Not compared: {positions}. The diff did not compare the request body of a send \
-                 that the oplog does not show complete, or the call of an entry whose call it no \
-                 longer numbers, so the common part does not cover it."
+                "Not compared: {positions}. The diff could not compare the request body of a send, \
+                 or the call of an entry whose call it no longer numbers, so the common part does \
+                 not cover it."
             ));
         }
         if self.incomplete {

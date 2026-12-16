@@ -2254,7 +2254,7 @@
     },
     "DiffNotCompared": {
       "type": "object",
-      "description": "A position of the common part at which the diff did not compare all of the items of both operands: a request body that the oplog does not show complete, or, aligned by entry, a call whose position the diff no longer knows (`callCompared`).",
+      "description": "A position of the common part at which the diff did not compare all of the items of both operands: a request body that the diff could not compare, or, aligned by entry, a call whose position the diff no longer knows (`callCompared`).",
       "required": ["position", "a", "b"],
       "properties": {
         "position": { "type": "integer", "minimum": 1, "description": "The position, counted in items from 1." },

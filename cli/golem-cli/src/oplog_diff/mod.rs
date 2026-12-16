@@ -179,8 +179,8 @@ pub struct DiffPage {
 }
 
 /// A position of the common part at which the diff did not compare all of the items: the
-/// request body of a send that the oplog does not show complete, or, aligned by entry, the call
-/// of an entry whose call the diff no longer numbers.
+/// request body of a send that the diff could not compare, or, aligned by entry, the call of an
+/// entry whose call the diff no longer numbers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotCompared {
@@ -262,8 +262,8 @@ impl DiffEntry {
             && !self.request_body_differs(other)
     }
 
-    /// Whether the diff compared all of the item: not when it holds a request body that the
-    /// oplog does not show complete, or names a call whose position the diff no longer knows.
+    /// Whether the diff compared all of the item: not when it holds a request body that the diff
+    /// could not compare, or names a call whose position the diff no longer knows.
     pub fn compared(&self) -> bool {
         self.call_compared && self.request_body.as_ref().is_none_or(RequestBody::compared)
     }

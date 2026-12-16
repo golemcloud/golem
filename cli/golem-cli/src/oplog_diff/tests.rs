@@ -2499,6 +2499,31 @@ async fn a_request_body_whose_last_bytes_come_from_more_than_16_frames_is_not_co
         );
         assert_eq!(shown_body(a).await["compared"], compared, "{frames} frames");
     }
+    // The recording of the skipped body is complete, so the text output does not blame the
+    // oplog for the part that the diff did not compare.
+    let oplog = |run: Vec<(OplogIndex, PublicOplogEntry)>| {
+        run.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>()
+    };
+    let mut oplogs = FakeOplogs::new(vec![(1, oplog(send(17, "y"))), (2, oplog(send(17, "y")))]);
+    let page = diff_page(
+        &mut oplogs,
+        &agent_operand(1),
+        &agent_operand(2),
+        DiffAlignment::Call,
+        None,
+        ONE_PAGE,
+    )
+    .await
+    .unwrap();
+    let text = crate::model::oplog_diff::DiffPageView::from(page).text();
+    let line = text
+        .iter()
+        .find(|line| line.starts_with("Not compared:"))
+        .unwrap_or_else(|| panic!("no Not compared line in {text:?}"));
+    assert!(
+        line.contains("could not compare") && !line.contains("does not show"),
+        "{line}"
+    );
 }
 
 /// A restart can record a part of a body again while the send stays open across pages, so the
