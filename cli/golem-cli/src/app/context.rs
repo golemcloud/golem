@@ -583,8 +583,8 @@ impl ApplicationContext {
                         .values()
                         .any(|entry| matches!(entry, crate::package::PackageEntry::Path { .. }))
                 });
-                let selected_tools =
-                    package_tool_selections(loaded, &pins, &mut package_tool_sources)?;
+                let (selected_tools, sources) = package_tool_selections(loaded, &pins)?;
+                package_tool_sources = sources;
                 if pins.is_empty() {
                     (publisher_package, Default::default(), None)
                 } else {
@@ -1296,11 +1296,12 @@ fn validate_agent_package_selectors(
     Ok(())
 }
 
+type PackageToolSelections = BTreeMap<String, Vec<golem_package::ToolSelection>>;
+
 fn package_tool_selections(
     loaded: &mut LoadedRawApps,
     pins: &golem_package::Pins,
-    sources: &mut Vec<WithSource<String>>,
-) -> anyhow::Result<BTreeMap<String, Vec<golem_package::ToolSelection>>> {
+) -> anyhow::Result<(PackageToolSelections, Vec<WithSource<String>>)> {
     use golem_package::ToolSelection;
 
     let path_packages = package_root(loaded)
@@ -1309,7 +1310,7 @@ fn package_tool_selections(
         .filter(|(_, entry)| matches!(entry, crate::package::PackageEntry::Path { .. }))
         .map(|(name, _)| name.clone())
         .collect::<BTreeSet<_>>();
-    let mut selections = BTreeMap::<String, Vec<ToolSelection>>::new();
+    let mut selections = PackageToolSelections::new();
     let mut declarations = BTreeMap::new();
     for app in &mut loaded.raw_apps {
         for (name, value) in app.application.tools.extract_package_tools() {
@@ -1363,12 +1364,11 @@ fn package_tool_selections(
                 });
         }
     }
-    sources.extend(
-        declarations
-            .into_iter()
-            .map(|(name, (_, source))| WithSource::new(source.to_path_buf(), name)),
-    );
-    Ok(selections)
+    let sources = declarations
+        .into_iter()
+        .map(|(name, (_, source))| WithSource::new(source.to_path_buf(), name))
+        .collect();
+    Ok((selections, sources))
 }
 
 fn package_pins(

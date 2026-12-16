@@ -5370,8 +5370,11 @@ mod app_builder {
                         self.add_declaration_source(&["packages", name], &app.source);
                     }
                     for environment_name in app.application.environments.keys() {
-                        self.add_declaration_source(&["environments", environment_name], &app.source);
                         if let Ok(environment_name) = environment_name.parse::<EnvironmentName>() {
+                            self.add_declaration_source(
+                                &UniqueSourceCheckedEntityKey::Environment(environment_name.clone()).manifest_path(),
+                                &app.source,
+                            );
                             self.environment_sources
                                 .entry(environment_name)
                                 .or_insert_with(|| app.source.clone());
