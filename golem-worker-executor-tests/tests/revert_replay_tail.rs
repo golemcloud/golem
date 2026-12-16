@@ -21,7 +21,9 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::payload::{
     HostRequestGolemApiRevertAgent, HostResponseGolemApiUnit,
 };
-use golem_common::model::oplog::{OplogEntry, PublicAgentInvocationResult, PublicOplogEntry};
+use golem_common::model::oplog::{
+    OplogEntry, PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
 use golem_common::model::{AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::schema::FromSchema;
 use golem_common::serialization::{decode, serialize};
@@ -68,21 +70,11 @@ async fn revert_last_invocations_hides_target_existence(
         .store()
         .await?;
     registry.add_card(initial_card(&component, "GolemHostApi")?);
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .name("no-revert-grant")
-        .without_default_host_permissions("GolemHostApi")
-        .store()
-        .await?;
-    registry.add_card(initial_card(&caller_component, "GolemHostApi")?);
-    let caller = agent_key!("GolemHostApi", "no-revert-grant");
-    let caller_id = executor
-        .start_agent(&caller_component.id, caller.clone())
-        .await?;
 
+    let mut targets = Vec::new();
     for state in ["missing", "insufficient-history", "enough-history"] {
         let target = agent_key!("GolemHostApi", state);
-        let target_id = executor.start_agent(&component.id, target.clone()).await?;
+        let agent_id = executor.start_agent(&component.id, target.clone()).await?;
         if state == "enough-history" {
             for _ in 0..6 {
                 executor
@@ -95,83 +87,180 @@ async fn revert_last_invocations_hides_target_existence(
                     .await?;
             }
         }
-        let target_before = settled_oplog(&executor, &target_id).await?;
+        let oplog_before = settled_oplog(&executor, &agent_id).await?;
         if state == "missing" {
-            executor.delete_worker(&target_id).await?;
+            executor.delete_worker(&agent_id).await?;
         }
-
-        let result = executor
-            .invoke_and_await_agent(
-                &caller_component,
-                &caller,
-                "revert_last_invocations_result",
-                data_value!(target_id.agent_id, 4u64),
-            )
-            .await?
-            .into_typed::<Result<(), String>>()?;
-
-        assert_eq!(
-            result,
-            Err("AgentOperationError::PermissionDenied".to_string()),
-            "{state}"
-        );
-        if state == "missing" {
-            assert!(
-                executor
-                    .get_worker_metadata_opt(&target_id)
-                    .await?
-                    .is_none()
-            );
-        } else {
-            let target_after = settled_oplog(&executor, &target_id).await?;
-            assert_eq!(
-                target_after, target_before,
-                "a denial must not change {state}"
-            );
-            OplogShape::of(&target_after).assert_settled();
-        }
-        let caller_oplog = settled_oplog(&executor, &caller_id).await?;
-        let start = caller_oplog
-            .starts_of("golem::api::revert_worker")
-            .last()
-            .copied()
-            .expect("the refused call is recorded");
-        let PublicOplogEntry::Start(parameters) = &start.entry else {
-            unreachable!();
-        };
-        assert_eq!(
-            HostRequestGolemApiRevertAgent::from_value(
-                parameters
-                    .request
-                    .as_ref()
-                    .expect("recorded request")
-                    .value(),
-            )?,
-            HostRequestGolemApiRevertAgent {
-                agent_id: target_id.agent_id,
-                target: RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
-                    number_of_invocations: 4,
-                }),
-                resolved_revert: None,
-            },
-            "the recorded request must not describe the history of {state}"
-        );
-        assert_eq!(
-            parameters.denial.as_deref(),
-            Some("agent operation permission denied"),
-            "{state}"
-        );
-        assert_eq!(
-            caller_oplog
-                .call(start.oplog_index)
-                .end_response::<HostResponseGolemApiUnit>()?
-                .result,
-            Err("agent operation permission denied".to_string()),
-            "{state}"
-        );
-        OplogShape::of(&caller_oplog).assert_settled();
+        targets.push(RevertTarget {
+            state,
+            agent_id,
+            oplog_before,
+        });
     }
+
+    // None of these grants lets the caller revert the targets at every cutoff. Every test
+    // component implements `GolemHostApi`, so the owner of a missing ID can be any of them,
+    // also the caller's own component. So the caller with a grant for its own component asks
+    // only about the existing targets.
+    let callers = [
+        ("no-revert-grant", Vec::new(), &targets[..]),
+        (
+            "view-only",
+            vec!["agent(?env/*/*) @ * : view : *".to_string()],
+            &targets[..],
+        ),
+        (
+            "own-component-revert",
+            vec!["agent(?env/own-component-revert/*) @ * : revert : *".to_string()],
+            &targets[1..],
+        ),
+    ];
+    for (name, grants, asked) in callers {
+        let caller_component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .name(name)
+            .without_default_host_permissions("GolemHostApi")
+            .grant(
+                "GolemHostApi",
+                grants
+                    .iter()
+                    .map(|grant| parse_polymorphic_permission(grant))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+            .store()
+            .await?;
+        registry.add_card(initial_card(&caller_component, "GolemHostApi")?);
+        let caller = agent_key!("GolemHostApi", name);
+        let caller_id = executor
+            .start_agent(&caller_component.id, caller.clone())
+            .await?;
+
+        for target in asked {
+            let state = target.state;
+            let result = executor
+                .invoke_and_await_agent(
+                    &caller_component,
+                    &caller,
+                    "revert_last_invocations_result",
+                    data_value!(target.agent_id.agent_id, 4u64),
+                )
+                .await?
+                .into_typed::<Result<(), String>>()?;
+
+            assert_eq!(
+                result,
+                Err("AgentOperationError::PermissionDenied".to_string()),
+                "{name} asking about {state}"
+            );
+            if state == "missing" {
+                assert!(
+                    executor
+                        .get_worker_metadata_opt(&target.agent_id)
+                        .await?
+                        .is_none()
+                );
+            } else {
+                let target_after = settled_oplog(&executor, &target.agent_id).await?;
+                assert_eq!(
+                    target_after, target.oplog_before,
+                    "a denial to {name} must not change {state}"
+                );
+                OplogShape::of(&target_after).assert_settled();
+            }
+            let caller_oplog = settled_oplog(&executor, &caller_id).await?;
+            let start = caller_oplog
+                .starts_of("golem::api::revert_worker")
+                .last()
+                .copied()
+                .expect("the refused call is recorded");
+            let PublicOplogEntry::Start(parameters) = &start.entry else {
+                unreachable!();
+            };
+            assert_eq!(
+                HostRequestGolemApiRevertAgent::from_value(
+                    parameters
+                        .request
+                        .as_ref()
+                        .expect("recorded request")
+                        .value(),
+                )?,
+                HostRequestGolemApiRevertAgent {
+                    agent_id: target.agent_id.agent_id,
+                    target: RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
+                        number_of_invocations: 4,
+                    }),
+                    resolved_revert: None,
+                },
+                "the request of {name} must not describe the history of {state}"
+            );
+            assert_eq!(
+                parameters.denial.as_deref(),
+                Some("agent operation permission denied"),
+                "{name} asking about {state}"
+            );
+            assert_eq!(
+                caller_oplog
+                    .call(start.oplog_index)
+                    .end_response::<HostResponseGolemApiUnit>()?
+                    .result,
+                Err("agent operation permission denied".to_string()),
+                "{name} asking about {state}"
+            );
+            OplogShape::of(&caller_oplog).assert_settled();
+        }
+    }
+
+    // A grant for every cutoff of the target's component shows the resolution error, so the
+    // denials above come from the grants and not from a refusal of every failed resolution.
+    let insufficient = &targets[1];
+    let caller_component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .name("target-component-revert")
+        .without_default_host_permissions("GolemHostApi")
+        .grant(
+            "GolemHostApi",
+            [parse_polymorphic_permission(&format!(
+                "agent(?env/{}/*) @ * : revert : *",
+                component.component_name.0
+            ))?],
+        )
+        .store()
+        .await?;
+    registry.add_card(initial_card(&caller_component, "GolemHostApi")?);
+    let caller = agent_key!("GolemHostApi", "target-component-revert");
+    executor
+        .start_agent(&caller_component.id, caller.clone())
+        .await?;
+    let result = executor
+        .invoke_and_await_agent(
+            &caller_component,
+            &caller,
+            "revert_last_invocations_result",
+            data_value!(insufficient.agent_id.agent_id, 4u64),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    assert_eq!(
+        result,
+        Err(format!(
+            "AgentOperationError::BackendError({:?})",
+            "Invalid request: Could not find 4 invocations to revert"
+        )),
+        "a grant for every cutoff of the target must show the resolution error"
+    );
+    assert_eq!(
+        settled_oplog(&executor, &insufficient.agent_id).await?,
+        insufficient.oplog_before,
+        "a failed resolution must not change the target"
+    );
     Ok(())
+}
+
+/// A target of a refused revert, with its oplog before any caller asked about it.
+struct RevertTarget {
+    state: &'static str,
+    agent_id: OwnedAgentId,
+    oplog_before: Vec<PublicOplogEntryWithIndex>,
 }
 
 #[test]
@@ -512,6 +601,15 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
                 .result,
             Err(resolution_error.clone())
         );
+        assert_eq!(
+            revert_guest_results(
+                after
+                    .iter()
+                    .filter(|entry| entry.oplog_index > before.last().unwrap().oplog_index)
+            )?,
+            vec![Err(error.clone())],
+            "the replay tail must return the resolution error to the guest"
+        );
 
         // Both failures would now resolve successfully. Historical replay must not consult
         // this newer target state, even if the rejection's End is lost.
@@ -566,6 +664,11 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             assert_eq!(
                 call.end_response::<HostResponseGolemApiUnit>()?.result,
                 Err(resolution_error.clone())
+            );
+            assert_eq!(
+                revert_guest_results(&recovered)?,
+                vec![Err(error.clone())],
+                "recovery must return the resolution error to the guest"
             );
             OplogShape::of(&recovered).assert_settled();
             let target_after = settled_oplog(&executor, &target_id).await?;
@@ -755,23 +858,8 @@ async fn recorded_revert_resolution_refusal_survives_reconstruction(
             call.end_response::<HostResponseGolemApiUnit>()?.result,
             Err(refusal.denial.clone())
         );
-        let guest_results = oplog
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::AgentInvocationFinished(finished)
-                    if finished.method_name.as_deref()
-                        == Some("revert_last_invocations_result") =>
-                {
-                    let PublicAgentInvocationResult::AgentMethod(output) = &finished.result else {
-                        panic!("the revert result must be an agent method result");
-                    };
-                    Some(Result::<(), String>::from_value(output.output.value()))
-                }
-                _ => None,
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(
-            guest_results,
+            revert_guest_results(&oplog)?,
             vec![Err(format!(
                 "AgentOperationError::BackendError({:?})",
                 refusal.denial
@@ -786,6 +874,26 @@ async fn recorded_revert_resolution_refusal_survives_reconstruction(
         OplogShape::of(&target_oplog).assert_settled();
     }
     Ok(())
+}
+
+/// The results that `revert_last_invocations_result` returned to the guest in these entries.
+fn revert_guest_results<'a>(
+    entries: impl IntoIterator<Item = &'a PublicOplogEntryWithIndex>,
+) -> anyhow::Result<Vec<Result<(), String>>> {
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationFinished(finished)
+                if finished.method_name.as_deref() == Some("revert_last_invocations_result") =>
+            {
+                let PublicAgentInvocationResult::AgentMethod(output) = &finished.result else {
+                    panic!("the revert result must be an agent method result");
+                };
+                Some(Result::<(), String>::from_value(output.output.value()))
+            }
+            _ => None,
+        })
+        .collect::<Result<Vec<_>, _>>()?)
 }
 
 /// The oplog of `agent_id` once every invocation with a recorded result settled. An invocation
