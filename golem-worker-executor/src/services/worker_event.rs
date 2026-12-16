@@ -43,6 +43,11 @@ pub trait WorkerEventService: Send + Sync {
     /// structured log entries are also included. The stream is guaranteed to contain information only emitted during the _last_ invocation.
     fn get_last_invocation_errors(&self) -> String;
 
+    /// Like [`Self::get_last_invocation_errors`], but when the bounded history no longer holds
+    /// the start of the invocation, it returns the retained stderr. Only a periodic snapshot save
+    /// may use it: the save runs alone, so everything after its start is its own.
+    fn get_periodic_save_errors(&self) -> String;
+
     fn emit_invocation_start(&self, function: &str, idempotency_key: &InvocationId, is_live: bool) {
         self.emit_event(
             InternalWorkerEvent::invocation_start(function, *idempotency_key),
@@ -136,6 +141,16 @@ impl WorkerEventService for WorkerEventServiceDefault {
     }
 
     fn get_last_invocation_errors(&self) -> String {
+        self.last_invocation_errors(false)
+    }
+
+    fn get_periodic_save_errors(&self) -> String {
+        self.last_invocation_errors(true)
+    }
+}
+
+impl WorkerEventServiceDefault {
+    fn last_invocation_errors(&self, keep_tail_without_start: bool) -> String {
         let ring_cons = self.ring_cons.lock().unwrap();
         let history: Vec<_> = ring_cons.iter().cloned().collect();
 
@@ -198,7 +213,7 @@ impl WorkerEventService for WorkerEventServiceDefault {
             }
         }
         // A full history can evict the start of the invocation whose stderr it still holds.
-        if first_seen_invocation.is_none() {
+        if keep_tail_without_start && first_seen_invocation.is_none() {
             stderr_chunks.extend(current_stderr_chunks_batch);
         }
         stderr_chunks.reverse();
@@ -231,12 +246,13 @@ mod tests {
     use tracing::Instrument;
 
     #[test]
-    fn last_invocation_errors_retain_stderr_after_the_start_is_evicted() {
+    fn only_periodic_save_errors_retain_stderr_after_the_start_is_evicted() {
         let key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
-        for (count, expected) in [
-            (3, "line 0\nline 1\nline 2\n"),
-            (4, "line 0\nline 1\nline 2\nline 3\n"),
-            (5, "line 1\nline 2\nline 3\nline 4\n"),
+        // Capacity 4 keeps the start with three lines and evicts it with four.
+        for (count, periodic_save, last_invocation) in [
+            (3, "line 0\nline 1\nline 2\n", "line 0\nline 1\nline 2\n"),
+            (4, "line 0\nline 1\nline 2\nline 3\n", ""),
+            (5, "line 1\nline 2\nline 3\nline 4\n", ""),
         ] {
             let svc = WorkerEventServiceDefault::new(4, 4);
             svc.emit_invocation_start("save-snapshot", &key, true);
@@ -246,7 +262,16 @@ mod tests {
                     true,
                 );
             }
-            assert_eq!(svc.get_last_invocation_errors(), expected, "{count} events");
+            assert_eq!(
+                svc.get_periodic_save_errors(),
+                periodic_save,
+                "{count} events"
+            );
+            assert_eq!(
+                svc.get_last_invocation_errors(),
+                last_invocation,
+                "{count} events: without its start, no stderr has a known invocation"
+            );
         }
 
         let svc = WorkerEventServiceDefault::new(8, 8);

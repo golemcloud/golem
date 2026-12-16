@@ -2581,6 +2581,86 @@ async fn a_trap_in_one_invocation_stops_every_running_invocation(
     Ok(())
 }
 
+/// The failure that B's trap returns, after C ran while B waited and wrote `lines` lines of
+/// stderr. The retry policy gives up at B's first trap.
+async fn trap_after_concurrent_stderr(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    agent_sdk_rust: &PrecompiledComponent,
+    lines: u32,
+) -> anyhow::Result<String> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| config.retry.max_attempts = 1)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let b = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let release = release.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "trap_when_released",
+                    data_value!(Some(release)),
+                )
+                .await
+        }
+    });
+    wait_for_started(&executor, &agent_id, "trap_when_released", 1).await?;
+
+    let written: u32 = executor
+        .invoke_and_await_typed(&component, &agent, "write_stderr", data_value!(lines))
+        .await?;
+    assert_eq!(written, lines);
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let failure = within(SETTLE_TIMEOUT, "the failure of B", b)
+        .await??
+        .expect_err("B traps");
+
+    drop(executor);
+    Ok(failure.to_string())
+}
+
+/// B's trap returns no stderr of C, which ran while B waited, when C's stderr fills the bounded
+/// event history and evicts the starts of both invocations: without a start, no stderr has a
+/// known invocation.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_trap_returns_no_stderr_of_a_concurrent_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let failure = trap_after_concurrent_stderr(deps, last_unique_id, agent_sdk_rust, 200).await?;
+    assert!(
+        !failure.contains("write_stderr line"),
+        "B's failure carries C's stderr: {failure}"
+    );
+    Ok(())
+}
+
 /// An interrupt while A and B both wait stops both: each waiter gets the interrupt.
 #[test]
 #[timeout("120s")]

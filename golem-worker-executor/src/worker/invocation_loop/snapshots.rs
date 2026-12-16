@@ -625,7 +625,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     ))
                     .get_public_state()
                     .event_service()
-                    .get_last_invocation_errors();
+                    .get_periodic_save_errors();
                     let text = snapshot_hook_error_text(error, &stderr);
                     // The text of a read-only violation leaves out stderr; the agent event keeps it.
                     let text = match error {
