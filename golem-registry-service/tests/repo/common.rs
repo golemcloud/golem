@@ -18,11 +18,14 @@ use assert2::{assert, check, let_assert};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::join_all;
+use golem_common::base_model::account_path::AccountPath;
 use golem_common::base_model::agent::{
     AgentIdBinding, AgentIdBindingDetails, AgentMode, AgentTypeName, CorsOptions,
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
-use golem_common::base_model::authority::{CardTokenId, PresentedToken, SessionRef};
+use golem_common::base_model::authority::{
+    CardTokenId, Class, EntityIdText, PresentedToken, SessionRef,
+};
 use golem_common::base_model::caller::{GolemSubject, Pair};
 use golem_common::base_model::card::v2;
 use golem_common::base_model::component_metadata::KnownExports;
@@ -19070,6 +19073,32 @@ fn lent_child_v2(lender: &v2::Card, invocation: &v2::InvocationRef, ordinal: u32
     }
 }
 
+/// A directory that knows no account, environment, agent or entity. A derivation that keeps its
+/// source's grants needs no fact from it.
+struct NoDirectory;
+
+impl v2::Directory for NoDirectory {
+    fn golem_issuer(&self) -> &str {
+        ""
+    }
+
+    fn account_path(&self, _: &AccountId) -> Option<AccountPath> {
+        None
+    }
+
+    fn environment(&self, _: &EnvironmentId) -> Option<v2::EnvironmentPlace> {
+        None
+    }
+
+    fn agent(&self, _: &AgentId) -> Option<v2::AgentPlace> {
+        None
+    }
+
+    fn entity_owner(&self, _: Class, _: &EntityIdText) -> Option<v2::EntityOwner> {
+        None
+    }
+}
+
 /// Counts the reads that reach the store.
 struct CountingCardTokenRepo {
     inner: Arc<dyn CardTokenRepo>,
@@ -19685,7 +19714,20 @@ pub async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
     store.store(root.clone()).await.unwrap();
     store.store(lender.clone()).await.unwrap();
     let invocation = invocation_v2();
-    let child = lent_child_v2(&lender, &invocation, 3);
+    let derived = root
+        .derive(
+            v2::Derivation {
+                grants: root.grants.clone(),
+                expires_in: Some(std::time::Duration::from_secs(3_600)),
+                ..v2::Derivation::default()
+            },
+            v2::CardId::Stored(Uuid::new_v4()),
+            "2030-01-02T02:04:05.006789Z".parse().unwrap(),
+            &NoDirectory,
+        )
+        .unwrap();
+    let mut child = lent_child_v2(&lender, &invocation, 3);
+    child.bounds.extend(derived.bounds);
     assert_eq!(child.ancestors, vec![root.id.clone(), lender.id.clone()]);
 
     let created = service
