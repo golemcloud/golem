@@ -4644,6 +4644,7 @@ fn the_acceptance_and_the_start_of_an_invocation_match_its_id() {
         });
         let started = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(2),
+            invocation_id: id,
             invocation,
             wallet_pin: PublicInvocationWalletPin {
                 wallet_token: WalletVersionToken {
