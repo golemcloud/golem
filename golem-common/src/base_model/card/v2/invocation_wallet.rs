@@ -70,7 +70,7 @@ impl InvocationWallet {
                     return Err(InvocationWalletError::AgentIssue);
                 }
             }
-            InvocationRef::Tool { .. } => {}
+            InvocationRef::Tool { .. } | InvocationRef::Entity(_) => {}
         }
         if unpersisted
             .iter()
