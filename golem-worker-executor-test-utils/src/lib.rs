@@ -2026,6 +2026,35 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Holds the next payload upload of the agent's oplog before storage changes. A request's
+    /// admission uploads its payload last before it submits its entry.
+    pub fn gate_next_oplog_payload_upload(
+        &self,
+        owner: &OwnedAgentId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            self.additional_test_deps
+                .oplog_payload_upload_gates
+                .lock()
+                .unwrap()
+                .insert(
+                    owner.clone(),
+                    OplogReadGate {
+                        entered_tx,
+                        release_rx
+                    }
+                )
+                .is_none(),
+            "a payload upload gate is already registered for this owner"
+        );
+        (entered_rx, release_tx)
+    }
+
     /// Holds one actual oplog-service delete call before storage changes. The receipt
     /// observes dependency entry, not native filesystem Pending or completed deletion.
     pub fn gate_next_oplog_delete(
@@ -7810,6 +7839,20 @@ impl Oplog for TestOplog {
     }
 
     async fn upload_raw_payload(&self, data: Vec<u8>) -> Result<RawOplogPayload, String> {
+        let gate = self
+            .additional_test_deps
+            .oplog_payload_upload_gates
+            .lock()
+            .unwrap()
+            .remove(&self.owned_agent_id);
+        if let Some(OplogReadGate {
+            entered_tx,
+            release_rx,
+        }) = gate
+        {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
         self.oplog.upload_raw_payload(data).await
     }
 
@@ -8415,6 +8458,7 @@ pub struct AdditionalTestDeps {
     identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
     oplog_payload_read_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, Uuid), OplogReadGate>>>,
+    oplog_payload_upload_gates: Arc<std::sync::Mutex<HashMap<OwnedAgentId, OplogReadGate>>>,
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
     runtime_card_audit_gates:
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
@@ -8513,6 +8557,7 @@ impl AdditionalTestDeps {
             identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
             oplog_payload_read_gates: Arc::default(),
+            oplog_payload_upload_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
