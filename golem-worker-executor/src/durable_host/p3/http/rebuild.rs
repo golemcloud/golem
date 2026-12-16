@@ -451,14 +451,10 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
             };
         }
     };
-    if !secrets.is_empty() {
-        let substituted = secrets.substitute_uri(http_request.uri()).and_then(|uri| {
-            *http_request.uri_mut() = uri;
-            secrets.substitute_headers(http_request.headers_mut())
-        });
-        if let Err(error) = substituted {
-            return ResendOutcome::Failed(error.error_code());
-        }
+    if !secrets.is_empty()
+        && let Err(error) = secrets.substitute_head(&mut http_request)
+    {
+        return ResendOutcome::Failed(error.error_code());
     }
     let http_request =
         http_request.map(|body| body.map_err(wasmtime_wasi_http::Error::from).boxed_unsync());

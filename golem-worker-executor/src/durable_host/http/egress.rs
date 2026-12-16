@@ -39,7 +39,7 @@ use golem_common::model::oplog::payload::types::{
 };
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use http::{HeaderMap, HeaderValue, Uri};
+use http::{HeaderMap, HeaderValue, Method, Request, Uri};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use wasmtime::component::HasData;
@@ -197,9 +197,27 @@ impl SubstitutionValues {
         self.values.is_empty()
     }
 
+    /// Substitutes the stand-ins of a request head. A CONNECT request sends only its authority,
+    /// and the transport logs the path that it strips, so a path or query stand-in fails it.
+    pub fn substitute_head<B>(&self, request: &mut Request<B>) -> Result<(), InvalidSubstitution> {
+        if request.method() == Method::CONNECT
+            && let Some(path_and_query) = request.uri().path_and_query()
+        {
+            let (path, query) = split_path_and_query(path_and_query.as_str());
+            if stand_in_ranges(path.as_bytes()).next().is_some() {
+                return Err(InvalidSubstitution(OccurrenceLocation::Path));
+            }
+            if query.is_some_and(|query| stand_in_ranges(query.as_bytes()).next().is_some()) {
+                return Err(InvalidSubstitution(OccurrenceLocation::Query));
+            }
+        }
+        *request.uri_mut() = self.substitute_uri(request.uri())?;
+        self.substitute_headers(request.headers_mut())
+    }
+
     /// Substitutes path and query stand-ins. Each value is percent-encoded as a component, so a
     /// parser decodes exactly the value and sees no extra segment or parameter.
-    pub fn substitute_uri(&self, uri: &Uri) -> Result<Uri, InvalidSubstitution> {
+    fn substitute_uri(&self, uri: &Uri) -> Result<Uri, InvalidSubstitution> {
         let Some(path_and_query) = uri.path_and_query() else {
             return Ok(uri.clone());
         };
@@ -246,7 +264,7 @@ impl SubstitutionValues {
 
     /// Substitutes stand-ins in header values, whole or inside a value, and marks each rewritten
     /// header sensitive. A value that is not a valid header value fails the request.
-    pub fn substitute_headers(&self, headers: &mut HeaderMap) -> Result<(), InvalidSubstitution> {
+    fn substitute_headers(&self, headers: &mut HeaderMap) -> Result<(), InvalidSubstitution> {
         for (name, value) in headers.iter_mut() {
             let bytes = value.as_bytes();
             let mut rewritten: Option<Vec<u8>> = None;
@@ -727,6 +745,33 @@ mod tests {
                 "authorization".into()
             )))
         );
+    }
+
+    #[test]
+    fn connect_refuses_request_target_stand_ins_but_substitutes_headers() {
+        let a = stand_in('a');
+        let mut values = SubstitutionValues::default();
+        values.insert(a.clone(), "v-123".into());
+        let connect = |path_with_query: &str| {
+            http::Request::builder()
+                .method(Method::CONNECT)
+                .uri(format!("http://api.example.com{path_with_query}"))
+                .header("proxy-authorization", format!("Bearer {a}"))
+                .body(())
+                .unwrap()
+        };
+
+        assert_eq!(
+            values.substitute_head(&mut connect(&format!("/{a}"))),
+            Err(InvalidSubstitution(OccurrenceLocation::Path))
+        );
+        assert_eq!(
+            values.substitute_head(&mut connect(&format!("/?key={a}"))),
+            Err(InvalidSubstitution(OccurrenceLocation::Query))
+        );
+        let mut request = connect("/");
+        values.substitute_head(&mut request).unwrap();
+        assert_eq!(request.headers()["proxy-authorization"], "Bearer v-123");
     }
 
     #[test]

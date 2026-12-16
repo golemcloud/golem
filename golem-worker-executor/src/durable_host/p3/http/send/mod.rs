@@ -1303,7 +1303,7 @@ pub(super) struct PhysicalSendRequest<Ctx: WorkerCtx> {
     headers: HeaderMap,
     body: DurableRequestBody,
     options: Option<wasmtime_wasi_http::RequestOptions>,
-    /// The values of the request's stand-ins, substituted into each attempt's copy.
+    /// The values already substituted into `uri` and `headers`, kept to redact transport errors.
     secrets: Option<Arc<crate::durable_host::http::egress::SubstitutionValues>>,
     final_transmission_tx: oneshot::Sender<Result<(), ErrorCode>>,
     _phantom: PhantomData<fn() -> Ctx>,

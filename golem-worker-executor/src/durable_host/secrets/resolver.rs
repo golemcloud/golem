@@ -347,10 +347,7 @@ async fn revision_for_egress(
     revision: Option<AgentSecretRevision>,
 ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
     if matches!(owner, AgentSecretOwner::Environment)
-        && let Some(cached) = environments
-            .get_agent_secrets(environment_id)
-            .await?
-            .remove(&path)
+        && let Some(cached) = environments.get_agent_secret(environment_id, &path).await?
         && cached.id == secret_id
         && revision.is_none_or(|revision| revision == cached.revision)
     {

@@ -28,6 +28,7 @@ use futures::{StreamExt, stream};
 use golem_common::model::agent_secret::SecretDestination;
 use golem_common::model::card::parse_permission;
 use golem_common::model::oplog::payload::egress_auth::EgressAuthKind;
+use golem_common::model::{NamedRetryPolicy, Predicate, RetryPolicy};
 use golem_common::serialization::serialize;
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{OplogShape, OplogView};
@@ -1577,6 +1578,109 @@ async fn a_transport_error_does_not_echo_the_substituted_url(
         "the returned error must not hold the value: {error}"
     );
     assert!(peer.accepted() >= 1, "the send reached the peer");
+    fixture.assert_marker_absent(&id).await?;
+    Ok(())
+}
+
+/// A CONNECT request sends only its authority, and the transport logs the path that it strips,
+/// so a stand-in in its path fails the send before it connects, and no log holds the value.
+#[test]
+#[timeout("3m")]
+async fn a_connect_path_stand_in_is_refused_before_connecting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("ok")).await?;
+    let MarkedValue { value, id } = marked_value();
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &value,
+        vec![server.destination()],
+        vec![network_grant(&server)],
+    )
+    .await?;
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+
+    let result = fixture
+        .send_one(OutgoingRequest {
+            method: "CONNECT".into(),
+            ..OutgoingRequest::get(&server.authority(), format!("/{stand_in}"))
+        })
+        .await?;
+
+    let Err(SendFailure::Other { error }) = &result else {
+        panic!("a CONNECT path cannot carry a secret: {result:?}");
+    };
+    assert!(
+        error.contains("secret value is not valid in path"),
+        "the error names the location: {error}"
+    );
+    assert_eq!(server.count(), 0, "nothing reaches the server");
+    fixture.assert_marker_absent(&id).await?;
+    Ok(())
+}
+
+/// A value that is not a valid header value fails the send once. The failure does not depend on
+/// the network, so a retry policy that matches every failure records no retry, and nothing
+/// reaches the server.
+#[test]
+#[timeout("3m")]
+async fn an_invalid_header_value_fails_without_a_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = RecordingServer::start(Reply::Text("ok")).await?;
+    let MarkedValue { value, id } = marked_value();
+    let fixture = EgressFixture::start(
+        deps,
+        last_unique_id,
+        wasm,
+        &format!("{value}\r\nx-injected: 1"),
+        vec![server.destination()],
+        vec![network_grant(&server)],
+    )
+    .await?;
+    fixture
+        .environments
+        .set_retry_policies(vec![NamedRetryPolicy {
+            name: "quick-send-retries".to_string(),
+            priority: 100,
+            predicate: Predicate::True,
+            policy: RetryPolicy::CountBox {
+                max_retries: 3,
+                inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(10))),
+            },
+        }]);
+    let stand_in = fixture.disguise(&fixture.agent).await?;
+
+    let result = fixture
+        .send_one(OutgoingRequest::get(&server.authority(), "/").header("x-api-key", stand_in))
+        .await?;
+
+    let Err(SendFailure::Other { error }) = &result else {
+        panic!("a value with a line break is not a header value: {result:?}");
+    };
+    assert!(
+        error.contains("secret value is not valid in header x-api-key"),
+        "the error names the header: {error}"
+    );
+    assert_eq!(server.count(), 0, "nothing reaches the server");
+    let oplog = fixture
+        .executor
+        .get_oplog(&fixture.worker, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Error(_))),
+        0,
+        "no retry is recorded: {}",
+        oplog.describe()
+    );
     fixture.assert_marker_absent(&id).await?;
     Ok(())
 }

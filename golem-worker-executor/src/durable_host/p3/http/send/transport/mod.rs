@@ -48,16 +48,6 @@ impl<Ctx: WorkerCtx> PhysicalSendRequest<Ctx> {
             .body(body)
             .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))?;
         *request.headers_mut() = self.headers.clone();
-        // Values go only into this attempt's copy of the request; the physical request keeps
-        // the stand-ins.
-        if let Some(secrets) = &self.secrets {
-            *request.uri_mut() = secrets
-                .substitute_uri(request.uri())
-                .map_err(|error| error.error_code())?;
-            secrets
-                .substitute_headers(request.headers_mut())
-                .map_err(|error| error.error_code())?;
-        }
         let redact = {
             let secrets = self.secrets.clone();
             move |error: ErrorCode| match &secrets {
@@ -121,7 +111,7 @@ where
     });
     let converted = store.convert_request(req, final_transmission_rx).await;
 
-    let (http_request, options) = match converted {
+    let (mut http_request, options) = match converted {
         Ok(converted) => converted,
         Err(error) => {
             if let Some(error_code) = error.downcast_ref().cloned() {
@@ -152,6 +142,18 @@ where
         }
         Err(error) => return Err(PhysicalSendConversionError::Trap(error.into())),
     };
+    // Every attempt sends the same values, so an invalid value fails the send here, as a
+    // recorded error that no retry policy sees.
+    if let Some(secrets) = &secrets
+        && let Err(invalid) = secrets.substitute_head(&mut http_request)
+    {
+        return Err(PhysicalSendConversionError::HttpError(
+            PhysicalSendHttpError {
+                error_code: invalid.error_code(),
+                final_transmission_tx,
+            },
+        ));
+    }
 
     let (parts, body) = http_request.into_parts();
     let structural_append_tasks = store.with(|mut access| {
