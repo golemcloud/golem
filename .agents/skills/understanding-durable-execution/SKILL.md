@@ -194,14 +194,21 @@ whose finish it drops runs again and still counts. A webhook delivery (a `Webhoo
 promise send enter only through `Worker::send_to_owner`: it acquires the existing owner pinned to
 its fingerprint without creating it, checks a promise value against the schema in its
 `PromiseCreated` entry, and runs one status job (`StatusJob::AppendSend`) that checks the record
-(`send_decision`), appends and commits with `CommitLevel::Always` before it answers. After the
-commit it signals a running owner and requests, without awaiting, the start of a sleeping owner
-that is not failed. The first send
-to a promise wins. A delivery is deduplicated like keyed admission: the lookup reads every result
-of the owner before the upload, a known invocation ID with the same request appends nothing, another
-request is an `IdempotencyConflict`, and the job asks for a new lookup when the result generations
-changed or another send stored the delivery. Unlike keyed admission, the job does not refuse a failed owner: the send is stored, the
-owner stays failed and is not started for it, also by recovery after a shard assignment
+(`send_decision`), appends and commits with `CommitLevel::Always` before it answers. The send runs
+in a `TaskScope` bound to the owner's `WorkerTasks`, so a deletion or a final retirement stops it
+before the owner's oplog stops. After the commit it signals a running owner and requests, without
+awaiting, the start of a sleeping owner that is not failed. The first send to a promise wins; a
+later send is `PromiseAlreadySent` and requests the start again. The fold keeps the index of the
+`Suspend` entry of a suspended owner (`suspend_index`), and recovery after a shard assignment starts
+a suspended owner with a promise value after it, so a start lost after the commit is not lost for
+good. A never-live owner refuses a new send with `AgentNeverLive`. A delivery is deduplicated like
+keyed admission: the lookup reads every result of the owner before the upload, a known invocation
+ID with the same request appends nothing, another request is an `IdempotencyConflict`, a never-live
+owner and the webhook's record refuse a new delivery before its upload, and the job asks for a new
+lookup when the result generations changed or another send stored the delivery. A delivery that
+the job refuses after its upload deletes its uploaded request (`Oplog::delete_raw_payload`). Unlike
+keyed admission, the job does not refuse a failed owner: the send is stored, the owner stays failed
+and is not started for it, also by recovery after a shard assignment
 (`has_pending_work_to_recover`), and ordinary invocations are still refused. A delivery leaves its
 webhook's pending count at its `AgentInvocationFinished` or its `CancelPendingInvocation`; only a
 removal of a delivery carries a `removal_reason`. Tests:

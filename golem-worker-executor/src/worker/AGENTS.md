@@ -20,16 +20,24 @@ rewinding a cursor.
 - A webhook delivery or a promise send goes through `Worker::send_to_owner` only: it acquires the
   existing owner without creating it, and one status job (`StatusJob::AppendSend`) checks the
   webhook or promise record (`send_decision`), appends and commits with `CommitLevel::Always`
-  before it answers. Only after the commit is a running owner signalled or the start of a sleeping
-  one requested, without awaiting it. The first send to a promise wins. Unlike other admission, it
-  does not refuse a failed owner: the send is kept, the owner is not started for it and stays
-  failed. Recovery after a shard assignment does not start a failed or exited owner for a
-  delivery alone (`AgentStatusRecord::has_pending_work_to_recover`).
+  before it answers. The send runs in a `TaskScope` bound to the owner's `WorkerTasks`, so a
+  deletion or a final retirement stops it before it stops the owner's oplog. Only after the commit
+  is a running owner signalled or the start of a sleeping one requested, without awaiting it. The
+  first send to a promise wins; a later send is `PromiseAlreadySent` and requests the start
+  again, because the start of the first send can be lost after its commit. Recovery after a shard
+  assignment also starts a suspended owner with a promise value after its `Suspend` entry
+  (`AgentStatusRecord::suspend_index`). A never-live owner refuses a new send with
+  `AgentNeverLive`. Unlike other admission, it does not refuse a failed owner: the send is kept,
+  the owner is not started for it and stays failed. Recovery after a shard assignment does not
+  start a failed or exited owner for a delivery or a promise value alone
+  (`AgentStatusRecord::has_pending_work_to_recover`).
 - A webhook delivery is deduplicated like keyed admission. Before the upload,
   `try_lookup_invocation_result` reads every result of the owner: a known invocation ID with the
-  same request is `AlreadyAccepted`, and another request is an `IdempotencyConflict`. The append
-  job asks for a new lookup when the result generations changed, or another send stored the
-  delivery, after it (`append_delivery_if_version`).
+  same request is `AlreadyAccepted`, and another request is an `IdempotencyConflict`. Then a
+  never-live owner and the webhook's record on the repaired status refuse a new delivery, before
+  the upload. The append job asks for a new lookup when the result generations changed, or another
+  send stored the delivery, after it (`append_delivery_if_version`). When the job refuses a
+  delivery after its upload, the send deletes the uploaded request (`Oplog::delete_raw_payload`).
 - Dedupe by invocation ID before appending (`lookup_invocation_result` ≠ `LookupResult::New`
   returns the existing invocation). Same invocation ID = same invocation, never new work. The
   same raw idempotency key from another caller scope or for another operation is a different
