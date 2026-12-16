@@ -398,7 +398,10 @@ impl DurableRequestBody {
                     state.live_polled = true;
                     self.record_terminal(&mut state, RequestBodyTerminal::End);
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    state.park(cx);
+                    return Poll::Pending;
+                }
             }
         }
     }

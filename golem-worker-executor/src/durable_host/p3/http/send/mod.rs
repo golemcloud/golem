@@ -935,11 +935,14 @@ where
                                     }
                                     continue;
                                 }
-                                // The body cannot be resent (guest body error
-                                // or a frame-recording failure): the inline
-                                // retry is refused and the failure surfaces
-                                // through the common post-loop handling.
+                                // Recording failures need recovery; guest body errors
+                                // refuse the inline retry through the post-loop handling.
                                 DurableRequestBodyDrainOutcome::NotReplayable => {
+                                    if let Some(error) = physical.body.recovery.error() {
+                                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                            handle.trap(error),
+                                        )));
+                                    }
                                     break Err(ErrorCode::InternalError(Some(
                                         "request body could not be replayed in-function"
                                             .to_string(),
@@ -1037,6 +1040,11 @@ where
                                     DurableRequestBodyDrainOutcome::Replayable
                                 ));
                         if !replayable {
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
+                            }
                             break Err(error_code);
                         }
                         if let Err(interrupt_kind) =

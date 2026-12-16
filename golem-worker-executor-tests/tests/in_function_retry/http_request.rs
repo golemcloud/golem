@@ -18,23 +18,28 @@ use super::http_servers::{
     HeldAttemptServer, StatusRetryServer, WithheldRetryServer, read_request,
 };
 use crate::Tracing;
+use golem_common::model::oplog::OplogErrorKind;
+use golem_common::model::oplog::payload::types::SerializableP3HttpRequestBodyFrame;
+use golem_common::model::oplog::payload::{HostRequest, HostRequestP3HttpClientRequestBodyFrame};
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{
     AgentStatus, IdempotencyKey, NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy,
 };
+use golem_common::serialization::decode;
 use golem_common::{agent_key, data_value};
+use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, assert_pending_for, spin_until, within};
 use golem_test_framework::local_http::{RawHttpServer, read_request_headers};
 use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    BlobStorageDecorator, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    WorkerExecutorTestDependencies, WrappedBlobStorage, start_with_overrides,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -49,6 +54,243 @@ inherit_test_dep!(Tracing);
 
 /// How long the interrupt test waits for the interrupt and for its effects.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const DRAIN_UPLOAD_FAILURE: &str = "injected request-body recording outage";
+
+#[derive(Debug, Default)]
+struct DrainUploadFailure {
+    injected: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio_util::sync::CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl BlobStorageDecorator for DrainUploadFailure {
+    async fn put_raw_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        if matches!(&ns, BlobStorageNamespace::OplogPayload { .. })
+            && matches!(
+                decode::<HostRequest>(data),
+                Ok(HostRequest::P3HttpClientRequestBodyFrame(HostRequestP3HttpClientRequestBodyFrame {
+                    frame: SerializableP3HttpRequestBodyFrame::Data { bytes, .. }
+                })) if bytes == b"hello"
+            )
+            && !self.injected.swap(true, Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.release.cancelled().await;
+            anyhow::bail!(DRAIN_UPLOAD_FAILURE);
+        }
+        inner.put_raw(target, op, ns, path, data).await
+    }
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn transport_retry_body_drain_preserves_recording_failure(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_body_drain_recording_failure(last_unique_id, deps, http_tests, false).await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn status_retry_body_drain_preserves_recording_failure(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_body_drain_recording_failure(last_unique_id, deps, http_tests, true).await
+}
+
+async fn check_body_drain_recording_failure(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    status_failure: bool,
+) -> anyhow::Result<()> {
+    let upload = Arc::new(DrainUploadFailure::default());
+    let _release_upload = upload.release.clone().drop_guard();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = RawHttpServer::serve(events.clone(), {
+        let attempts = attempts.clone();
+        move |mut stream| {
+            let events = events.clone();
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt != 0 {
+                    return Ok(());
+                }
+                let mut request = read_request_headers(&mut stream).await?;
+                while !request.windows(5).any(|bytes| bytes == b"hello") {
+                    let mut buffer = [0; 1024];
+                    let read = stream.read(&mut buffer).await?;
+                    anyhow::ensure!(read != 0, "upload closed before its first chunk");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                if status_failure {
+                    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                }
+                drop(stream);
+                events.send(Ok(()))?;
+                Ok(())
+            }
+        }
+    })
+    .await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog.max_payload_size = 0;
+                config.retry.min_delay = Duration::from_secs(60);
+                config.retry.max_delay = Duration::from_secs(60);
+            })),
+            wrap_blob_storage: Some(upload.clone().wrap_blob_storage()),
+            retry_policies: Some(vec![NamedRetryPolicy {
+                name: "open-upload".into(),
+                priority: 20,
+                predicate: if status_failure {
+                    Predicate::PropExists("status-code".into())
+                } else {
+                    Predicate::True
+                },
+                policy: RetryPolicy::CountBox {
+                    max_retries: 1,
+                    inner: Box::new(RetryPolicy::Immediate),
+                },
+            }]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(&component.id, name.clone(), server.env(), Vec::new())
+        .await?;
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &name,
+        "put_with_p3_body_open_until_response_read",
+        data_value!(),
+    );
+    tokio::pin!(invocation);
+    tokio::select! {
+        event = received.recv() => event.expect("upload peer stopped")?,
+        result = &mut invocation => panic!("upload completed before transport failure: {result:?}"),
+    }
+    let retry = within(DRAIN_TIMEOUT, "the inline retry decision", async {
+        loop {
+            if count_oplog_errors_containing(&executor, &worker, "in-function retry").await? == 1 {
+                break Ok::<(), anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::select! {
+        result = retry => result??,
+        result = &mut invocation => panic!("upload drain completed before the recording failure: {result:?}"),
+    }
+    within(
+        DRAIN_TIMEOUT,
+        "the body-frame upload",
+        upload.entered.notified(),
+    )
+    .await?;
+    upload.release.cancel();
+    let recovery = within(DRAIN_TIMEOUT, "the recording recovery error", async {
+        loop {
+            if count_oplog_errors_containing(&executor, &worker, DRAIN_UPLOAD_FAILURE).await? == 1 {
+                break Ok::<(), anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::select! {
+        result = recovery => result??,
+        result = &mut invocation => panic!("recording failure reached the guest as a transport result: {result:?}"),
+    }
+    assert_pending_for(
+        &mut invocation,
+        Duration::from_millis(200),
+        "recording recovery must not return a transport result to the guest",
+    )
+    .await;
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "an unfinished producer cannot be resent"
+    );
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let send_start = entries
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) if start.function_name == "http::client::send" => {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .expect("the send must be recorded");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+            .count(),
+        2
+    );
+    assert!(entries.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Error(error) if error.kind == OplogErrorKind::Recovery)));
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        1
+    );
+    assert!(!entries.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == send_start)));
+    assert!(!entries.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::End(end) if end.start_index == send_start)));
+    let invocation_id = entries
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(start) => match &start.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method) => Some(method.invocation_id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the method must have started");
+    OplogShape::of(&entries)
+        .crashed_during(send_start)
+        .in_flight(&invocation_id)
+        .forbid("restart or suspension before interruption", |entry| {
+            matches!(
+                entry,
+                PublicOplogEntry::Restart(_) | PublicOplogEntry::Suspend(_)
+            )
+        })
+        .assert_settled();
+    Ok(())
+}
 
 #[test]
 #[timeout("2m")]
