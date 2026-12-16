@@ -1110,28 +1110,59 @@ fn a_cursor_reads_back_as_itself() {
     }
 }
 
-/// A page carries at most the anchor of each entry of the oplog page of an operand, so a
-/// cursor with more anchors than a page of its size has is refused.
+/// A start whose owner is the call at `parent`, and not an invocation.
+fn nested_start(index: u64, parent: u64) -> (OplogIndex, PublicOplogEntry) {
+    let (index, mut entry) = start(index, "inner", "q", None);
+    if let PublicOplogEntry::Start(params) = &mut entry {
+        params.parent_start_index = Some(at(parent));
+    }
+    (index, entry)
+}
+
+/// A cursor whose page carried the anchors of its items goes on with pages of a smaller size:
+/// the anchors that a page of 3 entries keeps for the next page do not make a page of 1 entry
+/// refuse the cursor, and the diff is the one of a single page.
 #[test]
-async fn a_cursor_with_more_anchors_than_a_page_has_is_refused() {
-    let mut oplogs = FakeOplogs::new(vec![(1, items(&["1"])), (2, items(&["1"]))]);
-    let cursor = DiffCursor::from_str(&format!(
-        "call.{FINGERPRINTS}.0.0.r.n.n.r.n.n.n.n.n.2=-,3=-.n.n"
-    ))
+async fn a_cursor_with_carried_anchors_goes_on_with_smaller_pages() {
+    let oplog = |entries: Vec<(OplogIndex, PublicOplogEntry)>| {
+        entries
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect::<Vec<_>>()
+    };
+    let a = oplog(vec![
+        started(1, 0xc, "in"),
+        start(2, "outer", "r", Some(1)),
+        nested_start(3, 2),
+        end(4, 2, "ok"),
+        end(5, 3, "ok"),
+    ]);
+    let mut b = vec![started(1, 0xc, "in"), start(2, "outer", "r", Some(1))];
+    b.extend((3..=10).map(suspend));
+    b.push(end(11, 2, "ok"));
+    let b = oplog(b);
+    let (x, y) = (invocation_operand(1, 0xc), invocation_operand(2, 0xc));
+    let whole = {
+        let mut oplogs = FakeOplogs::new(vec![(1, a.clone()), (2, b.clone())]);
+        result(
+            &follow(&mut oplogs, &x, &y, |_| ONE_PAGE, |_, _| {})
+                .await
+                .unwrap(),
+        )
+    };
+    let mut oplogs = FakeOplogs::new(vec![(1, a), (2, b)]);
+
+    let pages = follow(
+        &mut oplogs,
+        &x,
+        &y,
+        |page| if page == 0 { 3 } else { 1 },
+        |_, _| {},
+    )
+    .await
     .unwrap();
-    let (a, b) = (agent_operand(1), agent_operand(2));
 
-    let refused = diff_page(&mut oplogs, &a, &b, DiffAlignment::Call, Some(&cursor), 1).await;
-
-    assert!(
-        refused
-            .unwrap_err()
-            .to_string()
-            .contains("more anchors than a page of 1 entries")
-    );
-    diff_page(&mut oplogs, &a, &b, DiffAlignment::Call, Some(&cursor), 2)
-        .await
-        .unwrap();
+    assert_eq!(result(&pages), whole);
 }
 
 /// The fingerprints that [`FakeOplogs`] gives the agents 1 and 2 before they are created again.

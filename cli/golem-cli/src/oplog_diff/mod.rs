@@ -1867,13 +1867,6 @@ async fn diff_page(
             }
         }
     };
-    // A page carries at most the anchor of each item of the oplog page of each operand.
-    if [&cursor.a_scan, &cursor.b_scan]
-        .iter()
-        .any(|scan| scan.anchors.len() as u64 > count)
-    {
-        bail!("Invalid diff cursor: it carries more anchors than a page of {count} entries has");
-    }
     let (a, b) = (
         Incarnation {
             operand: a,
