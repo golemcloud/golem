@@ -336,6 +336,11 @@ async fn test_limit_store_refuses_agent_rows(deps: &Deps) {
 }
 
 #[test]
+async fn test_limit_store_accepts_the_longest_deployable_names(deps: &Deps) {
+    crate::repo::common::test_limit_store_accepts_the_longest_deployable_names(deps).await;
+}
+
+#[test]
 async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(deps: &Deps) {
     crate::repo::common::test_card_store_accepts_holders_and_initial_cards_of_any_size(deps).await;
 }

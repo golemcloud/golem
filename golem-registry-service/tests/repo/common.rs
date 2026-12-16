@@ -2450,6 +2450,50 @@ pub async fn test_limit_store_refuses_agent_rows(deps: &Deps) {
     assert_eq!(limit_row_count(deps).await, before);
 }
 
+pub async fn test_limit_store_accepts_the_longest_deployable_names(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    // Pseudo-random letters, so that PostgreSQL cannot compress the index row.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut name = |len: usize| -> String {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'a' + (state % 26) as u8)
+            })
+            .collect()
+    };
+    let environment_id = EnvironmentId(Uuid::from_u128(10));
+    // The longest names that the `environment_agent_type_ids` key accepts on PostgreSQL.
+    for target in [
+        v2::LimitTarget::AgentType {
+            environment_id,
+            agent_type: AgentTypeName(name(2664)),
+        },
+        v2::LimitTarget::Tool {
+            environment_id,
+            tool_name: name(2668).parse().unwrap(),
+        },
+    ] {
+        let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+        let request = limit_request(&target, limit_account("https://external.example", 1));
+        store
+            .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
+            .await
+            .unwrap();
+        assert_eq!(store.get(&target).await.unwrap(), Some(limit));
+        assert!(
+            store
+                .remove(&target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap()
+        );
+    }
+}
+
 async fn limit_row_count(deps: &Deps) -> i64 {
     let count: (i64,) = match &deps.test_db {
         TestDb::Postgres(pool) => pool

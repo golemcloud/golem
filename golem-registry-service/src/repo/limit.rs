@@ -22,6 +22,7 @@ use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::repo::RepoError;
 use indoc::indoc;
 use tracing::{Instrument, info_span};
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LimitRepoError {
@@ -88,23 +89,17 @@ impl<P: Pool> DbLimitRepo<P> {
     }
 }
 
-fn target_key(target: &LimitTarget) -> Result<(&'static str, String), LimitRepoError> {
+fn target_key(target: &LimitTarget) -> Result<(&'static str, Uuid, &str), LimitRepoError> {
     let key = match target {
-        LimitTarget::Account(id) => ("account", id.to_string()),
+        LimitTarget::Account(id) => ("account", id.0, ""),
         LimitTarget::AgentType {
             environment_id,
             agent_type,
-        } => (
-            "agent-type",
-            serde_json::to_string(&(environment_id, agent_type)).map_err(anyhow::Error::from)?,
-        ),
+        } => ("agent-type", environment_id.0, agent_type.0.as_str()),
         LimitTarget::Tool {
             environment_id,
             tool_name,
-        } => (
-            "tool",
-            serde_json::to_string(&(environment_id, tool_name)).map_err(anyhow::Error::from)?,
-        ),
+        } => ("tool", environment_id.0, tool_name.as_str()),
         LimitTarget::Agent { .. } => return Err(LimitRepoError::AgentLimit),
     };
     Ok(key)
@@ -115,14 +110,18 @@ fn target_key(target: &LimitTarget) -> Result<(&'static str, String), LimitRepoE
 #[golem_async_trait::region_simple]
 impl LimitRepo for DbLimitRepo<PostgresPool> {
     async fn get(&self, target: &LimitTarget) -> Result<Option<Limit>, LimitRepoError> {
-        let (kind, id) = target_key(target)?;
+        let (kind, id, name) = target_key(target)?;
         let row: Option<(String,)> = self
             .db_pool
             .with_ro("limits", "get")
             .fetch_optional_as(
-                sqlx::query_as("SELECT data FROM limits WHERE target_kind = $1 AND target_id = $2")
-                    .bind(kind)
-                    .bind(id),
+                sqlx::query_as(indoc! { r#"
+                    SELECT data FROM limits
+                    WHERE target_kind = $1 AND target_id = $2 AND target_name = $3
+                "#})
+                .bind(kind)
+                .bind(id)
+                .bind(name),
             )
             .await?;
         row.map(|(data,)| {
@@ -138,18 +137,20 @@ impl LimitRepo for DbLimitRepo<PostgresPool> {
     }
 
     async fn set(&self, limit: &Limit) -> Result<(), LimitRepoError> {
-        let (kind, id) = target_key(&limit.target)?;
+        let (kind, id, name) = target_key(&limit.target)?;
         let data = serde_json::to_string(limit).map_err(anyhow::Error::from)?;
         self.db_pool
             .with_rw("limits", "set")
             .execute(
                 sqlx::query(indoc! { r#"
-                    INSERT INTO limits (target_kind, target_id, data)
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT (target_kind, target_id) DO UPDATE SET data = excluded.data
+                    INSERT INTO limits (target_kind, target_id, target_name, data)
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (target_kind, target_id, target_name)
+                    DO UPDATE SET data = excluded.data
                 "#})
                 .bind(kind)
                 .bind(id)
+                .bind(name)
                 .bind(data),
             )
             .await?;
@@ -157,14 +158,18 @@ impl LimitRepo for DbLimitRepo<PostgresPool> {
     }
 
     async fn remove(&self, target: &LimitTarget) -> Result<bool, LimitRepoError> {
-        let (kind, id) = target_key(target)?;
+        let (kind, id, name) = target_key(target)?;
         let result = self
             .db_pool
             .with_rw("limits", "remove")
             .execute(
-                sqlx::query("DELETE FROM limits WHERE target_kind = $1 AND target_id = $2")
-                    .bind(kind)
-                    .bind(id),
+                sqlx::query(indoc! { r#"
+                    DELETE FROM limits
+                    WHERE target_kind = $1 AND target_id = $2 AND target_name = $3
+                "#})
+                .bind(kind)
+                .bind(id)
+                .bind(name),
             )
             .await?;
         Ok(result.rows_affected() == 1)

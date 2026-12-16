@@ -533,6 +533,13 @@ async fn test_limit_store_refuses_agent_rows(#[dimension(postgres_variant)] deps
 }
 
 #[test]
+async fn test_limit_store_accepts_the_longest_deployable_names(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_limit_store_accepts_the_longest_deployable_names(deps).await;
+}
+
+#[test]
 async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
