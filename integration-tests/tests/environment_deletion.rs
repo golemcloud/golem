@@ -121,21 +121,27 @@ mod tests {
         AgentError, RegistryServiceClient, RegistryServiceClientLive, WorkerClient,
         WorkerClientLive, WorkerError,
     };
-    use golem_client::model::GetOplogResponse;
+    use golem_client::model::{GetOplogResponse, PublicOplogEntryRead};
+    use golem_common::config::DbPostgresConfig;
     use golem_common::model::api::error_code;
     use golem_common::model::component::ComponentDto;
     use golem_common::model::environment::Environment;
-    use golem_common::model::oplog::OplogIndex;
-    use golem_common::model::{AgentStatus, OwnedAgentId, PromiseId};
-    use golem_common::serialization::serialize;
+    use golem_common::model::oplog::{OplogIndex, OplogRevisionScan};
+    use golem_common::model::{
+        AgentFingerprint, AgentStatus, AgentStatusRecord, OwnedAgentId, PromiseId,
+    };
+    use golem_common::serialization::{deserialize, serialize};
     use golem_common::{agent_key, data_value};
+    use golem_test_framework::components::rdb::DbInfo;
     use golem_test_framework::config::dsl_impl::TestUserContext;
     use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};
     use golem_test_framework::local_http::LocalHttpServer;
+    use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
     use golem_worker_executor::services::oplog::retention::OplogRetention;
-    use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
+    use golem_worker_executor::storage::keyvalue::multi_sqlite::MultiSqliteKeyValueStorage;
+    use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
+    use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
     use integration_tests::api_error::assert_api_error;
-    use integration_tests::executor_storage::{executor_key_value_storage, wait_for_stored_status};
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -157,9 +163,21 @@ mod tests {
     const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
     const DELETION_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(10);
     const DELETION_VISIBILITY_POLL: Duration = Duration::from_millis(100);
+    /// How many times the test reads the stored status before it gives up waiting for the status
+    /// that covers the last oplog entry.
+    const STORED_STATUS_READS: u32 = 300;
+    const STORED_STATUS_POLL: Duration = Duration::from_millis(100);
     /// The retained start that the test stores for the oplog of its agent.
     const RETAINED_START: OplogIndex = OplogIndex::from_u64(3);
     const OPLOG_PAGE_SIZE: u64 = 100;
+    /// The entry allowance of each single-entry read. Each read scans this many entries before
+    /// the entry, so a read of a later entry stops before it.
+    const SCAN_ENTRIES: u64 = 2;
+    /// The time allowance of each single-entry read. It is large, so that only the entry
+    /// allowance stops a read.
+    const SCAN_MILLIS: u64 = 60_000;
+    /// The invocations that give the oplog entries that the single-entry reads scan.
+    const SCANNED_INVOCATIONS: usize = 3;
 
     /// A user, its registry client, and a new environment that the test deletes.
     struct DeletableEnv {
@@ -489,6 +507,93 @@ mod tests {
         Ok(())
     }
 
+    /// The key-value storage that the worker executors of `deps` keep their records in.
+    async fn executor_key_value_storage(
+        deps: &EnvBasedTestDependencies,
+    ) -> anyhow::Result<Arc<dyn KeyValueStorage + Send + Sync>> {
+        // The PostgreSQL schema that the test framework gives the worker executors.
+        const NAMESPACE: &str = "golem_worker_executor";
+        match deps.rdb().info() {
+            // A SQLite state store keeps the key-values of the worker executors in one database
+            // per namespace under `kv-store` in the data directory.
+            DbInfo::Sqlite(path) => Ok(Arc::new(MultiSqliteKeyValueStorage::new(
+                &path.join("kv-store"),
+                1,
+                false,
+            ))),
+            DbInfo::Postgres(postgres) => Ok(Arc::new(
+                PostgresKeyValueStorage::configured(&KeyValueStoragePostgresConfig {
+                    postgres: DbPostgresConfig {
+                        host: postgres.public_host.clone(),
+                        database: postgres.database_name.clone(),
+                        username: postgres.username.clone(),
+                        password: postgres.password.clone(),
+                        port: postgres.public_port,
+                        max_connections: 1,
+                        schema: Some(NAMESPACE.to_string()),
+                        acquire_timeout: None,
+                    },
+                })
+                .await
+                .map_err(|error| anyhow!(error))?,
+            )),
+            DbInfo::Mysql(_) => anyhow::bail!("worker executors do not store key-values in MySQL"),
+        }
+    }
+
+    /// The last index of the status that the worker executors stored for the agent incarnation
+    /// `fingerprint`, or `None` when they stored no status.
+    async fn stored_status_index(
+        storage: &Arc<dyn KeyValueStorage + Send + Sync>,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> anyhow::Result<Option<OplogIndex>> {
+        // The field of the stored status that holds its last index.
+        const CORE_FIELD: &str = "core";
+        storage
+            .get_all(
+                "test",
+                "stored_status_index",
+                "agent_status",
+                KeyValueStorageNamespace::AgentStatus {
+                    owned_agent_id: owned_agent_id.clone(),
+                    fingerprint,
+                },
+            )
+            .await?
+            .into_iter()
+            .find(|(name, _)| name == CORE_FIELD)
+            .map(|(_, bytes)| {
+                deserialize::<AgentStatusRecord>(&bytes)
+                    .map(|status| status.oplog_idx)
+                    .map_err(|error| anyhow!(error))
+            })
+            .transpose()
+    }
+
+    /// Waits until the status that the worker executors stored for the agent incarnation
+    /// `fingerprint` covers `last`, the last index of its oplog. The executors store the status in
+    /// the background, and a fold after a restart continues from the stored status.
+    async fn wait_for_stored_status(
+        storage: &Arc<dyn KeyValueStorage + Send + Sync>,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        last: OplogIndex,
+    ) -> anyhow::Result<()> {
+        for attempt in 0..STORED_STATUS_READS {
+            if attempt > 0 {
+                tokio::time::sleep(STORED_STATUS_POLL).await;
+            }
+            let stored = stored_status_index(storage, owned_agent_id, fingerprint).await?;
+            if stored.is_some_and(|index| index >= last) {
+                return Ok(());
+            }
+        }
+        Err(anyhow!(
+            "the stored status of {owned_agent_id} did not reach {last} in {STORED_STATUS_READS} reads"
+        ))
+    }
+
     /// Stops the worker executors, stores `retention` for the oplog of `owned_agent_id`, and starts
     /// the executors again, so that they read the retention from the storage. Before the stop it waits until the stored status covers `last`, so the fold after
     /// the start reads no entry below the retained start.
@@ -521,6 +626,124 @@ mod tests {
             .await?;
         drop(storage);
         join_all(started.iter().map(|index| cluster.start(*index))).await;
+        Ok(())
+    }
+
+    /// Stops the worker executors, removes the status that they stored for the agent incarnation
+    /// `fingerprint`, and starts the executors again. After the stop no executor writes the
+    /// status, and a read of the oplog after the start does not load the agent.
+    async fn restart_without_stored_status(
+        deps: &EnvBasedTestDependencies,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> anyhow::Result<()> {
+        let storage = executor_key_value_storage(deps).await?;
+        let cluster = deps.worker_executor_cluster();
+        let started = cluster.started_indices().await;
+        join_all(started.iter().map(|index| cluster.stop(*index))).await;
+        let namespace = KeyValueStorageNamespace::AgentStatus {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        };
+        let keys = storage
+            .keys("test", "remove_stored_status", namespace.clone())
+            .await?;
+        anyhow::ensure!(!keys.is_empty(), "the executors stored no status");
+        storage
+            .del_many("test", "remove_stored_status", namespace, keys.into())
+            .await?;
+        drop(storage);
+        join_all(started.iter().map(|index| cluster.start(*index))).await;
+        Ok(())
+    }
+
+    /// One read of the entry at `oplog_index` through the REST API, without its component
+    /// revision, so that the server scans the oplog before it within [`SCAN_ENTRIES`].
+    async fn read_entry(
+        client: &WorkerClientLive,
+        owned_agent_id: &OwnedAgentId,
+        oplog_index: OplogIndex,
+        revision_scan: Option<&str>,
+    ) -> Result<PublicOplogEntryRead, golem_client::Error<WorkerError>> {
+        client
+            .get_oplog_entry(
+                &owned_agent_id.environment_id.0,
+                &owned_agent_id.agent_id.0,
+                oplog_index.as_u64(),
+                None,
+                None,
+                None,
+                revision_scan,
+                Some(SCAN_ENTRIES),
+                Some(SCAN_MILLIS),
+            )
+            .await
+    }
+
+    /// A single-entry read through the REST API continues a revision scan from the
+    /// `revisionScan` that the read before it gave. The executors are restarted without the
+    /// stored status of the agent, so each read scans the oplog for the component revision.
+    #[test]
+    #[tracing::instrument]
+    #[timeout("4m")]
+    async fn a_read_with_the_revision_scan_of_an_earlier_read_continues_the_scan(
+        #[dimension(db)] deps: &EnvBasedTestDependencies,
+        _tracing: &Tracing,
+    ) -> anyhow::Result<()> {
+        let user = deps.user().await?;
+        let (_, env) = user.app_and_env().await?;
+        let component = store_counters(&user, &env).await?;
+        let parsed_agent_id = agent_key!("Counter", "revision-scan");
+        let agent_id = user
+            .start_agent(&component.id, parsed_agent_id.clone())
+            .await?;
+        for _ in 0..SCANNED_INVOCATIONS {
+            user.invoke_and_await_agent(&component, &parsed_agent_id, "increment", data_value!())
+                .await?;
+        }
+        let oplog = user.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+        let target = oplog.last().expect("the oplog has entries").clone();
+        let fingerprint = user.get_worker_metadata(&agent_id).await?.fingerprint;
+
+        restart_without_stored_status(deps, &agent_id, fingerprint).await?;
+
+        let client = user
+            .deps
+            .worker_service()
+            .worker_http_client(&user.token)
+            .await;
+        let mut read = read_entry(&client, &agent_id, target.oplog_index, None).await?;
+        assert!(
+            read.entry.is_none() && read.scan.exhausted,
+            "the first read stops at its allowance: {read:?}"
+        );
+        let mut points: Vec<OplogRevisionScan> = vec![read.revision_scan];
+        while read.entry.is_none() {
+            let point = read.revision_scan.to_string();
+            read = read_entry(&client, &agent_id, target.oplog_index, Some(&point)).await?;
+            points.push(read.revision_scan);
+            assert!(
+                points.len() as u64 <= target.oplog_index.as_u64(),
+                "the scan does not advance: {points:?}"
+            );
+        }
+
+        // Each read continues where the read before it stopped, so the stopping points advance
+        // by the allowance: the scan reads every entry before the target once, in order, and
+        // then the read gives the target.
+        let expected_points = (1..)
+            .map(|step| OplogIndex::from_u64(1 + step * SCAN_ENTRIES))
+            .take_while(|next| *next < target.oplog_index)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            points[..points.len() - 1]
+                .iter()
+                .map(|point| point.next_oplog_index)
+                .collect::<Vec<_>>(),
+            expected_points,
+            "each read continues where the read before it stopped"
+        );
+        assert_eq!(read.entry, Some(target));
         Ok(())
     }
 
