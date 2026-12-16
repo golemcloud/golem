@@ -12,18 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::command::possible_common_dependencies_for_tool;
-use super::plan::{
+use super::{
     BuildAction, BuildEffect, BuildOperation, BuildPlan, BuildPlanLimits, BuildRequirement,
-    BuildSelectionRule, BuildStage, BuildValue, CommonDependencies,
+    BuildSelectionRule, BuildStage, BuildValue, CommonDependencies, NativeBuildBackend,
 };
+use crate::app::build;
+use crate::app::build::command::possible_common_dependencies_for_tool;
 use crate::app::context::BuildContext;
-use crate::model::app::{AppBuildStep, ApplicationConfig};
-use anyhow::{Context, ensure};
+use crate::model::app::AppBuildStep;
+use anyhow::ensure;
 use golem_common::model::component::ComponentName;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn inspect_selection(
+fn plan_selection(
     ctx: &BuildContext<'_>,
     with_dependencies: bool,
 ) -> anyhow::Result<(BTreeSet<ComponentName>, Vec<BuildSelectionRule>)> {
@@ -31,13 +32,13 @@ fn inspect_selection(
     let mut components = selected.clone();
     let mut rules = Vec::new();
     if with_dependencies {
-        rules = super::manifest_middleware_selection_rules(ctx)?;
+        rules = build::manifest_middleware_selection_rules(ctx)?;
         components.extend(
             rules
                 .iter()
                 .flat_map(|rule| rule.components.iter().cloned()),
         );
-        let owners = super::build_owner_components(ctx);
+        let owners = build::build_owner_components(ctx);
         let mut inspected = BTreeSet::new();
         loop {
             ensure!(
@@ -59,11 +60,11 @@ fn inspect_selection(
                     "Unknown build component '{name}'"
                 );
                 components.extend(
-                    super::component_guest_bridge_requirements(ctx, &name)
+                    build::component_guest_bridge_requirements(ctx, &name)
                         .iter()
                         .filter_map(|dependency| dependency.component_name().cloned()),
                 );
-                let candidates = super::component_environment_tool_middleware_requirements(
+                let candidates = build::component_environment_tool_middleware_requirements(
                     ctx,
                     &name,
                     &BTreeMap::new(),
@@ -77,7 +78,7 @@ fn inspect_selection(
                     });
                 }
                 if owners.contains(&name) {
-                    rules.extend(super::owner_middleware_selection_rules(ctx, &name)?);
+                    rules.extend(build::owner_middleware_selection_rules(ctx, &name)?);
                 }
                 components.extend(
                     rules
@@ -91,21 +92,21 @@ fn inspect_selection(
     Ok((components, rules))
 }
 
-pub(super) fn inspect_build(
+pub(in crate::app::build) fn plan_build(
     ctx: &BuildContext<'_>,
     with_dependencies: bool,
 ) -> anyhow::Result<BuildPlan> {
     let selected = ctx.application_context().selected_component_names().clone();
-    let (components, rules) = inspect_selection(ctx, with_dependencies)?;
-    let stages = inspect_stages(ctx, components.iter(), &rules, with_dependencies)?;
+    let (components, rules) = plan_selection(ctx, with_dependencies)?;
+    let stages = plan_stages(ctx, components.iter(), &rules, with_dependencies)?;
     let mut bridges = BTreeMap::new();
     let explicit = selected.iter().cloned().collect::<Vec<_>>();
     let claims = if ctx.should_run_step(AppBuildStep::GenBridge) {
-        let mut requests = super::bridge_requests(ctx, &explicit);
-        if super::needs_dependency_guest_bridges(ctx, &explicit) {
-            requests.push(super::BridgeRequestId::DependencyGuest);
+        let mut requests = build::bridge_requests(ctx, &explicit);
+        if build::needs_dependency_guest_bridges(ctx, &explicit) {
+            requests.push(build::BridgeRequestId::DependencyGuest);
         }
-        let claims = super::bridge_output_dir_claims(ctx, &explicit);
+        let claims = build::bridge_output_dir_claims(ctx, &explicit);
         for request in requests {
             bridges.insert(
                 request,
@@ -116,7 +117,7 @@ pub(super) fn inspect_build(
                         .filter(|action| matches!(action.operation, BuildOperation::Metadata))
                         .flat_map(|action| action.outputs.iter().cloned())
                         .collect(),
-                    outputs: if request == super::BridgeRequestId::DependencyGuest {
+                    outputs: if request == build::BridgeRequestId::DependencyGuest {
                         stages
                             .iter()
                             .flat_map(|stage| &stage.inputs)
@@ -152,7 +153,7 @@ pub(super) fn inspect_build(
                             .collect()
                     },
                     requirements: BTreeSet::from([BuildRequirement::Native {
-                        backend: super::plan::NativeBuildBackend::BridgeGeneration,
+                        backend: NativeBuildBackend::BridgeGeneration,
                     }]),
                     effects: BTreeSet::from([BuildEffect::ReadFiles, BuildEffect::WriteFiles]),
                     operation: BuildOperation::Bridge,
@@ -166,7 +167,7 @@ pub(super) fn inspect_build(
     let preparations = if ctx.should_run_step(AppBuildStep::GenBridge)
         || ctx.should_run_step(AppBuildStep::Check)
     {
-        super::preparation::BuildPreparations::inspect(ctx, stages.iter())?
+        build::preparation::BuildPreparations::inspect(ctx, stages.iter())?
     } else {
         Default::default()
     };
@@ -176,7 +177,7 @@ pub(super) fn inspect_build(
         .with_preparations(preparations)
 }
 
-pub(super) fn inspect_stages<'a>(
+fn plan_stages<'a>(
     ctx: &BuildContext<'_>,
     components: impl Iterator<Item = &'a ComponentName>,
     selection_rules: &[BuildSelectionRule],
@@ -186,7 +187,7 @@ pub(super) fn inspect_stages<'a>(
     let components = components.collect::<Vec<_>>();
     let metadata_sources = components
         .iter()
-        .flat_map(|name| super::component_guest_bridge_requirements(ctx, name))
+        .flat_map(|name| build::component_guest_bridge_requirements(ctx, name))
         .filter_map(|dependency| dependency.component_name().cloned())
         .collect::<BTreeSet<_>>();
     let mut stages = Vec::new();
@@ -200,12 +201,12 @@ pub(super) fn inspect_stages<'a>(
         let requires_artifact = ctx.should_run_step(AppBuildStep::Build)
             || ctx.should_run_step(AppBuildStep::Check)
             || metadata_sources.contains(name)
-            || !super::bridge_requests(ctx, std::slice::from_ref(name)).is_empty();
+            || !build::bridge_requests(ctx, std::slice::from_ref(name)).is_empty();
         let requires_metadata = requires_artifact
             || selection_rules
                 .iter()
                 .any(|rule| rule.components.contains(name));
-        let stage = inspect_stage(
+        let stage = plan_stage(
             ctx,
             name,
             with_dependencies,
@@ -224,7 +225,7 @@ pub(super) fn inspect_stages<'a>(
     Ok(stages)
 }
 
-fn inspect_stage(
+fn plan_stage(
     ctx: &BuildContext<'_>,
     component_name: &ComponentName,
     with_dependencies: bool,
@@ -318,7 +319,7 @@ fn inspect_stage(
         });
     }
     let dependencies = if with_dependencies {
-        super::component_guest_bridge_requirements(ctx, component_name)
+        build::component_guest_bridge_requirements(ctx, component_name)
             .iter()
             .filter_map(|dependency| dependency.component_name().cloned())
             .collect()
@@ -329,7 +330,7 @@ fn inspect_stage(
         component: component_name.clone(),
         dependencies,
         inputs: if ctx.should_run_step(AppBuildStep::GenBridge)
-            && super::needs_dependency_guest_bridges(
+            && build::needs_dependency_guest_bridges(
                 ctx,
                 &ctx.application_context()
                     .selected_component_names()
@@ -337,7 +338,7 @@ fn inspect_stage(
                     .cloned()
                     .collect::<Vec<_>>(),
             ) {
-            super::component_guest_bridge_requirements(ctx, component_name)
+            build::component_guest_bridge_requirements(ctx, component_name)
                 .into_iter()
                 .filter_map(|dependency| match component.guest_language() {
                     Some(language) => Some(BuildValue::GuestBridge {
@@ -376,68 +377,4 @@ fn inspect_stage(
         }
     }
     Ok(stage)
-}
-
-pub(super) fn check_requirement(
-    requirement: &BuildRequirement,
-    config: &ApplicationConfig,
-) -> anyhow::Result<()> {
-    if let BuildRequirement::ExistingFile {
-        path,
-        component,
-        build_excluded,
-    } = requirement
-    {
-        ensure!(
-            path.is_file(),
-            "Build requires existing file {} for component '{}'; {}",
-            path.display(),
-            component,
-            if *build_excluded {
-                "the selected steps exclude building it; run the build step first"
-            } else {
-                "the component has no build commands; supply the artifact or declare and run its build commands"
-            },
-        );
-    }
-    if matches!(requirement, BuildRequirement::ManagedGoToolchain) {
-        super::go_toolchain::inspect_go_toolchain(config)?;
-    }
-    // Ordinary command programs are resolved when their command executes. Only
-    // dependency preparation requires these programs before execution starts.
-    if let BuildRequirement::Preparation { preparation } = requirement {
-        if !preparation.manifest().exists() {
-            return Ok(());
-        }
-        let (program, directory) = match preparation {
-            CommonDependencies::Npm(directory) => ("npm", directory),
-            CommonDependencies::Moon(directory) => ("moon", directory),
-            CommonDependencies::Go(_) => {
-                super::go_toolchain::inspect_go_toolchain(config)?;
-                return Ok(());
-            }
-        };
-        let resolved = crate::process::resolve_command_for_execution(program, Some(directory))
-                .with_context(|| format!("Build requires program '{program}' in {}; install it or repair the build command", directory.display()))?;
-        let path = if resolved.program.is_absolute() {
-            resolved.program
-        } else {
-            directory.join(resolved.program)
-        };
-        ensure!(
-            path.is_file(),
-            "Build requires program '{program}', but {} is not a file; install it or repair the build command",
-            path.display()
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0,
-                "Build program {} is not executable",
-                path.display()
-            );
-        }
-    }
-    Ok(())
 }

@@ -30,15 +30,17 @@ use crate::app::build::check::requirements::{
     tool_requirements_for_language,
 };
 use crate::app::build::go_toolchain::{GoToolchain, inspect_go_toolchain};
+use crate::app::build::plan::{BuildRequirement, CommonDependencies};
 use crate::app::context::{BuildContext, validated_to_anyhow};
 use crate::app::edit::golem_yaml;
 use crate::fs;
 use crate::log::LogColorize;
+use crate::model::app::ApplicationConfig;
 use crate::model::language::GuestLanguage;
 use crate::process::which;
 use crate::sdk_overrides::sdk_overrides;
 use crate::validation::ValidationBuilder;
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use regex::Regex;
 use semver::{Version as SemVerVersion, VersionReq};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +48,70 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use version_compare::{Cmp, Version};
+
+pub(super) fn check_requirement(
+    requirement: &BuildRequirement,
+    config: &ApplicationConfig,
+) -> anyhow::Result<()> {
+    if let BuildRequirement::ExistingFile {
+        path,
+        component,
+        build_excluded,
+    } = requirement
+    {
+        ensure!(
+            path.is_file(),
+            "Build requires existing file {} for component '{}'; {}",
+            path.display(),
+            component,
+            if *build_excluded {
+                "the selected steps exclude building it; run the build step first"
+            } else {
+                "the component has no build commands; supply the artifact or declare and run its build commands"
+            },
+        );
+    }
+    if matches!(requirement, BuildRequirement::ManagedGoToolchain) {
+        inspect_go_toolchain(config)?;
+    }
+    // Ordinary command programs are resolved when their command executes. Only
+    // dependency preparation requires these programs before execution starts.
+    if let BuildRequirement::Preparation { preparation } = requirement {
+        if !preparation.manifest().exists() {
+            return Ok(());
+        }
+        let (program, directory) = match preparation {
+            CommonDependencies::Npm(directory) => ("npm", directory),
+            CommonDependencies::Moon(directory) => ("moon", directory),
+            CommonDependencies::Go(_) => {
+                inspect_go_toolchain(config)?;
+                return Ok(());
+            }
+        };
+        let resolved = crate::process::resolve_command_for_execution(program, Some(directory))
+                .with_context(|| format!("Build requires program '{program}' in {}; install it or repair the build command", directory.display()))?;
+        let path = if resolved.program.is_absolute() {
+            resolved.program
+        } else {
+            directory.join(resolved.program)
+        };
+        ensure!(
+            path.is_file(),
+            "Build requires program '{program}', but {} is not a file; install it or repair the build command",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0,
+                "Build program {} is not executable",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug)]
 enum DependencyMatcherSemantics {

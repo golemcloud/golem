@@ -420,7 +420,7 @@ async fn execute_external_command(
             );
         }
         if requirements.is_none() {
-            super::inspect::check_requirement(
+            super::check::check_requirement(
                 &super::plan::BuildRequirement::Preparation {
                     preparation: preparation.clone(),
                 },

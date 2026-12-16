@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod construct;
+
+pub(super) use construct::plan_build;
+
 use crate::model::app::ComponentDependency;
 use crate::model::app_raw::BuildCommand;
 use crate::model::language::GuestLanguage;
@@ -730,7 +734,7 @@ mod tests {
     #[test]
     fn host_action_fixture_identifies_program_inputs_outputs_and_effects() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../test-data/build-plan/host-action.json"
+            "../../../../test-data/build-plan/host-action.json"
         ))
         .unwrap();
         let command = serde_json::from_value(fixture["operation"]["command"].clone()).unwrap();

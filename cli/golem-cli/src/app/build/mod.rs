@@ -49,7 +49,6 @@ pub mod extract_component_metadata;
 pub mod gen_bridge;
 pub mod go_inputs;
 pub mod go_toolchain;
-mod inspect;
 pub mod plan;
 pub mod preparation;
 pub mod sizes;
@@ -189,7 +188,7 @@ fn check_middleware_artifacts(
             .installed_component(&name)
             .is_none()
         {
-            inspect::check_requirement(
+            check::check_requirement(
                 &plan::BuildRequirement::ExistingFile {
                     path: ctx.application().component(&name).wasm(),
                     build_excluded: !ctx
@@ -232,7 +231,7 @@ fn pending_preparations(
 
 /// Build and check the command-scoped plan from the loaded application snapshot.
 pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Result<plan::BuildPlan> {
-    let requirements = inspect::inspect_build(
+    let requirements = plan::plan_build(
         ctx,
         ctx.should_run_step(AppBuildStep::GenBridge) || ctx.should_run_step(AppBuildStep::Check),
     )?;
@@ -283,7 +282,7 @@ pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Resul
             _ => None,
         };
         if tool.is_none_or(|tool| checked_tools.insert(tool)) {
-            inspect::check_requirement(requirement, ctx.application_config())?;
+            check::check_requirement(requirement, ctx.application_config())?;
         }
     }
     tracing::debug!(
@@ -557,7 +556,7 @@ fn next_build_work<'a>(
             .flat_map(|action| &action.requirements)
         {
             if matches!(requirement, plan::BuildRequirement::ExistingFile { .. }) {
-                inspect::check_requirement(requirement, ctx.application_config())?;
+                check::check_requirement(requirement, ctx.application_config())?;
             }
         }
     }
