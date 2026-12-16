@@ -65,7 +65,8 @@ use golem_common::model::environment::{
 };
 use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::oplog::{
-    AgentLogLine, AgentLogPageEntry, OplogInclude, OplogRevisionScan, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    AgentLogLine, AgentLogPageEntry, OplogInclude, OplogRevisionScan, PublicOplogEntryWithIndex,
+    PublicOplogPageEntry,
 };
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
