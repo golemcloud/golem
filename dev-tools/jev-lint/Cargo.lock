@@ -43,18 +43,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "convention-check"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "globset",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -133,6 +121,18 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jev-lint"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "globset",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+]
 
 [[package]]
 name = "libc"

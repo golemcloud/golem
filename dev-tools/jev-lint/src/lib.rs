@@ -270,7 +270,7 @@ struct Scanner {
 
 impl Scanner {
     fn scan(&mut self, language: &str, selector: &Value, text: &str) -> Result<Vec<Value>> {
-        let config = json!({"id":"candidate", "language":language,"message":"convention source","severity":"hint","rule":selector});
+        let config = json!({"id":"candidate", "language":language,"message":"lint source","severity":"hint","rule":selector});
         let config = serde_json::to_string(&config)?;
         let key = sha256(format!("{config}\0{text}"));
         if let Some(nodes) = self.cache.get(&key) {
@@ -519,12 +519,7 @@ pub fn run(args: Vec<String>) -> Result<String> {
     let root = PathBuf::from(
         String::from_utf8(git(Path::new("."), &["rev-parse", "--show-toplevel"])?)?.trim(),
     );
-    let rules_path = root.join(
-        options
-            .get("--rules")
-            .copied()
-            .unwrap_or("conventions/rules"),
-    );
+    let rules_path = root.join(options.get("--rules").copied().unwrap_or("jev-lint/rules"));
     let mut files = fs::read_dir(&rules_path)?
         .map(|e| e.map(|e| e.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -574,7 +569,7 @@ pub fn run(args: Vec<String>) -> Result<String> {
                 options
                     .get("--fixtures")
                     .copied()
-                    .unwrap_or("conventions/fixtures"),
+                    .unwrap_or("jev-lint/fixtures"),
             ),
             &rules,
             &mut scanner,
@@ -698,7 +693,7 @@ pub fn run(args: Vec<String>) -> Result<String> {
 }
 
 fn help() -> String {
-    "convention-check validate|fixtures|prepare [--base REV] [--head REV] [--rules DIR] [--fixtures DIR] [--ast-grep PATH]\nDefault: compare HEAD to tracked, staged, unstaged and untracked working-tree files.\n--head selects immutable committed source. Output is JSON; no inference is performed.\nSelectors inspect every matching declaration in changed files, not only changed lines.\nfixtures checks selection/completeness only, not provisional semantic labels.\n".to_owned()
+    "jev-lint validate|fixtures|prepare [--base REV] [--head REV] [--rules DIR] [--fixtures DIR] [--ast-grep PATH]\nDefault: compare HEAD to tracked, staged, unstaged and untracked working-tree files.\n--head selects immutable committed source. Output is JSON; no inference is performed.\nSelectors inspect every matching declaration in changed files, not only changed lines.\nfixtures checks selection/completeness only, not provisional semantic labels.\n".to_owned()
 }
 
 #[cfg(test)]

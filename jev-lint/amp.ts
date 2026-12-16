@@ -11,8 +11,8 @@ const exec = promisify(execFile)
 export default function (amp: PluginAPI) {
 	let busy = false
 	amp.registerTool({
-		name: 'check_conventions',
-		description: 'Prepare scoped convention checks from local Git source, then use Amp Jev and reasoning. Opt-in advisory review only, not a complete PR review. Defaults to shadow mode (reason every complete input), 20 model calls and HEAD versus the working tree. Saves a source bundle and report under tmp/conventions. Costs Amp usage for Jev; reasoning uses normal model routing. Only invoke when the user requests convention checking or authorizes it as part of a review.',
+		name: 'jev_lint',
+		description: 'Lint local Git source against scoped YAML policies using Amp Jev and cited reasoning. Opt-in advisory checks, not a complete PR review. Defaults to shadow mode (reason every complete input), 20 model calls and HEAD versus the working tree. Saves a source bundle and report under tmp/jev-lint. Costs Amp usage for Jev; reasoning uses normal model routing. Only invoke when the user requests Jev linting or authorizes it as part of a review.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -24,18 +24,18 @@ export default function (amp: PluginAPI) {
 			additionalProperties: false,
 		},
 		async execute(input: { base?: string; head?: string; maxCalls?: number; skipCompliant?: boolean }, ctx) {
-			if (busy) throw new Error('A convention check is already running in this plugin')
+			if (busy) throw new Error('A Jev lint run is already running in this plugin')
 			if (!amp.system.workspaceRoot) throw new Error('Open the Golem repository first')
 			busy = true
 			try {
 				const root = amp.helpers.filePathFromURI(amp.system.workspaceRoot)
-				const args = ['run', '--quiet', '--locked', '--manifest-path', 'dev-tools/convention-check/Cargo.toml', '--', 'prepare', '--base', input.base ?? 'HEAD']
+				const args = ['run', '--quiet', '--locked', '--manifest-path', 'dev-tools/jev-lint/Cargo.toml', '--', 'prepare', '--base', input.base ?? 'HEAD']
 				if (input.head !== undefined) args.push('--head', input.head)
 				ctx.signal.throwIfAborted()
 				const { stdout } = await exec('cargo', args, { cwd: root, signal: ctx.signal, maxBuffer: 16 * 1024 * 1024 })
 				const bundle = JSON.parse(stdout) as Bundle
 				const bundleSHA256 = createHash('sha256').update(stdout).digest('hex')
-				const directory = join(root, 'tmp', 'conventions')
+				const directory = join(root, 'tmp', 'jev-lint')
 				await mkdir(directory, { recursive: true, mode: 0o700 })
 				const stem = join(directory, `${Date.now()}-${bundleSHA256.slice(0, 12)}`)
 				await writeFile(stem + '.bundle.json', stdout, { flag: 'wx', mode: 0o600 })

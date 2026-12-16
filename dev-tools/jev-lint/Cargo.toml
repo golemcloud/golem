@@ -1,10 +1,10 @@
 [package]
-name = "convention-check"
+name = "jev-lint"
 version = "0.0.0"
 edition = "2024"
 license-file = "../../LICENSE"
 publish = false
-description = "Prepare scoped convention checks without model calls"
+description = "Prepare scoped source evidence for the Amp Jev linter without model calls"
 
 [workspace]
 

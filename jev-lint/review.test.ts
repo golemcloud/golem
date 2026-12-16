@@ -12,7 +12,7 @@ const reason = () => ({ decision: 'compliant', explanation: 'private-state: the 
 const bundle = (...checks: Check[]): Bundle => ({ base: 'base', head: 'head', checks, ledger: [] })
 const signal = () => new AbortController().signal
 
-describe('advisory convention review', () => {
+describe('advisory Jev linting', () => {
 	test('shadow mode reasons even high-confidence compliant inputs', async () => {
 		const report = await review(bundle(check), { decide: async () => compliant(), generate: async () => reason() } as any, 'T-test', { maxCalls: 2, skipCompliant: false, signal: signal() }, async () => {})
 		expect(report.results[0].status).toBe('reviewed')

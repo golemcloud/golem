@@ -15,13 +15,13 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match convention_check::run(std::env::args().skip(1).collect()) {
+    match jev_lint::run(std::env::args().skip(1).collect()) {
         Ok(value) => {
             println!("{value}");
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("convention-check: {error:#}");
+            eprintln!("jev-lint: {error:#}");
             ExitCode::FAILURE
         }
     }
