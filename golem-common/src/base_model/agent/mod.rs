@@ -34,8 +34,8 @@ use uuid::Uuid;
 
 /// Authoritative kind of an execution owner.
 ///
-/// This is persisted at creation time. External-tool and oplog-processor owners share the
-/// reserved type tag, so only this value grants their authority.
+/// This is persisted at creation time. Standalone tools have a registered tool type tag;
+/// oplog processors use the reserved type tag.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema,
 )]
@@ -45,7 +45,6 @@ use uuid::Uuid;
 pub enum OwnerKind {
     #[default]
     ComponentAgent,
-    EphemeralExternalTool,
     OplogProcessor,
     StandaloneTool,
 }
@@ -111,7 +110,7 @@ impl OwnerKind {
             Self::ComponentAgent | Self::StandaloneTool if reserved => Err(format!(
                 "a {self:?} owner cannot have the reserved type tag"
             )),
-            Self::EphemeralExternalTool | Self::OplogProcessor if !reserved => Err(format!(
+            Self::OplogProcessor if !reserved => Err(format!(
                 "a {self:?} owner must have the reserved type tag, got {agent_id}"
             )),
             _ => Ok(()),
@@ -125,9 +124,8 @@ impl TryFrom<i32> for OwnerKind {
     fn try_from(value: i32) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(Self::ComponentAgent),
-            1 => Ok(Self::EphemeralExternalTool),
-            2 => Ok(Self::OplogProcessor),
-            3 => Ok(Self::StandaloneTool),
+            1 => Ok(Self::OplogProcessor),
+            2 => Ok(Self::StandaloneTool),
             _ => Err(format!("unknown owner kind: {value}")),
         }
     }
@@ -137,9 +135,8 @@ impl From<OwnerKind> for i32 {
     fn from(value: OwnerKind) -> Self {
         match value {
             OwnerKind::ComponentAgent => 0,
-            OwnerKind::EphemeralExternalTool => 1,
-            OwnerKind::OplogProcessor => 2,
-            OwnerKind::StandaloneTool => 3,
+            OwnerKind::OplogProcessor => 1,
+            OwnerKind::StandaloneTool => 2,
         }
     }
 }

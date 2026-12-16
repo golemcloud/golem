@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::{
-    AccessClaimOptions, Cancellable, CompletionDelivery, DeferredCallReplayOutcome,
+    AccessClaimOptions, Cancellable, CompletionDelivery, DeferredCallReplayOutcome, DurableAccess,
     DurableCallSession, InvocationIdSource, NotCancellable, ScopeReplayRecovery,
 };
 use crate::durable_host::DurableWorkerCtx;
@@ -82,7 +82,7 @@ where
     Child: HostPayloadPair,
 {
     pub(crate) async fn start<T, D, Ctx>(
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         demands: mpsc::Receiver<Demand>,
         claim_options: AccessClaimOptions,
@@ -101,17 +101,17 @@ where
         // The parent's own `Start` is completed in place as well: when every recorded child
         // replayed but the crash preceded the parent's terminal, the stream finishes live under
         // the recorded parent `Start`.
-        let mut parent = DurableCallSession::<Parent, Cancellable>::start_access_with_options(
-            store,
-            get_ctx,
-            DurableFunctionType::WriteRemote,
-            AccessClaimOptions {
-                incomplete_repair_authorized_by_scope: children_repair_incomplete,
-                ..claim_options
-            },
-            request,
-        )
-        .await?;
+        let mut parent = store
+            .start_call::<Ctx, Parent, Cancellable>(
+                get_ctx,
+                DurableFunctionType::WriteRemote,
+                AccessClaimOptions {
+                    incomplete_repair_authorized_by_scope: children_repair_incomplete,
+                    ..claim_options
+                },
+                request,
+            )
+            .await?;
         if parent.is_live() && parent.is_persisted() {
             let public_state =
                 store.with(|mut access| get_ctx(access.data_mut()).public_state.clone());
@@ -169,31 +169,31 @@ where
 
     pub(crate) async fn next<T, D, Ctx>(
         &mut self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         request: Child::Req,
     ) -> anyhow::Result<DurableDemandItem<Child>>
     where
         T: 'static,
-        D: HasData + ?Sized,
+        D: HasData + ?Sized + 'static,
         Ctx: WorkerCtx,
     {
-        let child = DurableCallSession::<Child, NotCancellable>::start_access_with_options(
-            store,
-            get_ctx,
-            DurableFunctionType::WriteRemote,
-            AccessClaimOptions {
-                parent_start_index: Some(self.parent.start_index()),
-                observational_owner: self.observational_owner,
-                incomplete_repair_authorized_by_scope: self.children_repair_incomplete,
-                scope_replay_recovery: self.parent.child_replay_recovery(),
-                // A child belongs to the guest call that opened the stream.
-                invocation_id: InvocationIdSource::Reserved(self.parent.invocation_id()),
-                ..Default::default()
-            },
-            request,
-        )
-        .await?;
+        let child = store
+            .start_call::<Ctx, Child, NotCancellable>(
+                get_ctx,
+                DurableFunctionType::WriteRemote,
+                AccessClaimOptions {
+                    parent_start_index: Some(self.parent.start_index()),
+                    observational_owner: self.observational_owner,
+                    incomplete_repair_authorized_by_scope: self.children_repair_incomplete,
+                    scope_replay_recovery: self.parent.child_replay_recovery(),
+                    // A child belongs to the guest call that opened the stream.
+                    invocation_id: InvocationIdSource::Reserved(self.parent.invocation_id()),
+                    ..Default::default()
+                },
+                request,
+            )
+            .await?;
 
         let item = if child.is_live() {
             Ok(DurableDemandItem::Live(child))
@@ -246,7 +246,7 @@ where
 
     pub(crate) async fn complete_item<T, D, Ctx>(
         &self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         child: DurableCallSession<Child, NotCancellable>,
         response: Child::Resp,
@@ -278,7 +278,7 @@ where
 
     pub(crate) async fn finish_deferred<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: impl FnOnce() -> Parent::Resp,
     ) -> Result<(Parent::Resp, CompletionDelivery), TerminalCallError>
@@ -294,7 +294,7 @@ where
 
     pub(crate) async fn finish_deferred_with_span<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: impl FnOnce() -> (Parent::Resp, golem_common::model::oplog::SpanFinished),
     ) -> Result<(Parent::Resp, CompletionDelivery), TerminalCallError>

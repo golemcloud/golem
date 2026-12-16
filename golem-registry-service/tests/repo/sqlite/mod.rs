@@ -279,6 +279,53 @@ async fn test_runtime_card_creation_requires_system_auth(deps: &Deps) {
 }
 
 #[test]
+async fn test_card_store_reads_only_by_holder_or_card_id(deps: &Deps) {
+    crate::repo::common::test_card_store_reads_only_by_holder_or_card_id(deps).await;
+}
+
+#[test]
+async fn test_card_store_keeps_one_record_for_two_installations(deps: &Deps) {
+    crate::repo::common::test_card_store_keeps_one_record_for_two_installations(deps).await;
+}
+
+#[test]
+async fn test_card_store_tombstone_ends_descendants_through_ancestor_lists(deps: &Deps) {
+    crate::repo::common::test_card_store_tombstone_ends_descendants_through_ancestor_lists(deps)
+        .await;
+}
+
+#[test]
+async fn test_card_store_keeps_the_full_ancestor_list(deps: &Deps) {
+    crate::repo::common::test_card_store_keeps_the_full_ancestor_list(deps).await;
+}
+
+#[test]
+async fn test_card_store_revokes_through_a_chain_of_a_thousand_derivations(deps: &Deps) {
+    crate::repo::common::test_card_store_revokes_through_a_chain_of_a_thousand_derivations(deps)
+        .await;
+}
+
+#[test]
+async fn test_card_store_writes_no_row_per_agent(deps: &Deps) {
+    crate::repo::common::test_card_store_writes_no_row_per_agent(deps).await;
+}
+
+#[test]
+async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(deps: &Deps) {
+    crate::repo::common::test_card_store_accepts_holders_and_initial_cards_of_any_size(deps).await;
+}
+
+#[test]
+async fn test_card_store_revoke_racing_store_leaves_a_tombstone(deps: &Deps) {
+    crate::repo::common::test_card_store_revoke_racing_store_leaves_a_tombstone(deps).await;
+}
+
+#[test]
+async fn test_card_store_install_racing_store_leaves_a_wallet_entry(deps: &Deps) {
+    crate::repo::common::test_card_store_install_racing_store_leaves_a_wallet_entry(deps).await;
+}
+
+#[test]
 async fn test_runtime_card_parent_integrity(deps: &Deps) {
     crate::repo::common::test_runtime_card_parent_integrity(deps).await;
 }
@@ -791,6 +838,11 @@ async fn test_tool_middleware_release_and_grant_repository_contracts(deps: &Deps
 #[test]
 async fn test_environment_type_ids_survive_removal_and_readdition(deps: &Deps) {
     crate::repo::common::test_environment_type_ids_survive_removal_and_readdition(deps).await;
+}
+
+#[test]
+async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
+    crate::repo::common::test_environment_discovered_tool_type_ids(deps).await;
 }
 
 #[test]

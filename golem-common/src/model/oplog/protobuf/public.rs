@@ -53,11 +53,13 @@ use crate::model::oplog::public_oplog_entry::{
     DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
     FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
     LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
-    RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
-    RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams,
-    StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
+    PeriodicSnapshotRejectionsParams, PreCommitRemoteTransactionParams,
+    PreRollbackRemoteTransactionParams, RecoverySucceededParams, RemoveRetryPolicyParams,
+    RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
+    SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams, StreamSessionParams,
+    StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::raw_types::{
     CreateProjectionParameters, DurableStreamEventSummary, OplogEnrichmentEntry,
@@ -248,6 +250,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
             ),
             oplog_entry::Entry::AgentInvocationStarted(agent_invocation_started) => Ok(
                 PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                    invocation_id: agent_invocation_started
+                        .invocation_id
+                        .ok_or("Missing invocation_id field")?
+                        .into(),
                     timestamp: agent_invocation_started
                         .timestamp
                         .ok_or("Missing timestamp field")?
@@ -291,6 +297,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     method_name: agent_invocation_finished.method_name,
                     consumed_fuel: agent_invocation_finished.consumed_fuel,
                     component_revision: agent_invocation_finished.component_revision.try_into()?,
+                    awaits_settlement: agent_invocation_finished.awaits_settlement,
                 }),
             ),
             oplog_entry::Entry::AgentInvocationFailed(p) => Ok(
@@ -299,6 +306,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
                     error: p.error,
                     start_index: OplogIndex::from_u64(p.start_index),
+                    awaits_settlement: p.awaits_settlement,
                 }),
             ),
             oplog_entry::Entry::AgentInvocationSettled(p) => Ok(
@@ -308,6 +316,31 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     consumed_fuel: p.consumed_fuel,
                 }),
             ),
+            oplog_entry::Entry::RpcWaiterRegistered(p) => Ok(
+                PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+                    timestamp: p.timestamp.ok_or("Missing timestamp")?.into(),
+                    invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                    waiter_agent_id: p
+                        .waiter_agent_id
+                        .ok_or("Missing waiter_agent_id")?
+                        .try_into()?,
+                    waiter_environment_id: p
+                        .waiter_environment_id
+                        .ok_or("Missing waiter_environment_id")?
+                        .try_into()?,
+                    waiter_fingerprint: crate::base_model::AgentFingerprint(
+                        p.waiter_fingerprint
+                            .ok_or("Missing waiter_fingerprint")?
+                            .into(),
+                    ),
+                }),
+            ),
+            oplog_entry::Entry::RpcWaitersWoken(p) => {
+                Ok(PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+                    timestamp: p.timestamp.ok_or("Missing timestamp")?.into(),
+                    invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                }))
+            }
             oplog_entry::Entry::Suspend(suspend) => Ok(PublicOplogEntry::Suspend(SuspendParams {
                 timestamp: suspend.timestamp.ok_or("Missing timestamp field")?.into(),
             })),
@@ -338,6 +371,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .timestamp
                         .ok_or("Missing timestamp field")?
                         .into(),
+                    requester: interrupted.requester.map(TryInto::try_into).transpose()?,
                 }))
             }
             oplog_entry::Entry::Exited(exited) => Ok(PublicOplogEntry::Exited(ExitedParams {
@@ -491,6 +525,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
             oplog_entry::Entry::Log(log) => Ok(PublicOplogEntry::Log(LogParams {
                 level: log.level().into(),
                 timestamp: log.timestamp.ok_or("Missing timestamp field")?.into(),
+                invocation_id: log.invocation_id.map(Into::into),
                 context: log.context,
                 message: log.message,
                 trace_context: log.trace_context.map(TryInto::try_into).transpose()?,
@@ -500,11 +535,16 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
             })),
             oplog_entry::Entry::Resumed(resumed) => Ok(PublicOplogEntry::Resumed(ResumedParams {
                 timestamp: resumed.timestamp.ok_or("Missing timestamp field")?.into(),
+                requester: resumed.requester.map(TryInto::try_into).transpose()?,
             })),
             oplog_entry::Entry::ActivatePlugin(activate) => {
                 Ok(PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                     timestamp: activate.timestamp.ok_or("Missing timestamp field")?.into(),
                     plugin: activate.plugin.ok_or("Missing plugin field")?.try_into()?,
+                    requester: activate
+                        .requester
+                        .ok_or("Missing requester field")?
+                        .try_into()?,
                 }))
             }
             oplog_entry::Entry::DeactivatePlugin(deactivate) => {
@@ -517,6 +557,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .plugin
                         .ok_or("Missing plugin field")?
                         .try_into()?,
+                    requester: deactivate
+                        .requester
+                        .ok_or("Missing requester field")?
+                        .try_into()?,
                 }))
             }
             oplog_entry::Entry::Revert(revert) => Ok(PublicOplogEntry::Revert(RevertParams {
@@ -526,7 +570,29 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     end: OplogIndex::from_u64(revert.end),
                 },
                 restored_revision: revert.restored_revision.try_into()?,
+                requester: revert
+                    .requester
+                    .ok_or("Missing requester field")?
+                    .try_into()?,
             })),
+            oplog_entry::Entry::SimulatedCrash(crash) => {
+                Ok(PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+                    timestamp: crash.timestamp.ok_or("Missing timestamp field")?.into(),
+                    requester: crash
+                        .requester
+                        .ok_or("Missing requester field")?
+                        .try_into()?,
+                }))
+            }
+            oplog_entry::Entry::ResumeRequested(resume) => {
+                Ok(PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+                    timestamp: resume.timestamp.ok_or("Missing timestamp field")?.into(),
+                    requester: resume
+                        .requester
+                        .ok_or("Missing requester field")?
+                        .try_into()?,
+                }))
+            }
             oplog_entry::Entry::CancelInvocation(cancel) => Ok(
                 PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
                     timestamp: cancel.timestamp.ok_or("Missing timestamp field")?.into(),
@@ -534,6 +600,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .invocation_id
                         .ok_or("Missing invocation_id field")?
                         .into(),
+                    requester: cancel.requester.map(TryInto::try_into).transpose()?,
                 }),
             ),
             oplog_entry::Entry::BeginRemoteTransaction(value) => Ok(
@@ -624,6 +691,16 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                 PublicOplogEntry::SnapshotConfirmed(SnapshotConfirmedParams {
                     timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
                     filesystem_snapshot: value.filesystem_snapshot,
+                }),
+            ),
+            oplog_entry::Entry::PeriodicSnapshotRejections(value) => Ok(
+                PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    indexes: value
+                        .indexes
+                        .into_iter()
+                        .map(OplogIndex::from_u64)
+                        .collect(),
                 }),
             ),
             oplog_entry::Entry::SecretStandInCreated(value) => {
@@ -993,6 +1070,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                     entry: Some(oplog_entry::Entry::AgentInvocationStarted(
                         golem_api_grpc::proto::golem::worker::AgentInvocationStartedParameters {
                             timestamp: Some(agent_invocation_started.timestamp.into()),
+                            invocation_id: Some(agent_invocation_started.invocation_id.into()),
                             invocation: Some(agent_invocation_started.invocation.try_into()?),
                             wallet_pin: Some(public_invocation_wallet_pin_to_proto(
                                 agent_invocation_started.wallet_pin,
@@ -1024,6 +1102,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             consumed_fuel: agent_invocation_finished.consumed_fuel,
                             component_revision: agent_invocation_finished.component_revision.get(),
                             method_name: agent_invocation_finished.method_name,
+                            awaits_settlement: agent_invocation_finished.awaits_settlement,
                         },
                     )),
                 }
@@ -1035,6 +1114,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         invocation_id: Some(p.invocation_id.into()),
                         error: p.error,
                         start_index: p.start_index.into(),
+                        awaits_settlement: p.awaits_settlement,
                     },
                 )),
             },
@@ -1044,6 +1124,27 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         timestamp: Some(p.timestamp.into()),
                         invocation_id: Some(p.invocation_id.into()),
                         consumed_fuel: p.consumed_fuel,
+                    },
+                )),
+            },
+            PublicOplogEntry::RpcWaiterRegistered(p) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::RpcWaiterRegistered(
+                        golem_api_grpc::proto::golem::worker::RpcWaiterRegisteredParameters {
+                            timestamp: Some(p.timestamp.into()),
+                            invocation_id: Some(p.invocation_id.into()),
+                            waiter_agent_id: Some(p.waiter_agent_id.into()),
+                            waiter_environment_id: Some(p.waiter_environment_id.into()),
+                            waiter_fingerprint: Some(p.waiter_fingerprint.0.into()),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::RpcWaitersWoken(p) => golem_api_grpc::proto::golem::worker::OplogEntry {
+                entry: Some(oplog_entry::Entry::RpcWaitersWoken(
+                    golem_api_grpc::proto::golem::worker::RpcWaitersWokenParameters {
+                        timestamp: Some(p.timestamp.into()),
+                        invocation_id: Some(p.invocation_id.into()),
                     },
                 )),
             },
@@ -1082,8 +1183,9 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
             PublicOplogEntry::Interrupted(interrupted) => {
                 golem_api_grpc::proto::golem::worker::OplogEntry {
                     entry: Some(oplog_entry::Entry::Interrupted(
-                        golem_api_grpc::proto::golem::worker::TimestampParameter {
+                        golem_api_grpc::proto::golem::worker::InterruptedParameters {
                             timestamp: Some(interrupted.timestamp.into()),
+                            requester: interrupted.requester.map(Into::into),
                         },
                     )),
                 }
@@ -1229,6 +1331,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         context: log.context,
                         message: log.message,
                         trace_context: log.trace_context.map(Into::into),
+                        invocation_id: log.invocation_id.map(Into::into),
                     },
                 )),
             },
@@ -1244,8 +1347,9 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
             PublicOplogEntry::Resumed(resumed) => {
                 golem_api_grpc::proto::golem::worker::OplogEntry {
                     entry: Some(oplog_entry::Entry::Resumed(
-                        golem_api_grpc::proto::golem::worker::TimestampParameter {
+                        golem_api_grpc::proto::golem::worker::ResumedParameters {
                             timestamp: Some(resumed.timestamp.into()),
+                            requester: resumed.requester.map(Into::into),
                         },
                     )),
                 }
@@ -1256,6 +1360,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::ActivatePluginParameters {
                             timestamp: Some(activate.timestamp.into()),
                             plugin: Some(activate.plugin.into()),
+                            requester: Some(activate.requester.into()),
                         },
                     )),
                 }
@@ -1266,6 +1371,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::DeactivatePluginParameters {
                             timestamp: Some(deactivate.timestamp.into()),
                             plugin: Some(deactivate.plugin.into()),
+                            requester: Some(deactivate.requester.into()),
                         },
                     )),
                 }
@@ -1277,15 +1383,37 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         start: revert.dropped_region.start.0,
                         end: revert.dropped_region.end.0,
                         restored_revision: revert.restored_revision.into(),
+                        requester: Some(revert.requester.into()),
                     },
                 )),
             },
+            PublicOplogEntry::SimulatedCrash(crash) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::SimulatedCrash(
+                        golem_api_grpc::proto::golem::worker::SimulatedCrashParameters {
+                            timestamp: Some(crash.timestamp.into()),
+                            requester: Some(crash.requester.into()),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::ResumeRequested(resume) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::ResumeRequested(
+                        golem_api_grpc::proto::golem::worker::ResumeRequestedParameters {
+                            timestamp: Some(resume.timestamp.into()),
+                            requester: Some(resume.requester.into()),
+                        },
+                    )),
+                }
+            }
             PublicOplogEntry::CancelPendingInvocation(cancel) => {
                 golem_api_grpc::proto::golem::worker::OplogEntry {
                     entry: Some(oplog_entry::Entry::CancelInvocation(
                         golem_api_grpc::proto::golem::worker::CancelInvocationParameters {
                             timestamp: Some(cancel.timestamp.into()),
                             invocation_id: Some(cancel.invocation_id.into()),
+                            requester: cancel.requester.map(Into::into),
                         },
                     )),
                 }
@@ -1410,6 +1538,16 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::SnapshotConfirmedParameters {
                             timestamp: Some(params.timestamp.into()),
                             filesystem_snapshot: params.filesystem_snapshot,
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::PeriodicSnapshotRejections(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::PeriodicSnapshotRejections(
+                        golem_api_grpc::proto::golem::worker::PeriodicSnapshotRejectionsParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            indexes: params.indexes.into_iter().map(Into::into).collect(),
                         },
                     )),
                 }
@@ -2159,7 +2297,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     method_name: finished.method_name,
                     consumed_fuel: finished.consumed_fuel,
                     component_revision: finished.component_revision,
-                    awaits_settlement: false,
+                    awaits_settlement: finished.awaits_settlement,
                 })
             }
             PublicOplogEntry::AgentInvocationFailed(p) => Ok(OplogEntry::AgentInvocationFailed {
@@ -2168,12 +2306,23 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 invocation_id: p.invocation_id,
                 error: AgentError::Unknown(p.error),
                 start_index: p.start_index,
-                awaits_settlement: false,
+                awaits_settlement: p.awaits_settlement,
             }),
             PublicOplogEntry::AgentInvocationSettled(p) => Ok(OplogEntry::AgentInvocationSettled {
                 timestamp: p.timestamp,
                 invocation_id: p.invocation_id,
                 consumed_fuel: p.consumed_fuel,
+            }),
+            PublicOplogEntry::RpcWaiterRegistered(p) => Ok(OplogEntry::RpcWaiterRegistered {
+                timestamp: p.timestamp,
+                invocation_id: p.invocation_id,
+                waiter_agent_id: p.waiter_agent_id,
+                waiter_environment_id: p.waiter_environment_id,
+                waiter_fingerprint: p.waiter_fingerprint,
+            }),
+            PublicOplogEntry::RpcWaitersWoken(p) => Ok(OplogEntry::RpcWaitersWoken {
+                timestamp: p.timestamp,
+                invocation_id: p.invocation_id,
             }),
             PublicOplogEntry::Suspend(p) => Ok(OplogEntry::Suspend {
                 timestamp: p.timestamp,
@@ -2192,9 +2341,17 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::RecoverySucceeded(p) => Ok(OplogEntry::RecoverySucceeded {
                 timestamp: p.timestamp,
             }),
-            PublicOplogEntry::Interrupted(p) => Ok(OplogEntry::Interrupted {
-                timestamp: p.timestamp,
-            }),
+            // The public form of a requester has no tokens to rebuild the recorded caller from.
+            PublicOplogEntry::Interrupted(p) if p.requester.is_none() => {
+                Ok(OplogEntry::Interrupted {
+                    timestamp: p.timestamp,
+                    requester: None,
+                })
+            }
+            PublicOplogEntry::Interrupted(_) => Err(
+                "Cannot convert Interrupted with a requester from public to raw oplog entry"
+                    .to_string(),
+            ),
             PublicOplogEntry::Exited(p) => Ok(OplogEntry::Exited {
                 timestamp: p.timestamp,
             }),
@@ -2273,6 +2430,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::Log(p) => Ok(OplogEntry::Log {
                 timestamp: p.timestamp,
                 parent_start_index: None,
+                invocation: None,
                 level: p.level,
                 context: p.context,
                 message: p.message,
@@ -2281,28 +2439,40 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::Restart(p) => Ok(OplogEntry::Restart {
                 timestamp: p.timestamp,
             }),
-            PublicOplogEntry::Resumed(p) => Ok(OplogEntry::Resumed {
+            PublicOplogEntry::Resumed(p) if p.requester.is_none() => Ok(OplogEntry::Resumed {
                 timestamp: p.timestamp,
+                requester: None,
             }),
-            PublicOplogEntry::ActivatePlugin(p) => Ok(OplogEntry::ActivatePlugin {
-                timestamp: p.timestamp,
-                installation_id: p.plugin.installation_id,
-            }),
-            PublicOplogEntry::DeactivatePlugin(p) => Ok(OplogEntry::DeactivatePlugin {
-                timestamp: p.timestamp,
-                installation_id: p.plugin.installation_id,
-            }),
-            PublicOplogEntry::Revert(p) => Ok(OplogEntry::Revert {
-                timestamp: p.timestamp,
-                dropped_region: p.dropped_region,
-                restored_revision: p.restored_revision,
-            }),
-            PublicOplogEntry::CancelPendingInvocation(p) => {
+            PublicOplogEntry::Resumed(_) => Err(
+                "Cannot convert Resumed with a requester from public to raw oplog entry".to_string(),
+            ),
+            // The public form of a requester has no tokens to rebuild the recorded caller from.
+            PublicOplogEntry::ActivatePlugin(_) => {
+                Err("Cannot convert ActivatePlugin from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::DeactivatePlugin(_) => {
+                Err("Cannot convert DeactivatePlugin from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::Revert(_) => {
+                Err("Cannot convert Revert from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::SimulatedCrash(_) => {
+                Err("Cannot convert SimulatedCrash from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::ResumeRequested(_) => {
+                Err("Cannot convert ResumeRequested from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::CancelPendingInvocation(p) if p.requester.is_none() => {
                 Ok(OplogEntry::CancelPendingInvocation {
                     timestamp: p.timestamp,
                     invocation_id: p.invocation_id,
+                    requester: None,
                 })
             }
+            PublicOplogEntry::CancelPendingInvocation(_) => Err(
+                "Cannot convert CancelPendingInvocation with a requester from public to raw oplog entry"
+                    .to_string(),
+            ),
             PublicOplogEntry::BeginRemoteTransaction(_) => {
                 Err("Cannot convert BeginRemoteTransaction from public to raw oplog entry"
                     .to_string())
@@ -2394,6 +2564,9 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 timestamp: p.timestamp,
                 filesystem_snapshot: p.filesystem_snapshot.parse()?,
             }),
+            PublicOplogEntry::PeriodicSnapshotRejections(_) => {
+                Err("Converting public periodic snapshot rejections to raw requires the agent fingerprint".into())
+            }
             PublicOplogEntry::SecretStandInCreated(_) => {
                 Err("Converting a public secret stand-in to a raw mapping is not supported".into())
             }

@@ -191,16 +191,27 @@ as `Report[1ab1c5c7]:/$ `. The prompt shows control characters in a key as text 
 key to 64 characters. A command that is not complete, such as an open quote, loop or here-document,
 or a line that ends in a backslash, makes the shell write `PS2` and read the next line.
 
-A command reads the input that follows it on `stdin`: `read name` reads the next line, not the shell.
-Commands see no terminal (`test -t 0` is false). Each command's output is written as the command
-writes it, as for `run`. History stays in memory: `history` lists it, and the shell writes no history file. There is no
-job control, no `!` history expansion and no line editing. Background jobs that still run when a
-command ends are stopped, as at the end of a `run` call.
+A command reads the input that follows it on `stdin`: `read name` reads the next line, not the
+shell. Commands see no terminal (`test -t 0` is false). Each command's output is written as the
+command writes it, as for `run`. History stays in memory: `history` lists it, and the shell writes
+no history file.
+`set +o history` stops it, and `HISTSIZE`, set to a number of 0 or more, keeps that many of the last
+commands from the next line on. `HISTSIZE` is not set at the start, so history keeps every command.
+When history drops old commands, `history` numbers the rest from 1, where bash keeps counting. There
+is no job control, no `!` history expansion and no line editing. Background jobs that still run when
+a command ends are stopped, as at the end of a `run` call.
 
-An error ends its command, not the shell, as in `bash -i`. The shell exits on `exit`, on `exec` of a
-command, after a failure under `set -e`, or at the end of `stdin`. On `exit` and at the end of
-`stdin` it writes `exit` to stderr, as bash does. It then runs its EXIT trap, and the call returns
-the exit status. `bash session` in a script is refused with exit code 2.
+An error ends its command, not the shell, as in `bash -i`. So does `exit` with operands after its
+status, such as `exit 1 2`: it ends the command line with status 2. The shell exits on `exit`, on
+`exec` of a command, after a failure under `set -e`, or at the end of `stdin`. On `exit` and at the
+end of `stdin` it writes `exit` to stderr, as bash does. It then runs its EXIT trap, and the call
+returns the exit status. `bash session` in a script is refused with exit code 2.
+
+If `stdin` fails, the shell ends as `bash -i` does when its terminal hangs up: the command that runs
+stops, the input that the shell has not read is lost, the EXIT trap runs, and the call returns 129.
+The shell sees the failure only after the data that the caller sent before it. When more than 64 KiB
+of that data waits, a command that does not read `stdin` keeps the failure unseen until the command
+ends.
 
 Control items (see [Contract](#contract)) act on the whole session. A `cancel` sends INT to the
 command that runs, and only to it, and drops the input queued behind the command. Unless a `trap`
@@ -656,12 +667,13 @@ as well.
 
 The independent workspace commits its own `Cargo.lock`. Forks are pinned by git revision in the
 workspace `[patch.crates-io]`; no local dependency overrides are required. Each pinned revision of
-a `golemcloud` fork carries a release tag in that fork (`golem-v1`, `golem-v2`, …). The tag names
+a `golemcloud` fork carries a release tag in that fork (`golem-v1`, `golem-v2`, …). A tag with a
+point, such as `golem-v4.1`, names a revision that builds on the tag before the point. The tag names
 the revision, and the revision stays the pin.
 
 | Dependency | Repository | Tag | Revision |
 |---|---|---|---|
-| Brush | `golemcloud/brush` | `golem-v4` | `5e85191c29f06a10c3d3f3ed2fffc1fdd3d0cbc7` |
+| Brush | `golemcloud/brush` | `golem-v4.1` | `67a70a517adc798d84293c788351d38862408209` |
 | Coreutils | `golemcloud/coreutils` | `golem-v2` | `a90e83807f50171501d5d8f7da29469543b42e83` |
 | sed | `golemcloud/sed` | `golem-v1` | `794cb2bc9b00ba17432fda74f1bc74d0965e46dc` |
 | jaq-json, jaq-core, jaq-std | `golemcloud/jaq` | `golem-v1` | `c26f142e19128acda39f0c6668b38a581193b388` |

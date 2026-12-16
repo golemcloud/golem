@@ -80,10 +80,12 @@ use wasmtime_wasi_http::p3::bindings::http::types::{
 use wasmtime_wasi_http::{WasiHttp, WasiHttpView};
 
 mod consumer;
+mod native;
 mod producer;
 mod transport;
 
 pub(super) use consumer::*;
+pub use native::consume_native;
 pub(super) use producer::*;
 pub(super) use transport::*;
 

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod error;
-mod worker;
+pub(crate) mod worker;
 
 use crate::bootstrap::Services;
 use crate::config::GrpcApiConfig;

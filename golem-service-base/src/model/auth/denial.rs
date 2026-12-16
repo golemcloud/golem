@@ -31,6 +31,10 @@ use golem_common::model::security_scheme::SecuritySchemeId;
 /// The text of every `403`. It names no target, account or claim.
 pub const FORBIDDEN_MESSAGE: &str = "Access denied";
 
+/// The text of every self-target refusal. It names no ID: the caller is the target.
+pub const SELF_TARGET_MESSAGE: &str =
+    "An agent cannot delete, revert, interrupt or crash itself through a management surface";
+
 /// The text of a denied 1.6 permission. For a host resource it is [`FORBIDDEN_MESSAGE`] with the
 /// class and the verb, for example "Access denied: network connect": the agent sent both in its
 /// own call, so they tell its author which grant is missing. Every other target gets the plain
@@ -126,6 +130,10 @@ pub trait DenialRenderer {
     /// The answer when signing in could admit the request.
     fn sign_in_required(&self, scheme: Option<&SecuritySchemeId>) -> Self::Response;
 
+    /// The surface's "bad request" with code `SELF_TARGET` and [`SELF_TARGET_MESSAGE`]. Never the
+    /// surface's `403` or "not found": no grant removes the refusal, and the caller is the target.
+    fn self_target(&self) -> Self::Response;
+
     /// Renders `denial`. `designated` holds the IDs that the request names, at most one per
     /// kind; `LooksUnknown` takes the one of its kind, and a call site must pass it. Without it,
     /// a debug build stops on an assertion. A release build logs an error and answers with the
@@ -152,6 +160,7 @@ pub trait DenialRenderer {
             }
             Denial::Forbidden { missing_grant } => self.forbidden(missing_grant.as_ref()),
             Denial::SignInRequired { scheme } => self.sign_in_required(scheme.as_ref()),
+            Denial::SelfTarget => self.self_target(),
         }
     }
 }
@@ -200,6 +209,10 @@ mod tests {
 
         fn sign_in_required(&self, scheme: Option<&SecuritySchemeId>) -> String {
             format!("sign-in {scheme:?}")
+        }
+
+        fn self_target(&self) -> String {
+            "self-target".to_string()
         }
     }
 
@@ -310,6 +323,11 @@ mod tests {
             Trace.render(&Denial::SignInRequired { scheme: None }, &[]),
             "sign-in None"
         );
+    }
+
+    #[test]
+    fn self_target_renders_as_its_own_answer() {
+        assert_eq!(Trace.render(&Denial::SelfTarget, &[]), "self-target");
     }
 
     /// `LooksUnknown { kind }` names exactly one part of the request only while no operation has

@@ -121,6 +121,9 @@ pub struct AgentStatusFlusher {
     delete_started: AtomicBool,
     /// Why the shard moved to another executor, once it has.
     lost_shard: super::LostShard,
+    /// Set when the archival of the oplog removed the cached status: until the status changes
+    /// again, no flush writes it back, not even a forced one.
+    cache_removed: AtomicBool,
 }
 
 impl AgentStatusFlusher {
@@ -156,6 +159,7 @@ impl AgentStatusFlusher {
             dirty: AtomicBool::new(false),
             delete_started: AtomicBool::new(false),
             lost_shard,
+            cache_removed: AtomicBool::new(false),
         })
     }
 
@@ -234,7 +238,9 @@ impl AgentStatusFlusher {
     /// next flush to perform a full reconcile write. Called when the status detaches from the oplog
     /// (e.g. during a revert or snapshot update).
     pub async fn invalidate_baseline(&self) {
-        self.baseline.lock().await.base_known = false;
+        let mut baseline = self.baseline.lock().await;
+        baseline.base_known = false;
+        self.cache_removed.store(false, Ordering::Release);
     }
 
     /// Persists the current in-memory status to the cache (if dirty / forced). Safe to call
@@ -270,7 +276,9 @@ impl AgentStatusFlusher {
         // flush (forced flushes do not drain the queue). If there is nothing to flush, skip the
         // (otherwise unconditional) snapshot + write. Forced flushes always proceed so lifecycle
         // boundaries are guaranteed to reconcile even when `dirty` was already cleared.
-        if reason == FlushReason::Background && !self.dirty.load(Ordering::Acquire) {
+        if (reason == FlushReason::Background || self.cache_removed.load(Ordering::Acquire))
+            && !self.dirty.load(Ordering::Acquire)
+        {
             return Ok(());
         }
 
@@ -293,6 +301,7 @@ impl AgentStatusFlusher {
             Ok(flushed) => {
                 baseline.last_flushed = flushed;
                 baseline.base_known = true;
+                self.cache_removed.store(false, Ordering::Release);
                 crate::metrics::workers::record_agent_status_flush(reason.as_str());
                 Ok(())
             }
@@ -311,6 +320,31 @@ impl AgentStatusFlusher {
                 Err(err)
             }
         }
+    }
+
+    /// Runs `remove`, the removal of the cached status, while no flush writes. After a successful
+    /// removal no flush writes the status back until it changes again, and that write is a full
+    /// one. After a failed removal a pending change is still flushed.
+    pub async fn remove_cached<T, E>(
+        &self,
+        remove: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let mut baseline = self.baseline.lock().await;
+        // A change during the removal sets `dirty` again, so it is written later.
+        let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
+        let result = remove.await;
+        baseline.base_known = false;
+        match &result {
+            Ok(_) => self.cache_removed.store(true, Ordering::Release),
+            Err(_) if was_dirty => {
+                self.dirty.store(true, Ordering::Release);
+                if !self.writes_stopped() {
+                    self.queue.enqueue(self.queue_id, self.self_weak.clone());
+                }
+            }
+            Err(_) => {}
+        }
+        result
     }
 
     /// Marks the worker as deleting and waits for any in-flight flush to finish, so a concurrent

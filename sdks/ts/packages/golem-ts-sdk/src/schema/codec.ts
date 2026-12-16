@@ -74,6 +74,23 @@ import { schemaLeafValueMatches } from '../internal/tool/validation';
 /** An SDK codec rejected a value because its outer source shape does not match. */
 export class CodecShapeMismatchError extends TypeError {}
 
+/** Declared fields can come from custom prototypes, but not Object.prototype. */
+export function hasDeclaredField(value: unknown, name: string): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  for (
+    let owner = value;
+    owner !== null && owner !== Object.prototype;
+    owner = Object.getPrototypeOf(owner)
+  ) {
+    if (Object.hasOwn(owner, name)) return true;
+  }
+  return false;
+}
+
+export function readDeclaredField(value: unknown, name: string): unknown {
+  return hasDeclaredField(value, name) ? (value as Record<string, unknown>)[name] : undefined;
+}
+
 /**
  * A stable schema graph paired with deterministic value conversions. Codecs are
  * immutable once compiled: conversions must not mutate the codec, its graph, or
@@ -90,6 +107,12 @@ export interface SchemaCodec {
   readonly invocationDirect?: DirectSchemaCodec;
   /** Source validator retained for metadata literals whose constraints are not representable in WIT. */
   readonly sourceSchema?: StandardSchemaV1;
+  /** Late-bound target of a recursive reference, available after compilation. */
+  readonly resolveRef?: () => SchemaCodec;
+  /** Native container checks, without parsing structural children that may be SDK markers. */
+  readonly validateConfigContainer?: (value: unknown) => void;
+  /** Portable canonical JSON default, exported as metadata, never applied by the codec. */
+  readonly configDefault?: import('./ref').JsonValue;
   /**
    * True for the unit/void type: the method's `returns` maps to WIT
    * `output-schema.unit`, so `graph` is a placeholder and is never encoded.
@@ -102,7 +125,12 @@ export interface SchemaCodec {
    * (each fetched by its full multi-segment path). Absent for non-object codecs
    * (including `z.record(k, v)` maps, which are read whole).
    */
-  readonly fields?: ReadonlyArray<{ readonly name: string; readonly codec: SchemaCodec }>;
+  readonly fields?: ReadonlyArray<{
+    readonly name: string;
+    readonly codec: SchemaCodec;
+    /** Omit the property when its decoded native value is undefined. */
+    readonly optional?: boolean;
+  }>;
   /** JavaScript absence convention for a codec whose root is a WIT `option`. */
   readonly optionKind?: 'optional' | 'nullable' | 'nullish';
   /**
@@ -129,6 +157,12 @@ export interface SchemaCodec {
   readonly mapValue?: SchemaCodec;
   readonly mapKind?: 'record' | 'map';
   readonly tupleItems?: readonly SchemaCodec[];
+  /** First optional tuple slot whose absent trailing value is omitted natively. */
+  readonly tupleOptionalStart?: number;
+  /** Payload codecs in Variant case order; payloadless cases have no codec. */
+  readonly variantCases?: readonly (SchemaCodec | undefined)[];
+  /** Selected branch codecs for canonical config unions. */
+  readonly unionBranches?: ReadonlyArray<{ readonly tag: string; readonly codec: SchemaCodec }>;
   /** Arms for a WIT result. */
   readonly resultOk?: SchemaCodec;
   readonly resultErr?: SchemaCodec;
@@ -325,7 +359,11 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
   if (codec.fields && !codec.optionInner) {
     // Other vendors may omit absent optional properties when decoding records.
     if (invocation && codec.sourceSchema?.['~standard'].vendor !== 'zod') return undefined;
-    const fields = codec.fields.map((field) => ({ name: field.name, direct: child(field.codec) }));
+    const fields = codec.fields.map((field) => ({
+      name: field.name,
+      optional: field.optional,
+      direct: child(field.codec),
+    }));
     if (fields.some((field) => !field.direct)) return undefined;
     return finish(
       {
@@ -334,7 +372,7 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
             tag: 'record-value',
             val: fields.map((field) =>
               requiredIndex(
-                field.direct!.write((value as Record<string, unknown>)[field.name], writer),
+                field.direct!.write(readDeclaredField(value, field.name), writer),
                 'record field',
               ),
             ),
@@ -344,9 +382,12 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
             const indices = (node as Extract<WireValueNode, { tag: 'record-value' }>).val;
             if (invocation ? indices.length < fields.length : indices.length !== fields.length)
               throw new TypeError('record field count does not match schema');
-            return Object.fromEntries(
-              fields.map((field, i) => [field.name, field.direct!.read(reader, indices[i]!)]),
-            );
+            const entries: [string, unknown][] = [];
+            fields.forEach((field, i) => {
+              const value = field.direct!.read(reader, indices[i]!);
+              if (!field.optional || value !== undefined) entries.push([field.name, value]);
+            });
+            return Object.fromEntries(entries);
           }),
       },
       'record-value',
@@ -361,11 +402,17 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
         write: (value, writer) => {
           const values = value as unknown[];
           assertDenseModelArray(values, 'tuple elements');
-          if (!invocation && values.length !== items.length)
+          if (
+            !invocation &&
+            (values.length < (codec.tupleOptionalStart ?? items.length) ||
+              values.length > items.length)
+          )
             throw new TypeError('tuple length does not match schema');
           return writer.add({
             tag: 'tuple-value',
-            val: values.map((v, i) => requiredIndex(items[i]!.write(v, writer), 'tuple item')),
+            val: (invocation ? values : items).map((_, i) =>
+              requiredIndex(items[i]!.write(values[i], writer), 'tuple item'),
+            ),
           });
         },
         read: (reader, index) =>
@@ -374,7 +421,15 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
             assertDenseModelArray(indices, 'tuple elements');
             if (!invocation && indices.length !== items.length)
               throw new TypeError('tuple length does not match schema');
-            return indices.map((i, position) => items[position]!.read(reader, i));
+            const values = indices.map((i, position) => items[position]!.read(reader, i));
+            if (codec.tupleOptionalStart !== undefined) {
+              while (values.length > codec.tupleOptionalStart) {
+                const last = reader.valueNodes[indices[values.length - 1]];
+                if (last.tag !== 'option-value' || last.val !== undefined) break;
+                values.pop();
+              }
+            }
+            return values;
           }),
       },
       'tuple-value',
@@ -542,8 +597,11 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
     return finish(
       {
         write: (value, writer) => {
-          const index = cases.indexOf(value as string);
-          if (index < 0) throw new TypeError('does not match its declared schema');
+          const encoded = codec.toValue(value);
+          if (encoded.tag !== 'enum') throw new TypeError('does not match its declared schema');
+          const index = encoded.caseIndex;
+          if (index < 0 || index >= cases.length)
+            throw new TypeError('does not match its declared schema');
           return writer.add({ tag: 'enum-value', val: index });
         },
         read: (reader, index) =>
@@ -554,7 +612,7 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
               (!Number.isInteger(caseIndex) || caseIndex < 0 || caseIndex >= cases.length)
             )
               throw new TypeError('does not match its declared schema');
-            return cases[caseIndex];
+            return codec.fromValue({ tag: 'enum', caseIndex });
           }),
       },
       'enum-value',
@@ -731,10 +789,17 @@ function freezeCodec(
   if (seenCodecs.has(codec)) return;
   seenCodecs.add(codec);
 
+  if (codec.resolveRef) freezeCodec(codec.resolveRef(), seenCodecs, seenGraphValues);
   freezeSchemaValue(codec.graph, seenGraphValues);
   if (codec.tupleItems) {
     codec.tupleItems.forEach((item) => freezeCodec(item, seenCodecs, seenGraphValues));
     Object.freeze(codec.tupleItems);
+  }
+  if (codec.variantCases) {
+    codec.variantCases.forEach((item) => {
+      if (item) freezeCodec(item, seenCodecs, seenGraphValues);
+    });
+    Object.freeze(codec.variantCases);
   }
   if (codec.fields) {
     codec.fields.forEach((entry) => {
@@ -742,6 +807,13 @@ function freezeCodec(
       Object.freeze(entry);
     });
     Object.freeze(codec.fields);
+  }
+  if (codec.unionBranches) {
+    codec.unionBranches.forEach((entry) => {
+      freezeCodec(entry.codec, seenCodecs, seenGraphValues);
+      Object.freeze(entry);
+    });
+    Object.freeze(codec.unionBranches);
   }
   [codec.optionInner, codec.listItem, codec.mapKey, codec.mapValue, codec.secretInner].forEach(
     (child) => {
@@ -759,6 +831,7 @@ function freezeCodec(
 export type SchemaWalker = (
   schema: unknown,
   recurse: (child: unknown) => SchemaCodec,
+  options?: { readonly config?: boolean },
 ) => SchemaCodec;
 
 /**
@@ -827,7 +900,7 @@ function peekCapabilityHandle(value: unknown): unknown {
   return undefined;
 }
 
-function graphMayContainCapability(graph: SchemaGraph): boolean {
+export function graphMayContainCapability(graph: SchemaGraph): boolean {
   const cached = capabilityGraphCache.get(graph);
   if (cached !== undefined) return cached;
 

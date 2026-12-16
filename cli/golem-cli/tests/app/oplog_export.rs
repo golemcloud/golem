@@ -1139,6 +1139,8 @@ async fn oplog_export_serves_obfuscated_pages() {
         loop {
             let page: Value = get(&format!("{url}api/oplog?count=2{query}"))
                 .await
+                .error_for_status()
+                .unwrap()
                 .json()
                 .await
                 .unwrap();
@@ -1153,8 +1155,13 @@ async fn oplog_export_serves_obfuscated_pages() {
                 break;
             }
             query = format!(
-                "&cursorIndex={}&cursorRevision={}",
-                next["nextOplogIndex"], next["currentComponentRevision"]
+                "&cursorIndex={}&cursorRevision={}&cursorQueryHash={}",
+                next["nextOplogIndex"],
+                next["currentComponentRevision"],
+                url::form_urlencoded::byte_serialize(
+                    next["queryHash"].as_str().unwrap().as_bytes()
+                )
+                .collect::<String>()
             );
         }
         inputs

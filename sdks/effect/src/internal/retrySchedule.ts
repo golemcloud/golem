@@ -6,7 +6,7 @@
  * @since 1.5.0
  */
 
-import { Cause, Duration, Effect, Random, Schedule } from "effect"
+import { Cause, Duration, Effect, Pull, Random, Schedule } from "effect"
 import type * as RetryHost from "golem:api/retry@1.5.0"
 import {
   Policy,
@@ -365,7 +365,7 @@ const buildSchedule = <In>(
     case "policy-union": {
       const left = buildSchedule<In>(policy, node.val[0], props)
       const right = buildSchedule<In>(policy, node.val[1], props)
-      return erase(Schedule.min([left, right]) as Schedule.Schedule<Duration.Duration, In>)
+      return union(left, right)
     }
     case "policy-intersect": {
       const left = buildSchedule<In>(policy, node.val[0], props)
@@ -374,6 +374,32 @@ const buildSchedule = <In>(
     }
   }
 }
+
+// Predicate rejection skips a branch for one input. Schedule.min permanently
+// removes done branches, so step both sides on each input to retain that policy.
+const union = <In>(
+  left: Schedule.Schedule<unknown, In>,
+  right: Schedule.Schedule<unknown, In>,
+): Schedule.Schedule<unknown, In> =>
+  Schedule.fromStep(
+    Effect.gen(function* () {
+      const steps = yield* Effect.all([Schedule.toStep(left), Schedule.toStep(right)])
+      return (now: number, input: In) =>
+        Effect.forEach(steps, (step) =>
+          Pull.matchEffect(step(now, input), {
+            onSuccess: ([, delay]) => Effect.succeed(delay),
+            onDone: () => Effect.succeed(undefined),
+            onFailure: Effect.failCause,
+          }),
+        ).pipe(
+          Effect.flatMap((delays) => {
+            const active = delays.filter((delay) => delay !== undefined)
+            if (active.length === 0) return Cause.done(undefined)
+            return Effect.succeed([undefined, active.reduce(Duration.min)] as const)
+          }),
+        )
+    }),
+  )
 
 const withinElapsed = <Out, In, E, R>(
   inner: Schedule.Schedule<Out, In, E, R>,

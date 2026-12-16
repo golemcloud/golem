@@ -560,7 +560,13 @@ async fn security_scheme_update_rejects_collision_with_active_deployment(
             },
         )
         .await?;
-    user.deploy_environment(env.id).await?;
+    user.deploy_environment_with(env.id, |deployment| {
+        deployment.agent_secret_defaults =
+            golem_test_framework::config::dsl_impl::fixture_agent_secret_defaults(
+                "golem_it_agent_sdk_ts",
+            );
+    })
+    .await?;
 
     let result = client
         .update_security_scheme(

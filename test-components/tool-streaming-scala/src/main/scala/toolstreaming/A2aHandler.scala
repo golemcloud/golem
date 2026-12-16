@@ -17,8 +17,8 @@ import scala.scalajs.js.annotation.JSImport
  * completes an A2A task as rejected.
  */
 enum ScalaHandlerError derives Schema {
-  case rejected(value: String)
-  case unavailable(value: String)
+  @unwrappedPayload case rejected(value: String)
+  @unwrappedPayload case unavailable(value: String)
 }
 
 @agentDefinition(

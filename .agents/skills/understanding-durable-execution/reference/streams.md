@@ -196,31 +196,31 @@ cancellation authority checks as durable owners; attachment authorization never 
 
 ### Public session identity and expiry
 
-The custom HTTP API's public session ID is an opaque lookup key, not the invocation idempotency key.
-`StreamSessionIndexService` persists the independent `DurableStreamPublicBinding` projection:
-`Live` points to the concrete invocation key and its expiry policy/deadline, while `Retired` keeps
-the last key fenced after expiry. This unbounded mapping is not stored in the cached
-`AgentStatusRecord`. During projection rebuild, records inherited before the last ordinary
-non-revert `ForkCut` do not publish source public bindings. A concrete retained `Prepared` session
-keeps its invocation identity for continuation; a target-only export identity is replaced by
-`ExportForkInitialized`.
+The custom HTTP API's public session ID is the invocation's idempotency key, scoped to its route.
+The invocation ID is `InvocationRequestKey::RouteSession { scope: route scope, key: session ID }`
+finalized with the agent ID, the agent's fingerprint and the method, for durable and ephemeral
+agents alike (`Worker::public_stream_session_key`). No projection maps a session ID to its
+invocation: every request derives the ID again and reads `DurableStreamSessionStatus`, which holds
+the public session ID, the route scope, the expiry policy and deadline, and `expired`. Another
+route, another method, an agent fork and an agent deleted and re-created at the same ID each derive
+another invocation ID, so a source agent's inherited sessions are unreachable on a fork. A fork
+export target derives its key the same way, from the public session ID on the fork agent.
 
-Durable creation mints a fresh UUID invocation key. After `Expired` retires the old binding, an
-explicit PUT of the same public ID starts a new invocation and preserves no compatibility alias to
-the old key. Ephemeral sessions use the public ID as their invocation key and reject recreation,
-because an ephemeral invocation cannot resume or be started a second time.
+An expired session stays expired. Every request for it, a creating `PUT` included, answers as for
+an unknown session, and nothing starts a second invocation under the same derived key, apart from
+a revert that removes the original invocation.
 
-`ExpiryRefreshed` durably advances a sliding deadline; `Expired` retires exactly the expected live
-binding and triggers stream cancellation. Every scheduled
+`ExpiryRefreshed` durably advances a sliding deadline; `Expired` sets `expired` on exactly the
+status whose deadline it expected and triggers stream cancellation. Every scheduled
 `ScheduledAction::ExpireDurableStreamSession` carries the agent fingerprint, invocation key and
 expected deadline. Delivery is `Stale` if any fence changed, `Early` if the clock has not reached
 the expected deadline (and is rescheduled), `Applied` when it appends expiry, and `AlreadyApplied`
-for the matching retired binding. Lazy admission performs the same fenced transition, so scheduler
-delay does not let an expired binding admit work.
+when the status is already expired. Lazy admission performs the same fenced transition, so
+scheduler delay does not let an expired session admit work.
 
 To bound oplog and scheduler growth, a sliding touch is coalesced until it extends the current
 deadline by at least 10% of the TTL. A new origin GET and an accepted or duplicate external append
-are touches. HEAD, a repeated PUT of an already-live binding, continuation reads used by long-poll
+are touches. HEAD, a repeated PUT of an already-live session, continuation reads used by long-poll
 and SSE, and bytes produced by the agent are not touches. Consequently “idle” means no new touching
 request; bytes received on an already-open SSE connection do not keep the session alive.
 
@@ -480,6 +480,18 @@ does not distinguish close from drop. Session finalization closes unread inputs 
 before appending its `Finished` record. A stream failing locally does not fail sibling streams or the invocation
 (`tests/rpc.rs::stream_local_output_failure_does_not_fail_sibling_or_invocation`).
 
+Competing invocation finalizers can encounter a retired or poisoned producer after another
+finalizer committed the session's `Finished` record. The worker reads the locator from the persisted
+control projection, independently of status publication, and checks the matching session record
+without reopening the producer. A validated finish satisfies the
+existing finalization obligation; it does not clear producer poisoning or authorize execution
+again. Missing or invalid proof preserves the original failure. An observed shard fence always
+propagates, even when the finish is committed.
+
+An invocation failure drains its output pumps and input cancellations before sending
+`Finished(Failure)`. A failed drain aborts the attachment with the original typed worker error;
+it neither records a new session failure nor invents a stream terminal.
+
 The session's `Finished` stores `Result<(), SessionFailure>`, separate from each stream's terminal. `Invocation` carries no text and is valid only when `lookup_invocation_result` returns `Complete(Err(..))`; resume and joined observers read that authoritative failure. `Interrupted(kind)` retains the interrupt kind, including entity cancellation for a cancelled tool body. `Protocol(text)` retains the message because no invocation record holds it. Start-side failure observers check the invocation lookup before choosing `Invocation`, since admission or startup can fail without an invocation failure record. The first session terminal wins across reconstruction.
 
 `on_invocation_failure` commits the session terminal after the invocation's durable failure record and before publishing its completion. The loop and recovery pass session details only for invocations that use streams; the callback alone decides whether to finish, after ephemeral and monthly-limit trap conversions. A durable Suspend or Restart leaves the session open, including when it interrupts completion recovery. An ephemeral Suspend or Restart becomes an invocation failure; a user Interrupt retains its interrupt kind. A final Jump or ShardLost writes no session terminal. Retry teardown passes no session details. Completion events retain their existing errors, including the runtime error for an interrupt.
@@ -620,6 +632,8 @@ the original intent remains available for authorization and replay. Remote retry
 writing share one lifecycle admission, with the remote call outside the local writer and without
 holding the session lock. A peer result observed after local retirement is discarded; recovery
 retries from the committed intent.
+
+When changing stream shutdown, keep the write body and its commit callbacks under the oplog generation's `WorkerTasks` until the status folds finish. A transport may disconnect after `Finished`, and a cold resume has no invocation loop to drain the detach. Seal stream-write admission and drain it before closing metadata or stopping the actors. Do not wait for network delivery under this admission.
 
 ### Consuming and appending to external Durable Streams
 

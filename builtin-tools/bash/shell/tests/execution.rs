@@ -938,6 +938,30 @@ impl SessionOutput for Transcript {
     }
 }
 
+/// A transcript the session writes to while the test reads it.
+#[derive(Clone, Default)]
+struct Shared(std::rc::Rc<std::cell::RefCell<Transcript>>);
+
+impl Shared {
+    fn stdout(&self) -> String {
+        String::from_utf8(self.0.borrow().stdout.clone()).unwrap()
+    }
+    fn stderr(&self) -> String {
+        String::from_utf8(self.0.borrow().stderr.clone()).unwrap()
+    }
+}
+
+impl SessionOutput for Shared {
+    async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.0.borrow_mut().stdout.extend(bytes);
+        Ok(())
+    }
+    async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.0.borrow_mut().stderr.extend(bytes);
+        Ok(())
+    }
+}
+
 fn keyed(key: &str) -> AgentIdentity {
     AgentIdentity {
         key: Some(key.to_owned()),
@@ -1100,21 +1124,253 @@ fn a_failed_input_ends_the_session_as_a_hang_up() {
         let mut shell = Session::new_interactive().await.unwrap();
         shell.set_working_dir("/").unwrap();
         let input = SessionInput::default();
-        input.push(b"trap 'echo bye $?' EXIT\n(exit 7)\n");
-        input.hang_up();
-        let mut transcript = Transcript::default();
-        let status = shell.interact(input, &keyed("k"), &mut transcript).await;
-        assert_eq!(
-            String::from_utf8(transcript.stdout).unwrap(),
-            "k:/$ k:/$ k:/$ bye 7\n",
-            "the EXIT trap runs with the last status"
+        let transcript = Shared::default();
+        let caller = async {
+            input.push(b"trap 'echo bye $?' EXIT\n(exit 7)\n");
+            while transcript.stdout().matches("k:/$ ").count() < 3 {
+                tokio::task::yield_now().await;
+            }
+            // Input the shell has not read yet is lost with the connection, as a terminal's is.
+            input.push(b"echo never\n");
+            input.hang_up();
+        };
+        let mut output = transcript.clone();
+        let identity = keyed("k");
+        let (status, ()) = futures::join!(
+            shell.interact(input.clone(), &identity, &mut output),
+            caller
         );
         assert_eq!(
-            String::from_utf8(transcript.stderr).unwrap(),
+            transcript.stdout(),
+            "k:/$ k:/$ k:/$ bye 7\n",
+            "the EXIT trap runs once, with the last status"
+        );
+        assert_eq!(
+            transcript.stderr(),
             "",
             "bash writes no `exit` on a hang-up"
         );
         assert_eq!(status, 129);
+    });
+}
+
+#[test]
+fn a_session_reads_no_startup_file_and_no_saved_history() {
+    run(async {
+        let home = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            (".bashrc", "echo from-rc; alias zz='echo zz'\n"),
+            (".bash_profile", "echo from-profile\n"),
+            (".profile", "echo from-profile\n"),
+            (".brush_history", "echo saved\n"),
+        ] {
+            std::fs::write(home.path().join(name), text).unwrap();
+        }
+        let saved = std::env::var_os("HOME");
+        // SAFETY: `run` holds the lock every test that starts a shell takes.
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let (stdout, stderr, status) =
+            interact(&keyed("k"), "/", "history\ntype -t zz || echo none\n").await;
+        match saved {
+            // SAFETY: as above.
+            Some(saved) => unsafe { std::env::set_var("HOME", saved) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        assert_eq!(stdout, "k:/$     1  history\nk:/$ none\nk:/$ ");
+        assert_eq!(stderr, "exit\n");
+        assert_eq!(status, 0);
+    });
+}
+
+#[test]
+fn exit_ends_the_session_when_it_cannot_write_its_diagnostic() {
+    run(async {
+        let (stdout, _, status) =
+            interact(&keyed("k"), "/", "exec 2>&-\nexit 7\necho after\n").await;
+        assert_eq!(stdout, "k:/$ k:/$ ");
+        assert_eq!(status, 7);
+    });
+}
+
+#[test]
+fn a_here_document_past_the_input_limit_is_refused_and_the_session_goes_on() {
+    run(async {
+        // Dropped from the command, the body's lines must not run as commands either.
+        let input = format!(
+            "cat <<EOF | wc -l\n{}EOF\necho \"after $?\"\ncat <<-'END'\n\tsmall\n\tEND\n",
+            "echo never\n".repeat(100_000)
+        );
+        let (stdout, stderr, status) = interact(&keyed("k"), "/", &input).await;
+        assert!(!stdout.contains("never") && !stdout.contains("100000"));
+        assert!(
+            !stdout.contains("$ 0\n"),
+            "the start of the refused command must not run"
+        );
+        assert!(
+            stdout.contains("after 2\n"),
+            "{}",
+            &stdout[stdout.len() - 200..]
+        );
+        assert!(
+            stdout.ends_with("small\nk:/$ "),
+            "{:?}",
+            &stdout[stdout.len() - 200..]
+        );
+        assert_eq!(
+            stderr,
+            "bash: a command exceeds the 1 MiB input limit of bash-tool\nexit\n"
+        );
+        assert_eq!(status, 0);
+    });
+}
+
+#[test]
+fn other_text_past_the_input_limit_ends_the_session() {
+    run(async {
+        // Without a delimiter to look for, the end of the refused text is unknown.
+        for text in [
+            format!(
+                "x='{}\n{}'\necho never\n",
+                "a".repeat(600_000),
+                "a".repeat(600_000)
+            ),
+            format!("echo {}\necho never\n", "a".repeat(1 << 20)),
+        ] {
+            let (stdout, stderr, status) =
+                interact(&keyed("k"), "/", &format!("trap 'echo bye' EXIT\n{text}")).await;
+            assert!(!stdout.contains("never"));
+            assert!(stdout.ends_with("bye\n"), "the EXIT trap runs");
+            assert_eq!(
+                stderr,
+                "bash: a command exceeds the 1 MiB input limit of bash-tool\n"
+            );
+            assert_eq!(status, 2);
+        }
+    });
+}
+
+#[test]
+fn the_input_limit_counts_a_here_documents_delimiter() {
+    run(async {
+        let head = "cat <<END | wc -c\n";
+        let limit = 1 << 20;
+        // A backslash-newline may split the delimiter of an unquoted document across lines.
+        for delimiter in ["END\n", "EN\\\nD\n"] {
+            // Exactly the limit; one byte over at the delimiter; over within the body.
+            for over in [0, 1, 6] {
+                let body_len = limit - head.len() - delimiter.len() + over;
+                let mut body = format!("{}\n", "x".repeat(999)).repeat(body_len / 1000);
+                if !body_len.is_multiple_of(1000) {
+                    body.push_str(&format!("{}\n", "y".repeat(body_len % 1000 - 1)));
+                }
+                let input = format!("{head}{body}{delimiter}echo \"next $?\"\n");
+                let (stdout, stderr, status) = interact(&keyed("k"), "/", &input).await;
+                // Each line of the body brings the continuation prompt.
+                let stdout = stdout.replace("> ", "");
+                if over == 0 {
+                    // A command of exactly 1 MiB, its delimiter included, runs.
+                    assert_eq!(
+                        stdout,
+                        format!("k:/$ {body_len}\nk:/$ next 0\nk:/$ "),
+                        "{delimiter:?}"
+                    );
+                    assert_eq!(stderr, "exit\n");
+                } else {
+                    // More is refused, and the reader goes on after the delimiter.
+                    assert_eq!(stdout, "k:/$ k:/$ next 2\nk:/$ ", "{delimiter:?} {over}");
+                    assert_eq!(
+                        stderr,
+                        "bash: a command exceeds the 1 MiB input limit of bash-tool\nexit\n"
+                    );
+                }
+                assert_eq!(status, 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_cut_line_that_a_backslash_continues_stays_in_the_refused_here_document() {
+    run(async {
+        let mut shell = Session::new_interactive().await.unwrap();
+        shell.set_working_dir("/").unwrap();
+        let input = SessionInput::default();
+        let transcript = Shared::default();
+        // The long line comes in parts, so the reader cuts it. Its last backslash joins the first
+        // `E` to it, so the body goes on to the second `E`.
+        let text = format!(
+            "cat <<E\n{}\\\nE\necho inner\nE\necho \"after $?\"\n",
+            "a".repeat(1 << 20)
+        );
+        let caller = async {
+            input.send(text.as_bytes()).await;
+            input.end();
+        };
+        let mut output = transcript.clone();
+        let identity = keyed("k");
+        let (status, ()) = futures::join!(
+            shell.interact(input.clone(), &identity, &mut output),
+            caller
+        );
+        let stdout = transcript.stdout();
+        assert!(!stdout.contains("inner"), "{stdout}");
+        assert!(stdout.contains("after 2\n"), "{stdout}");
+        assert_eq!(
+            transcript.stderr(),
+            "bash: a command exceeds the 1 MiB input limit of bash-tool\nexit\n"
+        );
+        assert_eq!(status, 0);
+    });
+}
+
+#[test]
+fn a_sender_waits_while_the_input_is_full() {
+    use std::io::Read;
+    let input = SessionInput::default();
+    let mut reader = input.clone();
+    let bytes = vec![b'x'; 100 << 10];
+    let mut send = std::pin::pin!(input.send(&bytes));
+    let read = |input: &mut SessionInput| {
+        let mut buffer = vec![0; 200 << 10];
+        let mut count = 0;
+        while let Ok(n) = input.read(&mut buffer[count..]) {
+            if n == 0 {
+                break;
+            }
+            count += n;
+        }
+        count
+    };
+    futures::executor::block_on(async {
+        assert!(futures::poll!(send.as_mut()).is_pending());
+    });
+    assert_eq!(read(&mut reader), 64 << 10, "the input holds 64 KiB");
+    futures::executor::block_on(async {
+        assert!(futures::poll!(send.as_mut()).is_ready());
+    });
+    assert_eq!(read(&mut reader), 36 << 10);
+}
+
+#[test]
+fn a_session_reads_a_line_longer_than_its_input_holds() {
+    run(async {
+        let mut shell = Session::new_interactive().await.unwrap();
+        shell.set_working_dir("/").unwrap();
+        let input = SessionInput::default();
+        let transcript = Shared::default();
+        let long = format!("echo {} | wc -c\necho done\n", "a".repeat(200_000));
+        let caller = async {
+            input.send(long.as_bytes()).await;
+            input.end();
+        };
+        let mut output = transcript.clone();
+        let identity = keyed("k");
+        let (status, ()) = futures::join!(
+            shell.interact(input.clone(), &identity, &mut output),
+            caller
+        );
+        assert_eq!(transcript.stdout(), "k:/$ 200001\nk:/$ done\nk:/$ ");
+        assert_eq!(status, 0);
     });
 }
 
@@ -1154,6 +1410,43 @@ fn history_stays_in_the_session() {
             std::fs::read_dir(home.path()).unwrap().count(),
             0,
             "no history file is written"
+        );
+    });
+}
+
+#[test]
+fn history_follows_the_history_option_and_histsize() {
+    run(async {
+        // As in bash, `set +o history` is recorded and the lines after it are not.
+        let (stdout, _, _) = interact(
+            &keyed("k"),
+            "/",
+            "set +o history\necho hidden\nset -o history\nhistory\n",
+        )
+        .await;
+        assert_eq!(
+            stdout,
+            "k:/$ k:/$ hidden\nk:/$ k:/$     1  set +o history\n    2  history\nk:/$ "
+        );
+        // `HISTSIZE` applies to the entries already there while recording is off.
+        let (stdout, _, _) = interact(
+            &keyed("k"),
+            "/",
+            "echo alpha\nset +o history\nHISTSIZE=0\nhistory\n",
+        )
+        .await;
+        assert_eq!(stdout, "k:/$ alpha\nk:/$ k:/$ k:/$ k:/$ ");
+        // `HISTSIZE` keeps the last commands, numbered from 1 again; `HISTSIZE=0` keeps nothing,
+        // and a negative `HISTSIZE` keeps everything.
+        let (stdout, _, _) = interact(
+            &keyed("k"),
+            "/",
+            "echo a\nHISTSIZE=2\necho b\nhistory\nHISTSIZE=0\nhistory\nHISTSIZE=-1\necho c\nhistory\n",
+        )
+        .await;
+        assert_eq!(
+            stdout,
+            "k:/$ a\nk:/$ k:/$ b\nk:/$     1  echo b\n    2  history\nk:/$ k:/$ k:/$ k:/$ c\nk:/$     1  echo c\n    2  history\nk:/$ "
         );
     });
 }

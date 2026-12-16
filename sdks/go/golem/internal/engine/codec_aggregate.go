@@ -33,7 +33,9 @@ import (
 // the order values are written in.
 func (d *Engine) compileRecord(c *Codec) {
 	c.record = true
-	fields := d.StructFields(c.Typ)
+	// Config and ordinary schemas have different name projections. Validate
+	// names when building the selected graph, not while compiling the codec.
+	fields := d.structFields(c.Typ, false)
 	// The record would carry none of the struct's state: it would travel as
 	// record {} and arrive as a zero value.
 	if len(fields) == 0 && c.Typ.NumField() > 0 {

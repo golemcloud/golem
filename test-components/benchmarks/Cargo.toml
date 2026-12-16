@@ -1,5 +1,5 @@
 [workspace]
-members = ["common-rust/common-lib", "benchmark-agent-rust"]
+members = ["common-rust/common-lib", "benchmark-agent-rust", "benchmark-recovery-rust"]
 
 [profile.release]
 strip = "symbols"

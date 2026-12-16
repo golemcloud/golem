@@ -42,13 +42,14 @@ import (
 // A reference is data: holding one grants nothing. Two references name the
 // same principal exactly when both strings are equal, byte for byte. It is
 // the named record principal-ref { issuer, subject } wherever it travels as a
-// parameter, a result or part of stored state.
+// parameter, a result or part of stored state. As JSON, for example in a
+// default snapshot, it is the object {"issuer": ..., "subject": ...}.
 //
 // Its text form, from [PrincipalRef.String] and [ParsePrincipalRef], is
 // ("<issuer>","<subject>"), and the parser refuses every other spelling.
 type PrincipalRef struct {
-	Issuer  string
-	Subject string
+	Issuer  string `json:"issuer"`
+	Subject string `json:"subject"`
 }
 
 // principalRefTypeID is the schema type id every SDK gives a [PrincipalRef].

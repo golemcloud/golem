@@ -22,6 +22,7 @@ pub mod agent_secret;
 pub mod application;
 pub mod audit_staging;
 pub mod card;
+pub mod card_store;
 pub mod component;
 pub mod deployment;
 pub mod domain_registration;

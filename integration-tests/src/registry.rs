@@ -18,7 +18,7 @@ use golem_client::api::{
 use golem_common::model::agent::{AgentConfigEntryDto, AgentTypeName};
 use golem_common::model::application::Application;
 use golem_common::model::base64::Base64;
-use golem_common::model::component::ComponentDto;
+use golem_common::model::component::{ComponentDto, ConfigBindingDto};
 use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation, DeploymentPlan};
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::{Environment, EnvironmentId, EnvironmentUpdate};
@@ -238,6 +238,15 @@ pub fn config_entry(path: &[&str], value: serde_json::Value) -> AgentConfigEntry
     AgentConfigEntryDto {
         path: path.iter().map(|segment| segment.to_string()).collect(),
         value: value.into(),
+    }
+}
+
+/// The provisioned config binding `value` at `path`.
+pub fn config_binding(path: &[&str], value: serde_json::Value) -> ConfigBindingDto {
+    ConfigBindingDto {
+        path: path.iter().map(|segment| segment.to_string()).collect(),
+        value: value.into(),
+        origins: None,
     }
 }
 

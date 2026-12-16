@@ -161,6 +161,117 @@ mod unix_process {
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             ))
         }
+
+        // Runs the CLI with `input` on stdin, or with nothing to read, and a stdout that takes
+        // nothing and waits: a full socket that nobody reads. Sends an interrupt after `wait`.
+        // Gives the exit status, or none when the CLI has not exited `limit` after the interrupt;
+        // it is then killed. Also gives what the CLI wrote to stderr.
+        pub(super) fn interrupt_with_unread_stdout(
+            &self,
+            args: &[&str],
+            input: Option<&str>,
+            wait: Duration,
+            limit: Duration,
+        ) -> anyhow::Result<(Option<i32>, String)> {
+            use std::io::{Read, Seek, Write};
+            use std::os::fd::OwnedFd;
+            use std::os::unix::net::UnixStream;
+
+            // The other end stays open and unread until the CLI has exited.
+            let (mut full, _unread) = UnixStream::pair()?;
+            full.set_nonblocking(true)?;
+            for size in [4096, 1] {
+                while full.write(&vec![0u8; size]).is_ok() {}
+            }
+            full.set_nonblocking(false)?;
+            let mut stderr = tempfile::tempfile()?;
+            let mut child = std::process::Command::new(&self.path)
+                .arg("--config-dir")
+                .arg(&self.config_dir)
+                .args(args)
+                .env_remove("GOLEM_BUILTIN_LOCAL_URL")
+                .envs(&self.env)
+                .current_dir(&self.working_dir)
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::from(OwnedFd::from(full)))
+                .stderr(stderr.try_clone()?)
+                .spawn()?;
+            if let Some(input) = input {
+                child
+                    .stdin
+                    .take()
+                    .expect("stdin is piped")
+                    .write_all(input.as_bytes())?;
+            }
+            std::thread::sleep(wait);
+            let sent = std::process::Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()?;
+            anyhow::ensure!(sent.success(), "the interrupt was not sent");
+            let deadline = std::time::Instant::now() + limit;
+            let code = loop {
+                if let Some(status) = child.try_wait()? {
+                    break Some(status.code().unwrap_or(-1));
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill()?;
+                    child.wait()?;
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let mut written = String::new();
+            stderr.rewind()?;
+            stderr.read_to_string(&mut written)?;
+            Ok((code, written))
+        }
+
+        // Runs the CLI in a terminal, as `cli_interactive` does, but with its stdout sent to the
+        // file at `stdout` when one is given. Gives the exit status once `session_fn` has seen the
+        // session end. A session that `session_fn` gives up on is killed.
+        pub(super) fn ssh_in_terminal(
+            &self,
+            args: &[&str],
+            stdout: Option<&std::path::Path>,
+            session_fn: impl FnOnce(&mut dyn InteractiveSession) -> anyhow::Result<()>,
+        ) -> anyhow::Result<i32> {
+            use expectrl::process::unix::{Signal, WaitStatus};
+
+            let mut command = match stdout {
+                Some(path) => {
+                    let mut command = std::process::Command::new("sh");
+                    command
+                        .args(["-c", r#"out=$1; shift; exec "$@" >"$out""#, "sh"])
+                        .arg(path)
+                        .arg(&self.path);
+                    command
+                }
+                None => std::process::Command::new(&self.path),
+            };
+            command
+                .arg("--config-dir")
+                .arg(&self.config_dir)
+                .args(args)
+                .env_remove("GOLEM_BUILTIN_LOCAL_URL")
+                .envs(&self.env)
+                .env("TERM", "xterm-256color")
+                .current_dir(&self.working_dir);
+            let session = expectrl::Session::spawn(command)?;
+            let mut session = expectrl::session::log(session, std::io::stdout())?;
+            if let Err(error) = session_fn(&mut session as &mut dyn InteractiveSession) {
+                let _ = session.get_process_mut().signal(Signal::SIGKILL);
+                let _ = session.get_process().wait();
+                return Err(error);
+            }
+            match session.get_process().wait()? {
+                WaitStatus::Exited(_, code) => Ok(code),
+                status => anyhow::bail!("golem ssh did not exit: {status:?}"),
+            }
+        }
     }
 }
 
@@ -1031,5 +1142,90 @@ mod interruption_tests {
         .await;
         stop.send(()).unwrap();
         server.await.unwrap();
+    }
+
+    /// A Ctrl+C during a command whose output waits for a screen or a pipe that does not read
+    /// ends `golem ssh` without one more Ctrl+C. With `-c` and with piped input, the first one
+    /// ends it. At a prompt the first one stops the wait for the command, which runs on, and the
+    /// second one ends the session.
+    #[test]
+    #[timeout("20 minutes")]
+    async fn ssh_ctrl_c_ends_a_command_whose_output_is_not_read() {
+        const COMMAND_MODE: &str = r#"BashOwner("unread-command-mode")"#;
+        const PIPED: &str = r#"BashOwner("unread-piped")"#;
+        const PROMPT: &str = r#"BashOwner("unread-prompt")"#;
+        // More output than waits for the screen, from a command that then runs on.
+        const SCRIPT: &str = "yes | head -c 1048576; sleep 300";
+        // The built-in bash tool's `run` cannot stop a command, so Ctrl+C only ends the wait for
+        // it. This limit is far from the time that takes, and from the five minutes that the
+        // command would run.
+        const LIMIT: Duration = Duration::from_secs(60);
+
+        let ctx = context().await;
+        for agent in [COMMAND_MODE, PIPED, PROMPT] {
+            let made = ctx.cli(["--yes", "agent", "invoke", agent, "name"]).await;
+            assert!(made.success_or_dump());
+            // A first command loads the agent, so the next one starts well before the interrupt.
+            let made = ssh(&ctx, &[agent, "-c", "true"], "").await;
+            assert_output(&made, 0, "", "");
+        }
+
+        for (args, input) in [
+            (vec!["ssh", COMMAND_MODE, "-c", SCRIPT], None),
+            (vec!["ssh", PIPED], Some(format!("{SCRIPT}\necho after\n"))),
+        ] {
+            let cli = BlockingCli::new(&ctx);
+            let (code, stderr) = tokio::task::spawn_blocking(move || {
+                cli.interrupt_with_unread_stdout(
+                    &args,
+                    input.as_deref(),
+                    Duration::from_secs(10),
+                    LIMIT,
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(code, Some(130), "{stderr}");
+        }
+
+        // At a prompt, the screen that does not read is the command's stdout: a pipe that nobody
+        // reads. The prompt still reaches the terminal.
+        let dir = tempfile::tempdir().unwrap();
+        let screen = dir.path().join("screen");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&screen)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Opened to read and to write, the pipe opens at once, and it stays open unread.
+        let _unread = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&screen)
+            .unwrap();
+        let cli = BlockingCli::new(&ctx);
+        let code = tokio::task::spawn_blocking(move || {
+            cli.ssh_in_terminal(&["ssh", PROMPT], Some(&screen), |session| {
+                session.set_expect_timeout(Some(Duration::from_secs(120)));
+                session.expect_str(MARKER)?;
+                enter(session, "true")?;
+                session.expect_str(MARKER)?;
+                enter(session, SCRIPT)?;
+                // The output fills the pipe, and the command runs on.
+                std::thread::sleep(Duration::from_secs(10));
+                // The first Ctrl+C stops the wait for the command; the second leaves the session,
+                // whose screen does not read.
+                session.send("\u{3}")?;
+                std::thread::sleep(Duration::from_secs(1));
+                session.send("\u{3}")?;
+                session.set_expect_timeout(Some(LIMIT));
+                session.expect_eof()
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(code, 130);
     }
 }

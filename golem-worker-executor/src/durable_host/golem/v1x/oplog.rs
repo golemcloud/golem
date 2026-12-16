@@ -23,7 +23,7 @@ use crate::durable_host::concurrent::ResolvedCall;
 use crate::model::public_oplog::OwnerStartAccess;
 use crate::model::public_oplog::PublicOplogEntryOps;
 use crate::model::public_oplog::{
-    enrichment_attributions, get_guest_oplog_chunk, guest_oplog_read_error, read_expected_requests,
+    enrichment_owners, get_guest_oplog_chunk, guest_oplog_read_error, read_expected_requests,
     search_guest_oplog, unread_expected_requests,
 };
 use crate::preview2::golem_api_1_x;
@@ -33,12 +33,14 @@ use crate::preview2::golem_api_1_x::oplog::HostSearchOplog;
 use crate::preview2::golem_api_1_x::oplog::OplogReadError;
 use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::worker::ResolvedAgentIdentity;
 use crate::worker::status::calculate_last_known_status_with_checkpoint;
 use crate::worker::status::decoding_revision_at;
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::base_model::caller::ClaimVisibility;
+use golem_common::model::AgentFingerprint;
 use golem_common::model::AgentId;
 use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
@@ -59,6 +61,7 @@ use golem_common::model::oplog::host_functions::GolemApiGetOplogNext;
 use golem_common::model::oplog::host_functions::GolemApiSearchOplogNext;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 use uuid::Uuid;
 use wasmtime::component::Resource;
 use wasmtime_wasi::IoView;
@@ -154,6 +157,31 @@ impl<Ctx: WorkerCtx> OwnerStartAccess for GuestOwnerStarts<'_, Ctx> {
     }
 }
 
+/// The access of the public form of the entries that a guest passes to `enrich-oplog-entries`.
+/// The grant check of the call covers the indexes of these entries. The public form fails as
+/// expired at an entry below the retained start, without a grant check and without a read, also
+/// at index 1, which the oplog lets a reader read alone. Any other entry that the public form
+/// reads needs `access`.
+struct EnrichedEntries<'a, A> {
+    passed: BTreeSet<OplogIndex>,
+    agent_id: &'a AgentId,
+    retention: OplogRetention,
+    access: &'a mut A,
+}
+
+impl<A: OwnerStartAccess> OwnerStartAccess for EnrichedEntries<'_, A> {
+    async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
+        self.retention
+            .check_agent_from(self.agent_id, index)
+            .map_err(|error| WorkerExecutorError::from(error).to_string())?;
+        if self.passed.contains(&index) {
+            Ok(())
+        } else {
+            self.access.check(index).await
+        }
+    }
+}
+
 /// Reads the expected requests of the replay divergences in a guest batch of `count` indexes
 /// from `start` that lie outside the batch, which the grant check of the batch does not cover.
 /// Like `enrich-oplog-entries`, it checks the grant for each of these indexes first, and returns
@@ -204,10 +232,12 @@ async fn guest_divergences_denied<Ctx: WorkerCtx>(
 }
 
 /// The indexes enrichment reads, including a failed update's divergence and the standalone
-/// Create pin used to describe processor installations.
+/// Create pin used to describe processor installations. A divergence below the start that
+/// `retention` gives is not read, so it is not named.
 fn enrichment_read_indexes(
     entries: &[(u64, golem_api_1_x::oplog::OplogEntry)],
     owner_kind: OwnerKind,
+    retention: OplogRetention,
 ) -> Vec<OplogIndex> {
     entries
         .iter()
@@ -216,7 +246,8 @@ fn enrichment_read_indexes(
                 golem_api_1_x::oplog::OplogEntry::FailedUpdate(params) => params
                     .divergence
                     .as_ref()
-                    .map(|divergence| divergence.oplog_index),
+                    .map(|divergence| divergence.oplog_index)
+                    .filter(|index| retention.retains(OplogIndex::from_u64(*index))),
                 _ => None,
             };
             let pin = (owner_kind == OwnerKind::StandaloneTool
@@ -234,15 +265,33 @@ fn enrichment_read_indexes(
         .collect()
 }
 
-/// Checks the grant for every oplog index that enriching `entries` reads. When the grant denies
-/// the read, rejects the handles in `entries` and returns the request to record with the denial,
-/// which holds only the entry indexes.
+/// The indexes of the recorded `Start` entries that enrichment reads for the expected request of
+/// a replay divergence: those that both `authorized`, the retention that the grant check of the
+/// call named the divergences with, and `current`, the retention when the call reads, keep. The
+/// retention record goes when the agent is deleted, so `current` can start before `authorized`;
+/// that does not add a divergence that the grant check did not cover.
+fn expected_request_window(
+    authorized: OplogRetention,
+    current: OplogRetention,
+) -> RangeInclusive<OplogIndex> {
+    authorized.start().max(current.start())..=OplogIndex::from_u64(u64::MAX)
+}
+
+/// Checks the grant for every oplog index that enriching `entries` reads. When the grant allows
+/// the read, returns the retention that named the divergence indexes that the grant check covers,
+/// and the incarnation of the agent that the grant check authorized.
+/// When the grant denies the read, rejects the handles in `entries` and returns the request to
+/// record with the denial, which holds only the entry indexes.
 async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     owned_agent_id: &OwnedAgentId,
     entries: &mut Option<Vec<(u64, golem_api_1_x::oplog::OplogEntry)>>,
     component_revision: u64,
-) -> Result<Option<(HostRequestGolemApiOplogEnrich, String)>, WorkerExecutorError> {
+) -> Result<
+    Result<(OplogRetention, AgentFingerprint), (HostRequestGolemApiOplogEnrich, String)>,
+    WorkerExecutorError,
+> {
+    let mut authorized = None;
     let denied = if owned_agent_id.environment_id != ctx.owned_agent_id.environment_id {
         true
     } else if let Some(identity) = ctx
@@ -251,16 +300,25 @@ async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
         .resolve_agent_identity(owned_agent_id)
         .await?
     {
+        let retention = ctx
+            .state
+            .oplog_service()
+            .retention(owned_agent_id, identity.agent_mode)
+            .await?;
         let read_indexes = enrichment_read_indexes(
             entries.as_ref().expect("raw oplog entries must be present"),
             identity.create_parameters().owner_kind,
+            retention,
         );
+        authorized = Some((retention, identity.fingerprint));
         oplog_entries_denied(ctx, owned_agent_id, &read_indexes).await?
     } else {
         true
     };
     let Some(denial) = agent_operation_denial(denied) else {
-        return Ok(None);
+        return Ok(Ok(authorized.expect(
+            "an allowed enrichment checked the grant with the retention",
+        )));
     };
     let entries = entries.take().expect("raw oplog entries must be present");
     let entry_indexes = entries
@@ -274,7 +332,7 @@ async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
         entries: entry_indexes,
         component_revision,
     };
-    Ok(Some((request, denial)))
+    Ok(Err((request, denial)))
 }
 
 type SerializedOplogEntries = Vec<(u64, Vec<u8>)>;
@@ -364,6 +422,8 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::BeginRemoteTransaction(_)
         | PublicOplogEntry::CancelPendingInvocation(_)
         | PublicOplogEntry::Cancelled(_)
+        | PublicOplogEntry::SimulatedCrash(_)
+        | PublicOplogEntry::ResumeRequested(_)
         | PublicOplogEntry::CardDerived(_)
         | PublicOplogEntry::CardEventQueued(_)
         | PublicOplogEntry::CardExpired(_)
@@ -403,7 +463,10 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::SetRetryPolicy(_)
         | PublicOplogEntry::Snapshot(_)
         | PublicOplogEntry::SnapshotConfirmed(_)
+        | PublicOplogEntry::PeriodicSnapshotRejections(_)
         | PublicOplogEntry::SpanClosed(_)
+        | PublicOplogEntry::RpcWaiterRegistered(_)
+        | PublicOplogEntry::RpcWaitersWoken(_)
         | PublicOplogEntry::Start(_)
         | PublicOplogEntry::StreamItems(_)
         | PublicOplogEntry::StreamRegistered(_)
@@ -415,6 +478,11 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
     }
     entry
 }
+
+/// The error of a guest batch whose agent does not exist, or is another incarnation than the one
+/// that the first batch of the read read. The guest gets it as `agent-not-found`. An enrichment
+/// whose agent is another incarnation after its reads fails with this text.
+const OPLOG_AGENT_NOT_FOUND: &str = "the agent of the oplog read was not found";
 
 /// The lookup of the component revision at the start of a guest read without a previous batch:
 /// the revision of the last revision switch before the start in the latest status of the agent,
@@ -435,7 +503,7 @@ async fn status_revision_lookup<Ctx: WorkerCtx>(
     let status = match continued {
         Some(_) => None,
         None => {
-            let missing = || format!("agent {owned_agent_id} does not exist");
+            let missing = || OPLOG_AGENT_NOT_FOUND.to_string();
             let cached = ctx
                 .state
                 .worker_service
@@ -464,26 +532,24 @@ async fn status_revision_lookup<Ctx: WorkerCtx>(
     })
 }
 
-/// The agent identity of a guest oplog read, and the lookup of the component revision at its
-/// start for a read without a previous batch (`continued` is `None`).
-async fn guest_read_start<Ctx: WorkerCtx>(
+/// The agent identity of a guest oplog read. A batch after the first names the incarnation that
+/// the first batch read (`fingerprint`), and fails as not found when the agent is another
+/// incarnation: the agent was deleted and created again under the same ID.
+async fn guest_read_identity<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     owned_agent_id: &OwnedAgentId,
-    continued: Option<ComponentRevision>,
-) -> Result<
-    (
-        ResolvedAgentIdentity,
-        impl FnOnce(OplogIndex) -> std::future::Ready<Result<ComponentRevision, String>> + use<Ctx>,
-    ),
-    String,
-> {
+    fingerprint: Option<AgentFingerprint>,
+) -> Result<ResolvedAgentIdentity, String> {
     let identity = ctx
         .state
         .worker_service
         .resolve_agent_identity(owned_agent_id)
         .await
         .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("agent {owned_agent_id} does not exist"))?;
+        .ok_or_else(|| OPLOG_AGENT_NOT_FOUND.to_string())?;
+    if fingerprint.is_some_and(|fingerprint| fingerprint != identity.fingerprint) {
+        return Err(OPLOG_AGENT_NOT_FOUND.to_string());
+    }
     if identity.create_parameters().owner_kind == OwnerKind::StandaloneTool
         && oplog_entries_denied(ctx, owned_agent_id, &[OplogIndex::INITIAL])
             .await
@@ -491,19 +557,90 @@ async fn guest_read_start<Ctx: WorkerCtx>(
     {
         return Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
     }
-    let revision_at = status_revision_lookup(ctx, &identity, owned_agent_id, continued).await?;
-    Ok((identity, revision_at))
+    Ok(identity)
+}
+
+/// The result of a live guest batch that read the oplog of the incarnation `fingerprint`
+/// (`None` when the batch failed before it resolved and authorized the agent, so it read no
+/// oplog of an incarnation, also not for the status of the agent), after the grant check of the
+/// replay divergences outside the batch. The batch fails with `agent-not-found` when the agent is
+/// no longer that incarnation after these reads, also when a read failed: the storage of an oplog
+/// does not name the incarnation, so a batch that the deletion of the agent, and its creation
+/// again under the same ID, overtook can read entries of the new incarnation, or fail on the
+/// deleted oplog. When the agent is still that incarnation, the batch keeps its own result and
+/// error. Only a live batch reads the oplog, so replay does not run this check: it restores the
+/// recorded response.
+async fn checked_guest_batch<Ctx: WorkerCtx, T>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    owned_agent_id: &OwnedAgentId,
+    start: OplogIndex,
+    page_size: usize,
+    mut result: Result<T, String>,
+    entries: impl FnOnce(&mut T) -> &mut Vec<PublicOplogEntryWithIndex>,
+    fingerprint: Option<AgentFingerprint>,
+) -> Result<Result<T, String>, WorkerExecutorError> {
+    let divergences_denied = match &mut result {
+        Ok(batch) => {
+            guest_divergences_denied(ctx, owned_agent_id, entries(batch), start, page_size).await
+        }
+        Err(_) => Ok(false),
+    };
+    if let Some(fingerprint) = fingerprint
+        && let Some(error) = overtaken_read_error(ctx, owned_agent_id, fingerprint).await
+    {
+        return Ok(Err(error));
+    }
+    if divergences_denied? {
+        result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
+    }
+    Ok(result)
+}
+
+/// The error of a live read of the oplog of the incarnation `fingerprint` of the agent when the
+/// agent is no longer that incarnation after the read: `OPLOG_AGENT_NOT_FOUND`, or the error of
+/// the lookup. `None` when the agent is still that incarnation.
+async fn overtaken_read_error<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> Option<String> {
+    match ctx
+        .state
+        .worker_service
+        .resolve_agent_identity(owned_agent_id)
+        .await
+    {
+        Ok(Some(identity)) if identity.fingerprint == fingerprint => None,
+        Ok(_) => Some(OPLOG_AGENT_NOT_FOUND.to_string()),
+        Err(error) => Some(error.to_string()),
+    }
 }
 
 async fn get_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &GetOplogEntry,
-) -> Result<Result<crate::model::public_oplog::PublicOplogChunk, String>, WorkerExecutorError> {
-    let (identity, revision_at) =
-        match guest_read_start(ctx, &entry.owned_agent_id, entry.continued()).await {
-            Ok(start) => start,
-            Err(error) => return Ok(Err(error)),
-        };
+) -> Result<
+    (
+        Result<crate::model::public_oplog::PublicOplogChunk, String>,
+        Option<AgentFingerprint>,
+    ),
+    WorkerExecutorError,
+> {
+    let identity = match guest_read_identity(ctx, &entry.owned_agent_id, entry.fingerprint).await {
+        Ok(identity) => identity,
+        Err(error) => return Ok((Err(error), None)),
+    };
+    let revision_at = match status_revision_lookup(
+        ctx,
+        &identity,
+        &entry.owned_agent_id,
+        entry.continued(),
+    )
+    .await
+    {
+        Ok(revision_at) => revision_at,
+        Err(error) => return Ok((Err(error), Some(identity.fingerprint))),
+    };
     let component_service = ctx.state.component_service.clone();
     let oplog_service = ctx.state.oplog_service();
     let mut access = GuestOwnerStarts::new(ctx, &entry.owned_agent_id);
@@ -523,19 +660,36 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
         &mut access,
     )
     .await;
-    access.finish(result)
+    access
+        .finish(result)
+        .map(|result| (result, Some(identity.fingerprint)))
 }
 
 async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &SearchOplogEntry,
-) -> Result<Result<crate::model::public_oplog::PublicOplogSearchResult, String>, WorkerExecutorError>
-{
-    let (identity, revision_at) =
-        match guest_read_start(ctx, &entry.owned_agent_id, entry.continued()).await {
-            Ok(start) => start,
-            Err(error) => return Ok(Err(error)),
-        };
+) -> Result<
+    (
+        Result<crate::model::public_oplog::PublicOplogSearchResult, String>,
+        Option<AgentFingerprint>,
+    ),
+    WorkerExecutorError,
+> {
+    let identity = match guest_read_identity(ctx, &entry.owned_agent_id, entry.fingerprint).await {
+        Ok(identity) => identity,
+        Err(error) => return Ok((Err(error), None)),
+    };
+    let revision_at = match status_revision_lookup(
+        ctx,
+        &identity,
+        &entry.owned_agent_id,
+        entry.continued(),
+    )
+    .await
+    {
+        Ok(revision_at) => revision_at,
+        Err(error) => return Ok((Err(error), Some(identity.fingerprint))),
+    };
     let component_service = ctx.state.component_service.clone();
     let oplog_service = ctx.state.oplog_service();
     let scan_budget = ctx.state.config.limits.scan_budget;
@@ -559,7 +713,9 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         &mut access,
     )
     .await;
-    access.finish(result)
+    access
+        .finish(result)
+        .map(|result| (result, Some(identity.fingerprint)))
 }
 
 impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
@@ -600,7 +756,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
         )
         .await?;
         let response = 'response: {
-            let (handle, entry) = match begun.resolve(self).await? {
+            let (mut handle, entry) = match begun.resolve(self).await? {
                 ResolvedCall::Live(begun) => {
                     let entry = self.as_wasi_view().table().get(&self_)?.clone();
                     let denied = oplog_read_denied(
@@ -636,19 +792,20 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                 }
             };
 
-            let mut result = get_oplog_chunk(self, &entry).await?;
-            if let Ok(chunk) = &mut result
-                && guest_divergences_denied(
-                    self,
-                    &entry.owned_agent_id,
-                    &mut chunk.entries,
-                    entry.next_oplog_index,
-                    entry.page_size,
-                )
-                .await?
-            {
-                result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
-            }
+            let (result, read_fingerprint) = get_oplog_chunk(self, &entry)
+                .await
+                .map_err(|error| handle.trap(error))?;
+            let result = checked_guest_batch(
+                self,
+                &entry.owned_agent_id,
+                entry.next_oplog_index,
+                entry.page_size,
+                result,
+                |batch| &mut batch.entries,
+                read_fingerprint,
+            )
+            .await
+            .map_err(|error| handle.trap(error))?;
             let response = match result {
                 Ok(chunk) if chunk.next_oplog_index != entry.next_oplog_index => {
                     let entries = chunk
@@ -666,6 +823,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                         next_oplog_index: chunk.next_oplog_index,
                         current_component_revision: chunk.current_component_revision,
                         last_oplog_index: None,
+                        fingerprint: read_fingerprint,
                     }
                 }
                 Ok(chunk) => HostResponseGolemApiOplogChunk {
@@ -673,12 +831,14 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                     next_oplog_index: chunk.next_oplog_index,
                     current_component_revision: chunk.current_component_revision,
                     last_oplog_index: None,
+                    fingerprint: read_fingerprint,
                 },
                 Err(error) => HostResponseGolemApiOplogChunk {
                     result: Err(error),
                     next_oplog_index: entry.next_oplog_index,
                     current_component_revision: entry.current_component_revision,
                     last_oplog_index: None,
+                    fingerprint: entry.fingerprint,
                 },
             };
             handle.complete(self, response).await?
@@ -705,6 +865,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
             Err(error) if error == AGENT_OPERATION_PERMISSION_DENIED => {
                 Ok(Err(OplogReadError::PermissionDenied))
             }
+            Err(error) if error == OPLOG_AGENT_NOT_FOUND => Ok(Err(OplogReadError::AgentNotFound)),
             Err(error) => Ok(Err(OplogReadError::InternalError(error))),
         }
     }
@@ -723,6 +884,9 @@ pub struct GetOplogEntry {
     pub current_component_revision: ComponentRevision,
     pub page_size: usize,
     pub initialized: bool,
+    /// The incarnation of the agent that the first batch read. A later batch of another
+    /// incarnation fails as not found.
+    pub fingerprint: Option<AgentFingerprint>,
 }
 
 impl GetOplogEntry {
@@ -738,6 +902,7 @@ impl GetOplogEntry {
             current_component_revision: initial_component_revision,
             page_size,
             initialized: false,
+            fingerprint: None,
         }
     }
 
@@ -751,6 +916,7 @@ impl GetOplogEntry {
         }
         self.next_oplog_index = response.next_oplog_index;
         self.current_component_revision = response.current_component_revision;
+        self.fingerprint = response.fingerprint;
         self.initialized = true;
     }
 
@@ -806,7 +972,7 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
         )
         .await?;
         let response = 'response: {
-            let (handle, entry) = match begun.resolve(self).await? {
+            let (mut handle, entry) = match begun.resolve(self).await? {
                 ResolvedCall::Live(begun) => {
                     let entry = self.as_wasi_view().table().get(&self_)?.clone();
                     let denied = oplog_read_denied(
@@ -842,19 +1008,20 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                 }
             };
 
-            let mut result = get_search_oplog_chunk(self, &entry).await?;
-            if let Ok(chunk) = &mut result
-                && guest_divergences_denied(
-                    self,
-                    &entry.owned_agent_id,
-                    &mut chunk.entries,
-                    entry.next_oplog_index,
-                    entry.page_size,
-                )
-                .await?
-            {
-                result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
-            }
+            let (result, read_fingerprint) = get_search_oplog_chunk(self, &entry)
+                .await
+                .map_err(|error| handle.trap(error))?;
+            let result = checked_guest_batch(
+                self,
+                &entry.owned_agent_id,
+                entry.next_oplog_index,
+                entry.page_size,
+                result,
+                |batch| &mut batch.entries,
+                read_fingerprint,
+            )
+            .await
+            .map_err(|error| handle.trap(error))?;
             let response = match result {
                 Ok(chunk) if chunk.next_oplog_index != entry.next_oplog_index => {
                     let entries = chunk
@@ -872,6 +1039,7 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                         next_oplog_index: chunk.next_oplog_index,
                         current_component_revision: chunk.current_component_revision,
                         last_oplog_index: Some(chunk.last_index),
+                        fingerprint: read_fingerprint,
                     }
                 }
                 Ok(chunk) => HostResponseGolemApiOplogChunk {
@@ -879,12 +1047,14 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                     next_oplog_index: chunk.next_oplog_index,
                     current_component_revision: chunk.current_component_revision,
                     last_oplog_index: Some(chunk.last_index),
+                    fingerprint: read_fingerprint,
                 },
                 Err(error) => HostResponseGolemApiOplogChunk {
                     result: Err(error),
                     next_oplog_index: entry.next_oplog_index,
                     current_component_revision: entry.current_component_revision,
                     last_oplog_index: entry.last_oplog_index,
+                    fingerprint: entry.fingerprint,
                 },
             };
             handle.complete(self, response).await?
@@ -918,6 +1088,7 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
             Err(error) if error == AGENT_OPERATION_PERMISSION_DENIED => {
                 Ok(Err(OplogReadError::PermissionDenied))
             }
+            Err(error) if error == OPLOG_AGENT_NOT_FOUND => Ok(Err(OplogReadError::AgentNotFound)),
             Err(error) => Ok(Err(OplogReadError::InternalError(error))),
         }
     }
@@ -941,6 +1112,9 @@ pub struct SearchOplogEntry {
     pub page_size: usize,
     pub query: String,
     pub initialized: bool,
+    /// The incarnation of the agent that the first batch read. A later batch of another
+    /// incarnation fails as not found.
+    pub fingerprint: Option<AgentFingerprint>,
 }
 
 impl SearchOplogEntry {
@@ -959,6 +1133,7 @@ impl SearchOplogEntry {
             page_size,
             query,
             initialized: false,
+            fingerprint: None,
         }
     }
 
@@ -974,6 +1149,7 @@ impl SearchOplogEntry {
         self.next_oplog_index = response.next_oplog_index;
         self.current_component_revision = response.current_component_revision;
         self.last_oplog_index = response.last_oplog_index;
+        self.fingerprint = response.fingerprint;
         self.initialized = true;
     }
 
@@ -1002,7 +1178,10 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
 
         let response = 'response: {
             let mut raw_entries = Some(entries);
-            let (handle, owned_agent_id, prepared_entries) = match begun.resolve(self).await? {
+            let (mut handle, owned_agent_id, prepared_entries, authorized) = match begun
+                .resolve(self)
+                .await?
+            {
                 ResolvedCall::Live(begun) => {
                     let environment_id =
                         golem_common::model::environment::EnvironmentId::from(Uuid::from_u64_pair(
@@ -1011,7 +1190,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         ));
                     let agent_id: AgentId = agent_id.into();
                     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
-                    if let Some((request, denial)) = oplog_enrichment_denial(
+                    let authorized = match oplog_enrichment_denial(
                         self,
                         &owned_agent_id,
                         &mut raw_entries,
@@ -1019,8 +1198,11 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     )
                     .await?
                     {
-                        break 'response begun.start_live_denied(self, request, denial).await?;
-                    }
+                        Ok(authorized) => authorized,
+                        Err((request, denial)) => {
+                            break 'response begun.start_live_denied(self, request, denial).await?;
+                        }
+                    };
                     let (request_entries, prepared_entries) = prepare_oplog_enrichment_entries(
                         self,
                         raw_entries
@@ -1037,6 +1219,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         begun.start_live(self, request).await?,
                         owned_agent_id,
                         prepared_entries,
+                        authorized,
                     )
                 }
                 ResolvedCall::Replay(mut handle) => {
@@ -1065,26 +1248,31 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     // The recorded `Start` authorized the read set of the recorded request. The
                     // repair reads the entries of the current arguments, which an updated guest
                     // can change, so it authorizes their read set again.
-                    if let Some((request, denial)) = oplog_enrichment_denial(
+                    let authorized = match oplog_enrichment_denial(
                         self,
                         &owned_agent_id,
                         &mut raw_entries,
                         component_revision,
                     )
-                    .await?
+                    .await
+                    .map_err(|error| handle.trap(error))?
                     {
-                        let response = GolemApiEnrichOplogEntries::denied(&request, &denial);
-                        break 'response handle.complete(self, response).await?;
-                    }
+                        Ok(authorized) => authorized,
+                        Err((request, denial)) => {
+                            let response = GolemApiEnrichOplogEntries::denied(&request, &denial);
+                            break 'response handle.complete(self, response).await?;
+                        }
+                    };
                     let (_, prepared_entries) = prepare_oplog_enrichment_entries(
                         self,
                         raw_entries
                             .take()
                             .expect("raw oplog entries must be present"),
                     );
-                    (handle, owned_agent_id, prepared_entries)
+                    (handle, owned_agent_id, prepared_entries, authorized)
                 }
             };
+            let (authorized, fingerprint) = authorized;
 
             let entries = match prepared_entries {
                 Ok(entries) => entries,
@@ -1107,11 +1295,11 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                 .and_then(|identity| {
                     identity.ok_or_else(|| format!("agent {owned_agent_id} does not exist"))
                 });
-            let attributions = match &identity {
+            let owners = match &identity {
                 Ok(identity) => {
                     let oplog_service = self.state.oplog_service();
                     let mut access = GuestOwnerStarts::new(self, &owned_agent_id);
-                    let attributions = enrichment_attributions(
+                    let owners = enrichment_owners(
                         oplog_service,
                         &owned_agent_id,
                         identity.agent_mode,
@@ -1120,17 +1308,32 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     )
                     .await
                     .map_err(guest_oplog_read_error);
-                    access.finish(attributions)?
+                    access.finish(owners).map_err(|error| handle.trap(error))?
                 }
                 Err(error) => Err(error.clone()),
             };
+            let component_service = self.state.component_service.clone();
+            let oplog_service = self.state.oplog_service();
+            let mut access = GuestOwnerStarts::new(self, &owned_agent_id);
             let result = async {
                 let identity = identity?;
-                let attributions = attributions?;
-                let component_service = self.state.component_service.clone();
-                let oplog_service = self.state.oplog_service();
+                let owners = owners?;
                 let mut current_revision = ComponentRevision::try_from(component_revision)?;
                 let agent_mode = identity.agent_mode;
+                let retention = oplog_service
+                    .retention(&owned_agent_id, agent_mode)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let expected_request_window = expected_request_window(authorized, retention);
+                let mut access = EnrichedEntries {
+                    passed: entries
+                        .iter()
+                        .map(|(index, _)| OplogIndex::from_u64(*index))
+                        .collect(),
+                    agent_id: &owned_agent_id.agent_id,
+                    retention,
+                    access: &mut access,
+                };
                 let agent_type = &identity.create_parameters().agent_type_name;
                 let pinned_plugins =
                     identity
@@ -1145,7 +1348,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         });
 
                 let mut result = Vec::with_capacity(entries.len());
-                for ((index, entry), attribution) in entries.into_iter().zip(attributions) {
+                for ((index, entry), owner) in entries.into_iter().zip(owners) {
                     if let Some(revision) = match &entry {
                         OplogEnrichmentEntry::CreateProjection { parameters, .. } => {
                             Some(parameters.component_revision)
@@ -1168,19 +1371,30 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         current_revision,
                         GUEST_CLAIM_VISIBILITY,
                         pinned_plugins.as_deref(),
-                        None,
+                        Some(&expected_request_window),
+                        &mut access,
                     )
                     .await
                     .map_err(|error| error.to_string())?;
+                    let entry = without_installation_parameters(owner.complete(entry));
                     result.push(PublicOplogEntryWithIndex {
                         oplog_index,
-                        attribution,
-                        entry: without_installation_parameters(entry),
+                        attribution: owner.attribution,
+                        entry,
                     });
                 }
                 serde_json::to_vec(&result).map_err(|error| error.to_string())
             }
             .await;
+            let result = access.finish(result).map_err(|error| handle.trap(error))?;
+            // The storage of an oplog does not name the incarnation. When the agent was deleted,
+            // or deleted and created again under the same ID, after the grant check, the reads can
+            // find entries of another incarnation, such as a writer that a line would name, so
+            // the enrichment fails as not found.
+            let result = match overtaken_read_error(self, &owned_agent_id, fingerprint).await {
+                Some(error) => Err(error),
+                None => result,
+            };
 
             handle
                 .complete(self, HostResponseGolemApiOplogEntries { result })
@@ -1274,10 +1488,18 @@ mod tests {
             PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                 timestamp,
                 plugin: q.clone(),
+                requester: golem_common::base_model::caller::PublicCaller::new(
+                    &golem_common::model::caller::Caller::anonymous(),
+                    ClaimVisibility::Hidden,
+                ),
             }),
             PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
                 timestamp,
                 plugin: q.clone(),
+                requester: golem_common::base_model::caller::PublicCaller::new(
+                    &golem_common::model::caller::Caller::anonymous(),
+                    ClaimVisibility::Hidden,
+                ),
             }),
             PublicOplogEntry::OplogProcessorCheckpoint(OplogProcessorCheckpointParams {
                 timestamp,
@@ -1352,14 +1574,48 @@ mod tests {
     mod retention;
 
     /// The enrichment of a failed update reads the recorded `Start` at the index of its
-    /// divergence, which the guest supplies, so the oplog grant must cover that index too.
+    /// divergence, which the guest supplies, so the oplog grant must cover that index too. A
+    /// divergence below the retained start is expired: the enrichment does not read its `Start`,
+    /// so the grant need not cover it.
     #[test]
     fn enrichment_authorizes_the_divergence_index_of_a_failed_update() {
         let indexes = enrichment_read_indexes(
             &[(9, failed_update(Some(1))), (10, failed_update(None))],
             OwnerKind::ComponentAgent,
+            OplogRetention::FULL,
         );
         assert_eq!(indexes, [9, 1, 10].map(OplogIndex::from_u64).to_vec());
+
+        let indexes = enrichment_read_indexes(
+            &[(9, failed_update(Some(2))), (10, failed_update(Some(3)))],
+            OwnerKind::ComponentAgent,
+            OplogRetention::at_boundary(OplogIndex::from_u64(3), ComponentRevision::INITIAL),
+        );
+        assert_eq!(indexes, [9, 10, 3].map(OplogIndex::from_u64).to_vec());
+    }
+
+    /// Enrichment reads the expected request of a divergence only when the retention that the
+    /// grant check named the divergences with keeps it, also when the retention at the read
+    /// starts before it, as after the agent was deleted and created again. It also reads none
+    /// that the oplog no longer keeps at the read.
+    #[test]
+    fn enrichment_reads_no_expected_request_that_its_grant_check_omitted() {
+        let at = |index| {
+            OplogRetention::at_boundary(OplogIndex::from_u64(index), ComponentRevision::INITIAL)
+        };
+        for (authorized, current, start) in [
+            (at(5), at(2), 5),
+            (at(5), OplogRetention::FULL, 5),
+            (at(2), at(5), 5),
+            (OplogRetention::FULL, at(3), 3),
+            (OplogRetention::FULL, OplogRetention::FULL, 1),
+        ] {
+            assert_eq!(
+                expected_request_window(authorized, current),
+                OplogIndex::from_u64(start)..=OplogIndex::from_u64(u64::MAX),
+                "authorized {authorized:?}, current {current:?}"
+            );
+        }
     }
 
     #[test]
@@ -1380,11 +1636,13 @@ mod tests {
         for owner_kind in [
             OwnerKind::StandaloneTool,
             OwnerKind::ComponentAgent,
-            OwnerKind::EphemeralExternalTool,
             OwnerKind::OplogProcessor,
         ] {
-            let indexes =
-                enrichment_read_indexes(&[(5, checkpoint.clone().try_into().unwrap())], owner_kind);
+            let indexes = enrichment_read_indexes(
+                &[(5, checkpoint.clone().try_into().unwrap())],
+                owner_kind,
+                OplogRetention::FULL,
+            );
             for grant_start in [1, 5] {
                 let owner = AgentOwnerPattern::AnyAgents;
                 let grant = GrantSurface {
@@ -1412,7 +1670,11 @@ mod tests {
                 );
             }
             assert_eq!(
-                enrichment_read_indexes(&[(5, failed_update(None))], owner_kind),
+                enrichment_read_indexes(
+                    &[(5, failed_update(None))],
+                    owner_kind,
+                    OplogRetention::FULL
+                ),
                 vec![OplogIndex::from_u64(5)],
                 "entries that do not render pins need no Create authority"
             );
@@ -1449,23 +1711,30 @@ mod tests {
                 (
                     get.next_oplog_index,
                     get.current_component_revision,
+                    get.fingerprint,
                     get.initialized,
                 ),
                 (
                     search.next_oplog_index,
                     search.current_component_revision,
                     search.last_oplog_index,
+                    search.fingerprint,
                     search.initialized,
                 ),
             )
         };
         let fail = |get: &mut GetOplogEntry, search: &mut SearchOplogEntry| {
-            for error in [AGENT_OPERATION_PERMISSION_DENIED, "agent does not exist"] {
+            for error in [
+                AGENT_OPERATION_PERMISSION_DENIED,
+                OPLOG_AGENT_NOT_FOUND,
+                "agent does not exist",
+            ] {
                 let failed = HostResponseGolemApiOplogChunk {
                     result: Err(error.to_string()),
                     next_oplog_index: OplogIndex::from_u64(401),
                     current_component_revision: ComponentRevision::new(9).unwrap(),
                     last_oplog_index: Some(OplogIndex::from_u64(400)),
+                    fingerprint: Some(AgentFingerprint(uuid::Uuid::from_u128(9))),
                 };
                 get.apply(&failed);
                 search.apply(&failed);
@@ -1481,15 +1750,22 @@ mod tests {
             next_oplog_index: OplogIndex::from_u64(301),
             current_component_revision: ComponentRevision::new(2).unwrap(),
             last_oplog_index: Some(OplogIndex::from_u64(300)),
+            fingerprint: Some(AgentFingerprint(uuid::Uuid::from_u128(2))),
         };
         get.apply(&read);
         search.apply(&read);
         let after_read = (
-            (read.next_oplog_index, read.current_component_revision, true),
+            (
+                read.next_oplog_index,
+                read.current_component_revision,
+                read.fingerprint,
+                true,
+            ),
             (
                 read.next_oplog_index,
                 read.current_component_revision,
                 read.last_oplog_index,
+                read.fingerprint,
                 true,
             ),
         );

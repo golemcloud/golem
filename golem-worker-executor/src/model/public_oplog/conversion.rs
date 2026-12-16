@@ -17,6 +17,7 @@ use crate::services::oplog::{
     OplogPayloadDownloadError, OplogReadError, OplogReadSource, UnreadableOplog,
 };
 use golem_common::model::durable_stream::StreamSessionRecord;
+use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
 use golem_common::model::oplog::payload::types::{
     PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
     RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
@@ -118,7 +119,8 @@ impl From<PublicEntryError> for WorkerExecutorError {
 
 /// The value of the remote result that `reference` names, for the terminal at `terminal`. A read
 /// of the referenced entry or of its payload keeps its class. Any other failure is corrupt history
-/// at the terminal; its text shows no stored value.
+/// at the terminal; its text shows no stored value. The referenced entry is read only after
+/// `access` allows it.
 async fn public_remote_result(
     reference: &RemoteResultReference,
     terminal: OplogIndex,
@@ -126,6 +128,7 @@ async fn public_remote_result(
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    access: &mut impl OwnerStartAccess,
 ) -> Result<SchemaValue, PublicEntryError> {
     let corrupt = |detail: String| {
         PublicEntryError::Unreadable(UnreadableOplog::new(
@@ -142,6 +145,7 @@ async fn public_remote_result(
             "reference {index} does not precede its terminal"
         )));
     }
+    access.check(index).await?;
     let entry = oplog_service
         .read_exact(owned_agent_id, agent_mode, index, 1)
         .await?
@@ -194,6 +198,11 @@ async fn public_remote_result(
     Ok(crate::durable_host::durable_session::strip_streams(value))
 }
 
+/// The public value of `response`, the response of the call at `start` that the terminal at
+/// `terminal` records. An RPC response that refers to its remote result reads the `Start` of the
+/// call after `access` allows it. The attribution of the terminal also checks this `Start`, but
+/// with a retention that it reads itself, which can keep fewer entries than the retention of
+/// `access` when the agent was deleted and created again in between.
 async fn public_host_response(
     mut response: HostResponse,
     terminal: OplogIndex,
@@ -201,10 +210,12 @@ async fn public_host_response(
     oplog_service: &Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    access: &mut impl OwnerStartAccess,
 ) -> Result<TypedSchemaValue, PublicEntryError> {
     match &mut response {
         HostResponse::GolemRpcInvokeAndAwait(response) => {
             if let RecordedRpcResult::Remote(reference) = &response.result {
+                access.check(start).await?;
                 let entry = oplog_service
                     .read_exact(owned_agent_id, agent_mode, start, 1)
                     .await?
@@ -224,6 +235,7 @@ async fn public_host_response(
                     oplog_service,
                     owned_agent_id,
                     agent_mode,
+                    access,
                 )
                 .await?));
             }
@@ -246,6 +258,7 @@ async fn public_host_response(
                         oplog_service,
                         owned_agent_id,
                         agent_mode,
+                        access,
                     )
                     .await?,
                 );
@@ -272,7 +285,7 @@ async fn public_host_response(
 
 #[async_trait]
 impl PublicOplogEntryOps for PublicOplogEntry {
-    async fn from_enrichment_entry(
+    async fn from_enrichment_entry<A: OwnerStartAccess>(
         oplog_index: OplogIndex,
         value: golem_common::model::oplog::OplogEnrichmentEntry,
         oplog_service: Arc<dyn OplogService>,
@@ -286,6 +299,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
         claims: ClaimVisibility,
         pinned_plugins: Option<&[InstalledPlugin]>,
         expected_request_window: Option<&RangeInclusive<OplogIndex>>,
+        access: &mut A,
     ) -> Result<Self, PublicEntryError> {
         let standalone = owner_kind == OwnerKind::StandaloneTool;
         let value = match value {
@@ -440,6 +454,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             &oplog_service,
                             owned_agent_id,
                             agent_mode,
+                            access,
                         )
                         .await?,
                     )
@@ -477,6 +492,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             &oplog_service,
                             owned_agent_id,
                             agent_mode,
+                            access,
                         )
                         .await?,
                     )
@@ -561,6 +577,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::AgentInvocationStarted(
                     AgentInvocationStartedParams {
                         timestamp,
+                        invocation_id: idempotency_key,
                         invocation: public_invocation,
                         wallet_pin: golem_common::model::card::PublicInvocationWalletPin {
                             wallet_token: wallet_pin.wallet_token,
@@ -601,7 +618,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 method_name,
                 consumed_fuel,
                 component_revision: entry_component_revision,
-                awaits_settlement: _,
+                awaits_settlement,
             } => {
                 let invocation_result: AgentInvocationResult = match result {
                     golem_common::model::oplog::FinishedResult::Payload(payload) => oplog_service
@@ -611,6 +628,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
                         })?,
                     golem_common::model::oplog::FinishedResult::Returned(reference) => {
+                        // The resolution refuses a reference that does not precede the terminal
+                        // as corrupt history, without a read.
+                        if reference < oplog_index {
+                            access.check(reference).await?;
+                        }
                         crate::services::oplog::resolve_finished_result(
                             &(oplog_service.as_ref(), owned_agent_id, agent_mode),
                             oplog_index,
@@ -649,6 +671,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         method_name,
                         consumed_fuel,
                         component_revision: entry_component_revision,
+                        awaits_settlement,
                     },
                 ))
             }
@@ -657,6 +680,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 invocation_id,
                 error,
                 start_index,
+                awaits_settlement,
                 ..
             } => Ok(PublicOplogEntry::AgentInvocationFailed(
                 AgentInvocationFailedParams {
@@ -664,6 +688,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     invocation_id,
                     error: error.to_string(""),
                     start_index,
+                    awaits_settlement,
                 },
             )),
             OplogEntry::AgentInvocationSettled {
@@ -703,11 +728,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::RecoverySucceeded { timestamp } => Ok(PublicOplogEntry::RecoverySucceeded(
                 RecoverySucceededParams { timestamp },
             )),
-            OplogEntry::Interrupted { timestamp } => {
-                Ok(PublicOplogEntry::Interrupted(InterruptedParams {
-                    timestamp,
-                }))
-            }
+            OplogEntry::Interrupted {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::Interrupted(InterruptedParams {
+                timestamp,
+                requester: requester.map(|requester| PublicCaller::new(&requester, claims)),
+            })),
             OplogEntry::Exited { timestamp } => {
                 Ok(PublicOplogEntry::Exited(ExitedParams { timestamp }))
             }
@@ -927,6 +954,8 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 ..
             } => Ok(PublicOplogEntry::Log(LogParams {
                 timestamp,
+                // The owner of the entry gives the invocation: see `PublicEntryOwner`.
+                invocation_id: None,
                 level,
                 context,
                 message,
@@ -935,12 +964,17 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::Restart { timestamp } => {
                 Ok(PublicOplogEntry::Restart(RestartParams { timestamp }))
             }
-            OplogEntry::Resumed { timestamp } => {
-                Ok(PublicOplogEntry::Resumed(ResumedParams { timestamp }))
-            }
+            OplogEntry::Resumed {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::Resumed(ResumedParams {
+                timestamp,
+                requester: requester.map(|requester| PublicCaller::new(&requester, claims)),
+            })),
             OplogEntry::ActivatePlugin {
                 timestamp,
                 installation_id,
+                requester,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -962,11 +996,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                     timestamp,
                     plugin: desc,
+                    requester: PublicCaller::new(&requester, claims),
                 }))
             }
             OplogEntry::DeactivatePlugin {
                 timestamp,
                 installation_id,
+                requester,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -988,24 +1024,43 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
                     timestamp,
                     plugin: desc,
+                    requester: PublicCaller::new(&requester, claims),
                 }))
             }
             OplogEntry::Revert {
                 timestamp,
                 dropped_region,
                 restored_revision,
+                requester,
             } => Ok(PublicOplogEntry::Revert(RevertParams {
                 timestamp,
                 dropped_region,
                 restored_revision,
+                requester: PublicCaller::new(&requester, claims),
+            })),
+            OplogEntry::SimulatedCrash {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+                timestamp,
+                requester: PublicCaller::new(&requester, claims),
+            })),
+            OplogEntry::ResumeRequested {
+                timestamp,
+                requester,
+            } => Ok(PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+                timestamp,
+                requester: PublicCaller::new(&requester, claims),
             })),
             OplogEntry::CancelPendingInvocation {
                 timestamp,
                 invocation_id,
+                requester,
             } => Ok(PublicOplogEntry::CancelPendingInvocation(
                 CancelPendingInvocationParams {
                     timestamp,
                     invocation_id,
+                    requester: requester.map(|requester| PublicCaller::new(&requester, claims)),
                 },
             )),
             OplogEntry::BeginRemoteTransaction {
@@ -1089,6 +1144,33 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     timestamp,
                     filesystem_snapshot: filesystem_snapshot.into(),
                 },
+            )),
+            OplogEntry::RpcWaiterRegistered {
+                timestamp,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            } => Ok(PublicOplogEntry::RpcWaiterRegistered(
+                RpcWaiterRegisteredParams {
+                    timestamp,
+                    invocation_id,
+                    waiter_agent_id,
+                    waiter_environment_id,
+                    waiter_fingerprint,
+                },
+            )),
+            OplogEntry::RpcWaitersWoken {
+                timestamp,
+                invocation_id,
+            } => Ok(PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+                timestamp,
+                invocation_id,
+            })),
+            OplogEntry::PeriodicSnapshotRejections {
+                timestamp, indexes, ..
+            } => Ok(PublicOplogEntry::PeriodicSnapshotRejections(
+                PeriodicSnapshotRejectionsParams { timestamp, indexes },
             )),
             OplogEntry::SpanClosed {
                 timestamp,
@@ -1469,9 +1551,7 @@ async fn public_host_request(
                 .into_typed_schema_value()
                 .map_err(|error| error.to_string())?)
         }
-        other => Ok(other
-            .into_typed_schema_value()
-            .map_err(|error| error.to_string())?),
+        other => Ok(host_request_to_public_value(other)?),
     }
 }
 

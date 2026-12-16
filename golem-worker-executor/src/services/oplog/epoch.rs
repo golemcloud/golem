@@ -99,7 +99,7 @@ pub(crate) async fn record_owning_epoch(
 pub(crate) fn epoch_record_service(namespace: &IndexedStorageNamespace) -> &'static str {
     match namespace {
         IndexedStorageNamespace::CompressedOpLog { .. } => "compressed_oplog",
-        IndexedStorageNamespace::BlobOplogManifest { .. } => "blob_oplog",
+        IndexedStorageNamespace::BlobOplogFence { .. } => "blob_oplog",
         _ => "oplog",
     }
 }
@@ -114,7 +114,7 @@ pub(crate) fn epoch_record_verdict(
     let svc_name = epoch_record_service(namespace);
     let metric_op = match namespace {
         IndexedStorageNamespace::CompressedOpLog { .. }
-        | IndexedStorageNamespace::BlobOplogManifest { .. } => "archive_record",
+        | IndexedStorageNamespace::BlobOplogFence { .. } => "archive_record",
         _ => "record",
     };
     let refusal = match outcome {

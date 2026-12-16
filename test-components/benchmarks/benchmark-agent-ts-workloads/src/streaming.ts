@@ -1,11 +1,11 @@
 import { z } from 'zod';
-import { AgentStream, defineAgent, method, s, createPromise, awaitPromise, client, toolDefinition } from '@golemcloud/golem-ts-sdk';
+import { AgentStream, Uuid, defineAgent, method, s, createPromise, awaitPromise, client, toolDefinition } from '@golemcloud/golem-ts-sdk';
 import { hrtime } from 'node:process';
 
 const U32 = s.u32() as unknown as z.ZodType<number>;
 const U64 = s.u64() as unknown as z.ZodType<bigint>;
-const Uuid = z.object({ highBits: U64, lowBits: U64 });
-const PromiseId = z.object({ agentId: z.object({ uuid: Uuid }), fingerprint: Uuid, oplogIdx: U64 });
+const NativeUuid = s.uuid() as unknown as z.ZodType<Uuid>;
+const PromiseId = z.object({ agentId: z.object({ uuid: NativeUuid }), fingerprint: NativeUuid, oplogIdx: U64 });
 const U32Stream = s.stream(U32) as unknown as z.ZodType<AgentStream<number>>;
 const Nested = z.object({ label: z.string(), values: U32Stream });
 const NestedStream = s.stream(Nested) as unknown as z.ZodType<AgentStream<z.infer<typeof Nested>>>;
@@ -85,7 +85,14 @@ Target.implement({
         produce_binary_chunks: ({ chunk_count, chunk_size }) => AgentStream.from((async function* () {
             for (let i = 0; i < chunk_count; i++) yield new Uint8Array(chunk_size).fill(i % 251);
         })()),
-        create_output_gate: () => createPromise(),
+        create_output_gate() {
+            const gate = createPromise();
+            return {
+                agentId: { uuid: Uuid.from(gate.agentId.uuid) },
+                fingerprint: Uuid.from(gate.fingerprint),
+                oplogIdx: gate.oplogIdx,
+            };
+        },
         ping: () => 42n,
         increment() { return ++this.scalar; },
     },

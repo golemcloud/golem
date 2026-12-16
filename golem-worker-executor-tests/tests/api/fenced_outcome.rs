@@ -1,9 +1,10 @@
 use super::support::{assign_shard_zero, revoke_shard_zero};
 use super::*;
-use golem_common::model::oplog::OplogEntry;
+use golem_common::model::oplog::{AgentError, OplogEntry};
 use golem_common::model::{InvocationRequestKey, ShardEpoch};
 use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, spin_until, within};
 use golem_worker_executor::services::HasOplog;
+use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::start_with_concurrent_agent_limit;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -196,15 +197,11 @@ async fn selected_writer_fence(
         )
         .await;
     if failure {
-        let rendered = format!(
-            "{:#}",
-            retried.expect_err("the new owner must record the guest failure")
-        );
-        assert!(
-            rendered.contains("Previous invocation failed")
-                && rendered.contains("value is too large"),
-            "the fresh owner must publish the actual guest trap, got {rendered}"
-        );
+        let error = retried.expect_err("the new owner must record the guest failure");
+        assert_worker_error!(error, WorkerExecutorError::PreviousInvocationFailed {
+            error: AgentError::DeterministicTrap(_), stderr,
+        } if stderr.contains("value is too large"),
+            "the fresh owner must publish the actual guest trap");
     } else {
         retried?;
         assert_eq!(
@@ -253,5 +250,14 @@ async fn selected_writer_fence(
             .count(),
         usize::from(failure)
     );
+    if failure {
+        assert!(history.values().any(|entry| matches!(entry,
+            OplogEntry::Error {
+                kind: OplogErrorKind::Invocation,
+                invocation_id: Some(invocation_id),
+                error: AgentError::DeterministicTrap(_),
+                ..
+            } if invocation_id == &stored_key)));
+    }
     Ok(())
 }

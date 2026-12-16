@@ -164,7 +164,7 @@ mod tests {
         ]);
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
-            (0, "$ $ $ 5 130\n$ 1\n2\n3\n$ ", "exit\n")
+            (0, "$ $ $ 5 130\n$ 1\n2\n3\n$ ", "\nexit\n")
         );
     }
 
@@ -253,7 +253,7 @@ mod tests {
         );
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
-            (0, "$ $ $ kept\n$ ", "exit\n")
+            (0, "$ $ $ kept\n$ ", "\nexit\n")
         );
         assert!(dropped.load(Ordering::SeqCst), "the tool's call runs on");
     }
@@ -274,7 +274,7 @@ mod tests {
         ]);
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
-            (0, "$ $ next\n$ ", "exit\n")
+            (0, "$ $ next\n$ ", "\nexit\n")
         );
     }
 
@@ -292,7 +292,7 @@ mod tests {
         ]);
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
-            (0, "$ $ [] 130\n$ ", "exit\n")
+            (0, "$ $ [] 130\n$ ", "\nexit\n")
         );
     }
 
@@ -310,7 +310,7 @@ mod tests {
             Input("exit\n"),
         ]);
         assert!(fresh.stderr.contains("break"), "{}", fresh.stderr);
-        assert_eq!(run.stderr, fresh.stderr);
+        assert_eq!(run.stderr, format!("\n{}", fresh.stderr));
         assert_eq!(run.stdout, format!("$ {}", fresh.stdout));
     }
 

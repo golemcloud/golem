@@ -3,7 +3,6 @@ import { Effect, Schema } from "effect"
 import { readFileSync } from "node:fs"
 import { PrincipalRef, PrincipalRefSchema } from "../src/InvocationContext.js"
 import { toWitCodec } from "../src/WitCodec.js"
-import type { SchemaValue } from "../src/internal/schema-model/model.js"
 
 const vectors = JSON.parse(
   readFileSync(
@@ -64,9 +63,9 @@ describe("PrincipalRefSchema", () => {
     Effect.gen(function* () {
       const codec = yield* toWitCodec(PrincipalRefSchema)
       const original = new PrincipalRef("https://login.example", "u-1")
-      const wire = yield* Schema.encodeEffect(codec.codec)(original) as Effect.Effect<SchemaValue>
+      const wire = yield* Schema.encodeEffect(codec.codec)(original)
       expect(wire).toMatchObject({ tag: "record" })
-      const decoded = yield* Schema.decodeEffect(codec.codec)(wire) as Effect.Effect<PrincipalRef>
+      const decoded = yield* Schema.decodeEffect(codec.codec)(wire)
       expect(decoded).toBeInstanceOf(PrincipalRef)
       expect(decoded.equals(original)).toBe(true)
     }),

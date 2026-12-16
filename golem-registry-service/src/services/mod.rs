@@ -26,6 +26,7 @@ pub mod builtin_artifact;
 pub mod builtin_plugin_provisioner;
 pub mod builtin_tool_provisioner;
 pub mod card;
+pub mod card_store;
 pub mod component;
 pub mod component_compilation;
 pub mod component_object_store;

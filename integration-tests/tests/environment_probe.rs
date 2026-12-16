@@ -38,7 +38,7 @@ use golem_common::model::tool_release::{
     ToolRelease, ToolReleaseByCoordinates, ToolReleaseReference,
 };
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue};
-use golem_test_framework::config::dsl_impl::TestUserContext;
+use golem_test_framework::config::dsl_impl::{TestUserContext, fixture_agent_secret_defaults};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{DeploymentBuilder, TestDsl, TestDslExtended};
 use integration_tests::registry::config_entry;
@@ -243,13 +243,13 @@ pub async fn prepare_consumer(
     let plan = client
         .get_environment_deployment_plan(&environment.id.0)
         .await?;
+    let mut deployment = DeploymentBuilder::from_plan(&plan, &spec.deployment_version)
+        .remote_tool(grant, remote_tool(grant))
+        .build()?;
+    deployment.agent_secret_defaults =
+        fixture_agent_secret_defaults("golem_it_tool_streaming_rust_caller_release");
     client
-        .deploy_environment(
-            &environment.id.0,
-            &DeploymentBuilder::from_plan(&plan, &spec.deployment_version)
-                .remote_tool(grant, remote_tool(grant))
-                .build()?,
-        )
+        .deploy_environment(&environment.id.0, &deployment)
         .await?;
     Ok(component)
 }

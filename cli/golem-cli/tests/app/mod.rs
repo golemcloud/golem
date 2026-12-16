@@ -14,6 +14,7 @@
 
 mod account;
 mod agent_keys;
+mod agent_log;
 mod agents;
 
 #[allow(clippy::module_inception)]
@@ -42,6 +43,7 @@ mod mcp_import;
 #[cfg(target_os = "linux")]
 mod mcp_oauth;
 mod mcp_serve;
+mod moonbit_config;
 mod moonbit_guest_streams;
 mod moonbit_http_router;
 mod moonbit_mcp_import;

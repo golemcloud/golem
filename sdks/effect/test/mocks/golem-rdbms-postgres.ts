@@ -271,6 +271,7 @@ const __rowsByTable: Map<string, RowStore> = new Map()
 const __ddlLog: Array<string> = []
 const __executeLog: Array<{ sql: string; params: ReadonlyArray<DbValue> }> = []
 const __queryLog: Array<{ sql: string; params: ReadonlyArray<DbValue> }> = []
+const __resourceLog: Array<string> = []
 let __openMode: "ok" | "tagged-err" | "tagged-error-instance" | "auth-err" | "plain-err" = "ok"
 let __nextQueryError:
   | { mode: "tagged" | "tagged-error-instance" | "plain"; tag: Error["tag"]; val: string }
@@ -281,8 +282,24 @@ export const __resetPostgresMock = (): void => {
   __ddlLog.length = 0
   __executeLog.length = 0
   __queryLog.length = 0
+  __resourceLog.length = 0
   __openMode = "ok"
   __nextQueryError = undefined
+  __executeGate = undefined
+}
+
+let __executeGate: { started: () => void; released: Promise<void> } | undefined
+
+/**
+ * Holds the next connection-level `execute` pending until `release` runs.
+ * `started` resolves once that call has begun.
+ */
+export const __holdNextExecute = (): { started: Promise<void>; release: () => void } => {
+  let release!: () => void
+  let started!: () => void
+  const startedPromise = new Promise<void>((resolve) => (started = resolve))
+  __executeGate = { started, released: new Promise<void>((resolve) => (release = resolve)) }
+  return { started: startedPromise, release }
 }
 
 export const __setOpenMode = (
@@ -302,6 +319,8 @@ export const __setNextQueryError = (
 export const __getDdlLog = (): ReadonlyArray<string> => __ddlLog
 export const __getExecuteLog = () => __executeLog
 export const __getQueryLog = () => __queryLog
+/** Stream drops and transaction ends, in order. */
+export const __getResourceLog = () => __resourceLog
 
 /** Seed a table with rows. */
 export const __seedTable = (
@@ -469,10 +488,10 @@ export class DbResultStream {
     private readonly _rows: DbRow[],
     private readonly _batchSize = 1,
   ) {}
-  getColumns(): DbColumn[] {
+  async getColumns(): Promise<DbColumn[]> {
     return this._columns
   }
-  getNext(): DbRow[] | undefined {
+  async getNext(): Promise<DbRow[] | undefined> {
     if (this._exhausted) return undefined
     if (this._idx >= this._rows.length) {
       this._exhausted = true
@@ -481,6 +500,9 @@ export class DbResultStream {
     const slice = this._rows.slice(this._idx, this._idx + this._batchSize)
     this._idx += this._batchSize
     return slice
+  }
+  [Symbol.dispose](): void {
+    __resourceLog.push("drop stream")
   }
 }
 
@@ -550,32 +572,34 @@ export class DbTransaction {
   constructor(private readonly _conn: DbConnection) {
     void this._conn
   }
-  query(sql: string, params: DbValue[]): DbResult {
+  async query(sql: string, params: DbValue[]): Promise<DbResult> {
     if (this._completed) throw { tag: "query-execution-failure", val: "tx already completed" }
     return handleQueryLike(sql, params)
   }
-  queryStream(sql: string, params: DbValue[]): DbResultStream {
+  async queryStream(sql: string, params: DbValue[]): Promise<DbResultStream> {
     if (this._completed) throw { tag: "query-execution-failure", val: "tx already completed" }
     const res = handleQueryLike(sql, params)
     return new DbResultStream(res.columns, res.rows)
   }
-  execute(sql: string, params: DbValue[]): bigint {
+  async execute(sql: string, params: DbValue[]): Promise<bigint> {
     if (this._completed) throw { tag: "query-execution-failure", val: "tx already completed" }
     return handleExecute(sql, params)
   }
-  commit(): void {
+  async commit(): Promise<void> {
     if (this._completed) throw { tag: "other", val: "tx already completed" }
     this._completed = true
+    __resourceLog.push("commit")
   }
-  rollback(): void {
+  async rollback(): Promise<void> {
     if (this._completed) throw { tag: "other", val: "tx already completed" }
     this._completed = true
+    __resourceLog.push("rollback")
   }
 }
 
 export class DbConnection {
   private constructor(public readonly address: string) {}
-  static open(address: string): DbConnection {
+  static async open(address: string): Promise<DbConnection> {
     if (__openMode === "tagged-err") {
       throw { tag: "connection-failure", val: `cannot open ${address}` } as Error
     }
@@ -595,17 +619,23 @@ export class DbConnection {
     }
     return new DbConnection(address)
   }
-  query(sql: string, params: DbValue[]): DbResult {
+  async query(sql: string, params: DbValue[]): Promise<DbResult> {
     return handleQueryLike(sql, params)
   }
-  queryStream(sql: string, params: DbValue[]): DbResultStream {
+  async queryStream(sql: string, params: DbValue[]): Promise<DbResultStream> {
     const res = handleQueryLike(sql, params)
     return new DbResultStream(res.columns, res.rows)
   }
-  execute(sql: string, params: DbValue[]): bigint {
+  async execute(sql: string, params: DbValue[]): Promise<bigint> {
+    const gate = __executeGate
+    __executeGate = undefined
+    if (gate) {
+      gate.started()
+      await gate.released
+    }
     return handleExecute(sql, params)
   }
-  beginTransaction(): DbTransaction {
+  async beginTransaction(): Promise<DbTransaction> {
     return new DbTransaction(this)
   }
 }
