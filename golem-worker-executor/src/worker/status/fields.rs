@@ -1274,15 +1274,6 @@ pub(super) struct WebhookAndPromiseFields {
 }
 
 impl WebhookAndPromiseFields {
-    pub(super) fn of_status(status: &AgentStatusRecord) -> Self {
-        Self {
-            webhooks: status.webhooks.clone(),
-            promises: status.promises.clone(),
-            webhook_deliveries: status.webhook_deliveries.clone(),
-            next_number: status.next_webhook_or_promise_number,
-        }
-    }
-
     pub(super) fn fold(
         mut self,
         entries: &BTreeMap<OplogIndex, OplogEntry>,
