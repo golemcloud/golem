@@ -1,4 +1,4 @@
-ruleDirs: [jev-lint/rules]
+ruleDirs: [semantic-lint/rules]
 defaultPreset: policy-check
 run:
   maxCalls: 20

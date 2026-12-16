@@ -5,4 +5,4 @@
 [workspace]
 resolver = "2"
 members = ["dir-mirror", "go-bindgen-fixup"]
-exclude = ["jev-lint", "go-bindgen"]
+exclude = ["go-bindgen"]
