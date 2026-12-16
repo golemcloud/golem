@@ -2088,7 +2088,7 @@ pub mod worker {
         /// the common part goes on or a call stays open. The first page also reads the `Create`
         /// entry of each agent. A page reads the start of an item by its index when it has no
         /// cursor there, and the server scans the oplog for its component revision within one
-        /// scan budget for each agent on each page. When the budget ends first, the page is
+        /// scan budget for each operand on each page. When the budget ends first, the page is
         /// `incomplete`, and its cursor continues the scan.
         #[command(after_help = crate::command_examples::AGENT_DIFF)]
         Diff {
@@ -2994,7 +2994,7 @@ pub mod invocation {
         /// A page also reads, one entry at a time, each owner of a call that is not on its oplog
         /// page, up to the start of the invocation, and the start of an invocation that the
         /// search finds at the end of the oplog. The server scans the oplog for the component
-        /// revision of each such entry within one scan budget for each agent on each page. When
+        /// revision of each such entry within one scan budget for each operand on each page. When
         /// the budget ends first, the page is `incomplete`: it ends before the first item whose
         /// owner it did not find, and its cursor continues the scan. The first page also reads
         /// the `Create` entry of each agent.
