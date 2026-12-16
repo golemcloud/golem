@@ -1712,6 +1712,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// the send. A running owner is signalled in the same serialized job; the start of a
     /// sleeping one is requested after the commit and is not awaited. A failed owner keeps the
     /// send and stays failed, so the send waits for its recovery.
+    ///
+    /// The send is bound to the task scope of the owner's generation, so a deletion or a
+    /// retirement stops it before it stops the owner's oplog.
     pub async fn send_to_owner<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -1727,21 +1730,55 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             expected_fingerprint,
         )
         .await?;
-        let outcome = worker.append_send(send).await?;
-        if outcome == SendOutcome::Accepted {
-            let failed = matches!(
-                worker.last_known_status.load().status,
-                AgentStatus::Failed | AgentStatus::Exited
-            ) || worker.instance.lock().await.startup_failure().is_some();
-            if !failed && let Err(error) = Self::start_if_needed(worker.clone()).await {
-                warn!(
-                    agent_id = %worker.owned_agent_id,
-                    error = %error,
-                    "Failed to start the owner after a stored send"
-                );
+        let result = {
+            // The scope ends before the refusal below, so the stop that ended it does not wait
+            // for the refusal.
+            let scope = tasks::TaskScope::default();
+            match scope.bind(&worker.tasks) {
+                Ok(()) => {
+                    scope
+                        .run(async {
+                            let outcome = worker.append_send(send).await?;
+                            if outcome == SendOutcome::Accepted {
+                                worker.request_start_after_send().await;
+                            }
+                            Ok(outcome)
+                        })
+                        .await
+                }
+                Err(_) => None,
             }
+        };
+        match result {
+            Some(result) => result,
+            None => Err(worker.stopped_send_error().await),
         }
-        Ok(outcome)
+    }
+
+    /// Requests the start of an owner that holds a stored send, unless it is failed or exited.
+    async fn request_start_after_send(self: &Arc<Self>) {
+        let failed = matches!(
+            self.last_known_status.load().status,
+            AgentStatus::Failed | AgentStatus::Exited
+        ) || self.instance.lock().await.startup_failure().is_some();
+        if !failed && let Err(error) = Self::start_if_needed(self.clone()).await {
+            warn!(
+                agent_id = %self.owned_agent_id,
+                error = %error,
+                "Failed to start the owner after a stored send"
+            );
+        }
+    }
+
+    /// The refusal of a send that the teardown of the owner's generation stopped.
+    async fn stopped_send_error(&self) -> WorkerExecutorError {
+        if self.retired_for_lost_shard() || self.owner_retirement_requested.is_cancelled() {
+            self.retirement_error()
+        } else if self.deletion_owns_retirement().await {
+            WorkerExecutorError::invalid_request("Worker is being deleted")
+        } else {
+            WorkerExecutorError::runtime("The owner stopped before it answered the send")
+        }
     }
 
     async fn append_send(&self, send: OwnerSend) -> Result<SendOutcome, WorkerExecutorError> {
