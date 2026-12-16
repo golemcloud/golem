@@ -574,6 +574,7 @@ impl ApplicationContext {
         let mut source_mode = source_mode;
         let mut has_development_packages = false;
         let mut package_agent_defaults = BTreeMap::new();
+        let mut package_tool_sources = Vec::new();
         let (publisher_package, expanded, package_preparation) = match &mut source_mode {
             ApplicationSourceMode::Preloaded(loaded) if inspect_packages => {
                 let (publisher_package, pins, lock) = package_pins(loaded)?;
@@ -582,7 +583,8 @@ impl ApplicationContext {
                         .values()
                         .any(|entry| matches!(entry, crate::package::PackageEntry::Path { .. }))
                 });
-                let selected_tools = package_tool_selections(loaded, &pins)?;
+                let selected_tools =
+                    package_tool_selections(loaded, &pins, &mut package_tool_sources)?;
                 if pins.is_empty() {
                     (publisher_package, Default::default(), None)
                 } else {
@@ -682,6 +684,8 @@ impl ApplicationContext {
         ctx.application
             .set_package_component_config_origins(&ctx.installed_components);
         ctx.application.package_agent_defaults = package_agent_defaults;
+        ctx.application
+            .set_package_tool_selector_sources(package_tool_sources);
         ctx.js_compilation_cache_dir = config_dir.join("js-compilation-cache");
         ctx.package_preparation = package_preparation;
         for (name, installed) in &ctx.installed_components {
@@ -1295,6 +1299,7 @@ fn validate_agent_package_selectors(
 fn package_tool_selections(
     loaded: &mut LoadedRawApps,
     pins: &golem_package::Pins,
+    sources: &mut Vec<WithSource<String>>,
 ) -> anyhow::Result<BTreeMap<String, Vec<golem_package::ToolSelection>>> {
     use golem_package::ToolSelection;
 
@@ -1358,6 +1363,11 @@ fn package_tool_selections(
                 });
         }
     }
+    sources.extend(
+        declarations
+            .into_iter()
+            .map(|(name, (_, source))| WithSource::new(source.to_path_buf(), name)),
+    );
     Ok(selections)
 }
 
@@ -1891,6 +1901,86 @@ mod tests {
             Some("second")
         );
         assert_eq!(expanded.declarations().tool_package("shared"), None);
+
+        let root_manifest = app.path().join("application.yaml");
+        let tool_manifest = app.path().join("settings/tools.yaml");
+        let selector = "tools:\n  search: {package: first, tool: other}\n";
+        let raw_apps = vec![
+            ApplicationWithSource::from_yaml_string(
+                root_manifest.clone(),
+                &format!(
+                    "app: consumer\nenvironments:\n  local: {{server: local}}\n{}",
+                    serde_yaml::to_string(&serde_json::json!({"packages": pins})).unwrap()
+                ),
+            )
+            .unwrap(),
+            ApplicationWithSource::from_yaml_string(tool_manifest.clone(), selector).unwrap(),
+        ];
+        fs::write(
+            &root_manifest,
+            serde_yaml::to_string(&raw_apps[0].application).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir(app.path().join("settings")).unwrap();
+        fs::write(&tool_manifest, selector).unwrap();
+        fs::write(
+            app.path().join("golem.lock"),
+            serde_yaml::to_string(&serde_json::json!({"packages": pins})).unwrap(),
+        )
+        .unwrap();
+        let preload = Application::preload_from_raw_apps(&raw_apps)
+            .into_product()
+            .0
+            .unwrap();
+        let context = ApplicationContext::new(
+            ApplicationSourceMode::Preloaded(super::LoadedRawApps {
+                app_root_dir: app.path().to_path_buf(),
+                root_manifest: root_manifest.clone(),
+                calling_working_dir: app.path().to_path_buf(),
+                raw_apps,
+            }),
+            super::ApplicationConfig {
+                offline: true,
+                dev_mode: false,
+                should_colorize: false,
+                enable_wasmtime_fs_cache: false,
+            },
+            preload.application_name,
+            preload.environments,
+            preload.local_server,
+            super::ComponentPresetSelector {
+                environment: "local".parse().unwrap(),
+                presets: vec![],
+            },
+            "http://localhost:9881".parse().unwrap(),
+            &app.path().join("config"),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let plan = |manifest| {
+            crate::app::template::plan_manifest_updates(
+                Some(context.application()),
+                &root_manifest,
+                None,
+                app.path(),
+                manifest,
+            )
+        };
+        let updates = plan(selector).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].source, tool_manifest);
+        assert_eq!(
+            serde_yaml::from_str::<serde_yaml::Value>(&updates[0].value).unwrap(),
+            serde_yaml::from_str::<serde_yaml::Value>(selector).unwrap()
+        );
+        assert!(
+            plan("tools:\n  shared: {}\n")
+                .unwrap_err()
+                .to_string()
+                .contains("not editable")
+        );
     }
 
     #[test]

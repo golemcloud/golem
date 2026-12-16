@@ -96,8 +96,7 @@ pub fn plan_manifest_updates(
             .as_mapping()
             .and_then(|map| map.keys().next())
             .and_then(YamlValue::as_str);
-        let path = manifest_declaration_path(section, entries)?;
-        let source = application.manifest_declaration_source(&path);
+        let source = application.manifest_declaration_source(section, entries)?;
         let destination = match source {
             Some(source) => source.to_path_buf(),
             None if section == "agents" => {
@@ -156,55 +155,6 @@ pub fn plan_manifest_updates(
         }
     }
     Ok(updates)
-}
-
-fn manifest_declaration_path(section: &str, entries: &YamlValue) -> anyhow::Result<Vec<String>> {
-    let mut path = vec![section.to_string()];
-    if matches!(
-        section,
-        "app"
-            | "manifestVersion"
-            | "version"
-            | "bridge"
-            | "localServer"
-            | "clean"
-            | "includes"
-            | "package"
-    ) {
-        return Ok(path);
-    }
-    let Some((name, value)) = entries.as_mapping().and_then(|map| map.iter().next()) else {
-        return Ok(path);
-    };
-    let name = name.as_str().context("Expected a declaration name")?;
-    path.push(name.to_string());
-    if section == "config"
-        || (section == "tools" && name == "middleware")
-        || matches!(section, "httpApi" | "mcp")
-    {
-        let (key, value) = value
-            .as_mapping()
-            .and_then(|map| map.iter().next())
-            .context("Expected a declaration group")?;
-        path.push(
-            key.as_str()
-                .context("Expected a declaration group name")?
-                .to_string(),
-        );
-        if matches!(section, "httpApi" | "mcp") && name == "deployments" {
-            let deployment = value
-                .as_sequence()
-                .and_then(|entries| entries.first())
-                .context("Expected a deployment")?;
-            let (key, domain) = ["domain", "subdomain"]
-                .into_iter()
-                .find_map(|key| deployment[key].as_str().map(|domain| (key, domain)))
-                .context("Expected a deployment domain or subdomain")?;
-            path.push(key.to_string());
-            path.push(domain.to_string());
-        }
-    }
-    Ok(path)
 }
 
 fn split_nested_declarations(document: String) -> anyhow::Result<Vec<String>> {

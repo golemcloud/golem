@@ -1095,8 +1095,72 @@ impl Application {
         &self.all_sources
     }
 
-    pub(crate) fn manifest_declaration_source(&self, path: &[String]) -> Option<&Path> {
-        self.declaration_sources.get(path).map(PathBuf::as_path)
+    pub(crate) fn manifest_declaration_source(
+        &self,
+        section: &str,
+        entries: &serde_yaml::Value,
+    ) -> anyhow::Result<Option<&Path>> {
+        let path = Self::manifest_declaration_path(section, entries)?;
+        Ok(self.declaration_sources.get(&path).map(PathBuf::as_path))
+    }
+
+    fn manifest_declaration_path(
+        section: &str,
+        entries: &serde_yaml::Value,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut path = vec![section.to_string()];
+        if matches!(
+            section,
+            "app"
+                | "manifestVersion"
+                | "version"
+                | "bridge"
+                | "localServer"
+                | "clean"
+                | "includes"
+                | "package"
+        ) {
+            return Ok(path);
+        }
+        let Some((name, value)) = entries.as_mapping().and_then(|map| map.iter().next()) else {
+            return Ok(path);
+        };
+        let name = name.as_str().context("Expected a declaration name")?;
+        path.push(name.to_string());
+        if section == "config"
+            || (section == "tools" && name == "middleware")
+            || matches!(section, "httpApi" | "mcp")
+        {
+            let (key, value) = value
+                .as_mapping()
+                .and_then(|map| map.iter().next())
+                .context("Expected a declaration group")?;
+            path.push(
+                key.as_str()
+                    .context("Expected a declaration group name")?
+                    .to_string(),
+            );
+            if matches!(section, "httpApi" | "mcp") && name == "deployments" {
+                let deployment = value
+                    .as_sequence()
+                    .and_then(|entries| entries.first())
+                    .context("Expected a deployment")?;
+                let (key, domain) = ["domain", "subdomain"]
+                    .into_iter()
+                    .find_map(|key| deployment[key].as_str().map(|domain| (key, domain)))
+                    .context("Expected a deployment domain or subdomain")?;
+                path.push(key.to_string());
+                path.push(domain.to_string());
+            }
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn set_package_tool_selector_sources(&mut self, sources: Vec<WithSource<String>>) {
+        for WithSource { source, value } in sources {
+            self.declaration_sources
+                .insert(vec!["tools".into(), value], source);
+        }
     }
 
     pub fn component_count(&self) -> usize {
@@ -5285,11 +5349,17 @@ mod app_builder {
                         self.development_roots.insert(app.source.clone(), root);
                     }
 
+                    for (key, present) in [
+                        (UniqueSourceCheckedEntityKey::App, app.application.app.is_some()),
+                        (UniqueSourceCheckedEntityKey::LocalServer, app.application.local_server.is_some()),
+                        (UniqueSourceCheckedEntityKey::Version, app.application.version.is_some()),
+                    ] {
+                        if present {
+                            self.add_declaration_source(&key.manifest_path(), &app.source);
+                        }
+                    }
                     for (section, present) in [
-                        ("app", app.application.app.is_some()),
                         ("package", app.application.package.is_some()),
-                        ("localServer", app.application.local_server.is_some()),
-                        ("version", app.application.version.is_some()),
                         ("clean", !app.application.clean.is_empty()),
                     ] {
                         if present {
