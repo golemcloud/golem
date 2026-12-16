@@ -3,14 +3,15 @@
 #derive.agent(snapshotting="every_n(3)")
 struct MultipartIndex {
   name : String
-  mut revision : Int
+  mut revision : Int32
   mut index : Bytes
 }
 
 ///|
+#derive(ToJson, FromJson)
 priv struct MultipartIndexState {
-  revision : Int
-} derive(ToJson, FromJson)
+  revision : Int32
+}
 
 ///|
 fn MultipartIndex::new(name : String) -> MultipartIndex {
@@ -18,14 +19,14 @@ fn MultipartIndex::new(name : String) -> MultipartIndex {
 }
 
 ///|
-pub fn MultipartIndex::append(self : Self, bytes : Bytes) -> Int {
+pub fn MultipartIndex::append(self : Self, bytes : Bytes) -> Int32 {
   self.index = self.index + bytes
   self.revision += 1
   self.revision
 }
 
 ///|
-pub fn MultipartIndex::read_index(self : Self) -> (Int, Bytes) {
+pub fn MultipartIndex::read_index(self : Self) -> (Int32, Bytes) {
   (self.revision, self.index)
 }
 

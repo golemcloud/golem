@@ -1,19 +1,21 @@
 ///|
 /// A task record
+#derive(ToJson, @json.FromJson)
 #derive.golem_schema
 pub(all) struct Task {
-  id : Int
+  id : Int32
   title : String
   mut completed : Bool
   created_at : String
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 /// Request to create a new task
+#derive(ToJson, @json.FromJson)
 #derive.golem_schema
 pub(all) struct CreateTaskRequest {
   title : String
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 /// Task agent in MoonBit
@@ -21,7 +23,7 @@ pub(all) struct CreateTaskRequest {
 #derive.mount("/task-agents/{name}")
 struct TaskAgent {
   name : String
-  mut next_id : Int
+  mut next_id : Int32
   tasks : Array[Task]
 }
 
@@ -60,7 +62,7 @@ pub fn TaskAgent::get_tasks(self : Self) -> Array[Task] {
 ///|
 /// Marks a task as completed by its ID
 #derive.endpoint(post="/tasks/{id}/complete")
-pub fn TaskAgent::complete_task(self : Self, id : Int) -> Task? {
+pub fn TaskAgent::complete_task(self : Self, id : Int32) -> Task? {
   for t in self.tasks {
     if t.id == id {
       t.completed = true
@@ -68,9 +70,4 @@ pub fn TaskAgent::complete_task(self : Self, id : Int) -> Task? {
     }
   }
   None
-}
-
-///|
-fn main {
-
 }

@@ -36,10 +36,14 @@ let hex_digits : String = "0123456789abcdef"
 ///|
 /// A universally unique identifier (RFC 9562), stored as its 128 bits. `Show`
 /// and `Uuid::to_string` print the lowercase hyphenated form.
+#derive(Eq, Compare, Hash)
 pub struct Uuid {
   priv high_bits : UInt64
   priv low_bits : UInt64
-} derive(Eq, Compare, Hash)
+}
+
+///|
+pub extend Uuid with Show::{to_string}
 
 ///|
 pub fn Uuid::from_bits(high_bits : UInt64, low_bits : UInt64) -> Uuid {
@@ -123,7 +127,7 @@ fn Uuid::parse_canonical(value : String) -> Uuid raise BridgeError {
 }
 
 ///|
-fn uuid_write_hex(logger : &Logger, value : UInt64, digits : Int) -> Unit {
+fn uuid_write_hex(logger : &Logger, value : UInt64, digits : Int32) -> Unit {
   for i = digits - 1; i >= 0; i = i - 1 {
     let nibble = ((value >> (i * 4)) & 0xFUL).to_int()
     logger.write_char(hex_digits.get_char(nibble).unwrap())

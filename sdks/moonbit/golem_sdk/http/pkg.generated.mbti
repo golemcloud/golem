@@ -6,23 +6,26 @@ import {
   "golemcloud/golem_sdk/interface/wasi/http/types",
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
+  "moonbitlang/core/json",
 }
 
 // Values
-pub fn openapi_json(Json) -> String raise OpenApiJsonError
+pub fn openapi_json(@json.Json) -> String raise OpenApiJsonError
 
 pub async fn send(@types.Request) -> Result[@types.Response, @types.ErrorCode]
 
 // Errors
+#derive(Eq)
 pub suberror OpenApiJsonError {
   OpenApiJsonError(String)
-} derive(Eq)
+}
 
 // Types and methods
+#derive(Eq)
 pub(all) struct HttpHeader {
   name : String
   value : Array[Byte]
-} derive(Eq)
+}
 pub impl @schema.FromSchema for HttpHeader
 pub impl @schema.FromWire for HttpHeader
 pub impl @schema.IntoSchema for HttpHeader

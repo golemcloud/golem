@@ -15,10 +15,11 @@
 ///|
 /// Identity of a deployed agent, as returned by the create-agent and
 /// invoke-agent endpoints.
+#derive(Debug, Eq)
 pub(all) struct AgentId {
   component_id : String
   agent_id : String
-} derive(Debug, Eq)
+}
 
 ///|
 fn AgentId::from_json(j : Json) -> AgentId raise {

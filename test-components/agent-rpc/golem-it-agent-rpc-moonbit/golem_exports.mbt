@@ -13,4 +13,3 @@ fn init {
   @saveSnapshot.handler.val = Some(@agentExports.save)
   @loadSnapshot.handler.val = Some(@agentExports.load)
 }
-

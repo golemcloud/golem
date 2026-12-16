@@ -1,5 +1,6 @@
 ///|
 /// A selected argument in a discovered tool command's canonical input.
+#derive(Debug, Eq)
 pub struct ToolArgument {
   kind : String
   name : String
@@ -10,23 +11,26 @@ pub struct ToolArgument {
   schema : SchemaRef
   optional_carrier : Bool
   priv defaulted : Bool
-} derive(Debug, Eq)
+}
 
 ///|
 /// A snapshot of one tool registration visible to the calling component.
+#derive(Debug, Eq)
 pub struct ToolType {
   lookup_name : String
   definition : @toolCommon.Tool
   implemented_by : @types.ComponentId
   priv decoded : @model.DecodedSchemaGraph
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub struct ReflectedToolClient {
   tool : ToolType
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub struct ToolCommand {
   tool : ToolType
   path : Array[String]
@@ -36,7 +40,7 @@ pub struct ToolCommand {
   input_schema : SchemaRef
   priv wire_input : @model.SchemaGraph
   result : SchemaRef?
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn ToolArgument::kind(self : ToolArgument) -> String {
@@ -184,10 +188,11 @@ pub fn ToolCommand::is_callable(self : ToolCommand) -> Bool {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReflectedToolCustomError {
   name : String
   payload : @model.TypedSchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 fn reflected_invalid_input(
@@ -254,9 +259,10 @@ pub struct ReflectedToolInvocation {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct DynamicToolClient {
   name : String
-} derive(Debug, Eq)
+}
 
 ///|
 /// A caller-owned typed tool definition. The supplied client factory may expose
@@ -345,7 +351,10 @@ pub fn ToolType::from_registered(
 }
 
 ///|
-fn tool_schema_at(tool : ToolType, root : Int) -> SchemaRef raise ReflectError {
+fn tool_schema_at(
+  tool : ToolType,
+  root : Int32,
+) -> SchemaRef raise ReflectError {
   guard tool.decoded.roots.get(root) is Some(selected) else {
     raise Schema("tool schema root index \{root} is out of range")
   }
@@ -430,7 +439,7 @@ pub fn ToolType::command(
 ) -> ToolCommand raise ReflectError {
   let nodes = self.definition.commands.nodes
   let mut index = 0
-  let indices : Array[Int] = [0]
+  let indices : Array[Int32] = [0]
   let canonical : Array[String] = []
   for segment in path {
     let next = nodes[index].subcommands
@@ -899,7 +908,7 @@ fn ToolCommand::decode_error(
 pub fn ToolCommand::start_value(
   self : ToolCommand,
   input : @model.SchemaValue,
-  stdin? : @async-core.Stream[Byte]? = None,
+  stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[ReflectedToolInvocation, @tool.ToolError[ReflectedToolCustomError]] {
   let body = match self.body {
     Some(body) => body
@@ -963,7 +972,7 @@ pub fn ToolCommand::start_value(
 pub async fn ToolCommand::invoke_value(
   self : ToolCommand,
   input : @model.SchemaValue,
-  stdin? : @async-core.Stream[Byte]? = None,
+  stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]] {
   let body = match self.body {
     Some(body) => body
@@ -1009,7 +1018,7 @@ pub async fn ToolCommand::invoke_value(
 pub async fn ToolCommand::invoke_json(
   self : ToolCommand,
   input : Json,
-  stdin? : @async-core.Stream[Byte]? = None,
+  stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[Json?, @tool.ToolError[ReflectedToolCustomError]] {
   let packed = match self.pack_json(input) {
     Ok(value) => value
@@ -1038,7 +1047,7 @@ pub async fn ToolCommand::invoke_json(
 pub fn ToolCommand::trigger_value(
   self : ToolCommand,
   input : @model.SchemaValue,
-  stdin? : @async-core.Stream[Byte]? = None,
+  stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]] {
   let body = match self.body {
     Some(body) => body
@@ -1081,7 +1090,7 @@ pub fn ToolCommand::trigger_value(
 pub fn ToolCommand::trigger_json(
   self : ToolCommand,
   input : Json,
-  stdin? : @async-core.Stream[Byte]? = None,
+  stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]] {
   match self.pack_json(input) {
     Ok(value) => self.trigger_value(value, stdin~)
@@ -1150,7 +1159,7 @@ pub async fn DynamicToolClient::invoke_value(
   self : DynamicToolClient,
   path : Array[String],
   input : @model.TypedSchemaValue,
-  stdin? : @async-core.Stream[Byte]? = None,
+  stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[@tool.InvocationResult, @tool.ToolError[ReflectedToolCustomError]] {
   let client = match @tool.ToolClient::try_new(self.name) {
     Ok(client) => client
@@ -1168,9 +1177,9 @@ pub fn DynamicToolClient::start_value(
   self : DynamicToolClient,
   path : Array[String],
   input : @model.TypedSchemaValue,
-  stdin? : @async-core.Stream[Byte]? = None,
-  stdout? : Bool = false,
-  stderr? : Bool = false,
+  stdin~ : @async-core.Stream[Byte]? = None,
+  stdout~ : Bool = false,
+  stderr~ : Bool = false,
 ) -> Result[
   @tool.ToolInvocation[ReflectedToolCustomError],
   @tool.ToolError[ReflectedToolCustomError],
@@ -1215,7 +1224,7 @@ pub fn DynamicToolClient::trigger_value(
   self : DynamicToolClient,
   path : Array[String],
   input : @model.TypedSchemaValue,
-  stdin? : @async-core.Stream[Byte]? = None,
+  stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]] {
   let client = match @tool.ToolClient::try_new(self.name) {
     Ok(client) => client

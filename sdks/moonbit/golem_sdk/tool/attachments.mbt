@@ -16,7 +16,7 @@ priv struct ToolByteStreamSource {
     Result[FixedArray[Byte], @toolStreams.ByteStreamFailure],
   ]
   mut pending : FixedArray[Byte]?
-  mut pending_offset : Int
+  mut pending_offset : Int32
   mut closed : Bool
   drive_result : () -> Unit
 }
@@ -24,7 +24,7 @@ priv struct ToolByteStreamSource {
 ///|
 fn ToolByteStreamSource::read_pending(
   self : ToolByteStreamSource,
-  count : Int,
+  count : Int32,
 ) -> FixedArray[Byte]? {
   guard self.pending is Some(bytes) else { return None }
   let remaining = bytes.length() - self.pending_offset
@@ -41,7 +41,7 @@ fn ToolByteStreamSource::read_pending(
 ///|
 async fn ToolByteStreamSource::read(
   self : ToolByteStreamSource,
-  count : Int,
+  count : Int32,
 ) -> FixedArray[Byte]? {
   (self.drive_result)()
   if self.closed {
@@ -103,7 +103,7 @@ pub fn byte_stream(
   source : @async-core.Stream[
     Result[FixedArray[Byte], @toolStreams.ByteStreamFailure],
   ],
-  drive_result? : () -> Unit = fn() {  },
+  drive_result~ : () -> Unit = fn() {  },
 ) -> @async-core.Stream[Byte] {
   let source = ToolByteStreamSource::{
     source,

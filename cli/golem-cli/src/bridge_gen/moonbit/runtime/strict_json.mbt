@@ -4,7 +4,7 @@
 ///|
 priv struct StrictJsonScanner {
   source : String
-  mut index : Int
+  mut index : Int32
 }
 
 ///|
@@ -68,7 +68,7 @@ fn StrictJsonScanner::scan_primitive(self : StrictJsonScanner) -> Unit raise {
 ///|
 fn StrictJsonScanner::scan_value(
   self : StrictJsonScanner,
-  depth : Int,
+  depth : Int32,
 ) -> Unit raise {
   if depth > 64 {
     raise BridgeError("resource-exhausted: JSON recursion depth exceeds 64")

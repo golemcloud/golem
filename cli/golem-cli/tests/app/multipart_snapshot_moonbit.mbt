@@ -2,15 +2,16 @@
 #derive.agent(snapshotting="every_n(10)")
 struct MultipartIndex {
   name : String
-  mut revision : Int
+  mut revision : Int32
   mut index : Bytes
   restored : Bool
 }
 
 ///|
+#derive(ToJson, FromJson)
 priv struct Saved {
-  revision : Int
-} derive(ToJson, FromJson)
+  revision : Int32
+}
 
 ///|
 fn MultipartIndex::new(name : String) -> MultipartIndex {
@@ -23,7 +24,7 @@ fn MultipartIndex::new(name : String) -> MultipartIndex {
 }
 
 ///|
-pub fn MultipartIndex::append(self : Self, byte : Int) -> Unit {
+pub fn MultipartIndex::append(self : Self, byte : Int32) -> Unit {
   self.revision += 1
   self.index = self.index + Bytes::from_array([byte.to_byte()])
 }

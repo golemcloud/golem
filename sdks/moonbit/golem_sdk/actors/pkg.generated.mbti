@@ -7,28 +7,29 @@ import {
   "golemcloud/golem_sdk/interface/golem/core/types",
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
+  "moonbitlang/core/json",
 }
 
 // Values
 pub async fn construct_and_set_instance(String, @types.SchemaValueTree, @common.Principal) -> Result[Unit, @common.AgentError]
 
-pub async fn decode_invocation_input(@types.SchemaValueTree, Int, String) -> Array[@schema_model.SchemaValue] raise @common.AgentError
+pub async fn decode_invocation_input(@types.SchemaValueTree, Int32, String) -> Array[@schema_model.SchemaValue] raise @common.AgentError
 
 pub fn decode_multipart_snapshot(Bytes, String) -> Result[(@common.Principal, @agents.MultipartSnapshot), String]
 
 pub async fn[T : @schema.FromSchema] decode_output(@types.SchemaValueTree, String) -> T raise @common.AgentError
 
-pub fn[T : @schema.FromSchema] decode_param(Array[@schema_model.SchemaValue], Int, String) -> T raise @common.AgentError
+pub fn[T : @schema.FromSchema] decode_param(Array[@schema_model.SchemaValue], Int32, String) -> T raise @common.AgentError
 
 pub fn decode_snapshot_identity(@types.SchemaValueTree) -> @agents.SnapshotIdentity raise @common.AgentError
 
-pub fn[T : @schema.FromWire] decode_snapshot_identity_field(@agents.SnapshotIdentity, Int) -> T raise @common.AgentError
+pub fn[T : @schema.FromWire] decode_snapshot_identity_field(@agents.SnapshotIdentity, Int32) -> T raise @common.AgentError
 
-pub fn decode_wire_input(@types.SchemaValueTree, Int, String) -> @agents.WireInput raise @common.AgentError
+pub fn decode_wire_input(@types.SchemaValueTree, Int32, String) -> @agents.WireInput raise @common.AgentError
 
 pub fn[T : @schema.FromWire] decode_wire_output(@types.SchemaValueTree, String) -> T raise @common.AgentError
 
-pub fn[T : @schema.FromWire] decode_wire_param(@agents.WireInput, Int, String) -> T raise @common.AgentError
+pub fn[T : @schema.FromWire] decode_wire_param(@agents.WireInput, Int32, String) -> T raise @common.AgentError
 
 pub fn discard_optional_wire_value(@types.SchemaValueTree?) -> Unit
 
@@ -62,9 +63,9 @@ pub fn get_registered_agent(String) -> @agents.RegisteredAgent?
 
 pub fn[T] panic_with_message(String, String) -> T
 
-pub fn principal_from_json(Json) -> @common.Principal raise @agents.JsonCodecError
+pub fn principal_from_json(@json.Json) -> @common.Principal raise @agents.JsonCodecError
 
-pub fn principal_to_json(@common.Principal) -> Json
+pub fn principal_to_json(@common.Principal) -> @json.Json
 
 pub fn register_actor(@agents.RegisteredAgent) -> Unit
 

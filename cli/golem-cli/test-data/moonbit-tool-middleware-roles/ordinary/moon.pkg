@@ -1,7 +1,5 @@
 import {
-  "golemcloud/golem_sdk/tool" @tool,
+  "golemcloud/golem_sdk/tool",
 }
 
-options(
-  "is-main": true,
-)
+pkgtype(kind: "foreign_library")

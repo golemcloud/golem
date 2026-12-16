@@ -53,7 +53,7 @@ test "function facade preserves neutral constructors methods cases traits and re
   assert_eq(@tool.discover_tools().length(), before + 1)
   assert_eq(@function.discover_functions().length(), before + 1)
   assert_true(@core.registered_function_def("synonym-fixture") is Some(_))
-  let error : @middleware.FunctionInvokeError[Int] = @middleware.FunctionInvokeError::Tool(
+  let error : @middleware.FunctionInvokeError[Int32] = @middleware.FunctionInvokeError::Tool(
     3,
   )
   assert_true(

@@ -107,19 +107,8 @@ impl MoonBitToolBridgeGenerator {
     }
 
     fn write_module_file(&self) -> anyhow::Result<()> {
-        self.inner.write_module_file()?;
-        let path = self.target_path.join("moon.mod.json");
-        let mut manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)
-            .context("failed to parse generated MoonBit module manifest")?;
-        manifest["name"] =
-            serde_json::Value::String(tool_bridge_client_directory_name(&self.rpc_tool_name));
-        fs::write_str(
-            path,
-            serde_json::to_string_pretty(&manifest)
-                .context("failed to serialize generated MoonBit tool module manifest")?
-                + "\n",
-        )?;
-        Ok(())
+        self.inner
+            .write_module_file_with_name(&tool_bridge_client_directory_name(&self.rpc_tool_name))
     }
 
     fn write_client(&mut self) -> anyhow::Result<()> {
@@ -527,6 +516,7 @@ impl MoonBitToolBridgeGenerator {
             let variants = error_variant_names(body);
             let wire_error = body.stdout.is_some();
             writer.line("///|");
+            writer.line("#derive(Eq)");
             writer.line(format!("pub(all) enum {error_name} {{"));
             writer.indent();
             for (case, variant) in body.errors.iter().zip(&variants) {
@@ -540,7 +530,7 @@ impl MoonBitToolBridgeGenerator {
                 }
             }
             writer.dedent();
-            writer.line("} derive(Eq)");
+            writer.line("}");
             writer.blank();
 
             writer.line("///|");
@@ -1241,10 +1231,8 @@ mod tests {
             "{source}"
         );
         assert!(!source.contains("@tool.ToolClient::new(\"search\")"));
-        let manifest: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(target.join("moon.mod.json")).unwrap())
-                .unwrap();
-        assert_eq!(manifest["name"], "runtime-search-tool-guest-client");
+        let manifest = std::fs::read_to_string(target.join("moon.mod")).unwrap();
+        assert!(manifest.contains("name = \"runtime-search-tool-guest-client\""));
     }
 
     #[test]

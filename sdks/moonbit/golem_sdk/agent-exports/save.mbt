@@ -1,7 +1,8 @@
 ///|
+#derive(Debug)
 priv suberror SnapshotSaveError {
   SnapshotSaveError(String)
-} derive(Debug)
+}
 
 ///|
 /// Saves the component's state into a snapshot with a versioned envelope.

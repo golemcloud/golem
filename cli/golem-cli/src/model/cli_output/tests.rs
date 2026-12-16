@@ -5807,23 +5807,27 @@ fn arb_manifest_external_command() -> BoxedStrategy<crate::model::app_raw::Exter
     (
         arb_small_string(),
         proptest::option::of(arb_small_string()),
+        proptest::option::of(arb_small_string()),
         proptest::collection::hash_map(arb_small_string(), arb_small_string(), 0..3),
         proptest::collection::vec(arb_small_string(), 0..3),
         proptest::collection::vec(arb_small_string(), 0..3),
         proptest::collection::vec(arb_small_string(), 0..3),
         proptest::collection::vec(arb_small_string(), 0..3),
     )
-        .prop_map(|(command, dir, env, rmdirs, mkdirs, sources, targets)| {
-            crate::model::app_raw::ExternalCommand {
-                command,
-                dir,
-                env: env.into_iter().collect(),
-                rmdirs,
-                mkdirs,
-                sources,
-                targets,
-            }
-        })
+        .prop_map(
+            |(command, dir, moonbit_artifact, env, rmdirs, mkdirs, sources, targets)| {
+                crate::model::app_raw::ExternalCommand {
+                    command,
+                    moonbit_artifact,
+                    dir,
+                    env: env.into_iter().collect(),
+                    rmdirs,
+                    mkdirs,
+                    sources,
+                    targets,
+                }
+            },
+        )
         .boxed()
 }
 

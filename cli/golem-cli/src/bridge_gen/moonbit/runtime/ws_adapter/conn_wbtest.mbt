@@ -22,9 +22,9 @@ impl @io.Reader for TestTransport with fn _get_internal_buffer(self) {
 impl @io.Reader for TestTransport with fn _direct_read(
   _self,
   buf,
-  offset~ : Int,
-  max_len~ : Int,
-) -> Int {
+  offset~ : Int32,
+  max_len~ : Int32,
+) -> Int32 {
   if max_len == 0 {
     0
   } else {
@@ -37,9 +37,9 @@ impl @io.Reader for TestTransport with fn _direct_read(
 impl @io.Writer for TestTransport with fn write_once(
   _self,
   _buf,
-  offset~ : Int,
-  len~ : Int,
-) -> Int {
+  offset~ : Int32,
+  len~ : Int32,
+) -> Int32 {
   ignore(offset)
   len
 }
