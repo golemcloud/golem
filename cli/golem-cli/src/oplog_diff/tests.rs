@@ -3844,7 +3844,7 @@ impl WorkerClient for RecreatingService {
         }
         Ok(golem_client::model::GetOplogResponse {
             entries,
-            next: (index <= last_index).then(|| OplogCursor {
+            next: (index <= last_index).then_some(OplogCursor {
                 next_oplog_index: index,
                 current_component_revision: 0,
                 query_hash,
@@ -4100,7 +4100,7 @@ async fn a_diff_page_refuses_an_omitted_entry_of_a_recreated_agent() {
                 page.unwrap();
             }
             Some(_) => assert_eq!(
-                error_code(page.err().expect("a page of a recreated agent")).as_deref(),
+                error_code(page.expect_err("a page of a recreated agent")).as_deref(),
                 Some("AGENT_NOT_FOUND")
             ),
         }
@@ -4133,7 +4133,7 @@ async fn a_diff_page_refuses_an_owner_of_a_recreated_agent() {
                 second.unwrap();
             }
             Some(_) => assert_eq!(
-                error_code(second.err().expect("a page of a recreated agent")).as_deref(),
+                error_code(second.expect_err("a page of a recreated agent")).as_deref(),
                 Some("AGENT_NOT_FOUND")
             ),
         }

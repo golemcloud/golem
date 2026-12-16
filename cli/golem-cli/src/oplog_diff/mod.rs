@@ -1232,7 +1232,7 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
         pairs,
         not_compared,
         incomplete,
-        cursor: (!done).then(|| DiffCursor {
+        cursor: (!done).then_some(DiffCursor {
             alignment,
             a_fingerprint,
             b_fingerprint,
@@ -1644,7 +1644,7 @@ async fn read_operand(
                 match read_scanned(reads, operand, &mut entry_scan, index).await? {
                     ScannedEntry::Spent => None,
                     ScannedEntry::Expired => Some(AnchorLink::of(index, None)),
-                    ScannedEntry::Found(entry, _) => Some(AnchorLink::of(index, Some(&entry))),
+                    ScannedEntry::Found(entry, _) => Some(AnchorLink::of(index, Some(&*entry))),
                 },
             )
         })

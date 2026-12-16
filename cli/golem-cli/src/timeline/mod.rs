@@ -207,9 +207,9 @@ pub(crate) fn anchors_from_text(text: &str) -> Result<BTreeMap<OplogIndex, Ancho
             .map_err(|_| ())
     };
     (!text.is_empty())
-        .then(|| text.split(',').collect::<Vec<_>>())
-        .unwrap_or_default()
+        .then(|| text.split(','))
         .into_iter()
+        .flatten()
         .map(|anchor| {
             let (at, link) = anchor.split_once('=').ok_or(())?;
             let at = index(at)?;
@@ -765,7 +765,7 @@ pub(crate) enum ScannedEntry {
     /// The entry is below the retained start of the oplog.
     Expired,
     /// The entry, and the component revision that decodes it.
-    Found(PublicOplogEntry, ComponentRevision),
+    Found(Box<PublicOplogEntry>, ComponentRevision),
 }
 
 /// The scan for the component revisions of the entries of one oplog that one page reads by
@@ -821,7 +821,9 @@ impl EntryScan {
         self.granted_millis.get_or_insert(read.scan.limit.millis);
         self.point = Some(read.revision_scan);
         Ok(match read.entry {
-            Some(entry) => ScannedEntry::Found(entry.entry, read.revision_scan.component_revision),
+            Some(entry) => {
+                ScannedEntry::Found(Box::new(entry.entry), read.revision_scan.component_revision)
+            }
             None => ScannedEntry::Spent,
         })
     }
@@ -1028,7 +1030,7 @@ pub async fn read_timeline_page(
                 {
                     ScannedEntry::Spent => None,
                     ScannedEntry::Expired => Some(AnchorLink::of(index, None)),
-                    ScannedEntry::Found(entry, _) => Some(AnchorLink::of(index, Some(&entry))),
+                    ScannedEntry::Found(entry, _) => Some(AnchorLink::of(index, Some(&*entry))),
                 },
             )
         })
