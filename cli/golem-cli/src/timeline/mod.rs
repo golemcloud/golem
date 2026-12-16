@@ -502,12 +502,16 @@ struct Anchors {
 }
 
 impl Anchors {
+    /// Learns the link of the anchor at `index` from its entry on the page. A link that the
+    /// cursor carries for it stays: it is the link of the entry followed further up the chain.
     fn learn(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
         if matches!(
             entry,
             PublicOplogEntry::AgentInvocationStarted(_) | PublicOplogEntry::Start(_)
         ) {
-            self.links.insert(index, AnchorLink::of(index, Some(entry)));
+            self.links
+                .entry(index)
+                .or_insert_with(|| AnchorLink::of(index, Some(entry)));
         }
     }
 

@@ -1206,6 +1206,47 @@ async fn an_incomplete_page_continues_its_chain_of_anchors_where_it_stopped() {
     assert_eq!(pages, vec![(true, 29), (true, 29), (false, 4)]);
 }
 
+/// A page that reads an incomplete page again keeps what the cursor found about an anchor on the
+/// page, and does not learn it again from the entry. The entity call at 110 belongs to the
+/// invocation that starts at 2, and the HTTP call at 112 in the entity has 110 as its anchor.
+/// The second page shows 110 and stops at 111, whose anchor 100 needs more than one budget, and
+/// its cursor keeps the invocation of 110 for 112. If a page learned the parent link of 110 again
+/// from the page, it would read the anchor 2 with a new scan from the start of the oplog, and
+/// every page after it would stop at the same point.
+#[test]
+async fn a_page_read_again_keeps_the_invocation_that_the_cursor_found_for_an_anchor() {
+    let server = scanning_server(
+        vec![
+            started(2, 0xa, "first"),
+            started(100, 0xb, "second"),
+            resumed(103, Some(9)),
+            start(110, "golem::entity::invoke", Some(2)),
+            start(111, "http::client::send", Some(100)),
+            start(112, "http::client::send", Some(110)),
+        ],
+        112,
+        10,
+    );
+
+    let (entries, _) = read_all(&server, 3, 20).await;
+
+    assert_eq!(
+        entries,
+        vec![
+            entry(2, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+            entry(
+                100,
+                Some(0xb),
+                step(InvocationPhase::Started, Some("second"))
+            ),
+            entry(103, None, control("resume", 9)),
+            entry(110, Some(0xa), call("golem::entity::invoke")),
+            entry(111, Some(0xb), call("http::client::send")),
+            entry(112, Some(0xa), call("http::client::send")),
+        ]
+    );
+}
+
 /// A parent link of a cursor leads to an earlier anchor, as a parent on the oplog does, so that
 /// following the links ends. A cursor whose link leads to the same or a later anchor is refused
 /// when it is parsed.
