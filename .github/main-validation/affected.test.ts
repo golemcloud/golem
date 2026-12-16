@@ -13,6 +13,13 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(cwd, { recursive: true }))
 
+test("the planner suggests its own checks", () => {
+  const text = report([".github/main-validation/fixture-owners.ts"], cwd)
+  expect(text).toContain("npm --prefix .github/main-validation run check")
+  expect(text).toContain("npm --prefix .github/main-validation test")
+  expect(text).not.toContain("Unmapped")
+})
+
 test("local paths include both rename sides, staged reversions and untracked names without splitting lines", () => {
   const git = (...args: string[]) =>
     execFileSync("git", [

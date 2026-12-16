@@ -37,8 +37,10 @@ export function discoveryReport(paths: readonly string[], file?: string, root = 
   if (!file) {
     return [
       "No compiled test selection. Run a trusted harness separately (registration and generators run):",
-      "  cargo test -p golem-worker-executor-tests --test integration -- --discover-to \"$PWD/target/selection.json\" FILTER",
-      "Use a fresh absolute destination. Omit FILTER for reverse candidates. Then run cargo make affected --discovery target/selection.json."
+      "Replace FILTER with a test filter or omit it for reverse candidates. Use a fresh destination each time:",
+      "  report=\"$(mktemp -d)/selection.json\"",
+      "  cargo test -p golem-worker-executor-tests --test integration -- --discover-to \"$report\" FILTER",
+      "  cargo make affected --discovery \"$report\""
     ].join("\n")
   }
   const data: Discovery = JSON.parse(readFileSync(file, "utf8"))
@@ -92,12 +94,24 @@ export function discoveryReport(paths: readonly string[], file?: string, root = 
     }
   }
   if (!reasons.size) return [...lines, "No declared Wasm exports retained."].join("\n")
-  const { owners, issues } = resolveFixtureOwners(root, [...reasons.keys()])
+  const caseNames = (output: string) =>
+    [...reasons.get(output)!].map((n) => JSON.stringify(n)).join(", ") || "retained by planner"
+  let resolution
+  try {
+    resolution = resolveFixtureOwners(root, [...reasons.keys()])
+  } catch (error) {
+    lines.push(
+      `Build advice unavailable: cannot rule out other producers. ${error instanceof Error ? error.message : error}`
+    )
+    for (const output of reasons.keys()) lines.push(`${output}.wasm; ${caseNames(output)}`)
+    return lines.join("\n")
+  }
+  const { owners, issues } = resolution
   const builds = new Set<string>()
   for (const { output, app, preset, inputs } of owners) {
     const changed = paths.filter((p) => inputs.some((i) => p === i || p.startsWith(`${i}/`)))
     const state = exportState(join(root, "test-components", `${output}.wasm`))
-    const names = [...reasons.get(output)!].map((n) => JSON.stringify(n)).join(", ") || "retained by planner"
+    const names = caseNames(output)
     lines.push(`${output}.wasm (${app}:${preset}): ${state}; ${names}`)
     if (changed.length) {
       lines.push(`  Changed inputs: ${JSON.stringify(changed)}${filtered ? "" : `; reverse candidates: ${names}`}`)
@@ -113,6 +127,7 @@ export function discoveryReport(paths: readonly string[], file?: string, root = 
   }
   if (builds.size) {
     lines.push(
+      "Check test bodies for undeclared runtime file reads. A test can load a second Wasm file during a component update that these builds do not produce.",
       "Build separately after SDK and binding setup. Keep manifest migrations. Verify each top-level export and rerun discovery with the intended filters."
     )
   }

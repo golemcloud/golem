@@ -141,6 +141,11 @@ export function report(paths: readonly string[], cwd = process.cwd()): string {
       }
     }
     checkSdk(path)
+    if (path.startsWith(".github/main-validation/")) {
+      suggest(
+        "With Bun and the cargo-test-r version from .github/actions/setup-main-validation/action.yml on PATH:\n  npm --prefix .github/main-validation run check\n  npm --prefix .github/main-validation test"
+      )
+    }
     if (/\.rs$|(^|\/)Cargo\.(toml|lock)$|^\.cargo\/config\.toml$/.test(path)) {
       const match = owner(path)
       if (match) {

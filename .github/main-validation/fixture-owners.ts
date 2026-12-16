@@ -30,7 +30,7 @@ interface Manifest {
 }
 
 const sdkInputs: Record<string, string[]> = {
-  rust: ["sdks/rust", "golem-schema", "golem-schema-derive", "golem-rust-macro", "golem-tool-metadata"],
+  rust: ["Cargo.toml", "sdks/rust", "golem-schema", "golem-schema-derive", "golem-rust-macro", "golem-tool-metadata"],
   ts: ["sdks/ts", "sdks/javascript"],
   effect: ["sdks/effect", "sdks/javascript"],
   go: ["sdks/go", "dev-tools/go-bindgen", "dev-tools/go-bindgen-fixup"],
