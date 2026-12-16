@@ -60,14 +60,7 @@ impl CardTokenRecord {
             (CardId::Lent { invocation, .. }, Some(child)) => {
                 if child.id != token.card {
                     Some("the copy has another card ID")
-                } else if InvocationWallet::new(
-                    invocation.clone(),
-                    Some(child.clone()),
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .is_err()
-                {
+                } else if InvocationWallet::check_child(invocation, child).is_err() {
                     Some("the copy is not bound and confined to the invocation of its ID")
                 } else {
                     None

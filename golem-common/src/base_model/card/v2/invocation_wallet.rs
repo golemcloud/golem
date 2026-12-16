@@ -47,19 +47,8 @@ impl InvocationWallet {
         unpersisted: Vec<Card>,
         issued: Vec<Card>,
     ) -> Result<Self, InvocationWalletError> {
-        match &child {
-            Some(Card {
-                id: CardId::Lent { invocation: of, .. },
-                confinement: Some(confined),
-                bounds,
-                ..
-            }) if *of == invocation
-                && *confined == invocation
-                && bounds
-                    .iter()
-                    .any(|bound| matches!(bound, Bound::Invocation(to) if *to == invocation)) => {}
-            Some(_) => return Err(InvocationWalletError::Child),
-            None => {}
+        if let Some(child) = &child {
+            Self::check_child(&invocation, child)?;
         }
         match invocation {
             InvocationRef::Agent { .. } => {
@@ -85,6 +74,30 @@ impl InvocationWallet {
             unpersisted,
             issued,
         })
+    }
+
+    /// Whether `child` can be the child in the wallet of `invocation`: it has a lent card ID of
+    /// that invocation, and it is bound and confined to it.
+    pub fn check_child(
+        invocation: &InvocationRef,
+        child: &Card,
+    ) -> Result<(), InvocationWalletError> {
+        match child {
+            Card {
+                id: CardId::Lent { invocation: of, .. },
+                confinement: Some(confined),
+                bounds,
+                ..
+            } if of == invocation
+                && confined == invocation
+                && bounds
+                    .iter()
+                    .any(|bound| matches!(bound, Bound::Invocation(to) if to == invocation)) =>
+            {
+                Ok(())
+            }
+            _ => Err(InvocationWalletError::Child),
+        }
     }
 
     pub fn invocation(&self) -> &InvocationRef {
