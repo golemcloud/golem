@@ -1203,6 +1203,8 @@ struct FakeOplogs {
     /// The entries that the reads of single entries scanned for their component revisions. As
     /// with a cold status cache of the worker, every read without a revision scans.
     scanned: u64,
+    /// The reads of single entries whose allowance was spent before the read.
+    spent_reads: usize,
     /// The agents whose oplogs the caller may not read.
     denied: Vec<AgentId>,
     /// The indexes of the entries read one by one, outside an oplog page.
@@ -1223,6 +1225,7 @@ impl FakeOplogs {
             from_reads: 0,
             scan_budget: u64::MAX,
             scanned: 0,
+            spent_reads: 0,
             denied: Vec::new(),
             entries: Vec::new(),
             incarnations: HashMap::new(),
@@ -1323,6 +1326,9 @@ impl OplogReads for FakeOplogs {
     ) -> anyhow::Result<Option<PublicOplogEntryRead>> {
         self.check_incarnation(operand)?;
         self.entries.push(index);
+        if allowance.is_some_and(|left| left.entries == 0 || left.millis == 0) {
+            self.spent_reads += 1;
+        }
         if resume.is_some_and(|resume| resume.next_oplog_index > index) {
             bail!("the revision scan continues after the entry {index}");
         }
@@ -3324,6 +3330,41 @@ async fn a_late_owner_is_read_within_the_scan_budget() {
         assert_eq!(oplogs.scanned, 2 * (20 + 6 + 20), "page size {count}");
         assert_eq!(oplogs.from_reads, 0, "reads from an index");
     }
+}
+
+/// A page whose read of an owner spends the scan budget reads the owner of that owner on the
+/// next page, and does not ask the worker for it with a spent allowance: the owner of the inner
+/// call at 20 is the outer call at 8, whose read spends the 7 entries of the budget, and the
+/// owner of 8 is the start of the invocation at 1.
+#[test]
+async fn a_page_does_not_read_an_owner_with_a_spent_scan_budget() {
+    let oplog = || {
+        let mut oplog = vec![item(0xc, "in")];
+        oplog.extend((2..8).map(|_| item(0xb, "x")));
+        oplog.push(start(8, "outer", "r", Some(1)).1);
+        oplog.extend((9..20).map(|_| item(0xb, "y")));
+        oplog.push(nested_start(20, 8).1);
+        oplog.push(end(21, 20, "ok").1);
+        oplog.push(end(22, 8, "done").1);
+        oplog
+    };
+    let (a, b) = (invocation_operand(1, 0xc), invocation_operand(2, 0xc));
+    let whole = {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog()), (2, oplog())]);
+        result(
+            &follow(&mut oplogs, &a, &b, |_| ONE_PAGE, |_, _| {})
+                .await
+                .unwrap(),
+        )
+    };
+    let mut oplogs = FakeOplogs::new(vec![(1, oplog()), (2, oplog())]);
+    oplogs.scan_budget = 7;
+
+    let pages = follow(&mut oplogs, &a, &b, |_| 1, |_, _| {}).await.unwrap();
+
+    assert_eq!(result(&pages), whole);
+    assert!(pages.iter().any(|page| page.page.incomplete));
+    assert_eq!(oplogs.spent_reads, 0, "reads with a spent allowance");
 }
 
 /// The start of an invocation whose only entry is the last entry of the oplog is read within
