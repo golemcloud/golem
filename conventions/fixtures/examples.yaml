@@ -1,0 +1,93 @@
+- name: private context state
+  rule: cli-build-context-privacy
+  path: cli/golem-cli/src/app/context.rs
+  sources:
+    cli/golem-cli/src/app/context.rs: |
+      pub struct BuildContext { skip_up_to_date_checks: bool }
+      impl BuildContext {
+          pub fn skip_up_to_date_checks(&self) -> bool { self.skip_up_to_date_checks }
+      }
+  candidates: 1
+  incomplete: false
+  policyLabel: compliant
+- name: public owned context state
+  rule: cli-build-context-privacy
+  path: cli/golem-cli/src/app/context.rs
+  sources:
+    cli/golem-cli/src/app/context.rs: |
+      pub struct BuildContext { pub skip_up_to_date_checks: bool }
+      impl BuildContext {
+          pub fn skip_up_to_date_checks(&self) -> bool { self.skip_up_to_date_checks }
+      }
+  candidates: 1
+  incomplete: false
+  policyLabel: violation
+- name: declaration without accessors
+  rule: cli-build-context-privacy
+  path: cli/golem-cli/src/app/context.rs
+  sources:
+    cli/golem-cli/src/app/context.rs: |
+      pub struct BuildContext { pub skip_up_to_date_checks: bool }
+  candidates: 1
+  incomplete: true
+  policyLabel: insufficient_context
+- name: ordinary CLI action bypasses output helpers
+  rule: cli-output-routing
+  path: cli/golem-cli/src/command_handler/example.rs
+  sources:
+    cli/golem-cli/src/command_handler/example.rs: |
+      fn deploy() { println!("Deploying component"); }
+    cli/golem-cli/src/log.rs: |
+      pub fn log_action(action: &str, subject: &str) { logln(format!("{action} {subject}")); }
+      pub fn logln(message: String) { println!("{message}"); }
+  candidates: 1
+  incomplete: false
+  policyLabel: violation
+- name: literal raw payload exception
+  rule: cli-output-routing
+  path: cli/golem-cli/src/command_handler/example.rs
+  sources:
+    cli/golem-cli/src/command_handler/example.rs: |
+      fn stream_raw_payload(payload: &str) { print!("{payload}"); }
+    cli/golem-cli/src/log.rs: |
+      pub fn log_action(action: &str, subject: &str) { logln(format!("{action} {subject}")); }
+      pub fn logln(message: String) { println!("{message}"); }
+  candidates: 1
+  incomplete: false
+  policyLabel: compliant
+- name: routed CLI action is not a direct-print candidate
+  rule: cli-output-routing
+  path: cli/golem-cli/src/command_handler/example.rs
+  sources:
+    cli/golem-cli/src/command_handler/example.rs: |
+      fn deploy() { log_action("Deploying", "component"); }
+  candidates: 0
+  incomplete: false
+  policyLabel: compliant
+- name: missing output infrastructure
+  rule: cli-output-routing
+  path: cli/golem-cli/src/command_handler/example.rs
+  sources:
+    cli/golem-cli/src/command_handler/example.rs: |
+      fn deploy() { println!("Deploying component"); }
+  candidates: 1
+  incomplete: true
+  policyLabel: insufficient_context
+- name: structured registry attributes
+  rule: registry-structured-logging
+  path: golem-registry-service/src/service/example.rs
+  sources:
+    golem-registry-service/src/service/example.rs: |
+      fn log_failure(error: &str) { tracing::warn!(error = %error, "Deployment failed"); }
+  candidates: 1
+  incomplete: false
+  policyLabel: compliant
+- name: interpolated registry error
+  rule: registry-structured-logging
+  path: golem-registry-service/src/service/example.rs
+  sources:
+    golem-registry-service/src/service/example.rs: |
+      fn log_failure(error: &str) { tracing::warn!("Deployment failed: {error}"); }
+  candidates: 1
+  incomplete: false
+  policyLabel: violation

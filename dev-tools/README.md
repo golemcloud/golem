@@ -51,6 +51,15 @@ Run its checks separately with `--manifest-path dev-tools/go-bindgen/Cargo.toml`
 `cargo make validate-sdk-go` runs these checks because `dev-tools-tests` does not cover
 this workspace.
 
+## Convention checks
+
+`convention-check/` is an independent Cargo workspace, excluded from this std-only
+workspace. It uses YAML, JSON, globs and source hashes to prepare scoped convention
+evidence without model calls. Run `cargo make conventions prepare` from the repository
+root and `cargo make check-conventions` for its separate validation. The existing
+`dev-tools-tests` task does not cover it. See [the rule and Amp guide](../conventions/README.md)
+for prerequisites, examples and opt-in model-assisted checking.
+
 ## Tools
 
 - **`go-bindgen-fixup`** — post-processes the generated Go SDK bindings (`sdks/go/golem/internal/wit`)

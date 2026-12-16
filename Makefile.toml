@@ -11,6 +11,8 @@ extend = [{ path = "Makefile.sdk-validation.toml" }, { path = "Makefile.main-val
 # - `cargo make clean --dry-run`: previews cache cleanup without running golem clean or deleting files
 # - `cargo make check`: runs rustfmt and clippy checks without applying any fix
 # - `cargo make fix`: runs rustfmt and clippy checks and applies fixes
+# - `cargo make conventions prepare`: prepares scoped convention evidence without model calls; see conventions/README.md
+# - `cargo make check-conventions`: validates the separate convention tool, rules and fixtures without model calls
 # - `cargo make unit-tests`: runs unit tests only
 # - `cargo make js-guest-tests`: bundles fresh SDK fixture sources and runs process-free JS guest tests; see golem-js-guest-tests/README.md
 # - `cargo make prepare-js-guest-tests`: prepares only the JS bundles for native test iteration
@@ -3241,6 +3243,24 @@ echo "validated ${artifact_count} external built-in artifacts"
 description = "Builds representative components and assembles a local size and retention report"
 command = "cargo"
 args = ["run", "--package", "golem-size-analysis", "--", "report", "--out", "tmp/component-size-report", "${@}"]
+
+[tasks.conventions]
+description = "Prepare scoped convention evidence without model calls (use --help for options)"
+command = "cargo"
+args = ["run", "--quiet", "--locked", "--manifest-path", "dev-tools/convention-check/Cargo.toml", "--", "${@}"]
+
+[tasks.check-conventions]
+description = "Validate convention rules, fixtures and orchestration without model calls"
+script_runner = "@duckscript"
+script = '''
+manifest = set dev-tools/convention-check/Cargo.toml
+exec --fail-on-error cargo fmt --manifest-path ${manifest} -- --check
+exec --fail-on-error cargo clippy --locked --manifest-path ${manifest} --all-targets -- -D warnings
+exec --fail-on-error cargo test --locked --manifest-path ${manifest}
+exec --fail-on-error cargo run --quiet --locked --manifest-path ${manifest} -- validate
+exec --fail-on-error cargo run --quiet --locked --manifest-path ${manifest} -- fixtures
+exec --fail-on-error bun test conventions/review.test.ts
+'''
 
 ## ** BUILD TEST COMPONENTS **
 

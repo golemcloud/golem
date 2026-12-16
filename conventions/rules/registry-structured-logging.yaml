@@ -1,0 +1,17 @@
+id: registry-structured-logging
+language: Rust
+scope:
+  paths: ['golem-registry-service/src/**/*.rs']
+  exclude: ['**/tests/**']
+selector:
+  kind: macro_invocation
+  regex: '^(tracing::)?(debug|info|warn|error|trace)!'
+policy: >-
+  Use tracing with a static message and dynamic values in structured attributes.
+  Keep error causes in an error attribute, use % for Display and ? for Debug, and
+  do not interpolate dynamic values into the message. Follow the structured
+  service logging convention; do not apply the CLI user-output convention here.
+exceptions:
+  - A literal message without dynamic values needs no attributes.
+  - A required external logging API can use its own format at the adapter boundary when the supplied source establishes that requirement.
+context: []

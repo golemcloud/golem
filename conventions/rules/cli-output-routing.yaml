@@ -1,0 +1,25 @@
+id: cli-output-routing
+language: Rust
+scope:
+  paths: ['cli/golem-cli/src/command_handler/**/*.rs']
+  exclude: []
+selector:
+  kind: function_item
+  has:
+    kind: macro_invocation
+    regex: '^(std::)?(eprintln|println|print|eprint)!'
+    stopBy: end
+policy: >-
+  Command handlers route user-facing actions, warnings and ordinary text through
+  the existing CLI log helpers and output handling. Direct printing must not
+  bypass output selection, structured output, indentation or buffering. Judge
+  the role of the output in the whole supplied function, not just the macro name.
+exceptions:
+  - An explicitly owned raw or streaming output path can write directly when ordinary log routing would change its protocol or contents.
+  - A test-only capture or fixture can use direct output when it is not a production command path.
+context:
+  - role: output-helpers
+    paths: ['cli/golem-cli/src/log.rs']
+    selector:
+      kind: function_item
+      regex: 'fn (log_action|log_warn|logln)\b'
