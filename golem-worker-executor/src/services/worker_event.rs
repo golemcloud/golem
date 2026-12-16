@@ -41,7 +41,14 @@ pub trait WorkerEventService: Send + Sync {
     /// Gets a string representation of the worker's stderr stream. The stream is truncated to the last
     /// N elements and may be further truncated by guest language specific matchers. Warning and error level
     /// structured log entries are also included. The stream is guaranteed to contain information only emitted during the _last_ invocation.
+    /// Only for code that runs without an invocation ID, such as a snapshot hook; an invocation's
+    /// failure uses [`Self::get_invocation_errors`].
     fn get_last_invocation_errors(&self) -> String;
+
+    /// Like [`Self::get_last_invocation_errors`], but holds only the live stderr and log entries
+    /// that the attempts of `invocation_id` wrote. Entries of concurrent invocations and entries
+    /// without an invocation ID are left out.
+    fn get_invocation_errors(&self, invocation_id: &InvocationId) -> String;
 
     /// Like [`Self::get_last_invocation_errors`], but when the bounded history no longer holds
     /// the start of the invocation, it returns the retained stderr. Only a periodic snapshot save
@@ -144,6 +151,18 @@ impl WorkerEventService for WorkerEventServiceDefault {
         self.last_invocation_errors(false)
     }
 
+    fn get_invocation_errors(&self, invocation_id: &InvocationId) -> String {
+        let ring_cons = self.ring_cons.lock().unwrap();
+        let chunks: Vec<u8> = ring_cons
+            .iter()
+            .filter(|entry| entry.is_live)
+            .filter_map(|entry| error_chunk(&entry.event))
+            .filter(|(id, _)| id.as_ref() == Some(invocation_id))
+            .flat_map(|(_, chunk)| chunk)
+            .collect();
+        String::from_utf8_lossy(&chunks).to_string()
+    }
+
     fn get_periodic_save_errors(&self) -> String {
         self.last_invocation_errors(true)
     }
@@ -159,57 +178,41 @@ impl WorkerEventServiceDefault {
         let mut first_seen_invocation = None;
 
         for event in history.iter().rev() {
-            match &event.event {
-                InternalWorkerEvent::StdErr { bytes, .. } if event.is_live => {
-                    current_stderr_chunks_batch.push(bytes.clone());
+            if event.is_live
+                && let Some((_, chunk)) = error_chunk(&event.event)
+            {
+                current_stderr_chunks_batch.push(chunk);
+                continue;
+            }
+            // The newest start, live or replayed, begins the last invocation. Going back, the
+            // starts of its earlier attempts keep collecting, and the replayed starts of other
+            // invocations between two attempts are skipped.
+            let InternalWorkerEvent::InvocationStart {
+                function,
+                invocation_id,
+                ..
+            } = &event.event
+            else {
+                continue;
+            };
+            match &first_seen_invocation {
+                None => {
+                    first_seen_invocation = Some((function, invocation_id));
+                    stderr_chunks.extend(std::mem::take(&mut current_stderr_chunks_batch));
                 }
-                InternalWorkerEvent::Log {
-                    level,
-                    context,
-                    message,
-                    ..
-                } if event.is_live
-                    && (level == &LogLevel::Warn
-                        || level == &LogLevel::Error
-                        || level == &LogLevel::Critical) =>
+                Some((expected_function, expected_invocation_id))
+                    if function == *expected_function
+                        && invocation_id == *expected_invocation_id =>
                 {
-                    let line = format!(
-                        "[{}] [{}] {}\n",
-                        (*level).to_string().to_uppercase(),
-                        context,
-                        message
-                    );
-                    current_stderr_chunks_batch.push(line.as_bytes().to_vec());
+                    // The previous function we saw was a retry of this one. Keep collection logs.
+                    // Note that deduplication of logs will ensure that there is only one live entry for all log messages between all retries of the invocation.
+                    stderr_chunks.extend(std::mem::take(&mut current_stderr_chunks_batch));
                 }
-                // The newest start, live or replayed, begins the last invocation. Going back, the
-                // starts of its earlier attempts keep collecting, and the replayed starts of other
-                // invocations between two attempts are skipped.
-                InternalWorkerEvent::InvocationStart {
-                    function,
-                    invocation_id,
-                    ..
-                } => {
-                    match &first_seen_invocation {
-                        None => {
-                            first_seen_invocation = Some((function, invocation_id));
-                            stderr_chunks.extend(std::mem::take(&mut current_stderr_chunks_batch));
-                        }
-                        Some((expected_function, expected_invocation_id))
-                            if function == *expected_function
-                                && invocation_id == *expected_invocation_id =>
-                        {
-                            // The previous function we saw was a retry of this one. Keep collection logs.
-                            // Note that deduplication of logs will ensure that there is only one live entry for all log messages between all retries of the invocation.
-                            stderr_chunks.extend(std::mem::take(&mut current_stderr_chunks_batch));
-                        }
-                        Some(_) if !event.is_live => {}
-                        Some(_) => {
-                            // beginning of a different function, the last chunk of logs is unrelated
-                            break;
-                        }
-                    }
+                Some(_) if !event.is_live => {}
+                Some(_) => {
+                    // beginning of a different function, the last chunk of logs is unrelated
+                    break;
                 }
-                _ => {}
             }
         }
         // A full history can evict the start of the invocation whose stderr it still holds.
@@ -218,6 +221,34 @@ impl WorkerEventServiceDefault {
         }
         stderr_chunks.reverse();
         String::from_utf8_lossy(&stderr_chunks.concat()).to_string()
+    }
+}
+
+/// The stderr bytes, or the line of a warning or error level log entry, with the invocation that
+/// wrote it.
+fn error_chunk(event: &InternalWorkerEvent) -> Option<(Option<InvocationId>, Vec<u8>)> {
+    match event {
+        InternalWorkerEvent::StdErr {
+            bytes,
+            invocation_id,
+            ..
+        } => Some((*invocation_id, bytes.clone())),
+        InternalWorkerEvent::Log {
+            level,
+            context,
+            message,
+            invocation_id,
+            ..
+        } if matches!(level, LogLevel::Warn | LogLevel::Error | LogLevel::Critical) => {
+            let line = format!(
+                "[{}] [{}] {}\n",
+                (*level).to_string().to_uppercase(),
+                context,
+                message
+            );
+            Some((*invocation_id, line.into_bytes()))
+        }
+        _ => None,
     }
 }
 
@@ -239,6 +270,7 @@ mod tests {
     use crate::model::event::InternalWorkerEvent;
     use crate::services::worker_event::{WorkerEventService, WorkerEventServiceDefault};
     use futures::StreamExt;
+    use golem_common::model::LogLevel;
     use std::sync::Arc;
     use std::time::Duration;
     use test_r::{test, timeout};
@@ -289,6 +321,31 @@ mod tests {
             false,
         );
         assert_eq!(svc.get_last_invocation_errors(), "current invocation\n");
+    }
+
+    #[test]
+    fn invocation_errors_hold_only_what_the_invocation_wrote() {
+        let failed = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+        let concurrent = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+        let stderr = |text: &str, id| InternalWorkerEvent::stderr(text.as_bytes().to_vec(), id);
+        let log = |level, message: &str, id| InternalWorkerEvent::log(level, "ctx", message, id);
+        let svc = WorkerEventServiceDefault::new(16, 16);
+        svc.emit_invocation_start("fail", &failed, true);
+        svc.emit_event(stderr("failed first attempt\n", Some(failed)), true);
+        svc.emit_invocation_start("write", &concurrent, true);
+        svc.emit_event(stderr("concurrent\n", Some(concurrent)), true);
+        svc.emit_event(stderr("agent level\n", None), true);
+        svc.emit_event(log(LogLevel::Warn, "failed warns", Some(failed)), true);
+        svc.emit_event(log(LogLevel::Info, "failed informs", Some(failed)), true);
+        svc.emit_event(stderr("failed replayed\n", Some(failed)), false);
+        svc.emit_invocation_start("fail", &failed, true);
+        svc.emit_event(stderr("failed retry\n", Some(failed)), true);
+
+        assert_eq!(
+            svc.get_invocation_errors(&failed),
+            "failed first attempt\n[WARN] [ctx] failed warns\nfailed retry\n"
+        );
+        assert_eq!(svc.get_invocation_errors(&concurrent), "concurrent\n");
     }
 
     #[test]

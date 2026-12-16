@@ -2486,8 +2486,8 @@ async fn two_invocations_on_long_timers_suspend_and_both_resume(
 }
 
 /// A trap in B stops every running invocation: A, which waits on a promise, ends with B's trap
-/// too, instead of running on or waiting for ever. The `Error` of the trap names B, whose code
-/// trapped, and the agent fails.
+/// too, instead of running on or waiting for ever, without B's stderr. The `Error` of the trap
+/// names B, whose code trapped, and the agent fails.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
@@ -2542,8 +2542,12 @@ async fn a_trap_in_one_invocation_stops_every_running_invocation(
         .await??
         .expect_err("B's trap stops A");
     assert!(
-        a.to_string().contains("trap_when_released traps"),
+        a.to_string().contains("trap_when_released::"),
         "A gets B's trap: {a}"
+    );
+    assert!(
+        !a.to_string().contains("trap_when_released traps"),
+        "A gets none of B's stderr: {a}"
     );
 
     let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
@@ -2641,9 +2645,8 @@ async fn trap_after_concurrent_stderr(
     Ok(failure.to_string())
 }
 
-/// B's trap returns no stderr of C, which ran while B waited, when C's stderr fills the bounded
-/// event history and evicts the starts of both invocations: without a start, no stderr has a
-/// known invocation.
+/// B's trap returns its own stderr and none of C's, which ran while B waited: C started after B,
+/// and 200 lines also evict the starts of both invocations from the bounded event history.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
@@ -2653,11 +2656,18 @@ async fn a_trap_returns_no_stderr_of_a_concurrent_invocation(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let failure = trap_after_concurrent_stderr(deps, last_unique_id, agent_sdk_rust, 200).await?;
-    assert!(
-        !failure.contains("write_stderr line"),
-        "B's failure carries C's stderr: {failure}"
-    );
+    for lines in [20, 200] {
+        let failure =
+            trap_after_concurrent_stderr(deps, last_unique_id, agent_sdk_rust, lines).await?;
+        assert!(
+            !failure.contains("write_stderr line"),
+            "{lines} lines: B's failure carries C's stderr: {failure}"
+        );
+        assert!(
+            failure.contains("trap_when_released traps"),
+            "{lines} lines: B's failure carries its own stderr: {failure}"
+        );
+    }
     Ok(())
 }
 

@@ -1147,7 +1147,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                     .exclusive_ref()?
                                     .get_public_state()
                                     .event_service()
-                                    .get_last_invocation_errors(),
+                                    .get_invocation_errors(idempotency_key),
                             },
                         });
                     }
@@ -1204,7 +1204,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                 .exclusive_ref()?
                                 .get_public_state()
                                 .event_service()
-                                .get_last_invocation_errors();
+                                .get_invocation_errors(idempotency_key);
                             return Err(WorkerExecutorError::PreviousInvocationFailed {
                                 error,
                                 stderr,
