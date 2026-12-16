@@ -48,6 +48,7 @@ test("release copies use inherited templates and versioned overrides, not manife
     "it_agent_update_v2_release",
     "it_agent_update_release",
     "golem_it_gc_initializer_release",
+    "oplog_processor_go",
     "golem_it_agent_sdk_moonbit_gc"
   ])
   expect(owners.map(({ app, preset }) => [app, preset])).toEqual([
@@ -55,6 +56,7 @@ test("release copies use inherited templates and versioned overrides, not manife
     ["agent-updates-v1", "release"],
     ["agent-updates-v2", "release"],
     ["gc-heap", "release"],
+    ["oplog-processor-go", "release"],
     ["agent-sdk-moonbit", "release-gc"]
   ])
   expect(issues.map((i) => i.output)).toEqual(["it_agent_update_release"])

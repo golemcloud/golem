@@ -17,7 +17,7 @@ export interface FixtureIssue {
 }
 
 interface Layer {
-  templates?: string
+  templates?: string | string[]
   guestLanguage?: string
   customCommands?: { copy?: { command: string }[] }
   presets?: Record<string, Layer>
@@ -38,9 +38,10 @@ const sdkInputs: Record<string, string[]> = {
   scala: ["sdks/scala"]
 }
 
-// Only the test manifests' comma-separated inheritance and copy overrides matter here.
+// Only the test manifests' inheritance and copy overrides matter here.
 function* layers(layer: Layer, templates: Record<string, Layer>, stack: string[] = []): Generator<Layer> {
-  for (const name of layer.templates?.split(/\s*,\s*/) ?? []) {
+  const parents = typeof layer.templates === "string" ? layer.templates.split(/\s*,\s*/) : layer.templates ?? []
+  for (const name of parents) {
     if (stack.includes(name)) throw new Error(`Cyclic fixture template: ${name}`)
     if (Object.hasOwn(templates, name)) yield* layers(templates[name]!, templates, [...stack, name])
     else if (["rust", "ts", "go", "effect"].includes(name)) yield { guestLanguage: name }

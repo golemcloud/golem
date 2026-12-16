@@ -544,7 +544,7 @@ if [ "$single_group" = "false" ] || [ "$group" = "effect" ]; then
   NODE_GROUP_LABEL="Effect" build_node_apps "${effect_test_apps[@]}"
 fi
 
-if [ "$clean_only" = false ] && [ "$check_only" = false ]; then
+if [ -z "$selected_app" ] && [ "$clean_only" = false ] && [ "$check_only" = false ]; then
   if { [ "$single_group" = false ] || [[ "$group" == ts || "$group" == ts-1 ]]; } &&
     ! restore_fixture oplog-processor-js ts; then
     node oplog-processor-js/build.mjs ts
