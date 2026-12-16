@@ -394,6 +394,11 @@ impl Waiter {
         self.tx.is_closed()
     }
 
+    fn awaits_allocation(&self) -> bool {
+        self.tx.borrow().outcome == WaiterOutcome::Pending
+    }
+
+    // Available waiters still represent demand until they claim allocation.
     fn is_pending(&self) -> bool {
         !self.is_closed()
             && self
@@ -408,8 +413,11 @@ impl Waiter {
         let elapsed_ms = (jiff::Timestamp::now() - self.last_credit_value_at)
             .as_millis()
             .max(0) as f64;
-        let accrued = (elapsed_ms * self.credit_rate) as i64;
-        (self.last_credit_value + accrued).min(self.max_credit)
+        let accrued =
+            (elapsed_ms * self.credit_rate).clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+        self.last_credit_value
+            .saturating_add(accrued)
+            .min(self.max_credit)
     }
 
     /// Priority score: credit / amount. Higher is more deserving.
@@ -736,7 +744,7 @@ impl GrpcQuotaService {
                     _ => WaiterOutcome::Pending,
                 }
             };
-            waiter.tx.send_if_modified(|old| {
+            let changed = waiter.tx.send_if_modified(|old| {
                 if *old == state {
                     false
                 } else {
@@ -744,6 +752,15 @@ impl GrpcQuotaService {
                     true
                 }
             });
+            if changed {
+                debug!(
+                    amount = waiter.amount,
+                    estimated_wait_nanos = state.estimated_wait_time.map(|d| d.as_nanos() as u64),
+                    inline_wait_threshold_nanos = self.inline_wait_threshold.as_nanos() as u64,
+                    outcome = ?state.outcome,
+                    "quota waiter state changed"
+                );
+            }
             if waiter.is_closed() {
                 if state.outcome == WaiterOutcome::Available
                     && let TrackedLease::Bounded(b) = &mut lease
@@ -765,7 +782,13 @@ impl GrpcQuotaService {
                             state.inline_deadline.map_or(next, |(at, _)| at.min(next))
                         })
                     }
-                    TrackedLease::Bounded(_) | TrackedLease::Lost if was_available => Some(now),
+                    TrackedLease::Bounded(_) | TrackedLease::Lost => {
+                        if was_available {
+                            Some(now)
+                        } else {
+                            slot.next_demand
+                        }
+                    }
                     _ => None,
                 };
                 next_demand = next_demand.into_iter().chain(due).min();
@@ -813,10 +836,7 @@ impl GrpcQuotaService {
                 }
                 slot.next_demand = None;
                 svc.process_waiters(&mut slot, &key);
-                if slot
-                    .waiters
-                    .iter()
-                    .any(|w| w.tx.borrow().outcome == WaiterOutcome::Pending)
+                if slot.waiters.iter().any(Waiter::awaits_allocation)
                     && !shutdown_token.is_cancelled()
                 {
                     async {
@@ -861,11 +881,7 @@ impl GrpcQuotaService {
                 // only the baseline share of the pool. If waiters remain queued,
                 // follow up with a demand-carrying renewal so they are served now
                 // instead of at the lease's near-expiry renewal.
-                if slot
-                    .waiters
-                    .iter()
-                    .any(|w| w.tx.borrow().outcome == WaiterOutcome::Pending)
-                {
+                if slot.waiters.iter().any(Waiter::awaits_allocation) {
                     self.demand_renewal(key, slot).await;
                 }
             }
@@ -932,10 +948,7 @@ impl GrpcQuotaService {
                 tracing::warn!(error = %err, "Demand renewal batch renew failed");
             }
         }
-        if slot
-            .waiters
-            .iter()
-            .any(|w| w.tx.borrow().outcome == WaiterOutcome::Pending)
+        if slot.waiters.iter().any(Waiter::awaits_allocation)
             && let TrackedLease::Bounded(b) = &slot.lease
             && let ResourceLimit::Rate(rate) = &b.resource_limit
         {
@@ -1133,10 +1146,7 @@ impl GrpcQuotaService {
                         Ok(new_lease) => {
                             slot.lease = Self::from_quota_lease(&new_lease);
                             self.process_waiters(&mut slot, key);
-                            if slot
-                                .waiters
-                                .iter()
-                                .any(|w| w.tx.borrow().outcome == WaiterOutcome::Pending)
+                            if slot.waiters.iter().any(Waiter::awaits_allocation)
                                 && matches!(&slot.lease, TrackedLease::Bounded(lease)
                                     if can_grant_reservation(Instant::now(), lease.expires_at))
                             {
@@ -1185,11 +1195,7 @@ impl GrpcQuotaService {
                         // remain queued, follow up with a demand-carrying renewal
                         // so they are served now instead of at the lease's
                         // near-expiry renewal.
-                        if slot
-                            .waiters
-                            .iter()
-                            .any(|w| w.tx.borrow().outcome == WaiterOutcome::Pending)
-                        {
+                        if slot.waiters.iter().any(Waiter::awaits_allocation) {
                             self.demand_renewal(key, &mut slot).await;
                         }
                     }
@@ -1285,6 +1291,7 @@ impl QuotaService for GrpcQuotaService {
 
     async fn try_reserve(&self, interest: &mut LeaseInterest, amount: u64) -> ReserveResult {
         let key: ResourceKey = (interest.environment_id, interest.resource_name.clone());
+        debug!(amount, environment_id = %key.0, resource_name = %key.1, "reserving quota units");
 
         let slot_mutex = self
             .get_slot(&key)
@@ -1360,6 +1367,7 @@ impl QuotaService for GrpcQuotaService {
                     enforcement_action,
                     estimated_wait_time,
                 } => {
+                    receiver.entry = Weak::new();
                     return ReserveResult::InsufficientAllocation {
                         enforcement_action,
                         estimated_wait_nanos: estimated_wait_time.map(|d| d.as_nanos() as u64),
@@ -1384,10 +1392,7 @@ impl QuotaService for GrpcQuotaService {
                             slot = slot_mutex.inner.lock() => slot,
                         };
                         service.process_waiters(&mut slot, &key);
-                        if slot
-                            .waiters
-                            .iter()
-                            .any(|w| w.tx.borrow().outcome == WaiterOutcome::Pending)
+                        if slot.waiters.iter().any(Waiter::awaits_allocation)
                             && !service.shutdown_token.is_cancelled()
                         {
                             service.notify_demand(&key, &mut slot).await;
