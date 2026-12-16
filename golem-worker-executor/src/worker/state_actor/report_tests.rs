@@ -1097,8 +1097,8 @@ async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins(
     );
     let promise = actor.status().await.promises[&1].clone();
     assert_eq!(
-        promise.value_entry,
-        Some(OplogIndex::from_u64(*completion_index))
+        promise.state,
+        PromiseState::Sent(OplogIndex::from_u64(*completion_index))
     );
     assert_eq!(
         send(1, 5).await,
@@ -1231,9 +1231,8 @@ async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins(
     assert_eq!(send(2, 3).await, SendOutcome::Accepted);
     let status = actor.status().await;
     assert_eq!(status.status, AgentStatus::Failed, "the owner stays failed");
-    assert_eq!(
-        status.promises[&2].state,
-        golem_common::model::agent::PromiseState::Sent,
+    assert!(
+        matches!(status.promises[&2].state, PromiseState::Sent(_)),
         "a failed owner keeps the send"
     );
 }

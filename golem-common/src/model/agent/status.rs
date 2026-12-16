@@ -978,7 +978,8 @@ pub struct WebhookRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
 pub enum PromiseState {
     Open,
-    Sent,
+    /// The `PromiseCompleted` entry of the first send.
+    Sent(OplogIndex),
 }
 
 /// A promise of the owner, folded from its oplog.
@@ -988,8 +989,6 @@ pub struct PromiseRecord {
     /// The `PromiseCreated` entry, which holds the schema of the value.
     pub schema_entry: OplogIndex,
     pub state: PromiseState,
-    /// The `PromiseCompleted` entry of the first send.
-    pub value_entry: Option<OplogIndex>,
     /// The invocation that created the promise. The promise belongs to the owner and stays
     /// open after this invocation ends.
     pub creating_invocation_id: InvocationId,

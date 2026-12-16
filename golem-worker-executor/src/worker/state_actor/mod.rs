@@ -334,7 +334,7 @@ pub(super) fn send_decision(
         }
         SendTarget::Promise { number } => match status.promises.get(number) {
             None => Some(SendOutcome::Refused(SendRefusal::UnknownPromise)),
-            Some(promise) if promise.state == PromiseState::Sent => {
+            Some(promise) if matches!(promise.state, PromiseState::Sent(_)) => {
                 Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
             }
             Some(_) => None,

@@ -362,13 +362,12 @@ fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
     let whole = fold(AgentStatusRecord::default(), entries.clone());
     assert_eq!(whole.webhooks[&3].state, WebhookState::Closed);
     assert!(!whole.webhooks[&3].gate_open);
-    assert_eq!(whole.promises[&4].state, PromiseState::Sent);
+    assert_eq!(
+        whole.promises[&4].state,
+        PromiseState::Sent(OplogIndex::from_u64(5))
+    );
     assert_eq!(whole.promises[&4].creating_invocation_id, creator);
     assert_eq!(whole.promises[&4].schema_entry, OplogIndex::from_u64(2));
-    assert_eq!(
-        whole.promises[&4].value_entry,
-        Some(OplogIndex::from_u64(5))
-    );
     assert_eq!(whole.next_webhook_or_promise_number, Some(5));
     assert_eq!(
         send_decision(&whole, &SendTarget::Promise { number: 4 }),
@@ -611,7 +610,6 @@ fn a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used() {
     );
     let promise = &status.promises[&1];
     assert_eq!(promise.state, PromiseState::Open, "the send was reverted");
-    assert_eq!(promise.value_entry, None);
     assert_eq!(
         send_decision(&status, &SendTarget::Promise { number: 1 }),
         None,

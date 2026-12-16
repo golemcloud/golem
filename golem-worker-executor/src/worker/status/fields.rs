@@ -1338,7 +1338,6 @@ impl WebhookAndPromiseFields {
                     self.promises.entry(*number).or_insert(PromiseRecord {
                         schema_entry: *index,
                         state: PromiseState::Open,
-                        value_entry: None,
                         creating_invocation_id: *creating_invocation_id,
                     });
                 }
@@ -1356,8 +1355,7 @@ impl WebhookAndPromiseFields {
                     if let Some(promise) = self.promises.get_mut(number)
                         && promise.state == PromiseState::Open
                     {
-                        promise.state = PromiseState::Sent;
-                        promise.value_entry = Some(*index);
+                        promise.state = PromiseState::Sent(*index);
                     }
                 }
                 OplogEntry::PendingAgentInvocation {

@@ -310,8 +310,10 @@ fn assert_holds_the_delivery_and_the_sent_promise(
             .any(|pending| pending.has_idempotency_key(&invocation_id)),
         "the delivery is a pending invocation of the owner"
     );
-    assert_eq!(status.promises[&PROMISE].state, PromiseState::Sent);
-    assert!(status.promises[&PROMISE].value_entry.is_some());
+    assert!(matches!(
+        status.promises[&PROMISE].state,
+        PromiseState::Sent(_)
+    ));
     assert_eq!(status.next_webhook_or_promise_number, Some(PROMISE + 1));
 }
 
