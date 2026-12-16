@@ -26,6 +26,7 @@ mod domain_registration;
 mod environment;
 mod environment_plugin_grants;
 mod http_api_deployment;
+mod oplog_entry;
 mod permission_share;
 mod plugin_registration;
 mod reports;
