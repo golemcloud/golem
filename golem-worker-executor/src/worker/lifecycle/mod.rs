@@ -338,6 +338,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
+        // No target revision can make a refused source run an update, so the refusal does not
+        // wait for the target's metadata. A source that fails after this decision is refused by
+        // the admission's recheck in the state actor.
+        let decision = update_decision(&metadata.last_known_status.status, mode, disable_wakeup);
+        if decision == UpdateDecision::Ignore {
+            return Err(update_refusal(metadata.last_known_status.status));
+        }
+
         // A worker's durable agent mode selects its oplog namespace and cannot change across
         // component revisions. Unknown revisions are still queued so the update loop records the
         // canonical FailedUpdate entry. Automatic updates defer every target lookup until their
@@ -369,11 +377,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     persisted_mode,
                 )));
             }
-        }
-
-        let decision = update_decision(&metadata.last_known_status.status, mode, disable_wakeup);
-        if decision == UpdateDecision::Ignore {
-            return Err(update_refusal(metadata.last_known_status.status));
         }
 
         match mode {
