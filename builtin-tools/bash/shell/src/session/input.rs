@@ -1,0 +1,346 @@
+//! The standard input of an interactive session: the bytes its caller sends, read in order by the
+//! session's line reader and by the foreground command, as a terminal's input is shared by bash
+//! and the program it runs.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
+
+use brush_core::openfiles::{OpenFile, Stream};
+
+/// The most bytes [`SessionInput::send`] queues that the shell has not read.
+const CAPACITY: usize = 64 << 10;
+
+/// The number of the next [`SessionInput`] handle.
+static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct Shared {
+    buffer: VecDeque<u8>,
+    ended: bool,
+    hung_up: bool,
+    /// The readers and senders that wait for a change: one waker for each handle, which each
+    /// poll through that handle replaces.
+    waiting: Vec<(usize, Waker)>,
+    /// The one task that waits for a hang-up; each poll replaces it.
+    hang_up_waiter: Option<Waker>,
+}
+
+impl Shared {
+    /// Wakes `waker` at the next change, in place of the waker that `handle` left before.
+    fn wait(&mut self, handle: usize, waker: &Waker) {
+        match self
+            .waiting
+            .iter_mut()
+            .find(|(waiting, _)| *waiting == handle)
+        {
+            Some((_, waiting)) => waiting.clone_from(waker),
+            None => self.waiting.push((handle, waker.clone())),
+        }
+    }
+}
+
+/// The session's input. A clone is the same input, through a handle of its own: each handle
+/// waits for at most one task, as a reader, a sender or the line reader each holds one.
+/// [`SessionInput::send`], [`SessionInput::push`], [`SessionInput::end`] and
+/// [`SessionInput::hang_up`] are its writing side.
+pub struct SessionInput {
+    shared: Arc<Mutex<Shared>>,
+    handle: usize,
+}
+
+impl Default for SessionInput {
+    fn default() -> Self {
+        Self::handle_of(Arc::default())
+    }
+}
+
+impl Clone for SessionInput {
+    fn clone(&self) -> Self {
+        Self::handle_of(self.shared.clone())
+    }
+}
+
+impl SessionInput {
+    fn handle_of(shared: Arc<Mutex<Shared>>) -> Self {
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        Self { shared, handle }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Shared) -> T) -> T {
+        f(&mut self.shared.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn wake(waiting: Vec<(usize, Waker)>) {
+        for (_, waker) in waiting {
+            waker.wake();
+        }
+    }
+
+    /// Adds bytes the caller sent once the input has room for them: it queues at most 64 KiB
+    /// that the shell has not read, so a caller that sends faster than the shell reads waits.
+    /// Bytes sent after the input ended are dropped.
+    pub async fn send(&self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let taken = std::future::poll_fn(|cx| {
+                let (poll, waiting) = self.with(|shared| {
+                    if shared.ended {
+                        return (Poll::Ready(bytes.len()), Vec::new());
+                    }
+                    let room = CAPACITY.saturating_sub(shared.buffer.len());
+                    if room == 0 {
+                        shared.wait(self.handle, cx.waker());
+                        return (Poll::Pending, Vec::new());
+                    }
+                    let count = room.min(bytes.len());
+                    shared.buffer.extend(&bytes[..count]);
+                    (Poll::Ready(count), std::mem::take(&mut shared.waiting))
+                });
+                Self::wake(waiting);
+                poll
+            })
+            .await;
+            bytes = &bytes[taken..];
+        }
+    }
+
+    /// Adds bytes at once, however many the shell has not read yet: for a caller that has the
+    /// whole input before the session starts.
+    pub fn push(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let waiting = self.with(|shared| {
+            shared.buffer.extend(bytes);
+            std::mem::take(&mut shared.waiting)
+        });
+        Self::wake(waiting);
+    }
+
+    /// Marks the end of the caller's input: reads return what is left, then end of file.
+    pub fn end(&self) {
+        self.close(false);
+    }
+
+    /// Marks the caller's input as failed, as a terminal that goes away: what the shell has not
+    /// read yet is lost, reads return end of file, and the session ends as bash does on a
+    /// hang-up.
+    pub fn hang_up(&self) {
+        self.close(true);
+    }
+
+    /// Whether the input ended by [`SessionInput::hang_up`].
+    pub(crate) fn hung_up(&self) -> bool {
+        self.with(|shared| shared.hung_up)
+    }
+
+    /// Completes once the input hangs up.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn hang_up_seen(self) {
+        std::future::poll_fn(|cx| {
+            self.with(|shared| {
+                if shared.hung_up {
+                    return Poll::Ready(());
+                }
+                shared.hang_up_waiter = Some(cx.waker().clone());
+                Poll::Pending
+            })
+        })
+        .await;
+    }
+
+    fn close(&self, hung_up: bool) {
+        let (readers, hang_up_waiter) = self.with(|shared| {
+            shared.ended = true;
+            shared.hung_up = hung_up;
+            let hang_up_waiter = if hung_up {
+                shared.buffer.clear();
+                shared.hang_up_waiter.take()
+            } else {
+                None
+            };
+            (std::mem::take(&mut shared.waiting), hang_up_waiter)
+        });
+        Self::wake(readers);
+        if let Some(waker) = hang_up_waiter {
+            waker.wake();
+        }
+    }
+
+    /// The input as a descriptor a command reads from.
+    pub(crate) fn open_file(&self) -> OpenFile {
+        OpenFile::Stream(Box::new(self.clone()))
+    }
+
+    fn poll_bytes(&self, cx: Option<&Context<'_>>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        let (poll, waiting) = self.with(|shared| {
+            if buf.is_empty() {
+                return (Poll::Ready(Ok(0)), Vec::new());
+            }
+            if shared.buffer.is_empty() {
+                if shared.ended {
+                    return (Poll::Ready(Ok(0)), Vec::new());
+                }
+                return match cx {
+                    Some(cx) => {
+                        shared.wait(self.handle, cx.waker());
+                        (Poll::Pending, Vec::new())
+                    }
+                    None => (
+                        Poll::Ready(Err(std::io::ErrorKind::WouldBlock.into())),
+                        Vec::new(),
+                    ),
+                };
+            }
+            let count = buf.len().min(shared.buffer.len());
+            for (slot, byte) in buf.iter_mut().zip(shared.buffer.drain(..count)) {
+                *slot = byte;
+            }
+            // A sender waits for the room this made.
+            (Poll::Ready(Ok(count)), std::mem::take(&mut shared.waiting))
+        });
+        Self::wake(waiting);
+        poll
+    }
+
+    /// The next line, with its newline; or, when the queue is full and holds no newline, the
+    /// part of a line it holds; or what is left before the end of the input. `None` at the end
+    /// of the input. The line reader takes no byte past the newline, so the command that the line
+    /// runs reads what follows it.
+    pub(crate) async fn read_line(&self) -> Option<Vec<u8>> {
+        std::future::poll_fn(|cx| {
+            let (poll, waiting) = self.with(|shared| {
+                let end = match shared.buffer.iter().position(|byte| *byte == b'\n') {
+                    Some(newline) => newline + 1,
+                    None if shared.ended || shared.buffer.len() >= CAPACITY => shared.buffer.len(),
+                    None => {
+                        shared.wait(self.handle, cx.waker());
+                        return (Poll::Pending, Vec::new());
+                    }
+                };
+                if end == 0 {
+                    return (Poll::Ready(None), Vec::new());
+                }
+                let line = shared.buffer.drain(..end).collect();
+                (Poll::Ready(Some(line)), std::mem::take(&mut shared.waiting))
+            });
+            Self::wake(waiting);
+            poll
+        })
+        .await
+    }
+}
+
+impl std::io::Read for SessionInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.poll_bytes(None, buf) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+impl std::io::Write for SessionInput {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from_raw_os_error(libc::EBADF))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for SessionInput {
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        self.poll_bytes(Some(cx), buf)
+    }
+
+    fn input_ready(&self) -> Option<bool> {
+        Some(self.with(|shared| !shared.buffer.is_empty() || shared.ended))
+    }
+
+    fn file_kind(&self) -> Option<brush_core::openfiles::StreamKind> {
+        Some(brush_core::openfiles::StreamKind::Fifo)
+    }
+
+    fn clone_box(&self) -> Box<dyn Stream> {
+        Box::new(self.clone())
+    }
+
+    fn target_id(&self) -> Option<usize> {
+        Some(Arc::as_ptr(&self.shared).addr())
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    #[cfg(unix)]
+    fn try_clone_to_owned(&self) -> Result<std::os::fd::OwnedFd, brush_core::Error> {
+        Err(brush_core::error::ErrorKind::CannotConvertToNativeFd.into())
+    }
+
+    #[cfg(unix)]
+    fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, brush_core::Error> {
+        Err(brush_core::error::ErrorKind::CannotConvertToNativeFd.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionInput;
+    use brush_core::openfiles::Stream as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    /// A task that counts its wake-ups.
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+
+    impl std::task::Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A reader that polls again and again while nothing changes waits once, not once per poll,
+    /// even when each poll brings a waker that `Waker::will_wake` does not match, as an executor's
+    /// waker may be. The last waker of each reader is woken once at the change.
+    #[test]
+    fn repeated_polls_keep_one_waiter_each() {
+        let input = SessionInput::default();
+        let mut command = input.clone();
+        let mut line = std::pin::pin!(input.read_line());
+        #[cfg(target_arch = "wasm32")]
+        let mut hang_up = std::pin::pin!(input.clone().hang_up_seen());
+        let mut task = Arc::new(Task::default());
+        for _ in 0..1000 {
+            task = Arc::new(Task::default());
+            let waker = Waker::from(task.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(line.as_mut().poll(&mut cx).is_pending());
+            assert!(command.poll_read(&mut cx, &mut [0; 1]).is_pending());
+            #[cfg(target_arch = "wasm32")]
+            assert!(hang_up.as_mut().poll(&mut cx).is_pending());
+        }
+        input.with(|shared| {
+            assert_eq!(shared.waiting.len(), 2);
+            assert_eq!(
+                shared.hang_up_waiter.is_some(),
+                cfg!(target_arch = "wasm32")
+            );
+        });
+        input.hang_up();
+        let readers = if cfg!(target_arch = "wasm32") { 3 } else { 2 };
+        assert_eq!(task.0.load(Ordering::Relaxed), readers);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(line.as_mut().poll(&mut cx), Poll::Ready(None));
+        assert!(matches!(
+            command.poll_read(&mut cx, &mut [0; 1]),
+            Poll::Ready(Ok(0))
+        ));
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(hang_up.as_mut().poll(&mut cx), Poll::Ready(()));
+    }
+}

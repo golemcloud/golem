@@ -1,0 +1,49 @@
+name: "resume-agent"
+steps:
+  - id: "create-project"
+    create_project:
+      name: test-app
+    verify:
+      build: true
+      deploy: true
+
+  - id: "warmup"
+    invoke_json:
+      agent: 'CounterAgent("c1")'
+      method: "increment"
+    expect:
+      result_json:
+        - path: "$"
+          equals: 1
+
+  - id: "resume-agent-via-prompt"
+    prompt: 'Use the CLI to resume the CounterAgent instance named "c1".'
+    expectedSkills:
+      - "golem-resume-agent"
+
+  # An accepted resume of an idle agent writes a ResumeRequested entry.
+  - id: "verify-resume-in-oplog"
+    shell:
+      command: "golem"
+      args: ["agent", "oplog", 'CounterAgent("c1")']
+      cwd: "test-app"
+    expect:
+      exit_code: 0
+      stdout_contains: "RESUME REQUESTED"
+
+  - id: "verify-state-kept"
+    invoke_json:
+      agent: 'CounterAgent("c1")'
+      method: "increment"
+    expect:
+      result_json:
+        - path: "$"
+          equals: 2
+
+  - id: "delete-agent"
+    shell:
+      command: "golem"
+      args: ["agent", "delete", 'CounterAgent("c1")', "--yes"]
+      cwd: "test-app"
+    expect:
+      exit_code: 0

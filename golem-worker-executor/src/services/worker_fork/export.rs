@@ -21,6 +21,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     fork_stream_slot_rejection::Reason, fork_stream_slot_response,
 };
 use golem_common::model::agent::{AgentMode, OwnerKind};
+use golem_common::model::caller::Caller;
 use golem_common::model::durable_stream::{
     DURABLE_STREAM_FORMAT_VERSION, StreamExportFork, StreamExportForkInitializedRecord,
     StreamForkCutRecord, StreamItemsPayload, StreamOffset, StreamSessionExpiryPolicy,
@@ -103,6 +104,10 @@ async fn execute<Ctx: WorkerCtx>(
     service: &DefaultWorkerFork<Ctx>,
     request: &ForkStreamSlotRequest,
 ) -> Result<ForkStreamSlotSuccess, Error> {
+    golem_common::model::invocation_session_public::validate_durable_stream_session_id(
+        &request.session,
+    )
+    .map_err(WorkerExecutorError::invalid_request)?;
     let source_id: AgentId = request
         .source_agent_id
         .and_then(|id| id.try_into().ok())
@@ -127,6 +132,8 @@ async fn execute<Ctx: WorkerCtx>(
         crate::grpc::extract_caller(&request.caller)?,
         &InvocationContextStack::fresh(),
     );
+    // The fork's caller also requests the resume of the published fork.
+    let requester = fork_request.caller.clone();
     let source = OwnedAgentId::new(environment_id, &source_id);
     let target = OwnedAgentId::new(environment_id, &target_id);
     golem_common::model::durable_stream::validate_durable_stream_route_scope(&request.route_scope)
@@ -145,7 +152,7 @@ async fn execute<Ctx: WorkerCtx>(
         // The immutable target receipt is authoritative for a retry. Do not consult current
         // source state: the source may have advanced, expired or been deleted after publication.
         let success = receipt_answer(&receipt, request, &source_id, Reason::NotFound)?;
-        resume(service, &target, &auth).await?;
+        resume(service, &target, requester.clone(), &auth).await?;
         return Ok(success);
     }
     let source_metadata = service
@@ -251,7 +258,7 @@ async fn execute<Ctx: WorkerCtx>(
         && let Some(receipt) = creation_receipt(service.oplog_service.as_ref(), &target).await?
     {
         let success = receipt_answer(&receipt, request, &source_id, Reason::NotFound)?;
-        resume(service, &target, &auth).await?;
+        resume(service, &target, requester.clone(), &auth).await?;
         return Ok(success);
     }
     let mut stage_id = Uuid::new_v4();
@@ -371,7 +378,7 @@ async fn execute<Ctx: WorkerCtx>(
         let target_lifecycle = service.oplog_service.lock_lifecycle(&target.agent_id).await;
         let prepared = golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
             scope: candidate.export.route_scope.clone(),
-            key: IdempotencyKey::from_uuid(candidate.target_session_key.0),
+            key: IdempotencyKey::new(candidate.export.session.clone()),
         };
         candidate.target_session_key = prepared
             .finalize(
@@ -454,7 +461,7 @@ async fn execute<Ctx: WorkerCtx>(
         .await;
     let success = result?;
     cleanup.map_err(WorkerExecutorError::runtime)?;
-    resume(service, &target, &auth).await?;
+    resume(service, &target, requester.clone(), &auth).await?;
     Ok(success)
 }
 
@@ -570,12 +577,17 @@ fn missing_baseline_answer(
 async fn resume<Ctx: WorkerCtx>(
     service: &DefaultWorkerFork<Ctx>,
     target: &OwnedAgentId,
+    requester: Caller,
     auth: &AuthCtx,
 ) -> Result<(), WorkerExecutorError> {
     if super::publication::target_never_live(service.oplog_service.as_ref(), target).await? {
         return Ok(());
     }
-    match service.worker_proxy.resume(target, true, auth).await {
+    match service
+        .worker_proxy
+        .resume(target, true, requester, auth)
+        .await
+    {
         Ok(())
         | Err(crate::services::worker_proxy::WorkerProxyError::InternalError(
             WorkerExecutorError::PreviousInvocationFailed { .. }

@@ -68,6 +68,9 @@ struct CheckpointState {
     /// the next write and as the throttle reference (its `oplog_idx`). `None` until the first
     /// successful write of this worker incarnation, forcing a full reconcile write.
     last_written: Option<AgentStatusRecord>,
+    /// Whether `last_written` is what the cache holds. `false` after the archival of the oplog
+    /// removed the checkpoint, so the next write is a full one, not a delta.
+    base_known: bool,
 }
 
 /// Per-worker coordinator that writes the clean status checkpoint at clean boundaries.
@@ -114,7 +117,10 @@ impl StatusCheckpointer {
             worker_service,
             delete_started: AtomicBool::new(false),
             lost_shard,
-            state: Mutex::new(CheckpointState { last_written: None }),
+            state: Mutex::new(CheckpointState {
+                last_written: None,
+                base_known: true,
+            }),
         }
     }
 
@@ -135,6 +141,15 @@ impl StatusCheckpointer {
         self.delete_started.store(true, Ordering::Release);
         // Barrier: blocks until any in-flight checkpoint write completes.
         let _state = self.state.lock().await;
+    }
+
+    /// Runs `remove`, the removal of the cached checkpoint, while no checkpoint is written, and
+    /// makes the next write a full one.
+    pub async fn remove_cached<R>(&self, remove: impl Future<Output = R>) -> R {
+        let mut state = self.state.lock().await;
+        let result = remove.await;
+        state.base_known = false;
+        result
     }
 
     /// Writes a clean status checkpoint from `status` if eligible.
@@ -201,7 +216,7 @@ impl StatusCheckpointer {
             .write_status_checkpoint(
                 &self.owned_agent_id,
                 self.fingerprint,
-                state.last_written.as_ref(),
+                state.last_written.as_ref().filter(|_| state.base_known),
                 status.clone(),
             )
             .await
@@ -214,6 +229,7 @@ impl StatusCheckpointer {
                     "Wrote clean agent status checkpoint"
                 );
                 state.last_written = Some(written);
+                state.base_known = true;
                 crate::metrics::workers::record_agent_status_checkpoint_write(reason.as_str());
             }
             Err(err) => {

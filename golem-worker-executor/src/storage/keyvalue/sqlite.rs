@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::storage::keyvalue::{KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace};
+use crate::storage::keyvalue::{
+    KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace, expiry_deadline_millis,
+    run_expiry_sweep_loop,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use golem_common::config::DbSqliteConfig;
@@ -74,6 +77,47 @@ impl SqliteKeyValueStorage {
         self.pool.clone()
     }
 
+    /// Removes up to `limit` namespaces whose expiry is at or before `now_millis`, with their
+    /// rows, and answers how many it removed.
+    pub async fn remove_expired_namespaces(
+        &self,
+        now_millis: i64,
+        limit: i64,
+    ) -> Result<u64, KeyValueStorageError> {
+        let api = self
+            .pool
+            .with_rw("key_value_storage", "remove_expired_namespaces");
+        let mut tx = api.begin().await.map_err(KeyValueStorageError::from)?;
+        tx.execute(
+            sqlx::query(
+                "DELETE FROM kv_storage WHERE namespace IN (SELECT namespace FROM kv_namespace_expiry WHERE expires_at <= ? ORDER BY expires_at, namespace LIMIT ?);",
+            )
+            .bind(now_millis)
+            .bind(limit),
+        )
+        .await
+        .map_err(KeyValueStorageError::from)?;
+        let removed = tx
+            .execute(
+                sqlx::query(
+                    "DELETE FROM kv_namespace_expiry WHERE namespace IN (SELECT namespace FROM kv_namespace_expiry WHERE expires_at <= ? ORDER BY expires_at, namespace LIMIT ?);",
+                )
+                .bind(now_millis)
+                .bind(limit),
+            )
+            .await
+            .map_err(KeyValueStorageError::from)?
+            .rows_affected();
+        tx.commit().await.map_err(KeyValueStorageError::from)?;
+        Ok(removed)
+    }
+
+    /// Removes expired namespaces periodically, as Redis expires its keys.
+    pub async fn run_expiry_sweep_loop(&self) -> anyhow::Result<()> {
+        run_expiry_sweep_loop(|now_millis, limit| self.remove_expired_namespaces(now_millis, limit))
+            .await
+    }
+
     fn namespace(ns: KeyValueStorageNamespace) -> String {
         match ns {
             KeyValueStorageNamespace::Worker { .. } => "worker".to_string(),
@@ -112,12 +156,6 @@ impl SqliteKeyValueStorage {
             } => {
                 format!(
                     "agent:durable_stream_session_index:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots { owned_agent_id } => {
-                format!(
-                    "agent:rejected_periodic_snapshots:{}",
                     owned_agent_id.storage_key()
                 )
             }
@@ -283,11 +321,14 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         expected: Option<&[u8]>,
         sets: &[(&str, &[u8])],
         deletions: &[&str],
-        _expiry: Duration,
+        expiry: Duration,
     ) -> Result<bool, KeyValueStorageError> {
         for (_, value) in sets {
             record_db_serialized_size(DB_TYPE, svc_name, entity_name, value.len());
         }
+        let expires_at = namespace
+            .expires_as_a_whole()
+            .then(|| expiry_deadline_millis(expiry));
         let namespace = Self::namespace(namespace);
         let api = self.pool.with_rw(svc_name, api_name);
         let mut tx = api.begin().await.map_err(KeyValueStorageError::from)?;
@@ -327,6 +368,26 @@ impl KeyValueStorage for SqliteKeyValueStorage {
                 sqlx::query("DELETE FROM kv_storage WHERE key = ? AND namespace = ?;")
                     .bind(field)
                     .bind(&namespace),
+            )
+            .await
+            .map_err(KeyValueStorageError::from)?;
+        }
+        if let Some(expires_at) = expires_at {
+            tx.execute(
+                sqlx::query(
+                    "INSERT INTO kv_namespace_expiry (namespace, expires_at) VALUES (?, ?) ON CONFLICT (namespace) DO UPDATE SET expires_at = excluded.expires_at;",
+                )
+                .bind(&namespace)
+                .bind(expires_at),
+            )
+            .await
+            .map_err(KeyValueStorageError::from)?;
+            // A namespace left empty keeps no expiry row.
+            tx.execute(
+                sqlx::query(
+                    "DELETE FROM kv_namespace_expiry WHERE namespace = ?1 AND NOT EXISTS (SELECT 1 FROM kv_storage WHERE namespace = ?1);",
+                )
+                .bind(&namespace),
             )
             .await
             .map_err(KeyValueStorageError::from)?;
@@ -467,11 +528,24 @@ impl KeyValueStorage for SqliteKeyValueStorage {
     ) -> Result<(), KeyValueStorageError> {
         let api = self.pool.with_rw(svc_name, api_name);
         let mut tx = api.begin().await.map_err(KeyValueStorageError::from)?;
+        let expires_as_a_whole = namespace.expires_as_a_whole();
+        let namespace = Self::namespace(namespace);
         for key in keys.iter() {
             tx.execute(
                 sqlx::query("DELETE FROM kv_storage WHERE key = ? AND namespace = ?;")
                     .bind(key)
-                    .bind(Self::namespace(namespace.clone())),
+                    .bind(&namespace),
+            )
+            .await
+            .map_err(KeyValueStorageError::from)?;
+        }
+        // A namespace left empty keeps no expiry row.
+        if expires_as_a_whole {
+            tx.execute(
+                sqlx::query(
+                    "DELETE FROM kv_namespace_expiry WHERE namespace = ?1 AND NOT EXISTS (SELECT 1 FROM kv_storage WHERE namespace = ?1);",
+                )
+                .bind(&namespace),
             )
             .await
             .map_err(KeyValueStorageError::from)?;

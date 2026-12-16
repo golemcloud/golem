@@ -94,6 +94,7 @@ pub fn render_entry(
             .rpc_values
             .into_iter()
             .map(|path| SchemaLessRpcValueRef {
+                agent_id: ctx.own_agent().agent_id,
                 index,
                 path: path.to_string(),
             })
@@ -101,7 +102,11 @@ pub fn render_entry(
         host_type_mismatches: walker
             .host_type_mismatches
             .into_iter()
-            .map(|direction| HostTypeMismatchRef { index, direction })
+            .map(|direction| HostTypeMismatchRef {
+                agent_id: ctx.own_agent().agent_id,
+                index,
+                direction,
+            })
             .collect(),
     }
 }
@@ -1297,9 +1302,11 @@ impl Walker<'_, '_> {
             }
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
                 timestamp: _,
+                invocation_id,
                 invocation,
                 wallet_pin,
             }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
                 .add("invocation", self.invocation(invocation))
                 .add("walletPin", self.tok(wallet_pin))
                 .build(),
@@ -1322,22 +1329,26 @@ impl Walker<'_, '_> {
                 method_name,
                 consumed_fuel,
                 component_revision,
+                awaits_settlement,
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .add("result", self.invocation_result(result))
                 .opt("methodName", method_name.as_ref().map(|m| text(m.clone())))
                 .add("consumedFuel", self.int(*consumed_fuel))
                 .add("componentRevision", number(component_revision.get()))
+                .add("awaitsSettlement", flag(*awaits_settlement))
                 .build(),
             PublicOplogEntry::AgentInvocationFailed(AgentInvocationFailedParams {
                 timestamp: _,
                 invocation_id,
                 error,
                 start_index,
+                awaits_settlement,
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .add("error", self.agent_error_message(error))
                 .add("startIndex", idx(start_index))
+                .add("awaitsSettlement", flag(*awaits_settlement))
                 .build(),
             PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
                 timestamp: _,
@@ -1351,8 +1362,14 @@ impl Walker<'_, '_> {
             | PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: _ })
             | PublicOplogEntry::Interrupted(InterruptedParams { timestamp: _ })
             | PublicOplogEntry::Exited(ExitedParams { timestamp: _ })
-            | PublicOplogEntry::Restart(RestartParams { timestamp: _ })
-            | PublicOplogEntry::Resumed(ResumedParams { timestamp: _ }) => Fields::new().build(),
+            | PublicOplogEntry::Restart(RestartParams { timestamp: _ }) => Fields::new().build(),
+            PublicOplogEntry::Resumed(ResumedParams {
+                timestamp: _,
+                requester,
+            }) => {
+                let requester = requester.as_ref().map(|requester| self.caller(requester));
+                Fields::new().opt("requester", requester).build()
+            }
             PublicOplogEntry::Error(ErrorParams {
                 timestamp: _,
                 kind,
@@ -1380,9 +1397,23 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 dropped_region,
                 restored_revision,
+                requester,
             }) => Fields::new()
                 .add("droppedRegion", oplog_region(dropped_region))
                 .add("restoredRevision", number(restored_revision.get()))
+                .add("requester", self.caller(requester))
+                .build(),
+            PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+                timestamp: _,
+                requester,
+            }) => Fields::new()
+                .add("requester", self.caller(requester))
+                .build(),
+            PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+                timestamp: _,
+                requester,
+            }) => Fields::new()
+                .add("requester", self.caller(requester))
                 .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,
@@ -1477,11 +1508,16 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::Log(LogParams {
                 timestamp: _,
+                invocation_id,
                 level,
                 context,
                 message,
                 trace_context,
             }) => Fields::new()
+                .opt(
+                    "invocationId",
+                    invocation_id.as_ref().map(|id| self.tok(id)),
+                )
                 .add("level", name(level))
                 .add("context", self.str_leaf(context, Region::Customer))
                 .add("message", self.str_leaf(message, Region::Customer))
@@ -1493,17 +1529,27 @@ impl Walker<'_, '_> {
             PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                 timestamp: _,
                 plugin,
+                requester,
             })
             | PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
                 timestamp: _,
                 plugin,
-            }) => Fields::new().add("plugin", self.tok(plugin)).build(),
+                requester,
+            }) => Fields::new()
+                .add("plugin", self.tok(plugin))
+                .add("requester", self.caller(requester))
+                .build(),
             PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
                 timestamp: _,
                 invocation_id,
-            }) => Fields::new()
-                .add("invocationId", self.tok(invocation_id))
-                .build(),
+                requester,
+            }) => {
+                let requester = requester.as_ref().map(|requester| self.caller(requester));
+                Fields::new()
+                    .add("invocationId", self.tok(invocation_id))
+                    .opt("requester", requester)
+                    .build()
+            }
             PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
                 timestamp: _,
                 transaction_id,
@@ -1778,6 +1824,12 @@ impl Walker<'_, '_> {
                 filesystem_snapshot,
             }) => Fields::new()
                 .add("filesystemSnapshot", self.tok(filesystem_snapshot))
+                .build(),
+            PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+                timestamp: _,
+                indexes,
+            }) => Fields::new()
+                .add("indexes", tuple(indexes.iter().map(idx).collect()))
                 .build(),
             PublicOplogEntry::SpanClosed(SpanClosedParams {
                 timestamp: _,

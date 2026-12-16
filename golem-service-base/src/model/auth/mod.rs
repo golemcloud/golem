@@ -20,9 +20,12 @@ mod compatibility_tests;
 mod tests;
 
 pub mod denial;
+mod self_target;
 pub mod surface;
+pub mod tool_invocation;
 
 pub use compatibility::{CompatibilityAuthorizer, decide_with_todays_checks};
+pub use self_target::RefuseSelfTarget;
 
 use async_trait::async_trait;
 use axum::http::header;
@@ -207,15 +210,21 @@ pub enum AuthorizationError {
     AuthContextHasNoCards(String),
     #[error("The audit record of this operation cannot be written; retry after {} seconds", .0.retry_after.as_secs())]
     AuditUnavailable(audit::AuditUnavailable),
+    /// An agent asked to delete, revert or crash itself through a management surface
+    /// ([`Denial::SelfTarget`](golem_common::model::authority::Denial::SelfTarget)). No grant
+    /// removes it, so it is a bad request, never a `403`.
+    #[error("{}", denial::SELF_TARGET_MESSAGE)]
+    SelfTarget,
 }
 
 impl AuthorizationError {
     /// `hidden()` for a denial that the caller answers as something else, such as "not found".
     /// An allowed operation whose audit record cannot be written is not a denial: it stays this
-    /// error, so that the client gets a retryable answer.
+    /// error, so that the client gets a retryable answer. A self-target refusal stays this error
+    /// too: the caller is the target, so the answer hides nothing from it.
     pub fn hide_denial<E: From<AuthorizationError>>(self, hidden: impl FnOnce() -> E) -> E {
         match self {
-            Self::AuditUnavailable(_) => self.into(),
+            Self::AuditUnavailable(_) | Self::SelfTarget => self.into(),
             _ => hidden(),
         }
     }
@@ -294,6 +303,23 @@ pub trait Authorizer: Send + Sync {
     /// Before a listing: the owners that the request's class and verb grants cover. It may be
     /// wider than the final answer, never narrower; `filter` decides each row.
     async fn scope(&self, request: &AuthorizationRequest) -> Scope;
+}
+
+/// A shared authorizer answers as the authorizer it shares, so a service can hold one behind an
+/// `Arc` and still audit it with `DecisionAudit::authorizer`.
+#[async_trait]
+impl<A: Authorizer + ?Sized> Authorizer for std::sync::Arc<A> {
+    async fn decide(&self, request: &AuthorizationRequest) -> Decision {
+        (**self).decide(request).await
+    }
+
+    async fn filter(&self, request: &AuthorizationRequest, targets: Vec<Target>) -> Vec<Target> {
+        (**self).filter(request, targets).await
+    }
+
+    async fn scope(&self, request: &AuthorizationRequest) -> Scope {
+        (**self).scope(request).await
+    }
 }
 
 // Note: Basic visibility of resources is enforced in the repo. Use this to check permissions to modify resource / access restricted resources.

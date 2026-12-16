@@ -22,6 +22,7 @@ use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
+use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::schema::TypedSchemaValue;
 use golem_test_framework::assert_worker_error;
@@ -181,7 +182,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let (executor, faults) = start_with_storage_faults(deps, &context).await?;
+    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -216,13 +217,14 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     executor.retire_unloaded_worker(&owned_agent_id).await?;
     assert!(!executor.worker_is_cached(&owned_agent_id).await);
 
-    // Enumeration resolves the worker's identity, then loads its metadata (which resolves the
-    // identity again); activation resolves it once more. Fail the activation read.
-    faults.fail_after(
-        "read_cached_agent_mode",
+    // enum_workers_at_key reads the durable Create once to check the recovery-index fingerprint
+    // and get reads it once for metadata. Both find the durable identity, so neither probes the
+    // ephemeral namespace. The next initial-entry source read belongs to cold activation.
+    executor.fail_identity_read_after(
+        &owned_agent_id,
+        AgentMode::Durable,
         2,
-        1,
-        KeyValueStorageError::Other("injected: key-value storage unavailable".to_string()),
+        "injected: oplog source unavailable",
     );
     let assigned = client
         .assign_shards(AssignShardsRequest {
@@ -248,7 +250,6 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     assert!(!executor.worker_is_loaded(&owned_agent_id).await);
 
     // Storage is back: the retried assignment restarts the worker.
-    faults.clear();
     let assigned = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
@@ -1565,7 +1566,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let (executor, faults) = start_with_storage_faults(deps, &context).await?;
+    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -1598,7 +1599,8 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
 
     // Pause recovery at its first read, during enumeration, and revoke the shard again while it
     // waits: enumeration has already listed the agent, activation will find the shard gone.
-    let gate = faults.pause_next("read_cached_agent_mode");
+    let (entered, release) =
+        executor.gate_identity_read_after(&owned_agent_id, AgentMode::Durable, 0);
     let assigning = {
         let mut client = client.clone();
         tokio::spawn(
@@ -1622,9 +1624,9 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
     within(
         GATE_TIMEOUT,
         "recovery to reach its enumeration read",
-        gate.entered(),
+        entered,
     )
-    .await?;
+    .await??;
     let revoked = client
         .revoke_shards(RevokeShardsRequest {
             shard_ids: vec![shard],
@@ -1638,7 +1640,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
         revoked.result,
         Some(revoke_shards_response::Result::Success(_))
     ));
-    gate.release();
+    let _ = release.send(());
 
     let assigned = within(SETTLE_TIMEOUT, "the assignment to answer", assigning)
         .await???
@@ -1714,5 +1716,48 @@ async fn wallet_read_answered_before_an_executor_shutdown_is_retried_elsewhere(
         matches!(wallet, Err(WorkerExecutorError::ShardingNotReady)),
         "{wallet:?}"
     );
+    Ok(())
+}
+
+/// A recorded-output read on an executor that no longer owns the agent's shard is refused with a
+/// shard error, which makes worker-service reroute it. The read never loads the agent, so the
+/// ownership check is the only thing that keeps an executor from reading an oplog it gave up.
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn an_agent_log_read_is_refused_while_the_agents_shard_is_away(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let worker_id = executor
+        .start_agent(&component.id, agent_key!("GolemHostApi", "agent-log-shard"))
+        .await?;
+    executor.get_agent_log(&worker_id).await?;
+
+    revoke_shard_zero(&executor).await?;
+    let error = executor
+        .get_agent_log(&worker_id)
+        .await
+        .expect_err("an executor without the agent's shard must refuse the read");
+    assert!(
+        matches!(
+            error.downcast_ref::<WorkerExecutorError>(),
+            Some(
+                WorkerExecutorError::ShardingNotReady | WorkerExecutorError::InvalidShardId { .. }
+            )
+        ),
+        "the read must fail with a shard error, which reroutes it: {error:#}"
+    );
+
+    assign_shard_zero(&executor, 0).await?;
+    executor.get_agent_log(&worker_id).await?;
     Ok(())
 }

@@ -138,9 +138,7 @@ The principal kinds are `user` (with `claims`), `account`, `agent`, `tool` and `
 with `kind`. A `Principal` or `Caller` is a live value: it cannot be a method input, a result or part
 of a value type. To remember who called, for example the creator in `init`, store
 `caller.original.ref` as an `InvocationContext.PrincipalRefSchema` value and compare it later with
-`equals`. The default snapshot cannot restore a `PrincipalRefSchema` value yet, so with it keep
-`ref.toString()` in a `Schema.String` field and parse it back with
-`InvocationContext.PrincipalRef.parse` when you use it.
+`equals`. A default snapshot saves it and restores a `PrincipalRef` that compares equal.
 
 ## Deployment Configuration
 

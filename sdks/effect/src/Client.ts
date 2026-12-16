@@ -8,6 +8,7 @@ import type { AgentMetadata } from "./Agent.js"
 import {
   ConfigError,
   encodeOverrides,
+  type ConfigEncodingServices,
   type ConfigFields,
   type NonSecretOverride,
 } from "./Config.js"
@@ -240,15 +241,28 @@ export interface DurableClient<
     RemoteCallError | UnsupportedSchemaError,
     RpcClient | Scope.Scope
   >
-  /** Create an agent and connect to it after its successful initialization. */
-  readonly create: (
-    input: MethodInput<C>,
-    options?: CreateOptions<F>,
-  ) => Effect.Effect<
-    RemoteAgent<M>,
-    RemoteCallError | UnsupportedSchemaError | ConfigError,
-    RpcClient | Scope.Scope
-  >
+  /**
+   * Create an agent and connect to it after its successful initialization.
+   * Config encoding services are required only when options can contain config overrides.
+   */
+  readonly create: {
+    (
+      input: MethodInput<C>,
+      options?: CreateOptions<never>,
+    ): Effect.Effect<
+      RemoteAgent<M>,
+      RemoteCallError | UnsupportedSchemaError | ConfigError,
+      RpcClient | Scope.Scope
+    >
+    (
+      input: MethodInput<C>,
+      options?: CreateOptions<F>,
+    ): Effect.Effect<
+      RemoteAgent<M>,
+      RemoteCallError | UnsupportedSchemaError | ConfigError,
+      RpcClient | Scope.Scope | ConfigEncodingServices<F>
+    >
+  }
   /**
    * Connect to the existing agent with the given ID. It never creates an agent: an unknown ID or
    * an ID of another agent type fails with an `RpcCallError` whose cause is `not-found`.

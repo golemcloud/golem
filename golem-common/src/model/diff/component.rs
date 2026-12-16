@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::model::component::ComponentPackageMetadata;
+use crate::model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::model::diff::DiffError;
 use crate::model::diff::agent::AgentTypeProvisionConfig;
 use crate::model::diff::hash::{Hash, HashOf, Hashable, hash_from_serialized_value};
@@ -33,6 +34,8 @@ pub struct Component {
     pub wasm_hash: Hash,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_metadata: Option<ComponentPackageMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     /// Agent type declarations by agent type name. The registry stores the declarations
     /// that the component update sends, so they are not derived from `wasm_hash`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -58,6 +61,7 @@ pub struct Component {
 pub struct ComponentDiff {
     pub wasm_changed: bool,
     pub package_metadata_changed: bool,
+    pub oplog_processor_config_changed: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_type_changes: BTreeMapDiff<String, HashOf<AgentTypeSchema>>,
     pub component_config_changed: bool,
@@ -76,6 +80,8 @@ impl Diffable for Component {
     fn diff(new: &Self, current: &Self) -> Result<Option<Self::DiffResult>, DiffError> {
         let wasm_changed = new.wasm_hash != current.wasm_hash;
         let package_metadata_changed = new.package_metadata != current.package_metadata;
+        let oplog_processor_config_changed =
+            new.oplog_processor_config != current.oplog_processor_config;
         let agent_type_changes = new
             .agent_types
             .diff_with_current(&current.agent_types)?
@@ -97,6 +103,7 @@ impl Diffable for Component {
         Ok(
             if wasm_changed
                 || package_metadata_changed
+                || oplog_processor_config_changed
                 || !agent_type_changes.is_empty()
                 || component_config_changed
                 || !agent_type_provision_config_changes.is_empty()
@@ -106,6 +113,7 @@ impl Diffable for Component {
                 Some(ComponentDiff {
                     wasm_changed,
                     package_metadata_changed,
+                    oplog_processor_config_changed,
                     agent_type_changes,
                     component_config_changed,
                     agent_type_provision_config_changes,
@@ -319,6 +327,7 @@ mod tests {
         Component {
             wasm_hash: Hash::empty(),
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             component_config: super::ComponentConfig::default().into(),
             agent_type_provision_configs: BTreeMap::new(),
@@ -356,6 +365,41 @@ mod tests {
                     if diff.package_metadata_changed && !diff.wasm_changed
             ));
         }
+    }
+
+    #[test]
+    fn processor_default_alone_changes_the_deployment_diff() {
+        use super::OplogProcessorConfigDeclaration;
+        use crate::model::agent::AgentConfigSource;
+        use crate::model::diff::Deployment;
+        use crate::schema::agent::AgentConfigDeclarationSchema;
+        use crate::schema::{IntoSchema, SchemaType};
+
+        let deployment = |default: u32| {
+            let mut component = component(tool_config(None));
+            component.oplog_processor_config = Some(OplogProcessorConfigDeclaration {
+                schema: SchemaGraph::empty(),
+                fields: vec![AgentConfigDeclarationSchema {
+                    source: AgentConfigSource::Local,
+                    path: vec!["limit".to_string()],
+                    value_type: SchemaType::u32(),
+                    default_value: Some(default.to_value()),
+                }],
+            });
+            Deployment {
+                components: BTreeMap::from([("processor".to_string(), component.into())]),
+                ..Default::default()
+            }
+        };
+        let current = deployment(3);
+        let updated = deployment(7);
+        assert_ne!(current.hash().unwrap(), updated.hash().unwrap());
+        let diff = updated.diff_with_current(&current).unwrap().unwrap();
+        assert!(matches!(
+            diff.components.get("processor"),
+            Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
+                if diff.oplog_processor_config_changed && !diff.wasm_changed
+        ));
     }
 
     fn counter_agent_type(id_type: crate::schema::SchemaType) -> crate::schema::AgentTypeSchema {

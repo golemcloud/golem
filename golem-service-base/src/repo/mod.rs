@@ -37,6 +37,20 @@ pub enum RepoError {
 }
 
 impl RepoError {
+    /// The server explicitly could not report whether a write completed (SQLSTATE 40003).
+    pub fn is_statement_completion_unknown(&self) -> bool {
+        match self {
+            Self::InternalError(err) => {
+                err.downcast_ref::<sqlx::Error>()
+                    .and_then(sqlx::Error::as_database_error)
+                    .and_then(sqlx::error::DatabaseError::code)
+                    .as_deref()
+                    == Some("40003")
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_unique_violation(&self) -> bool {
         matches!(self, RepoError::UniqueViolation(_))
     }
@@ -299,6 +313,13 @@ mod tests {
 
     fn database_error(code: &'static str) -> RepoError {
         RepoError::from(sqlx::Error::Database(Box::new(FakeDatabaseError(code))))
+    }
+
+    #[test]
+    fn statement_completion_unknown_is_not_a_definite_rollback() {
+        assert!(database_error("40003").is_statement_completion_unknown());
+        assert!(!database_error("40001").is_statement_completion_unknown());
+        assert!(!RepoError::from(sqlx::Error::PoolTimedOut).is_statement_completion_unknown());
     }
 
     /// The failure a managed-database switchover actually produces. PostgreSQL answers with a

@@ -15,31 +15,21 @@
 //! The audit records of the worker service's decisions, as they wait in the registry's
 //! staging table.
 
+use crate::audit_staging::{AuditStaging, StagedRow};
 use golem_client::api::RegistryServiceClient;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::authority::CatalogOperation;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
-use golem_service_base::model::auth::audit::{AuditOutcome, AuditRecord};
-use golem_test_framework::components::rdb::DbInfo;
+use golem_service_base::model::auth::audit::AuditOutcome;
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use pretty_assertions::assert_eq;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use test_r::{inherit_test_dep, test, timeout};
-use uuid::Uuid;
 
 inherit_test_dep!(EnvBasedTestDependencies);
-
-/// A record that waits in the registry's staging table, with the account that the registry
-/// stored for its target.
-struct StagedRow {
-    record: AuditRecord,
-    target_account_id: Option<Uuid>,
-}
 
 /// The rows that wait in the registry's staging table for `operation` on a target in
 /// `environment_id`.
@@ -48,49 +38,10 @@ async fn staged_rows(
     environment_id: EnvironmentId,
     operation: CatalogOperation,
 ) -> anyhow::Result<Vec<StagedRow>> {
-    let rows: Vec<(String, Option<Uuid>)> = match deps.rdb().info() {
-        DbInfo::Sqlite(root) => {
-            let pool = SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(
-                    SqliteConnectOptions::new()
-                        .filename(root.join("registry.db"))
-                        .journal_mode(SqliteJournalMode::Wal),
-                )
-                .await?;
-            sqlx::query_as(
-                "SELECT record, target_account_id FROM audit_staging \
-                 WHERE target_environment_id = $1 AND operation = $2",
-            )
-            .bind(environment_id.0)
-            .bind(operation.name())
-            .fetch_all(&pool)
-            .await?
-        }
-        DbInfo::Postgres(postgres) => {
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(postgres.to_connect_options())
-                .await?;
-            sqlx::query_as(
-                "SELECT record, target_account_id FROM golem_registry_service.audit_staging \
-                 WHERE target_environment_id = $1 AND operation = $2",
-            )
-            .bind(environment_id.0)
-            .bind(operation.name())
-            .fetch_all(&pool)
-            .await?
-        }
-        DbInfo::Mysql(_) => anyhow::bail!("registry service does not support MySQL"),
-    };
-    rows.into_iter()
-        .map(|(record, target_account_id)| {
-            Ok(StagedRow {
-                record: serde_json::from_str(&record)?,
-                target_account_id,
-            })
-        })
-        .collect()
+    AuditStaging::connect(deps)
+        .await?
+        .rows_of(environment_id, operation)
+        .await
 }
 
 /// An agent of a new account in its own environment.

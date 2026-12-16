@@ -120,10 +120,17 @@ pub async fn proxy_worker_connection(
 
         info!("Closing websocket connection");
         if let Err(error) = websocket.close().await {
-            error!(
-                error = error.to_string(),
-                "Error closing WebSocket connection"
-            );
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+            ) {
+                info!(error = error.to_string(), "WebSocket peer disconnected before close completed");
+            } else {
+                error!(error = error.to_string(), "Error closing WebSocket connection");
+            }
         } else {
             info!("WebSocket connection successfully closed");
         }

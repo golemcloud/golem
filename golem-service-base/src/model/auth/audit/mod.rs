@@ -39,8 +39,8 @@
 //!   (`authorize_environment`) and then the 1.6 check on the standalone owner's address;
 //! - the session-resume and Durable Streams attachment paths behind `AgentAccess::unclassified`,
 //!   which keep today's check until their operations are named;
-//! - the description of a component's baseline tool (`authorize_component_agents`), which names no
-//!   agent, and tool calls whose tool name is not a valid tool name.
+//! - the description of a component's tool, and tool calls, whose tool name is not a valid tool
+//!   name.
 
 #[cfg(test)]
 mod tests;
@@ -337,7 +337,6 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | ReadToolInvocationOplog
         | ListAgents
         | DeleteAgent
-        | InterruptAgent
         | ResumeAgent
         | UpdateAgentRevision
         | ForkAgent
@@ -394,8 +393,8 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
 
 /// The index of the part whose denial the decision answers, from the shape of the denial: a
 /// denial that looks like an unknown ID belongs to the part with that kind of target, and a
-/// `403` to the only part whose target is not such a kind. `None` when the shape fits several
-/// parts.
+/// `403` to the only part whose target is not such a kind, and a self-target refusal to the part
+/// whose target is the agent. `None` when the shape fits several parts.
 pub fn failed_part(operation: &Operation, denial: &Denial) -> Option<usize> {
     let parts = operation.parts();
     if parts.len() == 1 {
@@ -416,6 +415,9 @@ pub fn failed_part(operation: &Operation, denial: &Denial) -> Option<usize> {
             }
         }
         Denial::SignInRequired { .. } => None,
+        Denial::SelfTarget => parts
+            .iter()
+            .position(|part| matches!(part.target, Target::Agent(_))),
     }
 }
 
@@ -505,8 +507,14 @@ impl AuditRecord {
 pub enum AuditOutcome {
     Allowed,
     SignInRequired,
-    LooksUnknown { kind: String },
-    Forbidden { missing_grant: Option<String> },
+    LooksUnknown {
+        kind: String,
+    },
+    Forbidden {
+        missing_grant: Option<String>,
+    },
+    /// An agent's management control of itself, which no grant allows.
+    SelfTarget,
 }
 
 impl AuditOutcome {
@@ -517,6 +525,7 @@ impl AuditOutcome {
             AuditOutcome::SignInRequired => "sign-in-required",
             AuditOutcome::LooksUnknown { .. } => "looks-unknown",
             AuditOutcome::Forbidden { .. } => "forbidden",
+            AuditOutcome::SelfTarget => "self-target",
         }
     }
 }
@@ -531,6 +540,7 @@ impl From<&Denial> for AuditOutcome {
             Denial::Forbidden { missing_grant } => AuditOutcome::Forbidden {
                 missing_grant: missing_grant.as_ref().map(|grant| grant.0.clone()),
             },
+            Denial::SelfTarget => AuditOutcome::SelfTarget,
         }
     }
 }
