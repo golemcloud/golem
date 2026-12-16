@@ -129,6 +129,15 @@ pub struct Derivation {
 }
 
 impl Card {
+    /// Whether each time bound of this card has whole milliseconds, the precision that the
+    /// stores keep for card times.
+    pub fn has_whole_millisecond_time_bounds(&self) -> bool {
+        self.bounds.iter().all(|bound| match bound {
+            Bound::Time(end) => whole_milliseconds(*end) == *end,
+            _ => true,
+        })
+    }
+
     /// Derives a card from this held card. Possession is enough: the deriving principal need
     /// not be admitted by the card's recipients. Each time bound that the request adds has
     /// whole milliseconds, as the stores keep card times.

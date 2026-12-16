@@ -19798,6 +19798,28 @@ pub async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
     ));
     assert_eq!(service.list_by_card(&child.id).await.unwrap().len(), 1);
 
+    let mut precise = lent_child_v2(&lender, &invocation, 5);
+    precise.bounds.push(v2::Bound::Time(
+        "2090-01-02T03:04:05.006789Z".parse().unwrap(),
+    ));
+    assert!(matches!(
+        service
+            .create(&precise, None, CardTokenOptions::default())
+            .await,
+        Err(CardTokenError::TimeBoundPrecision)
+    ));
+    assert_eq!(service.list_by_card(&precise.id).await.unwrap(), Vec::new());
+    assert!(matches!(
+        CardTokenRecord::new(
+            v2::Token {
+                card: precise.id.clone(),
+                ..token.clone()
+            },
+            Some(precise.clone()),
+        ),
+        Err(CardTokenRepoError::InvalidLentChild(..))
+    ));
+
     clear_card_token_lent_child(deps, id).await;
     assert!(repo.get(id).await.is_err());
     assert!(service.resolve(&created.value).await.is_err());

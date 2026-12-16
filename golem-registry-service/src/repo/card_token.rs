@@ -21,7 +21,9 @@ use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
 use golem_common::base_model::authority::{CardTokenId, SessionRef};
 use golem_common::base_model::caller::Pair;
-use golem_common::base_model::card::v2::{Card, CardId, InvocationWallet, SourceNetwork, Token};
+use golem_common::base_model::card::v2::{
+    Card, CardId, InvocationWallet, InvocationWalletError, SourceNetwork, Token,
+};
 use golem_common::error_forwarding;
 use golem_common::model::Timestamp;
 use golem_service_base::db::postgres::PostgresPool;
@@ -47,7 +49,8 @@ error_forwarding!(CardTokenRepoError, RepoError);
 
 /// A token and, for a lent child, the complete child card. A lent child's token needs the copy,
 /// whose ID is the token's card ID and which an invocation wallet of the invocation of that ID
-/// accepts as its child: bound and confined to that invocation. No other token has a copy.
+/// accepts as its child: bound and confined to that invocation, with whole milliseconds in each
+/// time bound, which the store keeps exactly. No other token has a copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardTokenRecord {
     token: Token,
@@ -60,10 +63,16 @@ impl CardTokenRecord {
             (CardId::Lent { invocation, .. }, Some(child)) => {
                 if child.id != token.card {
                     Some("the copy has another card ID")
-                } else if InvocationWallet::check_child(invocation, child).is_err() {
-                    Some("the copy is not bound and confined to the invocation of its ID")
                 } else {
-                    None
+                    match InvocationWallet::check_child(invocation, child) {
+                        Ok(()) => None,
+                        Err(InvocationWalletError::ChildTimeBound) => {
+                            Some("the copy has a time bound with digits below a millisecond")
+                        }
+                        Err(_) => {
+                            Some("the copy is not bound and confined to the invocation of its ID")
+                        }
+                    }
                 }
             }
             (CardId::Lent { .. }, None) => Some("the token of a lent child needs the copy"),

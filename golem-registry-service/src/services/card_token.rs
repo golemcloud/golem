@@ -48,6 +48,10 @@ pub enum CardTokenError {
         "The token expiry must be after its issuance, within the card's time bounds and within the store's time range"
     )]
     InvalidExpiry,
+    #[error(
+        "The lent child has a time bound with digits below a millisecond, which the store cannot keep"
+    )]
+    TimeBoundPrecision,
     #[error("Only the tokens of a lent child end with an invocation")]
     NotLentChild,
     #[error("The revocation time is before 1970 or after the store's time range")]
@@ -68,6 +72,7 @@ impl SafeDisplay for CardTokenError {
             | Self::UnresolvedSelfBound
             | Self::CardEnded
             | Self::InvalidExpiry
+            | Self::TimeBoundPrecision
             | Self::NotLentChild
             | Self::InvalidRevocationTime
             | Self::RecoveryRecord(_)
@@ -131,8 +136,9 @@ pub struct CreatedCardToken {
 /// 256-bit random number, and 6 base62 digits of the CRC32 of those 43 digits. The store keeps
 /// the SHA-256 hash of the whole value.
 ///
-/// The token of a lent child keeps the complete child card. `end_lent_child` ends the tokens of
-/// a lent child at the final outcome of its invocation.
+/// The token of a lent child keeps the complete child card. The store keeps card times in whole
+/// milliseconds, so `create` refuses a lent child whose time bound has digits below a millisecond.
+/// `end_lent_child` ends the tokens of a lent child at the final outcome of its invocation.
 ///
 /// The service checks only what the card itself says. Its callers check the maker's authority,
 /// the card's live bounds and its confinement before a creation, and check the token and its
@@ -160,6 +166,7 @@ impl CardTokenService {
         if card.revoked_at.is_some() {
             return Err(CardTokenError::CardRevoked);
         }
+        let lent = matches!(card.id, CardId::Lent { .. });
         let mut card_end: Option<Timestamp> = None;
         for bound in &card.bounds {
             match bound {
@@ -174,6 +181,9 @@ impl CardTokenService {
                 }
                 Bound::Agent { .. } | Bound::Invocation(_) => {}
             }
+        }
+        if lent && !card.has_whole_millisecond_time_bounds() {
+            return Err(CardTokenError::TimeBoundPrecision);
         }
         if options
             .expires_at
@@ -202,7 +212,7 @@ impl CardTokenService {
             session: options.session,
             revoked_at: None,
         };
-        let lent_child = matches!(card.id, CardId::Lent { .. }).then(|| card.clone());
+        let lent_child = lent.then(|| card.clone());
         self.repo
             .insert(&CardTokenRecord::new(token.clone(), lent_child)?)
             .await?;
