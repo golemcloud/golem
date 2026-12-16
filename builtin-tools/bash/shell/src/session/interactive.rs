@@ -8,8 +8,10 @@ use brush_core::{
     SourceInfo,
 };
 
+use super::input::Cancelled;
 use super::{
-    AgentIdentity, HUNG_UP, LIVE_CAPACITY, Session, SessionInput, SessionOutput, prompt, stateless,
+    AgentIdentity, HUNG_UP, LIVE_CAPACITY, Session, SessionInput, SessionOutput, Work, prompt,
+    stateless,
 };
 
 /// The most text one command may hold. A longer command is refused and none of it runs.
@@ -87,7 +89,7 @@ impl Session {
         output: &mut impl SessionOutput,
     ) -> u8 {
         let _ = self.shell.start_interactive_session();
-        loop {
+        'commands: loop {
             if let Some(status) = self.write_prompt(false, identity, output).await {
                 return status;
             }
@@ -96,8 +98,14 @@ impl Session {
             let mut refused = false;
             let mut empty = false;
             let at_end = loop {
-                let Some((line, cut)) = read_whole_line(&input).await else {
-                    break true;
+                let (line, cut) = match read_whole_line(&input).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break true,
+                    // As in bash, the unfinished command is dropped and a new prompt starts.
+                    Err(Cancelled) => {
+                        self.execute_program(Work::Cancelled, output).await;
+                        continue 'commands;
+                    }
                 };
                 let line = String::from_utf8_lossy(&line);
                 if let Some(body) = &mut document {
@@ -405,17 +413,20 @@ impl HereDocumentBody {
 }
 
 /// The next line of the session's input, with its newline, read in parts when it is longer than
-/// the input holds; `None` at the end of the input. A line longer than [`MAX_COMMAND_BYTES`] is
-/// read and dropped, and the flag says so. In its place comes what a here-document's reader
-/// needs of it: a NUL, which no delimiter holds, then a backslash if the line ends in an odd run
-/// of them, then its newline.
-async fn read_whole_line(input: &SessionInput) -> Option<(Vec<u8>, bool)> {
-    let mut line = input.read_line().await?;
+/// the input holds; `None` at the end of the input, and [`Cancelled`] at a cancel at the prompt,
+/// which drops what was read of the line. A line longer than [`MAX_COMMAND_BYTES`] is read and
+/// dropped, and the flag says so. In its place comes what a here-document's reader needs of it:
+/// a NUL, which no delimiter holds, then a backslash if the line ends in an odd run of them, then
+/// its newline.
+async fn read_whole_line(input: &SessionInput) -> Result<Option<(Vec<u8>, bool)>, Cancelled> {
+    let Some(mut line) = input.read_line().await? else {
+        return Ok(None);
+    };
     // Once the line is cut: whether what was read of it ends in an odd run of backslashes.
     let mut cut = None;
     let mut ends = line.last() == Some(&b'\n');
     while !ends {
-        let Some(part) = input.read_line().await else {
+        let Some(part) = input.read_line().await? else {
             break;
         };
         ends = part.last() == Some(&b'\n');
@@ -429,7 +440,7 @@ async fn read_whole_line(input: &SessionInput) -> Option<(Vec<u8>, bool)> {
         };
     }
     let Some(odd) = cut else {
-        return Some((line, false));
+        return Ok(Some((line, false)));
     };
     let mut stand_in = vec![0];
     if odd {
@@ -438,7 +449,7 @@ async fn read_whole_line(input: &SessionInput) -> Option<(Vec<u8>, bool)> {
     if ends {
         stand_in.push(b'\n');
     }
-    Some((stand_in, true))
+    Ok(Some((stand_in, true)))
 }
 
 /// Whether text ends in an odd run of backslashes once `part` follows it, given whether it did

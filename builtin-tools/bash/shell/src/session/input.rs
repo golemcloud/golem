@@ -27,12 +27,18 @@ struct EndOfInput {
     of_line: bool,
 }
 
+/// What [`SessionInput::read_line`] gives once after a cancel at the prompt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Cancelled;
+
 #[derive(Default)]
 struct Shared {
     buffer: VecDeque<u8>,
     ends_of_input: VecDeque<EndOfInput>,
     /// Whether a line runs (see [`SessionInput::line_started`]).
     line_runs: bool,
+    /// Whether a cancel came while no line ran, and the line reader has not seen it yet.
+    cancelled: bool,
     ended: bool,
     hung_up: bool,
     /// The readers and senders that wait for a change: one waker for each handle, which each
@@ -219,12 +225,14 @@ impl SessionInput {
     }
 
     /// Drops everything sent and not read yet, ends of input included, as a terminal flushes its
-    /// input on Ctrl+C. What is sent later is kept.
+    /// input on Ctrl+C. What is sent later is kept. While no line runs, the line reader also drops
+    /// the command it has read so far (see [`SessionInput::read_line`]).
     pub fn discard(&self) {
         let waiting = self.with(|shared| {
             shared.buffer.clear();
             shared.ends_of_input.clear();
-            // A sender waits for the room this made.
+            shared.cancelled |= !shared.line_runs;
+            // A sender waits for the room this made, and the line reader for the cancel.
             std::mem::take(&mut shared.waiting)
         });
         Self::wake(waiting);
@@ -286,9 +294,13 @@ impl SessionInput {
     /// part of a line it holds; or what is left before an end of input or the end of the input.
     /// `None` at an end of input on an empty line, and at the end of the input. The line reader
     /// takes no byte past the newline, so the command that the line runs reads what follows it.
-    pub(crate) async fn read_line(&self) -> Option<Vec<u8>> {
+    /// [`Cancelled`] once after a [`SessionInput::discard`] that came while no line ran.
+    pub(crate) async fn read_line(&self) -> Result<Option<Vec<u8>>, Cancelled> {
         std::future::poll_fn(|cx| {
             let (poll, waiting) = self.with(|shared| {
+                if std::mem::take(&mut shared.cancelled) {
+                    return (Poll::Ready(Err(Cancelled)), Vec::new());
+                }
                 let readable = shared.readable();
                 let end = match shared
                     .buffer
@@ -301,7 +313,7 @@ impl SessionInput {
                         let line: Vec<u8> = shared.take(readable).collect();
                         shared.take_end_of_input();
                         let line = (!line.is_empty()).then_some(line);
-                        return (Poll::Ready(line), std::mem::take(&mut shared.waiting));
+                        return (Poll::Ready(Ok(line)), std::mem::take(&mut shared.waiting));
                     }
                     None if shared.ended || shared.buffer.len() >= CAPACITY => shared.buffer.len(),
                     None => {
@@ -310,10 +322,13 @@ impl SessionInput {
                     }
                 };
                 if end == 0 {
-                    return (Poll::Ready(None), Vec::new());
+                    return (Poll::Ready(Ok(None)), Vec::new());
                 }
                 let line = shared.take(end).collect();
-                (Poll::Ready(Some(line)), std::mem::take(&mut shared.waiting))
+                (
+                    Poll::Ready(Ok(Some(line))),
+                    std::mem::take(&mut shared.waiting),
+                )
             });
             Self::wake(waiting);
             poll
@@ -427,7 +442,7 @@ mod tests {
         let readers = if cfg!(target_arch = "wasm32") { 3 } else { 2 };
         assert_eq!(task.0.load(Ordering::Relaxed), readers);
         let mut cx = Context::from_waker(Waker::noop());
-        assert_eq!(line.as_mut().poll(&mut cx), Poll::Ready(None));
+        assert_eq!(line.as_mut().poll(&mut cx), Poll::Ready(Ok(None)));
         assert!(matches!(
             command.poll_read(&mut cx, &mut [0; 1]),
             Poll::Ready(Ok(0))

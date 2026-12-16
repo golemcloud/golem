@@ -377,7 +377,8 @@ impl Session {
     /// does: a script or a command without an INT trap ends with status 130, and one with a trap
     /// runs it and goes on. In an interactive session `cancel` first drops the input queued
     /// before it, and the session then reads its next command. At the prompt `cancel` sends no
-    /// signal and drops the input queued before it.
+    /// signal: it drops the input queued before it and the unfinished command, and `$?` becomes
+    /// 130, as in bash without an INT trap.
     /// `end-of-input` ends the foreground command's input once; at the prompt it ends the
     /// session (see [`Session::interact`]). Without control items nothing but the time limit
     /// stops a script.
@@ -532,6 +533,11 @@ impl Session {
                 use std::io::Write as _;
                 let _ = params.stderr(&self.shell).write_all(diagnostic.as_bytes());
                 Ok(brush_core::ExecutionResult::new(status))
+            }
+            Work::Cancelled => {
+                use std::io::Write as _;
+                let _ = params.stderr(&self.shell).write_all(b"\n");
+                Ok(brush_core::ExecutionResult::new(130))
             }
         }
     }
@@ -1011,6 +1017,9 @@ enum Work<'a> {
     /// A session's line that validation refused: its diagnostic goes to the shell's descriptor
     /// 2, which `exec 2>&1` may have moved, as in bash, and `$?` becomes `status`.
     Refused { diagnostic: &'a str, status: u8 },
+    /// A cancel at a session's prompt: a newline goes to the shell's descriptor 2, as bash starts
+    /// a new line after `^C`, and `$?` becomes 130.
+    Cancelled,
 }
 
 /// The status of a session whose input hung up: a shell that SIGHUP ended.

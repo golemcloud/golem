@@ -6,7 +6,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlItem {
     /// Ctrl+C: drops the queued input, and sends INT to the foreground command; at the prompt it
-    /// sends no signal.
+    /// sends no signal, and drops the unfinished command.
     Cancel,
     /// Ctrl+D on an empty line: the end of the foreground command's input, or at the prompt
     /// the end of the shell.
@@ -18,7 +18,8 @@ pub enum ControlItem {
 /// Acts on `items` as they arrive, for as long as the shell runs. `cancel` drops the input queued
 /// before it, as a terminal flushes its input on Ctrl+C, so a line typed ahead never runs. The
 /// foreground command runs as process `$$` of `table`, so `cancel` also sends INT to it and
-/// everything it started; at the prompt no such process runs, and `cancel` sends no signal.
+/// everything it started; at the prompt no such process runs, and `cancel` sends no signal: the
+/// line reader drops the unfinished command instead (see [`super::SessionInput::read_line`]).
 /// `end-of-input` takes its place in `input` after the bytes that came before it.
 #[cfg(target_arch = "wasm32")]
 pub(super) async fn follow(
@@ -174,11 +175,11 @@ mod tests {
         );
     }
 
-    /// Ctrl+C at the prompt sends no signal, so `$?` keeps its value. It drops the input queued
-    /// before it: the line typed ahead never runs, and the Ctrl+D behind that line does not end
-    /// the shell. What comes after the cancel runs.
+    /// Ctrl+C at the prompt drops the input queued before it: the line typed ahead never runs,
+    /// and the Ctrl+D behind that line does not end the shell. As in bash, a new prompt starts on
+    /// a new line, `$?` is 130, and what comes after the cancel runs.
     #[test]
-    fn a_cancel_at_the_prompt_drops_the_queued_input_and_sends_no_signal() {
+    fn a_cancel_at_the_prompt_drops_the_queued_input_and_starts_a_new_prompt() {
         let run = session(vec![
             Input("false\n"),
             Wait,
@@ -191,7 +192,25 @@ mod tests {
         ]);
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
-            (0, "$ $ 1\n$ ", "exit\n")
+            (0, "$ $ $ 130\n$ ", "\nexit\n")
+        );
+    }
+
+    /// Ctrl+C at the continuation prompt drops the unfinished command, as in bash: the lines
+    /// after it run on their own, once.
+    #[test]
+    fn a_cancel_at_the_continuation_prompt_drops_the_unfinished_command() {
+        let run = session(vec![
+            Input("for i in 1 2; do\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo next $?\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ > $ next 130\n$ ", "\nexit\n")
         );
     }
 
