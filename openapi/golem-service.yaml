@@ -1009,10 +1009,10 @@ paths:
         name: revisionScan
         description: |-
           Where the scan for the component revision continues, as an earlier read of the same
-          oplog gave it.
+          oplog gave it, in the string form `<index>-<revision>` of its `revisionScan`.
         deprecated: false
         schema:
-          $ref: '#/components/schemas/OplogRevisionScan'
+          type: string
         explode: true
         style: form
       - in: query

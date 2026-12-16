@@ -1020,11 +1020,11 @@ paths:
         explode: true
       - name: revisionScan
         schema:
-          $ref: '#/components/schemas/OplogRevisionScan'
+          type: string
         in: query
         description: |-
           Where the scan for the component revision continues, as an earlier read of the same
-          oplog gave it.
+          oplog gave it, in the string form `<index>-<revision>` of its `revisionScan`.
         required: false
         deprecated: false
         explode: true

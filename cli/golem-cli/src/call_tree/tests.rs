@@ -645,7 +645,7 @@ impl WorkerClient for FakeServer {
         _component_revision: Option<u64>,
         _include: Option<&OplogInclude>,
         expected_fingerprint: Option<&Uuid>,
-        _revision_scan: Option<&golem_common::model::oplog::OplogRevisionScan>,
+        _revision_scan: Option<&str>,
         _scan_entries: Option<u64>,
         _scan_millis: Option<u64>,
     ) -> Result<golem_common::model::oplog::PublicOplogEntryRead, golem_client::Error<WorkerError>>

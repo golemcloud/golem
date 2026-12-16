@@ -480,9 +480,9 @@ impl WorkerApi {
         include: Query<Option<OplogInclude>>,
         #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
         /// Where the scan for the component revision continues, as an earlier read of the same
-        /// oplog gave it.
+        /// oplog gave it, in the string form `<index>-<revision>` of its `revisionScan`.
         #[oai(name = "revisionScan")]
-        revision_scan: Query<Option<OplogRevisionScan>>,
+        revision_scan: Query<Option<String>>,
         /// The remaining entry allowance of the scan. Goes with `scanMillis`.
         #[oai(name = "scanEntries")]
         scan_entries: Query<Option<u64>>,
@@ -501,13 +501,14 @@ impl WorkerApi {
 
         let response = async {
             let allowance = scan_allowance(scan_entries.0, scan_millis.0)?;
+            let revision_scan = parse_revision_scan(revision_scan.0.as_deref())?;
             let mut read = self
                 .worker_service
                 .get_oplog_entry(
                     &agent_id,
                     OplogIndex::from_u64(oplog_index.0),
                     component_revision.0,
-                    revision_scan.0,
+                    revision_scan,
                     allowance,
                     expected_fingerprint.0,
                     ClaimVisibility::from_include(include.0),
@@ -996,6 +997,20 @@ fn scan_allowance(
             ),
         )),
     }
+}
+
+/// The point of a revision scan from its string form `<index>-<revision>`.
+fn parse_revision_scan(value: Option<&str>) -> Result<Option<OplogRevisionScan>> {
+    value
+        .map(|value| {
+            value.parse().map_err(|error: String| {
+                ApiEndpointError::bad_request(
+                    api::error_code::INVALID_OPLOG_QUERY_PARAMS,
+                    golem_common::safe(format!("Invalid 'revisionScan' parameter: {error}")),
+                )
+            })
+        })
+        .transpose()
 }
 
 /// The range selected by `to`, with optional paired entry and time allowances.

@@ -65,7 +65,7 @@ use golem_common::model::environment::{
 };
 use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::oplog::{
-    AgentLogLine, AgentLogPageEntry, OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    AgentLogLine, AgentLogPageEntry, OplogInclude, OplogRevisionScan, PublicOplogEntryWithIndex, PublicOplogPageEntry,
 };
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
@@ -1538,8 +1538,9 @@ async fn read_oplog_entry(
     component_revision: Option<ComponentRevision>,
     include: Option<&OplogInclude>,
 ) -> anyhow::Result<PublicOplogEntryWithIndex> {
-    let mut revision_scan = None;
+    let mut revision_scan: Option<OplogRevisionScan> = None;
     loop {
+        let point = revision_scan.map(|point| point.to_string());
         let read = client
             .get_oplog_entry(
                 &agent_id.environment_id.0,
@@ -1548,7 +1549,7 @@ async fn read_oplog_entry(
                 component_revision.map(Into::into),
                 include,
                 None,
-                revision_scan.as_ref(),
+                point.as_deref(),
                 None,
                 None,
             )

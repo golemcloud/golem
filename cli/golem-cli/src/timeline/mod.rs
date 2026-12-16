@@ -787,8 +787,10 @@ pub async fn read_timeline_page(
                 return Ok(None);
             }
             // A scan continues only from a point at or before the anchor; else it starts again at
-            // the retained start.
-            let resume = revision_scan.filter(|point| point.next_oplog_index <= index);
+            // the retained start. The server takes the point in its string form.
+            let resume = revision_scan
+                .filter(|point| point.next_oplog_index <= index)
+                .map(|point| point.to_string());
             let Some(read) = retained(
                 client
                     .get_oplog_entry(
@@ -798,7 +800,7 @@ pub async fn read_timeline_page(
                         None,
                         None,
                         Some(&fingerprint),
-                        resume.as_ref(),
+                        resume.as_deref(),
                         remaining.map(|left| left.entries),
                         remaining.map(|left| left.millis),
                     )

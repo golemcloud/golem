@@ -652,7 +652,7 @@ impl WorkerClient for RecreatedAgent {
         component_revision: Option<u64>,
         _: Option<&OplogInclude>,
         expected_fingerprint: Option<&Uuid>,
-        revision_scan: Option<&OplogRevisionScan>,
+        revision_scan: Option<&str>,
         scan_entries: Option<u64>,
         scan_millis: Option<u64>,
     ) -> Result<PublicOplogEntryRead, golem_client::Error<WorkerError>> {
@@ -664,7 +664,13 @@ impl WorkerClient for RecreatedAgent {
         if component_revision.is_none() {
             tokio::time::sleep(self.anchor_delay).await;
         }
-        let from = revision_scan.map_or(1, |point| point.next_oplog_index.as_u64());
+        let from = revision_scan.map_or(1, |point| {
+            point
+                .parse::<OplogRevisionScan>()
+                .unwrap()
+                .next_oplog_index
+                .as_u64()
+        });
         assert!(from <= oplog_index, "the scan continues after the entry");
         let needed = match component_revision {
             Some(_) => 0,

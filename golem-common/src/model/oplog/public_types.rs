@@ -47,13 +47,6 @@ impl poem_openapi::types::ParseFromParameter for OplogCursor {
     }
 }
 
-/// Parses the string form `<index>-<revision>` of `Display`.
-impl poem_openapi::types::ParseFromParameter for OplogRevisionScan {
-    fn parse_from_parameter(value: &str) -> poem_openapi::types::ParseResult<Self> {
-        value.parse::<OplogRevisionScan>().map_err(Into::into)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{OplogCursor, OplogRevisionScan};
@@ -124,13 +117,10 @@ mod tests {
             component_revision: ComponentRevision::new(3).unwrap(),
         };
         assert_eq!(scan.to_string(), "120-3");
-        assert_eq!(
-            OplogRevisionScan::parse_from_parameter("120-3").unwrap(),
-            scan
-        );
+        assert_eq!("120-3".parse::<OplogRevisionScan>().unwrap(), scan);
         for invalid in ["120", "120-", "-3", "120-3-1", "x-3"] {
             assert!(
-                OplogRevisionScan::parse_from_parameter(invalid).is_err(),
+                invalid.parse::<OplogRevisionScan>().is_err(),
                 "{invalid} must be refused"
             );
         }

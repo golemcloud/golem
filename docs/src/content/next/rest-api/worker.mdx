@@ -484,8 +484,8 @@ Name|Type|Required|Description
 component_revision|integer|No|-
 include|#/components/schemas/OplogInclude|No|-
 expectedFingerprint|string|No|-
-revisionScan|#/components/schemas/OplogRevisionScan|No|Where the scan for the component revision continues, as an earlier read of the same
-oplog gave it.
+revisionScan|string|No|Where the scan for the component revision continues, as an earlier read of the same
+oplog gave it, in the string form `<index>-<revision>` of its `revisionScan`.
 scanEntries|integer|No|The remaining entry allowance of the scan. Goes with `scanMillis`.
 scanMillis|integer|No|The remaining time allowance of the scan, in milliseconds.
 
