@@ -2600,6 +2600,76 @@ fn shard_assignment_recovery_does_not_start_a_failed_or_exited_owner_for_a_webho
     }
 }
 
+/// An owner in `status` whose `Suspend` entry is at index 5 while it is suspended, with promise
+/// 0 in `state`.
+fn owner_with_promise(
+    status: AgentStatus,
+    state: golem_common::model::agent::PromiseState,
+) -> AgentStatusRecord {
+    let mut record = AgentStatusRecord {
+        status,
+        suspend_index: (status == AgentStatus::Suspended).then_some(OplogIndex::from_u64(5)),
+        ..AgentStatusRecord::default()
+    };
+    record.promises.insert(
+        0,
+        golem_common::model::agent::PromiseRecord {
+            schema_entry: OplogIndex::from_u64(2),
+            state,
+            creating_invocation_id: InvocationId(uuid::Uuid::from_u128(1)),
+        },
+    );
+    record
+}
+
+#[test]
+fn shard_assignment_recovery_starts_a_suspended_owner_for_a_later_promise_value() {
+    let status = owner_with_promise(
+        AgentStatus::Suspended,
+        golem_common::model::agent::PromiseState::Sent(OplogIndex::from_u64(6)),
+    );
+
+    assert!(should_restart_after_shard_assignment_change(&status));
+    assert!(
+        crate::services::worker::DefaultWorkerService::should_track_for_assignment_recovery(
+            &status
+        )
+    );
+}
+
+#[test]
+fn shard_assignment_recovery_skips_an_owner_without_a_promise_value_after_its_suspension() {
+    use golem_common::model::agent::PromiseState;
+    for (owner_status, state) in [
+        (AgentStatus::Suspended, PromiseState::Open),
+        (
+            AgentStatus::Suspended,
+            PromiseState::Sent(OplogIndex::from_u64(4)),
+        ),
+        (
+            AgentStatus::Failed,
+            PromiseState::Sent(OplogIndex::from_u64(6)),
+        ),
+        (
+            AgentStatus::Exited,
+            PromiseState::Sent(OplogIndex::from_u64(6)),
+        ),
+    ] {
+        let status = owner_with_promise(owner_status, state);
+
+        assert!(
+            !should_restart_after_shard_assignment_change(&status),
+            "{owner_status:?} {state:?}"
+        );
+        assert!(
+            !crate::services::worker::DefaultWorkerService::should_track_for_assignment_recovery(
+                &status
+            ),
+            "{owner_status:?} {state:?}"
+        );
+    }
+}
+
 #[test]
 fn shard_assignment_recovery_restarts_a_failed_owner_with_a_pending_method() {
     let status = owner_with_pending(

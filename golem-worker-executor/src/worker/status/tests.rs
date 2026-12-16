@@ -2369,6 +2369,7 @@ fn recovery_success_in_deleted_region_must_not_clear_failure() {
         &entries,
         &mut None,
         &mut None,
+        &mut None,
     );
 
     assert_eq!(status, AgentStatus::Failed);
@@ -2429,6 +2430,7 @@ fn recovery_success_preserves_retry_state_from_skipped_region() {
         &skipped_regions,
         &DeletedRegions::default(),
         &entries,
+        &mut None,
         &mut None,
         &mut None,
     );
@@ -2506,6 +2508,7 @@ fn retry_deadline_belongs_to_the_waiting_call_until_its_terminal() {
         &entries,
         &mut None,
         &mut None,
+        &mut None,
     );
 
     assert_eq!(
@@ -2551,6 +2554,7 @@ fn a_call_that_waits_out_its_retry_backoff_keeps_the_agent_retrying_until_its_ow
             &DeletedRegions::default(),
             &DeletedRegions::default(),
             entries,
+            &mut None,
             &mut None,
             &mut None,
         )
@@ -2620,6 +2624,7 @@ fn repeated_infrastructure_recovery_failures_do_not_consume_invocation_retry_sta
             &DeletedRegions::default(),
             &DeletedRegions::default(),
             &entries,
+            &mut None,
             &mut None,
             &mut None,
         );
@@ -2790,6 +2795,7 @@ fn invocation_local_failure_does_not_hide_unresolved_recovery_or_preserve_retry_
             &entries,
             &mut None,
             &mut None,
+            &mut None,
         );
         if recovery {
             assert_eq!(status, AgentStatus::Retrying);
@@ -2883,6 +2889,7 @@ async fn background_work_after_invocation_result_runs_until_settled() {
             &entries,
             &mut None,
             &mut None,
+            &mut None,
         )
         .0
     };
@@ -2924,6 +2931,7 @@ fn an_unsettled_result_keeps_the_agent_running_through_lifecycle_hints_until_it_
             &DeletedRegions::default(),
             &DeletedRegions::default(),
             &entries,
+            &mut None,
             &mut None,
             &mut None,
         );
@@ -3007,6 +3015,7 @@ fn settled_clears_an_invocation_retry_but_not_an_unresolved_recovery() {
             &entries,
             &mut None,
             &mut None,
+            &mut None,
         );
         if recovery {
             assert_eq!(status, AgentStatus::Retrying);
@@ -3033,20 +3042,27 @@ async fn repeated_lifecycle_hints_preserve_completed_and_suspended_invocations()
         )
         .add(OplogEntry::suspend(), |mut status| {
             status.status = AgentStatus::Suspended;
+            status.suspend_index = Some(status.oplog_idx);
             status
         })
-        .add(OplogEntry::suspend(), |status| status)
+        .add(OplogEntry::suspend(), |mut status| {
+            status.suspend_index = Some(status.oplog_idx);
+            status
+        })
         .add(OplogEntry::interrupted(None), |mut status| {
             status.status = AgentStatus::Interrupted;
+            status.suspend_index = None;
             status
         })
         .agent_invocation_started("pending", vec![], pending)
         .add_at(OplogEntry::suspend(), |mut status, timestamp| {
             status.status = AgentStatus::Suspended;
+            status.suspend_index = Some(status.oplog_idx);
             expect_running_changed(&mut status, timestamp);
             status
         })
         .add_at(OplogEntry::suspend(), |mut status, timestamp| {
+            status.suspend_index = Some(status.oplog_idx);
             expect_running_changed(&mut status, timestamp);
             status
         })

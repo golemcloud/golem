@@ -1017,6 +1017,9 @@ pub struct AgentStatusRecord {
     pub terminal_failure_at: Option<Timestamp>,
     /// The oplog index of the entry identified by `terminal_failure_at`.
     pub terminal_failure_index: Option<OplogIndex>,
+    /// The oplog index of the `Suspend` entry that established the current suspended state.
+    /// Cleared when execution leaves that state.
+    pub suspend_index: Option<OplogIndex>,
     pub skipped_regions: DeletedRegions,
     pub overridden_retry_config: Option<RetryConfig>,
     pub pending_invocations: Vec<PendingInvocationRef>,
@@ -1137,6 +1140,7 @@ impl Default for AgentStatusRecord {
             last_error_kind: None,
             terminal_failure_at: None,
             terminal_failure_index: None,
+            suspend_index: None,
             skipped_regions: DeletedRegions::new(),
             overridden_retry_config: None,
             pending_invocations: Vec::new(),
@@ -1755,11 +1759,18 @@ impl AgentStatusRecord {
     }
 
     /// Whether the agent has pending work that a recovery after a shard assignment starts it
-    /// for. A failed or exited agent is not started for a webhook delivery that it keeps. The
-    /// delivery stays pending until the agent can run again, for example after a revert.
+    /// for. A suspended agent is started for a promise value sent after its `Suspend` entry,
+    /// because the start that the send requested can be lost after the commit. A failed or
+    /// exited agent is not started for a webhook delivery that it keeps. The delivery stays
+    /// pending until the agent can run again, for example after a revert.
     pub fn has_pending_work_to_recover(&self, now: Timestamp) -> bool {
         if !matches!(self.status, AgentStatus::Failed | AgentStatus::Exited) {
-            return self.has_pending_work(now);
+            return self.has_pending_work(now)
+                || self.suspend_index.is_some_and(|suspended_at| {
+                    self.promises.values().any(|promise| {
+                        matches!(promise.state, PromiseState::Sent(sent_at) if sent_at > suspended_at)
+                    })
+                });
         }
         self.pending_invocations.iter().any(|pending| {
             pending.is_due(now)

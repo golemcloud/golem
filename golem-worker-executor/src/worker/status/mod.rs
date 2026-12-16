@@ -283,6 +283,7 @@ fn update_status_with_precomputed_regions(
     let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
+    let mut suspend_index = last_known.suspend_index;
     let (invocation_results, requests, running_after) = calculate_invocation_results(
         last_known.invocation_results,
         requests,
@@ -304,6 +305,7 @@ fn update_status_with_precomputed_regions(
             &new_entries,
             &mut terminal_failure_at,
             &mut terminal_failure_index,
+            &mut suspend_index,
         );
 
     let pending_invocations =
@@ -505,6 +507,7 @@ fn update_status_with_precomputed_regions(
         last_error_kind,
         terminal_failure_at,
         terminal_failure_index,
+        suspend_index,
         overridden_retry_config,
         pending_invocations,
         pending_card_events,

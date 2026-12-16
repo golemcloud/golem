@@ -1710,8 +1710,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Appends `send` to the existing owner `owned_agent_id` of the pinned fingerprint, and
     /// answers only after a commit stored it. The owner is neither created nor started to accept
     /// the send. A running owner is signalled in the same serialized job; the start of a
-    /// sleeping one is requested after the commit and is not awaited. A failed owner keeps the
-    /// send and stays failed, so the send waits for its recovery.
+    /// sleeping one is requested after the commit and is not awaited. A promise send that finds
+    /// the value of an earlier send requests the start again, because the start of the earlier
+    /// send can be lost after its commit. A failed owner keeps the send and stays failed, so the
+    /// send waits for its recovery.
     ///
     /// The send is bound to the task scope of the owner's generation, so a deletion or a
     /// retirement stops it before it stops the owner's oplog.
@@ -1739,7 +1741,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     scope
                         .run(async {
                             let outcome = worker.append_send(send).await?;
-                            if outcome == SendOutcome::Accepted {
+                            if matches!(
+                                outcome,
+                                SendOutcome::Accepted
+                                    | SendOutcome::Refused(SendRefusal::PromiseAlreadySent)
+                            ) {
                                 worker.request_start_after_send().await;
                             }
                             Ok(outcome)

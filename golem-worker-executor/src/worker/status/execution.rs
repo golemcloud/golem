@@ -25,6 +25,7 @@ pub(super) fn calculate_latest_worker_status(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     terminal_failure_at: &mut Option<Timestamp>,
     terminal_failure_index: &mut Option<OplogIndex>,
+    suspend_index: &mut Option<OplogIndex>,
 ) -> LatestWorkerStatus {
     for (idx, entry) in entries {
         // Retained errors still count when replay skips their region.
@@ -300,6 +301,11 @@ pub(super) fn calculate_latest_worker_status(
         } else {
             *terminal_failure_at = None;
             *terminal_failure_index = None;
+        }
+        if current_status != AgentStatus::Suspended {
+            *suspend_index = None;
+        } else if matches!(entry, OplogEntry::Suspend { .. }) {
+            *suspend_index = Some(*idx);
         }
     }
     (
