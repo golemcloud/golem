@@ -574,10 +574,11 @@ pub fn schema_graph_from_wit(
 ///|
 /// Decode a descriptor's definitions and type nodes once so every selected root
 /// shares the same immutable schema snapshot.
+#derive(Debug, Eq)
 pub(all) struct DecodedSchemaGraph {
   graph : SchemaGraph
   roots : Array[SchemaType]
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend DecodedSchemaGraph with Debug::{to_repr}

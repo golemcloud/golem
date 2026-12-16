@@ -33,10 +33,11 @@ fn[T : IntoSchema + FromSchema] rt(v : T) -> T raise {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 struct Point {
   x : Int32
   y : Int32
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl IntoSchema for Point with fn type_id() {
@@ -94,11 +95,12 @@ test "record round-trip + named def" {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 enum Color {
   Red
   Green
   Blue
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl IntoSchema for Color with fn type_id() {
@@ -161,11 +163,12 @@ test "enum out-of-range decode raises OutOfRange" {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 enum Shape {
   Empty
   Circle(Double)
   Rect(Int32, String)
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl IntoSchema for Shape with fn type_id() {
@@ -249,9 +252,10 @@ test "unit variant case rejects an unexpected payload" {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 struct Boxed[T] {
   inner : T
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl[T : IntoSchema] IntoSchema for Boxed[T] with fn type_id() {
@@ -309,10 +313,11 @@ test "generic nominal record round-trip + per-instantiation def id" {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 struct Tree {
   value : Int32
   children : Array[Tree]
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl IntoSchema for Tree with fn type_id() {
@@ -378,8 +383,9 @@ test "recursive record round-trip + single def via reserve/commit" {
 ///|
 /// A type whose `register_in` deliberately produces a malformed graph (an empty
 /// enum) so we can assert `into_schema_graph` validates and raises.
+#derive(Eq, Debug)
 #warnings("-struct_never_constructed")
-struct BadEnum {} derive(Eq, Debug)
+struct BadEnum {}
 
 ///|
 pub impl IntoSchema for BadEnum with fn type_id() {

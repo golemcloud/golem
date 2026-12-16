@@ -14,10 +14,11 @@
 
 use crate::components::redis::Redis;
 use crate::config::TestDependencies;
+use crate::dsl::invocation_session::{InvocationSession, InvocationStartBuilder};
 use crate::dsl::{
-    AgentResult, EnvironmentOptions, TestDsl, TestDslExtended, WorkerLogEventStream,
-    build_ifs_archive, default_agent_initial_permissions_without_card_grants,
-    default_agent_type_provision_config_creation_for_account,
+    AgentResult, EnvironmentOptions, StoreComponentBuilder, TestDsl, TestDslExtended,
+    WorkerLogEventStream, build_ifs_archive, default_agent_initial_permissions_without_card_grants,
+    default_agent_type_provision_config_creation_for_account, deployment_from_plan,
 };
 use crate::model::IFSEntry;
 use anyhow::{Context, anyhow};
@@ -25,14 +26,17 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::SplitStream;
 use futures::{SinkExt, StreamExt};
-use golem_api_grpc::proto::golem::worker::LogEvent;
+use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
+use golem_api_grpc::proto::golem::worker::{
+    InvocationStart, LogEvent, ResumeAttach, invocation_request,
+};
 use golem_client::api::{
     AgentClient, InvocationClient, RegistryServiceClient, RegistryServiceClientLive, WorkerClient,
     WorkerClientLive, WorkerError,
 };
 use golem_client::model::{
-    AgentKeyRequest, CompleteParameters, CreateAgentRequest, UpdateWorkerRequest,
-    WorkersMetadataRequest,
+    AgentFilesSourceKind, AgentKeyRequest, CompleteParameters, CreateAgentRequest,
+    UpdateWorkerRequest, WorkersMetadataRequest,
 };
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -42,6 +46,7 @@ use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, AgentUpdateMode, RevertWorkerTarget,
 };
 use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
+use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::application::{
     Application, ApplicationCreation, ApplicationId, ApplicationName,
 };
@@ -53,12 +58,15 @@ use golem_common::model::component::{
     ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
     ToolProvisionConfigUpdate,
 };
-use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation, DeploymentVersion};
+use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation};
+use golem_common::model::deployment::{DeploymentAgentSecretDefault, DeploymentRevision};
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
-use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
+use golem_common::model::filesystem::FileReadSource;
+use golem_common::model::oplog::{
+    AgentLogLine, AgentLogPageEntry, OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
@@ -66,6 +74,7 @@ use golem_common::model::{
     AgentEvent, AgentFilter, AgentId, IdempotencyKey, OplogIndex, PromiseId, ScanCursor,
 };
 use golem_common::schema::{ExternalSchemaValue, TypedSchemaValue};
+use golem_service_base::model::auth::AuthCtx;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,6 +86,36 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use tracing::trace;
 use uuid::Uuid;
+
+/// Deployment values for shared WASM fixtures used by tests that do not exercise secret setup.
+pub fn fixture_agent_secret_defaults(wasm_name: &str) -> Vec<DeploymentAgentSecretDefault> {
+    use serde_json::json;
+
+    let defaults = match wasm_name {
+        "golem_it_agent_sdk_rust_release" | "golem_it_agent_sdk_ts" => vec![
+            ("secret", json!("fixture")),
+            ("complexSecret", json!({"foo": "fixture", "bar": 1})),
+            ("nested.nestedSecret", json!(42)),
+            ("secretPath", json!("fixture")),
+        ],
+        "golem_it_tool_streaming_rust_caller_release" => {
+            vec![
+                ("secret", json!("fixture")),
+                ("toolSecret", json!("fixture")),
+            ]
+        }
+        "it_agent_update_v2_release" => vec![("probe", json!(null))],
+        "golem_it_external_durable_streams_release" => vec![("bearer", json!("fixture"))],
+        _ => Vec::new(),
+    };
+    defaults
+        .into_iter()
+        .map(|(path, secret_value)| DeploymentAgentSecretDefault {
+            path: AgentSecretPath(path.split('.').map(str::to_string).collect()),
+            secret_value,
+        })
+        .collect()
+}
 
 fn default_tool_deployment_configs(
     tools: &[golem_common::schema::tool::Tool],
@@ -276,6 +315,49 @@ impl<Deps: TestDependencies> TestUserContext<Deps> {
             ..self
         }
     }
+
+    /// Starts an [`InvocationStartBuilder`] for `method` of an agent of `component`, with the
+    /// system auth context of the worker service's trusted gRPC API. The worker service fills in
+    /// the component owner. An ephemeral key target needs
+    /// [`InvocationStartBuilder::agent_type_id`], because the registry assigns the type IDs.
+    pub fn invocation<'a>(
+        &self,
+        component: &'a ComponentDto,
+        method: &str,
+    ) -> InvocationStartBuilder<'a> {
+        InvocationStartBuilder::new(component, method, AuthCtx::System)
+    }
+
+    /// Sends `start` to the worker service's `InvocationSession` RPC and opens its session.
+    /// Reads no response. The session validates every frame in both directions.
+    pub async fn open_session(&self, start: InvocationStart) -> anyhow::Result<InvocationSession> {
+        self.open_worker_service_session(invocation_request::Request::Start(start))
+            .await
+    }
+
+    /// Sends `resume` to the worker service's `InvocationSession` RPC and opens its session.
+    /// Reads no response. The session validates every frame in both directions.
+    pub async fn resume_session(&self, resume: ResumeAttach) -> anyhow::Result<InvocationSession> {
+        self.open_worker_service_session(invocation_request::Request::ResumeAttach(resume))
+            .await
+    }
+
+    async fn open_worker_service_session(
+        &self,
+        first: invocation_request::Request,
+    ) -> anyhow::Result<InvocationSession> {
+        let worker_service = self.deps.worker_service();
+        let address = format!(
+            "http://{}:{}",
+            worker_service.grpc_host(),
+            worker_service.gprc_port()
+        );
+        InvocationSession::open(first, true, |requests| async move {
+            let mut client = WorkerServiceClient::connect(address).await?;
+            Ok(client.invoke_agent_session(requests).await?.into_inner())
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -288,6 +370,15 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
 
     fn account_email(&self) -> AccountEmail {
         self.account_email.clone()
+    }
+
+    fn component(
+        &self,
+        environment_id: &EnvironmentId,
+        name: &str,
+    ) -> StoreComponentBuilder<'_, Self> {
+        StoreComponentBuilder::new(self, *environment_id, name.to_string())
+            .with_required_static_config(&[])
     }
 
     async fn store_component_with(
@@ -354,9 +445,9 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 &ComponentCreation {
                     package_metadata: None,
                     component_name,
-                    config_schema: Default::default(),
                     component_provision_config: Default::default(),
                     agent_types,
+                    oplog_processor_config: extracted_metadata.oplog_processor_config,
                     agent_type_provision_configs,
                     tool_deployment_configs,
                     tools,
@@ -369,7 +460,10 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             .await?;
 
         if self.auto_deploy_enabled {
-            self.deploy_environment(component.environment_id).await?;
+            self.deploy_environment_with(component.environment_id, |deployment| {
+                deployment.agent_secret_defaults = fixture_agent_secret_defaults(wasm_name);
+            })
+            .await?;
         }
 
         Ok(component)
@@ -454,11 +548,13 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 &ComponentUpdate {
                     package_metadata: None,
                     current_revision: previous_revision,
-                    config_schema: None,
                     component_provision_config: None,
                     agent_types: updated_wasm
                         .as_ref()
                         .map(|(_wasm, metadata)| metadata.agent_types.clone()),
+                    oplog_processor_config: updated_wasm
+                        .as_ref()
+                        .and_then(|(_wasm, metadata)| metadata.oplog_processor_config.clone()),
                     agent_type_provision_config_updates,
                     tools: updated_wasm
                         .as_ref()
@@ -490,7 +586,12 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             .await?;
 
         if self.auto_deploy_enabled {
-            self.deploy_environment(component.environment_id).await?;
+            self.deploy_environment_with(component.environment_id, |deployment| {
+                deployment.agent_secret_defaults = wasm_name
+                    .map(fixture_agent_secret_defaults)
+                    .unwrap_or_default();
+            })
+            .await?;
         }
 
         Ok(component)
@@ -576,7 +677,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 },
             )
             .await
-            .map_err(|e| anyhow!("Agent invocation failed: {e}"))?;
+            .context("Agent invocation failed")?;
         Ok(())
     }
 
@@ -758,23 +859,68 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(result)
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
+    async fn get_agent_log(&self, agent_id: &OwnedAgentId) -> anyhow::Result<Vec<AgentLogLine>> {
+        let client = self
+            .deps
+            .worker_service()
+            .worker_http_client(&self.token)
+            .await;
+
+        let mut result = Vec::new();
+        let mut cursor: Option<golem_client::model::OplogCursor> = None;
+        loop {
+            let response = client
+                .get_agent_log(
+                    &agent_id.environment_id.0,
+                    &agent_id.agent_id.0,
+                    100,
+                    cursor.as_ref(),
+                    None,
+                )
+                .await
+                .map_err(|e| anyhow!("get_agent_log failed for agent {agent_id}: {e}"))?;
+
+            for entry in response.entries {
+                match entry {
+                    AgentLogPageEntry::Line(line) => result.push(line),
+                    AgentLogPageEntry::Omitted(omitted) => {
+                        let entry = client
+                            .get_oplog_entry(
+                                &agent_id.environment_id.0,
+                                &agent_id.agent_id.0,
+                                omitted.oplog_index.as_u64(),
+                                None,
+                                None,
+                                None,
+                            )
+                            .await
+                            .map_err(|e| {
+                                anyhow!(
+                                    "get_oplog_entry failed for agent {agent_id}, oplog index {}: {e}",
+                                    omitted.oplog_index
+                                )
+                            })?;
+                        result.extend(AgentLogLine::from_oplog_entry(entry));
+                    }
+                }
+            }
+            match response.next {
+                None => break,
+                Some(next_cursor) => cursor = Some(next_cursor),
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
         client
-            .interrupt_worker(
-                &agent_id.environment_id.0,
-                &agent_id.agent_id.0,
-                Some(recover_immediately),
-                None,
-            )
+            .simulate_crash(&agent_id.environment_id.0, &agent_id.agent_id.0, None)
             .await?;
         Ok(())
     }
@@ -1001,36 +1147,63 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(invocation.state == golem_client::model::InvocationState::Cancelled)
     }
 
-    async fn get_file_system_node(
+    async fn list_files(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
         let result = client
-            .get_files(&agent_id.environment_id.0, &agent_id.agent_id.0, path, None)
+            .get_files(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                path,
+                None,
+                Some(latest),
+            )
             .await?;
-        Ok(result.nodes)
+        let source = match (result.source.kind, result.source.oplog_index) {
+            (AgentFilesSourceKind::Live, None) => FileReadSource::Live,
+            (AgentFilesSourceKind::Snapshot, Some(index)) => FileReadSource::Snapshot {
+                index: OplogIndex::from_u64(index),
+            },
+            _ => return Err(anyhow!("Invalid source of the listed files")),
+        };
+        Ok((source, result.nodes))
     }
 
-    async fn get_file_contents(
+    async fn read_file(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Bytes> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
-        let result = client
-            .get_file_content(&agent_id.environment_id.0, &agent_id.agent_id.0, path, None)
+        let (bytes, headers) = client
+            .get_file_content(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                path,
+                None,
+                Some(latest),
+            )
             .await?;
-        Ok(result)
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let source = FileReadSource::from_header_values(
+            header(FileReadSource::SOURCE_HEADER),
+            header(FileReadSource::SNAPSHOT_INDEX_HEADER),
+        )
+        .map_err(|error| anyhow!(error))?;
+        Ok((source, bytes))
     }
 
     async fn fork_worker(
@@ -1171,23 +1344,7 @@ impl<Deps: TestDependencies> TestDslExtended for TestUserContext<Deps> {
             .get_environment_deployment_plan(&environment_id.0)
             .await?;
 
-        let mut deployment_creation = DeploymentCreation {
-            current_revision: plan.current_revision,
-            expected_deployment_hash: plan.deployment_hash,
-            version: DeploymentVersion(Uuid::new_v4().to_string()),
-            publish_tools: Vec::new(),
-            remote_tools: Vec::new(),
-            mcp_imports: Vec::new(),
-            publish_tool_middlewares: Vec::new(),
-            remote_tool_middlewares: Vec::new(),
-            universal_tool_middlewares: Vec::new(),
-            environment_tool_middleware_bindings: Default::default(),
-            agent_tool_middleware_bindings: Default::default(),
-            agent_secret_defaults: Vec::new(),
-            quota_resource_defaults: Vec::new(),
-            retry_policy_defaults: Vec::new(),
-            replace_incompatible_agent_secrets: false,
-        };
+        let mut deployment_creation = deployment_from_plan(&plan, &Uuid::new_v4().to_string());
 
         modify_deployment(&mut deployment_creation);
 

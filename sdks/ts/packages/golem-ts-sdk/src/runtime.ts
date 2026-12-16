@@ -22,6 +22,7 @@ import {
   AgentConstructor,
   AgentDependency,
   AgentError,
+  A2aDetails,
   AgentMethod,
   AgentType,
   InputSchema,
@@ -37,6 +38,7 @@ import {
   resolveShapeType,
   SchemaGraph,
   SchemaType,
+  schemaContainsStream,
   schemaShapesMatch,
   schemaValueFromWit,
   schemaValueToWit,
@@ -48,6 +50,7 @@ import { AgentInitiatorRegistry } from './internal/registry/agentInitiatorRegist
 import { getSelfAgentId } from './host/hostapi';
 import { createCustomError, invalidInput, invalidMethod } from './internal/agentError';
 import type { InvocationContext } from './caller';
+import { valueDifference } from './internal/valueDifference';
 import { assertNotLiveValue } from './liveValues';
 import type { AgentId } from './agentId';
 import { isSqliteResource, restoreDatabases, takeDatabases } from './internal/databaseSnapshot';
@@ -60,10 +63,13 @@ import {
   SnapshotError,
   validatePartName,
 } from './snapshot';
-import { compileSchema } from './schema/adapter';
+import { compileSchema, compileSchemaWithMarkers } from './schema/adapter';
+import { fromCanonicalJson, toCanonicalJson } from './schema/render';
+import type { JsonValue } from './schema/ref';
 import { SchemaCodec, SchemaValueWriter, invocationSchemaValueReader } from './schema/codec';
 import { StandardSchemaV1 } from './schema/standardSchema';
 import type {
+  A2aSpec,
   AgentImplementation,
   AgentMetadataSpec,
   IdRecord,
@@ -95,48 +101,6 @@ import {
 } from 'golem:agent/common@2.0.0';
 
 const reservedStateFields = new Set(['config', 'getId']);
-
-function containsStream(graph: SchemaGraph): boolean {
-  const seen = new Set<SchemaType>();
-  const visit = (type: SchemaType): boolean => {
-    if (seen.has(type)) return false;
-    seen.add(type);
-    const body = type.body;
-    switch (body.tag) {
-      case 'stream':
-        return true;
-      case 'ref': {
-        const definition = graph.defs.get(body.id);
-        return definition !== undefined && visit(definition.body);
-      }
-      case 'record':
-        return body.fields.some((field) => visit(field.body));
-      case 'variant':
-        return body.cases.some((entry) => entry.payload !== undefined && visit(entry.payload));
-      case 'tuple':
-        return body.elements.some(visit);
-      case 'list':
-      case 'fixed-list':
-      case 'option':
-        return visit(body.element);
-      case 'map':
-        return visit(body.key) || visit(body.value);
-      case 'result':
-        return (
-          (body.ok !== undefined && visit(body.ok)) || (body.err !== undefined && visit(body.err))
-        );
-      case 'union':
-        return body.branches.some((branch) => visit(branch.body));
-      case 'secret':
-        return visit(body.inner);
-      case 'future':
-        return body.element !== undefined && visit(body.element);
-      default:
-        return false;
-    }
-  };
-  return visit(graph.root);
-}
 
 /**
  * Resolve a method's `readOnly` option to the WIT `read-only-config`, or
@@ -194,6 +158,8 @@ export interface AgentRuntime {
   >;
   configAccessor(): ReturnType<typeof buildConfigAccessor>;
   snapshotStateSchema?: StandardSchemaV1;
+  /** Codec of a state schema that holds an SDK marker, such as `s.principalRef()`. */
+  snapshotStateCodec?: SchemaCodec;
   multipartSnapshotSchema?: StandardSchemaV1;
 }
 
@@ -524,8 +490,8 @@ function validateHttpConsistency(
               ep.queryVars.some((q) => q.queryParamName === selectorName)) ||
             (selector.tag === 'path' && pathVariableNames(ep.pathSuffix).has(selectorName)) ||
             ((ep.mode ??
-              (mc.inputCodecs.some((input) => containsStream(input.codec.graph)) ||
-              (mc.output.tag === 'single' && containsStream(mc.output.codec.graph))
+              (mc.inputCodecs.some((input) => schemaContainsStream(input.codec.graph)) ||
+              (mc.output.tag === 'single' && schemaContainsStream(mc.output.codec.graph))
                 ? 'durable-streams'
                 : 'plain')) === 'durable-streams' &&
               selector.tag === 'query' &&
@@ -679,12 +645,6 @@ function assembleAgentType(
 
   const constructorInput = encodeInput(idCodecs);
 
-  if (metadata.serial === false) {
-    throw new Error(
-      `Agent "${name}": non-serial agents are not supported yet; remove serial: false`,
-    );
-  }
-
   // Compile the HTTP mount (if any), then validate mount + endpoint variable
   // consistency against the id record / method inputs (registry-free checks;
   // the decorator-era validators are param-registry coupled and unusable here).
@@ -802,6 +762,7 @@ function assembleAgentType(
     }
   }
   validateHttpConsistency(name, httpMount, idCodecs, methodCodecs);
+  const a2a = metadata.a2a ? compileA2a(name, metadata.a2a, methodCodecs) : undefined;
 
   const methods: AgentMethod[] = [];
   for (const mc of methodCodecs.values()) {
@@ -844,13 +805,53 @@ function assembleAgentType(
     methods,
     dependencies: resolveDependencies(name, metadata.dependencies ?? []),
     mode: metadata.mode ?? 'durable',
-    serial: true,
+    serial: metadata.serial ?? true,
     httpMount,
     snapshotting: toWitSnapshotting(metadata.snapshotting),
     config: configDeclarations.map((d) => ({
       source: d.source,
       path: d.path,
       valueType: encoder.encodeType(d.graph.root),
+      defaultValue: d.defaultValue === undefined ? undefined : schemaValueToWit(d.defaultValue),
+    })),
+    a2a,
+  };
+}
+
+/**
+ * Check what the SDK sees of an A2A handler: the method exists and takes one
+ * `s.multimodal()` input. The host checks the rest of the handler's shape when
+ * the component is deployed.
+ */
+function compileA2a(
+  name: string,
+  spec: A2aSpec,
+  methodCodecs: Map<string, MethodCodec>,
+): A2aDetails {
+  const method = methodCodecs.get(spec.handler);
+  if (method === undefined) {
+    throw new Error(
+      `Agent "${name}" declares A2A handler "${spec.handler}", but it has no method with that name`,
+    );
+  }
+  if (
+    method.inputCodecs.length !== 1 ||
+    method.inputCodecs[0].codec.graph.root.metadata.role?.tag !== 'standard-multimodal'
+  ) {
+    throw new Error(
+      `Agent "${name}" A2A handler "${spec.handler}" must take exactly one s.multimodal() input`,
+    );
+  }
+  return {
+    handler: spec.handler,
+    accepts: [...(spec.accepts ?? [])],
+    produces: [...(spec.produces ?? [])],
+    skills: (spec.skills ?? []).map((skill) => ({
+      id: skill.id,
+      name: skill.name,
+      description: skill.description,
+      tags: [...(skill.tags ?? [])],
+      examples: [...(skill.examples ?? [])],
     })),
   };
 }
@@ -981,8 +982,11 @@ class ResolvedAgentImpl {
       assertNoNestedSnapshotResources(val, k);
     }
 
-    const state = await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true);
-    const encodedState = encodeSnapshotState(state);
+    const encodedState = this.reg.snapshotStateCodec
+      ? encodeCodecSnapshotState(this.reg.snapshotStateCodec, ordinary)
+      : encodeSnapshotState(
+          await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true),
+        );
 
     const stateJson = new TextEncoder().encode(JSON.stringify(encodedState));
     if (databaseParts.length === 0) {
@@ -1010,6 +1014,37 @@ function assertNoNestedSnapshotResources(
     assertNoNestedSnapshotResources(nested, `${path}.${key}`, ancestors);
   }
   ancestors.delete(value);
+}
+
+/**
+ * Encode snapshot state through the codec of its schema, as canonical JSON. A
+ * `PrincipalRef` field becomes the record `{ issuer, subject }`. The codec does
+ * not check leaf types and drops keys that its schema does not declare, so the
+ * encoded JSON is decoded as restoration reads it and compared with the state:
+ * state that restoration would refuse or change is refused here.
+ */
+function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unknown>): JsonValue {
+  let json: JsonValue;
+  let restored: unknown;
+  try {
+    json = toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
+    restored = decodeCodecSnapshotState(codec, JSON.parse(JSON.stringify(json)));
+  } catch (e) {
+    throw `snapshot state does not match its declared schema: ${errorMessage(e)}`;
+  }
+  const difference = valueDifference(state, restored, []);
+  if (difference !== undefined) {
+    throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
+  }
+  return json;
+}
+
+/** Decode canonical JSON snapshot state through the codec of its schema. */
+function decodeCodecSnapshotState(codec: SchemaCodec, json: JsonValue): Record<string, unknown> {
+  return codec.fromValue(fromCanonicalJson(codec.graph, codec.graph.root, json)) as Record<
+    string,
+    unknown
+  >;
 }
 
 /**
@@ -1064,6 +1099,10 @@ export function registerAgentInitiator(
 ): void {
   if (AgentInitiatorRegistry.exists(reg.name)) {
     throw new Error(`Agent "${reg.name}" already has an implementation`);
+  }
+  // A custom save hook owns the snapshot format, so only the default save needs the codec.
+  if (reg.snapshotStateSchema !== undefined && typeof impl.snapshot?.save !== 'function') {
+    reg.snapshotStateCodec = compileSchemaWithMarkers(reg.snapshotStateSchema);
   }
   const resolveContext = (
     constructorInput: SchemaValueTree | { readonly tag: 'record'; readonly fields: readonly [] },
@@ -1198,10 +1237,14 @@ export function registerAgentInitiator(
           if (databases === undefined) {
             throw new SnapshotError("typed snapshot missing 'fileDatabases' field");
           }
-          if (impl.snapshot?.load) {
-            const snapshot = impl.snapshot as NonNullable<
-              AgentImplementation<IdRecord, MethodsRecord, ConfigSpec, object, boolean>['snapshot']
-            >;
+          const snapshot = impl.snapshot as AgentImplementation<
+            IdRecord,
+            MethodsRecord,
+            ConfigSpec,
+            object,
+            boolean
+          >['snapshot'];
+          if (snapshot?.load) {
             const load = snapshot.load;
             state = await load(
               bytes,
@@ -1210,6 +1253,11 @@ export function registerAgentInitiator(
                 agentId: resolved.val.agentId,
                 config,
               }),
+            );
+          } else if (reg.snapshotStateCodec) {
+            state = decodeCodecSnapshotState(
+              reg.snapshotStateCodec,
+              JSON.parse(new TextDecoder().decode(bytes)),
             );
           } else if (reg.snapshotStateSchema) {
             state = await validateSnapshotState(
@@ -1220,7 +1268,11 @@ export function registerAgentInitiator(
             throw new Error('snapshot restoration is not configured');
           }
 
-          restoreDatabases(state as Record<string, unknown>, databases);
+          restoreDatabases(
+            state as Record<string, unknown>,
+            databases,
+            snapshot?.warmDatabases === true,
+          );
         }
         return { tag: 'ok', val: complete(state, resolved.val) as never };
       } catch (e) {

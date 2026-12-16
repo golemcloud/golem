@@ -1,10 +1,11 @@
 ///|
+#derive(Eq)
 #derive.golem_schema
 pub(all) enum CanonicalGrepColorMode {
   Always
   Never
   Auto
-} derive(Eq)
+}
 
 ///|
 #derive.golem_schema
@@ -82,12 +83,13 @@ pub fn CanonicalGrep::replace(
 }
 
 ///|
+#derive(Eq)
 #derive.golem_schema
 pub(all) enum CanonicalGitOutputMode {
   Human
   Porcelain
   Json
-} derive(Eq)
+}
 
 ///|
 #derive.golem_schema

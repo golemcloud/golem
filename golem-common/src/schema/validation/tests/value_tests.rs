@@ -136,8 +136,9 @@ fn leaf_paired() -> BoxedStrategy<(SchemaType, SchemaValue)> {
             SchemaType::secret(SecretSpec::default()),
             SchemaValue::Secret(SecretValuePayload {
                 secret_id: uuid::Uuid::nil(),
+                environment_id: uuid::Uuid::nil().into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                 config_key: None,
-                version: 0,
                 resolved_at: JiffTimestamp::now(),
                 category: None,
             })
@@ -434,8 +435,9 @@ fn secret_category_mismatch_is_reported() {
     let graph = SchemaGraph::anonymous(ty.clone());
     let value = SchemaValue::Secret(SecretValuePayload {
         secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["secret".to_string()]),
-        version: 1,
         resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
         category: Some("password".to_string()),
     });

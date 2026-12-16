@@ -57,7 +57,7 @@ GOL-1972 after nested-secret support is available.
 | One canonical schema file per capability type (GOL-1972) | Each SDK's tests assert that the schema it emits for a capability type equals the canonical file (Rule 15; plan D2). |
 | The provider fixture corpus: requests, responses, streams, errors, rerank responses and `estimateTokens` vectors (GOL-1353, recorded by GOL-1355–GOL-1357) | Each SDK's unit tests replay the shared files directly. `cargo make check-ai-contract` checks corpus integrity in CI. See [corpus.md](corpus.md) for the format and current coverage. |
 | Voice fixtures (GOL-1371) | Each SDK's voice package replays the same audio and event sequences. |
-| Projection vectors in `test-data/reflection-conformance/v1.json` (GOL-1359 interim, GOL-1599 final) | Each SDK's existing reflection conformance run checks the Golem AI projection against the same vectors as MCP. |
+| Projection vectors in `test-data/schema-conformance/model-v1.json` (GOL-1359 interim, GOL-1599 final) | Each SDK's existing reflection conformance run checks the Golem AI projection against the same vectors as MCP. |
 
 The conformance scenarios of plan §7 run against an agent and a tool component per SDK under
 `test-components/`. Each scenario names the contract section it checks.

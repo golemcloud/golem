@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::model::component::ComponentPackageMetadata;
+use crate::model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::model::diff::DiffError;
 use crate::model::diff::agent::AgentTypeProvisionConfig;
 use crate::model::diff::hash::{Hash, HashOf, Hashable, hash_from_serialized_value};
@@ -22,11 +23,9 @@ use crate::model::diff::{BTreeMapDiff, Diffable};
 use crate::model::json::NormalizedJsonValue;
 use crate::model::tool::ToolBindingInput;
 use crate::schema::AgentTypeSchema;
-use crate::schema::ComponentConfigSchema;
 use crate::schema::tool::{Tool, ToolMiddleware};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use uuid::Uuid;
 
 /// Top-level diffable component state.
 #[derive(Debug, Clone, Serialize)]
@@ -35,6 +34,8 @@ pub struct Component {
     pub wasm_hash: Hash,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_metadata: Option<ComponentPackageMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     /// Agent type declarations by agent type name. The registry stores the declarations
     /// that the component update sends, so they are not derived from `wasm_hash`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -60,6 +61,7 @@ pub struct Component {
 pub struct ComponentDiff {
     pub wasm_changed: bool,
     pub package_metadata_changed: bool,
+    pub oplog_processor_config_changed: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_type_changes: BTreeMapDiff<String, HashOf<AgentTypeSchema>>,
     pub component_config_changed: bool,
@@ -78,6 +80,8 @@ impl Diffable for Component {
     fn diff(new: &Self, current: &Self) -> Result<Option<Self::DiffResult>, DiffError> {
         let wasm_changed = new.wasm_hash != current.wasm_hash;
         let package_metadata_changed = new.package_metadata != current.package_metadata;
+        let oplog_processor_config_changed =
+            new.oplog_processor_config != current.oplog_processor_config;
         let agent_type_changes = new
             .agent_types
             .diff_with_current(&current.agent_types)?
@@ -99,6 +103,7 @@ impl Diffable for Component {
         Ok(
             if wasm_changed
                 || package_metadata_changed
+                || oplog_processor_config_changed
                 || !agent_type_changes.is_empty()
                 || component_config_changed
                 || !agent_type_provision_config_changes.is_empty()
@@ -108,6 +113,7 @@ impl Diffable for Component {
                 Some(ComponentDiff {
                     wasm_changed,
                     package_metadata_changed,
+                    oplog_processor_config_changed,
                     agent_type_changes,
                     component_config_changed,
                     agent_type_provision_config_changes,
@@ -124,13 +130,11 @@ impl Diffable for Component {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComponentConfig {
-    pub schema: ComponentConfigSchema,
     pub initial_permissions: crate::model::diff::agent::AgentTypeInitialPermission,
-    pub config: BTreeMap<String, NormalizedJsonValue>,
     pub env: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
 }
 
 impl Hashable for ComponentConfig {
@@ -147,7 +151,7 @@ pub struct ToolMiddlewareDeploymentConfig {
     pub env: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
 }
 
 impl Hashable for ToolMiddlewareDeploymentConfig {
@@ -189,7 +193,7 @@ pub struct ToolDeploymentConfig {
     #[serde(serialize_with = "serialize_with_mode")]
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugins_by_grant_id: BTreeMap<Uuid, PluginInstallation>,
+    pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_binding: Option<ToolBindingInput>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -214,7 +218,7 @@ pub struct ToolDeploymentConfigDiff {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub file_changes: BTreeMapDiff<String, HashOf<crate::model::diff::AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub plugin_changes: BTreeMapDiff<Uuid, PluginInstallation>,
+    pub plugin_changes: BTreeMapDiff<String, PluginInstallation>,
     pub environment_binding_changed: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub component_binding_changes: BTreeMapDiff<String, ToolBindingInput>,
@@ -234,8 +238,8 @@ impl Diffable for ToolDeploymentConfig {
             .diff_with_current(&current.files_by_path)?
             .unwrap_or_default();
         let plugin_changes = new
-            .plugins_by_grant_id
-            .diff_with_current(&current.plugins_by_grant_id)?
+            .plugins_by_installation_name
+            .diff_with_current(&current.plugins_by_installation_name)?
             .unwrap_or_default();
         let environment_binding_changed = new.environment_binding != current.environment_binding;
         let component_binding_changes = new
@@ -312,7 +316,7 @@ mod tests {
             config: NormalizedJsonValue::new(serde_json::json!({})),
             env: BTreeMap::new(),
             files_by_path: BTreeMap::new(),
-            plugins_by_grant_id: BTreeMap::new(),
+            plugins_by_installation_name: BTreeMap::new(),
             environment_binding,
             component_bindings: BTreeMap::new(),
             agent_bindings: BTreeMap::new(),
@@ -323,6 +327,7 @@ mod tests {
         Component {
             wasm_hash: Hash::empty(),
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             component_config: super::ComponentConfig::default().into(),
             agent_type_provision_configs: BTreeMap::new(),
@@ -362,6 +367,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn processor_default_alone_changes_the_deployment_diff() {
+        use super::OplogProcessorConfigDeclaration;
+        use crate::model::agent::AgentConfigSource;
+        use crate::model::diff::Deployment;
+        use crate::schema::agent::AgentConfigDeclarationSchema;
+        use crate::schema::{IntoSchema, SchemaType};
+
+        let deployment = |default: u32| {
+            let mut component = component(tool_config(None));
+            component.oplog_processor_config = Some(OplogProcessorConfigDeclaration {
+                schema: SchemaGraph::empty(),
+                fields: vec![AgentConfigDeclarationSchema {
+                    source: AgentConfigSource::Local,
+                    path: vec!["limit".to_string()],
+                    value_type: SchemaType::u32(),
+                    default_value: Some(default.to_value()),
+                }],
+            });
+            Deployment {
+                components: BTreeMap::from([("processor".to_string(), component.into())]),
+                ..Default::default()
+            }
+        };
+        let current = deployment(3);
+        let updated = deployment(7);
+        assert_ne!(current.hash().unwrap(), updated.hash().unwrap());
+        let diff = updated.diff_with_current(&current).unwrap().unwrap();
+        assert!(matches!(
+            diff.components.get("processor"),
+            Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
+                if diff.oplog_processor_config_changed && !diff.wasm_changed
+        ));
+    }
+
     fn counter_agent_type(id_type: crate::schema::SchemaType) -> crate::schema::AgentTypeSchema {
         use crate::schema::agent::{
             AgentConstructorSchema, AgentTypeKind, AgentTypeSchema, InputSchema, NamedField,
@@ -385,6 +425,7 @@ mod tests {
             http_mount: None,
             snapshotting: crate::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
             config: Vec::new(),
+            a2a: None,
         }
     }
 
@@ -408,6 +449,37 @@ mod tests {
             Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
                 if *diff == counter_agent_type(crate::schema::SchemaType::u64())
         ));
+    }
+
+    #[test]
+    fn a2a_handler_metadata_changes_component_hash_and_diff() {
+        let with_a2a = |handler: Option<&str>| {
+            let mut agent_type = counter_agent_type(crate::schema::SchemaType::string());
+            agent_type.a2a = handler.map(|handler| crate::model::agent::A2aDetails {
+                handler: handler.to_string(),
+                accepts: vec![],
+                produces: vec![],
+                skills: vec![],
+            });
+            Component {
+                agent_types: BTreeMap::from([("Counter".to_string(), agent_type.into())]),
+                ..component(tool_config(None))
+            }
+        };
+        let without = with_a2a(None);
+        let first = with_a2a(Some("on-message"));
+        let second = with_a2a(Some("on-other-message"));
+
+        assert_ne!(without.hash().unwrap(), first.hash().unwrap());
+        assert_ne!(first.hash().unwrap(), second.hash().unwrap());
+        for (new, current) in [(&first, &without), (&second, &first)] {
+            let diff = new.diff_with_current(current).unwrap().unwrap();
+            assert!(!diff.wasm_changed);
+            assert!(matches!(
+                diff.agent_type_changes.get("Counter"),
+                Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { .. }))
+            ));
+        }
     }
 
     #[test]

@@ -980,6 +980,7 @@ pub(crate) fn prepare_pending_source_card_transfer_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_service_base::error::worker_executor::OplogFailure;
     use test_r::test;
 
     /// A recorded transfer whose source card does not decode is corrupt history at the `Start`
@@ -1001,8 +1002,7 @@ mod tests {
 
         let WorkerExecutorError::OplogFailed {
             agent_id: failed,
-            details,
-            ..
+            failure: OplogFailure::Failed { details },
         } = &error
         else {
             panic!("expected an unreadable oplog, got {error:?}");

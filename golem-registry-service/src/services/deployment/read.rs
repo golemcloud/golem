@@ -42,7 +42,11 @@ use golem_common::{
     SafeDisplay, error_forwarding,
     model::{deployment::Deployment, environment::EnvironmentId},
 };
+use golem_service_base::model::auth::tool_invocation::{
+    ImportedToolInvocation, ToolTypeIdAllocation,
+};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
+use golem_service_base::model::component::Component;
 use golem_service_base::repo::RepoError;
 use std::sync::Arc;
 
@@ -176,6 +180,30 @@ impl DeploymentService {
                     .map_err(Into::into)
             })
             .transpose()
+    }
+
+    pub async fn imported_tool_allocation_epoch(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<i64, DeploymentError> {
+        Ok(self
+            .deployment_repo
+            .get_http_routing_epoch(environment_id.0)
+            .await?)
+    }
+
+    /// Called after selecting and validating one command against trusted deployment metadata.
+    pub async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &ImportedToolInvocation,
+        component: &Component,
+        auth: &AuthCtx,
+        expected_epoch: i64,
+    ) -> Result<ToolTypeIdAllocation, DeploymentError> {
+        Ok(self
+            .deployment_repo
+            .allocate_imported_tool_type_id(invocation, component, auth, expected_epoch)
+            .await?)
     }
 
     pub async fn resolve_tool_type_id(
@@ -470,7 +498,7 @@ impl DeploymentService {
             .get_deployment_and_environment(environment_id, deployment_revision, auth)
             .await?;
 
-        authorize_get_tool_permission(auth, &environment, tool_name)?;
+        authorize_get_tool_permission(auth, &environment)?;
 
         let registered: RegisteredTool = self
             .deployment_repo
@@ -712,13 +740,14 @@ fn user_invokable_agent_types(
         .collect()
 }
 
+/// A tool is named, not designated by an ID, so a caller without `ViewTools` gets a `403`, and only
+/// an unknown tool is "not found" (4.1 Rule 3; 5.3 Rule 21).
 fn authorize_get_tool_permission(
     auth: &AuthCtx,
     environment: &Environment,
-    tool_name: &ToolName,
 ) -> Result<(), DeploymentError> {
     authorize_environment_permission(auth, environment, EnvironmentVerb::ViewTools)
-        .map_err(|_| DeploymentError::ToolNotFound(tool_name.clone()))
+        .map_err(DeploymentError::Unauthorized)
 }
 
 #[cfg(test)]
@@ -794,6 +823,7 @@ mod tests {
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],
+                a2a: None,
             },
             implemented_by: RegisteredAgentTypeImplementer {
                 component_id: ComponentId::new(),
@@ -833,8 +863,10 @@ mod tests {
         assert_eq!(visible, vec![regular], "{id}: regular control");
     }
 
+    /// A tool is named, not designated by an ID, so a denied lookup is a `403` (4.1 Rule 3),
+    /// and it names no grant to a caller that may not view the tool.
     #[test]
-    fn get_tool_authorization_failure_is_hidden_as_tool_not_found() {
+    fn get_tool_authorization_failure_is_forbidden() {
         let environment = test_environment();
         let auth = AuthCtx::agent_with_effective_surface(
             environment.owner_account_id,
@@ -851,15 +883,28 @@ mod tests {
                 upper: Vec::new(),
             },
         );
-        let tool_name = ToolName::try_from("grep").unwrap();
 
         assert!(
             authorize_environment_permission(&auth, &environment, EnvironmentVerb::ViewDeployment)
                 .is_ok()
         );
-        assert!(matches!(
-            authorize_get_tool_permission(&auth, &environment, &tool_name),
-            Err(DeploymentError::ToolNotFound(name)) if name == tool_name
-        ));
+        let denied = authorize_get_tool_permission(&auth, &environment).unwrap_err();
+        assert!(
+            matches!(denied, DeploymentError::Unauthorized(_)),
+            "{denied:?}"
+        );
+        match crate::api::error::ApiError::from(denied) {
+            crate::api::error::ApiError::Forbidden(body) => {
+                assert_eq!(
+                    body.0.code,
+                    golem_common::base_model::api::error_code::AUTH_FORBIDDEN
+                );
+                assert_eq!(
+                    body.0.error,
+                    golem_service_base::model::auth::denial::FORBIDDEN_MESSAGE
+                );
+            }
+            other => panic!("expected 403, got {other:?}"),
+        }
     }
 }

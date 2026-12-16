@@ -37,11 +37,10 @@ use futures::FutureExt;
 use golem_common::model::ShardEpoch;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentMode;
+use golem_common::model::component::PluginInstallationId;
 use golem_common::model::component::{ComponentId, ComponentRevision, InstalledPlugin};
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, PayloadId, RawOplogPayload};
-use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentId, AgentInvocation, AgentMetadata, AgentStatusRecord, InvocationId, InvocationStatus,
@@ -240,7 +239,7 @@ struct ForwardingOplogState {
     last_committed_idx: OplogIndex,
     components: Arc<dyn ComponentService>,
     inner: Arc<dyn Oplog>,
-    plugin_state: HashMap<EnvironmentPluginGrantId, LivePluginState>,
+    plugin_state: HashMap<PluginInstallationId, LivePluginState>,
     /// Entries committed directly to inner (bypassing `ForwardingOplog::commit()`),
     /// to be surfaced in the next `ForwardingOplog::commit()` return value
     /// so the Worker folds them into `AgentStatusRecord`.
@@ -256,7 +255,7 @@ const OPLOG_PROC_NS: Uuid = uuid!("A7E3F1B2-8C4D-5E6F-9A0B-1C2D3E4F5A6B");
 fn oplog_processor_idempotency_key(
     environment_id: EnvironmentId,
     source_agent_id: &AgentId,
-    plugin_installation_id: &EnvironmentPluginGrantId,
+    plugin_installation_id: &PluginInstallationId,
     batch_first_index: OplogIndex,
     batch_last_index: OplogIndex,
 ) -> InvocationId {

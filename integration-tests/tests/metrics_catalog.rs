@@ -27,6 +27,11 @@ use test_r::{inherit_test_dep, test, timeout};
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
 
+/// The metrics endpoint of a service.
+fn metrics_url(host: &str, port: u16) -> String {
+    format!("http://{host}:{port}/metrics")
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -56,34 +61,21 @@ async fn every_scraped_metric_family_is_in_the_catalog(
     let mut endpoints = vec![
         (
             "worker service",
-            format!(
-                "http://{}:{}/metrics",
-                worker_service.http_host(),
-                worker_service.http_port()
-            ),
+            metrics_url(&worker_service.http_host(), worker_service.http_port()),
         ),
         (
             "registry service",
-            format!(
-                "http://{}:{}/metrics",
-                registry_service.http_host(),
-                registry_service.http_port()
-            ),
+            metrics_url(&registry_service.http_host(), registry_service.http_port()),
         ),
         (
             "shard manager",
-            format!(
-                "http://{}:{}/metrics",
-                shard_manager.grpc_host(),
-                shard_manager.http_port()
-            ),
+            metrics_url(&shard_manager.grpc_host(), shard_manager.http_port()),
         ),
         (
             "compilation service",
-            format!(
-                "http://{}:{}/metrics",
-                compilation_service.grpc_host(),
-                compilation_service.http_port()
+            metrics_url(
+                &compilation_service.grpc_host(),
+                compilation_service.http_port(),
             ),
         ),
     ];

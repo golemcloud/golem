@@ -156,7 +156,6 @@ async fn deployed_scala_streams_context() -> TestContext {
           class Id(val name: String)
           def run(): Future[String]
           def nested(): Future[String]
-          def cancel(): Future[String]
           def recoverable(): Future[String]
           def fatal(): Future[String]
           def invalidToolTarget(): String
@@ -184,9 +183,8 @@ async fn deployed_scala_streams_context() -> TestContext {
               optional <- collect(bundle.optional.get)
               siblings <- Future.sequence(bundle.siblings.map(collect))
               dropped <- first.dropInput(stream(List(item)))
-              cancelable = first.produce.cancelable()
-              cancelOutput <- cancelable._1
-              _ <- cancelOutput.close()
+              unread <- first.produce()
+              _ <- unread.close()
               ready <- first.status()
             } yield {
               require(values == List(item) && consumed == "remote")
@@ -208,15 +206,6 @@ async fn deployed_scala_streams_context() -> TestContext {
             } yield {
               require(values == List(item) && end.isEmpty && ready == "ready")
               "scala-nested-ok"
-            }
-          }
-          def cancel(): Future[String] = {
-            val provider = StreamProviderClient.upsert(name + "-cancel")
-            val (result, token) = provider.hold.cancelable(stream(List(Item("cancel", Nil))))
-            token.cancel()
-            result.map(_ => false).recover { case _ => true }.map { cancelled =>
-              require(cancelled)
-              "scala-cancel-ok"
             }
           }
           def recoverable(): Future[String] = {
@@ -303,7 +292,7 @@ async fn test_scala_agent_guest_streams_e2e() {
         .await;
     assert!(invalid_target.success_or_dump());
     assert!(invalid_target.stdout_contains("scala-invalid-tool-recovered:"));
-    for (method, expected) in [("cancel", "scala-cancel-ok"), ("nested", "scala-nested-ok")] {
+    for (method, expected) in [("nested", "scala-nested-ok")] {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(120),
             ctx.cli([

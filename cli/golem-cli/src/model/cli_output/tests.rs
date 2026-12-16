@@ -2,11 +2,13 @@ use crate::model::cli_output::{
     CLI_OUTPUT_TYPE_FIELD, StructuredOutput, command_output_type_names,
     focused_command_output_schema, to_structured_output_value, to_structured_output_value_masked,
 };
-use crate::model::deploy::DeployPlanView;
+use crate::model::deploy::{ComponentUploadSize, DeployPlanView, UploadSizes};
 use crate::model::masking::MaskingConfig;
 use golem_common::model::card::{
     CardId, PolymorphicCard, PublicInvocationWalletPin, WalletVersionToken,
 };
+use golem_common::model::component_metadata::OplogProcessorConfigDeclaration;
+use golem_common::schema::IntoSchema;
 use jiff::Timestamp as JiffTimestamp;
 use proptest::prelude::*;
 use quote::ToTokens;
@@ -129,6 +131,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "invocation.list",
         arb_invocation_list_result
     ),
+    registry_entry!(
+        "InvocationTraceView",
+        "invocation.trace",
+        arb_invocation_trace_result
+    ),
     registry_entry!("AgentDeleteView", "agent.delete", arb_agent_delete_result),
     registry_entry!(
         "AgentDeleteAllView",
@@ -142,11 +149,6 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
     ),
     registry_entry!("AgentFilesView", "agent.files", arb_agent_files_result),
     registry_entry!("AgentGetView", "agent.get", arb_agent_get_result),
-    registry_entry!(
-        "AgentInterruptResult",
-        "agent.interrupt",
-        arb_agent_interrupt_result
-    ),
     registry_entry!("InvokeResultView", "agent.invoke", arb_agent_invoke_result),
     registry_entry!("ToolInvokeView", "tool.invoke", arb_tool_invoke_result),
     registry_entry!(
@@ -170,6 +172,8 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_list_result
     ),
     registry_entry!("AgentCreateView", "agent.create", arb_agent_create_result),
+    registry_entry!("AgentLogEntryView", "agent.log", arb_agent_log_entry),
+    registry_entry!("AgentLogPageView", "agent.log-page", arb_agent_log_page),
     registry_entry!("AgentOplogEntryView", "agent.oplog", arb_agent_oplog_result),
     registry_entry!(
         "AgentOplogExportReportView",
@@ -180,6 +184,16 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "AgentOplogExportHeaderView",
         "agent.oplog-export-header",
         arb_agent_oplog_export_header
+    ),
+    registry_entry!(
+        "AgentOplogExportAgentView",
+        "agent.oplog-export-agent",
+        arb_agent_oplog_export_agent
+    ),
+    registry_entry!(
+        "AgentOplogExportLinkView",
+        "agent.oplog-export-link",
+        arb_agent_oplog_export_link
     ),
     registry_entry!(
         "AgentOplogExportEntryView",
@@ -197,9 +211,9 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_oplog_page_result
     ),
     registry_entry!(
-        "AgentPluginToggleResult",
-        "agent.plugin-toggle",
-        arb_agent_plugin_toggle_result
+        "AgentProcessorToggleResult",
+        "agent.processor-toggle",
+        arb_agent_processor_toggle_result
     ),
     registry_entry!(
         "AgentRedeployResult",
@@ -279,6 +293,8 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
     ),
     registry_entry!("BuildResult", "build", arb_build_result),
     registry_entry!("CleanResult", "clean", arb_clean_result),
+    registry_entry!("ConfigListView", "config.list", arb_config_list_result),
+    registry_entry!("ConfigGetView", "config.get", arb_config_get_result),
     registry_entry!("DeployPlanView", "deploy.plan", arb_deploy_plan_result),
     registry_entry!("DeployResultView", "deploy", arb_deploy_result),
     registry_entry!(
@@ -530,6 +546,13 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "retry-policy.update",
         arb_retry_policy_update_result
     ),
+    registry_entry!("VolumeEntryView", "volume.entry", arb_volume_entry_result),
+    registry_entry!("VolumeListView", "volume.list", arb_volume_list_result),
+    registry_entry!(
+        "VolumeDeleteView",
+        "volume.delete",
+        arb_volume_delete_result
+    ),
     registry_entry!(
         "SecretCreateView",
         "secret.create",
@@ -774,6 +797,8 @@ fn cli_output_schema_export_documents_are_multi_document() {
     let definitions = schema_definitions(&schema);
     for output_type in [
         "agent.oplog-export-header",
+        "agent.oplog-export-agent",
+        "agent.oplog-export-link",
         "agent.oplog-export-entry",
         "agent.oplog-export-coverage",
     ] {
@@ -1056,12 +1081,114 @@ fn component_get_and_list_structured_outputs_mask_secret_payloads() {
 }
 
 #[test]
+fn component_get_masks_nested_processor_installation_parameters() {
+    use crate::model::component::ComponentGetView;
+    use crate::model::text_format::MessageWithFields;
+
+    let mut component = sample_component_view();
+    let mut plugin = component
+        .agent_type_provision_configs
+        .values()
+        .next()
+        .unwrap()
+        .plugins[0]
+        .clone();
+    let settings =
+        json!({"token": "nested-processor-secret", "labels": ["nested-label", 7, true, null]});
+    plugin
+        .parameters
+        .insert("settings".into(), settings.to_string());
+    plugin.parameters.insert(
+        "items".into(),
+        json!([{"label": "array-label"}]).to_string(),
+    );
+    component
+        .agent_type_provision_configs
+        .values_mut()
+        .next()
+        .unwrap()
+        .plugins = vec![plugin.clone()];
+    component
+        .tools
+        .values_mut()
+        .next()
+        .unwrap()
+        .provision
+        .plugins = vec![plugin.clone()];
+    component
+        .tool_middlewares
+        .values_mut()
+        .next()
+        .unwrap()
+        .provision
+        .plugins = vec![plugin];
+
+    let view = ComponentGetView(component);
+    let text = view
+        .clone()
+        .fields_masked(MaskingConfig::hide_secrets())
+        .unwrap()
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("nested-processor-secret"));
+    assert!(!text.contains("nested-label"));
+    assert!(!text.contains("array-label"));
+    assert_eq!(text.matches("settings=").count(), 3);
+    let hidden = hidden_structured_output(view.clone());
+    let visible = to_structured_output_value_masked(view, MaskingConfig::show_secrets()).unwrap();
+    assert_no_plaintext(
+        &hidden,
+        &["nested-processor-secret", "nested-label", "array-label"],
+    );
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&hidden));
+    for (output, expected) in [
+        (
+            &hidden,
+            json!({"token": "***", "labels": ["***", "***", "***", null]}),
+        ),
+        (&visible, settings),
+    ] {
+        for provision in [
+            &output["agentTypeProvisionConfigs"]["agent"],
+            &output["tools"]["grep"]["provision"],
+            &output["toolMiddlewares"]["audit"]["provision"],
+        ] {
+            assert_eq!(
+                provision["plugins"][0]["parameters"]["settings"],
+                expected.to_string()
+            );
+        }
+    }
+    assert_eq!(
+        hidden["tools"]["grep"]["provision"]["plugins"][0]["parameters"]["items"],
+        json!([{"label": "***"}]).to_string()
+    );
+}
+
+#[test]
 fn component_metadata_displays_tools_middlewares_and_files() {
     use crate::model::component::{ComponentGetView, ComponentView};
     use crate::model::text_format::MessageWithFields;
     use golem_common::model::component_metadata::ComponentMetadata;
 
     let sample = sample_component_view();
+    let mut metadata = ComponentMetadata::from_parts_with_tools_and_middlewares(
+        Default::default(),
+        vec![],
+        vec![],
+        BTreeMap::new(),
+        sample.tools.clone(),
+        sample.tool_middlewares.clone(),
+    )
+    .with_component_provision_config(
+        golem_common::model::component_metadata::ComponentProvisionConfig {
+            files: sample.files.clone(),
+            ..Default::default()
+        },
+    );
+    metadata.set_oplog_processor_config(sample.oplog_processor_config.clone().unwrap());
     let component = ComponentView::new(golem_common::model::component::ComponentDto {
         id: sample.component_id,
         revision: golem_common::model::component::ComponentRevision::new(sample.component_revision)
@@ -1075,22 +1202,7 @@ fn component_metadata_displays_tools_middlewares_and_files() {
         account_id: golem_common::model::account::AccountId(uuid::Uuid::nil()),
         component_size: sample.component_size,
         created_at: sample.created_at,
-        metadata: ComponentMetadata::from_parts_with_tools_and_middlewares(
-            Default::default(),
-            vec![],
-            vec![],
-            BTreeMap::new(),
-            sample.tools.clone(),
-            sample.tool_middlewares.clone(),
-        )
-        .with_component_config(
-            Default::default(),
-            golem_common::model::component_metadata::ComponentProvisionConfig {
-                files: sample.files.clone(),
-                ..Default::default()
-            },
-        )
-        .into(),
+        metadata: metadata.into(),
     });
     assert_eq!(component.tools, sample.tools);
     assert_eq!(component.tool_middlewares, sample.tool_middlewares);
@@ -1136,6 +1248,10 @@ fn component_metadata_displays_tools_middlewares_and_files() {
         assert!(validator.is_valid(&list));
         for value in [&get, &list["components"][0]] {
             assert_eq!(value["files"], serde_json::to_value(&sample.files).unwrap());
+            assert_eq!(
+                value["oplogProcessorConfig"]["fields"][0]["default_value"],
+                json!({"kind": "u32", "value": 7})
+            );
             assert_eq!(
                 value["tools"]["grep"]["provision"]["files"][0]["size"],
                 json!(304087040)
@@ -1194,30 +1310,185 @@ fn component_metadata_displays_tools_middlewares_and_files() {
 
 #[test]
 fn component_manifest_trace_structured_output_masks_secret_payloads() {
-    let value = hidden_structured_output(crate::model::component::ComponentManifestTraceView {
+    use crate::model::app::{AgentLayerId, ComponentLayerId};
+    use crate::model::cascade::property::Property;
+    use crate::model::cascade::property::map::MapMergeMode;
+    use crate::model::cascade::property::vec::VecMergeMode;
+    use crate::model::masking::Masked;
+
+    let mut field = arb_static_config_field()
+        .new_tree(&mut proptest::test_runner::TestRunner::deterministic())
+        .unwrap()
+        .current();
+    field.fill = json!({"password": "resolved-config-secret"}).into();
+    let mut trace = crate::model::component::ComponentManifestTraceView {
         component_name: golem_common::model::component::ComponentName("component".to_string()),
+        manifest_only: false,
         properties: sample_component_layer_properties(),
         agents: std::collections::BTreeMap::from([(
             golem_common::model::agent::AgentTypeName("Agent".to_string()),
             sample_agent_layer_properties(),
         )]),
-    });
+        resolved_config: Some(vec![field]),
+    };
+    let component_layer = ComponentLayerId::ComponentCommon(trace.component_name.clone());
+    for mode in [
+        MapMergeMode::Upsert,
+        MapMergeMode::Remove,
+        MapMergeMode::Replace,
+    ] {
+        trace.properties.env.apply_layer(
+            &component_layer,
+            None,
+            (
+                mode,
+                indexmap::IndexMap::from([
+                    ("API_TOKEN".into(), "updated-env-secret".into()),
+                    ("PUBLIC_LABEL".into(), "visible-label".into()),
+                ]),
+            ),
+        );
+    }
+    for mode in [VecMergeMode::Prepend, VecMergeMode::Replace] {
+        trace.properties.plugins.apply_layer(
+            &component_layer,
+            None,
+            (
+                mode,
+                vec![crate::model::app_raw::PluginInstallation {
+                    account: None,
+                    name: Some("plugin".into()),
+                    version: Some("1.0.0".into()),
+                    component: None,
+                    installation_name: "plugin".into(),
+                    parameters: std::collections::HashMap::from([
+                        ("token".into(), json!("updated-plugin-secret")),
+                        ("limit".into(), json!(7)),
+                        ("settings".into(), json!({"batchLimit": 7, "labels": ["manifest-plugin-label", true, null]})),
+                    ]),
+                }],
+            ),
+        );
+    }
+    let properties = trace.agents.values_mut().next().unwrap();
+    let agent_layer =
+        AgentLayerId::AgentCommon(golem_common::model::agent::AgentTypeName("Agent".into()));
+    for value in [
+        Some(json!({"db": {"password": "updated-config-secret"}, "other": [false, 23, null]})),
+        Some(json!(["replaced-config-secret"])),
+        None,
+    ] {
+        properties.config.apply_layer(&agent_layer, None, value);
+    }
+    let visible =
+        to_structured_output_value_masked(trace.clone(), MaskingConfig::show_secrets()).unwrap();
+    assert_eq!(
+        visible["properties"]["config"]["value"]["db"]["password"],
+        "manifest-config-secret"
+    );
+    assert_eq!(
+        visible["resolvedConfig"][0]["fill"]["password"],
+        "resolved-config-secret"
+    );
+    let parameters = &visible["properties"]["plugins"]["value"][0]["parameters"];
+    assert_eq!(parameters["limit"], json!(7));
+    assert_eq!(
+        parameters["settings"],
+        json!({"batchLimit": 7, "labels": ["manifest-plugin-label", true, null]})
+    );
+    assert!(visible["properties"].get("configSchema").is_none());
+    assert!(visible["properties"].get("configInputs").is_none());
+    let masked = trace.clone().masked(MaskingConfig::hide_secrets()).unwrap();
+    let yaml_value = serde_yaml::to_value(&masked).unwrap();
+    let yaml_json = serde_json::to_value(yaml_value).unwrap();
+    let value = hidden_structured_output(trace);
 
-    assert_no_plaintext(
-        &value,
-        &[
-            "manifest-config-secret",
-            "manifest-env-secret",
-            "manifest-plugin-secret",
-            "agent-config-secret",
-            "agent-env-secret",
-        ],
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&visible));
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&value));
+    assert!(value["properties"].get("configSchema").is_none());
+    let secrets = [
+        "manifest-config-secret",
+        "manifest-env-secret",
+        "manifest-plugin-secret",
+        "resolved-config-secret",
+        "agent-config-secret",
+        "agent-env-secret",
+        "updated-env-secret",
+        "updated-plugin-secret",
+        "manifest-plugin-label",
+        "updated-config-secret",
+        "replaced-config-secret",
+    ];
+    assert_no_plaintext(&value, &secrets);
+    assert_no_plaintext(&yaml_json, &secrets);
+    for secret in secrets {
+        assert!(
+            visible.to_string().contains(secret),
+            "show-secrets lost {secret}"
+        );
+    }
+    assert_eq!(
+        value["properties"]["env"]["value"]["PUBLIC_LABEL"],
+        "visible-label"
+    );
+    let parameters = &value["properties"]["plugins"]["value"][0]["parameters"];
+    assert_eq!(parameters["limit"], json!(7));
+    assert_eq!(
+        parameters["settings"],
+        json!({"batchLimit": "***", "labels": ["***", "***", null]})
     );
     assert!(
         value.to_string().contains("FROM_AGENT"),
         "the agent initial card is not a secret and stays visible"
     );
     assert!(value.to_string().contains("***"));
+}
+
+#[test]
+fn deploy_plan_serializers_use_prepared_upload_sizes() {
+    let diff = empty_deployment_diff();
+    let tools = Default::default();
+    let sizes = UploadSizes::from(BTreeMap::from([
+        (
+            "changed".into(),
+            ComponentUploadSize {
+                wasm_bytes: 137,
+                file_bytes: 19,
+            },
+        ),
+        (
+            "files-only".into(),
+            ComponentUploadSize {
+                wasm_bytes: 0,
+                file_bytes: 23,
+            },
+        ),
+        ("empty-file".into(), ComponentUploadSize::default()),
+    ]));
+    let view = || DeployPlanView {
+        deployment_diff: &diff,
+        tool_publications: &tools,
+        environment_setup: None,
+        upload_sizes: &sizes,
+        deployment_version: None,
+    };
+    let expected = json!({
+        "components": {
+            "changed": { "wasmBytes": 137, "fileBytes": 19 },
+            "files-only": { "wasmBytes": 0, "fileBytes": 23 },
+            "empty-file": { "wasmBytes": 0, "fileBytes": 0 }
+        },
+        "totalBytes": 179
+    });
+    assert_eq!(
+        serde_json::to_value(view()).unwrap()["uploadSizes"],
+        expected
+    );
+    assert_eq!(
+        to_structured_output_value(view()).unwrap()["uploadSizes"],
+        expected
+    );
+    assert_eq!(hidden_structured_output(view())["uploadSizes"], expected);
 }
 
 #[test]
@@ -1228,6 +1499,8 @@ fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
         deployment_diff: &diff,
         tool_publications: &Default::default(),
         environment_setup: None,
+        upload_sizes: &UploadSizes::default(),
+        deployment_version: None,
     });
 
     for value in [diff_value, plan_value] {
@@ -1242,6 +1515,195 @@ fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
         );
         assert!(value.to_string().contains("<masked-secret:"));
     }
+}
+
+#[test]
+fn deploy_preview_shows_processor_default_changes_without_values() {
+    use crate::model::deploy::{
+        DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode,
+    };
+    use golem_common::model::agent::AgentConfigSource;
+    use golem_common::model::component_metadata::OplogProcessorConfigDeclaration;
+    use golem_common::model::diff::{self, Diffable};
+    use golem_common::schema::agent::AgentConfigDeclarationSchema;
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+
+    let deployment = |default: &str| diff::Deployment {
+        components: BTreeMap::from([(
+            "processor".into(),
+            diff::Component {
+                wasm_hash: fixed_hash("processor wasm"),
+                package_metadata: None,
+                oplog_processor_config: Some(OplogProcessorConfigDeclaration {
+                    schema: SchemaGraph::empty(),
+                    fields: vec![AgentConfigDeclarationSchema {
+                        source: AgentConfigSource::Local,
+                        path: vec!["label".into()],
+                        value_type: SchemaType::string(),
+                        default_value: Some(SchemaValue::String(default.into())),
+                    }],
+                }),
+                agent_types: BTreeMap::new(),
+                component_config: diff::ComponentConfig::default().into(),
+                agent_type_provision_configs: BTreeMap::new(),
+                tool_deployment_configs: BTreeMap::new(),
+                tool_middleware_deployment_configs: BTreeMap::new(),
+            }
+            .into(),
+        )]),
+        ..Default::default()
+    };
+    let current = deployment("previous-default-value");
+    let updated = deployment("replacement-default-value");
+    let diff = updated.diff_with_current(&current).unwrap().unwrap();
+    let display = |deployment| {
+        DeploymentDisplay::from_context(DeploymentDisplayContext {
+            masking: MaskingConfig::hide_secrets(),
+            mode: DeploymentDisplayMode::ChangedOnly,
+            deployment,
+            diff: &diff,
+            agent_types_by_component: &Default::default(),
+        })
+        .unwrap()
+    };
+    let preview = display(&updated)
+        .unified_yaml_diff_with_current(&display(&current))
+        .unwrap();
+
+    for prefix in ['-', '+'] {
+        assert!(
+            preview.lines().any(|line| {
+                line.starts_with(prefix) && line.contains("oplogProcessorConfigHash:")
+            }),
+            "missing changed fingerprint in {preview:?}"
+        );
+    }
+    assert!(!preview.contains("previous-default-value"));
+    assert!(!preview.contains("replacement-default-value"));
+}
+
+#[test]
+fn deploy_outputs_mask_nested_processor_installation_parameters() {
+    use crate::model::deploy::{
+        DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode,
+    };
+    use crate::model::masking::mask_secret_with_fingerprint;
+    use golem_common::model::diff::{self, Diffable, HashOf};
+
+    let deployment = |token: &str| {
+        let settings = json!({"token": token, "labels": ["nested-label", 7, null]});
+        let plugin = diff::PluginInstallation {
+            installation_name: "audit".into(),
+            name: "processor".into(),
+            version: "1.0.0".into(),
+            grant_id: None,
+            priority: 0,
+            parameters: BTreeMap::from([
+                ("settings".into(), settings.to_string()),
+                ("apiKey".into(), json!("top-level-secret").to_string()),
+                ("limit".into(), "7".into()),
+            ]),
+        };
+        diff::Deployment {
+            remote_tools: BTreeMap::from([(
+                "search".into(),
+                HashOf::form_value(diff::RemoteToolDeployment {
+                    release_id: golem_common::model::tool_release::ToolReleaseId(uuid::Uuid::nil()),
+                    version: "1.0.0".into(),
+                    source_digest: fixed_hash("tool wasm"),
+                    owner_account_id: golem_common::model::account::AccountId(uuid::Uuid::nil()),
+                    owner_account_email: golem_common::model::account::AccountEmail::new(
+                        "publisher@example.com",
+                    ),
+                    metadata_version: "0.1.0".into(),
+                    metadata_digest: fixed_hash("tool metadata"),
+                    provision: diff::ToolProvision {
+                        config: json!({}).into(),
+                        env: BTreeMap::new(),
+                        plugins: vec![plugin],
+                        files: vec![],
+                    },
+                    component_bindings: BTreeMap::new(),
+                    bindings: BTreeMap::new(),
+                    environment_middleware_binding: None,
+                    component_middleware_bindings: BTreeMap::new(),
+                    agent_middleware_bindings: BTreeMap::new(),
+                }),
+            )]),
+            ..Default::default()
+        }
+    };
+    let current = deployment("old-nested-secret");
+    let new = deployment("new-nested-secret");
+    let diff = new.diff_with_current(&current).unwrap().unwrap();
+    let display = |deployment, masking| {
+        DeploymentDisplay::from_context(DeploymentDisplayContext {
+            masking,
+            mode: DeploymentDisplayMode::ChangedOnly,
+            deployment,
+            diff: &diff,
+            agent_types_by_component: &Default::default(),
+        })
+        .unwrap()
+    };
+    let hidden_preview = display(&new, MaskingConfig::hide_secrets())
+        .unified_yaml_diff_with_current(&display(&current, MaskingConfig::hide_secrets()))
+        .unwrap();
+    let old_fingerprint = mask_secret_with_fingerprint(&json!("old-nested-secret").to_string());
+    let new_fingerprint = mask_secret_with_fingerprint(&json!("new-nested-secret").to_string());
+    for secret in [
+        "old-nested-secret",
+        "new-nested-secret",
+        "nested-label",
+        "top-level-secret",
+    ] {
+        assert!(
+            !hidden_preview.contains(secret),
+            "text preview leaked {secret}"
+        );
+    }
+    assert!(hidden_preview.contains(&old_fingerprint));
+    assert!(hidden_preview.contains(&new_fingerprint));
+
+    let hidden = hidden_structured_output(diff.clone());
+    let plan = hidden_structured_output(DeployPlanView {
+        deployment_diff: &diff,
+        tool_publications: &Default::default(),
+        environment_setup: None,
+        upload_sizes: &UploadSizes::default(),
+        deployment_version: None,
+    });
+    let visible = to_structured_output_value_masked(diff, MaskingConfig::show_secrets()).unwrap();
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&hidden));
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&plan));
+    for output in [&hidden, &plan["deploymentDiff"]] {
+        assert_no_plaintext(
+            output,
+            &["new-nested-secret", "nested-label", "top-level-secret"],
+        );
+        let parameters = &output["remoteTools"]["search"]["provision"]["plugins"][0]["parameters"];
+        assert_eq!(
+            parameters["apiKey"],
+            mask_secret_with_fingerprint(&json!("top-level-secret").to_string())
+        );
+        assert_eq!(parameters["limit"], "7");
+        let settings: Value =
+            serde_json::from_str(parameters["settings"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            settings,
+            json!({"token": new_fingerprint, "labels": [
+                mask_secret_with_fingerprint(&json!("nested-label").to_string()),
+                mask_secret_with_fingerprint("7"),
+                null,
+            ]})
+        );
+    }
+    let settings =
+        &visible["remoteTools"]["search"]["provision"]["plugins"][0]["parameters"]["settings"];
+    assert_eq!(
+        settings.as_str().unwrap(),
+        json!({"token": "new-nested-secret", "labels": ["nested-label", 7, null]}).to_string()
+    );
 }
 
 fn hidden_structured_output<Output: StructuredOutput>(output: Output) -> Value {
@@ -1310,6 +1772,15 @@ fn sample_component_view() -> crate::model::component::ComponentView {
         environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
         exports: vec![],
         agent_types: vec![sample_agent_type_schema(agent_type_name.clone())],
+        oplog_processor_config: Some(OplogProcessorConfigDeclaration {
+            schema: golem_common::schema::SchemaGraph::empty(),
+            fields: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
+                source: golem_common::model::agent::AgentConfigSource::Local,
+                path: vec!["limit".into()],
+                value_type: golem_common::schema::SchemaType::u32(),
+                default_value: Some(7u32.to_value()),
+            }],
+        }),
         agent_type_provision_configs: BTreeMap::from_iter([(
             agent_type_name,
             golem_common::model::component_metadata::AgentTypeProvisionConfig {
@@ -1317,24 +1788,31 @@ fn sample_component_view() -> crate::model::component::ComponentView {
                     "API_TOKEN".to_string(),
                     "component-env-secret".to_string(),
                 )]),
-                config: vec![golem_common::model::agent::TypedAgentConfigEntry {
-                    path: vec!["db".to_string(), "password".to_string()],
-                    value: typed_schema_string("component-config-secret"),
-                }],
+                config: vec![
+                    golem_common::model::agent::TypedAgentConfigEntry {
+                        path: vec!["db".to_string(), "password".to_string()],
+                        value: typed_schema_string("component-config-secret"),
+                    }
+                    .into(),
+                ],
                 plugins: vec![golem_common::model::component::InstalledPlugin {
-                    environment_plugin_grant_id:
+                    installation_id: Default::default(),
+                    installation_name: "test-installation".to_string(),
+                    environment_plugin_grant_id: Some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             uuid::Uuid::nil(),
                         ),
+                    ),
                     priority: golem_common::model::component::PluginPriority(1),
                     parameters: BTreeMap::from_iter([(
                         "apiKey".to_string(),
                         "component-plugin-secret".to_string(),
                     )]),
-                    plugin_registration_id:
+                    plugin_registration_id: Some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             uuid::Uuid::nil(),
                         ),
+                    ),
                     plugin_name: "plugin".to_string(),
                     plugin_version: "1.0.0".to_string(),
                     oplog_processor_component_id: None,
@@ -1503,9 +1981,11 @@ fn sample_agent_type_schema(
         snapshotting: golem_common::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
             source: golem_common::model::agent::AgentConfigSource::Secret,
+            default_value: None,
             path: vec!["db".to_string(), "password".to_string()],
             value_type: golem_common::schema::SchemaType::string(),
         }],
+        a2a: None,
     }
 }
 
@@ -1587,12 +2067,14 @@ fn sample_component_layer_properties() -> crate::model::app::ComponentLayerPrope
         (
             crate::model::cascade::property::vec::VecMergeMode::Append,
             vec![crate::model::app_raw::PluginInstallation {
+                installation_name: "test-installation".to_string(),
                 account: None,
-                name: "plugin".to_string(),
-                version: "1.0.0".to_string(),
+                name: Some("plugin".to_string()),
+                version: Some("1.0.0".to_string()),
+                component: None,
                 parameters: std::collections::HashMap::from_iter([(
                     "apiKey".to_string(),
-                    "manifest-plugin-secret".to_string(),
+                    json!("manifest-plugin-secret"),
                 )]),
             }],
         ),
@@ -1634,6 +2116,7 @@ fn sample_deployment_diff_with_secret_updates() -> golem_common::model::diff::De
             component_config: golem_common::model::diff::ComponentConfig::default().into(),
             wasm_hash,
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             agent_type_provision_configs: BTreeMap::from_iter([(
                 "agent".to_string(),
@@ -1652,6 +2135,7 @@ fn sample_deployment_diff_with_secret_updates() -> golem_common::model::diff::De
             component_config: golem_common::model::diff::ComponentConfig::default().into(),
             wasm_hash,
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             agent_type_provision_configs: BTreeMap::from_iter([(
                 "agent".to_string(),
@@ -1681,7 +2165,7 @@ fn sample_diff_provision_config(
             golem_common::base_model::json::NormalizedJsonValue(json!(config_secret)),
         )]),
         files_by_path: BTreeMap::new(),
-        plugins_by_grant_id: BTreeMap::new(),
+        plugins_by_installation_name: BTreeMap::new(),
         initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
             lower_positive: Vec::new(),
             lower_negative: Vec::new(),
@@ -1710,12 +2194,8 @@ fn cli_output_schema_validates_schema_native_secret_outputs() {
         secret_type: golem_common::schema::SchemaGraph::anonymous(
             golem_common::schema::SchemaType::string(),
         ),
-        secret_value: Some(
-            golem_common::schema::ExternalSchemaValue::try_from(
-                golem_common::schema::SchemaValue::String("super-secret".to_string()),
-            )
-            .unwrap(),
-        ),
+        has_value: true,
+        destinations: vec!["https://example.com".to_string()],
     };
 
     let outputs = vec![
@@ -1765,8 +2245,9 @@ fn cli_output_schema_validates_schema_native_secret_outputs() {
             .unwrap_or(&output);
 
         assert_eq!(secret_view["secretType"]["root"]["kind"], json!("string"));
-        assert_eq!(secret_view["secretValue"]["kind"], json!("string"));
-        assert_eq!(secret_view["secretValue"]["value"], json!("***"));
+        assert_eq!(secret_view["hasValue"], json!(true));
+        assert_eq!(secret_view["destinations"], json!(["https://example.com"]));
+        assert!(secret_view.get("secretValue").is_none());
     }
 }
 
@@ -1782,78 +2263,115 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
     use golem_common::schema::schema_type::SecretSpec;
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, SecretValuePayload};
     use golem_schema::Empty;
+    use golem_schema::schema::schema_value::SecretOwner;
 
     let secret_id = uuid::Uuid::from_u128(1);
-    let request = golem_common::schema::TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::secret(SecretSpec::default())),
-        SchemaValue::Secret(SecretValuePayload {
-            secret_id,
-            config_key: Some(vec!["database".to_string(), "password".to_string()]),
-            version: 7,
-            resolved_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
-            category: Some("api-key".to_string()),
-        }),
-    );
-    let output = to_structured_output_value(crate::model::agent::oplog::AgentOplogEntryView {
-        index: 12,
-        attribution: PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
-            invocation: PublicEntityInvocation {
-                entity: PublicAgentEntity {
-                    kind: PublicAgentEntityKind::Tool,
-                    name: "filesystem".to_string(),
-                },
-                start_index: OplogIndex::from_u64(11),
-                call_mode: PublicEntityCallMode::Synchronous,
-                operation: Some(PublicEntityInvocationOperation::Tool(
-                    PublicToolInvocationOperation {
-                        command_path: vec!["files".to_string(), "lookup".to_string()],
-                        has_stdin: false,
-                        has_stdout: true,
-                        has_stderr: false,
-                        declares_stdout: true,
-                        declares_stderr: false,
-                    },
-                )),
+    let environment_id = uuid::Uuid::from_u128(2);
+    let agent_id = uuid::Uuid::from_u128(3);
+    let fingerprint = uuid::Uuid::from_u128(4);
+    for (owner, expected_owner) in [
+        (SecretOwner::Environment, json!({ "kind": "environment" })),
+        (
+            SecretOwner::Agent {
+                agent_id,
+                fingerprint,
             },
-            ancestors: Vec::new(),
-        }),
-        entry: PublicOplogEntry::Start(StartParams {
-            timestamp: Timestamp::from(0),
-            parent_start_index: None,
-            function_name: "golem::entity::invoke".to_string(),
-            invocation_id: None,
-            observational_owner: None,
-            request: Some(request),
-            durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
-            span_started: None,
-            denial: None,
+            json!({ "kind": "agent", "agentId": agent_id, "fingerprint": fingerprint }),
+        ),
+        (
+            SecretOwner::Tool {
+                tool_name: "audit".into(),
+            },
+            json!({ "kind": "tool", "toolName": "audit" }),
+        ),
+    ] {
+        let request = golem_common::schema::TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(SecretSpec::default())),
+            SchemaValue::Secret(SecretValuePayload {
+                secret_id,
+                environment_id: environment_id.into(),
+                owner,
+                config_key: Some(vec!["database".to_string(), "password".to_string()]),
+                resolved_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
+                category: Some("api-key".to_string()),
+            }),
+        );
+        let output = to_structured_output_value(crate::model::agent::oplog::AgentOplogEntryView {
+            index: 12,
+            attribution: PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+                invocation: PublicEntityInvocation {
+                    entity: PublicAgentEntity {
+                        kind: PublicAgentEntityKind::Tool,
+                        name: "filesystem".to_string(),
+                    },
+                    start_index: OplogIndex::from_u64(11),
+                    env_overlay: Some(std::collections::BTreeMap::from([(
+                        "COLUMNS".to_string(),
+                        "132".to_string(),
+                    )])),
+                    call_mode: PublicEntityCallMode::Synchronous,
+                    operation: Some(PublicEntityInvocationOperation::Tool(
+                        PublicToolInvocationOperation {
+                            command_path: vec!["files".to_string(), "lookup".to_string()],
+                            has_stdin: false,
+                            has_stdout: true,
+                            has_stderr: false,
+                            declares_stdout: true,
+                            declares_stderr: false,
+                        },
+                    )),
+                },
+                ancestors: Vec::new(),
+            }),
+            entry: PublicOplogEntry::Start(StartParams {
+                timestamp: Timestamp::from(0),
+                parent_start_index: None,
+                function_name: "golem::entity::invoke".to_string(),
+                invocation_id: None,
+                observational_owner: None,
+                request: Some(request),
+                durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
+                span_started: None,
+                denial: None,
+            })
+            .into(),
         })
-        .into(),
-    })
-    .expect("agent.oplog should serialize");
+        .expect("agent.oplog should serialize");
 
-    let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
-    assert!(
-        validator.is_valid(&output),
-        "schema rejected agent.oplog secret metadata: {:?}",
-        validator
-            .iter_errors(&output)
-            .map(|error| error.to_string())
-            .collect::<Vec<_>>()
-    );
+        let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
+        assert!(
+            validator.is_valid(&output),
+            "schema rejected agent.oplog secret metadata: {:?}",
+            validator
+                .iter_errors(&output)
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+        );
 
-    let metadata = &output["entry"]["request"]["value"]["value"];
-    assert_eq!(metadata["secretId"], json!(secret_id));
-    assert_eq!(metadata["configKey"], json!(["database", "password"]));
-    assert_eq!(metadata["version"], json!(7));
-    assert_eq!(metadata["resolvedAt"], json!("2023-11-14T22:13:20Z"));
-    assert_eq!(metadata["category"], json!("api-key"));
-    assert!(metadata.get("secretValue").is_none());
+        let metadata = &output["entry"]["request"]["value"]["value"];
+        assert_eq!(metadata["secretId"], json!(secret_id));
+        assert_eq!(metadata["environmentId"], json!({ "uuid": environment_id }));
+        assert_eq!(metadata["owner"], expected_owner);
+        assert_eq!(metadata["configKey"], json!(["database", "password"]));
+        assert!(metadata.get("version").is_none());
+        assert_eq!(metadata["resolvedAt"], json!("2023-11-14T22:13:20Z"));
+        assert_eq!(metadata["category"], json!("api-key"));
+        assert!(metadata.get("secretValue").is_none());
 
-    let operation = &output["attribution"]["invocation"]["operation"];
-    assert_eq!(operation["hasStdout"], json!(true));
-    assert_eq!(operation["declaresStdout"], json!(true));
-    assert!(operation.get("stdout").is_none());
+        let operation = &output["attribution"]["invocation"]["operation"];
+        assert_eq!(operation["hasStdout"], json!(true));
+        assert_eq!(operation["declaresStdout"], json!(true));
+        assert!(operation.get("stdout").is_none());
+
+        for required in ["environmentId", "owner"] {
+            let mut missing_identity = output.clone();
+            missing_identity["entry"]["request"]["value"]["value"]
+                .as_object_mut()
+                .unwrap()
+                .remove(required);
+            assert!(!validator.is_valid(&missing_identity));
+        }
+    }
 }
 
 #[test]
@@ -2935,9 +3453,9 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
     use golem_common::base_model::retry_policy::{
         ApiImmediatePolicy, ApiPredicate, ApiPredicateTrue, ApiRetryPolicy,
     };
+    use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component::{ComponentRevision, PluginPriority};
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::model::invocation_context::{SpanId, TraceId};
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::*;
@@ -2977,7 +3495,8 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
 
     fn plugin(priority: i32) -> PluginInstallationDescription {
         PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: format!("generated-installation-{priority}"),
             plugin_priority: PluginPriority(priority),
             plugin_name: "generated-plugin".to_string(),
             plugin_version: "1.0.0".to_string(),
@@ -3280,6 +3799,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(5)),
             invocation: method_invocation(),
             wallet_pin: PublicInvocationWalletPin {
                 wallet_token: WalletVersionToken {
@@ -3298,6 +3818,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 100,
             component_revision: ComponentRevision::new(1).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::Suspend(SuspendParams {
             timestamp: timestamp(),
@@ -3317,6 +3838,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             invocation_id: InvocationId(Uuid::from_u128(7)),
             error: "method error".to_string(),
             start_index: OplogIndex::from_u64(2),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
             timestamp: timestamp(),
@@ -3330,13 +3852,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams {
             timestamp: timestamp(),
-        }),
-        PublicOplogEntry::Jump(JumpParams {
-            timestamp: timestamp(),
-            jump: OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(2),
-            },
         }),
         PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(),
@@ -3508,6 +4023,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Log(LogParams {
             timestamp: timestamp(),
+            invocation_id: Some(InvocationId(Uuid::from_u128(7))),
             level: LogLevel::Info,
             context: "generated".to_string(),
             message: "message".to_string(),
@@ -3521,14 +4037,17 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Resumed(ResumedParams {
             timestamp: timestamp(),
+            requester: Some(account_caller()),
         }),
         PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(2),
+            requester: account_caller(),
         }),
         PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
             timestamp: timestamp(),
             plugin: plugin(3),
+            requester: relayed_caller(),
         }),
         PublicOplogEntry::Revert(RevertParams {
             timestamp: timestamp(),
@@ -3536,10 +4055,30 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(10),
             },
+            restored_revision: ComponentRevision::new(3).unwrap(),
+            requester: account_caller(),
+        }),
+        PublicOplogEntry::SimulatedCrash(
+            golem_common::model::oplog::public_oplog_entry::SimulatedCrashParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
+        PublicOplogEntry::ResumeRequested(
+            golem_common::model::oplog::public_oplog_entry::ResumeRequestedParams {
+                timestamp: timestamp(),
+                requester: relayed_caller(),
+            },
+        ),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(8)),
+            requester: Some(tool_caller()),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(7)),
+            requester: None,
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: timestamp(),
@@ -3586,6 +4125,10 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             timestamp: timestamp(),
             filesystem_snapshot: "p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9".to_string(),
         }),
+        PublicOplogEntry::PeriodicSnapshotRejections(PeriodicSnapshotRejectionsParams {
+            timestamp: timestamp(),
+            indexes: vec![OplogIndex::from_u64(3), OplogIndex::from_u64(5)],
+        }),
         PublicOplogEntry::SpanClosed(SpanClosedParams {
             timestamp: timestamp(),
             resource_start_index: Some(OplogIndex::from_u64(12)),
@@ -3595,6 +4138,17 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 outcome: PublicSpanOutcome::Completed,
             },
         }),
+        PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(9)),
+            waiter_agent_id: agent_id(5),
+            waiter_environment_id: EnvironmentId(Uuid::from_u128(10)),
+            waiter_fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(11)),
+        }),
+        PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(9)),
+        }),
         PublicOplogEntry::OplogProcessorCheckpoint(OplogProcessorCheckpointParams {
             timestamp: timestamp(),
             plugin: plugin(4),
@@ -3603,6 +4157,10 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             confirmed_up_to: OplogIndex::from_u64(20),
             sending_up_to: OplogIndex::from_u64(21),
             last_batch_start: OplogIndex::from_u64(19),
+        }),
+        PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+            timestamp: timestamp(),
+            secret: "‹secret service.token›".to_string(),
         }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: timestamp(),
@@ -3623,6 +4181,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 101,
             component_revision: ComponentRevision::new(4).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
             timestamp: timestamp(),
@@ -3666,6 +4225,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 102,
             component_revision: ComponentRevision::new(5).unwrap(),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
             timestamp: timestamp(),
@@ -3676,6 +4236,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 103,
             component_revision: ComponentRevision::new(6).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
             timestamp: timestamp(),
@@ -3684,6 +4245,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 104,
             component_revision: ComponentRevision::new(7).unwrap(),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::PendingUpdate(PendingUpdateParams {
             timestamp: timestamp(),
@@ -3700,10 +4262,8 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             _ => None,
         })
         .unwrap();
-    for owner_kind in [
-        golem_common::model::agent::OwnerKind::EphemeralExternalTool,
-        golem_common::model::agent::OwnerKind::OplogProcessor,
-    ] {
+    {
+        let owner_kind = golem_common::model::agent::OwnerKind::OplogProcessor;
         entries.push(PublicOplogEntry::Create(CreateParams {
             owner_kind,
             ..create.clone()
@@ -3724,7 +4284,34 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
 }
 
 fn arb_build_result() -> OutputDocumentStrategy {
-    serialized_output(any::<bool>().prop_map(|built| crate::model::app::BuildResult { built }))
+    use crate::model::app::{BuildComponentSize, BuildPreset, BuildResult};
+    use golem_common::model::component::ComponentName;
+
+    let preset = prop::collection::vec(
+        ("[a-z-]{1,12}", prop::collection::vec("[a-z-]{1,12}", 1..4))
+            .prop_map(|(layer, selections)| BuildPreset { layer, selections }),
+        0..4,
+    );
+    let component = (
+        "[a-z]{1,8}:[a-z]{1,8}",
+        preset,
+        any::<u64>(),
+        prop::option::of(any::<u64>()),
+        prop_oneof![Just(None), Just(Some(0)), any::<i64>().prop_map(Some)],
+    )
+        .prop_map(
+            |(name, preset, raw_bytes, gzip_bytes, delta_bytes)| BuildComponentSize {
+                component_name: ComponentName(name),
+                preset,
+                raw_bytes,
+                gzip_bytes,
+                delta_bytes,
+            },
+        );
+    serialized_output(
+        (any::<bool>(), prop::collection::vec(component, 0..5))
+            .prop_map(|(built, components)| BuildResult { built, components }),
+    )
 }
 
 fn arb_clean_result() -> OutputDocumentStrategy {
@@ -3860,6 +4447,7 @@ fn arb_agent_type() -> BoxedStrategy<golem_common::schema::agent::AgentTypeSchem
                     http_mount,
                     snapshotting,
                     config,
+                    a2a: None,
                 }
             },
         )
@@ -4076,10 +4664,14 @@ fn arb_agent_config_declaration()
         ],
         proptest::collection::vec(arb_small_string(), 1..3),
         arb_schema_type(),
+        proptest::option::of(
+            arb_small_string().prop_map(golem_common::schema::SchemaValue::String),
+        ),
     )
-        .prop_map(|(source, path, value_type)| {
+        .prop_map(|(source, path, value_type, default_value)| {
             golem_common::schema::agent::AgentConfigDeclarationSchema {
                 source,
+                default_value,
                 path,
                 value_type,
             }
@@ -4357,8 +4949,23 @@ fn arb_path_segment() -> BoxedStrategy<golem_common::model::agent::PathSegment> 
 
 fn arb_agent_files_result() -> OutputDocumentStrategy {
     serialized_output(
-        proptest::collection::vec(arb_file_node(), 0..6)
-            .prop_map(|nodes| crate::model::agent::files::AgentFilesView { nodes }),
+        (
+            proptest::collection::vec(arb_file_node(), 0..6),
+            proptest::option::of(arb_small_u64()),
+        )
+            .prop_map(
+                |(nodes, snapshot)| crate::model::agent::files::AgentFilesView {
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
+                    nodes,
+                },
+            ),
     )
 }
 
@@ -4585,6 +5192,75 @@ fn arb_agent_oplog_page_result() -> OutputDocumentStrategy {
     )
 }
 
+fn arb_agent_log_entry_view()
+-> BoxedStrategy<crate::model::agent::recorded_output::AgentLogEntryView> {
+    use crate::model::agent::recorded_output::{AgentLogEntryKind, AgentLogEntryView};
+    (
+        arb_small_u64(),
+        arb_timestamp(),
+        prop_oneof![
+            Just(AgentLogEntryKind::Stdout),
+            Just(AgentLogEntryKind::Stderr),
+            Just(AgentLogEntryKind::Log),
+            Just(AgentLogEntryKind::Omitted),
+        ],
+        arb_small_string(),
+        arb_small_string(),
+        arb_small_string(),
+        proptest::option::of(arb_small_u64()),
+        proptest::option::of(
+            any::<u128>()
+                .prop_map(|id| golem_common::model::InvocationId(uuid::Uuid::from_u128(id))),
+        ),
+    )
+        .prop_map(
+            |(oplog_index, timestamp, kind, level, context, message, size, invocation_id)| {
+                AgentLogEntryView {
+                    oplog_index,
+                    timestamp,
+                    kind,
+                    invocation_id,
+                    level,
+                    context,
+                    message,
+                    size,
+                }
+            },
+        )
+        .boxed()
+}
+
+fn arb_agent_log_entry() -> OutputDocumentStrategy {
+    serialized_output(arb_agent_log_entry_view())
+}
+
+fn arb_agent_log_page() -> OutputDocumentStrategy {
+    serialized_output(
+        (
+            proptest::collection::vec(arb_agent_log_entry_view(), 0..3),
+            proptest::option::of(
+                (arb_small_u64(), arb_small_u64(), "([0-9a-f]{16})?").prop_map(
+                    |(next_oplog_index, current_component_revision, query_hash)| {
+                        golem_common::model::oplog::OplogCursor {
+                            next_oplog_index,
+                            current_component_revision,
+                            query_hash,
+                        }
+                        .to_string()
+                    },
+                ),
+            ),
+        )
+            .prop_map(|(entries, cursor)| {
+                crate::model::agent::recorded_output::AgentLogPageView {
+                    entries,
+                    cursor,
+                    agent_name: None,
+                }
+            }),
+    )
+}
+
 fn arb_keep_flags() -> BoxedStrategy<crate::oplog_export::obfuscator::KeepFlags> {
     (any::<bool>(), any::<bool>(), any::<bool>())
         .prop_map(
@@ -4612,15 +5288,18 @@ fn oplog_export_own_agent() -> crate::oplog_export::obfuscator::OwnAgent {
 }
 
 fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
-    use crate::oplog_export::obfuscator::{ObfuscationContext, OwnAgent, own_agent_reference};
+    use crate::oplog_export::obfuscator::{
+        ExportMode, ObfuscationContext, OwnAgent, own_agent_reference,
+    };
     serialized_output(
         (
             arb_keep_flags(),
             any::<bool>(),
             "[A-Za-z0-9-]{1,24}",
             proptest::option::of("[A-Za-z][A-Za-z0-9-]{0,23}"),
+            any::<bool>(),
         )
-            .prop_map(|(keep, filtered, name, agent_type)| {
+            .prop_map(|(keep, filtered, name, agent_type, raw)| {
                 let key = oplog_export_key();
                 let h = name
                     .bytes()
@@ -4629,10 +5308,15 @@ fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
                     agent_id: golem_common::model::AgentId::from_parts(7, h),
                     agent_type: agent_type.map(golem_common::model::agent::AgentTypeName),
                 };
-                let ctx = ObfuscationContext::new(&key, keep, own_agent);
+                let mode = if raw {
+                    ExportMode::Raw
+                } else {
+                    ExportMode::Tokens(&key)
+                };
+                let ctx = ObfuscationContext::new(mode, keep, own_agent);
                 crate::model::agent::oplog_export_view::AgentOplogExportHeaderView(
                     crate::oplog_export::model::OplogExportHeader {
-                        obfuscate: true,
+                        obfuscate: !raw,
                         keep_scalars: keep.scalars,
                         keep_shape: keep.shape,
                         keep_error_text: keep.error_text,
@@ -4648,7 +5332,9 @@ fn arb_agent_oplog_export_header() -> OutputDocumentStrategy {
 
 fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
     use crate::oplog_export::model::OmittedReason;
-    use crate::oplog_export::obfuscator::{ObfuscationContext, render_entry, render_omitted};
+    use crate::oplog_export::obfuscator::{
+        ExportMode, ObfuscationContext, render_entry, render_omitted,
+    };
     use golem_common::model::oplog::{OmittedOplogEntry, PublicOplogEntryWithIndex};
 
     let full = (
@@ -4660,10 +5346,16 @@ fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
         ],
         arb_keep_flags(),
         proptest::option::of("[a-z:/.{}-]{1,24}"),
+        any::<bool>(),
     )
-        .prop_map(|(index, attribution, entry, keep, start_function)| {
+        .prop_map(|(index, attribution, entry, keep, start_function, raw)| {
             let key = oplog_export_key();
-            let ctx = ObfuscationContext::new(&key, keep, oplog_export_own_agent());
+            let mode = if raw {
+                ExportMode::Raw
+            } else {
+                ExportMode::Tokens(&key)
+            };
+            let ctx = ObfuscationContext::new(mode, keep, oplog_export_own_agent());
             let entry = PublicOplogEntryWithIndex {
                 oplog_index: golem_common::model::OplogIndex::from_u64(index + 1),
                 attribution,
@@ -4681,7 +5373,8 @@ fn arb_agent_oplog_export_entry() -> OutputDocumentStrategy {
     )
         .prop_map(|(index, attribution, entry_type, size, keep, too_large)| {
             let key = oplog_export_key();
-            let ctx = ObfuscationContext::new(&key, keep, oplog_export_own_agent());
+            let ctx =
+                ObfuscationContext::new(ExportMode::Tokens(&key), keep, oplog_export_own_agent());
             let omitted = OmittedOplogEntry {
                 oplog_index: golem_common::model::OplogIndex::from_u64(index + 1),
                 attribution,
@@ -4736,7 +5429,10 @@ fn arb_agent_oplog_export_report() -> OutputDocumentStrategy {
                             to: from + span,
                         },
                         entries: entries.into_iter().map(dto::<ReportEntry>).collect(),
-                        coverage: dto::<OplogExportCoverage>(coverage),
+                        coverage: OplogExportCoverage {
+                            graph: None,
+                            ..dto::<OplogExportCoverage>(coverage)
+                        },
                     },
                 )
             }),
@@ -4754,6 +5450,175 @@ fn arb_coverage_list<T: std::fmt::Debug + Clone + 'static>(
         .boxed()
 }
 
+fn arb_report_link_kind() -> BoxedStrategy<crate::oplog_export::model::ReportLinkKind> {
+    use crate::oplog_export::model::ReportLinkKind;
+    proptest::sample::select(vec![
+        ReportLinkKind::RpcInvoke,
+        ReportLinkKind::RpcScheduled,
+        ReportLinkKind::RpcRejected,
+        ReportLinkKind::RpcCreate,
+        ReportLinkKind::RpcActivate,
+        ReportLinkKind::Fork,
+        ReportLinkKind::Parent,
+    ])
+    .boxed()
+}
+
+fn arb_not_exported_reason() -> BoxedStrategy<crate::oplog_export::model::NotExportedReason> {
+    use crate::oplog_export::model::NotExportedReason;
+    proptest::sample::select(vec![
+        NotExportedReason::Depth,
+        NotExportedReason::Unavailable,
+        NotExportedReason::Limit,
+        NotExportedReason::Replaced,
+        NotExportedReason::NotFollowed,
+        NotExportedReason::TooLarge,
+        NotExportedReason::ReadFailed,
+    ])
+    .boxed()
+}
+
+fn arb_not_paired_reason() -> BoxedStrategy<crate::oplog_export::model::NotPairedReason> {
+    use crate::oplog_export::model::NotPairedReason;
+    proptest::sample::select(vec![
+        NotPairedReason::NotExported,
+        NotPairedReason::Incomplete,
+        NotPairedReason::NoMatch,
+    ])
+    .boxed()
+}
+
+fn arb_graph_coverage() -> BoxedStrategy<crate::oplog_export::model::GraphCoverage> {
+    use crate::oplog_export::model::{
+        FollowRpcCoverage, GraphCoverage, LinksUnknownRef, NotExportedLink, NotPairedCall,
+        TruncatedAgent, TruncationReason,
+    };
+    (
+        0u32..5,
+        0u32..5,
+        arb_coverage_list(
+            (
+                arb_agent_id(),
+                proptest::option::of(arb_small_u64()),
+                proptest::sample::select(vec![
+                    TruncationReason::Changed,
+                    TruncationReason::Unavailable,
+                    TruncationReason::ReadFailed,
+                ]),
+            )
+                .prop_map(|(agent_id, last_exported_index, reason)| TruncatedAgent {
+                    agent_id,
+                    last_exported_index,
+                    reason,
+                }),
+        ),
+        arb_coverage_list(
+            (
+                arb_agent_id(),
+                arb_small_u64(),
+                arb_agent_id(),
+                arb_report_link_kind(),
+                arb_not_exported_reason(),
+            )
+                .prop_map(|(source_agent_id, oplog_index, target, kind, reason)| {
+                    NotExportedLink {
+                        source_agent_id,
+                        oplog_index,
+                        target,
+                        kind,
+                        reason,
+                    }
+                }),
+        ),
+        arb_coverage_list(
+            (arb_agent_id(), arb_small_u64(), "[A-Za-z]{1,24}").prop_map(
+                |(agent_id, index, kind)| LinksUnknownRef {
+                    agent_id,
+                    index,
+                    kind,
+                },
+            ),
+        ),
+        arb_coverage_list(
+            (arb_agent_id(), arb_small_u64(), arb_not_paired_reason()).prop_map(
+                |(caller_agent_id, caller_index, reason)| NotPairedCall {
+                    caller_agent_id,
+                    caller_index,
+                    reason,
+                },
+            ),
+        ),
+    )
+        .prop_map(
+            |(requested, reached, truncated_agents, not_exported, links_unknown, not_paired)| {
+                GraphCoverage {
+                    follow_rpc: FollowRpcCoverage { requested, reached },
+                    truncated_agents,
+                    not_exported,
+                    links_unknown,
+                    not_paired,
+                }
+            },
+        )
+        .boxed()
+}
+
+fn arb_agent_oplog_export_agent() -> OutputDocumentStrategy {
+    use crate::oplog_export::model::{ReportAgentDocument, ReportAgentRef, ReportCallRef};
+    let call = (arb_agent_id(), arb_small_u64()).prop_map(|(caller_agent_id, caller_index)| {
+        ReportCallRef {
+            caller_agent_id,
+            caller_index,
+        }
+    });
+    serialized_output(
+        (
+            arb_agent_id(),
+            proptest::option::of("[A-Za-z][A-Za-z0-9-]{0,23}"),
+            0u32..5,
+            proptest::option::of(call),
+        )
+            .prop_map(|(agent_id, agent_type, depth, call)| {
+                crate::model::agent::oplog_export_view::AgentOplogExportAgentView(
+                    ReportAgentDocument {
+                        agent: ReportAgentRef {
+                            agent_id,
+                            agent_type: agent_type.map(golem_common::model::agent::AgentTypeName),
+                        },
+                        depth,
+                        call,
+                    },
+                )
+            }),
+    )
+}
+
+fn arb_agent_oplog_export_link() -> OutputDocumentStrategy {
+    use crate::oplog_export::model::{Pairing, ReportLink};
+    let pairing = prop_oneof![
+        arb_small_u64().prop_map(|callee_index| Pairing::Paired { callee_index }),
+        arb_not_paired_reason().prop_map(|reason| Pairing::NotPaired { reason }),
+    ];
+    serialized_output(
+        (
+            arb_agent_id(),
+            arb_small_u64(),
+            arb_report_link_kind(),
+            proptest::option::of(arb_not_exported_reason()),
+            proptest::option::of(pairing),
+        )
+            .prop_map(|(target, oplog_index, kind, not_exported, pairing)| {
+                crate::model::agent::oplog_export_view::AgentOplogExportLinkView(ReportLink {
+                    target,
+                    oplog_index,
+                    kind,
+                    not_exported,
+                    pairing,
+                })
+            }),
+    )
+}
+
 fn arb_agent_oplog_export_coverage() -> OutputDocumentStrategy {
     use crate::oplog_export::model::{
         HostPayloadDirection, HostTypeMismatchRef, KEEP_SCALARS_WITHOUT_SHAPE_NOTE,
@@ -4764,44 +5629,58 @@ fn arb_agent_oplog_export_coverage() -> OutputDocumentStrategy {
         (
             arb_coverage_list(
                 (
+                    arb_agent_id(),
                     arb_small_u64(),
                     "[A-Za-z]{1,24}",
                     arb_small_u64(),
                     any::<bool>(),
                 )
-                    .prop_map(|(index, kind, size, too_large)| OmittedEntryRef {
-                        index,
-                        kind,
-                        size,
-                        reason: if too_large {
-                            OmittedReason::TooLarge
-                        } else {
-                            OmittedReason::HydrationFailed
-                        },
+                    .prop_map(|(agent_id, index, kind, size, too_large)| {
+                        OmittedEntryRef {
+                            agent_id,
+                            index,
+                            kind,
+                            size,
+                            reason: if too_large {
+                                OmittedReason::TooLarge
+                            } else {
+                                OmittedReason::HydrationFailed
+                            },
+                        }
                     }),
             ),
+            arb_coverage_list((arb_agent_id(), arb_small_u64(), arb_small_u64()).prop_map(
+                |(agent_id, index, start_index)| StartUnknownRef {
+                    agent_id,
+                    index,
+                    start_index,
+                },
+            )),
             arb_coverage_list(
-                (arb_small_u64(), arb_small_u64())
-                    .prop_map(|(index, start_index)| StartUnknownRef { index, start_index }),
+                (arb_agent_id(), arb_small_u64(), "[a-zA-Z.]{1,24}").prop_map(
+                    |(agent_id, index, path)| SchemaLessRpcValueRef {
+                        agent_id,
+                        index,
+                        path,
+                    },
+                ),
             ),
-            arb_coverage_list(
-                (arb_small_u64(), "[a-zA-Z.]{1,24}")
-                    .prop_map(|(index, path)| SchemaLessRpcValueRef { index, path }),
-            ),
-            arb_coverage_list(
-                (arb_small_u64(), any::<bool>()).prop_map(|(index, request)| HostTypeMismatchRef {
+            arb_coverage_list((arb_agent_id(), arb_small_u64(), any::<bool>()).prop_map(
+                |(agent_id, index, request)| HostTypeMismatchRef {
+                    agent_id,
                     index,
                     direction: if request {
                         HostPayloadDirection::Request
                     } else {
                         HostPayloadDirection::Response
                     },
-                }),
-            ),
+                },
+            )),
             any::<bool>(),
+            proptest::option::of(arb_graph_coverage()),
         )
             .prop_map(
-                |(hydration_failures, start_unknown, schema_less, mismatches, note)| {
+                |(hydration_failures, start_unknown, schema_less, mismatches, note, graph)| {
                     let notes = if note {
                         vec![KEEP_SCALARS_WITHOUT_SHAPE_NOTE.to_string()]
                     } else {
@@ -4812,6 +5691,7 @@ fn arb_agent_oplog_export_coverage() -> OutputDocumentStrategy {
                     coverage.start_unknown = start_unknown;
                     coverage.schema_less_rpc_values = schema_less;
                     coverage.host_type_mismatches = mismatches;
+                    coverage.graph = graph.map(Box::new);
                     coverage.update_incomplete();
                     crate::model::agent::oplog_export_view::AgentOplogExportCoverageView(coverage)
                 },
@@ -4897,15 +5777,23 @@ fn arb_public_oplog_entry_attribution()
                         },
                     ),
             ),
+            proptest::option::of(proptest::collection::btree_map(
+                arb_small_string(),
+                arb_small_string(),
+                1..3,
+            )),
         )
-            .prop_map(|(kind, name, start_index, call_mode, operation)| {
-                PublicEntityInvocation {
-                    entity: PublicAgentEntity { kind, name },
-                    start_index: golem_common::model::OplogIndex::from_u64(start_index),
-                    call_mode,
-                    operation,
-                }
-            })
+            .prop_map(
+                |(kind, name, start_index, call_mode, operation, env_overlay)| {
+                    PublicEntityInvocation {
+                        entity: PublicAgentEntity { kind, name },
+                        start_index: golem_common::model::OplogIndex::from_u64(start_index),
+                        env_overlay,
+                        call_mode,
+                        operation,
+                    }
+                },
+            )
     };
 
     prop_oneof![
@@ -5408,27 +6296,25 @@ fn arb_agent_file_contents_result() -> OutputDocumentStrategy {
             arb_small_string(),
             arb_small_string(),
             arb_small_u64(),
+            proptest::option::of(arb_small_u64()),
         )
-            .prop_map(|(saved, agent, path, output_path, bytes)| {
+            .prop_map(|(saved, agent, path, output_path, bytes, snapshot)| {
                 crate::model::agent::action_result::AgentFileContentsResult {
                     saved,
                     agent_id: generated_agent_id(&agent),
                     path,
                     output_path: output_path.into(),
                     bytes: bytes as usize,
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
                 }
             }),
-    )
-}
-
-fn arb_agent_interrupt_result() -> OutputDocumentStrategy {
-    serialized_output(
-        (any::<bool>(), arb_small_string()).prop_map(|(interrupted, agent)| {
-            crate::model::agent::action_result::AgentInterruptResult {
-                interrupted,
-                agent_id: generated_agent_id(&agent),
-            }
-        }),
     )
 }
 
@@ -6055,16 +6941,34 @@ fn arb_invocation_outcome() -> BoxedStrategy<golem_client::model::InvocationOutc
     .boxed()
 }
 
+fn arb_public_caller() -> BoxedStrategy<golem_common::model::caller::PublicCaller> {
+    let callers: Vec<_> = sample_public_oplog_entries()
+        .into_iter()
+        .filter_map(|entry| {
+            if let golem_common::model::oplog::PublicOplogEntry::AgentInvocationStarted(params) =
+                entry
+            {
+                params.invocation.caller().cloned()
+            } else {
+                None
+            }
+        })
+        .collect();
+    proptest::sample::select(callers).boxed()
+}
+
 fn arb_invocation_get_result() -> OutputDocumentStrategy {
     serialized_output(
         (
             arb_invocation_summary(),
             proptest::option::of(arb_invocation_outcome()),
+            proptest::option::of(arb_public_caller()),
         )
-            .prop_map(|(summary, result)| {
+            .prop_map(|(summary, result, caller)| {
                 crate::model::invocation::InvocationGetView(golem_client::model::Invocation {
                     summary,
                     result,
+                    caller,
                 })
             }),
     )
@@ -6076,8 +6980,15 @@ fn arb_invocation_get_matches_result() -> OutputDocumentStrategy {
             (
                 arb_invocation_summary(),
                 proptest::option::of(arb_invocation_outcome()),
+                proptest::option::of(arb_public_caller()),
             )
-                .prop_map(|(summary, result)| golem_client::model::Invocation { summary, result }),
+                .prop_map(|(summary, result, caller)| {
+                    crate::model::invocation::InvocationGetView(golem_client::model::Invocation {
+                        summary,
+                        result,
+                        caller,
+                    })
+                }),
             2..4,
         )
         .prop_map(|invocations| crate::model::invocation::InvocationGetMatchesView { invocations }),
@@ -6096,6 +7007,65 @@ fn arb_invocation_list_result() -> OutputDocumentStrategy {
                     next_cursor,
                 })
             }),
+    )
+}
+
+fn arb_call_tree_leaf() -> BoxedStrategy<crate::call_tree::CallTreeNode> {
+    use crate::call_tree::{CallTreeCall, CallTreeNode, CallTreeNodeState};
+    let call = proptest::option::of(proptest::sample::select(vec![
+        CallTreeCall::Await,
+        CallTreeCall::Trigger,
+        CallTreeCall::Schedule,
+        CallTreeCall::Tool,
+        CallTreeCall::ToolMiddleware,
+    ]));
+    let state = proptest::sample::select(vec![
+        CallTreeNodeState::Read,
+        CallTreeNodeState::Partial,
+        CallTreeNodeState::Opaque,
+        CallTreeNodeState::NotStarted,
+    ]);
+    (
+        call,
+        any::<u128>(),
+        proptest::option::of(arb_small_string()),
+        proptest::option::of(arb_small_string()),
+        proptest::option::of(any::<u64>()),
+        state,
+    )
+        .prop_map(
+            |(call, agent, invocation_id, operation, start_index, state)| CallTreeNode {
+                call,
+                agent_id: golem_common::model::AgentId(uuid::Uuid::from_u128(agent)),
+                invocation_id,
+                operation,
+                start_index,
+                state,
+                children: vec![],
+            },
+        )
+        .boxed()
+}
+
+fn arb_call_tree_node() -> impl Strategy<Value = crate::call_tree::CallTreeNode> {
+    arb_call_tree_leaf().prop_recursive(3, 12, 3, |inner| {
+        (arb_call_tree_leaf(), proptest::collection::vec(inner, 0..3)).prop_map(
+            |(mut node, children)| {
+                node.children = children;
+                node
+            },
+        )
+    })
+}
+
+fn arb_invocation_trace_result() -> OutputDocumentStrategy {
+    serialized_output(
+        (arb_call_tree_node(), any::<bool>()).prop_map(|(root, complete)| {
+            crate::model::invocation::InvocationTraceView(crate::call_tree::CallTree {
+                root,
+                complete,
+            })
+        }),
     )
 }
 
@@ -6160,7 +7130,7 @@ fn arb_agent_revert_result() -> OutputDocumentStrategy {
     )
 }
 
-fn arb_agent_plugin_toggle_result() -> OutputDocumentStrategy {
+fn arb_agent_processor_toggle_result() -> OutputDocumentStrategy {
     serialized_output(
         (
             any::<bool>(),
@@ -6168,11 +7138,11 @@ fn arb_agent_plugin_toggle_result() -> OutputDocumentStrategy {
             arb_small_string(),
             0i32..1000,
         )
-            .prop_map(|(activated, agent, plugin, priority)| {
-                crate::model::agent::action_result::AgentPluginToggleResult {
+            .prop_map(|(activated, agent, processor, priority)| {
+                crate::model::agent::action_result::AgentProcessorToggleResult {
                     activated,
                     agent_id: generated_agent_id(&agent),
-                    plugin,
+                    processor,
                     priority,
                 }
             }),
@@ -6605,16 +7575,19 @@ fn arb_component_manifest_trace_result() -> OutputDocumentStrategy {
         (
             arb_small_string(),
             arb_component_layer_properties(),
+            proptest::option::of(proptest::collection::vec(arb_static_config_field(), 0..4)),
             proptest::collection::btree_map(
                 arb_small_string().prop_map(golem_common::model::agent::AgentTypeName),
                 arb_agent_layer_properties(),
                 0..3,
             ),
         )
-            .prop_map(|(component_name, properties, agents)| {
+            .prop_map(|(component_name, properties, resolved_config, agents)| {
                 crate::model::component::ComponentManifestTraceView {
                     component_name: golem_common::model::component::ComponentName(component_name),
+                    manifest_only: resolved_config.is_none(),
                     properties,
+                    resolved_config,
                     agents,
                 }
             }),
@@ -6632,6 +7605,7 @@ fn arb_agent_layer_id() -> BoxedStrategy<crate::model::app::AgentLayerId> {
         (agent_type(), arb_small_string()).prop_map(|(agent_type, template)| {
             crate::model::app::AgentLayerId::AgentTemplate(agent_type, template)
         }),
+        agent_type().prop_map(crate::model::app::AgentLayerId::AgentPackage),
         agent_type().prop_map(crate::model::app::AgentLayerId::AgentCommon),
         agent_type().prop_map(crate::model::app::AgentLayerId::AgentEnvironmentPresets),
         agent_type().prop_map(crate::model::app::AgentLayerId::AgentCustomPresets),
@@ -6866,23 +7840,6 @@ fn arb_component_layer_properties() -> BoxedStrategy<crate::model::app::Componen
             properties
                 .config
                 .apply_layer(&second_layer_id, selection, Some(config_second));
-            properties
-                .config
-                .apply_layer(&layer_id, selection, Some(json!("replacement")));
-            properties.config_schema.apply_layer(
-                &layer_id,
-                selection,
-                Some(golem_common::schema::ComponentConfigSchema {
-                    schema: golem_common::schema::SchemaGraph::anonymous(
-                        golem_common::schema::SchemaType::string(),
-                    ),
-                    declarations: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
-                        source: golem_common::model::agent::AgentConfigSource::Local,
-                        path: vec!["generated".to_string()],
-                        value_type: golem_common::schema::SchemaType::string(),
-                    }],
-                }),
-            );
             properties.node_http_routers.apply_layer(
                 &layer_id,
                 selection,
@@ -7149,13 +8106,15 @@ fn arb_manifest_plugin_installation() -> BoxedStrategy<crate::model::app_raw::Pl
         proptest::option::of(arb_small_string()),
         arb_small_string(),
         arb_small_string(),
-        proptest::collection::hash_map(arb_small_string(), arb_small_string(), 0..3),
+        proptest::collection::hash_map(arb_small_string(), arb_json_value(2), 0..3),
     )
         .prop_map(|(account, name, version, parameters)| {
             crate::model::app_raw::PluginInstallation {
+                installation_name: "test-installation".to_string(),
                 account,
-                name,
-                version,
+                name: Some(name),
+                version: Some(version),
+                component: None,
                 parameters,
             }
         })
@@ -7237,6 +8196,7 @@ fn arb_component_view() -> BoxedStrategy<crate::model::component::ComponentView>
                     environment_id: golem_common::model::environment::EnvironmentId(environment_id),
                     exports,
                     agent_types,
+                    oplog_processor_config: sample.oplog_processor_config,
                     agent_type_provision_configs,
                     tools: sample.tools,
                     tool_middlewares,
@@ -7257,6 +8217,27 @@ fn arb_agent_type_provision_config()
         arb_polymorphic_card(),
     )
         .prop_map(|(env, config, plugins, files, initial_permission)| {
+            let mut config = config.into_iter().map(golem_common::model::component_metadata::ConfigBinding::from).collect::<Vec<_>>();
+            if let Some(binding) = config.first_mut() {
+                binding.origins.push(
+                    golem_common::model::component_metadata::ConfigBindingOrigin {
+                        value_path: vec!["member".into()],
+                        location: golem_common::model::component_metadata::ConfigOriginLocation::Manifest { file: "golem.yaml".into() },
+                        source_path: vec!["config".into()],
+                        layer: "prod".into(),
+                    },
+                );
+                binding.origins.push(golem_common::model::component_metadata::ConfigBindingOrigin {
+                    value_path: vec![],
+                    location: golem_common::model::component_metadata::ConfigOriginLocation::Package(
+                        golem_common::model::component_metadata::ConfigPackageOrigin {
+                            source: "utilities.golem".into(),
+                            package_digest: "sha256:package-content".into(),
+                        }),
+                    source_path: vec!["agents".into(), "Main".into(), "config".into()],
+                    layer: "package".into(),
+                });
+            }
             golem_common::model::component_metadata::AgentTypeProvisionConfig {
                 env,
                 config,
@@ -7311,16 +8292,22 @@ fn arb_installed_plugin() -> BoxedStrategy<golem_common::model::component::Insta
                 oplog_processor_component_revision,
             )| {
                 golem_common::model::component::InstalledPlugin {
-                    environment_plugin_grant_id:
+                    installation_id: Default::default(),
+                    installation_name: "test-installation".to_string(),
+                    // An installation from a component of the application has neither a grant nor
+                    // a registration.
+                    environment_plugin_grant_id: (priority % 2 == 1).then_some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             environment_plugin_grant_id,
                         ),
+                    ),
                     priority: golem_common::model::component::PluginPriority(priority),
                     parameters,
-                    plugin_registration_id:
+                    plugin_registration_id: (priority % 2 == 1).then_some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             plugin_registration_id,
                         ),
+                    ),
                     plugin_name,
                     plugin_version,
                     oplog_processor_component_id: oplog_processor_component_id
@@ -7394,17 +8381,97 @@ fn arb_polymorphic_card() -> BoxedStrategy<golem_common::model::card::Polymorphi
         .boxed()
 }
 
+fn arb_static_config_field() -> BoxedStrategy<crate::model::config::StaticConfigFieldView> {
+    (
+        arb_agent_type_name(),
+        proptest::option::of("[a-z]{0,12}"),
+        any::<bool>(),
+    )
+        .prop_map(|(agent, fill, selected)| {
+            use crate::model::config::{StaticConfigFieldView, StaticConfigSource};
+            use golem_common::schema::config::ConfigOrigin;
+            let origin = ConfigOrigin {
+                file: "golem.yaml".into(),
+                path: vec!["config".into(), "local".into(), "label".into()],
+                layer: "environment".into(),
+                package: selected.then(|| {
+                    golem_common::model::component_metadata::ConfigPackageOrigin {
+                        source: "utilities.golem".into(),
+                        package_digest: "sha256:package-content".into(),
+                    }
+                }),
+            };
+            StaticConfigFieldView {
+                component: golem_common::model::component::ComponentName("app:main".into()),
+                agent_type: agent,
+                path: vec!["settings".into(), "label".into()],
+                schema: golem_common::schema::SchemaGraph::anonymous(
+                    golem_common::schema::SchemaType::option(
+                        golem_common::schema::SchemaType::string(),
+                    ),
+                ),
+                fill: serde_json::to_value(fill).unwrap().into(),
+                sources: vec![StaticConfigSource {
+                    path: vec![],
+                    origin: origin.clone(),
+                }],
+                catalog_origin: selected.then_some(origin),
+            }
+        })
+        .boxed()
+}
+
+fn arb_config_list_result() -> OutputDocumentStrategy {
+    proptest::collection::vec(arb_static_config_field(), 0..4)
+        .prop_map(|fields| {
+            to_structured_output_value(crate::model::config::ConfigListView { fields }).unwrap()
+        })
+        .boxed()
+}
+
+fn arb_config_get_result() -> OutputDocumentStrategy {
+    arb_static_config_field()
+        .prop_map(|field| {
+            to_structured_output_value(crate::model::config::ConfigGetView { field }).unwrap()
+        })
+        .boxed()
+}
+
 fn arb_deploy_plan_result() -> OutputDocumentStrategy {
-    any::<bool>()
-        .prop_map(|include_environment_setup| {
+    (
+        any::<bool>(),
+        proptest::collection::btree_map(
+            "[a-z][a-z0-9:-]{0,24}",
+            (0u64..1_000_000_000, 0u64..1_000_000_000),
+            0..5,
+        ),
+        proptest::option::of("v[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}(-dirty)?"),
+    )
+        .prop_map(|(include_environment_setup, sizes, deployment_version)| {
             let deployment_diff = empty_deployment_diff();
             let environment_setup =
                 include_environment_setup.then(crate::model::deploy::EnvironmentSetupPlan::default);
+            let upload_sizes = UploadSizes::from(
+                sizes
+                    .into_iter()
+                    .map(|(name, (wasm_bytes, file_bytes))| {
+                        (
+                            name,
+                            ComponentUploadSize {
+                                wasm_bytes,
+                                file_bytes,
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            );
             to_structured_output_value_masked(
                 DeployPlanView {
                     deployment_diff: &deployment_diff,
                     tool_publications: &Default::default(),
                     environment_setup: environment_setup.as_ref(),
+                    upload_sizes: &upload_sizes,
+                    deployment_version: deployment_version.as_deref(),
                 },
                 MaskingConfig::hide_secrets(),
             )
@@ -7434,8 +8501,9 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
             arb_hash(),
             arb_hash(),
             arb_hash(),
+            arb_installed_plugin(),
         )
-            .prop_map(|(component_key, http_key, mcp_key, remote_tool_key, current_component_hash, new_component_hash, current_file_hash, new_file_hash, current_mcp_hash, new_mcp_hash)| {
+            .prop_map(|(component_key, http_key, mcp_key, remote_tool_key, current_component_hash, new_component_hash, current_file_hash, new_file_hash, current_mcp_hash, new_mcp_hash, plugin)| {
                 use golem_common::model::diff::Diffable;
 
                 let mut current = golem_common::model::diff::Deployment::default();
@@ -7449,6 +8517,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                     .into(),
                     wasm_hash: current_component_hash,
                     package_metadata: None,
+                    oplog_processor_config: None,
                     agent_types: BTreeMap::from_iter([(
                         "agent".to_string(),
                         golem_common::model::diff::HashOf::form_value(sample_agent_type_schema(
@@ -7473,7 +8542,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                                         },
                                     ),
                                 )]),
-                                plugins_by_grant_id: BTreeMap::new(),
+                                plugins_by_installation_name: BTreeMap::new(),
                                 initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
                                     lower_negative: Vec::new(),
                                     lower_positive: Vec::new(),
@@ -7500,6 +8569,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                         layer_digest: format!("sha256:{}", "34".repeat(32)),
                         tool_guest_names: BTreeMap::new(),
                     }),
+                    oplog_processor_config: None,
                     agent_types: BTreeMap::from_iter([
                         (
                             "agent".to_string(),
@@ -7537,7 +8607,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                                         },
                                     ),
                                 )]),
-                                plugins_by_grant_id: BTreeMap::new(),
+                                plugins_by_installation_name: BTreeMap::new(),
                                 initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
                                     lower_negative: Vec::new(),
                                     lower_positive: Vec::new(),
@@ -7736,7 +8806,10 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                             ),
                             metadata_version: "0.1.0".to_string(),
                             metadata_digest: new_file_hash,
-                            provision: (&golem_common::model::tool::ToolProvisionConfig::default()).into(),
+                            provision: (&golem_common::model::tool::ToolProvisionConfig {
+                                plugins: vec![plugin],
+                                ..Default::default()
+                            }).into(),
                             component_bindings: BTreeMap::from([(
                                 "component".to_string(),
                                 golem_common::model::diff::EffectiveToolBinding {
@@ -8547,7 +9620,7 @@ fn arb_plugin_registration()
 
 fn arb_profile_create_result() -> OutputDocumentStrategy {
     serialized_output((any::<bool>(), arb_small_string(), any::<bool>()).prop_map(
-        |(created, profile, set_active)| crate::model::config::profile::ProfileCreateResult {
+        |(created, profile, set_active)| crate::model::cli_config::profile::ProfileCreateResult {
             created,
             profile: crate::config::ProfileName(profile),
             set_active,
@@ -8562,11 +9635,11 @@ fn arb_profile_get_result() -> OutputDocumentStrategy {
 fn arb_profile_list_result() -> OutputDocumentStrategy {
     serialized_output(
         proptest::collection::vec(arb_profile_view(), 0..5)
-            .prop_map(|profiles| crate::model::config::profile::ProfileListView { profiles }),
+            .prop_map(|profiles| crate::model::cli_config::profile::ProfileListView { profiles }),
     )
 }
 
-fn arb_profile_view() -> BoxedStrategy<crate::model::config::ProfileView> {
+fn arb_profile_view() -> BoxedStrategy<crate::model::cli_config::ProfileView> {
     (
         any::<bool>(),
         arb_small_string(),
@@ -8578,7 +9651,7 @@ fn arb_profile_view() -> BoxedStrategy<crate::model::config::ProfileView> {
     )
         .prop_map(
             |(is_active, name, url, worker_url, allow_insecure, authenticated, default_format)| {
-                crate::model::config::ProfileView {
+                crate::model::cli_config::ProfileView {
                     is_active,
                     name: crate::config::ProfileName(name),
                     url: url.map(|url| url.parse().expect("generated URL should parse")),
@@ -8596,7 +9669,7 @@ fn arb_profile_view() -> BoxedStrategy<crate::model::config::ProfileView> {
 fn arb_profile_switch_result() -> OutputDocumentStrategy {
     serialized_output(
         (any::<bool>(), arb_small_string()).prop_map(|(switched, profile)| {
-            crate::model::config::profile::ProfileSwitchResult {
+            crate::model::cli_config::profile::ProfileSwitchResult {
                 switched,
                 profile: crate::config::ProfileName(profile),
             }
@@ -8607,7 +9680,7 @@ fn arb_profile_switch_result() -> OutputDocumentStrategy {
 fn arb_profile_delete_result() -> OutputDocumentStrategy {
     serialized_output(
         (any::<bool>(), arb_small_string()).prop_map(|(deleted, profile)| {
-            crate::model::config::profile::ProfileDeleteView {
+            crate::model::cli_config::profile::ProfileDeleteView {
                 deleted,
                 profile: crate::config::ProfileName(profile),
             }
@@ -8617,10 +9690,12 @@ fn arb_profile_delete_result() -> OutputDocumentStrategy {
 
 fn arb_profile_config_set_format_result() -> OutputDocumentStrategy {
     serialized_output((any::<bool>(), arb_small_string(), arb_format()).prop_map(
-        |(updated, profile, format)| crate::model::config::profile::ProfileConfigSetFormatResult {
-            updated,
-            profile: crate::config::ProfileName(profile),
-            format,
+        |(updated, profile, format)| {
+            crate::model::cli_config::profile::ProfileConfigSetFormatResult {
+                updated,
+                profile: crate::config::ProfileName(profile),
+                format,
+            }
         },
     ))
 }
@@ -9145,6 +10220,46 @@ fn arb_retry_policy_list_result() -> OutputDocumentStrategy {
     )
 }
 
+fn arb_volume() -> impl Strategy<Value = golem_common::base_model::volume::Volume> {
+    use golem_common::base_model::agent_secret::AgentSecretPath;
+    use golem_common::base_model::volume::{
+        Volume, VolumeAuthPath, VolumeConfig, VolumeId, VolumeKind, VolumeRevision,
+    };
+    (arb_uuid(), arb_uuid(), arb_small_u64(), any::<bool>()).prop_map(
+        |(id, environment_id, revision, custom)| Volume {
+            id: VolumeId(id),
+            environment_id: golem_common::model::environment::EnvironmentId(environment_id),
+            name: "corpus".to_owned(),
+            revision: VolumeRevision::new(revision).unwrap(),
+            config: VolumeConfig {
+                kind: VolumeKind::S3,
+                endpoint: custom.then(|| "https://store.example".to_owned()),
+                bucket: "customer-corpus".to_owned(),
+                prefix: "reports/".to_owned(),
+                region: "us-west-2".to_owned(),
+                auth: VolumeAuthPath(AgentSecretPath(vec!["aws".into(), "corpus-reader".into()])),
+            },
+        },
+    )
+}
+
+fn arb_volume_entry_result() -> OutputDocumentStrategy {
+    serialized_output(arb_volume().prop_map(crate::model::volume::VolumeEntryView))
+}
+
+fn arb_volume_list_result() -> OutputDocumentStrategy {
+    serialized_output(
+        proptest::collection::vec(arb_volume(), 0..4)
+            .prop_map(|volumes| crate::model::volume::VolumeListView { volumes }),
+    )
+}
+
+fn arb_volume_delete_result() -> OutputDocumentStrategy {
+    serialized_output(
+        arb_small_string().prop_map(|name| crate::model::volume::VolumeDeleteView { name }),
+    )
+}
+
 fn arb_retry_policy() -> BoxedStrategy<golem_common::model::retry_policy::RetryPolicyDto> {
     (
         arb_uuid(),
@@ -9263,9 +10378,10 @@ fn arb_secret() -> BoxedStrategy<golem_client::model::AgentSecretDto> {
         proptest::collection::vec(arb_small_string(), 1..4),
         arb_small_u64(),
         arb_secret_type_and_value(),
+        proptest::collection::vec(arb_small_string(), 0..4),
     )
         .prop_map(
-            |(id, environment_id, path, revision, (secret_type, secret_value))| {
+            |(id, environment_id, path, revision, (secret_type, secret_value), destinations)| {
                 golem_client::model::AgentSecretDto {
                     id: golem_common::model::agent_secret::AgentSecretId(id),
                     environment_id: golem_common::model::environment::EnvironmentId(environment_id),
@@ -9273,9 +10389,8 @@ fn arb_secret() -> BoxedStrategy<golem_client::model::AgentSecretDto> {
                     revision: golem_common::model::agent_secret::AgentSecretRevision::new(revision)
                         .expect("generated revision should be valid"),
                     secret_type,
-                    secret_value: secret_value.map(|value| {
-                        golem_common::schema::ExternalSchemaValue::try_from(value).unwrap()
-                    }),
+                    has_value: secret_value.is_some(),
+                    destinations,
                 }
             },
         )

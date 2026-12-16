@@ -594,6 +594,43 @@ fn an_allow_names_the_card_whose_grant_allowed() {
 }
 
 #[test]
+fn a_simulated_crash_is_answered_by_todays_simulate_crash() {
+    let simulate_crash = v2::Verb::Agent(v2::AgentVerb::SimulateCrash);
+    assert!(check_belongs_to_part(
+        simulate_crash,
+        &check("agent", "simulate-crash", "")
+    ));
+    assert!(!check_belongs_to_part(
+        simulate_crash,
+        &check("agent", "resume", "")
+    ));
+}
+
+/// Today's `simulate-crash` verb took the place of `interrupt`: a stored card that granted
+/// `interrupt` decodes as a `simulate-crash` grant, and the text `interrupt` names no verb.
+#[test]
+fn todays_simulate_crash_verb_has_the_place_of_interrupt() {
+    assert_eq!(
+        desert_rust::serialize_to_byte_vec(&AgentVerb::SimulateCrash).unwrap(),
+        vec![0, 3, 0]
+    );
+    assert!(
+        parse_permission(&format!(
+            "agent({OWNER}/{}) @ acme : interrupt : ",
+            agent_id()
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn a_tool_view_is_answered_by_todays_agent_view() {
+    let view = v2::Verb::Tool(v2::ToolVerb::View);
+    assert!(check_belongs_to_part(view, &check("agent", "view", "*")));
+    assert!(!check_belongs_to_part(view, &check("agent", "invoke", "*")));
+}
+
+#[test]
 fn an_invocation_read_is_answered_by_todays_agent_view() {
     let read = v2::Verb::Invocation(v2::InvocationVerb::Read);
     assert!(check_belongs_to_part(read, &check("agent", "view", "*")));

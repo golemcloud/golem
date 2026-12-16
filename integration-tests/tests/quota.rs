@@ -13,19 +13,17 @@
 // limitations under the License.
 
 use crate::Tracing;
-use anyhow::anyhow;
-use golem_client::api::RegistryServiceClient;
+use golem_client::model::ComponentDto;
 use golem_common::model::AgentStatus;
-use golem_common::model::quota::{
-    EnforcementAction, ResourceCapacityLimit, ResourceDefinitionCreation, ResourceLimit,
-    ResourceName, ResourceRateLimit, TimePeriod,
-};
+use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
+use golem_common::model::quota::{EnforcementAction, TimePeriod};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{AgentResult, TestDsl, TestDslExtended};
 use integration_tests::agents::lookup_keyed_agent;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use integration_tests::quota::{CallCounter, provision_capacity_resource, provision_rate_resource};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::task::JoinSet;
@@ -33,79 +31,146 @@ use tokio::task::JoinSet;
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
 
-use golem_common::model::quota::ResourceDefinition;
-use golem_common::schema::SchemaValue;
+/// How long a test waits for the HTTP calls of its agents.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a test waits for an agent to become idle or suspended after its calls.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a test waits for an agent to fail after a `Terminate` enforcement.
+const FAIL_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn provision_capacity_resource(
-    client: &impl RegistryServiceClient,
-    env_id: &uuid::Uuid,
-    name: &str,
-    capacity: u64,
-    enforcement_action: EnforcementAction,
-) -> anyhow::Result<ResourceDefinition> {
-    let def = client
-        .create_resource(
-            env_id,
-            &ResourceDefinitionCreation {
-                name: ResourceName(name.to_string()),
-                limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: capacity }),
-                enforcement_action,
-                unit: "unit".to_string(),
-                units: "units".to_string(),
-            },
-        )
-        .await?;
-    Ok(def)
+/// The reserved and committed amounts that `reserve_and_commit` returns.
+#[derive(Debug, PartialEq, FromSchema)]
+struct ReserveCommitResult {
+    reserved: u64,
+    committed: u64,
 }
 
-pub(crate) async fn provision_rate_resource(
-    client: &impl RegistryServiceClient,
-    env_id: &uuid::Uuid,
-    name: &str,
-    rate: u64,
-    max_burst: u64,
-    period: TimePeriod,
-    enforcement_action: EnforcementAction,
-) -> anyhow::Result<ResourceDefinition> {
-    let def = client
-        .create_resource(
-            env_id,
-            &ResourceDefinitionCreation {
-                name: ResourceName(name.to_string()),
-                limit: ResourceLimit::Rate(ResourceRateLimit {
-                    value: rate,
-                    period,
-                    max: max_burst,
-                }),
-                enforcement_action,
-                unit: "request".to_string(),
-                units: "requests".to_string(),
-            },
-        )
-        .await?;
-    Ok(def)
+const RESERVE_COMMIT_RESULT_FIELDS: usize = 2;
+const SPLIT_RESULT_FIELDS: usize = 2;
+
+/// Decodes a result record that must have exactly `field_count` fields, as the record's full
+/// field list is part of the result.
+fn into_report<T: FromSchema>(result: AgentResult, field_count: usize) -> anyhow::Result<T> {
+    let Some(SchemaValue::Record { fields }) = result.value() else {
+        panic!("expected a result record: {result:?}");
+    };
+    assert_eq!(
+        fields.len(),
+        field_count,
+        "the result record has exactly the expected fields: {fields:?}"
+    );
+    result.into_typed()
 }
 
-pub(crate) async fn wait_for_http_request_count(
-    received: &AtomicU64,
-    expected: u64,
-    timeout: Duration,
-) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + timeout;
+/// The amounts that `split_and_reserve` reserved from the parent and the child token.
+#[derive(Debug, PartialEq, FromSchema)]
+struct SplitResult {
+    parent_reserved: u64,
+    child_reserved: u64,
+}
 
-    loop {
-        let count = received.load(Ordering::SeqCst);
-        if count == expected {
-            return Ok(());
-        }
-        if count > expected {
-            anyhow::bail!("expected exactly {expected} HTTP requests, received {count}");
-        }
-        if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for {expected} HTTP requests; received {count}");
-        }
+/// The resource that a quota test provisions in its environment.
+enum Resource {
+    Capacity {
+        name: &'static str,
+        capacity: u64,
+        action: EnforcementAction,
+    },
+    Rate {
+        name: &'static str,
+        rate: u64,
+        max_burst: u64,
+        period: TimePeriod,
+        action: EnforcementAction,
+    },
+}
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+/// A started `QuotaApi` agent of the host API test component, in an environment that has the
+/// quota resource of the test.
+struct QuotaFixture {
+    user: TestUserContext<EnvBasedTestDependencies>,
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    agent_id: OwnedAgentId,
+}
+
+async fn quota_agent(
+    deps: &EnvBasedTestDependencies,
+    resource: Resource,
+    agent: &str,
+) -> anyhow::Result<QuotaFixture> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let client = user.registry_service_client().await;
+    match resource {
+        Resource::Capacity {
+            name,
+            capacity,
+            action,
+        } => {
+            provision_capacity_resource(&client, &env.id.0, name, capacity, action).await?;
+        }
+        Resource::Rate {
+            name,
+            rate,
+            max_burst,
+            period,
+            action,
+        } => {
+            provision_rate_resource(&client, &env.id.0, name, rate, max_burst, period, action)
+                .await?;
+        }
+    }
+    let component = user
+        .component(&env.id, "golem_it_host_api_tests_release")
+        .name("golem-it:host-api-tests")
+        .store()
+        .await?;
+    let agent = agent_key!("QuotaApi", agent);
+    let agent_id = user.start_agent(&component.id, agent.clone()).await?;
+    Ok(QuotaFixture {
+        user,
+        component,
+        agent,
+        agent_id,
+    })
+}
+
+impl QuotaFixture {
+    async fn invoke<T: FromSchema>(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        self.user
+            .invoke_and_await_agent(&self.component, &self.agent, method, params)
+            .await?
+            .into_typed::<T>()
+    }
+
+    /// Invokes `method` and decodes its result record, which must have exactly `field_count`
+    /// fields, as the record's full field list is part of the result.
+    async fn invoke_record<T: FromSchema>(
+        &self,
+        method: &str,
+        params: TypedSchemaValue,
+        field_count: usize,
+    ) -> anyhow::Result<T> {
+        let result = self
+            .user
+            .invoke_and_await_agent(&self.component, &self.agent, method, params)
+            .await?;
+        into_report(result, field_count)
+    }
+
+    /// Starts another `QuotaApi` agent of the same component.
+    async fn start_agent(&self, agent: &str) -> anyhow::Result<(ParsedAgentKey, OwnedAgentId)> {
+        let agent = agent_key!("QuotaApi", agent);
+        let id = self
+            .user
+            .start_agent(&self.component.id, agent.clone())
+            .await?;
+        Ok((agent, id))
     }
 }
 
@@ -118,44 +183,68 @@ async fn reserve_and_commit_succeeds(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_capacity_resource(
-        &client,
-        &env.id.0,
-        "tokens",
-        10_000,
-        EnforcementAction::Throttle,
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "tokens",
+            capacity: 10_000,
+            action: EnforcementAction::Throttle,
+        },
+        "reserve-and-commit-1",
     )
     .await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("QuotaApi", "reserve-and-commit-1");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let result = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let result: ReserveCommitResult = quota
+        .invoke_record(
             "reserve_and_commit",
             data_value!("tokens".to_string(), 100u64, 50u64, 50u64),
+            RESERVE_COMMIT_RESULT_FIELDS,
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
     assert_eq!(
         result,
-        SchemaValue::Record {
-            fields: vec![SchemaValue::U64(50), SchemaValue::U64(50)]
+        ReserveCommitResult {
+            reserved: 50,
+            committed: 50
         }
+    );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "tokens",
+            capacity: 100,
+            action: EnforcementAction::Reject,
+        },
+        "bounded-batch-renewal",
+    )
+    .await?;
+
+    // The shard manager grants a baseline of 50. After the executor spends 40,
+    // it must renew to reserve 35. The shard manager grants 52 on that renewal.
+    // The executor has 17 units left after commit.
+    // The final reservation of 22 also needs a renewal. Reacquisition alone
+    // cannot recover unused capacity from a prior grant.
+    let committed: Vec<u64> = quota
+        .invoke(
+            "try_reserve_and_commit_sequence",
+            data_value!("tokens".to_string(), 100u64, vec![40u64, 35, 22, 4]),
+        )
+        .await?;
+    assert_eq!(
+        committed,
+        [40, 35, 22, 0],
+        "the metered agent must commit 97 units across renewals, then refuse 4 more"
     );
     Ok(())
 }
@@ -169,52 +258,41 @@ async fn partial_commit_returns_unused_capacity(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "tokens",
+            capacity: 100,
+            action: EnforcementAction::Reject,
+        },
+        "partial-commit-1",
+    )
+    .await?;
 
-    provision_capacity_resource(&client, &env.id.0, "tokens", 100, EnforcementAction::Reject)
-        .await?;
-
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("QuotaApi", "partial-commit-1");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let result = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let result: ReserveCommitResult = quota
+        .invoke_record(
             "reserve_and_commit",
             data_value!("tokens".to_string(), 100u64, 100u64, 20u64),
+            RESERVE_COMMIT_RESULT_FIELDS,
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
     assert_eq!(
         result,
-        SchemaValue::Record {
-            fields: vec![SchemaValue::U64(100), SchemaValue::U64(20)]
+        ReserveCommitResult {
+            reserved: 100,
+            committed: 20
         }
     );
 
-    let second = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let second: bool = quota
+        .invoke(
             "try_reserve",
             data_value!("tokens".to_string(), 100u64, 80u64),
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
-    assert_eq!(second, SchemaValue::Bool(true));
+    assert!(second);
     Ok(())
 }
 
@@ -226,47 +304,34 @@ async fn drop_without_commit_is_zero_commit(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "tokens",
+            capacity: 100,
+            action: EnforcementAction::Reject,
+        },
+        "drop-no-commit-1",
+    )
+    .await?;
 
-    provision_capacity_resource(&client, &env.id.0, "tokens", 100, EnforcementAction::Reject)
-        .await?;
-
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("QuotaApi", "drop-no-commit-1");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let reserved = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let reserved: u64 = quota
+        .invoke(
             "reserve_and_drop",
             data_value!("tokens".to_string(), 100u64, 80u64),
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
-    assert_eq!(reserved, SchemaValue::U64(80));
+    assert_eq!(reserved, 80);
 
-    let second = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let second: bool = quota
+        .invoke(
             "try_reserve",
             data_value!("tokens".to_string(), 100u64, 30u64),
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
-    assert_eq!(second, SchemaValue::Bool(false));
+    assert!(!second);
 
     Ok(())
 }
@@ -280,34 +345,25 @@ async fn reject_policy_returns_failed_reservation(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "limited",
+            capacity: 0,
+            action: EnforcementAction::Reject,
+        },
+        "reject-policy-1",
+    )
+    .await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-    provision_capacity_resource(&client, &env.id.0, "limited", 0, EnforcementAction::Reject)
-        .await?;
-
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("QuotaApi", "reject-policy-1");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let result = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let result: bool = quota
+        .invoke(
             "try_reserve",
             data_value!("limited".to_string(), 1u64, 1u64),
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
-    assert_eq!(result, SchemaValue::Bool(false));
+    assert!(!result);
     Ok(())
 }
 
@@ -320,43 +376,30 @@ async fn split_tokens_are_independently_functional(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_capacity_resource(
-        &client,
-        &env.id.0,
-        "tokens",
-        10_000,
-        EnforcementAction::Throttle,
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "tokens",
+            capacity: 10_000,
+            action: EnforcementAction::Throttle,
+        },
+        "split-and-reserve-1",
     )
     .await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("QuotaApi", "split-and-reserve-1");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let result = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let result: SplitResult = quota
+        .invoke_record(
             "split_and_reserve",
             data_value!("tokens".to_string(), 100u64, 40u64, 10u64),
+            SPLIT_RESULT_FIELDS,
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
     assert_eq!(
         result,
-        SchemaValue::Record {
-            fields: vec![SchemaValue::U64(10), SchemaValue::U64(10)]
+        SplitResult {
+            parent_reserved: 10,
+            child_reserved: 10
         }
     );
     Ok(())
@@ -370,40 +413,25 @@ async fn merge_and_reserve_succeeds(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_capacity_resource(
-        &client,
-        &env.id.0,
-        "tokens",
-        10_000,
-        EnforcementAction::Throttle,
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "tokens",
+            capacity: 10_000,
+            action: EnforcementAction::Throttle,
+        },
+        "merge-and-reserve-1",
     )
     .await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("QuotaApi", "merge-and-reserve-1");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let result = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let result: u64 = quota
+        .invoke(
             "merge_and_reserve",
             data_value!("tokens".to_string(), 60u64, 40u64, 20u64),
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
-    assert_eq!(result, SchemaValue::U64(20));
+    assert_eq!(result, 20);
     Ok(())
 }
 
@@ -416,48 +444,35 @@ async fn acquire_and_drop_does_not_panic(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_capacity_resource(
-        &client,
-        &env.id.0,
-        "tokens",
-        110,
-        EnforcementAction::Throttle,
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "tokens",
+            capacity: 110,
+            action: EnforcementAction::Throttle,
+        },
+        "acquire-and-drop-1",
     )
     .await?;
 
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
+    quota
+        .user
+        .invoke_and_await_agent(
+            &quota.component,
+            &quota.agent,
+            "acquire_and_drop",
+            data_value!("tokens".to_string(), 100u64),
+        )
         .await?;
 
-    let agent_id = agent_key!("QuotaApi", "acquire-and-drop-1");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    user.invoke_and_await_agent(
-        &component,
-        &agent_id,
-        "acquire_and_drop",
-        data_value!("tokens".to_string(), 100u64),
-    )
-    .await?;
-
-    let result = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let result: bool = quota
+        .invoke(
             "try_reserve",
             data_value!("tokens".to_string(), 100u64, 10u64),
         )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
+        .await?;
 
-    assert_eq!(result, SchemaValue::Bool(true));
+    assert!(result);
     Ok(())
 }
 
@@ -471,28 +486,22 @@ async fn shared_quota_across_two_agents(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_capacity_resource(&client, &env.id.0, "shared", 10, EnforcementAction::Reject)
-        .await?;
-
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let agent_a = agent_key!("QuotaApi", "shared-quota-a");
-    let agent_b = agent_key!("QuotaApi", "shared-quota-b");
-    user.start_agent(&component.id, agent_a.clone()).await?;
-    user.start_agent(&component.id, agent_b.clone()).await?;
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "shared",
+            capacity: 10,
+            action: EnforcementAction::Reject,
+        },
+        "shared-quota-a",
+    )
+    .await?;
+    let (agent_b, _) = quota.start_agent("shared-quota-b").await?;
 
     let mut tasks = JoinSet::new();
-    for (agent_id, expected_use) in [(agent_a, 10u64), (agent_b, 20u64)] {
-        let user = user.clone();
-        let component = component.clone();
+    for (agent_id, expected_use) in [(quota.agent.clone(), 10u64), (agent_b, 20u64)] {
+        let user = quota.user.clone();
+        let component = quota.component.clone();
         tasks.spawn(async move {
             user.invoke_and_await_agent(
                 &component,
@@ -506,14 +515,7 @@ async fn shared_quota_across_two_agents(
 
     let mut total_reserved = 0u64;
     while let Some(res) = tasks.join_next().await {
-        let ret = res??
-            .into_return_value()
-            .ok_or_else(|| anyhow!("expected return value"))?;
-        if let SchemaValue::U64(n) = ret {
-            total_reserved += n;
-        } else {
-            anyhow::bail!("unexpected return type: {ret:?}");
-        }
+        total_reserved += res??.into_typed::<u64>()?;
     }
 
     assert_eq!(total_reserved, 8);
@@ -530,37 +532,30 @@ async fn terminate_enforcement_fails_agent(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_capacity_resource(&client, &env.id.0, "fatal", 0, EnforcementAction::Terminate)
-        .await?;
-
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("QuotaApi", "terminate-enforcement-1");
-    let agent_system_id = user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let _ = user
+    let quota = quota_agent(
+        deps,
+        Resource::Capacity {
+            name: "fatal",
+            capacity: 0,
+            action: EnforcementAction::Terminate,
+        },
+        "terminate-enforcement-1",
+    )
+    .await?;
+    let _ = quota
+        .user
         .invoke_and_await_agent(
-            &component,
-            &agent_id,
+            &quota.component,
+            &quota.agent,
             "reserve_and_commit",
             data_value!("fatal".to_string(), 1u64, 1u64, 1u64),
         )
         .await;
 
-    user.wait_for_status(
-        &agent_system_id,
-        AgentStatus::Failed,
-        Duration::from_secs(30),
-    )
-    .await?;
+    quota
+        .user
+        .wait_for_status(&quota.agent_id, AgentStatus::Failed, FAIL_TIMEOUT)
+        .await?;
 
     Ok(())
 }
@@ -576,75 +571,112 @@ async fn rate_limit_reject_stops_at_limit(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_rate_resource(
-        &client,
-        &env.id.0,
-        "api-calls",
-        5,
-        5,
-        TimePeriod::Minute,
-        EnforcementAction::Reject,
+    let calls = CallCounter::start().await?;
+    let quota = quota_agent(
+        deps,
+        Resource::Rate {
+            name: "api-calls",
+            rate: 5,
+            max_burst: 5,
+            period: TimePeriod::Minute,
+            action: EnforcementAction::Reject,
+        },
+        "rate-reject-1",
     )
     .await?;
 
-    let received = Arc::new(AtomicU64::new(0));
-    let received_clone = received.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-
-    let http_server = tokio::spawn(async move {
-        use axum::{Router, routing::get};
-        let route = Router::new().route(
-            "/call",
-            get(move || {
-                let cnt = received_clone.clone();
-                async move {
-                    cnt.fetch_add(1, Ordering::Relaxed);
-                    "ok"
-                }
-            }),
-        );
-        axum::serve(listener, route).await.unwrap();
-    });
-
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
+    let agent_count: u64 = quota
+        .invoke(
+            "reserve_in_loop",
+            data_value!(
+                "api-calls".to_string(),
+                10u64,
+                "localhost".to_string(),
+                calls.port(),
+                100u64
+            ),
+        )
         .await?;
 
-    let host = "localhost".to_string();
-
-    let agent_id = agent_key!("QuotaApi", "rate-reject-1");
-    user.start_agent(&component.id, agent_id.clone()).await?;
-
-    let calls_made = user
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "reserve_in_loop",
-            data_value!("api-calls".to_string(), 10u64, host.clone(), port, 100u64),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected return value"))?;
-
-    http_server.abort();
-
-    let server_count = received.load(Ordering::SeqCst);
-    let SchemaValue::U64(agent_count) = calls_made else {
-        anyhow::bail!("unexpected return: {calls_made:?}");
-    };
+    let server_count = calls.count();
+    drop(calls);
 
     assert_eq!(agent_count, 5, "agent made {agent_count} calls, expected 5");
     assert_eq!(
         server_count, agent_count,
         "server saw {server_count} requests but agent reported {agent_count}"
     );
+
+    Ok(())
+}
+
+/// The quota-token RPC scenario of one SDK's test component: the `QuotaRpcSender` agent
+/// `sender` splits half the expected use of a token off to its `QuotaRpcReceiver` agent
+/// `{sender}-receiver` with `method`, and both agents make HTTP calls in parallel. The
+/// combined call count must not exceed the burst capacity of the original token.
+async fn quota_token_rpc(
+    deps: &EnvBasedTestDependencies,
+    wasm: &str,
+    component_name: &str,
+    resource: &str,
+    sender: &str,
+    method: &str,
+    params: impl FnOnce(u16) -> TypedSchemaValue,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let client = user.registry_service_client().await;
+
+    provision_rate_resource(
+        &client,
+        &env.id.0,
+        resource,
+        4,
+        4,
+        TimePeriod::Hour,
+        EnforcementAction::Throttle,
+    )
+    .await?;
+
+    let calls = CallCounter::start().await?;
+
+    let component = user
+        .component(&env.id, wasm)
+        .name(component_name)
+        .store()
+        .await?;
+
+    let sender_key = agent_key!("QuotaRpcSender", sender);
+    let sender_sys = user.start_agent(&component.id, sender_key.clone()).await?;
+
+    user.invoke_agent(&component, &sender_key, method, params(calls.port()))
+        .await?;
+
+    calls.wait_for(4, CALL_TIMEOUT).await?;
+
+    user.wait_for_statuses(
+        &sender_sys,
+        &[AgentStatus::Idle, AgentStatus::Suspended],
+        IDLE_TIMEOUT,
+    )
+    .await?;
+
+    user.wait_for_statuses(
+        &lookup_keyed_agent(
+            &user,
+            &component,
+            &agent_key!("QuotaRpcReceiver", format!("{sender}-receiver")),
+        )
+        .await?,
+        &[AgentStatus::Idle, AgentStatus::Suspended],
+        IDLE_TIMEOUT,
+    )
+    .await?;
+
+    let total = calls.count();
+    drop(calls);
+
+    assert_eq!(total, 4);
 
     Ok(())
 }
@@ -661,93 +693,25 @@ async fn quota_token_rpc_rust(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_rate_resource(
-        &client,
-        &env.id.0,
+    quota_token_rpc(
+        deps,
+        "golem_it_agent_sdk_rust_release",
+        "golem-it:agent-sdk-rust",
         "rpc-shared-rate",
-        4,
-        4,
-        TimePeriod::Hour,
-        EnforcementAction::Throttle,
-    )
-    .await?;
-
-    let received = Arc::new(AtomicU64::new(0));
-    let received_clone = received.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-
-    let http_server = tokio::spawn(async move {
-        use axum::{Router, routing::get};
-        let route = Router::new().route(
-            "/call",
-            get(move || {
-                let cnt = received_clone.clone();
-                async move {
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    "ok"
-                }
-            }),
-        );
-        axum::serve(listener, route).await.unwrap();
-    });
-
-    let component = user
-        .component(&env.id, "golem_it_agent_sdk_rust_release")
-        .name("golem-it:agent-sdk-rust")
-        .store()
-        .await?;
-
-    let sender = agent_key!("QuotaRpcSender", "rpc-sender");
-    let sender_sys = user.start_agent(&component.id, sender.clone()).await?;
-
-    user.invoke_agent(
-        &component,
-        &sender,
+        "rpc-sender",
         "split_and_loop",
-        data_value!(
-            "rpc-shared-rate".to_string(),
-            4u64,
-            2u64,
-            "localhost".to_string(),
-            port,
-            4u64
-        ),
+        |port| {
+            data_value!(
+                "rpc-shared-rate".to_string(),
+                4u64,
+                2u64,
+                "localhost".to_string(),
+                port,
+                4u64
+            )
+        },
     )
-    .await?;
-
-    wait_for_http_request_count(received.as_ref(), 4, Duration::from_secs(60)).await?;
-
-    user.wait_for_statuses(
-        &sender_sys,
-        &[AgentStatus::Idle, AgentStatus::Suspended],
-        Duration::from_secs(60),
-    )
-    .await?;
-
-    user.wait_for_statuses(
-        &lookup_keyed_agent(
-            &user,
-            &component,
-            &agent_key!("QuotaRpcReceiver", "rpc-sender-receiver"),
-        )
-        .await?,
-        &[AgentStatus::Idle, AgentStatus::Suspended],
-        Duration::from_secs(60),
-    )
-    .await?;
-
-    http_server.abort();
-
-    let total = received.load(Ordering::SeqCst);
-
-    assert_eq!(total, 4);
-
-    Ok(())
+    .await
 }
 
 /// Same as `quota_token_rpc_rust` but using the TypeScript SDK test component.
@@ -758,163 +722,65 @@ async fn quota_token_rpc_ts(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_rate_resource(
-        &client,
-        &env.id.0,
+    quota_token_rpc(
+        deps,
+        "golem_it_agent_sdk_ts",
+        "golem-it:agent-sdk-ts",
         "rpc-shared-rate-ts",
-        4,
-        4,
-        TimePeriod::Hour,
-        EnforcementAction::Throttle,
-    )
-    .await?;
-
-    let received = Arc::new(AtomicU64::new(0));
-    let received_clone = received.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-
-    let http_server = tokio::spawn(async move {
-        use axum::{Router, routing::get};
-        let route = Router::new().route(
-            "/call",
-            get(move || {
-                let cnt = received_clone.clone();
-                async move {
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    "ok"
-                }
-            }),
-        );
-        axum::serve(listener, route).await.unwrap();
-    });
-
-    let component = user
-        .component(&env.id, "golem_it_agent_sdk_ts")
-        .name("golem-it:agent-sdk-ts")
-        .store()
-        .await?;
-
-    let sender = agent_key!("QuotaRpcSender", "rpc-sender-ts");
-
-    tracing::warn!("here0");
-    let sender_sys = user.start_agent(&component.id, sender.clone()).await?;
-
-    tracing::warn!("here1");
-    user.invoke_agent(
-        &component,
-        &sender,
+        "rpc-sender-ts",
         "splitAndLoop",
-        data_value!(
-            "rpc-shared-rate-ts".to_string(),
-            4u64,
-            2u64,
-            "localhost".to_string(),
-            port as f64,
-            4f64
-        ),
+        |port| {
+            data_value!(
+                "rpc-shared-rate-ts".to_string(),
+                4u64,
+                2u64,
+                "localhost".to_string(),
+                port as f64,
+                4f64
+            )
+        },
     )
-    .await?;
-
-    tracing::warn!("here2");
-    wait_for_http_request_count(received.as_ref(), 4, Duration::from_secs(60)).await?;
-
-    user.wait_for_statuses(
-        &sender_sys,
-        &[AgentStatus::Idle, AgentStatus::Suspended],
-        Duration::from_secs(60),
-    )
-    .await?;
-
-    user.wait_for_statuses(
-        &lookup_keyed_agent(
-            &user,
-            &component,
-            &agent_key!("QuotaRpcReceiver", "rpc-sender-ts-receiver"),
-        )
-        .await?,
-        &[AgentStatus::Idle, AgentStatus::Suspended],
-        Duration::from_secs(60),
-    )
-    .await?;
-
-    http_server.abort();
-
-    let total = received.load(Ordering::SeqCst);
-
-    assert_eq!(total, 4);
-
-    Ok(())
+    .await
 }
 
-#[test_r::test]
+#[test]
+#[timeout("8m")]
 async fn rate_limit_throttle_two_agents(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
-
-    provision_rate_resource(
-        &client,
-        &env.id.0,
-        "shared-rate",
-        4,
-        4,
-        TimePeriod::Hour,
-        EnforcementAction::Throttle,
+    let calls = CallCounter::start().await?;
+    let quota = quota_agent(
+        deps,
+        Resource::Rate {
+            name: "shared-rate",
+            rate: 4,
+            max_burst: 4,
+            period: TimePeriod::Hour,
+            action: EnforcementAction::Throttle,
+        },
+        "rate-throttle-a",
     )
     .await?;
+    let (agent_b, agent_b_sys) = quota.start_agent("rate-throttle-b").await?;
 
-    let received = Arc::new(AtomicU64::new(0));
-    let received_clone = received.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-
-    let http_server = tokio::spawn(async move {
-        use axum::{Router, routing::get};
-        let route = Router::new().route(
-            "/call",
-            get(move || {
-                let cnt = received_clone.clone();
-                async move {
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    "ok"
-                }
-            }),
-        );
-        axum::serve(listener, route).await.unwrap();
-    });
-
-    let component = user
-        .component(&env.id, "golem_it_host_api_tests_release")
-        .name("golem-it:host-api-tests")
-        .store()
-        .await?;
-
-    let host = "localhost".to_string();
-
-    let agent_a = agent_key!("QuotaApi", "rate-throttle-a");
-    let agent_b = agent_key!("QuotaApi", "rate-throttle-b");
-    let agent_a_sys = user.start_agent(&component.id, agent_a.clone()).await?;
-    let agent_b_sys = user.start_agent(&component.id, agent_b.clone()).await?;
-
+    let port = calls.port();
     let mut tasks = JoinSet::new();
-    for agent_id in [agent_a, agent_b] {
-        let user = user.clone();
-        let component = component.clone();
-        let host = host.clone();
+    for agent_id in [quota.agent.clone(), agent_b] {
+        let user = quota.user.clone();
+        let component = quota.component.clone();
         tasks.spawn(async move {
             user.invoke_agent(
                 &component,
                 &agent_id,
                 "reserve_in_loop",
-                data_value!("shared-rate".to_string(), 10u64, host, port, 4u64),
+                data_value!(
+                    "shared-rate".to_string(),
+                    10u64,
+                    "localhost".to_string(),
+                    port,
+                    4u64
+                ),
             )
             .await
         });
@@ -924,20 +790,21 @@ async fn rate_limit_throttle_two_agents(
         r??;
     }
 
-    wait_for_http_request_count(received.as_ref(), 4, Duration::from_secs(60)).await?;
+    calls.wait_for(4, CALL_TIMEOUT).await?;
 
-    for agent_system_id in [agent_a_sys, agent_b_sys] {
-        user.wait_for_statuses(
-            &agent_system_id,
-            &[AgentStatus::Idle, AgentStatus::Suspended],
-            Duration::from_secs(60),
-        )
-        .await?;
+    for agent_system_id in [&quota.agent_id, &agent_b_sys] {
+        quota
+            .user
+            .wait_for_statuses(
+                agent_system_id,
+                &[AgentStatus::Idle, AgentStatus::Suspended],
+                IDLE_TIMEOUT,
+            )
+            .await?;
     }
 
-    http_server.abort();
-
-    let total = received.load(Ordering::SeqCst);
+    let total = calls.count();
+    drop(calls);
 
     assert_eq!(total, 4);
 

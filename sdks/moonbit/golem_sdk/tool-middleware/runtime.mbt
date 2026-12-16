@@ -1,4 +1,5 @@
 ///|
+#derive(Eq, Debug)
 pub(all) enum ToolInvokeError[E] {
   InvalidToolName(String)
   InvalidCommandPath(Array[String])
@@ -12,13 +13,14 @@ pub(all) enum ToolInvokeError[E] {
   InternalError(String)
   Cancelled
   ResourceExhausted(String)
-} derive(Eq, Debug)
+}
 
 ///|
+#derive(Eq, Debug)
 pub(all) struct RawCustomToolError {
   name : String
   payload : @model.TypedSchemaValue
-} derive(Eq, Debug)
+}
 
 ///|
 pub fn[E, M] ToolInvokeError::map_tool(

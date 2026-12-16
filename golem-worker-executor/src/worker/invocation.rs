@@ -173,7 +173,10 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
         {
             self.add_and_commit_oplog_internal(
                 &instance,
-                golem_common::model::oplog::OplogEntry::cancel_pending_invocation(idempotency_key),
+                golem_common::model::oplog::OplogEntry::cancel_pending_invocation(
+                    idempotency_key,
+                    None,
+                ),
                 Some(super::WorkerCommand::WorkAvailable),
             )
             .await?;
@@ -323,23 +326,287 @@ pub(crate) async fn with_invocation_stack<F: std::future::Future>(future: F) -> 
 }
 
 /// Admits a pending invocation before executing it. `None` means admission declined to start.
-pub async fn invoke_live_observed_and_traced<Ctx: WorkerCtx>(
+pub async fn invoke_primary_live<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
-    store: &mut impl AsContextMut<Data = Ctx>,
-    instance: &wasmtime::component::Instance,
+    runtime: &mut crate::worker::instance::PrimaryRuntime<Ctx>,
     invocation: crate::worker::HydratedInvocation,
     stream_session: Option<&InvocationId>,
     recorder: Option<&mut dyn ReturnRecorder<Ctx>>,
 ) -> Result<Option<InvokeResult>, WorkerExecutorError> {
-    let mut store = store.as_context_mut();
-    match start_live_invocation(lowered, &mut store, invocation).await? {
-        Some(lowered) => {
-            invoke_observed_and_traced(lowered, &mut store, instance, stream_session, recorder)
-                .await
-                .map(Some)
+    let Some(lowered) =
+        start_live_invocation(lowered, &mut *runtime.exclusive()?, invocation).await?
+    else {
+        return Ok(None);
+    };
+    invoke_primary_observed(lowered, runtime, stream_session, recorder)
+        .await
+        .map(Some)
+}
+
+struct HostInvocationTeardown(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl Drop for HostInvocationTeardown {
+    fn drop(&mut self) {
+        if let Some(teardown) = &self.0 {
+            teardown.store(true, std::sync::atomic::Ordering::Release);
         }
-        None => Ok(None),
     }
+}
+
+pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
+    lowered: LoweredInvocation,
+    runtime: &mut crate::worker::instance::PrimaryRuntime<Ctx>,
+    stream_session: Option<&InvocationId>,
+    recorder: Option<&mut dyn ReturnRecorder<Ctx>>,
+) -> Result<InvokeResult, WorkerExecutorError> {
+    use crate::worker::instance::PrimaryRuntime;
+    if let PrimaryRuntime::Wasm { instance, store } = runtime {
+        return invoke_observed_and_traced(lowered, store, instance, stream_session, recorder)
+            .await;
+    }
+    let LoweredInvocation {
+        display_name, call, ..
+    } = lowered;
+    let LoweredCall::ExternalTool {
+        activation,
+        tool_name,
+        command_path,
+        input,
+        stdin,
+        stdout,
+        stderr,
+        caller,
+        env_overlay,
+    } = call
+    else {
+        return Err(WorkerExecutorError::runtime(
+            "native primary only executes external tools",
+        ));
+    };
+    let was_live = runtime.exclusive_ref()?.is_live();
+    let body = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .enter_primary_invocation_body()
+        .await?;
+    runtime.exclusive()?.set_running();
+    runtime
+        .exclusive_ref()?
+        .get_public_state()
+        .worker()
+        .publish_interrupt_queued_before_running()
+        .await;
+    runtime.exclusive()?.reset_invocation_call_counts();
+    if let Some(key) = runtime.exclusive_ref()?.get_current_idempotency_key().await {
+        runtime
+            .exclusive_ref()?
+            .get_public_state()
+            .event_service()
+            .emit_invocation_start(&display_name, &key, was_live);
+    }
+    runtime
+        .exclusive()?
+        .durable_ctx_mut()
+        .set_invocation_caller(Some(caller.clone()));
+    runtime
+        .exclusive()?
+        .durable_ctx_mut()
+        .set_invocation_id(true)?;
+    let deadline = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .arm_invocation_deadline();
+    let _usage = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .begin_guest_resource_usage();
+    runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .activate_live_resource_usage();
+    let execution = runtime
+        .exclusive_ref()?
+        .get_public_state()
+        .worker()
+        .owner_execution();
+    let interrupt = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .create_interrupt_signal();
+    let suspension = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .runtime_suspension
+        .clone();
+    let policy = runtime.exclusive_ref()?.durable_ctx().suspension_policy();
+    let teardown_signal = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .stream_runtime_teardown_signal();
+    let PrimaryRuntime::Host(host) = runtime else {
+        return Err(WorkerExecutorError::runtime(
+            "an external tool invocation needs a host primary",
+        ));
+    };
+    let (context, tasks, monitor) = host.share(async move {
+        if let Some(body) = body {
+            let parent = body.invocation().clone();
+            body.complete();
+            crate::durable_host::tool::settle_tool_children_owned(&execution, parent).await?;
+            execution
+                .tool_operations()
+                .join_owner_failure_cleanup()
+                .await?;
+        }
+        Ok(())
+    })?;
+    let mut invoke_and_finish = Box::pin(async {
+        let result = crate::durable_host::tool::invoke_external_tool_host(
+            &context,
+            &tasks,
+            std::sync::Arc::new(*activation),
+            tool_name,
+            command_path,
+            *input,
+            stdin,
+            stdout,
+            stderr,
+            caller,
+            env_overlay,
+        )
+        .await;
+        drop(context);
+        host.finish().await?;
+        Ok::<_, WorkerExecutorError>(result)
+    });
+    // This guard must drop before the invocation future, including when suspension cancels
+    // the surrounding future. Resident input destruction must not author guest cancellation.
+    let mut teardown = HostInvocationTeardown(Some(teardown_signal));
+    let invoke = async {
+        tokio::select! {
+            biased;
+            error = monitor.wait_for_failure() => Err(error),
+            kind = interrupt => Err(WorkerExecutorError::Interrupted { kind }),
+            result = &mut invoke_and_finish => {
+                teardown.0 = None;
+                result
+            },
+        }
+        .map_err(wasmtime::Error::new)
+    };
+    let result = match suspension {
+        Some(suspension) => suspension.drive(invoke, None, policy, false).await,
+        None => invoke.await,
+    };
+    drop(teardown);
+    drop(invoke_and_finish);
+    let retry_from = runtime.with_data(|ctx| ctx.durable_ctx().primary_retry_point());
+    let mode = runtime.with_data(|ctx| ctx.agent_mode());
+    let mut result = match result {
+        Ok(Ok(result)) => Ok(InvokeResult::Succeeded {
+            consumed_fuel: 0,
+            result: Box::new(AgentInvocationResult::ExternalTool { result }),
+        }),
+        Ok(Err(error)) => {
+            let error = wasmtime::Error::from_anyhow(error);
+            let unreadable = unreadable_oplog_in(&error);
+            let recovery = error.chain().find_map(|cause| {
+                let error = cause.downcast_ref::<WorkerExecutorError>()?;
+                matches!(error, WorkerExecutorError::RecoveryRequired { .. }).then(|| error.clone())
+            });
+            let error = error.into();
+            if let Some(divergence) =
+                replay_divergence_from_trap(&error, runtime.with_data(|ctx| ctx.is_live()))
+            {
+                Err(divergence)
+            } else if let Some((agent_id, unreadable)) = unreadable
+                && (runtime.with_data(|ctx| *ctx.agent_id()) == agent_id
+                    || !matches!(unreadable, WorkerExecutorError::OplogFailed { .. }))
+            {
+                Err(unreadable)
+            } else if let Some(recovery) = recovery {
+                Err(recovery)
+            } else {
+                Ok(InvokeResult::from_error::<Ctx>(0, &error, retry_from, mode))
+            }
+        }
+        Err(error) => match error.downcast_ref::<WorkerExecutorError>() {
+            Some(error) if !matches!(error, WorkerExecutorError::Interrupted { .. }) => {
+                Err(error.clone())
+            }
+            _ => Ok(InvokeResult::from_error::<Ctx>(
+                0,
+                &error.into(),
+                retry_from,
+                mode,
+            )),
+        },
+    };
+    if let Some(owner_failure) =
+        runtime.with_data(|ctx| ctx.durable_ctx().selected_tool_owner_failure())
+        && (!matches!(result, Err(WorkerExecutorError::OplogFailed { .. }))
+            || matches!(
+                owner_failure,
+                OwnerFailureWinner::Lifecycle(InterruptKind::ShardLost)
+                    | OwnerFailureWinner::Trap(TrapType::Interrupt(InterruptKind::ShardLost))
+                    | OwnerFailureWinner::Infrastructure(
+                        WorkerExecutorError::OplogFenced { .. }
+                            | WorkerExecutorError::Interrupted {
+                                kind: InterruptKind::ShardLost
+                            }
+                    )
+            ))
+    {
+        // A failed Host journal can abandon its attachments while the body is still running.
+        // That secondary trap must not replace the terminal oplog failure before disposal.
+        apply_selected_owner_failure(&mut result, owner_failure);
+    }
+    if deadline.exceeded()
+        && !runtime.with_data(|ctx| ctx.durable_ctx().is_interrupting())
+        && matches!(
+            result,
+            Ok(InvokeResult::Interrupted {
+                interrupt_kind: InterruptKind::Interrupt(_),
+                ..
+            })
+        )
+    {
+        result = Ok(timed_out_failure(retry_from, 0, deadline.duration()));
+    }
+    if !runtime.is_exclusive() {
+        use crate::durable_host::DeferredPrimaryCause;
+        let cause = match &result {
+            Err(error) => DeferredPrimaryCause::Infrastructure(error.clone()),
+            Ok(result) => result
+                .as_trap_type::<Ctx>()
+                .map(DeferredPrimaryCause::Trap)
+                .unwrap_or_else(|| {
+                    DeferredPrimaryCause::Infrastructure(WorkerExecutorError::runtime(
+                        "native primary returned without reclaiming its invocation context",
+                    ))
+                }),
+        };
+        let failure = runtime.with_data(|ctx| {
+            ctx.durable_ctx_mut().defer_primary_failure(
+                display_name.clone(),
+                cause,
+                stream_session.is_some(),
+            )
+        });
+        runtime.retain_deferred_failure(failure)?;
+        return result;
+    }
+    runtime
+        .exclusive()?
+        .durable_ctx_mut()
+        .set_invocation_caller(None);
+    runtime
+        .exclusive()?
+        .durable_ctx_mut()
+        .set_invocation_id(false)?;
+    runtime.exclusive()?.on_agent_invocation_finished().await;
+    record_invocation_outcome(was_live, &result);
+    result
 }
 
 /// How the start of a live invocation of an agent that is not serial ended
@@ -349,16 +616,17 @@ pub enum OverlappingStart {
     Declined,
     /// The export of the invocation runs as a task of the Store, in the busy period of the agent.
     InFlight(InFlightInvocation),
-    /// The invocation ended before its export started, or is neither the constructor nor an
-    /// agent method and ran to its end alone.
+    /// The invocation ended before its export started, or is neither the constructor, an agent
+    /// method nor an external-tool invocation and ran to its end alone.
     Ended(Result<InvokeResult, WorkerExecutorError>),
 }
 
 /// Admits a pending invocation of an agent that is not serial, and starts it in the busy period
 /// of the agent: the constructor and an agent method, with or without streams, leave their
-/// export running as a task of the Store, and the invocation loop drives them to their end with
-/// the other invocations of the busy period ([`run_busy_period`]). Any other invocation runs to
-/// its end alone; the loop starts it only when no other invocation is in flight.
+/// export running as a task of the Store, and an external-tool invocation leaves the task that
+/// runs its tool's body there; the invocation loop drives them to their end with the other
+/// invocations of the busy period ([`run_busy_period`]). Any other invocation runs to its end
+/// alone; the loop starts it only when no other invocation is in flight.
 pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
     store: &mut impl AsContextMut<Data = Ctx>,
@@ -368,7 +636,7 @@ pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
     recorder: &mut dyn ReturnRecorder<Ctx>,
 ) -> Result<OverlappingStart, WorkerExecutorError> {
     let mut store = store.as_context_mut();
-    let Some(lowered) = start_live_invocation(lowered, &mut store, invocation).await? else {
+    let Some(lowered) = start_live_invocation(lowered, store.data_mut(), invocation).await? else {
         return Ok(OverlappingStart::Declined);
     };
     if !lowered.runs_in_busy_period(stream_session) {
@@ -406,11 +674,11 @@ pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
 /// `None` when admission declined to start it.
 async fn start_live_invocation<Ctx: WorkerCtx>(
     mut lowered: LoweredInvocation,
-    store: &mut StoreContextMut<'_, Ctx>,
+    ctx: &mut Ctx,
     invocation: crate::worker::HydratedInvocation,
 ) -> Result<Option<LoweredInvocation>, WorkerExecutorError> {
-    let was_live_before = store.data().is_live();
-    let worker = store.data().get_public_state().worker();
+    let was_live_before = ctx.is_live();
+    let worker = ctx.get_public_state().worker();
     let original = invocation.invocation.clone();
     let needs_binding_restore = if matches!(original, AgentInvocation::AgentMethod { .. }) {
         worker
@@ -420,14 +688,10 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
     } else {
         false
     };
-    let started = async {
-        store
-            .data_mut()
-            .on_agent_invocation_started(invocation, lowered.input())
-            .await
-    }
-    .instrument(span!(Level::INFO, "on_agent_invocation_started"))
-    .await;
+    let started = ctx
+        .on_agent_invocation_started(invocation, lowered.input())
+        .instrument(span!(Level::INFO, "on_agent_invocation_started"))
+        .await;
     match started {
         Ok(true) => {
             if needs_binding_restore
@@ -441,7 +705,7 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
                 let execution_input = worker.rehydrate_durable_streaming_input(&original).await?;
                 lowered = lower_invocation(
                     original,
-                    &store.data().component_metadata().metadata,
+                    &ctx.component_metadata().metadata,
                     &worker.owner_context,
                     execution_input,
                 )
@@ -454,11 +718,11 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
             Ok(Some(lowered))
         }
         Ok(false) => {
-            store.data_mut().on_agent_invocation_finished().await;
+            ctx.on_agent_invocation_finished().await;
             Ok(None)
         }
         Err(error) => {
-            store.data_mut().on_agent_invocation_finished().await;
+            ctx.on_agent_invocation_finished().await;
             record_invocation(was_live_before, "failed");
             Err(error)
         }
@@ -478,8 +742,8 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
 /// - `recorder`: records the result of an agent method that uses no streams, or of the
 ///   constructor, at the export's return, before the background work of the invocation drains
 ///
-/// Pending live invocations must first pass admission through
-/// [`invoke_live_observed_and_traced`]. Replay and snapshot calls need no pending admission.
+/// Pending live invocations must first pass [`start_live_invocation`]. Replay and snapshot
+/// calls need no pending admission.
 pub async fn invoke_observed_and_traced<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
     store: &mut impl AsContextMut<Data = Ctx>,
@@ -695,15 +959,22 @@ impl InvocationCall {
         call_outcome: std::thread::Result<Result<InvokeResult, WorkerExecutorError>>,
     ) -> Result<InvokeResult, WorkerExecutorError> {
         let durable_ctx = store.data_mut().durable_ctx_mut();
-        durable_ctx.focus_invocation(self.key);
-        durable_ctx.set_invocation_caller(None);
-        let cleared_identity = durable_ctx.set_invocation_id(false);
+        // When the call's invocation settled earlier and a newer invocation began, the loop's
+        // entry is the newer invocation's: the end of this call leaves that entry untouched.
+        let owns_loop_entry = durable_ctx.focus_invocation(self.key);
+        // A call that settled earlier clears only its own caller, never a newer invocation's.
+        durable_ctx.clear_invocation_caller(self.key);
+        let cleared_identity = if owns_loop_entry {
+            durable_ctx.set_invocation_id(false)
+        } else {
+            Ok(())
+        };
         durable_ctx.set_invocation_in_flight(self.key, false);
 
-        if self.read_only {
+        if self.read_only && owns_loop_entry {
             store.data_mut().exit_read_only_mode();
         }
-        if self.operator_authorized {
+        if self.operator_authorized && owns_loop_entry {
             store
                 .data_mut()
                 .durable_ctx_mut()
@@ -860,7 +1131,15 @@ impl InvocationCall {
             }
         }
 
-        store.data_mut().on_agent_invocation_finished().await;
+        // The authority cleanup also acts on the loop's entry, so it focuses the call's invocation
+        // again after the drains above, and skips a newer invocation's entry.
+        if store
+            .data_mut()
+            .durable_ctx_mut()
+            .focus_invocation(self.key)
+        {
+            store.data_mut().on_agent_invocation_finished().await;
+        }
 
         apply_invocation_deadline(store, self.deadline, call_result).await
     }
@@ -905,8 +1184,9 @@ struct InFlightState {
     /// agent waits until the agent is idle before its call ends: the serial gate.
     overlap: InvocationOverlap,
     /// Whether the invocation is a method whose declared result holds a stream, in the durable
-    /// streaming session of its own invocation. Such a method records its result after its own
-    /// work ended, not at the export's return, and writes no `AgentInvocationSettled`.
+    /// streaming session of its own invocation, or an external-tool invocation. Such an
+    /// invocation records its result after its own work ended, not at the export's return, and
+    /// writes no `AgentInvocationSettled`.
     uses_streams: bool,
     phase: InFlightPhase,
 }
@@ -974,6 +1254,9 @@ enum AfterOwnWork {
     },
     /// A method whose declared result holds a stream settles its schema producers and ends with the result.
     SettleProducers(InvokeResult),
+    /// An external-tool invocation whose tool returned `result` ends its tool parent, so that its
+    /// tool children settle before its terminal, as on the settled path, and ends with the result.
+    EndToolParent(InvokeResult),
 }
 
 /// The result of materializing the result of a method whose declared result holds a stream, or the interrupt that
@@ -1027,7 +1310,10 @@ impl InFlightInvocation {
     ) -> Started {
         // A method whose declared result holds no stream records its result at the return like
         // any other; its streaming session only completes at the end of its drain.
-        let uses_streams = uses_streams && !lowered.records_result_at_return();
+        // An external-tool invocation records its terminal after its own work too, whether or not
+        // its call has byte streams.
+        let uses_streams = (uses_streams && !lowered.records_result_at_return())
+            || matches!(lowered.call, LoweredCall::ExternalTool { .. });
         let LoweredInvocation {
             display_name,
             read_only_method,
@@ -1174,6 +1460,23 @@ impl InFlightInvocation {
         let awaited_idle = matches!(phase, InFlightPhase::AwaitingIdle { .. });
         let next = std::panic::AssertUnwindSafe(async {
             match phase {
+                InFlightPhase::Running(export)
+                    if matches!(export.kind, ExportKind::ExternalTool) =>
+                {
+                    let returned = waited.map(|waited| match waited {
+                        Waited::Returned(returned) => returned,
+                        _ => unreachable!("a running export waits for its return"),
+                    });
+                    match export.finish(store, key, &display_name, returned).await {
+                        Ok(result @ InvokeResult::Succeeded { .. }) => {
+                            Next::Phase(InFlightPhase::Draining {
+                                own: store.data().durable_ctx().tail_work_tracker(),
+                                then: AfterOwnWork::EndToolParent(result),
+                            })
+                        }
+                        other => Next::End(other),
+                    }
+                }
                 InFlightPhase::Running(export) if uses_streams => {
                     let returned = waited.map(|waited| match waited {
                         Waited::Returned(returned) => returned,
@@ -1331,16 +1634,24 @@ impl InFlightInvocation {
                         (AfterOwnWork::SettleProducers(result), Ok(())) => {
                             settle_after_own_work(store, result)
                         }
-                        (AfterOwnWork::SettleProducers(result), Err(failure)) => {
-                            Next::End(match failure {
-                                GuestCallSettlementError::Infrastructure(error) => Err(error),
-                                GuestCallSettlementError::Trap(error)
-                                | GuestCallSettlementError::Interrupted(error) => {
-                                    invoke_result_from_trap(store, result.consumed_fuel(), error)
-                                        .await
-                                }
-                            })
+                        (AfterOwnWork::EndToolParent(result), Ok(())) => {
+                            let mut ended = Ok(result);
+                            if let Some(body) = primary_body.take() {
+                                end_tool_parent(store, body, &mut ended).await;
+                            }
+                            terminal_after_own_work(store, ended)
                         }
+                        (
+                            AfterOwnWork::SettleProducers(result)
+                            | AfterOwnWork::EndToolParent(result),
+                            Err(failure),
+                        ) => Next::End(match failure {
+                            GuestCallSettlementError::Infrastructure(error) => Err(error),
+                            GuestCallSettlementError::Trap(error)
+                            | GuestCallSettlementError::Interrupted(error) => {
+                                invoke_result_from_trap(store, result.consumed_fuel(), error).await
+                            }
+                        }),
                     }
                 }
                 InFlightPhase::Walking {
@@ -1660,8 +1971,9 @@ fn settle_after_own_work<Ctx: WorkerCtx>(
     }
 }
 
-/// Ends a method whose declared result holds a stream with `result` after its own work ended; in replay, a result
-/// to record waits for its recorded terminal first.
+/// Ends a method whose declared result holds a stream, or an external-tool invocation, with
+/// `result` after its own work ended; in replay, a result to record waits for its recorded
+/// terminal first.
 fn terminal_after_own_work<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     result: Result<InvokeResult, WorkerExecutorError>,
@@ -2188,18 +2500,21 @@ async fn apply_invocation_deadline<Ctx: WorkerCtx>(
         Ok(InvokeResult::Interrupted {
             consumed_fuel,
             interrupt_kind: InterruptKind::Interrupt(_),
-        }) => Ok(timed_out_failure(store, consumed_fuel, deadline.duration()).await),
+        }) => Ok(timed_out_failure(
+            store.data().get_current_retry_point().await,
+            consumed_fuel,
+            deadline.duration(),
+        )),
         other => other,
     }
 }
 
 /// The failure of an invocation whose `limits.max_invocation_duration` deadline fired.
-async fn timed_out_failure<Ctx: WorkerCtx>(
-    store: &mut StoreContextMut<'_, Ctx>,
+fn timed_out_failure(
+    retry_from: OplogIndex,
     consumed_fuel: u64,
     duration: Option<std::time::Duration>,
 ) -> InvokeResult {
-    let retry_from = store.data().get_current_retry_point().await;
     InvokeResult::Failed {
         consumed_fuel,
         timed_out: true,
@@ -2439,8 +2754,11 @@ fn classify_guest_call_settlement<R>(
             })
         } else if let Some(error) = error.chain().find_map(|cause| {
             let error = cause.downcast_ref::<WorkerExecutorError>()?;
-            (matches!(error, WorkerExecutorError::RecoveryRequired { .. })
-                || crate::durable_host::is_tool_attachment_live_admission_rejection(error))
+            (matches!(
+                error,
+                WorkerExecutorError::RecoveryRequired { .. }
+                    | WorkerExecutorError::NeverLiveEffectRefused { .. }
+            ) || crate::durable_host::is_tool_attachment_live_admission_rejection(error))
             .then(|| error.clone())
         }) {
             GuestCallSettlementError::Infrastructure(error)
@@ -2943,9 +3261,11 @@ async fn run_event_loop_until<Ctx: WorkerCtx, R>(
     )
 }
 
-/// Spawns the export of `call`, the constructor or an agent method that uses no streams, as a
-/// task of the Store, and returns the channel its result arrives on with the resource usage
-/// guard of the call. The export does not run until the Store's event loop runs.
+/// Spawns the export of `call`, the constructor or an agent method, as a task of the Store, and
+/// returns the channel its result arrives on with the resource usage guard of the call. The
+/// export does not run until the Store's event loop runs. For an external-tool invocation the
+/// task runs the tool's body instead, under the scope of `invocation_key`: it is host code, so it
+/// starts no task group, and its result arrives when the body returned.
 ///
 /// The task arms the export call with `invocation_key` and marks the invocation's export return,
 /// so the guest work it starts is attributed to the invocation. It certifies its own runtime
@@ -2966,12 +3286,63 @@ async fn spawn_export<Ctx: WorkerCtx>(
     ),
     WorkerExecutorError,
 > {
-    let guest = load_agent_guest(store, instance)?;
-    let usage = prepare_metered_guest_call(store, display_name, false).await?;
     let attribution = store.data().durable_ctx().attribution.clone();
     let runtime = store.data().durable_ctx().runtime_suspension.clone();
-    let returned = attribution.export_returned(invocation_key);
     let spawn_failed = |error: wasmtime::Error| WorkerExecutorError::runtime(format!("{error:#}"));
+    if let PreparedCall::ExternalTool {
+        activation,
+        tool_name,
+        command_path,
+        input,
+        stdin,
+        stdout,
+        stderr,
+        caller,
+        env_overlay,
+    } = call
+    {
+        // The tool's body runs in its own entity Store; the task that drives it is host code,
+        // which starts no task group, so it runs under the invocation's scope instead of an armed
+        // export call, and its return is the end of the tool's body.
+        let usage = store.data().durable_ctx().begin_guest_resource_usage();
+        store.data().durable_ctx().activate_live_resource_usage();
+        prepare_guest_call(store, display_name).await;
+        let tool = crate::durable_host::tool::ExternalToolCall {
+            activation,
+            tool_name,
+            command_path,
+            input: *input,
+            stdin,
+            stdout,
+            stderr,
+            caller,
+            env_overlay,
+        };
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        store
+            .as_context_mut()
+            .spawn(async move |accessor: &Accessor<Ctx>| {
+                if let (Some(runtime), Some(activity)) = (&runtime, accessor.runtime_activity()) {
+                    runtime.certify_root(activity);
+                }
+                let output = attribution
+                    .scoped(Some(invocation_key), tool.run_in_task(accessor))
+                    .await;
+                let _ = sender.send(output.map(ExportOutput::ExternalTool));
+                Ok(())
+            })
+            .map_err(spawn_failed)?;
+        return Ok((
+            InFlightExport {
+                returned: receiver,
+                kind: ExportKind::ExternalTool,
+            },
+            Some(usage),
+        ));
+    }
+    let guest = load_agent_guest(store, instance)?;
+    let usage = prepare_metered_guest_call(store, display_name, false).await?;
+    let returned = attribution.export_returned(invocation_key);
     let export = match call {
         PreparedCall::Initialize {
             agent_type, input, ..
@@ -3028,7 +3399,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
         }
         _ => {
             return Err(WorkerExecutorError::runtime(
-                "only the constructor and agent methods run as tasks of the Store",
+                "only the constructor, agent methods and external-tool invocations run as tasks of the Store",
             ));
         }
     };
@@ -3047,12 +3418,15 @@ enum ExportKind {
     Invoke {
         expected_output: Box<ExpectedInvokeOutput>,
     },
+    /// The body of a tool that an external-tool invocation calls.
+    ExternalTool,
 }
 
 /// What the export task of an invocation in flight sends when the export returns.
 enum ExportOutput {
     Initialize(Result<(), golem_agent::common::AgentError>),
     Invoke(Result<Option<core_wire::SchemaValueTree>, golem_agent::common::AgentError>),
+    ExternalTool(crate::durable_host::tool::ToolInvokeResponse),
 }
 
 type ExportReturn = futures::channel::oneshot::Receiver<wasmtime::Result<ExportOutput>>;
@@ -3134,9 +3508,13 @@ impl InFlightExport {
                     })
                 })
             }
-            (ExportOutput::Invoke(Ok(_)), ExportKind::Initialize) => {
-                unreachable!("the constructor's task sends the constructor's result")
+            (ExportOutput::Invoke(Ok(_)), ExportKind::Initialize | ExportKind::ExternalTool) => {
+                unreachable!("only an agent method's task sends a method's result")
             }
+            (ExportOutput::ExternalTool(result), _) => Ok(InvokeResult::Succeeded {
+                consumed_fuel,
+                result: Box::new(AgentInvocationResult::ExternalTool { result }),
+            }),
             (ExportOutput::Invoke(Err(wire_err)), _) => invoke_result_from_agent_error(
                 store,
                 golem_common::model::agent::AgentInvocationKind::AgentMethod,
@@ -3186,7 +3564,11 @@ async fn record_at_return<Ctx: WorkerCtx>(
     if let Some(armed) = deadline.take() {
         let duration = armed.duration();
         if !armed.disarm() {
-            let failure = timed_out_failure(store, result.consumed_fuel(), duration).await;
+            let failure = timed_out_failure(
+                store.data().get_current_retry_point().await,
+                result.consumed_fuel(),
+                duration,
+            );
             return Err(unrecorded_at_return(store, Ok(failure)));
         }
     }
@@ -3521,7 +3903,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 Ok(Ok(snapshot)) => Ok(InvokeResult::Succeeded {
                     consumed_fuel,
                     result: Box::new(AgentInvocationResult::SaveSnapshot {
-                        snapshot: snapshot.into(),
+                        snapshot: snapshot.map(Into::into),
                     }),
                 }),
                 Ok(Err(err))
@@ -3569,6 +3951,10 @@ async fn dispatch_call<Ctx: WorkerCtx>(
         } => {
             let guest = load_oplog_processor_guest(store, instance)?;
             let _usage = prepare_metered_guest_call(store, display_name, false).await?;
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .set_loop_processor_config(config);
             let result = run_guest_call_settled(store, async |accessor| {
                 attribution
                     .armed(
@@ -3576,7 +3962,6 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                         guest.call_process(
                             accessor,
                             account_info,
-                            config,
                             agent_id,
                             metadata,
                             first_entry_index,
@@ -3612,6 +3997,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         } => {
             let _usage = store.data().durable_ctx().begin_guest_resource_usage();
             store.data().durable_ctx().activate_live_resource_usage();
@@ -3626,6 +4012,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 stdout,
                 stderr,
                 caller,
+                env_overlay,
             )
             .await;
             let consumed_fuel =
@@ -3750,14 +4137,16 @@ fn replay_divergence_from_trap(
     error: &anyhow::Error,
     is_live: bool,
 ) -> Option<WorkerExecutorError> {
-    (!is_live)
-        .then(|| {
-            error
-                .chain()
-                .find_map(|error| error.downcast_ref::<WorkerExecutorError>())
+    error
+        .chain()
+        .filter_map(|error| error.downcast_ref::<WorkerExecutorError>())
+        .find(|error| match error {
+            WorkerExecutorError::UnexpectedOplogEntry { .. } => !is_live,
+            // A refused peer effect of a never-live agent keeps its type in every phase,
+            // including a snapshot load, which counts as live.
+            WorkerExecutorError::NeverLiveEffectRefused { .. } => true,
+            _ => false,
         })
-        .flatten()
-        .filter(|error| matches!(error, WorkerExecutorError::UnexpectedOplogEntry { .. }))
         .cloned()
 }
 
@@ -4166,10 +4555,12 @@ pub struct LoweredInvocation {
     /// (e.g., the agent method name "do-something")
     pub display_name: String,
     /// `Some(method_name)` when the invocation targets an `AgentMethod` whose
-    /// `read_only` metadata is set, or `Some("load-snapshot")` for the specially
-    /// restricted snapshot-loading lifecycle call. The worker-executor uses this
-    /// to enable read-only invocation strictness for the duration of the call,
-    /// trapping outgoing HTTP / RPC host calls with `AgentError::ReadOnlyViolation`.
+    /// `read_only` metadata is set, or `Some("save-snapshot")` / `Some("load-snapshot")`
+    /// for the snapshot lifecycle calls, which for now run read-only too. This is an interim
+    /// restriction of the snapshot hooks, not their permanent contract. The
+    /// worker-executor uses this to enable read-only invocation strictness for the
+    /// duration of the call, trapping write host calls (outgoing HTTP, RPC and every
+    /// other `WriteLocal` / `WriteRemote` call) with `AgentError::ReadOnlyViolation`.
     pub read_only_method: Option<String>,
     /// The typed export call to perform.
     call: LoweredCall,
@@ -4178,10 +4569,11 @@ pub struct LoweredInvocation {
 impl LoweredInvocation {
     /// Whether the invocation of an agent that is not serial runs in the busy period of the
     /// agent, as an export that is a task of the Store: an invocation that records its result at
-    /// the export's return, or an agent method in the durable streaming session
-    /// `stream_session`. Any other invocation runs alone.
+    /// the export's return, an agent method in the durable streaming session `stream_session`,
+    /// or an external-tool invocation. Any other invocation runs alone.
     pub fn runs_in_busy_period(&self, stream_session: Option<&InvocationId>) -> bool {
         self.records_result_at_return()
+            || matches!(&self.call, LoweredCall::ExternalTool { .. })
             || (stream_session.is_some() && matches!(&self.call, LoweredCall::Invoke { .. }))
     }
 
@@ -4240,7 +4632,7 @@ enum LoweredCall {
     },
     ProcessOplogEntries {
         account_info: oplog_processor_exports::AccountInfo,
-        config: Vec<(String, String)>,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
         agent_id: core_wire::AgentId,
         metadata: golem_api_1_x::host::AgentMetadata,
         first_entry_index: u64,
@@ -4256,6 +4648,7 @@ enum LoweredCall {
         stdout: bool,
         stderr: bool,
         caller: golem_common::model::caller::Caller,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     },
 }
 
@@ -4286,7 +4679,7 @@ enum PreparedCall {
     },
     ProcessOplogEntries {
         account_info: oplog_processor_exports::AccountInfo,
-        config: Vec<(String, String)>,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
         agent_id: core_wire::AgentId,
         metadata: golem_api_1_x::host::AgentMetadata,
         first_entry_index: u64,
@@ -4302,6 +4695,7 @@ enum PreparedCall {
         stdout: bool,
         stderr: bool,
         caller: golem_common::model::caller::Caller,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     },
 }
 
@@ -4424,6 +4818,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         } => PreparedCall::ExternalTool {
             activation: std::sync::Arc::from(activation),
             tool_name,
@@ -4433,6 +4828,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         },
     })
 }
@@ -4583,6 +4979,7 @@ pub fn lower_invocation(
             stderr,
             activation,
             caller,
+            env_overlay,
             ..
         } => Ok(LoweredInvocation {
             display_name: format!("{tool_name}:{}", command_path.join("/")),
@@ -4596,6 +4993,7 @@ pub fn lower_invocation(
                 stdout,
                 stderr,
                 caller,
+                env_overlay,
             },
         }),
         AgentInvocation::ManualUpdate { .. } => Err(WorkerExecutorError::invalid_request(
@@ -4603,7 +5001,7 @@ pub fn lower_invocation(
         )),
         AgentInvocation::SaveSnapshot { caller, .. } => Ok(LoweredInvocation {
             display_name: "save-snapshot".to_string(),
-            read_only_method: None,
+            read_only_method: Some("save-snapshot".to_string()),
             call: LoweredCall::SaveSnapshot { caller },
         }),
         AgentInvocation::LoadSnapshot {
@@ -5184,6 +5582,20 @@ mod tests {
     }
 
     #[test]
+    fn never_live_refusal_trap_keeps_its_type_in_every_phase() {
+        let refusal = WorkerExecutorError::NeverLiveEffectRefused {
+            boundary: "golem::keyvalue::eventual::get".to_string(),
+        };
+        let error = anyhow::Error::new(refusal.clone()).context("guest call failed");
+
+        assert_eq!(
+            replay_divergence_from_trap(&error, false),
+            Some(refusal.clone())
+        );
+        assert_eq!(replay_divergence_from_trap(&error, true), Some(refusal));
+    }
+
+    #[test]
     fn invocation_poll_reuses_production_thread_stack() {
         let runtime = crate::bootstrap::create_runtime().unwrap();
         runtime.block_on(async {
@@ -5338,6 +5750,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: Vec::new(),
+            a2a: None,
         };
         ComponentMetadata::from_parts(
             KnownExports::default(),
@@ -5762,7 +6175,7 @@ mod tests {
     }
 
     #[test]
-    fn save_snapshot_does_not_use_read_only_strictness() {
+    fn save_snapshot_uses_read_only_strictness() {
         let lowered = lower_invocation(
             AgentInvocation::SaveSnapshot {
                 idempotency_key: InvocationId(Uuid::from_u128(3)),
@@ -5775,7 +6188,7 @@ mod tests {
         .expect("snapshot save should lower");
 
         assert_eq!(lowered.display_name, "save-snapshot");
-        assert!(lowered.read_only_method.is_none());
+        assert_eq!(lowered.read_only_method.as_deref(), Some("save-snapshot"));
     }
 
     #[test]
@@ -6021,6 +6434,43 @@ mod tests {
             &metadata(),
             Some(&agent_id())
         ));
+    }
+
+    #[test]
+    fn an_external_tool_invocation_runs_in_the_busy_period() {
+        let tool_name: ToolName = "clock-race".try_into().unwrap();
+        let lowered = LoweredInvocation {
+            display_name: "clock-race:fetch".to_string(),
+            read_only_method: None,
+            call: LoweredCall::ExternalTool {
+                activation: Box::new(crate::test_tools::tool_activation(
+                    tool_name.clone(),
+                    golem_common::model::tool::ToolSource::Component {
+                        component_id: Default::default(),
+                        component_revision:
+                            golem_common::model::component::ComponentRevision::INITIAL,
+                        component_name: "test:tool".try_into().unwrap(),
+                    },
+                    golem_common::model::tool::ToolBindingOwner::AgentType {
+                        agent_type_name: AgentTypeName(AGENT_TYPE.to_string()),
+                    },
+                    Default::default(),
+                )),
+                tool_name,
+                command_path: vec!["clock-race".to_string(), "fetch".to_string()],
+                input: Box::new(TypedSchemaValue::new(
+                    SchemaGraph::anonymous(SchemaType::record(Vec::new())),
+                    SchemaValue::Record { fields: Vec::new() },
+                )),
+                stdin: false,
+                stdout: true,
+                stderr: true,
+                caller: Caller::anonymous(),
+                env_overlay: Default::default(),
+            },
+        };
+        assert!(!lowered.records_result_at_return());
+        assert!(lowered.runs_in_busy_period(None));
     }
 
     #[test]

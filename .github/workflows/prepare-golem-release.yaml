@@ -73,7 +73,7 @@ jobs:
         with:
           prepare-binaries: 'true'
           wasm-rquickjs-version: '0.5.7'
-          moonbit-version: '0.10.18+6c83a7f62'
+          moonbit-version: '1.0.0-rc1+3c0520448'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

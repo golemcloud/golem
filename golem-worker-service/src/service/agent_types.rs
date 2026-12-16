@@ -119,6 +119,19 @@ impl AgentTypeResolver {
         self.type_ids.tool_type_id(environment_id, name).await
     }
 
+    pub async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation,
+        RegistryServiceError,
+    > {
+        self.registry_service
+            .allocate_imported_tool_type_id(invocation, auth)
+            .await
+    }
+
     /// Retained declarations for management, including past implementing components.
     pub async fn retained(
         &self,
@@ -255,6 +268,7 @@ pub(crate) mod tests {
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],
+                a2a: None,
             },
             implemented_by: RegisteredAgentTypeImplementer {
                 component_id: component.id,

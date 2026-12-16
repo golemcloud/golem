@@ -1,7 +1,8 @@
 ///|
+#derive(Debug)
 pub suberror ComponentRoleError {
   ComponentRoleError(String)
-} derive(Debug)
+}
 
 ///|
 fn component_role_fail(message : String) -> Unit raise ComponentRoleError {
@@ -16,16 +17,19 @@ pub fn raise_component_role_error(
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct AgentsCommandOptions {
   project_root : String
   component_dir : String
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReexportsCommandOptions {
   sdk_path : String
   target_dir : String
-} derive(Debug, Eq)
+  oplog_processor : Bool
+}
 
 ///|
 fn set_cli_option(
@@ -75,13 +79,17 @@ pub fn parse_reexports_command_args(
 ) -> ReexportsCommandOptions raise ComponentRoleError {
   if args.length() < 2 {
     component_role_fail(
-      "Usage: golem_sdk_tools reexports <sdk-path> <target-dir>",
+      "Usage: golem_sdk_tools reexports <sdk-path> <target-dir> [--oplog-processor]",
     )
   }
-  if args.length() > 2 {
-    component_role_fail("Unknown reexports option '" + args[2] + "'")
+  let mut oplog_processor = false
+  for i in 2..<args.length() {
+    guard args[i] == "--oplog-processor" && !oplog_processor else {
+      component_role_fail("Unexpected reexports option '" + args[i] + "'")
+    }
+    oplog_processor = true
   }
-  { sdk_path: args[0], target_dir: args[1], }
+  { sdk_path: args[0], target_dir: args[1], oplog_processor, }
 }
 
 ///|

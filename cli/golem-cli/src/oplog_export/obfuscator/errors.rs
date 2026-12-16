@@ -126,10 +126,11 @@ pub static FIXED_ERROR_TEXTS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
 });
 
 /// The code literals that the executor writes at the start of `FailedUpdate.details`.
-pub const FAILED_UPDATE_DETAIL_CODES: [&str; 9] = [
+pub const FAILED_UPDATE_DETAIL_CODES: [&str; 10] = [
     "UPDATE_SNAPSHOT_UNAVAILABLE",
     "UPDATE_SNAPSHOT_INCOMPATIBLE",
     "UPDATE_REPLAY_FAILED",
+    "UPDATE_NOT_REPLAYABLE",
     "UPDATE_RESTORE_NEEDS_FILESYSTEM_SNAPSHOTS",
     "UPDATE_SNAPSHOT_RESTORE_FAILED",
     "UPDATE_TARGET_NOT_FOUND",

@@ -28,7 +28,6 @@ message AgentTarget {
 
 enum OwnerKind {
   COMPONENT_AGENT = 0;
-  EPHEMERAL_EXTERNAL_TOOL = 1;
-  OPLOG_PROCESSOR = 2;
-  STANDALONE_TOOL = 3;
+  OPLOG_PROCESSOR = 1;
+  STANDALONE_TOOL = 2;
 }

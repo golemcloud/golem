@@ -39,11 +39,13 @@ pub use crate::base_model::tool::{
     SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
     SerializableToolRpcError,
 };
+use crate::model::agent_secret::AgentSecretRevision;
 use crate::model::component::ComponentRevision;
+use crate::model::deployment::DeploymentRevision;
 use crate::model::environment::EnvironmentId;
 use crate::model::{AgentId, AgentStatus, RdbmsPoolKey};
 use crate::schema::TypedSchemaValue;
-use crate::schema::schema_value::SchemaValue;
+use crate::schema::schema_value::{SchemaValue, SecretOwner};
 use crate::schema::tool::DiscoveredTool;
 
 #[derive(
@@ -109,8 +111,41 @@ pub struct SecretRevealAudit {
 #[desert(evolution())]
 pub enum SecretRevealError {
     Unavailable(String),
-    VersionNotFound(u64),
     Internal(String),
+}
+
+/// Value-free refusals of secret egress operations. Infrastructure failures are not refusals.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+    thiserror::Error,
+)]
+#[desert(evolution())]
+pub enum SecretEgressError {
+    #[error("secret egress is unavailable for this invocation")]
+    UnsupportedInvocation,
+    #[error("principal-secret authorization is unavailable")]
+    UnsupportedOwner,
+    #[error("invalid secret handle")]
+    InvalidHandle,
+    #[error("secret hold permission denied")]
+    HoldDenied,
+    #[error("secret egress network permission denied")]
+    NetworkDenied,
+    #[error("secret is unavailable")]
+    Unavailable,
+    #[error("secret destination rejected")]
+    DestinationRejected,
+    #[error("secret stand-in is unavailable for this holder")]
+    StandInUnavailable,
+    #[error("secret egress was refused: {}", .0.literal())]
+    Canonical(super::egress_auth::EgressAuthKind),
 }
 
 #[derive(
@@ -558,6 +593,65 @@ pub struct SerializableP3HttpClientSend {
     pub path_with_query: Option<String>,
     pub headers: HashMap<String, Vec<Vec<u8>>>,
     pub options: Option<SerializableP3HttpRequestOptions>,
+    pub substitutions: Vec<SecretSubstitution>,
+}
+
+/// A pinned secret reference and its use in a request, without credential material.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct SecretSubstitution {
+    pub environment_id: EnvironmentId,
+    pub owner: SecretOwner,
+    pub secret_id: Uuid,
+    pub path: Vec<String>,
+    pub revision: AgentSecretRevision,
+    pub location: SecretSubstitutionLocation,
+    pub auth: Option<SecretSubstitutionAuth>,
+    pub deployment_revision: Option<DeploymentRevision>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SecretSubstitutionLocation {
+    Header(String),
+    Path,
+    Query,
+    UserInfo,
+    BasicHeader,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SecretSubstitutionAuth {
+    Basic,
+    OAuthClientCredentials,
+    AwsSigV4,
+    GolemIdentity,
 }
 
 /// Serializable form of a p3 request `Scheme`. `http::uri::Scheme` only ever
@@ -683,6 +777,22 @@ pub enum SerializableP3HttpBodyChunk {
     Data(Vec<u8>),
     End,
     Cancelled,
+}
+
+/// The result of one canonical write to an HTTP request body or trailers future.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableP3HttpWriteOutcome {
+    Completed(u64),
+    Dropped(u64),
+    Cancelled(u64),
 }
 
 /// One persisted unit of a P3 HTTP *outgoing request* body stream.
@@ -1023,41 +1133,6 @@ pub enum SerializableP3SocketErrorCode {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub enum SerializableInvokeResult {
-    Failed(String),
-    FailedClassified {
-        kind: SerializableHostFailureKind,
-        message: String,
-    },
-    Pending,
-    Completed(Result<SchemaValue, SerializableRpcError>),
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableHostFailureKind {
-    Transient,
-    Permanent,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
 pub enum SerializableRpcError {
     ProtocolError {
         details: String,
@@ -1077,6 +1152,39 @@ pub enum SerializableRpcError {
     Conflict {
         details: String,
     },
+    /// The awaited invocation was cancelled before it started.
+    Cancelled {
+        details: String,
+    },
+    /// A cancellation found the invocation already running.
+    CannotCancelRunning {
+        details: String,
+    },
+}
+
+/// The lifecycle state of an accepted invocation, as `invocation.status` observed it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableInvocationStatus {
+    Pending,
+    Scheduled,
+    Running,
+    Waiting,
+    Retrying,
+    Interrupted,
+    Completed,
+    Failed,
+    Cancelled,
+    BackgroundFailed,
 }
 
 #[derive(
@@ -1153,6 +1261,13 @@ pub enum RecordedRpcResult {
 #[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
 pub struct PublicRpcResponse {
     pub result: Result<SchemaValue, SerializableRpcError>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, golem_schema_derive::IntoSchema, golem_schema_derive::FromSchema,
+)]
+pub struct PublicSecretDisguised {
+    pub result: Result<String, SecretEgressError>,
 }
 
 #[derive(
@@ -1321,19 +1436,7 @@ pub enum SerializableWebsocketError {
     Closed(Option<SerializableWebsocketCloseInfo>),
     Other(String),
     SessionLost,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub struct SerializableScheduleId {
-    pub id: Uuid,
+    EgressAuth(super::egress_auth::EgressAuthKind),
 }
 
 #[derive(

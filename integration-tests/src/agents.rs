@@ -14,7 +14,8 @@
 
 //! Agent addressing helpers that the test DSL does not cover: looking a keyed agent up
 //! without creating it, creating an agent without a key, invoking an agent by ID, and
-//! deriving the ID of a keyed agent before it exists.
+//! deriving the ID of a keyed agent before it exists, and finding keyed agents that different
+//! executors own.
 
 use anyhow::anyhow;
 use futures_concurrency::future::Join;
@@ -26,7 +27,7 @@ use golem_client::model::{
 use golem_common::base_model::type_id::TypeId;
 use golem_common::model::agent::{AgentKey, AgentTypeName, OwnedAgentId, ParsedAgentKey};
 use golem_common::model::component::{ComponentDto, ComponentId};
-use golem_common::model::{AgentId, IdempotencyKey};
+use golem_common::model::{AgentId, IdempotencyKey, RoutingTable};
 use golem_common::schema::{ExternalSchemaValue, TypedSchemaValue};
 use golem_test_framework::config::TestDependencies;
 use golem_test_framework::config::dsl_impl::TestUserContext;
@@ -260,36 +261,6 @@ pub fn keyed_agent_id(
     ))
 }
 
-/// The protobuf constructor of `key`: its agent type and constructor parameters.
-pub fn proto_agent_key(
-    key: &ParsedAgentKey,
-) -> anyhow::Result<golem_api_grpc::proto::golem::worker::AgentKey> {
-    AgentKey::new(key.agent_type.clone(), key.parameters.clone())
-        .map_err(|err| anyhow!("Invalid agent key {key}: {err}"))?
-        .try_into()
-        .map_err(|err: String| anyhow!("Invalid agent key {key}: {err}"))
-}
-
-/// The protobuf target of the keyed agent of `key`.
-pub fn key_target(
-    key: &ParsedAgentKey,
-) -> anyhow::Result<golem_api_grpc::proto::golem::worker::AgentTarget> {
-    Ok(golem_api_grpc::proto::golem::worker::AgentTarget {
-        target: Some(
-            golem_api_grpc::proto::golem::worker::agent_target::Target::Key(proto_agent_key(key)?),
-        ),
-    })
-}
-
-/// The protobuf target of the agent that has the ID `agent_id`.
-pub fn id_target(agent_id: AgentId) -> golem_api_grpc::proto::golem::worker::AgentTarget {
-    golem_api_grpc::proto::golem::worker::AgentTarget {
-        target: Some(
-            golem_api_grpc::proto::golem::worker::agent_target::Target::Id(agent_id.into()),
-        ),
-    }
-}
-
 /// The ID that the keyed agent of `key` has in the environment of the component, whether or
 /// not the agent exists. It reads the type ID from the environment's deployed agent types.
 pub async fn derive_keyed_agent_id<Deps: TestDependencies>(
@@ -300,4 +271,54 @@ pub async fn derive_keyed_agent_id<Deps: TestDependencies>(
     let component = user.get_latest_component_revision(component_id).await?;
     let type_id = agent_type_id(user, &component, &key.agent_type).await?;
     keyed_agent_id(&component, type_id, key)
+}
+
+/// A caller and a target keyed agent that the routing table assigns to different executors.
+pub struct CrossExecutorAgents {
+    /// The index that `keys` received for this pair.
+    pub index: usize,
+    pub caller: ParsedAgentKey,
+    pub target: ParsedAgentKey,
+    pub caller_id: OwnedAgentId,
+    pub target_id: OwnedAgentId,
+}
+
+/// The first pair of `keys(index)`, for index 0 up to 10 000, whose caller and target agents
+/// the routing table assigns to different executors. Every pair must use the agent types of
+/// `keys(0)`.
+pub async fn cross_executor_agents<Deps: TestDependencies>(
+    user: &TestUserContext<Deps>,
+    component: &ComponentDto,
+    routing_table: &RoutingTable,
+    keys: impl Fn(usize) -> (ParsedAgentKey, ParsedAgentKey),
+) -> anyhow::Result<CrossExecutorAgents> {
+    let (first_caller, first_target) = keys(0);
+    let caller_type = first_caller.agent_type;
+    let target_type = first_target.agent_type;
+    let caller_type_id = agent_type_id(user, component, &caller_type).await?;
+    let target_type_id = agent_type_id(user, component, &target_type).await?;
+    for index in 0..10_000 {
+        let (caller, target) = keys(index);
+        let caller_id = keyed_agent_id(component, caller_type_id, &caller)?;
+        let target_id = keyed_agent_id(component, target_type_id, &target)?;
+        let caller_pod = routing_table
+            .lookup(&caller_id.agent_id)
+            .ok_or_else(|| anyhow!("caller agent has no executor assignment"))?;
+        let target_pod = routing_table
+            .lookup(&target_id.agent_id)
+            .ok_or_else(|| anyhow!("target agent has no executor assignment"))?;
+        if caller_pod != target_pod {
+            return Ok(CrossExecutorAgents {
+                index,
+                caller,
+                target,
+                caller_id,
+                target_id,
+            });
+        }
+    }
+
+    anyhow::bail!(
+        "could not find {caller_type} and {target_type} agent IDs assigned to different executors"
+    )
 }

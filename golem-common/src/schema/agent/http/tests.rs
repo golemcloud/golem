@@ -244,6 +244,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
                 source: crate::base_model::agent::AgentConfigSource::Local,
                 path: vec![name.as_str().unwrap().into()],
                 value_type: SchemaType::string(),
+                default_value: None,
             })
             .collect(),
         mode: match input["mode"].as_str().unwrap() {
@@ -272,6 +273,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
             file_response_headers: vec![],
             openapi_provider_method: input["provider"].as_str().map(str::to_string),
         }),
+        a2a: None,
     }
 }
 

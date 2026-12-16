@@ -523,68 +523,209 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "Text",
+                          "name": "text",
                           "payload": {
-                            "kind": "variant",
+                            "kind": "record",
                             "value": {
-                              "cases": [
+                              "fields": [
                                 {
-                                  "name": "inline",
-                                  "payload": {
-                                    "kind": "text",
-                                    "value": {
-                                      "restrictions": {}
-                                    }
-                                  }
+                                  "body": {
+                                    "kind": "string",
+                                    "value": {}
+                                  },
+                                  "name": "text"
                                 },
                                 {
-                                  "name": "url",
-                                  "payload": {
-                                    "kind": "url",
+                                  "body": {
+                                    "kind": "option",
                                     "value": {
-                                      "restrictions": {}
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
                                     }
-                                  }
+                                  },
+                                  "name": "media-type"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
+                                    }
+                                  },
+                                  "name": "filename"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "map",
+                                        "value": {
+                                          "key": {
+                                            "kind": "string",
+                                            "value": {}
+                                          },
+                                          "value": {
+                                            "kind": "json",
+                                            "value": {}
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "name": "metadata"
                                 }
-                              ],
-                              "metadata": {
-                                "role": {
-                                  "tag": "unstructured-text"
-                                }
-                              }
+                              ]
                             }
                           }
                         },
                         {
-                          "name": "Binary",
+                          "name": "binary",
                           "payload": {
-                            "kind": "variant",
+                            "kind": "record",
                             "value": {
-                              "cases": [
+                              "fields": [
                                 {
-                                  "name": "inline",
-                                  "payload": {
-                                    "kind": "binary",
+                                  "body": {
+                                    "kind": "variant",
                                     "value": {
-                                      "restrictions": {}
+                                      "cases": [
+                                        {
+                                          "name": "inline",
+                                          "payload": {
+                                            "kind": "binary",
+                                            "value": {
+                                              "restrictions": {}
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "name": "url",
+                                          "payload": {
+                                            "kind": "url",
+                                            "value": {
+                                              "restrictions": {}
+                                            }
+                                          }
+                                        }
+                                      ]
                                     }
-                                  }
+                                  },
+                                  "name": "content"
                                 },
                                 {
-                                  "name": "url",
-                                  "payload": {
-                                    "kind": "url",
+                                  "body": {
+                                    "kind": "option",
                                     "value": {
-                                      "restrictions": {}
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
                                     }
-                                  }
+                                  },
+                                  "name": "media-type"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
+                                    }
+                                  },
+                                  "name": "filename"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "map",
+                                        "value": {
+                                          "key": {
+                                            "kind": "string",
+                                            "value": {}
+                                          },
+                                          "value": {
+                                            "kind": "json",
+                                            "value": {}
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "name": "metadata"
                                 }
-                              ],
-                              "metadata": {
-                                "role": {
-                                  "tag": "unstructured-binary"
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "name": "data",
+                          "payload": {
+                            "kind": "record",
+                            "value": {
+                              "fields": [
+                                {
+                                  "body": {
+                                    "kind": "json",
+                                    "value": {}
+                                  },
+                                  "name": "data"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
+                                    }
+                                  },
+                                  "name": "media-type"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
+                                    }
+                                  },
+                                  "name": "filename"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "map",
+                                        "value": {
+                                          "key": {
+                                            "kind": "string",
+                                            "value": {}
+                                          },
+                                          "value": {
+                                            "kind": "json",
+                                            "value": {}
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "name": "metadata"
                                 }
-                              }
+                              ]
                             }
                           }
                         }
@@ -593,7 +734,7 @@
                   },
                   "metadata": {
                     "role": {
-                      "tag": "multimodal"
+                      "tag": "standard-multimodal"
                     }
                   }
                 }
@@ -615,68 +756,209 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "Text",
+                      "name": "text",
                       "payload": {
-                        "kind": "variant",
+                        "kind": "record",
                         "value": {
-                          "cases": [
+                          "fields": [
                             {
-                              "name": "inline",
-                              "payload": {
-                                "kind": "text",
-                                "value": {
-                                  "restrictions": {}
-                                }
-                              }
+                              "body": {
+                                "kind": "string",
+                                "value": {}
+                              },
+                              "name": "text"
                             },
                             {
-                              "name": "url",
-                              "payload": {
-                                "kind": "url",
+                              "body": {
+                                "kind": "option",
                                 "value": {
-                                  "restrictions": {}
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
                                 }
-                              }
+                              },
+                              "name": "media-type"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
+                                }
+                              },
+                              "name": "filename"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "map",
+                                    "value": {
+                                      "key": {
+                                        "kind": "string",
+                                        "value": {}
+                                      },
+                                      "value": {
+                                        "kind": "json",
+                                        "value": {}
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "name": "metadata"
                             }
-                          ],
-                          "metadata": {
-                            "role": {
-                              "tag": "unstructured-text"
-                            }
-                          }
+                          ]
                         }
                       }
                     },
                     {
-                      "name": "Binary",
+                      "name": "binary",
                       "payload": {
-                        "kind": "variant",
+                        "kind": "record",
                         "value": {
-                          "cases": [
+                          "fields": [
                             {
-                              "name": "inline",
-                              "payload": {
-                                "kind": "binary",
+                              "body": {
+                                "kind": "variant",
                                 "value": {
-                                  "restrictions": {}
+                                  "cases": [
+                                    {
+                                      "name": "inline",
+                                      "payload": {
+                                        "kind": "binary",
+                                        "value": {
+                                          "restrictions": {}
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "name": "url",
+                                      "payload": {
+                                        "kind": "url",
+                                        "value": {
+                                          "restrictions": {}
+                                        }
+                                      }
+                                    }
+                                  ]
                                 }
-                              }
+                              },
+                              "name": "content"
                             },
                             {
-                              "name": "url",
-                              "payload": {
-                                "kind": "url",
+                              "body": {
+                                "kind": "option",
                                 "value": {
-                                  "restrictions": {}
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
                                 }
-                              }
+                              },
+                              "name": "media-type"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
+                                }
+                              },
+                              "name": "filename"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "map",
+                                    "value": {
+                                      "key": {
+                                        "kind": "string",
+                                        "value": {}
+                                      },
+                                      "value": {
+                                        "kind": "json",
+                                        "value": {}
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "name": "metadata"
                             }
-                          ],
-                          "metadata": {
-                            "role": {
-                              "tag": "unstructured-binary"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "name": "data",
+                      "payload": {
+                        "kind": "record",
+                        "value": {
+                          "fields": [
+                            {
+                              "body": {
+                                "kind": "json",
+                                "value": {}
+                              },
+                              "name": "data"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
+                                }
+                              },
+                              "name": "media-type"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
+                                }
+                              },
+                              "name": "filename"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "map",
+                                    "value": {
+                                      "key": {
+                                        "kind": "string",
+                                        "value": {}
+                                      },
+                                      "value": {
+                                        "kind": "json",
+                                        "value": {}
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "name": "metadata"
                             }
-                          }
+                          ]
                         }
                       }
                     }
@@ -685,7 +967,7 @@
               },
               "metadata": {
                 "role": {
-                  "tag": "multimodal"
+                  "tag": "standard-multimodal"
                 }
               }
             }
@@ -2597,6 +2879,7 @@
         }
       }
     },
+    "serial": true,
     "snapshotting": {
       "type": "Disabled"
     },
@@ -3127,68 +3410,209 @@
                     "value": {
                       "cases": [
                         {
-                          "name": "Text",
+                          "name": "text",
                           "payload": {
-                            "kind": "variant",
+                            "kind": "record",
                             "value": {
-                              "cases": [
+                              "fields": [
                                 {
-                                  "name": "inline",
-                                  "payload": {
-                                    "kind": "text",
-                                    "value": {
-                                      "restrictions": {}
-                                    }
-                                  }
+                                  "body": {
+                                    "kind": "string",
+                                    "value": {}
+                                  },
+                                  "name": "text"
                                 },
                                 {
-                                  "name": "url",
-                                  "payload": {
-                                    "kind": "url",
+                                  "body": {
+                                    "kind": "option",
                                     "value": {
-                                      "restrictions": {}
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
                                     }
-                                  }
+                                  },
+                                  "name": "media-type"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
+                                    }
+                                  },
+                                  "name": "filename"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "map",
+                                        "value": {
+                                          "key": {
+                                            "kind": "string",
+                                            "value": {}
+                                          },
+                                          "value": {
+                                            "kind": "json",
+                                            "value": {}
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "name": "metadata"
                                 }
-                              ],
-                              "metadata": {
-                                "role": {
-                                  "tag": "unstructured-text"
-                                }
-                              }
+                              ]
                             }
                           }
                         },
                         {
-                          "name": "Binary",
+                          "name": "binary",
                           "payload": {
-                            "kind": "variant",
+                            "kind": "record",
                             "value": {
-                              "cases": [
+                              "fields": [
                                 {
-                                  "name": "inline",
-                                  "payload": {
-                                    "kind": "binary",
+                                  "body": {
+                                    "kind": "variant",
                                     "value": {
-                                      "restrictions": {}
+                                      "cases": [
+                                        {
+                                          "name": "inline",
+                                          "payload": {
+                                            "kind": "binary",
+                                            "value": {
+                                              "restrictions": {}
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "name": "url",
+                                          "payload": {
+                                            "kind": "url",
+                                            "value": {
+                                              "restrictions": {}
+                                            }
+                                          }
+                                        }
+                                      ]
                                     }
-                                  }
+                                  },
+                                  "name": "content"
                                 },
                                 {
-                                  "name": "url",
-                                  "payload": {
-                                    "kind": "url",
+                                  "body": {
+                                    "kind": "option",
                                     "value": {
-                                      "restrictions": {}
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
                                     }
-                                  }
+                                  },
+                                  "name": "media-type"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
+                                    }
+                                  },
+                                  "name": "filename"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "map",
+                                        "value": {
+                                          "key": {
+                                            "kind": "string",
+                                            "value": {}
+                                          },
+                                          "value": {
+                                            "kind": "json",
+                                            "value": {}
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "name": "metadata"
                                 }
-                              ],
-                              "metadata": {
-                                "role": {
-                                  "tag": "unstructured-binary"
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "name": "data",
+                          "payload": {
+                            "kind": "record",
+                            "value": {
+                              "fields": [
+                                {
+                                  "body": {
+                                    "kind": "json",
+                                    "value": {}
+                                  },
+                                  "name": "data"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
+                                    }
+                                  },
+                                  "name": "media-type"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "string",
+                                        "value": {}
+                                      }
+                                    }
+                                  },
+                                  "name": "filename"
+                                },
+                                {
+                                  "body": {
+                                    "kind": "option",
+                                    "value": {
+                                      "inner": {
+                                        "kind": "map",
+                                        "value": {
+                                          "key": {
+                                            "kind": "string",
+                                            "value": {}
+                                          },
+                                          "value": {
+                                            "kind": "json",
+                                            "value": {}
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "name": "metadata"
                                 }
-                              }
+                              ]
                             }
                           }
                         }
@@ -3197,7 +3621,7 @@
                   },
                   "metadata": {
                     "role": {
-                      "tag": "multimodal"
+                      "tag": "standard-multimodal"
                     }
                   }
                 }
@@ -3219,68 +3643,209 @@
                 "value": {
                   "cases": [
                     {
-                      "name": "Text",
+                      "name": "text",
                       "payload": {
-                        "kind": "variant",
+                        "kind": "record",
                         "value": {
-                          "cases": [
+                          "fields": [
                             {
-                              "name": "inline",
-                              "payload": {
-                                "kind": "text",
-                                "value": {
-                                  "restrictions": {}
-                                }
-                              }
+                              "body": {
+                                "kind": "string",
+                                "value": {}
+                              },
+                              "name": "text"
                             },
                             {
-                              "name": "url",
-                              "payload": {
-                                "kind": "url",
+                              "body": {
+                                "kind": "option",
                                 "value": {
-                                  "restrictions": {}
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
                                 }
-                              }
+                              },
+                              "name": "media-type"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
+                                }
+                              },
+                              "name": "filename"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "map",
+                                    "value": {
+                                      "key": {
+                                        "kind": "string",
+                                        "value": {}
+                                      },
+                                      "value": {
+                                        "kind": "json",
+                                        "value": {}
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "name": "metadata"
                             }
-                          ],
-                          "metadata": {
-                            "role": {
-                              "tag": "unstructured-text"
-                            }
-                          }
+                          ]
                         }
                       }
                     },
                     {
-                      "name": "Binary",
+                      "name": "binary",
                       "payload": {
-                        "kind": "variant",
+                        "kind": "record",
                         "value": {
-                          "cases": [
+                          "fields": [
                             {
-                              "name": "inline",
-                              "payload": {
-                                "kind": "binary",
+                              "body": {
+                                "kind": "variant",
                                 "value": {
-                                  "restrictions": {}
+                                  "cases": [
+                                    {
+                                      "name": "inline",
+                                      "payload": {
+                                        "kind": "binary",
+                                        "value": {
+                                          "restrictions": {}
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "name": "url",
+                                      "payload": {
+                                        "kind": "url",
+                                        "value": {
+                                          "restrictions": {}
+                                        }
+                                      }
+                                    }
+                                  ]
                                 }
-                              }
+                              },
+                              "name": "content"
                             },
                             {
-                              "name": "url",
-                              "payload": {
-                                "kind": "url",
+                              "body": {
+                                "kind": "option",
                                 "value": {
-                                  "restrictions": {}
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
                                 }
-                              }
+                              },
+                              "name": "media-type"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
+                                }
+                              },
+                              "name": "filename"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "map",
+                                    "value": {
+                                      "key": {
+                                        "kind": "string",
+                                        "value": {}
+                                      },
+                                      "value": {
+                                        "kind": "json",
+                                        "value": {}
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "name": "metadata"
                             }
-                          ],
-                          "metadata": {
-                            "role": {
-                              "tag": "unstructured-binary"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "name": "data",
+                      "payload": {
+                        "kind": "record",
+                        "value": {
+                          "fields": [
+                            {
+                              "body": {
+                                "kind": "json",
+                                "value": {}
+                              },
+                              "name": "data"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
+                                }
+                              },
+                              "name": "media-type"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "string",
+                                    "value": {}
+                                  }
+                                }
+                              },
+                              "name": "filename"
+                            },
+                            {
+                              "body": {
+                                "kind": "option",
+                                "value": {
+                                  "inner": {
+                                    "kind": "map",
+                                    "value": {
+                                      "key": {
+                                        "kind": "string",
+                                        "value": {}
+                                      },
+                                      "value": {
+                                        "kind": "json",
+                                        "value": {}
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "name": "metadata"
                             }
-                          }
+                          ]
                         }
                       }
                     }
@@ -3289,7 +3854,7 @@
               },
               "metadata": {
                 "role": {
-                  "tag": "multimodal"
+                  "tag": "standard-multimodal"
                 }
               }
             }
@@ -5245,6 +5810,7 @@
         }
       }
     },
+    "serial": true,
     "snapshotting": {
       "type": "Disabled"
     },
@@ -5289,6 +5855,7 @@
         }
       }
     },
+    "serial": true,
     "snapshotting": {
       "type": "Disabled"
     },

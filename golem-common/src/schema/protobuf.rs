@@ -14,11 +14,13 @@
 
 //! Conversions between common agent schema types and their protobuf mirror.
 
-use crate::base_model::agent::{AgentConfigSource, AgentTypeName, Snapshotting};
+use crate::base_model::agent::{
+    A2aDetails, A2aSkill, AgentConfigSource, AgentTypeName, Snapshotting,
+};
 use crate::schema::agent::{
     AgentConfigDeclarationSchema, AgentConstructorSchema, AgentDependencySchema, AgentMethodSchema,
-    AgentTypeKind, AgentTypeSchema, ComponentConfigSchema, FieldSource, InputSchema, NamedField,
-    OutputSchema, RegisteredAgentTypeSchema,
+    AgentTypeKind, AgentTypeSchema, FieldSource, InputSchema, NamedField, OutputSchema,
+    RegisteredAgentTypeSchema,
 };
 use crate::schema::graph::SchemaGraph;
 use crate::schema::metadata::MetadataEnvelope;
@@ -272,6 +274,22 @@ impl From<AgentTypeSchema> for proto::AgentTypeSchema {
             http_mount: value.http_mount.map(Into::into),
             snapshotting: Some(value.snapshotting.into()),
             config: value.config.into_iter().map(Into::into).collect(),
+            a2a: value.a2a.map(|a2a| proto::A2aDetails {
+                handler: a2a.handler,
+                accepts: a2a.accepts,
+                produces: a2a.produces,
+                skills: a2a
+                    .skills
+                    .into_iter()
+                    .map(|skill| proto::A2aSkill {
+                        id: skill.id,
+                        name: skill.name,
+                        description: skill.description,
+                        tags: skill.tags,
+                        examples: skill.examples,
+                    })
+                    .collect(),
+            }),
         }
     }
 }
@@ -323,6 +341,22 @@ impl TryFrom<proto::AgentTypeSchema> for AgentTypeSchema {
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
+            a2a: value.a2a.map(|a2a| A2aDetails {
+                handler: a2a.handler,
+                accepts: a2a.accepts,
+                produces: a2a.produces,
+                skills: a2a
+                    .skills
+                    .into_iter()
+                    .map(|skill| A2aSkill {
+                        id: skill.id,
+                        name: skill.name,
+                        description: skill.description,
+                        tags: skill.tags,
+                        examples: skill.examples,
+                    })
+                    .collect(),
+            }),
         })
     }
 }
@@ -334,6 +368,11 @@ impl From<AgentConfigDeclarationSchema> for proto::AgentConfigDeclarationSchema 
                 as i32,
             path: value.path,
             value_type: Some(value.value_type.into()),
+            default_value: value.default_value.map(|value| {
+                value
+                    .try_into()
+                    .expect("declaration defaults cannot contain live streams")
+            }),
         }
     }
 }
@@ -352,34 +391,7 @@ impl TryFrom<proto::AgentConfigDeclarationSchema> for AgentConfigDeclarationSche
                     "Missing field: AgentConfigDeclarationSchema.value_type".to_string()
                 })?
                 .try_into()?,
-        })
-    }
-}
-
-impl From<ComponentConfigSchema> for proto::ComponentConfigSchema {
-    fn from(value: ComponentConfigSchema) -> Self {
-        Self {
-            schema: Some(value.schema.into()),
-            declarations: value.declarations.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl TryFrom<proto::ComponentConfigSchema> for ComponentConfigSchema {
-    type Error = String;
-
-    fn try_from(value: proto::ComponentConfigSchema) -> Result<Self, Self::Error> {
-        Ok(Self {
-            schema: value
-                .schema
-                .map(TryInto::try_into)
-                .transpose()?
-                .unwrap_or_else(SchemaGraph::empty),
-            declarations: value
-                .declarations
-                .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, _>>()?,
+            default_value: value.default_value.map(TryInto::try_into).transpose()?,
         })
     }
 }

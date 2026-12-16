@@ -91,10 +91,14 @@ private[golem] object AgentRequestBuilder {
             case AgentConfigSource.Secret => "secret"
           },
           c.path.toJSArray,
-          c.schema
+          c.schema,
+          c.defaultValue
+            .map(v => SchemaWireInterop.valueTreeToJs(golem.schema.wire.SchemaWire.schemaValueToWit(v)))
+            .orUndefined
         )
       }.toJSArray,
-      metadata.httpMount.map(encodeHttpMount).orUndefined
+      metadata.httpMount.map(encodeHttpMount).orUndefined,
+      metadata.a2a.map(encodeA2a).orUndefined
     )
   }
 
@@ -140,7 +144,8 @@ private[golem] object AgentRequestBuilder {
       methods = methods,
       snapshotting = encodeSnapshotting(metadata.snapshotting),
       config = metadata.config.map(toConfigDecl),
-      httpMount = metadata.httpMount.fold[js.UndefOr[JsHttpMountDetails]](js.undefined)(m => encodeHttpMount(m))
+      httpMount = metadata.httpMount.fold[js.UndefOr[JsHttpMountDetails]](js.undefined)(m => encodeHttpMount(m)),
+      a2a = metadata.a2a.map(encodeA2a).orUndefined
     )
   }
 
@@ -159,7 +164,7 @@ private[golem] object AgentRequestBuilder {
       case AgentConfigSource.Local  => "local"
       case AgentConfigSource.Secret => "secret"
     }
-    AgentTypeEncoderV2.ConfigDecl(source, decl.path, decl.valueType)
+    AgentTypeEncoderV2.ConfigDecl(source, decl.path, decl.valueType, decl.defaultValue)
   }
 
   private def encodeHttpMount(mount: HttpMountDetails): JsHttpMountDetails =
@@ -266,6 +271,16 @@ private[golem] object AgentRequestBuilder {
     }
     JsReadOnlyConfig(policy)
   }
+
+  private def encodeA2a(a2a: A2aDetails): JsA2aDetails =
+    JsA2aDetails(
+      a2a.handler,
+      a2a.accepts.toJSArray,
+      a2a.produces.toJSArray,
+      a2a.skills.map { skill =>
+        JsA2aSkill(skill.id, skill.name, skill.description.orUndefined, skill.tags.toJSArray, skill.examples.toJSArray)
+      }.toJSArray
+    )
 
   private def encodeSnapshotting(snapshotting: Snapshotting): JsSnapshotting = snapshotting match {
     case Snapshotting.Disabled        => JsSnapshotting.disabled

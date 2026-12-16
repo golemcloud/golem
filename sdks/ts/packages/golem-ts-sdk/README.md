@@ -30,6 +30,81 @@ configuration accessor and identity helper. The SDK rejects these fields during
 initialization or restoration, even if their value is `undefined`. Rename them or nest them
 inside another state field; nested fields may use these names.
 
+## Static configuration
+
+Declare static config with Zod, Valibot or ArkType schemas. Data-only records,
+recursive values, lists and tuples remain whole config fields. `s.default` takes
+canonical JSON data and exports it in the agent metadata:
+
+```ts
+import { defineAgent, s } from '@golemcloud/golem-ts-sdk';
+import { z } from 'zod';
+
+const Settings = defineAgent({
+  name: 'Settings',
+  id: {},
+  config: {
+    settings: s.default(z.object({ label: z.string(), count: s.u32() }), {
+      label: 'code-default',
+      count: 31,
+    }),
+    omitted: z.string().optional(),
+  },
+  methods: {},
+});
+```
+
+The host applies code defaults only to absent static values, below deployment and
+creation values. The accessor reads the host result; it does not apply defaults.
+An explicit null differs from an omitted default. Optional tuple positions use
+null in canonical JSON and retain their positions.
+Native optional/nullable wrappers that normalize to one option are supported,
+including `z.string().nullable().optional()`. A nullable-only leaf below an
+optional managed group would need a second option to represent group absence,
+so it is rejected. Declared graphs with nested options are also rejected:
+canonical JSON cannot distinguish their absence and explicit-null states.
+
+Config field names use lowerCamelCase in metadata, including record fields and
+discriminator field names. Enum and Variant case names use the same projection. The
+projection follows the host's heck 0.5 rules, rejects empty names and collisions,
+and preserves TypeScript property and case names. Catalog selectors and
+discriminator literal values are exact data: the SDK never recases them or
+resolves catalog selectors locally.
+Schema examples follow the config projection at root and nested nodes. Arbitrary
+map keys and string data stay unchanged. Ordinary method schemas keep their
+original names and examples.
+
+Valibot literal optional defaults and ArkType literal property defaults are
+exported when portable. Opaque native defaults, including Zod's accessor-backed
+defaults and native factory callbacks, fail with a diagnostic. Use
+`s.default(schemaWithoutNativeDefault, data)` instead. A complete record default
+can also be assembled from its literal field defaults. Partial nested defaults
+that cannot describe a complete value fail instead of being dropped. Transforms
+and catch/fallback schemas are not static defaults.
+Static config rejects Zod string transforms such as `trim`, `toLowerCase` and
+`toUpperCase`, and Zod overwrites, before executing their checks.
+
+Zod discriminated object sums, Valibot `variant`, and ArkType object unions with
+a detected string-literal discriminator infer Enum when every case is payloadless.
+Otherwise they infer named Variant cases. Each payload is a record of the
+non-discriminator fields, even when only one field remains. Zod and Valibot plain
+`union` schemas also require a detectable string-literal discriminator for object sums;
+they do not produce positional Variant cases.
+Native TypeScript values and canonical config JSON/YAML intentionally differ.
+For example, native `{ delivery_kind: 'SendMail', mail_address: 'team@example.com' }`
+becomes `{ sendMail: { mailAddress: 'team@example.com' } }` in config JSON.
+A payloadless native `{ delivery_kind: 'NoDelivery' }` becomes `"noDelivery"`.
+These canonical forms are also the input to `s.default`.
+Use `s.union([{ tag, schema, discriminator }, ...])` to author canonical Union
+explicitly across vendors, including rules such as string prefixes. Union retains
+the selected branch's canonical value without a Variant case wrapper.
+Numeric widths use the existing `s.u32()`,
+`s.s32()` and other numeric markers. Use `s.tuple([schema, ...])` to combine
+numeric markers or other Standard Schemas in fixed positional tuples.
+Defaults cannot contain capabilities or
+apply to Secret or other managed fields. Secrets inside collections and unions
+are not static data.
+
 ## Who called
 
 Every method handler receives an `InvocationContext` as its second argument (a method with no
@@ -455,13 +530,25 @@ try {
   const abort = new AbortController();
   const result = await add.invoke({ by: 1, note: null }, abort.signal);
   console.log(result.value, result.metadata.agentId);
-  const scheduled = add.schedule({ seconds: 1n, nanoseconds: 0 }, { by: 2, note: null });
-  scheduled.cancellationToken.cancel();
+  const scheduled = await add.schedule({ seconds: 1n, nanoseconds: 0 }, { by: 2, note: null });
+  console.log(scheduled.id.toString(), await scheduled.status());
+  await scheduled.cancel();
 } catch (error) {
   if (isRemoteCallError(error)) console.error(error.cause);
   else throw error;
 }
 ```
+
+`trigger` and `schedule` resolve to an `Invocation` handle once the target has durably accepted
+the invocation. Its `id` only locates the invocation; it is not authority. Only the caller that
+started the invocation, or a caller with the applicable management permission, can read its
+`status()`, `awaitResult()` or `cancel()` it. Dropping the handle, or aborting `awaitResult`
+through its `signal`, only detaches: the invocation keeps running. `trigger` and `schedule`
+reject methods with stream inputs or outputs and never send a scope card. `cancel()` withdraws an
+invocation that has not started and resolves to `false` when it already finished or was already cancelled; cancelling a
+running invocation is not supported and rejects with a `cannot-cancel-running`
+`RemoteCallError`. Rebuild a handle from a stored ID with `Invocation.get(id, Def.methods.add)`,
+whose method spec decodes the result. Invocation metadata is only part of awaited results.
 
 ## Runtime tool reflection
 

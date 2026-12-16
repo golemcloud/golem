@@ -168,6 +168,7 @@ function instantiate(code, overrides = {}, format = 'cjs') {
       const hex = uuid.replace(/-/g, '');
       return { highBits: BigInt(`0x${hex.slice(0, 16)}`), lowBits: BigInt(`0x${hex.slice(16)}`) };
     },
+    withSignal: (_signal, fn) => fn(),
     uuidToString: ({ highBits, lowBits }) => {
       const hex = [highBits, lowBits]
         .map((bits) => BigInt.asUintN(64, bits).toString(16).padStart(16, '0'))
@@ -818,15 +819,16 @@ describe('component exports', () => {
       }),
       getConfigValue(path, graph) {
         expect(graph.typeNodes.length).toBeGreaterThan(0);
-        if (path.join('.') === 'group.title')
+        if (path.join('.') === 'group')
           return title === undefined
             ? { valueNodes: [{ tag: 'option-value', val: undefined }], root: 0 }
             : {
                 valueNodes: [
                   { tag: 'string-value', val: title },
-                  { tag: 'option-value', val: 0 },
+                  { tag: 'record-value', val: [0] },
+                  { tag: 'option-value', val: 1 },
                 ],
-                root: 1,
+                root: 2,
               };
         expect(path).toEqual(['key']);
         configReads++;
@@ -853,14 +855,11 @@ describe('component exports', () => {
           calls.push({ upsert: agentTypeName, input });
           return new this();
         }
-        asyncInvokeAndAwait(method, input) {
+        async invokeAndAwait(method, input) {
           calls.push({ method, input });
           return {
             metadata: hostInvocationMetadata(COUNTER_AGENT_ID),
-            future: {
-              get: async () => ({ valueNodes: [{ tag: 'u32-value', val: 41 }], root: 0 }),
-              cancel() {},
-            },
+            result: { valueNodes: [{ tag: 'u32-value', val: 41 }], root: 0 },
           };
         }
       },
@@ -1034,7 +1033,6 @@ describe('component exports', () => {
       payload: {
         tag: 'record',
         fields: [
-          { tag: 'string', value: 'right' },
           {
             tag: 'list',
             elements: [
@@ -1120,12 +1118,11 @@ describe('component exports', () => {
     });
     expect((await invoke(['valibot'], unit)).result.value).toEqual({
       valueNodes: [
-        { tag: 'string-value', val: 'label' },
         { tag: 'string-value', val: 'four' },
-        { tag: 'record-value', val: [0, 1] },
-        { tag: 'variant-value', val: { case_: 1, payload: 2 } },
+        { tag: 'record-value', val: [0] },
+        { tag: 'variant-value', val: { case_: 1, payload: 1 } },
       ],
-      root: 3,
+      root: 2,
     });
     let drops = 0;
     const raw = {

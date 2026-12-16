@@ -14,11 +14,12 @@
 
 //! The Go SDK's `invocation` package against the real host invocation context.
 
+use super::go_agent;
 use crate::Tracing;
-use golem_common::{agent_key, data_value};
+use golem_common::data_value;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -44,26 +45,18 @@ async fn go_custom_span_attributes_read_back_through_the_context(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpAgent", "go-span-1");
-    executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let http = go_agent(&test, "HttpAgent", "go-span-1", HashMap::new()).await?;
 
-    let report = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+    let report = test
+        .executor
+        .invoke_and_await_typed::<String>(
+            &test.component,
+            &http.key,
             "span-context",
             data_value!("order", "o-1"),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
     assert_eq!(
         report,
         "trace=true value=o-1 parent=true started=true after=false"

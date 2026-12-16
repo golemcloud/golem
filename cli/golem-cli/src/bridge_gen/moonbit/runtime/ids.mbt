@@ -15,9 +15,10 @@
 ///|
 /// The ID of an agent: an opaque UUID that Golem issues. `Show` prints the
 /// lowercase hyphenated UUID, which is also its JSON form.
+#derive(Debug, Eq)
 pub(all) struct AgentId {
   uuid : Uuid
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend AgentId with Debug::{to_repr}

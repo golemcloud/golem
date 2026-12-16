@@ -18,15 +18,15 @@ pub(crate) mod stream_slots;
 
 pub(crate) use invocation::{CanStartWorker, from_proto_invocation_context};
 pub(crate) use invocation_session::{
-    TransportStreamId, build_durable_streaming_request, capture_method_input,
-    capture_session_acceptance, resumed_input_schema, stream_element_schema,
+    InvocationSessionSender, TransportStreamId, build_durable_streaming_request,
+    capture_method_input, capture_session_acceptance, resumed_input_schema, stream_element_schema,
 };
 
 use crate::model::event::InternalWorkerEvent;
 use crate::model::public_oplog::{
-    PublicOplogPageLimits, check_oplog_cursor_query, get_public_oplog_entry, get_public_oplog_page,
-    get_public_oplog_range_page, oplog_page_cursor, oplog_page_start, oplog_range_allowance,
-    search_public_oplog_page,
+    LOG_PAGE_CURSOR_QUERY, PublicOplogPageLimits, check_oplog_cursor_query, get_public_log_page,
+    get_public_oplog_entry, get_public_oplog_page, get_public_oplog_range_page, oplog_page_cursor,
+    oplog_page_start, oplog_range_allowance, search_public_oplog_page,
 };
 use crate::model::{LastError, LookupResult};
 use crate::services::rpc::DurableStreamRemoteError;
@@ -61,13 +61,13 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     DeliverCardTransferRequest, DeliverCardTransferResponse, DurableStreamAttachmentControlRequest,
     DurableStreamAttachmentControlResponse, DurableStreamSegmentReadRequest,
     DurableStreamSegmentReadResponse, ForkStreamSlotRequest, ForkStreamSlotResponse,
-    ForkWorkerRequest, ForkWorkerResponse, GetAgentWalletRequest, GetAgentWalletResponse,
-    GetAgentWalletSuccess, GetFileContentsRequest, GetFileContentsResponse,
-    GetFileSystemNodeRequest, GetFileSystemNodeResponse, GetOplogEntryRequest,
-    GetOplogEntryResponse, GetOplogRequest, GetOplogResponse, GetRunningWorkersMetadataRequest,
-    GetRunningWorkersMetadataResponse, GetWorkersMetadataRequest, GetWorkersMetadataResponse,
-    ProcessOplogEntriesRequest, ProcessOplogEntriesResponse, ReadStreamSlotRequest,
-    ReadStreamSlotResponse, ResolveRevertLastInvocationsRequest,
+    ForkWorkerRequest, ForkWorkerResponse, GetAgentLogRequest, GetAgentLogResponse,
+    GetAgentWalletRequest, GetAgentWalletResponse, GetAgentWalletSuccess, GetFileContentsRequest,
+    GetFileContentsResponse, GetFileSystemNodeRequest, GetFileSystemNodeResponse,
+    GetOplogEntryRequest, GetOplogEntryResponse, GetOplogRequest, GetOplogResponse,
+    GetRunningWorkersMetadataRequest, GetRunningWorkersMetadataResponse, GetWorkersMetadataRequest,
+    GetWorkersMetadataResponse, ProcessOplogEntriesRequest, ProcessOplogEntriesResponse,
+    ReadStreamSlotRequest, ReadStreamSlotResponse, ResolveRevertLastInvocationsRequest,
     ResolveRevertLastInvocationsResponse, RevertWorkerRequest, RevertWorkerResponse,
     SearchOplogRequest, SearchOplogResponse, UpdateWorkerRequest, UpdateWorkerResponse,
     deliver_card_transfer_response, durable_stream_attachment_control_response,
@@ -202,6 +202,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .register(endpoint, pod_name)
             .await?;
 
+        if worker_executor.config().golem_issuer.get().is_none() {
+            return Err(Error::msg(
+                "The executor requires an issuer from registration or its embedder before starting agents",
+            ));
+        }
+
         info!(assignment = %shard_assignment, "Received initial shard assignment");
 
         match shard_assignment.revision {
@@ -240,11 +246,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     /// The single ownership check behind every inbound `WorkerExecutor` RPC
     /// that names an agent. Every one of those is an ADMISSION decision — there
     /// is no remote fallback, rejecting is the only outcome — so this is where
-    /// the self-fence goes.
+    /// the self-fence goes. After a registration returned another issuer, it refuses as
+    /// `ShardingNotReady`, like a lapsed lease, so the caller retries on another executor.
     fn ensure_worker_belongs_to_this_executor(
         &self,
         agent_id: impl AsRef<AgentId>,
     ) -> Result<(), WorkerExecutorError> {
+        self.shard_manager_service()
+            .check_registration()
+            .map_err(|_| WorkerExecutorError::ShardingNotReady)?;
         self.shard_service().check_admission(agent_id.as_ref())
     }
 

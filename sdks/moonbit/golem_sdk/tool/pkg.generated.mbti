@@ -166,9 +166,10 @@ pub(all) struct CollectedToolInvocation[T, E] {
   stderr : Result[Bytes?, @tool-core.ToolStreamError]
 }
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ProcessExitStatus {
   exit_code : Byte
-} derive(Eq, @debug.Debug)
+}
 pub fn ProcessExitStatus::append_result_payload(Self, @schema.WireEncoder) -> Int32? raise @schema.WireError
 pub fn ProcessExitStatus::append_result_type(@schema.WireTypeEncoder) -> Int32?
 pub fn ProcessExitStatus::append_wire(Self, @schema.WireEncoder) -> Int32 raise @schema.WireError
@@ -202,17 +203,19 @@ pub async fn ProviderOutput::write_all(Self, ArrayView[Byte]) -> Bool
 pub async fn ProviderOutput::write_all_bytes(Self, BytesView) -> Bool
 pub async fn ProviderOutput::write_bytes(Self, BytesView) -> Int32
 
+#derive(Eq, @debug.Debug)
 pub(all) enum RemoteToolError {
   InvalidToolName(String)
   InvalidCommandPath(Array[String])
   InvalidInput(String)
   ConstraintViolation(String)
   InvalidResult(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn RemoteToolError::equal(Self, Self) -> Bool
 pub fn RemoteToolError::not_equal(Self, Self) -> Bool
 pub fn RemoteToolError::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) enum RpcError {
   Protocol(String)
   Denied(String)
@@ -220,7 +223,7 @@ pub(all) enum RpcError {
   RemoteInternal(String)
   Cancelled
   ResourceExhausted(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn RpcError::equal(Self, Self) -> Bool
 pub fn RpcError::not_equal(Self, Self) -> Bool
 pub fn RpcError::to_repr(Self) -> @debug.Repr

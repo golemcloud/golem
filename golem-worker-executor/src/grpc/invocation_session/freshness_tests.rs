@@ -57,7 +57,7 @@ use golem_schema::schema::{
     SchemaGraph, SchemaType, SchemaTypeDef, SchemaValueStream, TypeId, UnionBranch, UnionSpec,
     VariantCaseType, schema_fingerprint_v1,
 };
-use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::task::Poll;
@@ -332,7 +332,7 @@ mod retained_admission {
             "at oplog index {attachment_index}: corrupt payload: unknown serialization version: 99"
         );
         assert!(
-            matches!(&error, WorkerExecutorError::OplogFailed { agent_id, details, .. }
+            matches!(&error, WorkerExecutorError::OplogFailed { agent_id, failure: OplogFailure::Failed { details } }
             if *agent_id == owner.agent_id && details.contains("stream execution config")
                 && details.contains(&expected)),
             "{error:?}"
@@ -350,7 +350,7 @@ mod retained_admission {
 async fn response_retention_survives_queued_frames_until_drain_or_drop() {
     use futures::StreamExt;
     for drain in [true, false] {
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, receiver) = super::InvocationSessionSender::channel(1);
         let retention = super::ResponseLease::default();
         let weak = std::sync::Arc::downgrade(&retention);
         let mut response = super::retained_response_stream(receiver, retention);
@@ -371,7 +371,7 @@ async fn response_retention_survives_queued_frames_until_drain_or_drop() {
 #[test]
 async fn closed_response_cancels_parked_work_before_detach() {
     for close_transport in [true, false] {
-        let (outward, receiver) = tokio::sync::mpsc::channel(1);
+        let (outward, receiver) = super::InvocationSessionSender::channel(1);
         let stopped = tokio_util::sync::CancellationToken::new();
         let work_dropped = tokio_util::sync::CancellationToken::new();
         let guard = work_dropped.clone().drop_guard();
@@ -680,6 +680,7 @@ fn builder_fixture_for(
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: Vec::new(),
+            a2a: None,
         }],
         BTreeMap::new(),
     );

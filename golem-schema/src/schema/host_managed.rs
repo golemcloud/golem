@@ -396,7 +396,7 @@ fn append_named_path(path: &str, kind: &str, name: &str) -> String {
 /// neither leak its trusted snapshot nor be lowered to a live owned handle.
 /// Quota tokens have no value representation in the WIT wire form other than an
 /// owned handle, so the only safe rendering is an ordinary string. Secrets carry
-/// an opaque snapshot (secret id, pinned version, and metadata) that is likewise
+/// an opaque snapshot (secret identity, owner, and metadata) that is likewise
 /// capability-identifying authority data, so they are redacted the same way.
 ///
 /// The result is a well-formed [`SchemaValue`] in which every capability leaf
@@ -723,8 +723,9 @@ mod tests {
     fn secret_value() -> SchemaValue {
         SchemaValue::Secret(SecretValuePayload {
             secret_id: uuid::Uuid::nil(),
+            environment_id: uuid::Uuid::nil().into(),
+            owner: crate::schema::schema_value::SecretOwner::Environment,
             config_key: None,
-            version: 0,
             resolved_at: Timestamp::UNIX_EPOCH,
             category: None,
         })

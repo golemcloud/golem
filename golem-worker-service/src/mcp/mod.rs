@@ -19,4 +19,3 @@ mod mcp_capabilities_lookup;
 mod revision;
 mod schema;
 pub mod serving;
-pub mod session;

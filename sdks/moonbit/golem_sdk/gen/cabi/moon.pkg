@@ -1,3 +1,5 @@
+warnings = "-deprecated_syntax"
+
 import {
   "moonbitlang/core/encoding/utf16",
 }

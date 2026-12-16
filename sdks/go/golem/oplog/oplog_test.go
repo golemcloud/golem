@@ -18,9 +18,11 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	oplogwit "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_oplog"
+	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
 // TestEveryEntryCaseHasAConstant — cases.go aliases the generated case tags;
@@ -34,7 +36,10 @@ func TestEveryEntryCaseHasAConstant(t *testing.T) {
 		}
 		var out []string
 		for _, m := range re.FindAllStringSubmatch(string(src), -1) {
-			out = append(out, m[1])
+			// The cases of the attribution variant share the prefix of the entry cases.
+			if !strings.HasPrefix(m[1], "Attribution") {
+				out = append(out, m[1])
+			}
 		}
 		slices.Sort(out)
 		return out
@@ -47,7 +52,10 @@ func TestEveryEntryCaseHasAConstant(t *testing.T) {
 }
 
 func TestEntriesSwitchOnTheCaseConstants(t *testing.T) {
-	for _, kind := range []OwnerKind{OwnerKindComponentAgent, OwnerKindEphemeralExternalTool, OwnerKindOplogProcessor} {
+	for i, kind := range []OwnerKind{OwnerKindComponentAgent, OwnerKindOplogProcessor, OwnerKindStandaloneTool} {
+		if kind != OwnerKind(i) {
+			t.Fatalf("owner kind discriminant = %d, want %d", kind, i)
+		}
 		e := oplogwit.MakePublicOplogEntryCreate(CreateParameters{OwnerKind: kind})
 		if e.Create().OwnerKind != kind {
 			t.Fatalf("owner kind = %d, want %d", e.Create().OwnerKind, kind)
@@ -73,5 +81,99 @@ func TestCheckpointPreservesSourceComponentRevision(t *testing.T) {
 	})
 	if got := entry.OplogProcessorCheckpoint().SourceComponentRevision; got != revision {
 		t.Fatalf("source component revision = %d, want %d", got, revision)
+	}
+}
+
+func TestAttributionNamesTheNestedEntityInvocation(t *testing.T) {
+	invocation := func(name string, start uint64) EntityInvocation {
+		return EntityInvocation{Entity: AgentEntity{Name: name}, StartIndex: start}
+	}
+	attributions := []Attribution{
+		oplogwit.MakePublicOplogEntryAttributionAgent(),
+		oplogwit.MakePublicOplogEntryAttributionEntity(EntityInvocationContext{
+			Invocation: invocation("lookup", 7),
+			Ancestors:  []EntityInvocation{invocation("audit", 3)},
+		}),
+	}
+	var got []string
+	for _, a := range attributions {
+		switch a.Tag() {
+		case AttributionAgent:
+			got = append(got, "agent")
+		case AttributionEntity:
+			c := a.Entity()
+			got = append(got, c.Ancestors[0].Entity.Name+">"+c.Invocation.Entity.Name)
+		}
+	}
+	if !slices.Equal(got, []string{"agent", "audit>lookup"}) {
+		t.Fatalf("attributions = %v", got)
+	}
+}
+
+func TestControlEffectsKeepBothRolesOfTheirRequester(t *testing.T) {
+	requester := oplogwit.PublicCaller{
+		Original: oplogwit.MakePublicPrincipalUser(oplogwit.PublicUserPrincipal{
+			Pair: oplogwit.PublicPrincipalRef{Issuer: "http://test-idp.com", Subject: "bob"},
+		}),
+		Immediate: oplogwit.MakePublicPrincipalAccount(oplogwit.PublicAccountPrincipal{
+			Pair: oplogwit.PublicPrincipalRef{Issuer: "https://golem.example", Subject: "account:7"},
+		}),
+	}
+	some := witTypes.Some(requester)
+	entries := []Entry{
+		oplogwit.MakePublicOplogEntryResumed(ResumedParameters{Requester: some}),
+		oplogwit.MakePublicOplogEntryResumed(ResumedParameters{Requester: witTypes.None[oplogwit.PublicCaller]()}),
+		oplogwit.MakePublicOplogEntryCancelPendingInvocation(CancelPendingInvocationParameters{Requester: some}),
+		oplogwit.MakePublicOplogEntrySimulatedCrash(SimulatedCrashParameters{Requester: requester}),
+		oplogwit.MakePublicOplogEntryResumeRequested(ResumeRequestedParameters{Requester: requester}),
+		oplogwit.MakePublicOplogEntryRevert(RevertParameters{
+			DroppedRegion:    oplogwit.OplogRegion{Start: 3, End: 9},
+			RestoredRevision: 4,
+			Requester:        requester,
+		}),
+	}
+	var got []string
+	for _, e := range entries {
+		var requested witTypes.Option[oplogwit.PublicCaller]
+		switch e.Tag() {
+		case Resumed:
+			requested = e.Resumed().Requester
+			got = append(got, "resumed")
+		case CancelPendingInvocation:
+			requested = e.CancelPendingInvocation().Requester
+			got = append(got, "cancel-pending-invocation")
+		case SimulatedCrash:
+			requested = witTypes.Some(e.SimulatedCrash().Requester)
+			got = append(got, "simulated-crash")
+		case ResumeRequested:
+			requested = witTypes.Some(e.ResumeRequested().Requester)
+			got = append(got, "resume-requested")
+		case Revert:
+			if region := e.Revert().DroppedRegion; region.Start != 3 || region.End != 9 {
+				t.Fatalf("dropped region = %+v", region)
+			}
+			if revision := e.Revert().RestoredRevision; revision != 4 {
+				t.Fatalf("restored revision = %d", revision)
+			}
+			requested = witTypes.Some(e.Revert().Requester)
+			got = append(got, "revert")
+		default:
+			t.Fatalf("unexpected tag %d", e.Tag())
+		}
+		if requested.IsNone() {
+			got[len(got)-1] += " (internal)"
+			continue
+		}
+		caller := requested.Some()
+		if caller.Original.Tag() != oplogwit.PublicPrincipalUser || caller.Original.User().Pair.Subject != "bob" {
+			t.Fatalf("original = %+v", caller.Original)
+		}
+		if caller.Immediate.Tag() != oplogwit.PublicPrincipalAccount || caller.Immediate.Account().Pair.Subject != "account:7" {
+			t.Fatalf("immediate = %+v", caller.Immediate)
+		}
+	}
+	want := []string{"resumed", "resumed (internal)", "cancel-pending-invocation", "simulated-crash", "resume-requested", "revert"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("cases = %v, want %v", got, want)
 	}
 }

@@ -240,3 +240,135 @@ impl desert_rust::BinaryDeserializer for AgentFilePath {
             .map(AgentFilePath)
     }
 }
+
+// ── Escaped file paths ───────────────────────────────────────────────────────
+
+/// The escaped form of the file path or file name `raw`, which a listing of an agent's files
+/// gives and a read accepts: `\\` for a backslash, `\*` for an asterisk, `\n` and `\t`, and `\xNN`
+/// with two lowercase hexadecimal digits for each byte of another control character and for each
+/// byte that is not part of valid UTF-8. Every other character, `/` included, stays as it is.
+pub fn escape_file_path(raw: &[u8]) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for chunk in raw.utf8_chunks() {
+        for char in chunk.valid().chars() {
+            match char {
+                '\\' => escaped.push_str("\\\\"),
+                '*' => escaped.push_str("\\*"),
+                '\n' => escaped.push_str("\\n"),
+                '\t' => escaped.push_str("\\t"),
+                char if char.is_control() => {
+                    for byte in char.encode_utf8(&mut [0; 4]).bytes() {
+                        push_byte_escape(&mut escaped, byte);
+                    }
+                }
+                char => escaped.push(char),
+            }
+        }
+        for byte in chunk.invalid() {
+            push_byte_escape(&mut escaped, *byte);
+        }
+    }
+    escaped
+}
+
+/// The raw bytes of the escaped file path or file name `escaped`. `None` when `escaped` is not
+/// what [`escape_file_path`] gives for any bytes, such as a bare `*`, `\x41` for `A` or `\x2f` for
+/// `/`: each raw path has exactly one escaped form.
+pub fn unescape_file_path(escaped: &str) -> Option<Vec<u8>> {
+    let mut raw = Vec::with_capacity(escaped.len());
+    let mut bytes = escaped.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            raw.push(byte);
+            continue;
+        }
+        raw.push(match bytes.next()? {
+            b'\\' => b'\\',
+            b'*' => b'*',
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'x' => {
+                let mut digit = || char::from(bytes.next()?).to_digit(16);
+                (digit()? * 16 + digit()?) as u8
+            }
+            _ => return None,
+        });
+    }
+    (escape_file_path(&raw) == escaped).then_some(raw)
+}
+
+fn push_byte_escape(escaped: &mut String, byte: u8) {
+    use std::fmt::Write;
+    write!(escaped, "\\x{byte:02x}").expect("writing to a String does not fail");
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::{escape_file_path, unescape_file_path};
+    use test_r::test;
+
+    #[test]
+    fn escape_gives_one_printable_form_for_each_name() {
+        for (raw, escaped) in [
+            (&b"/data/report.txt"[..], "/data/report.txt"),
+            (b"/d/caf\xc3\xa9 +$%", "/d/caf\u{e9} +$%"),
+            (b"a\\b", "a\\\\b"),
+            (b"a*b.log", "a\\*b.log"),
+            (b"*", "\\*"),
+            (b"**", "\\*\\*"),
+            (b"a\nb\tc", "a\\nb\\tc"),
+            (b"\r\x00\x1b\x7f", "\\x0d\\x00\\x1b\\x7f"),
+            ("a\u{85}b".as_bytes(), "a\\xc2\\x85b"),
+            (b"a\xffb", "a\\xffb"),
+            (b"a\xfeb", "a\\xfeb"),
+            (b"\xc3", "\\xc3"),
+            (b"\\x41", "\\\\x41"),
+        ] {
+            assert_eq!(escape_file_path(raw), escaped, "{raw:?}");
+            assert_eq!(
+                unescape_file_path(escaped).as_deref(),
+                Some(raw),
+                "{escaped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unescape_inverts_escape_for_every_byte() {
+        for byte in 0..=u8::MAX {
+            for raw in [vec![byte], vec![b'a', byte, b'\\', byte, b'*']] {
+                let escaped = escape_file_path(&raw);
+                assert_eq!(unescape_file_path(&escaped), Some(raw), "{escaped:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unescape_refuses_every_form_that_escape_does_not_give() {
+        for escaped in [
+            "a*b",
+            "*",
+            "/d/**",
+            "\\",
+            "a\\",
+            "\\q",
+            "\\r",
+            "\\x4",
+            "\\x4g",
+            "\\x41",
+            "\\x0A",
+            "\\x0a",
+            "\\x09",
+            "\\x2f",
+            "a\\x2fb",
+            "\\x2e\\x2e",
+            "\\x5c",
+            "\\x2a",
+            "\\xc3\\xa9",
+            "a\nb",
+            "a\u{85}b",
+        ] {
+            assert_eq!(unescape_file_path(escaped), None, "{escaped:?}");
+        }
+    }
+}

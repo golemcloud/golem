@@ -1,32 +1,37 @@
 ///|
+#derive(Debug, Eq)
 pub(all) struct PathSegmentInfo {
   kind : PathSegmentKind
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum PathSegmentKind {
   Literal(String)
   PathVariable(String)
   RemainingPathVariable(String)
   SystemVariable(SystemVariableKind)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum SystemVariableKind {
   AgentType
   AgentVersion
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct QueryVarInfo {
   query_param_name : String
   variable_name : String
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug)
 pub suberror HttpPathParseError {
   HttpPathParseError(String)
-} derive(Debug)
+}
 
 ///|
 /// Parses an HTTP path and query string into structured segments and query variables.

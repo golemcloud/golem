@@ -88,7 +88,7 @@ Fingerprints that Golem writes are Golem metadata and are shown in clear as `tex
 
 The report keeps the metadata that Golem itself creates:
 
-- entry kinds and indices; `start_index`, `parent_start_index`, invocation IDs and delivery markers; the other oplog indices of entries, for example the target of a jump, a revert or an error retry;
+- entry kinds and indices; `start_index`, `parent_start_index`, invocation IDs and delivery markers; the other oplog indices of entries, for example the target of a revert or an error retry;
 - host function names and durable function types. A durable function that the agent code defines itself keeps its name too: that name is a name from customer code (B3);
 - the owner kind and agent mode of `Create`, and the span kind of a started span;
 - component revisions in the entry structure, retry state, log levels and `OplogErrorKind`;
@@ -116,7 +116,7 @@ The host-field allowlist keeps these fields of host calls. It applies only when 
 | A random-bytes request                                                                               | The length                                                                                                                                                              | The returned bytes                                                                                                                                                                                                    |
 | The agent types that `get-agent-type`, `get-all-agent-types` and `get-agent-type-by-agent-id` return | The agent type, constructor, method, parameter and dependency names, the types of the parameters and results, and the component revision, also without `--keep-shape` | Descriptions, prompt hints, HTTP and config details, the source language and the mode, and the implementing component and account                                                                                    |
 
-The Golem error types are also kept where they occur outside a `result`, for example inside an invocation result. They are `SerializableRpcError`, `SerializableHttpErrorCode`, `FileSystemError`, `SerializableP3FileSystemError`, `SerializableSocketError`, `SerializableP3SocketErrorCode`, `SerializableP3IpNameLookupError`, `SerializableStreamError`, `SerializableWebsocketError`, `SerializableRdbmsError`, `SecretRevealError`, `PermissionCardRevokeError`, `PermissionCardDeriveError`, `SerializablePermissionError`, `SerializableToolRpcError`, `SerializableP3HttpClientSendResult`, `SerializableHostFailureKind` and `AgentError`.
+The Golem error types are also kept where they occur outside a `result`, for example inside an invocation result. They are `SerializableRpcError`, `SerializableHttpErrorCode`, `FileSystemError`, `SerializableP3FileSystemError`, `SerializableSocketError`, `SerializableP3SocketErrorCode`, `SerializableP3IpNameLookupError`, `SerializableStreamError`, `SerializableWebsocketError`, `SerializableRdbmsError`, `SecretRevealError`, `PermissionCardRevokeError`, `PermissionCardDeriveError`, `SerializablePermissionError`, `SerializableToolRpcError`, `SerializableP3HttpClientSendResult` and `AgentError`.
 
 The agent types are declarations: the values that an agent was created with stay in its initialization invocation, and they are tokens. A component revision inside another host payload is a `golem:int` token. Other numbers and bools in host payloads, such as database query parameters and timeouts, are customer data with `scalar` tokens.
 
@@ -128,7 +128,7 @@ The allowlist also needs the type graph of a payload to equal the graph that the
 
 Each invocation shows its caller: the principal that started the chain (`original`), the principal that made the call (`immediate`) and the tokens presented at the entry point. The report keeps the kind of each principal (`user`, `account`, `agent`, `tool` or `anonymous`) and the way an account authenticated (`apiToken`, `bootstrapToken` or `signIn`). The issuer and the subject of each pair, the account and environment IDs, the agent type, the tool name, the authentication time of a user and the token IDs are tokens. The agent ID of an agent principal is an agent reference in clear, without an agent type (see [Tokens and the token key](#tokens-and-the-token-key)). The report never holds a user's claims: `--show-claims` and `--obfuscate` cannot be combined.
 
-An update shows its requester, the caller of the update request, in the same form: the `requester` of a pending update and of a queued manual update.
+An update or a control shows its requester, the caller of the request, in the same form: the `requester` of a pending update, of a queued manual update, and of the `Resumed`, `ResumeRequested`, `CancelPendingInvocation`, `SimulatedCrash`, `Revert`, `ActivatePlugin` and `DeactivatePlugin` entries. A `Resumed` or `CancelPendingInvocation` entry of internal work has no requester, and an `Interrupted` entry records only its time, because only Golem interrupts an agent.
 
 ## Table B: documented exceptions
 
@@ -256,7 +256,7 @@ See [Searching for oplog entries](/next/cli/agents#searching-for-oplog-entries) 
 
 The CLI reads the pages one after the other, and the agent can run during the export. The report holds tokens, so it cannot be replayed or imported into Golem.
 
-Before the first read and after the last read, the CLI reads the `Create` entry of the agent and compares the fingerprints. When the agent was deleted and created again during the export, the export fails. A page read that fails, for example a read that you are not allowed to make, also fails the export. A failed read of one omitted entry does not fail the export (see [Large entries and coverage](#large-entries-and-coverage)).
+Before the first read, the CLI reads the `Create` entry of the agent and keeps its fingerprint. Every later read sends this fingerprint, and the server answers a read of another incarnation of the agent as a missing agent. When a page read finds no agent, the CLI reads the `Create` entry once more without the fingerprint. When that read finds another fingerprint, the agent was deleted and created again during the export, and the export fails with "The agent was deleted and created again during the export". Otherwise the agent was deleted, or you may no longer read it, and the export fails with "The agent can no longer be read during the export". The two answers never tell a denied read apart from a missing agent. A page read that fails for another reason also fails the export. A failed read of one omitted entry does not fail the export (see [Large entries and coverage](#large-entries-and-coverage)).
 
 The export also fails when the entry at index 1 is not a `Create` entry, or when the oplog page omits the `Create` entry and its size is above `--max-entry-bytes`: the export needs its fingerprint. For a `Create` entry that is too large, export again with a larger `--max-entry-bytes`.
 
@@ -273,7 +273,7 @@ An `End` or `Cancelled` entry needs the host function of its `Start` for table A
 The coverage document has these fields:
 
 - `incomplete`: `true` when `hydrationFailures` or `startUnknown` has `discovered` greater than 0. `schemaLessRpcValues` and `hostTypeMismatches` do not make a report incomplete.
-- `hydrationFailures`, `startUnknown`, `schemaLessRpcValues` and `hostTypeMismatches`: each list is `{ shown, discovered }`. `shown` holds at most 100 items, and `discovered` counts all of them. A `hydrationFailures` item is `{ index, kind, size, reason }`, a `startUnknown` item is `{ index, startIndex }`, and a `schemaLessRpcValues` item is `{ index, path }`, where `path` is `request.input`, `response.result.ok` or `response.result.completed.ok`. A `hostTypeMismatches` item is `{ index, direction }`, where `direction` is `request` or `response`.
+- `hydrationFailures`, `startUnknown`, `schemaLessRpcValues` and `hostTypeMismatches`: each list is `{ shown, discovered }`. `shown` holds at most 100 items, and `discovered` counts all of them. Each item has the `agentId` of the agent whose entry it names, in clear and without the agent type. A `hydrationFailures` item is `{ agentId, index, kind, size, reason }`, a `startUnknown` item is `{ agentId, index, startIndex }`, and a `schemaLessRpcValues` item is `{ agentId, index, path }`, where `path` is `request.input`, `response.result.ok` or `response.result.completed.ok`. A `hostTypeMismatches` item is `{ agentId, index, direction }`, where `direction` is `request` or `response`. The text output prints the agent ID before the index of each item.
 - `notes`: the `--keep-scalars` note (see [`--keep-scalars`](#--keep-scalars)).
 
 ## Reading the report
@@ -324,7 +324,7 @@ Every node of the report has a `kind`. A `body` is a `record` whose field names 
 
 - The CLI reads the `Create` entry before the server starts. A failure there, also an omitted `Create` entry above `--max-entry-bytes`, stops the command.
 - The served page holds the export header, the start index, the query and the page size, and no component name or component ID. The header `root` holds the agent ID in clear, and the page shows the root as `Type[<uuid>]`.
-- Each page request checks the `Create` entry before and after the page. When the agent was deleted and created again, the request answers HTTP 409 with the text "The agent was deleted and created again. Restart the viewer to read the new agent." The status request of the viewer answers the same.
+- Each page request sends the fingerprint of the `Create` entry that the CLI read at the start. When the agent was deleted and created again, the request answers HTTP 409 with the text "The agent was deleted and created again. Restart the viewer to read the new agent." The status request of the viewer answers the same. When the agent was deleted, or you may no longer read it, a page request answers HTTP 404 with the text "The agent can no longer be read."
 - The status panel gets only these status fields of the agent: `status`, `lastOplogIndex`, `retryCount`, `componentRevision`, `pendingInvocationCount`, `skippedRegions` and `deletedRegions`. It never gets the last error, the agent ID, `env` or config.
 - The banner shows the coverage of the pages that the viewer has loaded.
 - The search box keeps the query that you typed (see [Searching](#searching)).

@@ -14,10 +14,11 @@ pub type HostError = @durable-streams.DurableStreamError
 pub type ErrorKind = @durable-streams.DurableStreamErrorKind
 
 ///|
+#derive(Debug)
 pub suberror DurableStreamError {
   Remote(HostError)
   InvalidState(String)
-} derive(Debug)
+}
 
 ///|
 priv struct Retry {

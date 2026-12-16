@@ -20,6 +20,7 @@ use crate::services::shutdown::{self, Shutdown};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use golem_common::base_model::shard_lease;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::{
     ShardAssignment, ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseRevision,
 };
@@ -29,7 +30,7 @@ use golem_service_base::clients::shard_manager::{
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -92,6 +93,16 @@ pub trait ShardManagerService: Send + Sync {
 
     /// Graceful release of the shard lease. Never fails a shutdown.
     async fn deregister(&self);
+
+    /// Refuses work after an installation issuer mismatch.
+    fn check_registration(&self) -> Result<(), ShardManagerError> {
+        Ok(())
+    }
+
+    /// Waits for a fatal registration failure that must stop this executor.
+    async fn registration_failure(&self) -> ShardManagerError {
+        std::future::pending().await
+    }
 
     /// Runs the next renewal pass now instead of when its timer fires. Called when a push arrived
     /// from a shard manager process this executor does not follow: the renewal's answer names
@@ -232,6 +243,8 @@ pub struct GrpcShardManagerService {
     client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
     shard_service: Arc<dyn ShardService>,
     shutdown: Shutdown,
+    golem_issuer: Arc<OnceLock<GolemIssuer>>,
+    registration_failure: tokio::sync::watch::Sender<Option<ShardManagerError>>,
     /// The identity of this executor's shard lease. Regenerated whenever the
     /// manager answers `LeaseNotFound`, because from the manager's point of
     /// view this process is then a new instance at the same address.
@@ -282,11 +295,13 @@ impl GrpcShardManagerService {
         client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         shard_service: Arc<dyn ShardService>,
         shutdown: Shutdown,
+        golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<Self> {
         Self::new_with_rpc_deadline_floor(
             client,
             shard_service,
             shutdown,
+            golem_issuer,
             shard_lease::rpc_deadline_floor(),
         )
     }
@@ -297,12 +312,15 @@ impl GrpcShardManagerService {
         client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         shard_service: Arc<dyn ShardService>,
         shutdown: Shutdown,
+        golem_issuer: Arc<OnceLock<GolemIssuer>>,
         rpc_deadline_floor: Duration,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             client,
             shard_service,
             shutdown,
+            golem_issuer,
+            registration_failure: tokio::sync::watch::channel(None).0,
             executor_id: RwLock::new(Uuid::new_v4()),
             registration: RwLock::new(None),
             me: me.clone(),
@@ -543,6 +561,7 @@ impl GrpcShardManagerService {
         endpoint: ExecutorEndpoint,
         pod_name: Option<String>,
     ) -> Result<(usize, ShardLease), ShardManagerError> {
+        self.check_registration()?;
         *self.registration.write().unwrap() = Some((endpoint, pod_name.clone()));
 
         let registration = self
@@ -569,12 +588,28 @@ impl GrpcShardManagerService {
         // Started here rather than by the caller because this is the first
         // point at which a lease exists, and started unconditionally so that a
         // graceful shutdown always deregisters (a termination signal trips the
-        // same token). A grant with no expiry parks the loop on its shutdown arm
-        // and issues no RPCs at all.
+        // same token). This includes the stop after an issuer mismatch below,
+        // which would otherwise leave the granted lease on the manager. A grant
+        // with no expiry parks the loop on its shutdown arm and issues no RPCs
+        // at all.
         let cadence = renewal_interval_for(Some(registration.lease.expires_at), Instant::now());
         record_shard_lease_metrics_started();
         self.record_granted(cadence);
         self.start_renewal_loop(cadence);
+
+        let pinned = self
+            .golem_issuer
+            .get_or_init(|| registration.golem_issuer.clone());
+        if pinned != &registration.golem_issuer {
+            let error = ShardManagerError::InvalidRequest(format!(
+                "Registration returned Golem issuer {}, but this executor pinned {}",
+                registration.golem_issuer, pinned
+            ));
+            self.registration_failure.send_replace(Some(error.clone()));
+            self.shard_service.clear_assignment();
+            self.shutdown.cancel();
+            return Err(error);
+        }
 
         Ok((number_of_shards, registration.lease))
     }
@@ -587,6 +622,9 @@ impl GrpcShardManagerService {
     /// [`AnnouncementSingleFlight`] instead of awaiting it inline, so a slow sweep cannot stall the
     /// next renewal RPC.
     async fn renew_shard_lease_internal(&self) -> (RenewalDelay, bool) {
+        if self.check_registration().is_err() {
+            return (None, false);
+        }
         let held = match self.shard_service.current_assignment() {
             Ok(assignment) => assignment.held_epochs(),
             Err(error) => {
@@ -720,6 +758,22 @@ fn renewal_interval_for(expires_at: Option<Instant>, now: Instant) -> RenewalDel
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl ShardManagerService for GrpcShardManagerService {
+    fn check_registration(&self) -> Result<(), ShardManagerError> {
+        match self.registration_failure.borrow().as_ref() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn registration_failure(&self) -> ShardManagerError {
+        let mut failure = self.registration_failure.subscribe();
+        let received = failure
+            .wait_for(Option::is_some)
+            .await
+            .expect("the registration service owns the failure sender");
+        received.as_ref().unwrap().clone()
+    }
+
     fn renew_now(&self) {
         self.renew_now.notify_one();
     }

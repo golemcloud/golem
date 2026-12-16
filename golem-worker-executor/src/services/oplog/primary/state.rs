@@ -326,14 +326,16 @@ impl PrimaryOplogState {
     }
 
     /// Trims the entries an archive transfer has copied, asserting the epoch this oplog was opened
-    /// with in the same step. A refusal removes nothing and latches the fence: the oplog belongs to
-    /// a newer owner, whose own transfer decides what leaves it, so there is nothing to retry. Any
-    /// other failure is returned for the archive maintenance to retry later.
-    pub(super) async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<(), String> {
+    /// with in the same step. A refusal removes nothing and latches and returns the fence.
+    /// Any other failure is returned for the archive maintenance to retry later.
+    /// With `claim`, the trim lands only while the agent's archive write claim still holds it.
+    pub(super) async fn try_drop_prefix(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<(), OplogError> {
         record_oplog_call("drop_prefix");
-        if self.fence.get().is_some() {
-            return Ok(());
-        }
+        refuse_if_fenced(self.fence.get())?;
 
         let is = self.indexed_storage.clone();
         let namespace = self.namespace.clone();
@@ -345,9 +347,23 @@ impl PrimaryOplogState {
             let ns = namespace.clone();
             let key = key.clone();
             async move {
-                is.with("oplog", "drop_prefix")
-                    .drop_prefix(ns, &key, dropped_id, shard_epoch)
-                    .await
+                match claim {
+                    Some(claim) => {
+                        is.drop_prefix_if_archive_claim(
+                            ns,
+                            &key,
+                            dropped_id,
+                            shard_epoch,
+                            claim.bytes(),
+                        )
+                        .await
+                    }
+                    None => is
+                        .with("oplog", "drop_prefix")
+                        .drop_prefix(ns, &key, dropped_id, shard_epoch)
+                        .await
+                        .map(|()| true),
+                }
             }
         })
         .await;
@@ -355,7 +371,10 @@ impl PrimaryOplogState {
             record_epoch_verdict("drop_prefix", &trimmed);
         }
         match trimmed {
-            Ok(()) => Ok(()),
+            Ok(true) => Ok(()),
+            Ok(false) => Err(OplogError::Maintenance(format!(
+                "the archive write claim of '{key}' changed before its trim"
+            ))),
             Err(error @ IndexedStorageError::Fenced { .. }) => {
                 let fence = OplogFence::refused(self.owned_agent_id.agent_id(), error);
                 if self.fence.set(fence.clone()).is_ok() {
@@ -366,11 +385,11 @@ impl PrimaryOplogState {
                         "Oplog trim fenced: the shard has a new owner, refusing further writes"
                     );
                 }
-                Ok(())
+                Err(OplogError::Fenced(fence))
             }
-            Err(error) => Err(format!(
+            Err(error) => Err(OplogError::Maintenance(format!(
                 "Indexed storage operation 'drop_prefix' failed for key '{key}': {error}"
-            )),
+            ))),
         }
     }
 }

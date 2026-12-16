@@ -226,7 +226,7 @@ pub(super) fn derive_error_to_permission_error(
 mod tests {
     use super::*;
     use golem_common::model::oplog::OplogIndex;
-    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
     use test_r::test;
 
     #[test]
@@ -239,8 +239,7 @@ mod tests {
 
         let Some(WorkerExecutorError::OplogFailed {
             agent_id: failed,
-            details,
-            ..
+            failure: OplogFailure::Failed { details },
         }) = error.downcast_ref::<WorkerExecutorError>()
         else {
             panic!("expected an unreadable oplog, got {error:?}");

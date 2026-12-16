@@ -320,7 +320,7 @@ pub async fn provision_descriptors(
                     .await
                     .map_err(|error| {
                         anyhow::anyhow!(
-                            "failed to extract built-in export '{}@{}': {error}",
+                            "failed to extract built-in export '{}@{}': {error:#}",
                             descriptor.export_name,
                             descriptor.release_version
                         )
@@ -664,9 +664,9 @@ async fn upload_component(
             ComponentCreation {
                 package_metadata: None,
                 component_name: name.clone(),
-                config_schema: Default::default(),
                 component_provision_config: Default::default(),
                 agent_types: vec![],
+                oplog_processor_config: None,
                 agent_type_provision_configs: BTreeMap::new(),
                 tools: tools.clone(),
                 tool_deployment_configs,
@@ -738,9 +738,9 @@ async fn upload_component(
                     ComponentUpdate {
                         package_metadata: None,
                         current_revision: existing.revision,
-                        config_schema: None,
                         component_provision_config: None,
                         agent_types: None,
+                        oplog_processor_config: None,
                         agent_type_provision_config_updates: None,
                         tools: Some(tools.clone()),
                         tool_deployment_config_updates: Some(tool_deployment_config_updates),

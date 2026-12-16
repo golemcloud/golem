@@ -70,6 +70,13 @@ entity `Start`.
 
 - `set_entity_invocation_scope` installs the card as `inherited_invocation_scope`, separate from
   `invocation_scope_card`, so `self_wallet` never hands the caller's scope to middleware code.
+- `set_entity_invocation_scope` also installs the call's `EntityCallIdentity`: the tool call's
+  caller and, for a middleware layer, the wrapped tool from the pinned plan.
+  `instantiate_entity_with_scope` installs both before the component starts, so start-up code
+  (the core module's `_initialize`, which runs Rust constructors) reads the call's caller and calls
+  out as the wrapped tool. Removing the scope removes both. The code of an open entity invocation
+  that has no caller gets `MissingCaller::into_host_error`, a permanent host error: the invocation
+  fails once and never acts as the agent.
 - The inherited scope applies as soon as it is installed. The entity's first live authority
   boundary checks its roots with the card service; an unknown root is an error, as in the primary
   Store after replay. A revoked or expired root removes the inherited scope, as it removes the
@@ -90,6 +97,30 @@ entity `Start`.
   settlement. Result observer loss or sibling refresh cannot erase another contribution. Generation
   matching and serialized activation/cache removal prevent old cleanup from removing replacement
   interest. Accepted wallet work retains candidate interest until canonical publication takes over.
+
+### Env overlay
+
+An external tool start (`invoke-tool`, the session protocol's `toolStart`, hosted or not) may carry
+an env overlay: names and values that its starter supplies, such as the CLI's `TERM`, `COLUMNS`
+and `LINES`. The executor knows nothing about what they mean.
+
+- `AgentInvocation::ExternalTool` records it in `PendingAgentInvocation`, and it is part of the
+  caller request (`same_caller_request`): the same key with another overlay is a key conflict.
+  The resume of a session never carries it.
+- `EntityInvocationRequest.env_overlay` records it with the entity `Start`, like
+  `authority_wallet`. `from_started_request` copies it into `EntityInvocationScope` live and on
+  replay, so a body that finishes live after a restart sees the original values; the overlay is
+  never re-read from the restarted request.
+- A tool call made from an entity Store copies that Store's scope overlay into its callee's
+  request (`dispatch_tool_attempt`), so it reaches every depth, middleware included. The native
+  external-tool task passes the accepted invocation's overlay. A call from the primary Store
+  carries none: the primary Store is shared by all invocations of the owner and keeps no
+  per-invocation overlay.
+- `build_filtered_environment` applies the scope's overlay after the `env:read` filter of the
+  owner's env and the Golem variables (`AgentConfig::apply_env_overlay`). The overlay is the
+  starter's data, so it is not filtered; it never replaces `GOLEM_*`, `TMPDIR`, `TOOL_TMP` or
+  `TOOL_CONFIG`. The guest's `get-environment` records the admitted view, so completed replay
+  returns the recorded values.
 
 ### Wallet publication and historical reconstruction
 
@@ -292,7 +323,10 @@ stderr while draining both outputs concurrently with stdin.
 
 `worker/invocation.rs` drives `invoke_external_tool` through a registered `NativeToolTask` under
 the same invocation start, deadline, principal/scope, tail settlement and committed completion as
-methods. Registering the task lets Wasmtime account for pending host I/O rather than reporting an
+methods. On an agent that is not serial, `spawn_export` spawns a Store task of the busy period,
+scoped to the tool invocation's own key, that runs the same task inline
+(`ExternalToolCall::run_in_task`), so its body overlaps the agent's methods and other tool
+invocations, and a host error of the body names the tool invocation in the `Error` entry. Registering the task lets Wasmtime account for pending host I/O rather than reporting an
 idle-store deadlock. Native dispatch uses the same entity boundary without an outer call-tool
 `Start`; its root result is delivered directly, with no guest completion marker. Replay runs the
 dispatcher again using the activation pinned when the invocation was accepted and reconstructs
@@ -307,7 +341,7 @@ An `ExternalTool` result invalidates read-only method caches even when it contai
 the body may have mutated owner state before returning that error.
 
 Tool owners use the resolved component baseline, never an arbitrary exported agent schema. A
-component-implemented standalone invocation persists `OwnerKind::StandaloneTool` (wire value 3)
+standalone invocation persists `OwnerKind::StandaloneTool` (wire value 2)
 and a non-reserved tool type tag. Its T3 address derives from the environment, registered tool
 type ID and invocation's unique part; that unique part is also its `InvocationId`. `Create`
 records the tool name, command path, invocation ID, caller and full `ToolActivationSnapshot`,
@@ -315,10 +349,13 @@ along with the component revision. Fresh creation validates the expected deploym
 command before Create. Pending derives its activation from the returned owner's winning Create
 pin, never an independently resolved candidate. Before Pending is accepted, an expected deployment
 revision must match that winning pin, including Create-only recovery and concurrent creation.
-Already-accepted same-key retries retain the recorded invocation. Existing owners need no deployment or discovery
-lookup, including after a crash between Create and Pending. Acceptance still requires committed
-Pending. Another component or argument set at the same address is an idempotency conflict, not
-another invocation.
+Already-accepted same-key retries retain the recorded invocation. Existing executor owners need no
+activation discovery, including after a crash between Create and Pending. Raw named submissions
+use the current registry command presentation before finding that owner; a changed alias target
+selects a different invocation. Imported tool presentations come from current middleware, so
+retained-owner routing needs no upstream discovery. Acceptance still requires committed Pending.
+Another component or argument set at the same address is an idempotency conflict, not another
+invocation.
 
 Standalone processor selection uses that pin: tool installations, then each middleware occurrence's
 installations in chain order. Repeated environment grants share one checkpoint and use the first
@@ -332,16 +369,16 @@ checkpoints requires an oplog grant for index 1 as well as the supplied and dive
 Guest standalone page/search reads also require index 1, including incomplete-call repair. An
 already-resolved identity is not authority to disclose processor parameters from its Create pin.
 
-`RunningWorker::create_instance` reads owner
-metadata and instantiates that component through `InstanceHost::instantiate`, with normal executable,
-linear-memory, filesystem and concurrent-agent admission. Component/core initializers run, but no
-agent type or constructor parameters are selected and no `AgentInitialization` is queued.
-Ephemeral preparation replays initialization only for a resolved typed agent owner, not merely
-because the component exports agent schemas. The pending external-tool invocation starts once,
-through the normal live queue after preparation.
+`RunningWorker::create_instance` selects the primary runtime from the Create activation before
+loading an executable. Component and package tools retain the component's primary Store and
+instance, including core initialization, but select no agent type or constructor parameters and
+queue no `AgentInitialization`. Host and MCP-imported tools retain the actual owner context with
+no primary Store or instance and no component executable load. Both variants retain filesystem
+preparation, owner resources and concurrent-agent admission. Wasm middleware still instantiates
+its own entity Stores. The pending invocation starts through the same live queue after preparation.
 
 Standalone owners use durable mode, the normal recovery index, pending queue and scheduled wakes.
-Their primary Store and tool bodies reconstruct after loss; completed host effects replay from
+Their primary context and tool bodies reconstruct after loss; completed host effects replay from
 the oplog. Pending and scheduled invocations can be cancelled. Fork, update, revert and snapshots
 are refused; management reports `NotAnAgent` for both kinds of tool owner.
 
@@ -358,14 +395,34 @@ then uses normal `Worker::delete`. A larger lifetime atomically reschedules the 
 a smaller lifetime does not pull existing timers forward. An archive action on a deleted owner
 does nothing.
 
-Host and MCP-imported tools keep `OwnerKind::EphemeralExternalTool`, tag 0 and ordinary ephemeral admission, unloading and retention: one accepted key,
-concurrent same-key convergence, and no restart of accepted incomplete work after Store or executor
-loss. During core initialization as well as tool execution, the invocation loop turns recovery
-decisions into a terminal interruption and closes the owner rather than starting a replacement Store.
-Reconstructed owners exist only for observation. Updates, guest snapshots and revert are rejected;
-delete, interrupt and result lookup use exact-existing access rather than creating a guest agent.
-`ComponentMetadata::owner_plugins` selects baseline or agent-type installations using the persisted
-kind, including for oplog forwarding and public plugin descriptions.
+Host-only execution shares the actual primary context temporarily with the native tool driver.
+The interruption and suspension boundary includes parent settlement, supervisor/helper joins and
+recovery of exclusive ownership. Cancellation marks primary stream teardown before destroying the
+invocation future. A fenced stdin pump leaves its durable source open for reconstruction; a genuine
+reader drop still cancels it. If the boundary ends with a shared context, an owned envelope retains the
+selected trap or typed infrastructure error, retry policy data and stream obligation outside that
+context. Preparation aborts before exclusive lifecycle hooks or readiness publication. The existing
+outer loop disposes the generation before settling the envelope. A late pending interrupt keeps its
+retry decision, permit-reacquisition flag and queue disposition; fencing and fatal oplog errors keep
+priority. Typed stream-terminal storage errors remain infrastructure failures, not semantic stops.
+Dropping the generation uses the same owner teardown and outer-loop reconstruction as a Wasm primary. Completed external calls
+replay their recorded results; incomplete calls repair under their original Start and runtime
+authority. The component baseline supplies provenance and configuration, not a second execution
+or processor-selection path. Automatic snapshots remain disabled for standalone owners.
+
+### Native host operations
+
+`NativeToolContext<Ctx>` retains the real context through `SharedDurableContext`; it is not a dummy Store. Shared host algorithms use `DurableAccess` for synchronous context windows and owned state across awaits. `NativeReconstructionSpawner` owns their continuations for the current generation. Keep guest resource-table/Accessor wiring at the guest boundary, and native owned-value wiring at the native boundary; do not copy the durability algorithm to add a native frontend.
+
+`custom_durable_call` accepts arbitrary `IntoSchema` input and schema-typed `Result<Output, Error>`, with `FromSchema` for replay. It records the dynamic function name and `HostRequest::Custom`/`HostResponse::Custom`, using the guest custom-scope registry and child checks. Completed replay skips the closure and its subtree; incomplete repair reruns the whole body under its original Start/key, including completed nested calls, as the guest SDK does. Reserve the root logical key position even when replay skips the completed body, so the next root call retains its identity. Calls inside a custom body must not consume that root sequence. The inner result is durable; an outer error leaves repairable work incomplete. Remote deduplication still requires peer support for the key, and the closure must enforce operation-specific authorization using its captured `AuthCtx`.
+
+Native `send_http` uses `send_with_durability` and `HttpConsumeBodyTask`, not a second HTTP recorder. `HttpSendAccess` separates guest resources from native owned requests and responses. Both paths retain permission/quota checks, managed headers, request-body recording, retries and response-body resumption. The native frontend buffers request/response bodies, returns filtered trailers, and returns body errors instead of a successful partial response. Native sends are cancellable; their drop guard closes the span even if the context survives. Request versions are restricted to HTTP/1.1 and exposed response versions normalize to HTTP/1.1 because the WASI head records no transport version. This frontend does not expose streaming HTTP bodies or every WIT resource method.
+
+Native `open_file`, `NativeFileReader` and `NativeFileWriter` use the guest descriptor routing, P3 stream tasks, permissions, per-chunk effects/acknowledgements, generation handles and recorded filesystem order. They do not mutate host paths directly or hold an owner-wide lane. A native call can overlap async guest invocations on the same filesystem. Reconstruction rebuilds both sets of effects in recorded order. Descriptor rights and filesystem capability checks remain mandatory. A cancelled native read retains pending bytes for the next read; writer finish drains an accepted pending acknowledgement before closing. Keep typed filesystem errors rather than converting them to formatted strings.
+
+`FilesystemGenerationHandle::call_when_ready` can wait between replay drain and resident publication without holding a call lease. It retries refused admission only, never an admitted backend effect, and retains the invocation's drain boundary. Only completed reconstruction of that same generation releases the wait; invocation closure or generation sealing wakes it with refusal.
+
+A refused stream commit poisons its producer even when storage accepted the batch but did not return a successful receipt. The poisoned attachment cannot certify publication of its stored terminals. Infrastructure failures abort that attachment with a typed gRPC status after its queued frames, rather than sending `Finished` before open streams terminate or silently closing the response. Start and resumed attachments use the same transport path, and the status retains the existing `WorkerExecutionError` wire details. A fresh attachment reconstructs committed terminals and session completion from history; ordinary invocation failures still publish stream terminals before `Finished(Failure)`.
 
 Secret-bearing success and custom-error responses pass through the durable
 `GolemToolResponseSecretHoldAdmission` read. Completed replay restores its recorded allow/deny
@@ -797,6 +854,6 @@ active_stream_crash_replays_pinned_activation_with_fresh_attachments,
 deterministic_stream_crash_checkpoint_matrix,
 capable_terminal_lane_return_and_delayed_publication_survive_crash}` and
 `tests/tool_discovery.rs`. These use an in-process tokio crash-checkpoint server
-(`start_crash_checkpoint_server`), so they stay within the no-external-process rule.
+(`CrashCheckpointServer` from `golem-worker-executor-test-utils`), so they stay within the no-external-process rule.
 Middleware tests in `tests/tool_streaming.rs` additionally cover pinned multilayer traversal,
 overlapping calls, detached observers, typed input/output projections and restart between items.

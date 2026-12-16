@@ -13,30 +13,49 @@
 // limitations under the License.
 
 use crate::WorkerExecutorTestDependencies;
+use crate::persistent_storage::{fresh_postgres_database, isolated_redis_kvs};
 use async_trait::async_trait;
-use golem_common::config::DbPostgresConfig;
-use golem_common::config::RedisConfig;
+use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use golem_common::config::DbSqliteConfig;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::redis::RedisPool;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::components::redis::Redis;
+use golem_test_framework::dsl::{GATE_TIMEOUT, within};
 use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
 use golem_worker_executor::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::multi_sqlite::MultiSqliteKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::namespace_routed::NamespaceRoutedKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
-use golem_worker_executor::storage::keyvalue::redis::RedisKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
 use pretty_assertions::assert_eq;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
-use url::Url;
 use uuid::{Uuid, uuid};
+
+const SVC: &str = "test";
+const API: &str = "api";
+const ENTITY: &str = "entity";
+
+/// The expiry `set_with_expiry_contract` writes, and how long it waits for that expiry to pass.
+const SHORT_EXPIRY: Duration = Duration::from_millis(50);
+const EXPIRY_ELAPSED: Duration = Duration::from_millis(250);
+
+fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
+    items.sort();
+    items
+}
+
+/// Removes the namespaces expired at the given Unix time in milliseconds, and answers how many.
+type ExpirySweep = Box<dyn Fn(i64) -> BoxFuture<'static, u64> + Send + Sync>;
 
 #[async_trait]
 trait GetKeyValueStorage: Debug {
@@ -45,7 +64,30 @@ trait GetKeyValueStorage: Debug {
     fn observes_expiry(&self) -> bool {
         false
     }
+
+    /// A fresh storage with its expiry sweep, for a backend that sweeps expired namespaces.
+    async fn swept_key_value_storage(
+        &self,
+    ) -> Option<(Arc<dyn KeyValueStorage + Send + Sync>, ExpirySweep)> {
+        None
+    }
+
+    /// A fresh PostgreSQL storage with its expiry sweep and a pool on its database, through
+    /// which a test holds locks that order its writers against the sweep.
+    async fn postgres_key_value_storage(&self) -> Option<PostgresStorageUnderTest> {
+        None
+    }
 }
+
+/// A PostgreSQL key-value storage, its expiry sweep and a pool on the same database.
+struct PostgresStorageUnderTest {
+    storage: Arc<dyn KeyValueStorage + Send + Sync>,
+    sweep: ExpirySweep,
+    pool: PgPool,
+}
+
+/// How many namespaces one sweep in the tests removes at most.
+const SWEEP_BATCH: i64 = 1000;
 
 struct InMemoryKeyValueStorageWrapper;
 
@@ -93,13 +135,39 @@ impl GetKeyValueStorage for SqliteKeyValueStorageWrapper {
         let tempdir = tempfile::tempdir().unwrap();
         let database = tempdir.path().join("kv.db").to_string_lossy().into_owned();
         self.tempdirs.lock().unwrap().push(tempdir);
-        let config = golem_common::config::DbSqliteConfig {
+        let config = DbSqliteConfig {
             database,
             max_connections: 10,
             foreign_keys: false,
         };
         let kvs = SqliteKeyValueStorage::configured(&config).await.unwrap();
         Arc::new(kvs)
+    }
+
+    async fn swept_key_value_storage(
+        &self,
+    ) -> Option<(Arc<dyn KeyValueStorage + Send + Sync>, ExpirySweep)> {
+        let tempdir = tempfile::tempdir().unwrap();
+        let database = tempdir.path().join("kv.db").to_string_lossy().into_owned();
+        self.tempdirs.lock().unwrap().push(tempdir);
+        let config = DbSqliteConfig {
+            database,
+            max_connections: 10,
+            foreign_keys: false,
+        };
+        let kvs = Arc::new(SqliteKeyValueStorage::configured(&config).await.unwrap());
+        let swept = kvs.clone();
+        let sweep: ExpirySweep = Box::new(move |now| {
+            let swept = swept.clone();
+            async move {
+                swept
+                    .remove_expired_namespaces(now, SWEEP_BATCH)
+                    .await
+                    .unwrap()
+            }
+            .boxed()
+        });
+        Some((kvs, sweep))
     }
 }
 
@@ -131,6 +199,27 @@ impl GetKeyValueStorage for MultiSqliteKeyValueStorageWrapper {
         let kvs = MultiSqliteKeyValueStorage::new(&path, 10, true);
         Arc::new(kvs)
     }
+
+    async fn swept_key_value_storage(
+        &self,
+    ) -> Option<(Arc<dyn KeyValueStorage + Send + Sync>, ExpirySweep)> {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path().to_path_buf();
+        self.tempdirs.lock().unwrap().push(tempdir);
+        let kvs = Arc::new(MultiSqliteKeyValueStorage::new(&path, 10, true));
+        let swept = kvs.clone();
+        let sweep: ExpirySweep = Box::new(move |now| {
+            let swept = swept.clone();
+            async move {
+                swept
+                    .remove_expired_namespaces(now, SWEEP_BATCH)
+                    .await
+                    .unwrap()
+            }
+            .boxed()
+        });
+        Some((kvs, sweep))
+    }
 }
 
 #[test_dep(scope = Shared, tagged_as = "sqlite")]
@@ -160,39 +249,56 @@ impl Debug for PostgresKeyValueStorageWrapper {
 #[async_trait]
 impl GetKeyValueStorage for PostgresKeyValueStorageWrapper {
     async fn get_key_value_storage(&self) -> Arc<dyn KeyValueStorage + Send + Sync> {
-        let db_name = format!("kv_{}", Uuid::new_v4().simple());
-
-        let admin_pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.postgres.public_connection_string())
-            .await
-            .expect("Cannot create postgres admin pool");
-
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\";"))
-            .execute(&admin_pool)
-            .await
-            .expect("Cannot create postgres test database");
-
-        let postgres = DbPostgresConfig {
-            host: "localhost".to_string(),
-            database: db_name,
-            username: "postgres".to_string(),
-            password: "postgres".to_string(),
-            port: Url::parse(&self.postgres.public_connection_string())
-                .expect("Invalid postgres connection string")
-                .port()
-                .expect("Postgres connection string missing port"),
-            max_connections: 10,
-            schema: None,
-            acquire_timeout: None,
-        };
-
+        let postgres = fresh_postgres_database(&self.postgres, "kv").await;
         let config = KeyValueStoragePostgresConfig { postgres };
 
         let kvs = PostgresKeyValueStorage::configured(&config)
             .await
             .expect("Cannot create postgres key value storage");
         Arc::new(kvs)
+    }
+
+    async fn swept_key_value_storage(
+        &self,
+    ) -> Option<(Arc<dyn KeyValueStorage + Send + Sync>, ExpirySweep)> {
+        self.postgres_key_value_storage()
+            .await
+            .map(|under_test| (under_test.storage, under_test.sweep))
+    }
+
+    async fn postgres_key_value_storage(&self) -> Option<PostgresStorageUnderTest> {
+        let postgres = fresh_postgres_database(&self.postgres, "kv_swept").await;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(
+                &self
+                    .postgres
+                    .public_connection_string_to_db(&postgres.database),
+            )
+            .await
+            .expect("Cannot connect to the postgres test database");
+        let config = KeyValueStoragePostgresConfig { postgres };
+        let kvs = Arc::new(
+            PostgresKeyValueStorage::configured(&config)
+                .await
+                .expect("Cannot create postgres key value storage"),
+        );
+        let swept = kvs.clone();
+        let sweep: ExpirySweep = Box::new(move |now| {
+            let swept = swept.clone();
+            async move {
+                swept
+                    .remove_expired_namespaces(now, SWEEP_BATCH)
+                    .await
+                    .unwrap()
+            }
+            .boxed()
+        });
+        Some(PostgresStorageUnderTest {
+            storage: kvs,
+            sweep,
+            pool,
+        })
     }
 }
 
@@ -219,49 +325,10 @@ impl Debug for NamespaceRoutedKeyValueStorageWrapper {
 #[async_trait]
 impl GetKeyValueStorage for NamespaceRoutedKeyValueStorageWrapper {
     async fn get_key_value_storage(&self) -> Arc<dyn KeyValueStorage + Send + Sync> {
-        let random_prefix = Uuid::new_v4();
-        let redis_pool = RedisPool::configured(&RedisConfig {
-            host: self.redis.public_host(),
-            port: self.redis.public_port(),
-            database: 0,
-            tracing: false,
-            pool_size: 1,
-            retries: Default::default(),
-            key_prefix: random_prefix.to_string(),
-            username: None,
-            password: None,
-            tls: false,
-        })
-        .await
-        .expect("Cannot create redis pool for routed kvs");
         let redis_storage: Arc<dyn KeyValueStorage + Send + Sync> =
-            Arc::new(RedisKeyValueStorage::new(redis_pool));
+            isolated_redis_kvs(self.redis.public_host(), self.redis.public_port()).await;
 
-        let db_name = format!("kv_routed_{}", Uuid::new_v4().simple());
-        let admin_pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&self.postgres.public_connection_string())
-            .await
-            .expect("Cannot create postgres admin pool");
-
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\";"))
-            .execute(&admin_pool)
-            .await
-            .expect("Cannot create postgres test database for routed kvs");
-
-        let postgres = DbPostgresConfig {
-            host: "localhost".to_string(),
-            database: db_name,
-            username: "postgres".to_string(),
-            password: "postgres".to_string(),
-            port: Url::parse(&self.postgres.public_connection_string())
-                .expect("Invalid postgres connection string")
-                .port()
-                .expect("Postgres connection string missing port"),
-            max_connections: 10,
-            schema: None,
-            acquire_timeout: None,
-        };
+        let postgres = fresh_postgres_database(&self.postgres, "kv_routed").await;
         let postgres_config = KeyValueStoragePostgresConfig { postgres };
         let postgres_storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(
             PostgresKeyValueStorage::configured(&postgres_config)
@@ -375,14 +442,11 @@ async fn get_set_get(
     let key = "key";
     let value = "value".as_bytes();
 
-    let result1 = kvs
-        .get("test", "api", "entity", ns.clone(), key)
+    let result1 = kvs.get(SVC, API, ENTITY, ns.clone(), key).await.unwrap();
+    kvs.set(SVC, API, ENTITY, ns.clone(), key, value)
         .await
         .unwrap();
-    kvs.set("test", "api", "entity", ns.clone(), key, value)
-        .await
-        .unwrap();
-    let result2 = kvs.get("test", "api", "entity", ns, key).await.unwrap();
+    let result2 = kvs.get(SVC, API, ENTITY, ns, key).await.unwrap();
     assert_eq!(result1, None);
     assert_eq!(result2, Some(value.into()));
 }
@@ -402,22 +466,16 @@ async fn namespaces_are_separate(
     let value = "value".as_bytes();
     let value2 = "value2".as_bytes();
 
-    let result11 = kvs
-        .get("test", "api", "entity", ns1.clone(), key)
+    let result11 = kvs.get(SVC, API, ENTITY, ns1.clone(), key).await.unwrap();
+    kvs.set(SVC, API, ENTITY, ns1.clone(), key, value)
         .await
         .unwrap();
-    kvs.set("test", "api", "entity", ns1.clone(), key, value)
+    let result12 = kvs.get(SVC, API, ENTITY, ns2.clone(), key).await.unwrap();
+    kvs.set(SVC, API, ENTITY, ns2.clone(), key, value2)
         .await
         .unwrap();
-    let result12 = kvs
-        .get("test", "api", "entity", ns2.clone(), key)
-        .await
-        .unwrap();
-    kvs.set("test", "api", "entity", ns2.clone(), key, value2)
-        .await
-        .unwrap();
-    let result21 = kvs.get("test", "api", "entity", ns1, key).await.unwrap();
-    let result22 = kvs.get("test", "api", "entity", ns2, key).await.unwrap();
+    let result21 = kvs.get(SVC, API, ENTITY, ns1, key).await.unwrap();
+    let result22 = kvs.get(SVC, API, ENTITY, ns2, key).await.unwrap();
     assert_eq!(result11, None);
     assert_eq!(result12, None);
     assert_eq!(result21, Some(value.into()));
@@ -442,18 +500,18 @@ async fn get_set_get_many(
 
     let result1 = kvs
         .get_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             [key1.to_string(), key2.to_string(), key3.to_string()].into(),
         )
         .await
         .unwrap();
     kvs.set_many(
-        "test",
-        "api",
-        "entity",
+        SVC,
+        API,
+        ENTITY,
         ns.clone(),
         &[(key1, value1), (key2, value2)],
     )
@@ -461,9 +519,9 @@ async fn get_set_get_many(
     .unwrap();
     let result2 = kvs
         .get_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             [key1.to_string(), key2.to_string(), key3.to_string()].into(),
         )
@@ -476,9 +534,9 @@ async fn get_set_get_many(
     );
     let repeated = kvs
         .get_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns,
             [key2, key3, key1, key2, key3, key1]
                 .map(str::to_string)
@@ -518,26 +576,26 @@ async fn get_all_returns_namespace_snapshot(
     };
 
     kvs.set_many(
-        "test",
-        "api",
-        "entity",
+        SVC,
+        API,
+        ENTITY,
         ns.clone(),
         &[("field1", b"value1"), ("field2", b"value2")],
     )
     .await
     .unwrap();
-    kvs.set("test", "api", "entity", other_ns, "field3", b"value3")
+    kvs.set(SVC, API, ENTITY, other_ns, "field3", b"value3")
         .await
         .unwrap();
 
-    let mut result = kvs.get_all("test", "api", "entity", ns).await.unwrap();
+    let mut result = kvs.get_all(SVC, API, ENTITY, ns).await.unwrap();
     result.sort_by(|(left, _), (right, _)| left.cmp(right));
 
     assert_eq!(
         result,
         vec![
-            ("field1".to_string(), bytes::Bytes::from_static(b"value1")),
-            ("field2".to_string(), bytes::Bytes::from_static(b"value2")),
+            ("field1".to_string(), Bytes::from_static(b"value1")),
+            ("field2".to_string(), Bytes::from_static(b"value2")),
         ]
     );
 }
@@ -564,9 +622,9 @@ async fn agent_invocation_result_index_is_separate_from_agent_status(
     };
 
     kvs.set(
-        "test",
-        "api",
-        "entity",
+        SVC,
+        API,
+        ENTITY,
         status_ns.clone(),
         "same-key",
         b"status-value",
@@ -574,9 +632,9 @@ async fn agent_invocation_result_index_is_separate_from_agent_status(
     .await
     .unwrap();
     kvs.set(
-        "test",
-        "api",
-        "entity",
+        SVC,
+        API,
+        ENTITY,
         result_index_ns.clone(),
         "same-key",
         b"result-index-value",
@@ -585,19 +643,19 @@ async fn agent_invocation_result_index_is_separate_from_agent_status(
     .unwrap();
 
     assert_eq!(
-        kvs.get("test", "api", "entity", status_ns, "same-key")
+        kvs.get(SVC, API, ENTITY, status_ns, "same-key")
             .await
             .unwrap(),
-        Some(bytes::Bytes::from_static(b"status-value"))
+        Some(Bytes::from_static(b"status-value"))
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", result_index_ns, "same-key",)
+        kvs.get(SVC, API, ENTITY, result_index_ns, "same-key",)
             .await
             .unwrap(),
-        Some(bytes::Bytes::from_static(b"result-index-value"))
+        Some(Bytes::from_static(b"result-index-value"))
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", next_result_index_ns, "same-key",)
+        kvs.get(SVC, API, ENTITY, next_result_index_ns, "same-key",)
             .await
             .unwrap(),
         None,
@@ -620,14 +678,14 @@ async fn set_if_not_exists(
     let value2 = "value2".as_bytes();
 
     let result1 = kvs
-        .set_if_not_exists("test", "api", "entity", ns.clone(), key, value1)
+        .set_if_not_exists(SVC, API, ENTITY, ns.clone(), key, value1)
         .await
         .unwrap();
     let result2 = kvs
-        .set_if_not_exists("test", "api", "entity", ns.clone(), key, value2)
+        .set_if_not_exists(SVC, API, ENTITY, ns.clone(), key, value2)
         .await
         .unwrap();
-    let result3 = kvs.get("test", "api", "entity", ns, key).await.unwrap();
+    let result3 = kvs.get(SVC, API, ENTITY, ns, key).await.unwrap();
     assert!(result1);
     assert!(!result2);
     assert_eq!(result3, Some(value1.into()));
@@ -650,9 +708,9 @@ async fn compare_and_set_many_contract(
 
     assert!(
         kvs.compare_and_set_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "coverage",
             None,
@@ -664,9 +722,9 @@ async fn compare_and_set_many_contract(
     );
     assert!(
         !kvs.compare_and_set_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "coverage",
             Some(b"wrong"),
@@ -681,23 +739,23 @@ async fn compare_and_set_many_contract(
         .unwrap()
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "row")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "row")
             .await
             .unwrap()
             .as_deref(),
         Some(b"first".as_slice())
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "loser-only")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "loser-only")
             .await
             .unwrap(),
         None
     );
     assert!(
         kvs.compare_and_set_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "coverage",
             Some(b"one"),
@@ -708,7 +766,7 @@ async fn compare_and_set_many_contract(
         .unwrap()
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "row")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "row")
             .await
             .unwrap()
             .as_deref(),
@@ -716,9 +774,9 @@ async fn compare_and_set_many_contract(
     );
     assert!(
         kvs.compare_and_set_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "absent-guard",
             None,
@@ -729,16 +787,16 @@ async fn compare_and_set_many_contract(
         .unwrap()
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "absent-guard")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "absent-guard")
             .await
             .unwrap(),
         None
     );
     assert!(
         kvs.compare_and_set_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "empty-guard",
             None,
@@ -750,9 +808,9 @@ async fn compare_and_set_many_contract(
     );
     assert!(
         !kvs.compare_and_set_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "empty-guard",
             None,
@@ -764,9 +822,9 @@ async fn compare_and_set_many_contract(
     );
     assert!(
         kvs.compare_and_set_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "empty-guard",
             Some(b""),
@@ -777,19 +835,17 @@ async fn compare_and_set_many_contract(
         .unwrap()
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "empty-guard")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "empty-guard")
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "row")
-            .await
-            .unwrap(),
+        kvs.get(SVC, API, ENTITY, ns.clone(), "row").await.unwrap(),
         None
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns, "overlap")
+        kvs.get(SVC, API, ENTITY, ns, "overlap")
             .await
             .unwrap()
             .as_deref(),
@@ -806,22 +862,14 @@ async fn compare_and_mutate_many_contract(
     let ns = cas_namespace();
     let expiry = Duration::from_secs(60);
 
-    kvs.set_with_expiry(
-        "test",
-        "api",
-        "entity",
-        ns.clone(),
-        "delete-me",
-        b"old",
-        expiry,
-    )
-    .await
-    .unwrap();
+    kvs.set_with_expiry(SVC, API, ENTITY, ns.clone(), "delete-me", b"old", expiry)
+        .await
+        .unwrap();
     assert!(
         kvs.compare_and_mutate_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "guard",
             None,
@@ -833,13 +881,13 @@ async fn compare_and_mutate_many_contract(
         .unwrap()
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "delete-me")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "delete-me")
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "written")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "written")
             .await
             .unwrap()
             .as_deref(),
@@ -848,9 +896,9 @@ async fn compare_and_mutate_many_contract(
 
     assert!(
         !kvs.compare_and_mutate_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "guard",
             Some(b"wrong"),
@@ -862,23 +910,20 @@ async fn compare_and_mutate_many_contract(
         .unwrap()
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "guard")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "guard")
             .await
             .unwrap()
             .as_deref(),
         Some(b"one".as_slice())
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "written")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "written")
             .await
             .unwrap()
             .as_deref(),
         Some(b"value".as_slice())
     );
-    assert_eq!(
-        kvs.get("test", "api", "entity", ns, "loser").await.unwrap(),
-        None
-    );
+    assert_eq!(kvs.get(SVC, API, ENTITY, ns, "loser").await.unwrap(), None);
 }
 
 #[test]
@@ -894,24 +939,17 @@ async fn compare_and_delete_flat_key_contract(
     let key = format!("flat-cas-delete:{}", Uuid::new_v4());
     let expiry = Duration::from_secs(60);
 
-    kvs.set("test", "api", "entity", namespace.clone(), &key, b"first")
+    kvs.set(SVC, API, ENTITY, namespace.clone(), &key, b"first")
         .await
         .unwrap();
-    kvs.set(
-        "test",
-        "api",
-        "entity",
-        namespace.clone(),
-        &key,
-        b"replacement",
-    )
-    .await
-    .unwrap();
+    kvs.set(SVC, API, ENTITY, namespace.clone(), &key, b"replacement")
+        .await
+        .unwrap();
     assert!(
         !kvs.compare_and_mutate_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             namespace.clone(),
             &key,
             Some(b"first"),
@@ -923,7 +961,7 @@ async fn compare_and_delete_flat_key_contract(
         .unwrap()
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", namespace.clone(), &key)
+        kvs.get(SVC, API, ENTITY, namespace.clone(), &key)
             .await
             .unwrap()
             .as_deref(),
@@ -931,9 +969,9 @@ async fn compare_and_delete_flat_key_contract(
     );
     assert!(
         kvs.compare_and_mutate_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             namespace.clone(),
             &key,
             Some(b"replacement"),
@@ -945,9 +983,7 @@ async fn compare_and_delete_flat_key_contract(
         .unwrap()
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", namespace, &key)
-            .await
-            .unwrap(),
+        kvs.get(SVC, API, ENTITY, namespace, &key).await.unwrap(),
         None
     );
 }
@@ -961,40 +997,37 @@ async fn set_with_expiry_contract(
     let ns = cas_namespace();
     storage
         .set_with_expiry(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             ns.clone(),
             "expiring",
             b"value",
-            Duration::from_millis(50),
+            SHORT_EXPIRY,
         )
         .await
         .unwrap();
     assert_eq!(
         storage
-            .get("test", "api", "entity", ns.clone(), "expiring")
+            .get(SVC, API, ENTITY, ns.clone(), "expiring")
             .await
             .unwrap()
             .as_deref(),
         Some(b"value".as_slice())
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let after_expiry = storage
-        .get("test", "api", "entity", ns, "expiring")
-        .await
-        .unwrap();
+    tokio::time::sleep(EXPIRY_ELAPSED).await;
+    let after_expiry = storage.get(SVC, API, ENTITY, ns, "expiring").await.unwrap();
     if kvs.observes_expiry() {
-        assert_eq!(after_expiry, None);
+        assert_eq!(after_expiry, None, "the value expired after SHORT_EXPIRY");
 
         let agent_id = crate::fresh_owned_agent_id();
         let fingerprint = AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001"));
         let physical_hash_key = format!("agent-status:{}:{fingerprint}", agent_id.storage_key());
         storage
             .set(
-                "test",
-                "api",
-                "entity",
+                SVC,
+                API,
+                ENTITY,
                 KeyValueStorageNamespace::Worker {
                     owned_agent_id: agent_id.clone(),
                 },
@@ -1006,9 +1039,9 @@ async fn set_with_expiry_contract(
         assert!(
             storage
                 .set_with_expiry(
-                    "test",
-                    "api",
-                    "entity",
+                    SVC,
+                    API,
+                    ENTITY,
                     KeyValueStorageNamespace::AgentStatus {
                         owned_agent_id: agent_id,
                         fingerprint,
@@ -1018,11 +1051,303 @@ async fn set_with_expiry_contract(
                     Duration::from_secs(60),
                 )
                 .await
-                .is_err()
+                .is_err(),
+            "an expiring write into an agent-status hash fails when its physical key holds a plain value"
         );
     } else {
-        assert_eq!(after_expiry.as_deref(), Some(b"value".as_slice()));
+        assert_eq!(
+            after_expiry.as_deref(),
+            Some(b"value".as_slice()),
+            "a backend that does not observe expiry keeps the value"
+        );
     }
+}
+
+/// A SQL backend records the expiry of an agent's cache namespace, and its sweep removes the
+/// namespace with its rows once it expired. A flat namespace, which all agents share, keeps its
+/// keys, and a namespace that a delete emptied keeps no expiry.
+#[test]
+async fn expired_cache_namespaces_are_swept_with_their_rows(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    let Some((storage, sweep)) = kvs.swept_key_value_storage().await else {
+        return;
+    };
+    let expiring = cas_namespace();
+    let lasting = cas_namespace();
+    let flat = KeyValueStorageNamespace::Worker {
+        owned_agent_id: crate::fresh_owned_agent_id(),
+    };
+    for (namespace, fields, expiry) in [
+        (&expiring, &["a", "b"][..], Duration::ZERO),
+        (&lasting, &["a"][..], Duration::from_secs(3600)),
+        (&flat, &["flat-key"][..], Duration::ZERO),
+    ] {
+        let sets = fields
+            .iter()
+            .map(|field| (*field, b"value".as_slice()))
+            .collect::<Vec<_>>();
+        assert!(
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace.clone(),
+                    "guard",
+                    None,
+                    &sets,
+                    &[],
+                    expiry,
+                )
+                .await
+                .unwrap()
+        );
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    assert_eq!(
+        sweep(now + 1000).await,
+        1,
+        "only the expired namespace goes"
+    );
+    let keys = |namespace: &KeyValueStorageNamespace| {
+        let storage = storage.clone();
+        let namespace = namespace.clone();
+        async move { sorted(storage.keys(SVC, API, namespace).await.unwrap()) }
+    };
+    assert_eq!(keys(&expiring).await, Vec::<String>::new());
+    assert_eq!(keys(&lasting).await, vec!["a".to_string()]);
+    assert_eq!(
+        storage
+            .get(SVC, API, ENTITY, flat.clone(), "flat-key")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"value".as_slice())
+    );
+
+    storage
+        .del_many(SVC, API, lasting.clone(), Arc::from(vec!["a".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep(now + 2 * 3600 * 1000).await,
+        0,
+        "the emptied namespace kept no expiry"
+    );
+
+    // An archival removes the status caches with compare-and-mutate calls that only delete.
+    let emptied_by_cas = cas_namespace();
+    let refused = cas_namespace();
+    for (namespace, expected, sets, deletions, applied) in [
+        (
+            &emptied_by_cas,
+            None,
+            &[("a", b"value".as_slice())][..],
+            &[][..],
+            true,
+        ),
+        (&emptied_by_cas, None, &[][..], &["a"][..], true),
+        (
+            &refused,
+            Some(b"missing".as_slice()),
+            &[("a", b"value".as_slice())][..],
+            &[][..],
+            false,
+        ),
+    ] {
+        assert_eq!(
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace.clone(),
+                    "guard",
+                    expected,
+                    sets,
+                    deletions,
+                    Duration::from_secs(3600),
+                )
+                .await
+                .unwrap(),
+            applied
+        );
+    }
+    assert_eq!(keys(&emptied_by_cas).await, Vec::<String>::new());
+    assert_eq!(
+        sweep(now + 2 * 3600 * 1000).await,
+        0,
+        "a namespace emptied by a deletion, or never written, keeps no expiry"
+    );
+}
+
+/// A compare-and-mutate that the compare refuses writes nothing, so it does not move the expiry
+/// of a namespace that holds rows: the namespace still expires at the deadline of its last
+/// write.
+#[test]
+async fn a_refused_compare_and_mutate_keeps_the_expiry_of_its_namespace(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    let Some((storage, sweep)) = kvs.swept_key_value_storage().await else {
+        return;
+    };
+    let namespace = cas_namespace();
+    for (expected, expiry, applied) in [
+        (None, Duration::ZERO, true),
+        (Some(b"wrong".as_slice()), Duration::from_secs(3600), false),
+    ] {
+        assert_eq!(
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace.clone(),
+                    "guard",
+                    expected,
+                    &[("guard", b"value".as_slice())],
+                    &[],
+                    expiry,
+                )
+                .await
+                .unwrap(),
+            applied
+        );
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    assert_eq!(
+        sweep(now + 1000).await,
+        1,
+        "the refused write did not renew the expiry"
+    );
+    assert_eq!(
+        storage.keys(SVC, API, namespace).await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+/// A sweep that removes an expired namespace while a compare-and-mutate waits for the lock of
+/// its expiry row: the write's absent-key compare matches, because the sweep removed the key too,
+/// and the namespace it writes still gets the write's expiry, so a later sweep removes it.
+#[test]
+async fn a_write_that_waited_for_a_sweep_keeps_the_expiry_of_its_namespace(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    let Some(PostgresStorageUnderTest {
+        storage,
+        sweep,
+        pool,
+    }) = kvs.postgres_key_value_storage().await
+    else {
+        return;
+    };
+    let namespace = cas_namespace();
+    // Setup: the namespace holds a row and its expiry has passed.
+    assert!(
+        storage
+            .compare_and_mutate_many(
+                SVC,
+                API,
+                ENTITY,
+                namespace.clone(),
+                "seed",
+                None,
+                &[("seed", b"value".as_slice())],
+                &[],
+                Duration::ZERO,
+            )
+            .await
+            .unwrap()
+    );
+
+    // Action: the sweep's transaction holds the expiry row while the write starts, and removes
+    // the namespace once the write waits for that row.
+    let mut sweeping = pool.begin().await.unwrap();
+    sqlx::query("SELECT namespace FROM kv_namespace_expiry FOR UPDATE;")
+        .execute(&mut *sweeping)
+        .await
+        .unwrap();
+    let write = tokio::spawn({
+        let storage = storage.clone();
+        let namespace = namespace.clone();
+        async move {
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace,
+                    "guard",
+                    None,
+                    &[
+                        ("guard", b"value".as_slice()),
+                        ("field", b"value".as_slice()),
+                    ],
+                    &[],
+                    Duration::from_secs(3600),
+                )
+                .await
+                .unwrap()
+        }
+    });
+    within(GATE_TIMEOUT, "the write to wait for the expiry row", async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock';",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH expired AS (DELETE FROM kv_namespace_expiry RETURNING namespace) DELETE FROM kv_storage WHERE namespace IN (SELECT namespace FROM expired);",
+    )
+    .execute(&mut *sweeping)
+    .await
+    .unwrap();
+    sweeping.commit().await.unwrap();
+
+    // Checks: the write matched and published its rows, and they expire with its deadline.
+    assert!(write.await.unwrap(), "the absent-key compare matches");
+    assert_eq!(
+        sorted(storage.keys(SVC, API, namespace.clone()).await.unwrap()),
+        vec!["field".to_string(), "guard".to_string()]
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert_eq!(
+        sweep(now + 1000).await,
+        0,
+        "the namespace does not expire before the write's deadline"
+    );
+    assert_eq!(
+        sweep(now + 2 * 3600 * 1000).await,
+        1,
+        "the namespace that the write published has an expiry"
+    );
+    assert_eq!(
+        storage.keys(SVC, API, namespace).await.unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -1034,34 +1359,38 @@ async fn namespace_routing_rejects_expiry_for_persistent_namespaces(
 
     let result = kvs
         .set_with_expiry(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             KeyValueStorageNamespace::RunningWorkers,
             "worker",
             b"value",
             Duration::from_secs(60),
         )
         .await;
-    assert!(result.is_err());
+    assert!(
+        result.is_err(),
+        "a persistent namespace rejects writes with expiry"
+    );
     assert_eq!(
         shared
             .get(
-                "test",
-                "api",
-                "entity",
+                SVC,
+                API,
+                ENTITY,
                 KeyValueStorageNamespace::RunningWorkers,
                 "worker"
             )
             .await
             .unwrap(),
-        None
+        None,
+        "a rejected write stores nothing"
     );
     let result = kvs
         .compare_and_mutate_many(
-            "test",
-            "api",
-            "entity",
+            SVC,
+            API,
+            ENTITY,
             KeyValueStorageNamespace::RunningWorkers,
             "guard",
             None,
@@ -1070,19 +1399,23 @@ async fn namespace_routing_rejects_expiry_for_persistent_namespaces(
             Duration::from_secs(60),
         )
         .await;
-    assert!(result.is_err());
+    assert!(
+        result.is_err(),
+        "a persistent namespace rejects writes with expiry"
+    );
     assert_eq!(
         shared
             .get(
-                "test",
-                "api",
-                "entity",
+                SVC,
+                API,
+                ENTITY,
                 KeyValueStorageNamespace::RunningWorkers,
                 "worker"
             )
             .await
             .unwrap(),
-        None
+        None,
+        "a rejected write stores nothing"
     );
 }
 
@@ -1094,9 +1427,9 @@ async fn concurrent_compare_and_set_many_has_one_winner(
     let kvs = kvs.get_key_value_storage().await;
     let ns = cas_namespace();
     kvs.set_many(
-        "test",
-        "api",
-        "entity",
+        SVC,
+        API,
+        ENTITY,
         ns.clone(),
         &[("stale", b"old"), ("winner", b"old")],
     )
@@ -1111,9 +1444,9 @@ async fn concurrent_compare_and_set_many_has_one_winner(
             let value = [writer];
             barrier.wait().await;
             kvs.compare_and_set_many(
-                "test",
-                "api",
-                "entity",
+                SVC,
+                API,
+                ENTITY,
                 ns,
                 "coverage",
                 None,
@@ -1131,20 +1464,19 @@ async fn concurrent_compare_and_set_many_has_one_winner(
             .map(Result::unwrap)
             .filter(|won| *won)
             .count(),
-        1
+        1,
+        "exactly one concurrent compare-and-set wins"
     );
     assert_eq!(
-        kvs.get("test", "api", "entity", ns.clone(), "coverage")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "coverage")
             .await
             .unwrap(),
-        kvs.get("test", "api", "entity", ns.clone(), "winner")
+        kvs.get(SVC, API, ENTITY, ns.clone(), "winner")
             .await
-            .unwrap()
+            .unwrap(),
+        "the winner wrote both of its rows"
     );
-    assert_eq!(
-        kvs.get("test", "api", "entity", ns, "stale").await.unwrap(),
-        None
-    );
+    assert_eq!(kvs.get(SVC, API, ENTITY, ns, "stale").await.unwrap(), None);
 }
 
 #[test]
@@ -1160,16 +1492,13 @@ async fn del(
     let key = "key";
     let value = "value".as_bytes();
 
-    kvs.del("test", "api", ns.clone(), key).await.unwrap(); // deleting non-existing key must succeed
-    kvs.set("test", "api", "entity", ns.clone(), key, value)
+    kvs.del(SVC, API, ns.clone(), key).await.unwrap(); // deleting non-existing key must succeed
+    kvs.set(SVC, API, ENTITY, ns.clone(), key, value)
         .await
         .unwrap();
-    let result1 = kvs
-        .get("test", "api", "entity", ns.clone(), key)
-        .await
-        .unwrap();
-    kvs.del("test", "api", ns.clone(), key).await.unwrap();
-    let result2 = kvs.get("test", "api", "entity", ns, key).await.unwrap();
+    let result1 = kvs.get(SVC, API, ENTITY, ns.clone(), key).await.unwrap();
+    kvs.del(SVC, API, ns.clone(), key).await.unwrap();
+    let result2 = kvs.get(SVC, API, ENTITY, ns, key).await.unwrap();
 
     assert_eq!(result1, Some(value.into()));
     assert_eq!(result2, None);
@@ -1191,43 +1520,31 @@ async fn del_many(
     let value2 = "value2".as_bytes();
 
     kvs.del_many(
-        "test",
-        "api",
+        SVC,
+        API,
         ns.clone(),
         [key1.to_string(), key2.to_string()].into(),
     )
     .await
     .unwrap(); // deleting non-existing key must succeed
-    kvs.set("test", "api", "entity", ns.clone(), key1, value1)
+    kvs.set(SVC, API, ENTITY, ns.clone(), key1, value1)
         .await
         .unwrap();
-    kvs.set("test", "api", "entity", ns.clone(), key2, value2)
+    kvs.set(SVC, API, ENTITY, ns.clone(), key2, value2)
         .await
         .unwrap();
-    let result1 = kvs
-        .get("test", "api", "entity", ns.clone(), key1)
-        .await
-        .unwrap();
-    let result2 = kvs
-        .get("test", "api", "entity", ns.clone(), key2)
-        .await
-        .unwrap();
+    let result1 = kvs.get(SVC, API, ENTITY, ns.clone(), key1).await.unwrap();
+    let result2 = kvs.get(SVC, API, ENTITY, ns.clone(), key2).await.unwrap();
     kvs.del_many(
-        "test",
-        "api",
+        SVC,
+        API,
         ns.clone(),
         [key1.to_string(), key2.to_string()].into(),
     )
     .await
     .unwrap();
-    let result3 = kvs
-        .get("test", "api", "entity", ns.clone(), key1)
-        .await
-        .unwrap();
-    let result4 = kvs
-        .get("test", "api", "entity", ns.clone(), key2)
-        .await
-        .unwrap();
+    let result3 = kvs.get(SVC, API, ENTITY, ns.clone(), key1).await.unwrap();
+    let result4 = kvs.get(SVC, API, ENTITY, ns.clone(), key2).await.unwrap();
 
     assert_eq!(result1, Some(value1.into()));
     assert_eq!(result2, Some(value2.into()));
@@ -1248,11 +1565,11 @@ async fn exists_set_exists(
     let key = "key";
     let value = "value".as_bytes();
 
-    let result1 = kvs.exists("test", "api", ns.clone(), key).await.unwrap();
-    kvs.set("test", "api", "entity", ns.clone(), key, value)
+    let result1 = kvs.exists(SVC, API, ns.clone(), key).await.unwrap();
+    kvs.set(SVC, API, ENTITY, ns.clone(), key, value)
         .await
         .unwrap();
-    let result2 = kvs.exists("test", "api", ns, key).await.unwrap();
+    let result2 = kvs.exists(SVC, API, ns, key).await.unwrap();
     assert!(!result1);
     assert!(result2);
 }
@@ -1271,12 +1588,12 @@ async fn exists_is_per_namespace(
     let key = "key";
     let value = "value".as_bytes();
 
-    let result1 = kvs.exists("test", "api", ns.clone(), key).await.unwrap();
-    kvs.set("test", "api", "entity", ns.clone(), key, value)
+    let result1 = kvs.exists(SVC, API, ns.clone(), key).await.unwrap();
+    kvs.set(SVC, API, ENTITY, ns.clone(), key, value)
         .await
         .unwrap();
-    let result2 = kvs.exists("test", "api", ns, key).await.unwrap();
-    let result3 = kvs.exists("test", "api", ns2, key).await.unwrap();
+    let result2 = kvs.exists(SVC, API, ns, key).await.unwrap();
+    let result3 = kvs.exists(SVC, API, ns2, key).await.unwrap();
     assert!(!result1);
     assert!(result2);
     assert!(!result3);
@@ -1295,37 +1612,25 @@ async fn keys(
     let key1 = "key1";
     let key2 = "key2";
 
-    let keys1 = kvs.keys("test", "api", ns.clone()).await.unwrap();
-    kvs.set(
-        "test",
-        "api",
-        "entity",
-        ns.clone(),
-        key1,
-        "value1".as_bytes(),
-    )
-    .await
-    .unwrap();
-    kvs.set(
-        "test",
-        "api",
-        "entity",
-        ns.clone(),
-        key2,
-        "value2".as_bytes(),
-    )
-    .await
-    .unwrap();
-    let keys2 = kvs.keys("test", "api", ns.clone()).await.unwrap();
-    kvs.del("test", "api", ns.clone(), key1).await.unwrap();
-    let keys3 = kvs.keys("test", "api", ns).await.unwrap();
+    let keys1 = kvs.keys(SVC, API, ns.clone()).await.unwrap();
+    kvs.set(SVC, API, ENTITY, ns.clone(), key1, "value1".as_bytes())
+        .await
+        .unwrap();
+    kvs.set(SVC, API, ENTITY, ns.clone(), key2, "value2".as_bytes())
+        .await
+        .unwrap();
+    let keys2 = kvs.keys(SVC, API, ns.clone()).await.unwrap();
+    kvs.del(SVC, API, ns.clone(), key1).await.unwrap();
+    let keys3 = kvs.keys(SVC, API, ns).await.unwrap();
 
     tracing::debug!("keys2: {keys2:?}");
 
     assert_eq!(keys1, Vec::<String>::new());
-    assert_eq!(keys2.len(), 2);
-    assert!(keys2.contains(&key1.to_string()));
-    assert!(keys2.contains(&key2.to_string()));
+    assert_eq!(
+        sorted(keys2),
+        vec![key1.to_string(), key2.to_string()],
+        "both keys are listed after they are set"
+    );
     assert_eq!(keys3, vec![key2.to_string()]);
 }
 
@@ -1347,91 +1652,100 @@ async fn sets(
     let value3 = "value3".as_bytes();
 
     let s11 = kvs
-        .members_of_set("test", "api", "entity", ns.clone(), set1)
+        .members_of_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
     let s21 = kvs
-        .members_of_set("test", "api", "entity", ns.clone(), set2)
+        .members_of_set(SVC, API, ENTITY, ns.clone(), set2)
         .await
         .unwrap();
 
-    kvs.add_to_set("test", "api", "entity", ns.clone(), set1, value1)
+    kvs.add_to_set(SVC, API, ENTITY, ns.clone(), set1, value1)
         .await
         .unwrap();
-    kvs.add_to_set("test", "api", "entity", ns.clone(), set1, value2)
+    kvs.add_to_set(SVC, API, ENTITY, ns.clone(), set1, value2)
         .await
         .unwrap();
-    kvs.add_to_set("test", "api", "entity", ns.clone(), set1, value2)
+    kvs.add_to_set(SVC, API, ENTITY, ns.clone(), set1, value2)
         .await
         .unwrap();
 
-    kvs.add_to_set("test", "api", "entity", ns.clone(), set2, value3)
+    kvs.add_to_set(SVC, API, ENTITY, ns.clone(), set2, value3)
         .await
         .unwrap();
-    kvs.add_to_set("test", "api", "entity", ns.clone(), set2, value3)
+    kvs.add_to_set(SVC, API, ENTITY, ns.clone(), set2, value3)
         .await
         .unwrap();
-    kvs.add_to_set("test", "api", "entity", ns.clone(), set2, value2)
+    kvs.add_to_set(SVC, API, ENTITY, ns.clone(), set2, value2)
         .await
         .unwrap();
 
     let s12 = kvs
-        .members_of_set("test", "api", "entity", ns.clone(), set1)
+        .members_of_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
     let s22 = kvs
-        .members_of_set("test", "api", "entity", ns.clone(), set2)
+        .members_of_set(SVC, API, ENTITY, ns.clone(), set2)
         .await
         .unwrap();
 
-    kvs.remove_from_set("test", "api", "entity", ns.clone(), set1, value2)
+    kvs.remove_from_set(SVC, API, ENTITY, ns.clone(), set1, value2)
         .await
         .unwrap();
-    kvs.remove_from_set("test", "api", "entity", ns.clone(), set2, value2)
+    kvs.remove_from_set(SVC, API, ENTITY, ns.clone(), set2, value2)
         .await
         .unwrap();
 
     let s13 = kvs
-        .members_of_set("test", "api", "entity", ns.clone(), set1)
+        .members_of_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
     let s23 = kvs
-        .members_of_set("test", "api", "entity", ns.clone(), set2)
+        .members_of_set(SVC, API, ENTITY, ns.clone(), set2)
         .await
         .unwrap();
 
-    kvs.remove_from_set("test", "api", "entity", ns.clone(), set1, value2)
+    kvs.remove_from_set(SVC, API, ENTITY, ns.clone(), set1, value2)
         .await
         .unwrap(); // can remove non-existing value
-    kvs.remove_from_set("test", "api", "entity", ns.clone(), set2, value2)
+    kvs.remove_from_set(SVC, API, ENTITY, ns.clone(), set2, value2)
         .await
         .unwrap(); // can remove non-existing value
 
     let s14 = kvs
-        .members_of_set("test", "api", "entity", ns.clone(), set1)
+        .members_of_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
     let s24 = kvs
-        .members_of_set("test", "api", "entity", ns.clone(), set2)
+        .members_of_set(SVC, API, ENTITY, ns.clone(), set2)
         .await
         .unwrap();
 
     assert_eq!(s11, Vec::<Vec<u8>>::new());
     assert_eq!(s21, Vec::<Vec<u8>>::new());
-    assert_eq!(s12.len(), 2);
-    assert!(s12.contains(&value1.to_vec().into()));
-    assert!(s12.contains(&value2.to_vec().into()));
-    assert_eq!(s22.len(), 2);
-    assert!(s22.contains(&value2.to_vec().into()));
-    assert!(s22.contains(&value3.to_vec().into()));
-    assert_eq!(s13.len(), 1);
-    assert!(s13.contains(&value1.to_vec().into()));
-    assert_eq!(s23.len(), 1);
-    assert!(s23.contains(&value3.to_vec().into()));
-    assert_eq!(s14.len(), 1);
-    assert!(s14.contains(&value1.to_vec().into()));
-    assert_eq!(s24.len(), 1);
-    assert!(s24.contains(&value3.to_vec().into()));
+
+    let members = |values: &[&[u8]]| -> Vec<Bytes> {
+        values
+            .iter()
+            .map(|value| Bytes::copy_from_slice(value))
+            .collect()
+    };
+    assert_eq!(
+        sorted(s12),
+        members(&[value1, value2]),
+        "a repeated add stores the member once"
+    );
+    assert_eq!(sorted(s22), members(&[value2, value3]));
+
+    assert_eq!(s13, members(&[value1]));
+    assert_eq!(s23, members(&[value3]));
+
+    assert_eq!(
+        s14,
+        members(&[value1]),
+        "removing an absent member changes nothing"
+    );
+    assert_eq!(s24, members(&[value3]));
 }
 
 #[test]
@@ -1453,83 +1767,83 @@ async fn sorted_sets(
     let value4 = "value4".as_bytes();
 
     let s11 = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set1)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
     let s21 = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set2)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set2)
         .await
         .unwrap();
 
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 4.0, value4)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 4.0, value4)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 1.0, value1)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 1.0, value1)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 2.0, value2)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 2.0, value2)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 2.0, value2)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 2.0, value2)
         .await
         .unwrap();
 
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set2, 4.0, value4)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set2, 4.0, value4)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set2, 3.0, value3)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set2, 3.0, value3)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set2, 3.0, value3)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set2, 3.0, value3)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set2, 2.0, value2)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set2, 2.0, value2)
         .await
         .unwrap();
 
     let s12 = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set1)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
     let s22 = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set2)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set2)
         .await
         .unwrap();
 
-    kvs.remove_from_sorted_set("test", "api", "entity", ns.clone(), set1, value2)
+    kvs.remove_from_sorted_set(SVC, API, ENTITY, ns.clone(), set1, value2)
         .await
         .unwrap();
-    kvs.remove_from_sorted_set("test", "api", "entity", ns.clone(), set2, value2)
+    kvs.remove_from_sorted_set(SVC, API, ENTITY, ns.clone(), set2, value2)
         .await
         .unwrap();
 
     let s13 = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set1)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
     let s23 = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set2)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set2)
         .await
         .unwrap();
 
-    kvs.remove_from_sorted_set("test", "api", "entity", ns.clone(), set1, value2)
+    kvs.remove_from_sorted_set(SVC, API, ENTITY, ns.clone(), set1, value2)
         .await
         .unwrap(); // can remove non-existing value
-    kvs.remove_from_sorted_set("test", "api", "entity", ns.clone(), set2, value2)
+    kvs.remove_from_sorted_set(SVC, API, ENTITY, ns.clone(), set2, value2)
         .await
         .unwrap(); // can remove non-existing value
 
     let s14 = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set1)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
     let s24 = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set2)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set2)
         .await
         .unwrap();
 
-    assert_eq!(s11, Vec::<(f64, bytes::Bytes)>::new());
-    assert_eq!(s21, Vec::<(f64, bytes::Bytes)>::new());
+    assert_eq!(s11, Vec::<(f64, Bytes)>::new());
+    assert_eq!(s21, Vec::<(f64, Bytes)>::new());
 
     assert_eq!(
         s12,
@@ -1570,18 +1884,18 @@ async fn add_to_sorted_set_updates_score(
     let value1 = "value1".as_bytes();
     let value2 = "value2".as_bytes();
 
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 1.0, value1)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 1.0, value1)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 2.0, value2)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 2.0, value2)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 3.0, value2)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 3.0, value2)
         .await
         .unwrap();
 
     let result = kvs
-        .get_sorted_set("test", "api", "entity", ns.clone(), set1)
+        .get_sorted_set(SVC, API, ENTITY, ns.clone(), set1)
         .await
         .unwrap();
 
@@ -1607,41 +1921,41 @@ async fn query_sorted_set(
     let value4 = "value4".as_bytes();
 
     let result1 = kvs
-        .query_sorted_set("test", "api", "entity", ns.clone(), set1, 0.0, 4.0)
+        .query_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 0.0, 4.0)
         .await
         .unwrap();
 
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 1.0, value1)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 1.0, value1)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 2.0, value2)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 2.0, value2)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set1, 3.0, value3)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 3.0, value3)
         .await
         .unwrap();
-    kvs.add_to_sorted_set("test", "api", "entity", ns.clone(), set2, 4.0, value4)
+    kvs.add_to_sorted_set(SVC, API, ENTITY, ns.clone(), set2, 4.0, value4)
         .await
         .unwrap();
 
     let result2 = kvs
-        .query_sorted_set("test", "api", "entity", ns.clone(), set1, 0.0, 4.0)
+        .query_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 0.0, 4.0)
         .await
         .unwrap();
     let result3 = kvs
-        .query_sorted_set("test", "api", "entity", ns.clone(), set1, 1.0, 3.0)
+        .query_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 1.0, 3.0)
         .await
         .unwrap();
     let result4 = kvs
-        .query_sorted_set("test", "api", "entity", ns.clone(), set1, 1.5, 3.2)
+        .query_sorted_set(SVC, API, ENTITY, ns.clone(), set1, 1.5, 3.2)
         .await
         .unwrap();
     let result5 = kvs
-        .query_sorted_set("test", "api", "entity", ns.clone(), set2, 4.0, 4.0)
+        .query_sorted_set(SVC, API, ENTITY, ns.clone(), set2, 4.0, 4.0)
         .await
         .unwrap();
 
-    assert_eq!(result1, Vec::<(f64, bytes::Bytes)>::new());
+    assert_eq!(result1, Vec::<(f64, Bytes)>::new());
     assert_eq!(
         result2,
         vec![

@@ -1,4 +1,5 @@
 ///|
+#derive(Eq, Debug)
 pub suberror ToolBuildError {
   EmptyCommandTree
   CommandNotFound(String)
@@ -13,7 +14,7 @@ pub suberror ToolBuildError {
   InvalidNumericBound(String)
   ValueIsTypeMismatch(String)
   UnresolvedValueIsLiteral(String)
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend ToolBuildError with Eq::{equal, not_equal}

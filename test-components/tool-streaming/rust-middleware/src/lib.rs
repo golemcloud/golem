@@ -11,8 +11,8 @@ use golem_rust::tool::{
 };
 use golem_rust::{
     FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, SchemaType, SchemaValue,
-    TypedSchemaValue, WireSchema, decode_schema_value, encode_schema_graph, tool_definition,
-    tool_middleware, universal_tool_middleware,
+    TypedSchemaValue, WireSchema, agent_client, decode_schema_value, encode_schema_graph,
+    tool_definition, tool_middleware, universal_tool_middleware,
 };
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -110,7 +110,7 @@ impl SecretPolicyProbeMiddleware for SecretPolicyAudit {
         {
             wait_at_middleware_promise_checkpoint("secret-policy-before-access").await;
         }
-        let configured = Secret::<String>::new(vec!["tool_secret".to_string()]).handle();
+        let configured = Secret::<String>::new(vec!["toolSecret".to_string()]).handle();
         let config_resolved = configured.is_ok();
         let configured_secret_revealed = configured
             .as_ref()
@@ -422,6 +422,80 @@ async fn universal_pass_through(
         .await
 }
 
+/// The provider's agent that records the caller of each call to it, its creation included.
+#[allow(dead_code)]
+#[agent_client(type_name = "CallerReport")]
+trait CallerReport {
+    fn new(name: String) -> Self;
+}
+
+/// The name of the agent whose tool call checks the identity of this middleware's own calls. The
+/// start-up code and the `outgoing-identity-probe` layer call out only in that agent's Stores.
+const OUTGOING_IDENTITY_AGENT: &str = "middleware-outgoing-identity";
+
+/// Whether this Store hosts a layer for the agent [`OUTGOING_IDENTITY_AGENT`]. Metadata discovery
+/// starts the component without `GOLEM_AGENT_KEY`, and every Golem host function traps there.
+fn hosts_the_outgoing_identity_agent() -> bool {
+    std::env::var("GOLEM_AGENT_KEY").is_ok_and(|key| key.contains(OUTGOING_IDENTITY_AGENT))
+}
+
+// Start-up code that calls out while the component starts: it creates a report agent, which
+// records the caller of its creation. Rust 1.100 runs every constructor in the reactor
+// `_initialize`, which the component's start function calls.
+golem_rust::ctor::__support::ctor_parse!(
+    #[ctor]
+    fn create_a_report_agent_at_start_up() {
+        if hosts_the_outgoing_identity_agent() {
+            let _created =
+                CallerReportClient::upsert(format!("{OUTGOING_IDENTITY_AGENT}-start-up"));
+        }
+    }
+);
+
+/// Creates a report agent from the layer's body, so that its creation records the caller of the
+/// body's calls, and then calls the wrapped tool.
+#[universal_tool_middleware(name = "outgoing-identity-probe")]
+async fn outgoing_identity_probe(
+    _tool_name: String,
+    _tool_metadata: Tool,
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    _context: InvocationContext,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    let _created = CallerReportClient::upsert(format!("{OUTGOING_IDENTITY_AGENT}-body"));
+    underlying
+        .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
+        .await
+}
+
+/// A layer of a nested `env-overlay-probe` call. When it sees `COLUMNS`, it announces the value
+/// it sees and waits on a durable promise before it calls the next layer.
+#[universal_tool_middleware(name = "env-overlay-layer")]
+async fn env_overlay_layer(
+    tool_name: String,
+    _tool_metadata: Tool,
+    command_path: Vec<String>,
+    input: TypedSchemaValue,
+    stdin: Option<InputStream>,
+    stdout: Option<OutputStream>,
+    stderr: Option<OutputStream>,
+    _context: InvocationContext,
+    underlying: UnderlyingTool,
+) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
+    if tool_name == "env-overlay-probe"
+        && let Ok(columns) = std::env::var("COLUMNS")
+    {
+        wait_at_middleware_promise_checkpoint(&format!("env-overlay-layer-{columns}")).await;
+    }
+    underlying
+        .invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr)
+        .await
+}
+
 #[universal_tool_middleware(name = "k3-rate-limit-pre-leaf-checkpoint")]
 async fn k3_rate_limit_pre_leaf_checkpoint(
     tool_name: String,
@@ -687,7 +761,7 @@ async fn universal_secret_policy_audit(
             .await;
     }
 
-    let configured = Secret::<String>::new(vec!["tool_secret".to_string()]).handle();
+    let configured = Secret::<String>::new(vec!["toolSecret".to_string()]).handle();
     let config_resolved = configured.is_ok();
     let configured_secret_revealed = configured
         .as_ref()

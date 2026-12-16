@@ -15,7 +15,8 @@ Add the plugin to the component (or agent) that should emit telemetry:
 components:
   my-app:service:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -148,7 +149,8 @@ Use presets to vary the endpoint across environments:
 components:
   my-app:service:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -157,7 +159,8 @@ components:
       app-env:production:
         pluginsMergeMode: replace
         plugins:
-          - name: golem-otlp-exporter
+          - installationName: golem-otlp-exporter
+            name: golem-otlp-exporter
             version: "1.5.8"
             parameters:
               endpoint: "https://otel.prod.example.com:4318"
@@ -171,7 +174,7 @@ components:
 - **Deploy required** — run `golem deploy` after adding the plugin configuration
 - Trace context propagates automatically through HTTP routes and RPC calls
 - Use `@context.with_span` for custom spans with automatic lifecycle management
-- Plugin can be activated/deactivated per agent with `golem agent activate-plugin` / `golem agent deactivate-plugin`
+- Plugin can be activated/deactivated per agent with `golem agent activate-processor` / `golem agent deactivate-processor`
 
 ## Related Skills
 

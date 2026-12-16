@@ -19,7 +19,7 @@ pub async fn invoke(String, @types.SchemaValueTree, @async-core.TaskGroup[Unit])
 
 pub async fn load(@host.Snapshot, @types.SchemaValueTree, @async-core.TaskGroup[Unit]) -> Result[Unit, String]
 
-pub async fn save(@async-core.TaskGroup[Unit]) -> @host.Snapshot
+pub async fn save(@async-core.TaskGroup[Unit]) -> Result[@host.Snapshot, String]
 
 // Errors
 

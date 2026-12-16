@@ -102,6 +102,9 @@ fn measurements(run: &BenchmarkSuiteResult) -> Result<BTreeMap<MeasurementKey, O
                 configurations.insert((entry.name.clone(), config.clone())),
                 "duplicate entry configuration"
             );
+            if !result.invalid_reasons.is_empty() {
+                continue;
+            }
             ensure!(
                 result.failure_count() == 0
                     && result.iteration_results.len() == entry.iterations
@@ -423,6 +426,31 @@ mod tests {
     }
 
     #[test]
+    fn invalid_configuration_cannot_contribute_a_comparison() {
+        let (mut base, mut head) = pairs();
+        for run in base.iter_mut().chain(&mut head) {
+            let mut unaffected = run.results[0].clone();
+            unaffected.name = "unaffected".into();
+            run.results.push(unaffected);
+        }
+        head[1].results[0].results[0]
+            .invalid_reasons
+            .push(crate::benchmark::InvalidReason::Cap {
+                cap: "monthly compute".into(),
+            });
+        let report = BenchmarkComparison::from_pairs(&base, &head).unwrap();
+        assert_eq!(
+            report.results[0].head_observations,
+            vec![Some(9.0), None, Some(1100.0)]
+        );
+        assert_eq!(report.results[0].status, "incomplete-pairs");
+        assert!(report.results[0].relative_change.is_none());
+        assert!(report.results[0].confidence_interval.is_none());
+        assert_eq!(report.results[1].entry, "unaffected");
+        assert!(report.results[1].relative_change.is_some());
+    }
+
+    #[test]
     fn paired_comparison_rejects_failed_reused_or_mixed_evidence() {
         let (base, head) = pairs();
         for mutation in 0..8 {
@@ -519,6 +547,9 @@ mod tests {
             .collect();
         let failure = BenchmarkRecorder::new();
         failure.failure(&ResultKey::primary("latency"), "timeout");
+        failure.invalidate(crate::benchmark::InvalidReason::Cap {
+            cap: "monthly memory".into(),
+        });
         inputs[1].results[0].results[0].add(failure);
         inputs[1].results[0].results[0].iteration_results[1].skipped = Some("setup".into());
         // Model saved inputs, where aggregate sample buffers are intentionally absent.
@@ -532,6 +563,12 @@ mod tests {
             Some("setup")
         );
         assert_eq!(result.failure_count(), 1);
+        assert_eq!(
+            result.invalid_reasons,
+            vec![crate::benchmark::InvalidReason::Cap {
+                cap: "monthly memory".into()
+            }]
+        );
         assert_eq!(
             result.duration_results[&ResultKey::primary("latency")]
                 .all

@@ -15,6 +15,12 @@
 use super::super::*;
 use golem_common::model::card::RdbmsVerb;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperatorBypass {
+    Allowed,
+    CardRequired,
+}
+
 /// The ID of the runtime card that the durable call at `oplog_index` derives.
 pub(crate) fn derived_card_id(
     owned_agent_id: &OwnedAgentId,
@@ -332,6 +338,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         targets: &[PermissionTarget],
     ) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError> {
+        self.authorize_live_permissions_with(targets, OperatorBypass::Allowed)
+            .await
+    }
+
+    pub(crate) async fn authorize_live_permissions_with(
+        &mut self,
+        targets: &[PermissionTarget],
+        bypass: OperatorBypass,
+    ) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError> {
         self.process_pending_replay_events().await?;
         if self.state.durability_is_suppressed() && !self.state.is_live() {
             // In snapshotting mode a durable call resolves as live and records nothing, also while
@@ -343,6 +358,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         if operator_bypasses_permission_checks(
             self.operator_authorizes_current_invocation(),
+            bypass,
             targets,
         ) {
             record_permission_decisions(targets, true);
@@ -432,27 +448,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         Ok(result)
     }
 
-    pub(crate) async fn try_agent_auth_ctx_at_boundary(
-        &mut self,
-    ) -> Result<Option<AuthCtx>, WorkerExecutorError> {
-        let Some(_boundary_guard) = self
-            .try_lock_synchronized_card_event_boundary_with_authority()
-            .await?
-        else {
-            return Ok(None);
-        };
-        let generation = self
-            .state
-            .published_authority_generation
-            .load(Ordering::Acquire);
-        self.refresh_authority_expiration_deadline();
-        if !self.authority_snapshot_is_stable(generation) {
-            return Ok(None);
-        }
-        self.adopt_authority_generation(generation);
-        Ok(Some(self.agent_auth_ctx()))
-    }
-
     pub(in crate::durable_host) async fn lock_synchronized_card_event_boundary(
         &mut self,
     ) -> Result<Arc<CardEventBoundary>, WorkerExecutorError> {
@@ -467,13 +462,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.lock_synchronized_card_event_boundary_inner(true, true)
             .await?
             .ok_or_else(|| WorkerExecutorError::runtime("card authority boundary did not reopen"))
-    }
-
-    async fn try_lock_synchronized_card_event_boundary_with_authority(
-        &mut self,
-    ) -> Result<Option<Arc<CardEventBoundary>>, WorkerExecutorError> {
-        self.lock_synchronized_card_event_boundary_inner(true, false)
-            .await
     }
 
     async fn lock_synchronized_card_event_boundary_inner(
@@ -847,12 +835,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             jiff::Timestamp::now(),
         );
         if !expired_root_ids.is_empty() {
-            self.apply_card_revoked_cascade(
-                self.entity_parent_start_index(),
-                &expired_root_ids,
-                true,
-            )
-            .await?;
+            self.apply_card_revoked_cascade(self.entity_parent_start_index(), &expired_root_ids)
+                .await?;
         }
         Ok(())
     }
@@ -876,7 +860,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         entity_parent_start_index: Option<OplogIndex>,
         card_ids: &[CardId],
-        commit_immediately: bool,
     ) -> Result<(), WorkerExecutorError> {
         let mut card_ids = card_ids.to_vec();
         card_ids.sort_unstable();
@@ -924,14 +907,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             affected_wallets,
             local_wallet_generation: self.state.wallet_generation,
         };
-        if commit_immediately {
-            self.public_state
-                .worker()
-                .add_and_commit_oplog(entry)
-                .await?;
-        } else {
-            self.public_state.worker().add_to_oplog(entry).await?;
-        }
+        self.public_state
+            .worker()
+            .add_and_commit_oplog(entry)
+            .await?;
 
         Ok(())
     }
@@ -1145,9 +1124,11 @@ pub(crate) fn card_holder_is_agent(holder: &CardHolder, agent_id: &AgentId) -> b
 
 fn operator_bypasses_permission_checks(
     operator_authorized: bool,
+    bypass: OperatorBypass,
     targets: &[PermissionTarget],
 ) -> bool {
     operator_authorized
+        && bypass == OperatorBypass::Allowed
         && !targets.iter().any(|target| {
             matches!(target, PermissionTarget::Rdbms(target) if target.verb == Some(RdbmsVerb::Unanalyzed))
         })
@@ -1525,6 +1506,7 @@ mod tests {
         let target = rdbms_grant("unanalyzed", "database(postgres)");
         assert!(!operator_bypasses_permission_checks(
             operator_authorized,
+            OperatorBypass::Allowed,
             std::slice::from_ref(&target),
         ));
 
@@ -1609,17 +1591,28 @@ mod tests {
         let unanalyzed = rdbms_grant("unanalyzed", "database(postgres)");
         assert!(operator_bypasses_permission_checks(
             true,
+            OperatorBypass::Allowed,
             std::slice::from_ref(&ordinary),
         ));
         assert!(!operator_bypasses_permission_checks(
             false,
+            OperatorBypass::Allowed,
+            std::slice::from_ref(&ordinary),
+        ));
+        assert!(!operator_bypasses_permission_checks(
+            true,
+            OperatorBypass::CardRequired,
             std::slice::from_ref(&ordinary),
         ));
         for targets in [
             vec![ordinary.clone(), unanalyzed.clone()],
             vec![unanalyzed, ordinary],
         ] {
-            assert!(!operator_bypasses_permission_checks(true, &targets));
+            assert!(!operator_bypasses_permission_checks(
+                true,
+                OperatorBypass::Allowed,
+                &targets
+            ));
         }
     }
 }

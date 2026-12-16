@@ -67,10 +67,11 @@ pub extern "wasm" fn callback(
   #|(func (param i32 i32 i32) (result i32) unreachable)
 
 ///|
+/// Return the success arm of `result<snapshot, string>` with an empty payload.
 pub fn save() -> Int32 {
   let mime = "application/octet-stream"
   let ptr = string_ptr(mime)
-  return_save(0, 0, ptr, mime.length())
+  return_save(0, 0, 0, ptr, mime.length())
   free(ptr)
   0
 }
@@ -99,6 +100,7 @@ pub fn load(
 
 ///|
 fn return_save(
+  tag : Int32,
   payload : Int32,
   length : Int32,
   mime : Int32,

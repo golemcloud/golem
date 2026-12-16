@@ -215,6 +215,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                     ),
                                     &owner_id.agent_id,
                                     task_worker.retired_for_lost_shard(),
+                                    task_worker.never_live(),
                                 );
                                 return Err(
                                     super::perform_at_update_point(&task_worker, action).await
@@ -263,7 +264,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                 config
                                     .plugins
                                     .iter()
-                                    .map(|plugin| plugin.environment_plugin_grant_id)
+                                    .map(|plugin| plugin.installation_id)
                                     .collect()
                             })
                             .unwrap_or_default();

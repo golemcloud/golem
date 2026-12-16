@@ -51,7 +51,7 @@ func (EnOrDe) Languages() []string { return []string{"en", "de"} }
 // ContentIn carries unstructured and multimodal content.
 type ContentIn struct {
 	Doc   golem.UnstructuredText[EnOrDe]
-	Media golem.Multimodal
+	Media golem.MultimodalOf[golem.Modality]
 }
 
 // EchoContent returns the content it was sent.
@@ -216,7 +216,7 @@ func init() {
 	ops.Handle(Content, func(*golem.Context[opsState], golem.Unit) string {
 		out := EchoContent.MustCall(Source.Upsert(SourceID{Name: "content"}), ContentIn{
 			Doc: golem.UnstructuredText[EnOrDe]{Text: "hallo", Language: "de"},
-			Media: golem.Multimodal{
+			Media: golem.MultimodalOf[golem.Modality]{
 				golem.TextModality{Value: golem.UnstructuredText[golem.AnyLanguage]{URL: "https://example.com/a.txt"}},
 				golem.BinaryModality{Value: golem.UnstructuredBinary[golem.AnyMimeType]{Data: []byte{1, 2}, MimeType: "image/png"}},
 			},
@@ -256,8 +256,8 @@ func init() {
 	ops.Handle(TimerVsRPC, func(*golem.Context[opsState], golem.Unit) string {
 		start := time.Now()
 		done := make(chan string, 1)
-		fut := Slow.CallAsync(Source.Upsert(SourceID{Name: "slow"}), golem.Unit{})
-		go func() { done <- fut.MustGet() }()
+		inv := Slow.MustTrigger(Source.Upsert(SourceID{Name: "slow"}), golem.Unit{})
+		go func() { done <- golem.Must(inv.AwaitResult()) }()
 		select {
 		case r := <-done:
 			return fmt.Sprintf("rpc-first:%s:%dms", r, time.Since(start).Milliseconds())
@@ -299,15 +299,15 @@ func init() {
 		if err != nil {
 			return "call: " + err.Error()
 		}
-		pending, err := c.CallAsync("greet", map[string]any{})
+		pending, err := c.Trigger("greet", map[string]any{})
 		if err != nil {
-			return "callAsync: " + err.Error()
+			return "trigger: " + err.Error()
 		}
-		awaited, err := pending.Get()
+		awaited, err := pending.AwaitResult()
 		if err != nil {
 			return "wait: " + err.Error()
 		}
-		return fmt.Sprintf("%v|%v|%t", called, awaited, pending.Metadata.AgentID == golem.Must(c.AgentID()))
+		return fmt.Sprintf("%v|%v|%t", called, awaited, pending.ID().AgentID == golem.Must(c.AgentID()))
 	})
 
 	// A failed production must not reach the reader as a clean end.
@@ -381,7 +381,7 @@ func init() {
 	ops.Handle(Invocations, func(*golem.Context[opsState], golem.Unit) int64 {
 		var n int64
 		for e := range oplog.MustGet(golem.MustGetSelfMetadata().AgentID, 0) {
-			if e.Tag() == oplog.AgentInvocationStarted {
+			if e.Entry.Tag() == oplog.AgentInvocationStarted {
 				n++
 			}
 		}

@@ -18,7 +18,7 @@
 //! case is unstructured text or binary, and a list of a variant is a
 //! multimodal list. A Go client spells them with the shared content types —
 //! `values.UnstructuredText[L]`, `values.UnstructuredBinary[M]`,
-//! `values.Multimodal` and `values.MultimodalOf[T]` — rather than declaring
+//! `values.MultimodalOf[values.Modality]` and `values.MultimodalOf[T]` — rather than declaring
 //! the variants, so a client reads the same as a Go agent. The language and
 //! media-type lists are generated marker types, named after their members.
 
@@ -34,7 +34,7 @@ pub enum Content<'a> {
     Text(Vec<String>),
     /// Unstructured binary, with the media types it accepts (empty for any).
     Binary(Vec<String>),
-    /// A list of text and binary items: `values.Multimodal`.
+    /// A list of text and binary items: `values.MultimodalOf[values.Modality]`.
     BasicMultimodal,
     /// A list of a custom variant's items: `values.MultimodalOf[T]`.
     Multimodal(&'a SchemaType),

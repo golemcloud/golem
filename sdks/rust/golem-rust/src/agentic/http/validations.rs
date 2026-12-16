@@ -32,7 +32,7 @@ pub fn validate_wire_agent_http(
             .map(|field| field.name.clone())
             .collect::<HashSet<_>>()
     };
-    let roles = |input: &InputSchema, role: Role| {
+    let roles = |input: &InputSchema, wanted: &[Role]| {
         let InputSchema::Parameters(fields) = input;
         fields
             .iter()
@@ -43,7 +43,9 @@ pub fn validate_wire_agent_http(
                         .role
                         .as_ref()
                         .is_some_and(|actual| {
-                            std::mem::discriminant(actual) == std::mem::discriminant(&role)
+                            wanted.iter().any(|role| {
+                                std::mem::discriminant(actual) == std::mem::discriminant(role)
+                            })
                         })
             })
             .map(|field| field.name.clone())
@@ -71,9 +73,12 @@ pub fn validate_wire_agent_http(
         }
         validate_no_catch_all_in_http_mount(&agent.type_name, mount)?;
         for (role, kind) in [
-            (Role::UnstructuredText, "UnstructuredText"),
-            (Role::UnstructuredBinary, "UnstructuredBinary"),
-            (Role::Multimodal, "Multimodal"),
+            (&[Role::UnstructuredText][..], "UnstructuredText"),
+            (&[Role::UnstructuredBinary][..], "UnstructuredBinary"),
+            (
+                &[Role::Multimodal, Role::StandardMultimodal][..],
+                "Multimodal",
+            ),
         ] {
             if mount.agent_id_binding.is_none()
                 && let Some(name) = roles(input, role).iter().next()
@@ -138,9 +143,9 @@ pub fn validate_wire_agent_http(
             validate_endpoint_variables(
                 endpoint,
                 &names(input),
-                &roles(input, Role::UnstructuredBinary),
-                &roles(input, Role::UnstructuredText),
-                &roles(input, Role::Multimodal),
+                &roles(input, &[Role::UnstructuredBinary]),
+                &roles(input, &[Role::UnstructuredText]),
+                &roles(input, &[Role::Multimodal, Role::StandardMultimodal]),
             )?;
         }
     }
@@ -294,7 +299,10 @@ fn is_unstructured_binary_schema(schema: &crate::schema::SchemaGraph) -> bool {
 }
 
 fn is_multimodal_schema(schema: &crate::schema::SchemaGraph) -> bool {
-    schema.root.metadata().role.as_ref() == Some(&crate::schema::Role::Multimodal)
+    matches!(
+        schema.root.metadata().role,
+        Some(crate::schema::Role::Multimodal | crate::schema::Role::StandardMultimodal)
+    )
 }
 
 fn validate_endpoint_variables(
@@ -902,6 +910,7 @@ mod tests {
             snapshotting: Snapshotting::Disabled,
             config: vec![],
             sorted_method_indices: vec![],
+            a2a: None,
         };
         for binding in [
             AgentIdBinding::Path(AgentIdBindingDetails { name: "id".into() }),

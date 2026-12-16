@@ -94,6 +94,7 @@ pub(crate) fn synthetic_agent_type(
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     })
 }
 

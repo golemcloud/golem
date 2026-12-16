@@ -6,7 +6,7 @@ import "golem/common/uuid.proto";
 import "golem/component/component_id.proto";
 import "golem/common/environment.proto";
 import "golem/shardmanager/pod.proto";
-import "google/protobuf/timestamp.proto";
+import "google/protobuf/duration.proto";
 
 message ResourceDefinitionId {
   golem.common.UUID value = 1;
@@ -71,20 +71,22 @@ message QuotaLease {
   }
 
   message Bounded {
+    reserved 5;
     ResourceDefinitionId resource_definition_id = 1;
     golem.shardmanager.Pod pod = 2;
     uint64 epoch = 3;
     uint64 allocation = 4;
-    google.protobuf.Timestamp expires_at = 5;
     ResourceLimit resource_limit = 6;
     EnforcementAction enforcement_action = 7;
     // Total available capacity for this resource across all executors
     // (remaining pool + all current lease allocations).
     uint64 total_available_amount = 8;
+    google.protobuf.Duration lease_ttl = 9;
   }
 
   message Unlimited {
+    reserved 2;
     golem.shardmanager.Pod pod = 1;
-    google.protobuf.Timestamp expires_at = 2;
+    google.protobuf.Duration lease_ttl = 3;
   }
 }

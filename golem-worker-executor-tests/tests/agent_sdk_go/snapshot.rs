@@ -17,15 +17,16 @@
 //! cannot see — so state surviving a snapshot-based recovery proves the SDK
 //! actually called the type's Save/Load.
 
+use super::go_agent;
 use crate::Tracing;
-use crate::durability::assert_snapshot_recovery_loaded;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::{agent_key, data_value};
+use golem_common::data_value;
+use golem_common::model::oplog::OplogIndex;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies,
-    start_with_snapshot_policy,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, WorkerExecutorTestDependencies,
+    assert_snapshot_recovery_loaded,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -37,6 +38,13 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_go")]
     PrecompiledComponent
 );
+
+/// The executor takes a snapshot after every second invocation.
+const SNAPSHOT_POLICY: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
+/// The `bump` invocations after `origin`; the counter ends at this value.
+const BUMPS: i64 = 9;
+/// The snapshots that the oplog holds after `origin` and the bumps under [`SNAPSHOT_POLICY`].
+const EXPECTED_SNAPSHOTS: usize = 5;
 
 /// With a snapshot taken every 2nd invocation, snapshots are recorded in the
 /// oplog; after a restart the worker recovers from a snapshot and the counter —
@@ -57,60 +65,56 @@ async fn go_custom_snapshot_round_trips_unexported_state(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let policy = SnapshotPolicy::EveryNInvocation { count: 2 };
-    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapAgent", "go-snapshot-1");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_sdk_go,
+        SNAPSHOT_POLICY,
+    )
+    .await?;
+    let snap = go_agent(&test, "SnapAgent", "go-snapshot-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     // Before the bumps, so a later snapshot covers it: a call after the last
     // snapshot is replayed on the restored state and must return the same.
     let origin = executor
-        .invoke_and_await_agent(&component, &agent_id, "origin", data_value!())
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &snap.key, "origin", data_value!())
+        .await?;
     assert_eq!(origin, "constructed;");
 
-    for _ in 0..9 {
+    for _ in 0..BUMPS {
         executor
-            .invoke_and_await_agent(&component, &agent_id, "bump", data_value!())
+            .invoke_and_await_agent(&component, &snap.key, "bump", data_value!())
             .await?;
     }
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshot_count = oplog
-        .iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_)))
-        .count();
+    let oplog = executor.get_oplog(&snap.id, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog.snapshot_indexes().len(),
+        EXPECTED_SNAPSHOTS,
+        "expected a snapshot every 2 invocations"
+    );
 
-    assert_eq!(snapshot_count, 5, "expected a snapshot every 2 invocations");
-
-    drop(executor);
-    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
-    let mut events = executor.capture_output(&worker_id).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&snap.id).await?;
 
     let value = executor
-        .invoke_and_await_agent(&component, &agent_id, "value", data_value!())
-        .await?
-        .into_typed::<i64>()?;
+        .invoke_and_await_typed::<i64>(&component, &snap.key, "value", data_value!())
+        .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
     let origin = executor
-        .invoke_and_await_agent(&component, &agent_id, "origin", data_value!())
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &snap.key, "origin", data_value!())
+        .await?;
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&snap.id).await?;
     drop(executor);
 
     assert_eq!(
-        value, 9,
+        value, BUMPS,
         "unexported counter must survive snapshot recovery"
     );
     assert_eq!(
@@ -133,48 +137,44 @@ async fn go_default_json_snapshot_recovers_exported_state(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let policy = SnapshotPolicy::EveryNInvocation { count: 2 };
-    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("JSONSnapAgent", "go-json-snapshot-1");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_sdk_go,
+        SNAPSHOT_POLICY,
+    )
+    .await?;
+    let snap = go_agent(&test, "JSONSnapAgent", "go-json-snapshot-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     for item in ["a", "b", "c", "d"] {
         executor
-            .invoke_and_await_agent(&component, &agent_id, "add", data_value!(item))
+            .invoke_and_await_agent(&component, &snap.key, "add", data_value!(item))
             .await?;
     }
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let oplog = executor.get_oplog(&snap.id, OplogIndex::INITIAL).await?;
     assert!(
-        oplog
-            .iter()
-            .any(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_))),
+        !oplog.snapshot_indexes().is_empty(),
         "expected an automatic snapshot"
     );
 
-    drop(executor);
-    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
-    let mut events = executor.capture_output(&worker_id).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&snap.id).await?;
 
     let items = executor
-        .invoke_and_await_agent(&component, &agent_id, "items", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .invoke_and_await_typed::<Vec<String>>(&component, &snap.key, "items", data_value!())
+        .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
     let origin = executor
-        .invoke_and_await_agent(&component, &agent_id, "origin", data_value!())
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &snap.key, "origin", data_value!())
+        .await?;
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&snap.id).await?;
     drop(executor);
 
     assert_eq!(items, vec!["a", "b", "c", "d"]);

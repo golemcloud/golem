@@ -2,10 +2,11 @@
 /// Identifies one invocation: the ID of the agent and the UUID of the
 /// invocation. `Show` and `InvocationId::to_string` print
 /// `<agent-id>.<uuid>`, where both parts are UUIDs.
+#derive(Debug, Eq, Hash)
 pub struct InvocationId {
   agent_id : @schema.AgentId
   uuid : @schema.Uuid
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub extend InvocationId with Debug::{to_repr}
@@ -20,9 +21,10 @@ pub extend InvocationId with Hash::{hash, hash_combine}
 pub extend InvocationId with Show::{output}
 
 ///|
+#derive(Debug, Eq)
 pub suberror InvocationIdParseError {
   InvocationIdParseError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend InvocationIdParseError with Debug::{to_repr}
@@ -94,4 +96,27 @@ pub fn InvocationId::from_host(
     agent_id: @schema.AgentId::from_wit(metadata.agent_id),
     uuid: @schema.Uuid::from_wit(metadata.invocation_id.id),
   }
+}
+
+///|
+/// Reads the ID of an agent invocation. An agent method invocation always
+/// belongs to an agent, so another owner is a broken host and aborts.
+pub fn InvocationId::from_wit(id : @types.InvocationId) -> InvocationId {
+  match id.owner {
+    Agent(agent_id) =>
+      {
+        agent_id: @schema.AgentId::from_wit(agent_id),
+        uuid: @schema.Uuid::from_wit(id.id),
+      }
+    Tool(tool) =>
+      abort(
+        "the host returned an agent invocation that the tool '\{tool}' owns",
+      )
+  }
+}
+
+///|
+/// The host form of the invocation ID.
+pub fn InvocationId::to_wit(self : InvocationId) -> @types.InvocationId {
+  { owner: Agent(self.agent_id.to_wit()), id: self.uuid.to_wit(), }
 }

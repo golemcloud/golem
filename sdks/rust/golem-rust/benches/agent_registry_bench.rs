@@ -95,6 +95,7 @@ mod bench {
             snapshotting: Snapshotting::Disabled,
             config: vec![],
             sorted_method_indices: vec![],
+            a2a: None,
         };
 
         register_agent_type(AgentTypeName(name.to_string()), agent_type);

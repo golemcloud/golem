@@ -73,9 +73,6 @@ import (
 
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
-
-	// Links the generated wasmexport glue into the component.
-	_ "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wit_exports"
 )
 
 // Unit is the empty input/output marker. Go has no arity overloading, so a
@@ -191,6 +188,29 @@ type Spec struct {
 	// Dependencies are agents of this component that this one depends on,
 	// published with its metadata.
 	Dependencies []AgentDependency
+	// A2A, when set, declares one of the agent's methods as its A2A handler.
+	A2A *A2AHandler
+}
+
+// A2AHandler declares the A2A handler of an agent type. Handler names the
+// method that handles A2A messages: it takes one [Multimodal] parameter and
+// returns a multimodal value, a stream of them or a stream of [TaskUpdate],
+// optionally inside a [Result]. Accepts and Produces are the media types the
+// agent card advertises by default.
+type A2AHandler struct {
+	Handler  string
+	Accepts  []string
+	Produces []string
+	Skills   []A2ASkill
+}
+
+// A2ASkill is a skill that the agent card of an A2A handler advertises.
+type A2ASkill struct {
+	ID          string
+	Name        string
+	Description string
+	Tags        []string
+	Examples    []string
 }
 
 // AgentDependency is an agent another agent depends on: an [AgentDefinition]

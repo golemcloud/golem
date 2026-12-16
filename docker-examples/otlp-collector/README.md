@@ -32,7 +32,8 @@ components:
     presets:
       debug:
         plugins:
-          - name: golem-otlp-exporter
+          - installationName: golem-otlp-exporter
+            name: golem-otlp-exporter
             version: 1.5.0
             parameters:
               endpoint: "http://localhost:4318"

@@ -89,9 +89,10 @@ pub fn validate_json_depth(value : Json) -> Unit raise FromSchemaError {
 }
 
 ///|
+#derive(Debug, Eq, Hash)
 pub(all) struct Path {
   value : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub extend Path with Debug::{to_repr}
@@ -127,9 +128,10 @@ pub fn Path::new(value : String) -> Path {
 }
 
 ///|
+#derive(Debug, Eq, Hash)
 pub(all) struct Url {
   value : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub extend Url with Debug::{to_repr}
@@ -170,11 +172,12 @@ pub(open) trait TextSpec {
 }
 
 ///|
+#derive(Debug, Eq)
 #warnings("-unused_type_variable")
 pub struct Text[S] {
   value : String
   language : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend Text with Debug::{to_repr}
@@ -217,9 +220,10 @@ pub fn[S] Text::language(self : Text[S]) -> String? {
 }
 
 ///|
+#derive(Debug, Eq, Hash)
 pub(all) struct Duration {
   nanoseconds : Int64
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub extend Duration with Debug::{to_repr}
@@ -257,10 +261,11 @@ pub fn Duration::new(nanoseconds : Int64) -> Duration {
 ///|
 /// A universally unique identifier (RFC 9562), stored as its 128 bits. `Show`
 /// and `Uuid::to_string` print the lowercase hyphenated form.
+#derive(Eq, Compare, Hash)
 pub struct Uuid {
   priv high_bits : UInt64
   priv low_bits : UInt64
-} derive(Eq, Compare, Hash)
+}
 
 ///|
 pub extend Uuid with Eq::{equal, not_equal}
@@ -297,9 +302,10 @@ pub extend Uuid with FromWire::{read_wire, read_result_payload}
 pub extend Uuid with WireSchema::{append_wire_type, append_result_type}
 
 ///|
+#derive(Debug, Eq)
 pub suberror UuidParseError {
   UuidParseError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend UuidParseError with Debug::{to_repr}
@@ -423,12 +429,13 @@ pub(open) trait QuantityUnit {
 }
 
 ///|
+#derive(Debug, Eq)
 #warnings("-unused_type_variable")
 pub struct Quantity[U] {
   mantissa : Int64
   scale : Int32
   unit : String
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend Quantity with Debug::{to_repr}
@@ -782,10 +789,11 @@ pub impl[U : QuantityUnit] WireSchema for Quantity[U] with fn append_wire_type(
 ///|
 /// The `binary` kind with its optional MIME type. `Bytes` maps to the same
 /// kind but drops the MIME type.
+#derive(Debug, Eq)
 pub(all) struct AgentBinary {
   bytes : Bytes
   mime_type : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend AgentBinary with Debug::{to_repr}

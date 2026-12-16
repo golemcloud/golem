@@ -1432,7 +1432,7 @@ test "normalization does not resolve value-is literals by short form" {
       {
         name: "f",
         value: ValueIsLiteralDef::Deferred(ToolLiteral::Scalar("json")),
-      }
+      },
     ) else {
     fail("short-only value-is reference was unexpectedly resolved")
   }

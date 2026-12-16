@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::agentic::schema_graph_root;
+use crate::agentic::{ExtendedAgentConfigDeclaration, schema_graph_root};
 use crate::golem_agentic::golem::agent::common::AgentConfigDeclaration;
 use crate::golem_agentic::golem::agent::common::{
-    AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode, AgentType,
+    A2aDetails, AgentConstructor, AgentDependency, AgentMethod, AgentMode, AgentType,
     AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema, NamedField,
     OutputSchema, ReadOnlyConfig, Snapshotting,
 };
@@ -36,19 +36,13 @@ pub struct ExtendedAgentType {
     pub mode: AgentMode,
     pub serial: bool,
     pub http_mount: Option<HttpMountDetails>,
+    pub a2a: Option<A2aDetails>,
     pub snapshotting: Snapshotting,
     pub config: Vec<ExtendedAgentConfigDeclaration>,
     /// Maps from a name-sorted method index to the original index in `methods`.
     /// Built at registration time to allow O(1) index-based lookup on the hot path
     /// while preserving user-declared method order in `methods`.
     pub sorted_method_indices: Vec<usize>,
-}
-
-#[derive(Clone)]
-pub struct ExtendedAgentConfigDeclaration {
-    pub source: AgentConfigSource,
-    pub path: Vec<String>,
-    pub value_type: SchemaGraph,
 }
 
 impl ExtendedAgentType {
@@ -118,6 +112,7 @@ impl ExtendedAgentType {
             mode: agent.mode,
             serial: agent.serial,
             http_mount: agent.http_mount,
+            a2a: agent.a2a,
             snapshotting: agent.snapshotting,
             config: agent
                 .config
@@ -127,6 +122,10 @@ impl ExtendedAgentType {
                         source: config.source,
                         path: config.path,
                         value_type: graph(config.value_type)?,
+                        default_value: config
+                            .default_value
+                            .map(crate::schema::wit::decode_value)
+                            .transpose()?,
                     })
                 })
                 .collect::<Result<_, crate::schema::wit::DecodeError>>()?,
@@ -160,6 +159,7 @@ impl ExtendedAgentType {
             mode: self.mode,
             serial: self.serial,
             http_mount: self.http_mount.clone(),
+            a2a: self.a2a.clone(),
             snapshotting: self.snapshotting,
             config: self
                 .config
@@ -169,6 +169,10 @@ impl ExtendedAgentType {
                     source: config.source,
                     path: config.path.clone(),
                     value_type,
+                    default_value: config.default_value.as_ref().map(|value| {
+                        crate::schema::wit::encode_value(value)
+                            .expect("invalid static config default")
+                    }),
                 })
                 .collect(),
         }
@@ -431,6 +435,7 @@ mod tests {
             snapshotting: Snapshotting::Disabled,
             config: vec![],
             sorted_method_indices: vec![],
+            a2a: None,
         };
 
         let converted = extended.to_agent_type();

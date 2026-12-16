@@ -43,6 +43,7 @@ pub mod registry_event_subscriber;
 pub mod resource_limits;
 pub mod resource_usage_metering;
 pub mod rpc;
+pub mod rpc_waiters;
 pub mod scheduler;
 pub mod shard;
 pub mod shard_manager;

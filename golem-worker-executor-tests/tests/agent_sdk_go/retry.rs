@@ -17,22 +17,22 @@
 //! only ever sees the eventual success. Mirrors
 //! `agent_sdk_ts::sdk_policy::ts_http_status_retry_policy_retries_matching_status`.
 
+use super::go_agent;
 use crate::Tracing;
 use axum::Router;
 use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::routing::get;
-use golem_common::{agent_key, data_value};
+use golem_common::data_value;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, WorkerExecutorTestDependencies,
 };
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use test_r::{inherit_test_dep, test, timeout};
-use tracing::Instrument;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -41,6 +41,42 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_go")]
     PrecompiledComponent
 );
+
+/// How many requests the callback endpoint answers with 500 before it answers 200.
+const FAIL_COUNT: u32 = 2;
+
+#[derive(Deserialize)]
+struct QueryParams {
+    payload: String,
+}
+
+/// A `/callback` endpoint that answers 500 for the first `fail_count` requests and
+/// `ok-{payload}` afterwards, and counts every request it receives.
+struct FlakyCallback {
+    server: LocalHttpServer,
+    hits: Arc<AtomicU32>,
+}
+
+async fn flaky_callback(fail_count: u32) -> anyhow::Result<FlakyCallback> {
+    let hits = Arc::new(AtomicU32::new(0));
+    let hits_in_server = hits.clone();
+    let route = Router::new().route(
+        "/callback",
+        get(move |query: Query<QueryParams>| {
+            let hits = hits_in_server.clone();
+            async move {
+                let n = hits.fetch_add(1, Ordering::AcqRel);
+                if n < fail_count {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom".to_string())
+                } else {
+                    (StatusCode::OK, format!("ok-{}", query.payload))
+                }
+            }
+        }),
+    );
+    let server = LocalHttpServer::serve(route).await?;
+    Ok(FlakyCallback { server, hits })
+}
 
 /// The endpoint answers 500 for the first two requests and 200 afterwards. Under
 /// a `retry.StatusCode.OneOf(500)` policy the guest's single `http.Get` still
@@ -55,60 +91,23 @@ async fn go_retry_policy_retries_matching_status(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    const FAIL_COUNT: u32 = 2;
-    let hits = Arc::new(AtomicU32::new(0));
-    let hits_in_server = hits.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    #[derive(Deserialize)]
-    struct QueryParams {
-        payload: String,
-    }
-
-    let server = tokio::spawn(
-        async move {
-            let route = Router::new().route(
-                "/callback",
-                get(move |query: Query<QueryParams>| {
-                    let hits = hits_in_server.clone();
-                    async move {
-                        let n = hits.fetch_add(1, Ordering::AcqRel);
-                        if n < FAIL_COUNT {
-                            (StatusCode::INTERNAL_SERVER_ERROR, "boom".to_string())
-                        } else {
-                            (StatusCode::OK, format!("ok-{}", query.payload))
-                        }
-                    }
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span(),
-    );
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpAgent", "go-retry-1");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let callback = flaky_callback(FAIL_COUNT).await?;
+    let http = go_agent(&test, "HttpAgent", "go-retry-1", callback.server.env()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let body = executor
-        .invoke_and_await_agent(&component, &agent_id, "retry-callback", data_value!("x"))
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &http.key, "retry-callback", data_value!("x"))
+        .await?;
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&http.id).await?;
     drop(executor);
-    server.abort();
+    let FlakyCallback { server, hits } = callback;
+    drop(server);
 
     assert_eq!(body, "ok-x");
     assert_eq!(
@@ -133,70 +132,42 @@ async fn go_retry_schedule_retries_in_the_agent_and_replays(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    const FAIL_COUNT: u32 = 2;
-    let hits = Arc::new(AtomicU32::new(0));
-    let hits_in_server = hits.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    #[derive(Deserialize)]
-    struct QueryParams {
-        payload: String,
-    }
-
-    let server = tokio::spawn(
-        async move {
-            let route = Router::new().route(
-                "/callback",
-                get(move |query: Query<QueryParams>| {
-                    let hits = hits_in_server.clone();
-                    async move {
-                        let n = hits.fetch_add(1, Ordering::AcqRel);
-                        if n < FAIL_COUNT {
-                            (StatusCode::INTERNAL_SERVER_ERROR, "boom".to_string())
-                        } else {
-                            (StatusCode::OK, format!("ok-{}", query.payload))
-                        }
-                    }
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span(),
-    );
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpAgent", "go-retry-schedule-1");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let callback = flaky_callback(FAIL_COUNT).await?;
+    let http = go_agent(
+        &test,
+        "HttpAgent",
+        "go-retry-schedule-1",
+        callback.server.env(),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "schedule-callback", data_value!("x"))
-        .await?
-        .into_typed::<String>()?;
-    executor.check_oplog_is_queryable(&worker_id).await?;
+        .invoke_and_await_typed::<String>(
+            &component,
+            &http.key,
+            "schedule-callback",
+            data_value!("x"),
+        )
+        .await?;
+    executor.check_oplog_is_queryable(&http.id).await?;
     assert_eq!(result, "3:ok-x");
-    assert_eq!(hits.load(Ordering::Acquire), FAIL_COUNT + 1);
+    assert_eq!(callback.hits.load(Ordering::Acquire), FAIL_COUNT + 1);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let attempts = executor
-        .invoke_and_await_agent(&component, &agent_id, "schedule-attempts", data_value!())
-        .await?
-        .into_typed::<u32>()?;
-    executor.check_oplog_is_queryable(&worker_id).await?;
+        .invoke_and_await_typed::<u32>(&component, &http.key, "schedule-attempts", data_value!())
+        .await?;
+    executor.check_oplog_is_queryable(&http.id).await?;
     drop(executor);
-    server.abort();
+    let FlakyCallback { server, hits } = callback;
+    drop(server);
 
     assert_eq!(attempts, 3, "the replay rebuilt a different attempt count");
     assert_eq!(

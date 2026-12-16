@@ -32,6 +32,7 @@ pub mod app;
 pub mod args;
 pub mod auth;
 pub mod bridge_gen;
+pub mod call_tree;
 pub mod client;
 pub mod command;
 pub mod command_examples;

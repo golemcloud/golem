@@ -27,6 +27,7 @@ use crate::schema::schema_value::{
     VariantValuePayload,
 };
 use jiff::Timestamp;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 
@@ -70,6 +71,8 @@ pub enum DecodeError {
     /// Cycle detected in the flat type-node list that does not pass through a
     /// `ref-type` (which is the only valid recursion form).
     CyclicTypeWithoutRef,
+    ExpansionDepthLimit,
+    ExpansionSizeLimit,
     /// A `quota-token-handle` node was encountered while decoding through the
     /// pure (resolver-less) path. Owned quota-token handles can only be lifted
     /// on the host via [`decode_value_with`] and a `QuotaTokenResolver`.
@@ -148,6 +151,10 @@ impl Display for DecodeError {
                 f,
                 "cyclic type detected that does not pass through a `ref-type` indirection"
             ),
+            DecodeError::ExpansionDepthLimit => write!(f, "wire schema exceeds the nesting limit"),
+            DecodeError::ExpansionSizeLimit => {
+                write!(f, "wire schema exceeds the expanded size limit")
+            }
             DecodeError::QuotaTokenRequiresResolver => write!(
                 f,
                 "quota-token handles can only be decoded through the host resolver-aware path"
@@ -221,21 +228,214 @@ impl Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 pub fn decode_graph(wire_graph: &wire::SchemaGraph) -> Result<SchemaGraph, DecodeError> {
-    let ctx = GraphCtx::new(wire_graph)?;
-    let defs = wire_graph
-        .defs
-        .iter()
-        .map(|d| {
-            let body = ctx.decode_type(d.body, &mut HashSet::new())?;
-            Ok(SchemaTypeDef {
-                id: TypeId(d.id.clone()),
-                name: d.name.clone(),
-                body,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let root = ctx.decode_type(wire_graph.root, &mut HashSet::new())?;
-    Ok(SchemaGraph { defs, root })
+    GraphDecoder::new(wire_graph)?.decode_graph()
+}
+
+/// Shared budget for expanding flat type nodes and value nodes into owned trees.
+pub struct DecodeBudget {
+    depth: usize,
+    nodes: Cell<usize>,
+    bytes: Cell<usize>,
+}
+
+impl DecodeBudget {
+    pub fn new(depth: usize, nodes: usize, bytes: usize) -> Self {
+        Self {
+            depth,
+            nodes: Cell::new(nodes),
+            bytes: Cell::new(bytes),
+        }
+    }
+
+    fn visit(&self, depth: usize) -> Result<(), DecodeError> {
+        if depth >= self.depth {
+            return Err(DecodeError::ExpansionDepthLimit);
+        }
+        self.nodes.set(
+            self.nodes
+                .get()
+                .checked_sub(1)
+                .ok_or(DecodeError::ExpansionSizeLimit)?,
+        );
+        Ok(())
+    }
+
+    pub fn charge_bytes(&self, bytes: usize) -> Result<(), DecodeError> {
+        self.bytes.set(
+            self.bytes
+                .get()
+                .checked_sub(bytes)
+                .ok_or(DecodeError::ExpansionSizeLimit)?,
+        );
+        Ok(())
+    }
+
+    fn strings<'a>(
+        &self,
+        strings: impl IntoIterator<Item = &'a String>,
+    ) -> Result<(), DecodeError> {
+        for string in strings {
+            self.charge_bytes(string.len() + 1)?;
+        }
+        Ok(())
+    }
+
+    fn metadata(&self, meta: &wire::MetadataEnvelope) -> Result<(), DecodeError> {
+        self.strings(
+            meta.doc
+                .iter()
+                .chain(&meta.aliases)
+                .chain(&meta.examples)
+                .chain(&meta.deprecated),
+        )?;
+        if let Some(wire::Role::Other(role)) = &meta.role {
+            self.charge_bytes(role.len())?;
+        }
+        Ok(())
+    }
+
+    fn type_payload(
+        &self,
+        node: &wire::SchemaTypeNode,
+        defs: &[wire::SchemaTypeDef],
+    ) -> Result<(), DecodeError> {
+        use wire::SchemaTypeBody::*;
+        self.metadata(&node.metadata)?;
+        match &node.body {
+            RefType(index) => {
+                let def = defs
+                    .get(usize_index(*index)?)
+                    .ok_or(DecodeError::DefIndexOutOfRange(*index))?;
+                self.charge_bytes(def.id.len())
+            }
+            S8Type(r) | S16Type(r) | S32Type(r) | S64Type(r) | U8Type(r) | U16Type(r)
+            | U32Type(r) | U64Type(r) | F32Type(r) | F64Type(r) => {
+                self.strings(r.iter().flat_map(|r| &r.unit))
+            }
+            RecordType(fields) => {
+                for field in fields {
+                    self.strings([&field.name])?;
+                    self.metadata(&field.metadata)?;
+                }
+                Ok(())
+            }
+            VariantType(cases) => {
+                for case in cases {
+                    self.strings([&case.name])?;
+                    self.metadata(&case.metadata)?;
+                }
+                Ok(())
+            }
+            EnumType(cases) | FlagsType(cases) => self.strings(cases),
+            TextType(r) => self.strings(r.languages.iter().flatten().chain(&r.regex)),
+            BinaryType(r) => self.strings(r.mime_types.iter().flatten()),
+            PathType(p) => self.strings(
+                p.allowed_mime_types
+                    .iter()
+                    .chain(&p.allowed_extensions)
+                    .flatten(),
+            ),
+            UrlType(r) => self.strings(r.allowed_schemes.iter().chain(&r.allowed_hosts).flatten()),
+            QuantityType(q) => self.strings(
+                std::iter::once(&q.base_unit)
+                    .chain(&q.allowed_suffixes)
+                    .chain(q.min.iter().chain(&q.max).map(|b| &b.unit)),
+            ),
+            UnionType(u) => {
+                for branch in &u.branches {
+                    self.strings([&branch.tag])?;
+                    self.metadata(&branch.metadata)?;
+                    match &branch.discriminator {
+                        wire::DiscriminatorRule::Prefix(s)
+                        | wire::DiscriminatorRule::Suffix(s)
+                        | wire::DiscriminatorRule::Contains(s)
+                        | wire::DiscriminatorRule::Regex(s)
+                        | wire::DiscriminatorRule::FieldAbsent(s) => self.strings([s])?,
+                        wire::DiscriminatorRule::FieldEquals(f) => {
+                            self.strings(std::iter::once(&f.field_name).chain(&f.literal))?
+                        }
+                    }
+                }
+                Ok(())
+            }
+            SecretType(s) => self.strings(&s.category),
+            QuotaTokenType(q) => self.strings(&q.resource_name),
+            BoolType
+            | CharType
+            | StringType
+            | TupleType(_)
+            | ListType(_)
+            | FixedListType(_)
+            | MapType(_)
+            | OptionType(_)
+            | ResultType(_)
+            | UuidType
+            | JsonType
+            | DatetimeType
+            | DurationType
+            | PermissionCardType(_)
+            | FutureType(_)
+            | StreamType(_) => Ok(()),
+        }
+    }
+
+    fn value_payload(&self, node: &wire::SchemaValueNode) -> Result<(), DecodeError> {
+        use wire::SchemaValueNode::*;
+        match node {
+            StringValue(s) | PathValue(s) | UrlValue(s) | JsonValue(s) => {
+                self.charge_bytes(s.len())
+            }
+            FlagsValue(bits) => self.charge_bytes(bits.len()),
+            TextValue(p) => self.strings(std::iter::once(&p.text).chain(&p.language)),
+            BinaryValue(p) => {
+                self.charge_bytes(p.bytes.len())?;
+                self.strings(&p.mime_type)
+            }
+            QuantityValueNode(q) => self.strings([&q.unit]),
+            UnionValue(p) => self.strings([&p.tag]),
+            BoolValue(_)
+            | S8Value(_)
+            | S16Value(_)
+            | S32Value(_)
+            | S64Value(_)
+            | U8Value(_)
+            | U16Value(_)
+            | U32Value(_)
+            | U64Value(_)
+            | F32Value(_)
+            | F64Value(_)
+            | CharValue(_)
+            | RecordValue(_)
+            | VariantValue(_)
+            | EnumValue(_)
+            | TupleValue(_)
+            | ListValue(_)
+            | FixedListValue(_)
+            | MapValue(_)
+            | OptionValue(_)
+            | ResultValue(_)
+            | UuidValue(_)
+            | DatetimeValue(_)
+            | DurationValue(_)
+            | SecretValue(_)
+            | QuotaTokenHandle(_)
+            | StreamValue(_)
+            | PermissionCardHandle(_) => Ok(()),
+        }
+    }
+
+    pub fn decode_value(
+        &self,
+        wire_tree: &wire::SchemaValueTree,
+    ) -> Result<SchemaValue, DecodeError> {
+        // The pure decoder also scans unreachable nodes for owned resources.
+        if wire_tree.value_nodes.len() > self.nodes.get() {
+            return Err(DecodeError::ExpansionSizeLimit);
+        }
+        self.charge_bytes(wire_tree.value_nodes.len())?;
+        reject_handles_in_pure_value_tree(wire_tree)?;
+        decode_value_at(wire_tree, wire_tree.root, &mut HashSet::new(), Some(self))
+    }
 }
 
 /// Decoder for a single flat [`wire::SchemaGraph`] that holds several
@@ -250,6 +450,30 @@ impl<'a> GraphDecoder<'a> {
     pub fn new(wire_graph: &'a wire::SchemaGraph) -> Result<Self, DecodeError> {
         Ok(Self {
             ctx: GraphCtx::new(wire_graph)?,
+        })
+    }
+
+    pub fn new_bounded(
+        wire_graph: &'a wire::SchemaGraph,
+        budget: &'a DecodeBudget,
+    ) -> Result<Self, DecodeError> {
+        if wire_graph.defs.len() > budget.nodes.get()
+            || wire_graph.type_nodes.len() > budget.nodes.get()
+        {
+            return Err(DecodeError::ExpansionSizeLimit);
+        }
+        for def in &wire_graph.defs {
+            budget.strings(std::iter::once(&def.id).chain(&def.name))?;
+        }
+        let mut decoder = Self::new(wire_graph)?;
+        decoder.ctx.budget = Some(budget);
+        Ok(decoder)
+    }
+
+    pub fn decode_graph(&self) -> Result<SchemaGraph, DecodeError> {
+        Ok(SchemaGraph {
+            defs: self.decode_defs()?,
+            root: self.decode_type_at(self.ctx.wire.root)?,
         })
     }
 
@@ -293,7 +517,7 @@ pub(crate) fn decode_value_by_ref(
     wire_tree: &wire::SchemaValueTree,
 ) -> Result<SchemaValue, DecodeError> {
     reject_handles_in_pure_value_tree(wire_tree)?;
-    decode_value_at(wire_tree, wire_tree.root, &mut HashSet::new())
+    decode_value_at(wire_tree, wire_tree.root, &mut HashSet::new(), None)
 }
 
 /// Decode a value tree on a guest, consuming it so that each
@@ -369,6 +593,7 @@ pub fn decode_typed(wire_typed: &wire::TypedSchemaValue) -> Result<TypedSchemaVa
         &wire_typed.value,
         wire_typed.value.root,
         &mut HashSet::new(),
+        None,
     )?;
     Ok(TypedSchemaValue::new(graph, value))
 }
@@ -389,6 +614,7 @@ pub fn decode_typed_owned(
 struct GraphCtx<'a> {
     wire: &'a wire::SchemaGraph,
     decoded: std::cell::RefCell<std::collections::HashMap<wire::TypeNodeIndex, SchemaType>>,
+    budget: Option<&'a DecodeBudget>,
 }
 
 impl<'a> GraphCtx<'a> {
@@ -402,6 +628,7 @@ impl<'a> GraphCtx<'a> {
         Ok(GraphCtx {
             wire: wire_graph,
             decoded: std::cell::RefCell::new(std::collections::HashMap::new()),
+            budget: None,
         })
     }
 
@@ -410,7 +637,11 @@ impl<'a> GraphCtx<'a> {
         idx: wire::TypeNodeIndex,
         visiting: &mut HashSet<wire::TypeNodeIndex>,
     ) -> Result<SchemaType, DecodeError> {
-        if let Some(decoded) = self.decoded.borrow().get(&idx) {
+        if let Some(budget) = self.budget {
+            // Revisit shared nodes so each owned copy pays its full cost and
+            // observes the depth of the path that actually reaches it.
+            budget.visit(visiting.len())?;
+        } else if let Some(decoded) = self.decoded.borrow().get(&idx) {
             return Ok(decoded.clone());
         }
         let node = self
@@ -424,7 +655,9 @@ impl<'a> GraphCtx<'a> {
         }
         let result = self.decode_node(node, visiting);
         visiting.remove(&idx);
-        if let Ok(decoded) = &result {
+        if self.budget.is_none()
+            && let Ok(decoded) = &result
+        {
             self.decoded.borrow_mut().insert(idx, decoded.clone());
         }
         result
@@ -435,6 +668,9 @@ impl<'a> GraphCtx<'a> {
         node: &wire::SchemaTypeNode,
         visiting: &mut HashSet<wire::TypeNodeIndex>,
     ) -> Result<SchemaType, DecodeError> {
+        if let Some(budget) = self.budget {
+            budget.type_payload(node, &self.wire.defs)?;
+        }
         let metadata = decode_metadata(&node.metadata);
         let out = match &node.body {
             wire::SchemaTypeBody::RefType(def_idx) => {
@@ -692,23 +928,29 @@ fn decode_value_at(
     wire_tree: &wire::SchemaValueTree,
     idx: wire::ValueNodeIndex,
     visiting: &mut HashSet<wire::ValueNodeIndex>,
+    budget: Option<&DecodeBudget>,
 ) -> Result<SchemaValue, DecodeError> {
     let node = wire_tree
         .value_nodes
         .get(usize_index_v(idx)?)
         .ok_or(DecodeError::ValueNodeIndexOutOfRange(idx))?;
+    if let Some(budget) = budget {
+        budget.visit(visiting.len())?;
+        budget.value_payload(node)?;
+    }
     if !visiting.insert(idx) {
         return Err(DecodeError::CyclicTypeWithoutRef);
     }
-    let result = decode_value_node(wire_tree, node, visiting);
+    let result = decode_value_node(node, |idx| {
+        decode_value_at(wire_tree, idx, visiting, budget)
+    });
     visiting.remove(&idx);
     result
 }
 
 fn decode_value_node(
-    wire_tree: &wire::SchemaValueTree,
     node: &wire::SchemaValueNode,
-    visiting: &mut HashSet<wire::ValueNodeIndex>,
+    mut decode_at: impl FnMut(wire::ValueNodeIndex) -> Result<SchemaValue, DecodeError>,
 ) -> Result<SchemaValue, DecodeError> {
     let out = match node {
         wire::SchemaValueNode::BoolValue(b) => SchemaValue::Bool(*b),
@@ -727,13 +969,13 @@ fn decode_value_node(
         wire::SchemaValueNode::RecordValue(fields) => {
             let decoded = fields
                 .iter()
-                .map(|i| decode_value_at(wire_tree, *i, visiting))
+                .map(|i| decode_at(*i))
                 .collect::<Result<Vec<_>, _>>()?;
             SchemaValue::Record { fields: decoded }
         }
         wire::SchemaValueNode::VariantValue(p) => {
             let payload = match p.payload {
-                Some(i) => Some(Box::new(decode_value_at(wire_tree, i, visiting)?)),
+                Some(i) => Some(Box::new(decode_at(i)?)),
                 None => None,
             };
             SchemaValue::Variant(VariantValuePayload {
@@ -746,39 +988,34 @@ fn decode_value_node(
         wire::SchemaValueNode::TupleValue(elements) => {
             let decoded = elements
                 .iter()
-                .map(|i| decode_value_at(wire_tree, *i, visiting))
+                .map(|i| decode_at(*i))
                 .collect::<Result<Vec<_>, _>>()?;
             SchemaValue::Tuple { elements: decoded }
         }
         wire::SchemaValueNode::ListValue(elements) => {
             let decoded = elements
                 .iter()
-                .map(|i| decode_value_at(wire_tree, *i, visiting))
+                .map(|i| decode_at(*i))
                 .collect::<Result<Vec<_>, _>>()?;
             SchemaValue::List { elements: decoded }
         }
         wire::SchemaValueNode::FixedListValue(elements) => {
             let decoded = elements
                 .iter()
-                .map(|i| decode_value_at(wire_tree, *i, visiting))
+                .map(|i| decode_at(*i))
                 .collect::<Result<Vec<_>, _>>()?;
             SchemaValue::FixedList { elements: decoded }
         }
         wire::SchemaValueNode::MapValue(entries) => {
             let decoded = entries
                 .iter()
-                .map(|e| {
-                    Ok((
-                        decode_value_at(wire_tree, e.key, visiting)?,
-                        decode_value_at(wire_tree, e.value, visiting)?,
-                    ))
-                })
+                .map(|e| Ok((decode_at(e.key)?, decode_at(e.value)?)))
                 .collect::<Result<Vec<_>, _>>()?;
             SchemaValue::Map { entries: decoded }
         }
         wire::SchemaValueNode::OptionValue(inner) => SchemaValue::Option {
             inner: match inner {
-                Some(i) => Some(Box::new(decode_value_at(wire_tree, *i, visiting)?)),
+                Some(i) => Some(Box::new(decode_at(*i)?)),
                 None => None,
             },
         },
@@ -786,13 +1023,13 @@ fn decode_value_node(
             let payload = match p {
                 wire::ResultValuePayload::OkValue(opt) => ResultValuePayload::Ok {
                     value: match opt {
-                        Some(i) => Some(Box::new(decode_value_at(wire_tree, *i, visiting)?)),
+                        Some(i) => Some(Box::new(decode_at(*i)?)),
                         None => None,
                     },
                 },
                 wire::ResultValuePayload::ErrValue(opt) => ResultValuePayload::Err {
                     value: match opt {
-                        Some(i) => Some(Box::new(decode_value_at(wire_tree, *i, visiting)?)),
+                        Some(i) => Some(Box::new(decode_at(*i)?)),
                         None => None,
                     },
                 },
@@ -824,7 +1061,7 @@ fn decode_value_node(
         }),
         wire::SchemaValueNode::UnionValue(p) => SchemaValue::Union(UnionValuePayload {
             tag: p.tag.clone(),
-            body: Box::new(decode_value_at(wire_tree, p.body, visiting)?),
+            body: Box::new(decode_at(p.body)?),
         }),
         wire::SchemaValueNode::SecretValue(_) => return Err(DecodeError::SecretRequiresResolver),
         wire::SchemaValueNode::QuotaTokenHandle(_) => {

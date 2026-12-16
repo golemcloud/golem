@@ -690,7 +690,36 @@ By default every agent is **durable**. To define an **ephemeral agent**, overrid
 An ephemeral agent takes no [snapshots](/next/develop/snapshotting). Do not set a snapshotting option on an ephemeral agent: the SDK refuses the definition with an error that names the agent, and `golem build` refuses the component.
 
 ### Serial and overlapping invocations
-By default every agent is **serial**: it runs one invocation at a time, and the next invocation starts only after the previous one and its background work have ended. In Rust, an agent definition with `serial = false` lets invocations overlap:
+By default every agent is **serial**: it runs one invocation at a time, and the next invocation starts only after the previous one and its background work have ended. In TypeScript and Rust, an agent definition with `serial: false` (`serial = false` in Rust) lets invocations overlap:
+
+```typescript
+import { z } from 'zod';
+import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+
+export const SharedCounter = defineAgent({
+    name: 'SharedCounter',
+    id: { name: z.string() },
+    serial: false,
+    methods: {
+        addAfter: method({ input: { millis: z.number(), amount: z.number() }, returns: z.number() }),
+        value: method({ input: {}, returns: z.number() }),
+    },
+});
+
+export const SharedCounterImpl = SharedCounter.implement({
+    init: () => ({ total: 0 }),
+    methods: {
+        async addAfter({ millis, amount }) {
+            await new Promise((resolve) => setTimeout(resolve, millis));
+            this.total += amount;
+            return this.total;
+        },
+        value() {
+            return this.total;
+        },
+    },
+});
+```
 
 ```rust
 #[agent_definition(serial = false)]
@@ -705,7 +734,7 @@ struct SharedCounterImpl {
 }
 ```
 
-The invocations of such an agent share one agent value in one instance. Its methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error. The other SDKs define serial agents only.
+The invocations of such an agent share one agent value in one instance. In TypeScript, the methods share the state that `init` returns. The timers and promise callbacks that an invocation starts run as that invocation, also after it returned, and its `ctx.caller` stays its own caller. A scope card lent to the invocation authorizes them only until the invocation returns its result. In Rust, the methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error. The other SDKs define serial agents only.
 
 Invocations still do not run in parallel: one invocation runs until it waits (for a timer, a promise, an HTTP response, another agent, or a stream), and another invocation can start or continue only then. A new invocation starts where the running guest code blocks, so a loop that only yields or computes delays it. Golem records the order of these switches, so recovery replays the same order. Some behavior stays shared by the whole agent:
 

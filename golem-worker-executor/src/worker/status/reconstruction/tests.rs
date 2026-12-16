@@ -29,7 +29,7 @@ fn a_checkpoint_in_a_deleted_region_needs_no_delivery_snapshot() {
         index,
         OplogEntry::OplogProcessorCheckpoint {
             timestamp: Timestamp::now_utc(),
-            plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
             target_agent_id: owned_agent_id.agent_id,
             confirmed_up_to: OplogIndex::NONE,
             sending_up_to: OplogIndex::from_u64(3),

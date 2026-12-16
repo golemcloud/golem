@@ -31,6 +31,7 @@
 /// a keyed create of a key that has a current agent. `StreamFailed` retains
 /// the producer's typed failure. `ConsumerCancelled` carries the optional
 /// diagnostic from a consumer terminal.
+#derive(Debug, Eq)
 pub(all) suberror BridgeError {
   BridgeError(String)
   Unreachable(endpoint~ : String, window_ms~ : Int32, last_cause~ : String)
@@ -39,11 +40,12 @@ pub(all) suberror BridgeError {
   Conflict(String)
   StreamFailed(StreamFailure)
   ConsumerCancelled(String?)
-} derive(Debug, Eq)
+}
 
 ///|
 /// The producer's terminal failure. Failed retains the complete typed value,
 /// including its schema graph, so callers can inspect application errors.
+#derive(Debug, Eq)
 pub(all) enum StreamFailure {
   Failed(graph~ : Json, value~ : Json)
   Trapped(String)
@@ -51,7 +53,7 @@ pub(all) enum StreamFailure {
   Abandoned
   Interrupted(String)
   ResourceExhausted(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl Show for BridgeError with fn output(self, logger) {

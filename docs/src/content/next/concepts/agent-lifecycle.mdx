@@ -61,7 +61,7 @@ A failed update does not break the agent: it keeps running on its old version, a
 | `golem agent get` | Shows an agent's status, pending calls, and update history |
 | `golem agent stream` | Follows an agent's output and logs |
 | `golem agent oplog` | Prints the agent's oplog; `--query` searches it |
-| `golem agent interrupt` / `resume` | Stops a running agent and continues it later |
+| `golem agent resume` | Continues a suspended, interrupted, or retrying agent at once |
 | `golem agent simulate-crash` | Makes an agent recover exactly as it would after a real failure |
 | `golem agent revert` | Removes recent history and returns the agent's state to an earlier point. External effects, such as a payment, are not undone. |
 

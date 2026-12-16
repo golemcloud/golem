@@ -11,6 +11,7 @@ use golem_common::model::agent::{
 use golem_common::model::agent_secret::{AgentSecretId, CanonicalAgentSecretPath};
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{
     AgentFilePath, AgentFilePermissions, ComponentId, ComponentName, ComponentRevision,
     InitialAgentFile,
@@ -1370,10 +1371,73 @@ type ExactKey = (EnvironmentId, DeploymentRevision);
 type LiveKey = (EnvironmentId, ComponentId, ComponentRevision);
 type DeploymentResponse = Result<Option<ToolDeploymentState>, RegistryServiceError>;
 
+#[test]
+async fn environment_owner_lookup_is_uncached_and_never_falls_back() {
+    let registry = Arc::new(MockRegistryService::default());
+    let service = registry.service();
+    let id = EnvironmentId::new();
+    let foreign = EnvironmentId::new();
+    let owner = |environment: &str| EnvironmentOwnerPattern::Environment {
+        account: "owner@example.com".into(),
+        application: "app".try_into().unwrap(),
+        environment: environment.try_into().unwrap(),
+    };
+    registry.owners.lock().unwrap().insert(id, owner("old"));
+    registry
+        .owners
+        .lock()
+        .unwrap()
+        .insert(foreign, owner("foreign"));
+    assert_eq!(
+        service.get_environment_owner(id).await.unwrap(),
+        Some(owner("old"))
+    );
+    registry.owners.lock().unwrap().insert(id, owner("new"));
+    assert_eq!(
+        service.get_environment_owner(id).await.unwrap(),
+        Some(owner("new"))
+    );
+    assert_eq!(
+        service.get_environment_owner(foreign).await.unwrap(),
+        Some(owner("foreign"))
+    );
+    registry.owners.lock().unwrap().remove(&id);
+    assert_eq!(service.get_environment_owner(id).await.unwrap(), None);
+    registry
+        .owner_errors
+        .lock()
+        .unwrap()
+        .push_back(RegistryServiceError::InternalServerError(
+            "temporary outage".into(),
+        ));
+    assert!(service.get_environment_owner(foreign).await.is_err());
+    assert_eq!(
+        service.get_environment_owner(foreign).await.unwrap(),
+        Some(owner("foreign"))
+    );
+    assert_eq!(
+        *registry.owner_calls.lock().unwrap(),
+        vec![id, id, foreign, id, foreign, foreign]
+    );
+}
+
 #[derive(Default)]
 struct MockRegistryService {
+    owners: std::sync::Mutex<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
+    owner_errors: std::sync::Mutex<VecDeque<RegistryServiceError>>,
+    owner_calls: std::sync::Mutex<Vec<EnvironmentId>>,
     exact: std::sync::Mutex<HashMap<ExactKey, VecDeque<DeploymentResponse>>>,
     live: std::sync::Mutex<HashMap<LiveKey, Option<ToolDeploymentState>>>,
+    mcp_observation: std::sync::Mutex<
+        Option<
+            Result<
+                golem_service_base::model::mcp_import::McpImportObservation,
+                RegistryServiceError,
+            >,
+        >,
+    >,
+    mcp_auth: std::sync::Mutex<Vec<AuthCtx>>,
+    tool_type_id: std::sync::Mutex<Option<golem_common::model::type_id::TypeId>>,
     exact_calls: std::sync::Mutex<Vec<ExactKey>>,
     live_calls: std::sync::Mutex<Vec<LiveKey>>,
     exact_gate: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -1401,14 +1465,43 @@ impl MockRegistryService {
 
 #[async_trait::async_trait]
 impl RegistryService for MockRegistryService {
+    async fn resolve_tool_type_id(
+        &self,
+        _: EnvironmentId,
+        _: &ToolName,
+    ) -> Result<Option<golem_common::model::type_id::TypeId>, RegistryServiceError> {
+        Ok(*self.tool_type_id.lock().unwrap())
+    }
+
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+        self.owner_calls.lock().unwrap().push(environment_id);
+        if let Some(error) = self.owner_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        self.owners
+            .lock()
+            .unwrap()
+            .get(&environment_id)
+            .cloned()
+            .ok_or_else(|| RegistryServiceError::NotFound("environment unavailable".into()))
+    }
+
     async fn resolve_mcp_import(
         &self,
         _: &golem_common::model::mcp_import::McpImportSource,
-        _: &AuthCtx,
+        auth: &AuthCtx,
         _: bool,
     ) -> Result<golem_service_base::model::mcp_import::McpImportObservation, RegistryServiceError>
     {
-        panic!("unexpected MCP discovery")
+        self.mcp_auth.lock().unwrap().push(auth.clone());
+        self.mcp_observation
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("unexpected MCP discovery")
     }
     async fn get_mcp_runtime_credential(
         &self,
@@ -1746,6 +1839,146 @@ async fn exact_revision_service_rejects_a_response_for_another_revision() {
         requested_revision
     );
     assert_eq!(registry.exact_calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
+    use golem_common::model::component_metadata::ComponentMetadata;
+    use golem_common::model::environment::EnvironmentName;
+    use golem_common::model::mcp_import::{McpImport, McpImportSource};
+    use golem_mcp_import::tool::{Limits, ProjectedTool};
+    use golem_service_base::model::mcp_import::McpImportObservation;
+
+    let registry = Arc::new(MockRegistryService::default());
+    let service = registry.service();
+    let component = Component {
+        id: ComponentId::new(),
+        revision: ComponentRevision::INITIAL,
+        environment_id: EnvironmentId::new(),
+        component_name: ComponentName("baseline".into()),
+        hash: Default::default(),
+        application_id: ApplicationId::new(),
+        account_id: AccountId::new(),
+        account_email: AccountEmail::new("baseline@example.com"),
+        application_name: ApplicationName("app".into()),
+        environment_name: EnvironmentName::try_from("test").unwrap(),
+        component_size: 0,
+        metadata: ComponentMetadata::default(),
+        created_at: jiff::Timestamp::now(),
+        wasm_hash: Default::default(),
+        package_metadata: None,
+        object_store_key: String::new(),
+    };
+    let (mut deployment, agent, _) = deployment_state();
+    let name = ToolName::try_from("alpha").unwrap();
+    let native = ToolSource::Host {
+        host_tool_id: HostToolId::try_from("native".to_string()).unwrap(),
+        implementation_version: "1".into(),
+    };
+    deployment
+        .registered_tools
+        .get_mut(&name)
+        .unwrap()
+        .registration
+        .source = native.clone();
+    let mut bound = deployment.tool_bindings[&agent_owner(&agent)][&name].clone();
+    bound.owner = ToolBindingOwner::ComponentBaseline {
+        component_id: component.id,
+    };
+    bound.source = native.clone();
+    deployment
+        .tool_bindings
+        .insert(bound.owner.clone(), BTreeMap::from([(name.clone(), bound)]));
+    deployment.mcp_imports.push(McpImport {
+        url: "https://upstream.example/mcp".into(),
+        auth: None,
+        security_scheme: None,
+        prefix: None,
+        include: None,
+        exclude: None,
+        version: None,
+    });
+    let auth = AuthCtx::system();
+    let (type_id, activation) = service
+        .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+        .await
+        .unwrap();
+    assert_eq!(type_id, deployment.registered_tools[&name].type_id);
+    let ToolActivationOutcome::Ready(activation) = activation else {
+        panic!("native activation missing")
+    };
+    assert_eq!(activation.registered_tool.source, native);
+    assert!(registry.mcp_auth.lock().unwrap().is_empty());
+    deployment
+        .tool_bindings
+        .remove(&ToolBindingOwner::ComponentBaseline {
+            component_id: component.id,
+        });
+    assert!(matches!(
+        service
+            .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+            .await
+            .unwrap()
+            .1,
+        ToolActivationOutcome::NotBound
+    ));
+    assert!(registry.mcp_auth.lock().unwrap().is_empty());
+
+    deployment.registered_tools.clear();
+    let projected = ProjectedTool::new(&serde_json::json!({
+        "name": "remote", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+    }), "alpha", Limits::default()).unwrap();
+    *registry.mcp_observation.lock().unwrap() = Some(Ok(McpImportObservation {
+        source: McpImportSource {
+            environment_id: component.environment_id,
+            deployment_revision: deployment.deployment_revision,
+            import_index: 0,
+            upstream_tool_name: String::new(),
+        },
+        protocol_version: "2025-06-18".into(),
+        tools: vec![projected],
+        diagnostics: vec![],
+    }));
+    let stable_id = 77u32.try_into().unwrap();
+    *registry.tool_type_id.lock().unwrap() = Some(stable_id);
+    let (type_id, activation) = service
+        .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+        .await
+        .unwrap();
+    assert_eq!(type_id, stable_id);
+    let ToolActivationOutcome::Ready(activation) = activation else {
+        panic!("MCP activation missing")
+    };
+    assert_eq!(activation.binding.account_id, component.account_id);
+    assert_eq!(activation.binding.account_email, component.account_email);
+    assert_eq!(
+        activation.binding.owner,
+        ToolBindingOwner::ComponentBaseline {
+            component_id: component.id
+        }
+    );
+    assert_eq!(
+        activation.mcp_import.unwrap().source.upstream_tool_name,
+        "remote"
+    );
+    assert_eq!(*registry.mcp_auth.lock().unwrap(), vec![auth.clone()]);
+    *registry.tool_type_id.lock().unwrap() = None;
+    assert!(
+        service
+            .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+            .await
+            .is_err()
+    );
+    *registry.mcp_observation.lock().unwrap() =
+        Some(Err(RegistryServiceError::Unauthorized("denied".into())));
+    assert!(matches!(
+        service
+            .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+            .await,
+        Err(ToolDiscoveryError::Mcp(RegistryServiceError::Unauthorized(
+            _
+        )))
+    ));
 }
 
 #[test]

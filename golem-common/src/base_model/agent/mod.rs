@@ -34,8 +34,8 @@ use uuid::Uuid;
 
 /// Authoritative kind of an execution owner.
 ///
-/// This is persisted at creation time. External-tool and oplog-processor owners share the
-/// reserved type tag, so only this value grants their authority.
+/// This is persisted at creation time. Standalone tools have a registered tool type tag;
+/// oplog processors use the reserved type tag.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema,
 )]
@@ -45,7 +45,6 @@ use uuid::Uuid;
 pub enum OwnerKind {
     #[default]
     ComponentAgent,
-    EphemeralExternalTool,
     OplogProcessor,
     StandaloneTool,
 }
@@ -111,7 +110,7 @@ impl OwnerKind {
             Self::ComponentAgent | Self::StandaloneTool if reserved => Err(format!(
                 "a {self:?} owner cannot have the reserved type tag"
             )),
-            Self::EphemeralExternalTool | Self::OplogProcessor if !reserved => Err(format!(
+            Self::OplogProcessor if !reserved => Err(format!(
                 "a {self:?} owner must have the reserved type tag, got {agent_id}"
             )),
             _ => Ok(()),
@@ -125,9 +124,8 @@ impl TryFrom<i32> for OwnerKind {
     fn try_from(value: i32) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(Self::ComponentAgent),
-            1 => Ok(Self::EphemeralExternalTool),
-            2 => Ok(Self::OplogProcessor),
-            3 => Ok(Self::StandaloneTool),
+            1 => Ok(Self::OplogProcessor),
+            2 => Ok(Self::StandaloneTool),
             _ => Err(format!("unknown owner kind: {value}")),
         }
     }
@@ -137,9 +135,8 @@ impl From<OwnerKind> for i32 {
     fn from(value: OwnerKind) -> Self {
         match value {
             OwnerKind::ComponentAgent => 0,
-            OwnerKind::EphemeralExternalTool => 1,
-            OwnerKind::OplogProcessor => 2,
-            OwnerKind::StandaloneTool => 3,
+            OwnerKind::OplogProcessor => 1,
+            OwnerKind::StandaloneTool => 2,
         }
     }
 }
@@ -597,6 +594,53 @@ impl AgentTypeName {
 #[cfg_attr(feature = "full", desert(evolution()))]
 #[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
 #[serde(rename_all = "camelCase")]
+/// The A2A handler declaration of an agent type.
+pub struct A2aDetails {
+    /// Name of the method that handles A2A messages.
+    pub handler: String,
+    /// Media types the handler accepts. Empty when not declared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub accepts: Vec<String>,
+    /// Media types the handler produces. Empty when not declared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub produces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub skills: Vec<A2aSkill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+/// One skill listed on the agent type's A2A Agent Card.
+pub struct A2aSkill {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub examples: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
 pub struct HttpMountDetails {
     pub path_prefix: Vec<PathSegment>,
     pub auth_details: Option<AgentHttpAuthDetails>,
@@ -863,6 +907,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: Vec::new(),
+            a2a: None,
         }
     }
 

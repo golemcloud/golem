@@ -15,46 +15,48 @@
 use super::TestWorkerExecutor;
 use crate::component_writer::CachedAnalysis;
 use anyhow::anyhow;
-use applying::Apply;
 use bytes::Bytes;
-use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
-use golem_api_grpc::proto::golem::worker::invocation_session_completion::Outcome;
 use golem_api_grpc::proto::golem::worker::{
-    AgentKey as ProtoAgentKey, AgentTarget as ProtoAgentTarget, InvocationRequest,
+    AgentInvocationMode, AgentKey as ProtoAgentKey, AgentTarget as ProtoAgentTarget,
     InvocationSessionResult, InvocationStart, LogEvent, UpdateMode, agent_target,
-    invocation_request, invocation_response,
 };
 use golem_api_grpc::proto::golem::workerexecutor;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CancelInvocationRequest, CompletePromiseRequest, ConnectWorkerRequest, CreateWorkerRequest,
-    DeleteWorkerRequest, ForkWorkerRequest, GetAgentMetadataRequest, GetFileContentsRequest,
-    GetFileSystemNodeRequest, GetOplogEntryRequest, GetWorkersMetadataRequest,
-    GetWorkersMetadataSuccessResponse, InterruptWorkerRequest, ResolveRevertLastInvocationsRequest,
-    ResumeWorkerRequest, RevertWorkerRequest, SearchOplogRequest, UpdateWorkerRequest,
+    CreateWorkerResponse, CreateWorkerSuccessResponse, DeleteWorkerRequest, ForkWorkerRequest,
+    GetAgentLogRequest, GetAgentMetadataRequest, GetFileContentsRequest, GetFileSystemNodeRequest,
+    GetOplogEntryRequest, GetWorkersMetadataRequest, GetWorkersMetadataSuccessResponse,
+    InterruptWorkerRequest, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
+    RevertWorkerRequest, SearchOplogRequest, SimulateCrashRequest, UpdateWorkerRequest,
     cancel_invocation_response, complete_promise_response, create_worker_response,
-    delete_worker_response, get_oplog_entry_response, get_oplog_response,
+    delete_worker_response, get_agent_log_response, get_oplog_entry_response, get_oplog_response,
     get_workers_metadata_response, interrupt_worker_response,
     resolve_revert_last_invocations_response, resume_worker_response, revert_worker_response,
-    search_oplog_response, update_worker_response,
+    search_oplog_response, simulate_crash_response, update_worker_response,
 };
-use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
+use golem_common::base_model::component_metadata::{
+    AgentTypeProvisionConfig, ConfigBinding, ConfigBindings,
+};
 use golem_common::base_model::worker::TypedAgentConfigEntry;
 use golem_common::model::PromiseId;
 use golem_common::model::account::AccountEmail;
+use golem_common::model::agent::OwnedAgentId;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, AgentUpdateMode, RevertWorkerTarget,
 };
-use golem_common::model::agent::{AgentFileContentHash, AgentMode, AgentTypeName};
-use golem_common::model::agent::{AgentKey, OwnedAgentId};
+use golem_common::model::agent::{AgentFileContentHash, AgentTypeName};
 use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::component::{
     AgentFilePath, AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate,
-    ArchiveFilePath, ComponentDto, ComponentId, ComponentName, ComponentRevision, InitialAgentFile,
+    ArchiveFilePath, ComponentDto, ComponentId, ComponentName, ComponentRevision, ConfigBindingDto,
+    InitialAgentFile,
 };
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::filesystem::{FileByteSelection, FileReadExtent, FileReadHead};
-use golem_common::model::oplog::{PublicOplogEntryWithIndex, PublicOplogPageEntry};
+use golem_common::model::filesystem::{
+    FileByteSelection, FileReadError, FileReadExtent, FileReadHead, FileReadMode, FileReadSource,
+};
+use golem_common::model::oplog::{AgentLogLine, PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::tool::{ToolBindingInput, ToolName};
 use golem_common::model::{AgentFilter, IdempotencyKey, InvocationRequestKey, ScanCursor};
 use golem_common::model::{AgentId, OplogIndex};
@@ -67,81 +69,16 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::ComponentFileSystemNode;
 use golem_service_base::replayable_stream::ReplayableStream;
 use golem_test_framework::components::redis::Redis;
+use golem_test_framework::dsl::invocation_session::{
+    SessionTerminal, invocation_target, proto_agent_key,
+};
 use golem_test_framework::dsl::{AgentResult, TestDsl, WorkerLogEventStream};
 use golem_test_framework::model::IFSEntry;
 use golem_worker_executor::services::agent_types::local_type_id;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 use uuid::Uuid;
-
-#[derive(Debug)]
-pub struct InvocationSessionRejection {
-    pub reason: golem_api_grpc::proto::golem::worker::InvocationRejectionReason,
-    pub message: String,
-    pub worker_error: Option<WorkerExecutorError>,
-}
-
-impl std::fmt::Display for InvocationSessionRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Agent invocation rejected ({}): {} ({:?})",
-            self.reason.as_str_name(),
-            self.message,
-            self.worker_error
-        )
-    }
-}
-
-impl std::error::Error for InvocationSessionRejection {}
-
-fn proto_agent_key(key: &ParsedAgentKey) -> anyhow::Result<ProtoAgentKey> {
-    AgentKey::new(key.agent_type.clone(), key.parameters.clone())
-        .map_err(|err| anyhow!("Invalid agent key {key}: {err}"))?
-        .try_into()
-        .map_err(|err: String| anyhow!("Invalid agent key {key}: {err}"))
-}
-
-/// The target and the constructor of an invocation on the agent of `key`. A durable agent is
-/// the keyed agent of `key`. An ephemeral invocation runs on an instance of its own, whose ID
-/// derives from the invocation's owner key, and the executor creates it from `key`.
-fn invocation_target(
-    component: &ComponentDto,
-    key: &ParsedAgentKey,
-    owner_key: &IdempotencyKey,
-) -> anyhow::Result<(ProtoAgentTarget, Option<ProtoAgentKey>)> {
-    let is_ephemeral = component
-        .metadata
-        .agent_types
-        .iter()
-        .map(|agent| &agent.declaration)
-        .find(|agent| agent.type_name == key.agent_type)
-        .is_some_and(|agent_type| agent_type.mode == AgentMode::Ephemeral);
-    let constructor = proto_agent_key(key)?;
-    if is_ephemeral {
-        let agent_id = AgentId::ephemeral_invocation(
-            component.environment_id,
-            local_type_id(component.environment_id, &key.agent_type),
-            owner_key,
-        );
-        Ok((
-            ProtoAgentTarget {
-                target: Some(agent_target::Target::Id(agent_id.into())),
-            },
-            Some(constructor),
-        ))
-    } else {
-        Ok((
-            ProtoAgentTarget {
-                target: Some(agent_target::Target::Key(constructor)),
-            },
-            None,
-        ))
-    }
-}
 
 fn result_agent_id(
     environment_id: EnvironmentId,
@@ -154,7 +91,44 @@ fn result_agent_id(
     Ok(OwnedAgentId::new(environment_id, &agent_id))
 }
 
+/// The failure of an oplog read, with its typed worker error for `downcast_ref`.
+fn oplog_read_failure(
+    context: &str,
+    error: golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
+) -> anyhow::Error {
+    let message = format!("{context}: {error:?}");
+    match WorkerExecutorError::try_from(error) {
+        Ok(error) => anyhow::Error::new(error).context(message),
+        Err(_) => anyhow!(message),
+    }
+}
+
 impl TestWorkerExecutor {
+    /// Interrupts the agent through the executor's internal interrupt, as the worker service
+    /// does to clean up an unfinished HTTP session.
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id))]
+    pub async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
+        let response = self
+            .client
+            .clone()
+            .interrupt_worker(InterruptWorkerRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                environment_id: Some(agent_id.environment_id.into()),
+                auth_ctx: Some(self.auth_ctx().into()),
+                expected_fingerprint: None,
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
+            Some(interrupt_worker_response::Result::Failure(error)) => {
+                panic!("Failed to interrupt worker: {error:?}")
+            }
+            _ => panic!("Failed to interrupt worker: unknown error"),
+        }
+    }
+
     /// Converts the entries of an oplog page, and reads each entry that the page omitted in
     /// full. Tests then see the full oplog, like `golem agent oplog` without `--omit-payloads`.
     async fn full_oplog_entries(
@@ -197,6 +171,36 @@ impl TestWorkerExecutor {
             golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
         >,
     > {
+        Ok(self
+            .get_invocation_with_caller(
+                agent_id,
+                environment_id,
+                invocation_id,
+                false,
+                golem_common::model::caller::ClaimVisibility::Hidden,
+                None,
+            )
+            .await?
+            .map(|success| success.invocation))
+    }
+
+    /// The executor's whole `GetInvocation` answer. With `include_caller`, it reads the caller
+    /// from the request entry with `claims`; a shown-claims read names the authorized request
+    /// entry in `expected_request_index`.
+    pub async fn get_invocation_with_caller(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+        invocation_id: golem_common::model::InvocationId,
+        include_caller: bool,
+        claims: golem_common::model::caller::ClaimVisibility,
+        expected_request_index: Option<u64>,
+    ) -> anyhow::Result<
+        Result<
+            golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess,
+            golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
+        >,
+    > {
         use golem_api_grpc::proto::golem::workerexecutor::v1::{
             GetInvocationRequest, get_invocation_response,
         };
@@ -208,11 +212,14 @@ impl TestWorkerExecutor {
                 environment_id: Some(environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
                 invocation_id: Some(invocation_id.into()),
+                claims: claims.to_protobuf(),
+                expected_request_index,
+                include_caller,
             })
             .await?
             .into_inner();
         match response.result {
-            Some(get_invocation_response::Result::Success(success)) => Ok(Ok(success.invocation)),
+            Some(get_invocation_response::Result::Success(success)) => Ok(Ok(success)),
             Some(get_invocation_response::Result::Failure(error)) => Ok(Err(error)),
             None => Err(anyhow!("Empty get invocation response")),
         }
@@ -277,6 +284,7 @@ impl TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 idempotency_key: Some(idempotency_key.clone().into()),
                 operation: operation.map(str::to_string),
+                scope: self.idempotency_scope().map(Into::into),
             })
             .await?
             .into_inner();
@@ -325,6 +333,7 @@ impl TestWorkerExecutor {
                 oplog_index: oplog_index.into(),
                 component_revision: component_revision.map(Into::into),
                 claims: claims.to_protobuf(),
+                expected_fingerprint: None,
             })
             .await?
             .into_inner();
@@ -334,8 +343,9 @@ impl TestWorkerExecutor {
             match response.result {
                 Some(get_oplog_entry_response::Result::Chunk(chunk)) => encoded.extend(chunk),
                 Some(get_oplog_entry_response::Result::Failure(error)) => {
-                    return Err(anyhow!(
-                        "Failed to get oplog entry {oplog_index}: {error:?}"
+                    return Err(oplog_read_failure(
+                        &format!("Failed to get oplog entry {oplog_index}"),
+                        error,
                     ));
                 }
                 None => return Err(anyhow!("Empty oplog entry response")),
@@ -347,95 +357,20 @@ impl TestWorkerExecutor {
             .map_err(|err| anyhow!("Failed to convert oplog entry {oplog_index}: {err}"))
     }
 
+    /// Opens a session for `start` and reads it to the end, as a non-streaming caller does: it
+    /// fails on a stream frame, and returns the result or the typed
+    /// [`InvocationError`](crate::InvocationError).
     pub async fn invoke_agent_session(
         &self,
         start: InvocationStart,
     ) -> anyhow::Result<InvocationSessionResult> {
-        let (requests, receiver) = mpsc::channel(1);
-        let request = InvocationRequest {
-            request: Some(invocation_request::Request::Start(start)),
-        };
-        let mut state = InvocationSessionState::default();
-        state
-            .validate_trusted_request(&request)
-            .map_err(anyhow::Error::msg)?;
-        requests
-            .send(request)
-            .await
-            .map_err(|_| anyhow!("invocation session request ended before start"))?;
-        let mut responses = self
-            .client
-            .clone()
-            .invoke_agent_session(ReceiverStream::new(receiver))
-            .await?
-            .into_inner();
-        let mut result = None;
-        let mut terminal = None;
-
-        while let Some(response) = responses.message().await? {
-            state
-                .validate_response(&response)
-                .map_err(anyhow::Error::msg)?;
-            match response.response {
-                Some(
-                    invocation_response::Response::Accepted(_)
-                    | invocation_response::Response::Ready(_),
-                ) => {}
-                Some(invocation_response::Response::Rejected(rejected)) => {
-                    terminal = Some(Err(InvocationSessionRejection {
-                        reason: rejected.reason.try_into()?,
-                        message: rejected.error,
-                        worker_error: rejected
-                            .worker_error
-                            .map(WorkerExecutorError::try_from)
-                            .transpose()
-                            .map_err(anyhow::Error::msg)?,
-                    }
-                    .into()));
-                }
-                Some(invocation_response::Response::Result(invocation_result)) => {
-                    result = Some(invocation_result);
-                }
-                Some(invocation_response::Response::Finished(finished)) => {
-                    terminal = Some(match finished.outcome {
-                        Some(Outcome::Success(_)) => result
-                            .take()
-                            .ok_or_else(|| anyhow!("invocation completed without a result")),
-                        Some(Outcome::Failure(failure)) => {
-                            let message = format!("Agent invocation failed: {failure:?}");
-                            Err(match failure.worker_error {
-                                Some(error) => anyhow::Error::new(
-                                    WorkerExecutorError::try_from(error)
-                                        .map_err(anyhow::Error::msg)?,
-                                )
-                                .context(message),
-                                None => anyhow!(message),
-                            })
-                        }
-                        None => Err(anyhow!("invocation completion has no outcome")),
-                    });
-                }
-                Some(
-                    invocation_response::Response::OutputItem(_)
-                    | invocation_response::Response::StreamEnd(_)
-                    | invocation_response::Response::InputAck(_),
-                ) => {
-                    return Err(anyhow!(
-                        "non-streaming test invocation received a stream frame"
-                    ));
-                }
-                Some(invocation_response::Response::AttachmentRevoked(_)) => {
-                    unreachable!("response validation rejects attachment revocation")
-                }
-                None => unreachable!("response validation rejects empty frames"),
-            }
+        let outcome = self.open_session(start).await?.collect().await?;
+        match outcome.terminal {
+            SessionTerminal::Succeeded => outcome
+                .result
+                .ok_or_else(|| anyhow!("invocation completed without a result")),
+            SessionTerminal::Failed(error) | SessionTerminal::Rejected(error) => Err(error.into()),
         }
-
-        terminal.unwrap_or_else(|| {
-            Err(anyhow!(
-                "invocation session response ended before completion"
-            ))
-        })
     }
 
     /// Invokes `method_name` on the existing agent `agent_id` of `component` and awaits its
@@ -449,8 +384,7 @@ impl TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let request_key =
-            InvocationRequestKey::external(self.auth_ctx().idempotency_scope(), idempotency_key);
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), idempotency_key);
         self.invoke_and_await_target(
             component,
             ProtoAgentTarget {
@@ -460,6 +394,45 @@ impl TestWorkerExecutor {
             request_key,
             idempotency_key,
             None,
+            None,
+            method_name,
+            params,
+        )
+        .await
+    }
+
+    /// Invokes `method_name` on the agent `agent_id` of `component` as `caller`, and lends the
+    /// call `scope_card`, as a calling agent lends a scope card to the method that it invokes.
+    #[tracing::instrument(level = "info", skip_all, fields(component_id = %component.id, %agent_id, method_name))]
+    pub async fn invoke_and_await_agent_with_scope_card(
+        &self,
+        component: &ComponentDto,
+        agent_id: &ParsedAgentKey,
+        caller: Caller,
+        scope_card: &golem_common::model::card::ScopeCard,
+        method_name: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<AgentResult> {
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), None);
+        let (target, constructor) = invocation_target(
+            component,
+            agent_id,
+            &request_key.owner_key(method_name),
+            || {
+                Ok(local_type_id(
+                    component.environment_id,
+                    &agent_id.agent_type,
+                ))
+            },
+        )?;
+        self.invoke_and_await_target(
+            component,
+            target,
+            constructor,
+            request_key,
+            None,
+            Some(caller),
+            Some(scope_card),
             method_name,
             params,
         )
@@ -467,6 +440,7 @@ impl TestWorkerExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn invoke_and_await_target(
         &self,
         component: &ComponentDto,
@@ -475,43 +449,25 @@ impl TestWorkerExecutor {
         request_key: InvocationRequestKey,
         idempotency_key: Option<&IdempotencyKey>,
         principal: Option<Caller>,
+        scope_card: Option<&golem_common::model::card::ScopeCard>,
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let (_graph, value) = params.into_parts();
-        let proto_method_parameters: golem_schema::proto::golem::schema::SchemaValue =
-            value.try_into().map_err(anyhow::Error::msg)?;
-
-        let result = self
-            .invoke_agent_session(InvocationStart {
-                target: Some(target),
-                constructor,
-                component_id: Some(component.id.into()),
-                method_name: Some(method_name.to_string()),
-                input: Some(proto_method_parameters),
-                captured_method_input: None,
-                allow_streams: false,
-                mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
-                schedule_at: None,
-                idempotency_key: idempotency_key.cloned().map(Into::into),
-                component_owner_account_id: Some(component.account_id.into()),
-                environment_id: Some(component.environment_id.into()),
-                auth_ctx: Some(self.auth_ctx().into()),
-                context: None,
-                caller: Some(principal.unwrap_or_else(Caller::anonymous).into()),
-                freshness_disposition:
-                    golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                        as i32,
-                config: Vec::new(),
-                attempt_id: None,
-                expected_callee_fingerprint: None,
-                durable_input_mappings: Vec::new(),
-                scope_card: None,
-                origin_invocation: None,
-                external_tool: None,
-                request_key: Some(request_key.into()),
-            })
-            .await?;
+        let mut start = self
+            .invocation(component, method_name)
+            .with_component_id()
+            .input(params)?
+            .caller(principal.unwrap_or_else(Caller::anonymous))
+            .build()?;
+        start.scope_card = scope_card
+            .map(golem_api_grpc::proto::golem::worker::EncodedScopeCard::try_from)
+            .transpose()
+            .map_err(|error| anyhow!("invalid scope card: {error}"))?;
+        start.target = Some(target);
+        start.constructor = constructor;
+        start.idempotency_key = idempotency_key.cloned().map(Into::into);
+        start.request_key = Some(request_key.into());
+        let result = self.invoke_agent_session(start).await?;
 
         let worker_agent_id = result_agent_id(component.environment_id, result.agent_id)?;
         let value = match result.result {
@@ -906,46 +862,16 @@ impl TestDsl for TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<()> {
-        let request_key = InvocationRequestKey::external(
-            self.auth_ctx().idempotency_scope(),
-            Some(idempotency_key),
-        );
-        let (target, constructor) =
-            invocation_target(component, agent_id, &request_key.owner_key(method_name))?;
-
-        let (_graph, value) = params.into_parts();
-        let proto_method_parameters: golem_schema::proto::golem::schema::SchemaValue =
-            value.try_into().map_err(anyhow::Error::msg)?;
-
-        self.invoke_agent_session(InvocationStart {
-            target: Some(target),
-            constructor,
-            component_id: Some(component.id.into()),
-            method_name: Some(method_name.to_string()),
-            input: Some(proto_method_parameters),
-            captured_method_input: None,
-            allow_streams: false,
-            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule as i32,
-            schedule_at: None,
-            idempotency_key: Some(idempotency_key.clone().into()),
-            component_owner_account_id: Some(component.account_id.into()),
-            environment_id: Some(component.environment_id.into()),
-            auth_ctx: Some(self.auth_ctx().into()),
-            context: None,
-            caller: Some(Caller::anonymous().into()),
-            freshness_disposition:
-                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
-                    as i32,
-            config: Vec::new(),
-            attempt_id: None,
-            expected_callee_fingerprint: None,
-            durable_input_mappings: Vec::new(),
-            scope_card: None,
-            origin_invocation: None,
-            external_tool: None,
-            request_key: Some(request_key.into()),
-        })
-        .await?;
+        let start = self
+            .invocation(component, method_name)
+            .on_key(agent_id)
+            .with_component_id()
+            .input(params)?
+            .idempotency_key(idempotency_key)
+            .with_request_key()
+            .mode(AgentInvocationMode::Schedule)
+            .build()?;
+        self.invoke_agent_session(start).await?;
         Ok(())
     }
 
@@ -959,10 +885,18 @@ impl TestDsl for TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let request_key =
-            InvocationRequestKey::external(self.auth_ctx().idempotency_scope(), idempotency_key);
-        let (target, constructor) =
-            invocation_target(component, agent_id, &request_key.owner_key(method_name))?;
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), idempotency_key);
+        let (target, constructor) = invocation_target(
+            component,
+            agent_id,
+            &request_key.owner_key(method_name),
+            || {
+                Ok(local_type_id(
+                    component.environment_id,
+                    &agent_id.agent_type,
+                ))
+            },
+        )?;
         self.invoke_and_await_target(
             component,
             target,
@@ -970,6 +904,7 @@ impl TestDsl for TestWorkerExecutor {
             request_key,
             idempotency_key,
             principal,
+            None,
             method_name,
             params,
         )
@@ -1016,7 +951,7 @@ impl TestDsl for TestWorkerExecutor {
                 environment_id: Some(agent_id.environment_id.into()),
                 target: Some(target.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
+                caller: Some(self.requester().into()),
                 expected_fingerprint: None,
                 resolved_revert,
             })
@@ -1064,13 +999,14 @@ impl TestDsl for TestWorkerExecutor {
             .get_oplog(workerexecutor::v1::GetOplogRequest {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
-                from_oplog_index: OplogIndex::INITIAL.into(),
+                from_oplog_index: None,
                 cursor: None,
                 count: 1,
                 auth_ctx: Some(self.auth_ctx().into()),
                 to_oplog_index: None,
                 scan_allowance: None,
                 claims: ClaimVisibility::Hidden.to_protobuf(),
+                expected_fingerprint: None,
             })
             .await?
             .into_inner();
@@ -1104,6 +1040,7 @@ impl TestDsl for TestWorkerExecutor {
                     query: query.to_string(),
                     auth_ctx: Some(self.auth_ctx().into()),
                     claims: ClaimVisibility::Hidden.to_protobuf(),
+                    expected_fingerprint: None,
                 })
                 .await?
                 .into_inner();
@@ -1126,7 +1063,7 @@ impl TestDsl for TestWorkerExecutor {
                         }
                     }
                     search_oplog_response::Result::Failure(error) => {
-                        return Err(anyhow!("Failed to search oplog: {error:?}"));
+                        return Err(oplog_read_failure("Failed to search oplog", error));
                     }
                 }
             } else {
@@ -1137,32 +1074,81 @@ impl TestDsl for TestWorkerExecutor {
         Ok(result)
     }
 
-    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, recover_immediately))]
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
+    async fn get_agent_log(&self, agent_id: &OwnedAgentId) -> anyhow::Result<Vec<AgentLogLine>> {
+        let mut result = Vec::new();
+        let mut cursor = None;
+
+        loop {
+            let response = self
+                .client
+                .clone()
+                .get_agent_log(GetAgentLogRequest {
+                    agent_id: Some(agent_id.agent_id.into()),
+                    environment_id: Some(agent_id.environment_id.into()),
+                    auth_ctx: Some(self.auth_ctx().into()),
+                    cursor,
+                    count: 100,
+                    expected_fingerprint: None,
+                })
+                .await?
+                .into_inner();
+
+            match response.result {
+                Some(get_agent_log_response::Result::Success(page)) => {
+                    // The executor's recorded-output page holds only `Log` entries.
+                    for entry in self
+                        .full_oplog_entries(
+                            &agent_id.agent_id,
+                            agent_id.environment_id,
+                            page.entries,
+                            ClaimVisibility::Hidden,
+                        )
+                        .await?
+                    {
+                        let index = entry.oplog_index;
+                        result.push(AgentLogLine::from_oplog_entry(entry).ok_or_else(|| {
+                            anyhow!("the recorded output holds a non-log entry at {index}")
+                        })?);
+                    }
+                    match page.next {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                Some(get_agent_log_response::Result::Failure(error)) => {
+                    return Err(anyhow::Error::new(
+                        WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                    )
+                    .context("Failed to read the agent log"));
+                }
+                None => return Err(anyhow!("Failed to read the agent log: empty response")),
+            }
+        }
+
+        Ok(result)
+    }
+
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id))]
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
         let response = self
             .client
             .clone()
-            .interrupt_worker(InterruptWorkerRequest {
+            .simulate_crash(SimulateCrashRequest {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
-                recover_immediately,
                 auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
+                caller: Some(self.requester().into()),
                 expected_fingerprint: None,
             })
             .await?
             .into_inner();
 
         match response.result {
-            Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
-            Some(interrupt_worker_response::Result::Failure(error)) => {
-                panic!("Failed to interrupt worker: {error:?}")
+            Some(simulate_crash_response::Result::Success(_)) => Ok(()),
+            Some(simulate_crash_response::Result::Failure(error)) => {
+                panic!("Failed to simulate a crash: {error:?}")
             }
-            _ => panic!("Failed to interrupt worker: unknown error"),
+            _ => panic!("Failed to simulate a crash: unknown error"),
         }
     }
 
@@ -1176,8 +1162,9 @@ impl TestDsl for TestWorkerExecutor {
                 environment_id: Some(agent_id.environment_id.into()),
                 force: Some(force),
                 auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
+                caller: Some(self.requester().into()),
                 expected_fingerprint: None,
+                wake: false,
             })
             .await?
             .into_inner();
@@ -1252,7 +1239,7 @@ impl TestDsl for TestWorkerExecutor {
             AgentUpdateMode::Automatic,
             target_revision,
             disable_wakeup,
-            Caller::anonymous(),
+            self.requester(),
         )
         .await
         .map(|_| ())
@@ -1270,7 +1257,7 @@ impl TestDsl for TestWorkerExecutor {
             AgentUpdateMode::Automatic,
             target_revision,
             disable_wakeup,
-            Caller::anonymous(),
+            self.requester(),
         )
         .await
         .map(|_| ())
@@ -1288,7 +1275,7 @@ impl TestDsl for TestWorkerExecutor {
             AgentUpdateMode::Manual,
             target_revision,
             disable_wakeup,
-            Caller::anonymous(),
+            self.requester(),
         )
         .await
         .map(|_| ())
@@ -1351,6 +1338,7 @@ impl TestDsl for TestWorkerExecutor {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
+                include_retained_start: false,
             })
             .await?
             .into_inner();
@@ -1438,8 +1426,7 @@ impl TestDsl for TestWorkerExecutor {
                 idempotency_key: Some((*idempotency_key).into()),
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
-                scheduled: None,
+                caller: Some(self.requester().into()),
                 expected_fingerprint: None,
             })
             .await?
@@ -1455,134 +1442,32 @@ impl TestDsl for TestWorkerExecutor {
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path))]
-    async fn get_file_system_node(
+    async fn list_files(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
-        let response = self
-            .client
-            .clone()
-            .get_file_system_node(GetFileSystemNodeRequest {
-                agent_id: Some(agent_id.agent_id.into()),
-                path: path.to_string(),
-                environment_id: Some(agent_id.environment_id.into()),
-                component_owner_account_id: Some(self.context.account_id.into()),
-                auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
-            })
-            .await?
-            .into_inner();
-
-        match response.result {
-            Some(workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(data)) => {
-                data.nodes
-                    .into_iter()
-                    .map(|v| {
-                        let converted: ComponentFileSystemNode = v
-                            .try_into()
-                            .map_err(|_| anyhow!("Failed to convert node"))?;
-                        Ok::<_, anyhow::Error>(converted.into())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(data)) => {
-                let file_node = data
-                    .file
-                    .ok_or(anyhow!("Missing file data in response"))?
-                    .apply(ComponentFileSystemNode::try_from)
-                    .map_err(|_| anyhow!("Failed to convert file node"))?
-                    .into();
-                Ok(vec![file_node])
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(_)) => {
-                Ok(Vec::new())
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(error)) => {
-                Err(anyhow!("Error getting file system node: {error:?}"))
-            }
-            None => Err(anyhow!(
-                "No response from golem-worker-executor list-directory call"
-            )),
-        }
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
+        let mode = if latest {
+            FileReadMode::Latest
+        } else {
+            FileReadMode::NewestSnapshot
+        };
+        self.list_files_in_mode(agent_id, path, mode).await
     }
 
-    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path))]
-    async fn get_file_contents(
+    async fn read_file(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Bytes> {
-        let mut stream = self
-            .client
-            .clone()
-            .get_file_contents(GetFileContentsRequest {
-                target: Some(ProtoAgentTarget {
-                    target: Some(agent_target::Target::Id(agent_id.agent_id.into())),
-                }),
-                component_id: None,
-                file_path: path.to_string(),
-                environment_id: Some(agent_id.environment_id.into()),
-                component_owner_account_id: Some(self.context.account_id.into()),
-                auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
-                selection: Some(FileByteSelection::Full.into()),
-            })
-            .await?
-            .into_inner();
-
-        let mut bytes = Vec::new();
-        let mut expected = None;
-        while let Some(chunk) = stream.message().await? {
-            match chunk.result {
-                Some(workerexecutor::v1::get_file_contents_response::Result::Success(data)) => {
-                    if expected.is_none() || data.len() > 64 * 1024 {
-                        return Err(anyhow!("Invalid body before header or oversized chunk"));
-                    }
-                    bytes.extend_from_slice(&data);
-                }
-                Some(workerexecutor::v1::get_file_contents_response::Result::Header(header)) => {
-                    if expected.is_some() {
-                        return Err(anyhow!("Duplicate header from get_file_contents"));
-                    }
-                    let head = FileReadHead::try_from(header)
-                        .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
-                    match head {
-                        FileReadHead::File(metadata) => {
-                            metadata
-                                .validate_for(FileByteSelection::Full)
-                                .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
-                            expected = Some(match metadata.selection {
-                                FileReadExtent::Selected { length, .. } => length,
-                                FileReadExtent::Unsatisfiable => 0,
-                            });
-                        }
-                        other => return Err(anyhow!("Unexpected file head: {other:?}")),
-                    }
-                }
-                Some(workerexecutor::v1::get_file_contents_response::Result::Failure(err)) => {
-                    return Err(anyhow!("Error from get_file_contents: {err:?}"));
-                }
-                Some(workerexecutor::v1::get_file_contents_response::Result::ReadFailure(err)) => {
-                    let err = golem_api_grpc::proto::golem::worker::FileReadError::try_from(err)?;
-                    return Err(anyhow!(
-                        "File read error from get_file_contents: {}",
-                        err.as_str_name()
-                    ));
-                }
-                None => {
-                    return Err(anyhow!("Unexpected response from get_file_contents"));
-                }
-            }
-        }
-        let expected = expected.ok_or_else(|| anyhow!("Missing header from get_file_contents"))?;
-        if bytes.len() as u64 != expected {
-            return Err(anyhow!(
-                "Wrong file body length: expected {expected}, got {}",
-                bytes.len()
-            ));
-        }
-        Ok(Bytes::from(bytes))
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
+        let mode = if latest {
+            FileReadMode::Latest
+        } else {
+            FileReadMode::NewestSnapshot
+        };
+        self.read_file_in_mode(agent_id, path, mode).await
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%source_agent_id))]
@@ -1599,9 +1484,188 @@ impl TestDsl for TestWorkerExecutor {
         self.fork_worker_to(source_agent_id, &target_agent_id, oplog_index)
             .await
     }
+
+    #[tracing::instrument(level = "info", skip_all, fields(%source_agent_id))]
+    async fn fork_worker_never_live(
+        &self,
+        source_agent_id: &OwnedAgentId,
+        oplog_index: OplogIndex,
+    ) -> anyhow::Result<OwnedAgentId> {
+        let type_id = source_agent_id
+            .agent_id
+            .type_id()
+            .ok_or_else(|| anyhow!("Agent {source_agent_id} has no agent type to fork"))?;
+        let target_agent_id = AgentId::random(type_id);
+        self.fork_worker_to_with_mark(source_agent_id, &target_agent_id, oplog_index, true)
+            .await
+    }
 }
 
 impl TestWorkerExecutor {
+    /// Reads the file at `path` of the agent in `mode` and gives where the read found it.
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path, ?mode))]
+    /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the
+    /// files. A path that names nothing gives no nodes. A worker error of a failed listing is
+    /// typed, and a file read error, such as `FilesNotReconstructible`, is a `FileReadError`.
+    pub async fn list_files_in_mode(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        mode: FileReadMode,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
+        let response = self
+            .client
+            .clone()
+            .get_file_system_node(GetFileSystemNodeRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                path: path.to_string(),
+                environment_id: Some(agent_id.environment_id.into()),
+                component_owner_account_id: Some(self.context.account_id.into()),
+                auth_ctx: Some(self.auth_ctx().into()),
+                caller: Some(Caller::anonymous().into()),
+                mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
+            })
+            .await?
+            .into_inner();
+        let source = || {
+            response
+                .source
+                .ok_or(FileReadError::InvalidResponse)
+                .and_then(FileReadSource::try_from)
+                .map_err(|error| anyhow!("Invalid listing source: {error}"))
+        };
+        let convert = |node: golem_api_grpc::proto::golem::worker::FileSystemNode| {
+            ComponentFileSystemNode::try_from(node)
+                .map(AgentFileSystemNode::from)
+                .map_err(|_| anyhow!("Failed to convert node"))
+        };
+        match response.result.clone() {
+            Some(workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(data)) => {
+                let nodes = data
+                    .nodes
+                    .into_iter()
+                    .map(convert)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((source()?, nodes))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(data)) => {
+                let node = convert(data.file.ok_or(anyhow!("Missing file data in response"))?)?;
+                Ok((source()?, vec![node]))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(_)) => {
+                Ok((source()?, Vec::new()))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(error)) => {
+                let message = format!("Error getting file system node: {error:?}");
+                Err(anyhow::Error::new(
+                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                )
+                .context(message))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::ReadError(error)) => {
+                Err(anyhow::Error::new(
+                    FileReadError::try_from(error).unwrap_or(FileReadError::InvalidResponse),
+                ))
+            }
+            None => Err(anyhow!(
+                "No response from golem-worker-executor list-directory call"
+            )),
+        }
+    }
+
+    pub async fn read_file_in_mode(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        mode: FileReadMode,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
+        let mut stream = self
+            .client
+            .clone()
+            .get_file_contents(GetFileContentsRequest {
+                target: Some(ProtoAgentTarget {
+                    target: Some(agent_target::Target::Id(agent_id.agent_id.into())),
+                }),
+                component_id: None,
+                file_path: path.to_string(),
+                environment_id: Some(agent_id.environment_id.into()),
+                component_owner_account_id: Some(self.context.account_id.into()),
+                auth_ctx: Some(self.auth_ctx().into()),
+                caller: Some(Caller::anonymous().into()),
+                selection: Some(FileByteSelection::Full.into()),
+                mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
+            })
+            .await?
+            .into_inner();
+
+        let mut bytes = Vec::new();
+        let mut expected = None;
+        let mut source = None;
+        while let Some(chunk) = stream.message().await? {
+            match chunk.result {
+                Some(workerexecutor::v1::get_file_contents_response::Result::Success(data)) => {
+                    if expected.is_none() || data.len() > 64 * 1024 {
+                        return Err(anyhow!("Invalid body before header or oversized chunk"));
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+                Some(workerexecutor::v1::get_file_contents_response::Result::Header(header)) => {
+                    if expected.is_some() {
+                        return Err(anyhow!("Duplicate header from get_file_contents"));
+                    }
+                    source = Some(
+                        header
+                            .source
+                            .ok_or(FileReadError::InvalidResponse)
+                            .and_then(FileReadSource::try_from)
+                            .map_err(|error| anyhow!("Invalid file read source: {error}"))?,
+                    );
+                    let head = FileReadHead::try_from(header)
+                        .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
+                    match head {
+                        FileReadHead::File(metadata) => {
+                            metadata
+                                .validate_for(FileByteSelection::Full)
+                                .map_err(|error| anyhow!("Invalid file metadata: {error}"))?;
+                            expected = Some(match metadata.selection {
+                                FileReadExtent::Selected { length, .. } => length,
+                                FileReadExtent::Unsatisfiable => 0,
+                            });
+                        }
+                        other => return Err(anyhow!("Unexpected file head: {other:?}")),
+                    }
+                }
+                Some(workerexecutor::v1::get_file_contents_response::Result::Failure(err)) => {
+                    let message = format!("Error from get_file_contents: {err:?}");
+                    return Err(anyhow::Error::new(
+                        WorkerExecutorError::try_from(err).map_err(anyhow::Error::msg)?,
+                    )
+                    .context(message));
+                }
+                Some(workerexecutor::v1::get_file_contents_response::Result::ReadFailure(err)) => {
+                    let err = golem_api_grpc::proto::golem::worker::FileReadError::try_from(err)?;
+                    return Err(anyhow!(
+                        "File read error from get_file_contents: {}",
+                        err.as_str_name()
+                    ));
+                }
+                None => {
+                    return Err(anyhow!("Unexpected response from get_file_contents"));
+                }
+            }
+        }
+        let (expected, source) = expected
+            .zip(source)
+            .ok_or_else(|| anyhow!("Missing header from get_file_contents"))?;
+        if bytes.len() as u64 != expected {
+            return Err(anyhow!(
+                "Wrong file body length: expected {expected}, got {}",
+                bytes.len()
+            ));
+        }
+        Ok((source, Bytes::from(bytes)))
+    }
+
     /// Deletes the recorded incarnation without looking up its metadata again. This also
     /// permits joining or retrying deletion after its durable state has been removed.
     pub async fn delete_worker_with_fingerprint(
@@ -1655,6 +1719,37 @@ impl TestWorkerExecutor {
             freshness_disposition: 0,
             invocation: None,
         })
+    }
+
+    /// Sends `request` to `create_worker` as it is. A success gives its success record, a
+    /// failure its typed error. Fails when the response has no result.
+    pub async fn send_create_worker(
+        &self,
+        request: CreateWorkerRequest,
+    ) -> anyhow::Result<Result<CreateWorkerSuccessResponse, WorkerExecutorError>> {
+        create_worker_outcome(
+            "create_worker",
+            self.client
+                .clone()
+                .create_worker(request)
+                .await?
+                .into_inner(),
+        )
+    }
+
+    /// As [`TestWorkerExecutor::send_create_worker`], for `prepare_worker`.
+    pub async fn send_prepare_worker(
+        &self,
+        request: CreateWorkerRequest,
+    ) -> anyhow::Result<Result<CreateWorkerSuccessResponse, WorkerExecutorError>> {
+        create_worker_outcome(
+            "prepare_worker",
+            self.client
+                .clone()
+                .prepare_worker(request)
+                .await?
+                .into_inner(),
+        )
     }
 
     /// Creates an agent without a key from `constructor`, with the `env` overrides, as the worker
@@ -1719,6 +1814,19 @@ impl TestWorkerExecutor {
         target_agent_id: &AgentId,
         oplog_index: OplogIndex,
     ) -> anyhow::Result<OwnedAgentId> {
+        self.fork_worker_to_with_mark(source_agent_id, target_agent_id, oplog_index, false)
+            .await
+    }
+
+    /// Forks the source into `target_agent_id`, as [`Self::fork_worker_to`] does. With
+    /// `never_live`, the target is a never-live sandbox fork.
+    pub async fn fork_worker_to_with_mark(
+        &self,
+        source_agent_id: &OwnedAgentId,
+        target_agent_id: &AgentId,
+        oplog_index: OplogIndex,
+        never_live: bool,
+    ) -> anyhow::Result<OwnedAgentId> {
         let target_agent_id = OwnedAgentId::new(source_agent_id.environment_id, target_agent_id);
         let response = self
             .client
@@ -1733,6 +1841,7 @@ impl TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 caller: Some(Caller::anonymous().into()),
                 expected_fingerprint: None,
+                never_live,
             })
             .await?
             .into_inner();
@@ -1770,8 +1879,8 @@ impl WorkerLogEventStream for GrpcWorkerLogEventStream {
 fn parse_provision_config_from_cached_analysis(
     cached_analysis: &CachedAnalysis,
     agent_type_name: &AgentTypeName,
-    config: Vec<AgentConfigEntryDto>,
-) -> anyhow::Result<Vec<TypedAgentConfigEntry>> {
+    config: Vec<ConfigBindingDto>,
+) -> anyhow::Result<ConfigBindings> {
     let agent_type = cached_analysis
         .agent_types
         .iter()
@@ -1784,8 +1893,8 @@ fn parse_provision_config_from_cached_analysis(
 fn parse_provision_config_from_component_metadata(
     component_metadata: &golem_common::model::component_metadata::ComponentMetadata,
     agent_type_name: &AgentTypeName,
-    config: Vec<AgentConfigEntryDto>,
-) -> anyhow::Result<Vec<TypedAgentConfigEntry>> {
+    config: Vec<ConfigBindingDto>,
+) -> anyhow::Result<ConfigBindings> {
     let agent_type = component_metadata
         .find_agent_type_by_name_ref(agent_type_name)
         .ok_or_else(|| anyhow!("Agent type {agent_type_name} not found in component metadata"))?;
@@ -1796,9 +1905,10 @@ fn parse_provision_config_from_component_metadata(
 fn parse_provision_config_from_agent_type_schema(
     agent_type: &AgentTypeSchema,
     agent_type_name: &AgentTypeName,
-    config: Vec<AgentConfigEntryDto>,
-) -> anyhow::Result<Vec<TypedAgentConfigEntry>> {
-    config
+    config: Vec<ConfigBindingDto>,
+) -> anyhow::Result<ConfigBindings> {
+    let mut origins = HashMap::new();
+    let mut entries = config
         .into_iter()
         .map(|entry| {
             let declaration = agent_type
@@ -1837,12 +1947,31 @@ fn parse_provision_config_from_agent_type_schema(
                 )
             })?;
 
+            origins.insert(entry.path.clone(), entry.origins.unwrap_or_default());
             Ok(TypedAgentConfigEntry {
                 path: entry.path,
                 value: TypedSchemaValue::new(graph, schema_value),
             })
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let schema = golem_common::schema::config::ConfigSchema::from_declarations(
+        &agent_type.schema,
+        &agent_type.config,
+        &golem_common::schema::config::ConfigOrigin {
+            file: agent_type_name.0.clone().into(),
+            path: vec!["config".into()],
+            layer: "code".into(),
+            package: None,
+        },
+    )?;
+    schema.apply_missing_defaults(&mut entries);
+    Ok(entries
+        .into_iter()
+        .map(|entry| ConfigBinding {
+            origins: origins.remove(&entry.path).unwrap_or_default(),
+            ..ConfigBinding::from(entry)
+        })
+        .collect())
 }
 
 impl TestWorkerExecutor {
@@ -1863,13 +1992,14 @@ impl TestWorkerExecutor {
                 .get_oplog(workerexecutor::v1::GetOplogRequest {
                     agent_id: Some(agent_id.agent_id.into()),
                     environment_id: Some(agent_id.environment_id.into()),
-                    from_oplog_index: from.into(),
+                    from_oplog_index: Some(from.into()),
                     cursor,
                     count: 100,
                     auth_ctx: Some(self.auth_ctx().into()),
                     to_oplog_index: None,
                     scan_allowance: None,
                     claims: claims.to_protobuf(),
+                    expected_fingerprint: None,
                 })
                 .await?
                 .into_inner();
@@ -1892,7 +2022,7 @@ impl TestWorkerExecutor {
                         }
                     }
                     get_oplog_response::Result::Failure(error) => {
-                        return Err(anyhow!("Failed to get oplog: {error:?}"));
+                        return Err(oplog_read_failure("Failed to get oplog", error));
                     }
                 }
             } else {
@@ -1901,5 +2031,18 @@ impl TestWorkerExecutor {
         }
 
         Ok(result)
+    }
+}
+
+fn create_worker_outcome(
+    rpc: &str,
+    response: CreateWorkerResponse,
+) -> anyhow::Result<Result<CreateWorkerSuccessResponse, WorkerExecutorError>> {
+    match response.result {
+        None => Err(anyhow!("{rpc} returned no result")),
+        Some(create_worker_response::Result::Success(success)) => Ok(Ok(success)),
+        Some(create_worker_response::Result::Failure(error)) => Ok(Err(
+            WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+        )),
     }
 }

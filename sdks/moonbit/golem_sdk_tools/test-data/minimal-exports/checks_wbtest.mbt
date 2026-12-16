@@ -59,7 +59,7 @@ test "generated tool invocation and snapshot hooks" {
           .unwrap()
           .unwrap()
         assert_eq(result.value_nodes, [@types.S32Value(18)])
-        let snapshot = @saveSnapshot.save(group)
+        let snapshot = @saveSnapshot.save(group).unwrap()
         assert_eq(snapshot.mime_type, "application/json")
         assert_eq(
           Bytes::from_array([ for byte in snapshot.payload => byte ]),
@@ -83,7 +83,7 @@ test "generated tool invocation and snapshot hooks" {
           @agentGuest.invoke("add", empty, group)
           is Err(@common.AgentError::InvalidMethod("add")),
         )
-        let snapshot = @saveSnapshot.save(group)
+        let snapshot = @saveSnapshot.save(group).unwrap()
         assert_eq(snapshot.payload.length(), 0)
         assert_true(
           @loadSnapshot.load(snapshot, empty, group)

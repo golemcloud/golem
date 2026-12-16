@@ -1,7 +1,8 @@
 ///|
+#derive(Debug, Eq)
 pub suberror ToolEmitError {
   ToolEmitError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 fn[A, B] Option::flat_map(self : A?, f : (A) -> B?) -> B? {
@@ -32,6 +33,7 @@ priv enum ToolArgPlacement {
 }
 
 ///|
+#derive(Eq)
 priv enum ToolArgSurface {
   SurfacePositional
   SurfaceTail
@@ -41,7 +43,7 @@ priv enum ToolArgSurface {
   SurfaceCountFlag
   SurfaceStream
   SurfaceInvocationContext
-} derive(Eq)
+}
 
 ///|
 priv struct ProjectedToolArg {

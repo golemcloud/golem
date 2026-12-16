@@ -81,6 +81,39 @@ fn lookup_agent_id(
     .map_err(|error| format!("{error:?}"))
 }
 
+/// The values of the expected request of a failed update, or `None` for another entry.
+fn divergence_request(
+    entry: &golem_rust::bindings::golem::api::oplog::PublicOplogEntry,
+) -> Option<Option<Vec<u64>>> {
+    use golem_rust::bindings::golem::api::oplog::{PublicOplogEntry, ReplayStep};
+
+    let PublicOplogEntry::FailedUpdate(update) = entry else {
+        return None;
+    };
+    Some(
+        match update
+            .divergence
+            .as_ref()
+            .map(|divergence| &divergence.expected)
+        {
+            Some(ReplayStep::HostCall(call)) => call.request.as_ref().map(|request| {
+                request
+                    .value
+                    .value_nodes
+                    .iter()
+                    .filter_map(|node| match node {
+                        golem_rust::schema::wit::wire::SchemaValueNode::U64Value(value) => {
+                            Some(*value)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }),
+            _ => None,
+        },
+    )
+}
+
 fn encode_tool_input(
     _input: String,
 ) -> Result<golem_rust::schema::wit::wire::TypedSchemaValue, String> {
@@ -137,19 +170,13 @@ pub trait GolemHostApi {
     fn get_tool(&self, name: String) -> Option<ToolSummary>;
     fn record_all_tools(&mut self) -> Vec<ToolSummary>;
     fn get_recorded_tools(&self) -> Vec<ToolSummary>;
-    fn outbound_agent_rpc_invoke_result(
+    async fn outbound_agent_rpc_trigger_result(
         &self,
         agent_type: String,
         constructor: String,
         method: String,
     ) -> Result<(), String>;
-    async fn outbound_agent_rpc_async_invoke_and_await_result(
-        &self,
-        agent_type: String,
-        constructor: String,
-        method: String,
-    ) -> Result<(), String>;
-    fn outbound_agent_rpc_invoke_and_await_result(
+    async fn outbound_agent_rpc_invoke_and_await_result(
         &self,
         agent_type: String,
         constructor: String,
@@ -162,40 +189,31 @@ pub trait GolemHostApi {
     ) -> Result<String, String>;
 
     /// Calls `method` on the existing agent with the ID `agent_id`.
-    fn outbound_agent_rpc_invoke_by_id_and_await_result(
+    async fn outbound_agent_rpc_invoke_by_id_and_await_result(
         &self,
         agent_type: String,
         agent_id: Uuid,
         method: String,
     ) -> Result<(), String>;
-    fn outbound_agent_rpc_schedule_result(
+    /// Schedules `method` on the agent and gives the ID of the invocation in its text form.
+    async fn outbound_agent_rpc_schedule_result(
         &self,
         agent_type: String,
         constructor: String,
         method: String,
-    ) -> Result<(), String>;
-    fn outbound_agent_rpc_schedule_cancelable_result(
-        &self,
-        agent_type: String,
-        constructor: String,
-        method: String,
-    ) -> Result<(), String>;
+    ) -> Result<String, String>;
     /// Creates an RPC handle to the agent, calls `method` through it, and keeps the handle for
     /// the `kept_agent_rpc_*` methods of later invocations.
-    fn keep_agent_rpc(
+    async fn keep_agent_rpc(
         &mut self,
         agent_type: String,
         constructor: String,
         method: String,
     ) -> Result<(), String>;
-    fn kept_agent_rpc_invoke_and_await_result(&self, method: String) -> Result<(), String>;
-    async fn kept_agent_rpc_async_invoke_and_await_result(
-        &self,
-        method: String,
-    ) -> Result<(), String>;
-    fn kept_agent_rpc_invoke_result(&self, method: String) -> Result<(), String>;
+    async fn kept_agent_rpc_invoke_and_await_result(&self, method: String) -> Result<(), String>;
+    async fn kept_agent_rpc_trigger_result(&self, method: String) -> Result<(), String>;
     /// Schedules `method` through the kept handle for a time that never comes due in a test.
-    fn kept_agent_rpc_schedule_result(&self, method: String) -> Result<(), String>;
+    async fn kept_agent_rpc_schedule_result(&self, method: String) -> Result<(), String>;
     /// Calls a method returning `AgentStream<u64>` through the kept handle and drains the stream.
     async fn kept_agent_rpc_invoke_and_await_u64_stream_result(
         &self,
@@ -212,12 +230,61 @@ pub trait GolemHostApi {
     /// Reads the kept search until it ends, and gives the indexes of the entries that it found.
     /// Fails when the search has not ended after `max_batches` batches.
     fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
+    /// Opens a search of the oplog of `agent_id` for `query`, reads its first batch, and keeps the
+    /// search for `continue_kept_oplog_search`.
+    fn open_kept_oplog_search_of(&mut self, agent_id: AgentId, query: String)
+    -> Result<(), String>;
+    /// Opens a read of the oplog of `agent_id` from `start`, reads its first batch, and keeps the
+    /// read for `continue_kept_oplog_read`.
+    fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String>;
+    /// Reads the kept read until it ends, and gives the number of entries that it read. Fails
+    /// when the read has not ended after `max_batches` batches.
+    fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String>;
     fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String>;
+    /// Reads the first batch of the agent's oplog from `start`, and gives the number of its
+    /// entries.
+    fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String>;
+    /// Reads the first batch of the agent's oplog from `start`, and gives the name of each agent
+    /// method invocation in it with the `u64` values of its decoded input.
+    fn read_oplog_method_inputs(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Vec<(String, Vec<u64>)>, String>;
+    /// Reads the first batch of the agent's oplog from `start`, and gives the method name of each
+    /// finished agent method invocation in it with the `u64` values of its decoded output.
+    fn read_oplog_method_outputs(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Vec<(String, Vec<u64>)>, String>;
+    /// The number of entries in the first batch from `start`, and the values of the expected
+    /// request of each failed update in it.
+    fn read_oplog_divergence_requests(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String>;
+    /// The index of each failed update in the first batch of a search, with the values of its
+    /// expected request.
+    fn search_oplog_divergence_requests(
+        &self,
+        agent_id: AgentId,
+        query: String,
+    ) -> Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String>;
     fn search_oplog_result(
         &mut self,
         agent_id: AgentId,
         query: String,
     ) -> Result<Option<Vec<u64>>, String>;
+    /// The index of each entry in the first batch of a search, with the start indexes of the
+    /// entity invocations that executed it, from the root to the immediate one; none for an entry
+    /// that the agent itself executed.
+    fn search_oplog_attributions(
+        &self,
+        agent_id: AgentId,
+        query: String,
+    ) -> Result<Option<Vec<(u64, Vec<u64>)>>, String>;
     /// Enriches a forged raw failed update at `entry_index` of the agent's own oplog, whose
     /// divergence names `divergence_index` with an expected host call of unknown request.
     fn enrich_forged_failed_update_result(
@@ -225,6 +292,40 @@ pub trait GolemHostApi {
         entry_index: u64,
         divergence_index: Option<u64>,
     ) -> Result<(), String>;
+    /// Enriches a forged raw failed update at `entry_index` of the oplog of `agent_id`, whose
+    /// divergence names `divergence_index` with an expected host call of unknown request.
+    fn enrich_forged_failed_update_of(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        divergence_index: u64,
+    ) -> Result<(), String>;
+    /// Enriches a forged raw `AgentInvocationFinished` at `entry_index` of the oplog of
+    /// `agent_id`, whose result refers to the `AgentInvocationReturned` at `returned_index`.
+    fn enrich_forged_finished_result(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        returned_index: u64,
+    ) -> Result<(), String>;
+    /// Enriches a forged raw `End` at `entry_index` of the oplog of `agent_id`, whose call starts
+    /// at `start_index` and whose inline response holds the serialized `response`.
+    fn enrich_forged_end(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        start_index: u64,
+        response: Vec<u8>,
+    ) -> Result<(), String>;
+    /// Enriches a forged raw `Log` at `entry_index` of the oplog of `agent_id`, whose writer is
+    /// the agent invocation that starts at `invocation_index`, and gives the invocation ID that
+    /// the enriched line names.
+    fn enrich_forged_log(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        invocation_index: u64,
+    ) -> Result<Option<String>, String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
     fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
     fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
@@ -285,6 +386,7 @@ pub struct GolemHostApiImpl {
     recorded_tools: Option<Vec<ToolSummary>>,
     kept_rpc: Option<WasmRpc>,
     kept_search: Option<SearchOplog>,
+    kept_read: Option<GetOplog>,
 }
 
 impl GolemHostApiImpl {
@@ -347,6 +449,7 @@ impl GolemHostApi for GolemHostApiImpl {
             recorded_tools: None,
             kept_rpc: None,
             kept_search: None,
+            kept_read: None,
         }
     }
 
@@ -664,7 +767,7 @@ impl GolemHostApi for GolemHostApiImpl {
             .expect("record_all_tools must be called before get_recorded_tools")
     }
 
-    fn outbound_agent_rpc_invoke_result(
+    async fn outbound_agent_rpc_trigger_result(
         &self,
         agent_type: String,
         constructor: String,
@@ -675,31 +778,13 @@ impl GolemHostApi for GolemHostApiImpl {
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
         .map_err(|error| format!("{error:?}"))?;
-        rpc.invoke(&method, encode_parameters(Vec::new())?, None)
-            .map(|_| ())
-            .map_err(|error| format!("{error:?}"))
-    }
-
-    async fn outbound_agent_rpc_async_invoke_and_await_result(
-        &self,
-        agent_type: String,
-        constructor: String,
-        method: String,
-    ) -> Result<(), String> {
-        let rpc = WasmRpc::upsert(
-            &agent_type,
-            encode_parameters(vec![SchemaValue::String(constructor)])?,
-        )
-        .map_err(|error| format!("{error:?}"))?;
-        rpc.async_invoke_and_await(&method, encode_parameters(Vec::new())?, None)
-            .future
-            .get()
+        rpc.trigger(method, encode_parameters(Vec::new())?)
             .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn outbound_agent_rpc_invoke_and_await_result(
+    async fn outbound_agent_rpc_invoke_and_await_result(
         &self,
         agent_type: String,
         constructor: String,
@@ -710,7 +795,8 @@ impl GolemHostApi for GolemHostApiImpl {
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
         .map_err(|error| format!("{error:?}"))?;
-        rpc.invoke_and_await(&method, encode_parameters(Vec::new())?, None)
+        rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
@@ -734,7 +820,7 @@ impl GolemHostApi for GolemHostApiImpl {
         Ok(golem_rust::Uuid::from(created.agent_id.uuid).to_string())
     }
 
-    fn outbound_agent_rpc_invoke_by_id_and_await_result(
+    async fn outbound_agent_rpc_invoke_by_id_and_await_result(
         &self,
         agent_type: String,
         agent_id: Uuid,
@@ -742,60 +828,46 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<(), String> {
         let rpc = WasmRpc::get_by_id(&agent_type, AgentId { uuid: agent_id }.into())
             .map_err(|error| format!("{error:?}"))?;
-        rpc.invoke_and_await(&method, encode_parameters(Vec::new())?, None)
+        rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn outbound_agent_rpc_schedule_result(
+    async fn outbound_agent_rpc_schedule_result(
         &self,
         agent_type: String,
         constructor: String,
         method: String,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let rpc = WasmRpc::upsert(
             &agent_type,
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
         .map_err(|error| format!("{error:?}"))?;
-        rpc.schedule_invocation(
-            Datetime {
-                seconds: 0,
-                nanoseconds: 0,
-            },
-            &method,
-            encode_parameters(Vec::new())?,
-            None,
-        )
-        .map(|_| ())
-        .map_err(|error| format!("{error:?}"))
+        let invocation = rpc
+            .schedule(
+                Datetime {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+                method,
+                encode_parameters(Vec::new())?,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let id = invocation.id();
+        let golem_rust::schema::wit::wire::InvocationOwner::Agent(agent_id) = id.owner else {
+            return Err("the scheduled invocation has no agent owner".to_string());
+        };
+        Ok(format!(
+            "{}.{}",
+            golem_rust::Uuid::from(agent_id.uuid),
+            golem_rust::Uuid::from(id.id)
+        ))
     }
 
-    fn outbound_agent_rpc_schedule_cancelable_result(
-        &self,
-        agent_type: String,
-        constructor: String,
-        method: String,
-    ) -> Result<(), String> {
-        let rpc = WasmRpc::upsert(
-            &agent_type,
-            encode_parameters(vec![SchemaValue::String(constructor)])?,
-        )
-        .map_err(|error| format!("{error:?}"))?;
-        rpc.schedule_cancelable_invocation(
-            Datetime {
-                seconds: 0,
-                nanoseconds: 0,
-            },
-            &method,
-            encode_parameters(Vec::new())?,
-            None,
-        )
-        .map(|_| ())
-        .map_err(|error| format!("{error:?}"))
-    }
-
-    fn keep_agent_rpc(
+    async fn keep_agent_rpc(
         &mut self,
         agent_type: String,
         constructor: String,
@@ -806,51 +878,41 @@ impl GolemHostApi for GolemHostApiImpl {
             encode_parameters(vec![SchemaValue::String(constructor)])?,
         )
         .map_err(|error| format!("{error:?}"))?;
-        rpc.invoke_and_await(&method, encode_parameters(Vec::new())?, None)
+        rpc.invoke_and_await(method, encode_parameters(Vec::new())?, None)
+            .await
             .map_err(|error| format!("{error:?}"))?;
         self.kept_rpc = Some(rpc);
         Ok(())
     }
 
-    fn kept_agent_rpc_invoke_and_await_result(&self, method: String) -> Result<(), String> {
+    async fn kept_agent_rpc_invoke_and_await_result(&self, method: String) -> Result<(), String> {
         self.kept_rpc()
-            .invoke_and_await(&method, encode_parameters(Vec::new())?, None)
-            .map(|_| ())
-            .map_err(|error| format!("{error:?}"))
-    }
-
-    async fn kept_agent_rpc_async_invoke_and_await_result(
-        &self,
-        method: String,
-    ) -> Result<(), String> {
-        self.kept_rpc()
-            .async_invoke_and_await(&method, encode_parameters(Vec::new())?, None)
-            .future
-            .get()
+            .invoke_and_await(method, encode_parameters(Vec::new())?, None)
             .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn kept_agent_rpc_invoke_result(&self, method: String) -> Result<(), String> {
+    async fn kept_agent_rpc_trigger_result(&self, method: String) -> Result<(), String> {
         self.kept_rpc()
-            .invoke(&method, encode_parameters(Vec::new())?, None)
+            .trigger(method, encode_parameters(Vec::new())?)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn kept_agent_rpc_schedule_result(&self, method: String) -> Result<(), String> {
+    async fn kept_agent_rpc_schedule_result(&self, method: String) -> Result<(), String> {
         self.kept_rpc()
-            .schedule_invocation(
+            .schedule(
                 // 2100-01-01, so the scheduled call never comes due during a test.
                 Datetime {
                     seconds: 4_102_444_800,
                     nanoseconds: 0,
                 },
-                &method,
+                method,
                 encode_parameters(Vec::new())?,
-                None,
             )
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
@@ -861,7 +923,8 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<Vec<u64>, String> {
         let result = self
             .kept_rpc()
-            .invoke_and_await(&method, encode_parameters(Vec::new())?, None)
+            .invoke_and_await(method.clone(), encode_parameters(Vec::new())?, None)
+            .await
             .map_err(|error| format!("{error:?}"))?
             .result
             .ok_or_else(|| format!("{method} returned no value"))?;
@@ -882,6 +945,7 @@ impl GolemHostApi for GolemHostApiImpl {
             .map(|_| ())
             .map_err(|error| match error {
                 OplogReadError::PermissionDenied => "permission denied".to_string(),
+                OplogReadError::AgentNotFound => "agent not found".to_string(),
                 OplogReadError::InternalError(message) => message,
             })
     }
@@ -948,11 +1012,167 @@ impl GolemHostApi for GolemHostApiImpl {
         ))
     }
 
+    fn open_kept_oplog_search_of(
+        &mut self,
+        agent_id: AgentId,
+        query: String,
+    ) -> Result<(), String> {
+        let search = SearchOplog::new(wire_agent_id(agent_id), &query);
+        search.get_next().map_err(|error| format!("{error:?}"))?;
+        self.kept_search = Some(search);
+        Ok(())
+    }
+
+    fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String> {
+        let read = GetOplog::new(wire_agent_id(agent_id), start);
+        read.get_next().map_err(|error| format!("{error:?}"))?;
+        self.kept_read = Some(read);
+        Ok(())
+    }
+
+    fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String> {
+        let read = self
+            .kept_read
+            .as_ref()
+            .ok_or("open_kept_oplog_read must be called first")?;
+        let mut entries = 0;
+        for _ in 0..max_batches {
+            match read.get_next().map_err(|error| format!("{error:?}"))? {
+                Some(batch) => entries += batch.len() as u64,
+                None => return Ok(entries),
+            }
+        }
+        Err(format!("the read did not end after {max_batches} batches"))
+    }
+
     fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String> {
         GetOplog::new(wire_agent_id(agent_id), 0)
             .get_next()
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
+    }
+
+    fn read_oplog_batch_size(&self, agent_id: AgentId, start: u64) -> Result<Option<u64>, String> {
+        GetOplog::new(wire_agent_id(agent_id), start)
+            .get_next()
+            .map(|batch| batch.map(|entries| entries.len() as u64))
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn read_oplog_method_inputs(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Vec<(String, Vec<u64>)>, String> {
+        use golem_rust::bindings::golem::api::oplog::{AgentInvocation, PublicOplogEntry};
+
+        let entries = GetOplog::new(wire_agent_id(agent_id), start)
+            .get_next()
+            .map_err(|error| format!("{error:?}"))?
+            .unwrap_or_default();
+        Ok(entries
+            .into_iter()
+            .filter_map(|entry| match entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(started) => match started.invocation {
+                    AgentInvocation::AgentMethodInvocation(method) => Some(method),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .map(|method| {
+                let values = method
+                    .function_input
+                    .value
+                    .value_nodes
+                    .iter()
+                    .filter_map(|node| match node {
+                        golem_rust::schema::wit::wire::SchemaValueNode::U64Value(value) => {
+                            Some(*value)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (method.method_name, values)
+            })
+            .collect())
+    }
+
+    fn read_oplog_method_outputs(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Vec<(String, Vec<u64>)>, String> {
+        use golem_rust::bindings::golem::api::oplog::{AgentInvocationResult, PublicOplogEntry};
+
+        let entries = GetOplog::new(wire_agent_id(agent_id), start)
+            .get_next()
+            .map_err(|error| format!("{error:?}"))?
+            .unwrap_or_default();
+        Ok(entries
+            .into_iter()
+            .filter_map(|entry| match entry.entry {
+                PublicOplogEntry::AgentInvocationFinished(finished) => {
+                    match (finished.method_name, finished.result) {
+                        (Some(method_name), AgentInvocationResult::AgentMethod(output)) => {
+                            Some((method_name, output.output))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .map(|(method_name, output)| {
+                let values = output
+                    .value
+                    .value_nodes
+                    .iter()
+                    .filter_map(|node| match node {
+                        golem_rust::schema::wit::wire::SchemaValueNode::U64Value(value) => {
+                            Some(*value)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (method_name, values)
+            })
+            .collect())
+    }
+
+    fn read_oplog_divergence_requests(
+        &self,
+        agent_id: AgentId,
+        start: u64,
+    ) -> Result<Option<(u64, Vec<Option<Vec<u64>>>)>, String> {
+        let batch = GetOplog::new(wire_agent_id(agent_id), start)
+            .get_next()
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(batch.map(|entries| {
+            (
+                entries.len() as u64,
+                entries
+                    .iter()
+                    .filter_map(|entry| divergence_request(&entry.entry))
+                    .collect(),
+            )
+        }))
+    }
+
+    fn search_oplog_divergence_requests(
+        &self,
+        agent_id: AgentId,
+        query: String,
+    ) -> Result<Option<Vec<(u64, Option<Vec<u64>>)>>, String> {
+        let batch = SearchOplog::new(wire_agent_id(agent_id), &query)
+            .get_next()
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(batch.map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(index, entry)| {
+                    divergence_request(&entry.entry).map(|request| (*index, request))
+                })
+                .collect()
+        }))
     }
 
     fn search_oplog_result(
@@ -964,6 +1184,35 @@ impl GolemHostApi for GolemHostApiImpl {
         let batch = search.get_next().map_err(|error| format!("{error:?}"))?;
         self.kept_search = Some(search);
         Ok(batch.map(|entries| entries.into_iter().map(|(index, _)| index).collect()))
+    }
+
+    fn search_oplog_attributions(
+        &self,
+        agent_id: AgentId,
+        query: String,
+    ) -> Result<Option<Vec<(u64, Vec<u64>)>>, String> {
+        use golem_rust::bindings::golem::api::oplog::PublicOplogEntryAttribution;
+
+        let batch = SearchOplog::new(wire_agent_id(agent_id), &query)
+            .get_next()
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(batch.map(|entries| {
+            entries
+                .into_iter()
+                .map(|(index, entry)| {
+                    let starts = match entry.attribution {
+                        PublicOplogEntryAttribution::Agent => Vec::new(),
+                        PublicOplogEntryAttribution::Entity(context) => context
+                            .ancestors
+                            .iter()
+                            .chain([&context.invocation])
+                            .map(|invocation| invocation.start_index)
+                            .collect(),
+                    };
+                    (index, starts)
+                })
+                .collect()
+        }))
     }
 
     fn enrich_forged_failed_update_result(
@@ -1005,6 +1254,149 @@ impl GolemHostApi for GolemHostApiImpl {
             metadata.component_revision,
         )
         .map(|_| ())
+    }
+
+    fn enrich_forged_failed_update_of(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        divergence_index: u64,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::FailedUpdate(oplog::FailedUpdateParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            target_revision: metadata.component_revision,
+            details: None,
+            snapshot_assisted_details: None,
+            update_attempt_index: None,
+            failure_class: oplog::UpdateFailureClass::Divergence,
+            divergence: Some(oplog::ReplayDivergence {
+                oplog_index: divergence_index,
+                expected: oplog::ReplayStep::HostCall(oplog::ReplayHostCall {
+                    function_name: "golem::api::get_self_metadata".to_string(),
+                    durable_function_type: oplog::WrappedFunctionType::ReadLocal,
+                    parent_start_index: None,
+                    invocation_id: None,
+                    observational_owner: None,
+                    carries_request: true,
+                    request: None,
+                }),
+                actual: oplog::ReplayStep::EndOfHistory,
+                mismatched: vec![],
+                replay_start: None,
+            }),
+        });
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_finished_result(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        returned_index: u64,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::AgentInvocationFinished(
+            oplog::RawAgentInvocationFinishedParameters {
+                timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+                invocation_id: oplog::Uuid {
+                    high_bits: 0x2244,
+                    low_bits: 0x2244,
+                },
+                result: oplog::FinishedResult::Returned(returned_index),
+                method_name: None,
+                consumed_fuel: 0,
+                component_revision: metadata.component_revision,
+                awaits_settlement: false,
+            },
+        );
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_end(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        start_index: u64,
+        response: Vec<u8>,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::End(oplog::RawEndParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            start_index,
+            response: Some(oplog::OplogPayload::Inline(response)),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        });
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_log(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        invocation_index: u64,
+    ) -> Result<Option<String>, String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::Log(oplog::RawLogParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            parent_start_index: None,
+            invocation: Some(invocation_index),
+            level: oplog::LogLevel::Info,
+            context: String::new(),
+            message: "forged line".to_string(),
+            trace_context: None,
+        });
+        let enriched = oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )?;
+        match enriched.into_iter().next().map(|enriched| enriched.entry) {
+            Some(oplog::PublicOplogEntry::Log(log)) => Ok(log.invocation_id.map(|id| {
+                let hex = format!(
+                    "{:032x}",
+                    (u128::from(id.high_bits) << 64) | u128::from(id.low_bits)
+                );
+                format!(
+                    "{}-{}-{}-{}-{}",
+                    &hex[0..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..32]
+                )
+            })),
+            other => Err(format!("the enrichment gave {other:?}, not a log line")),
+        }
     }
 
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String> {

@@ -1,20 +1,22 @@
 ///|
 /// The executor policy for a custom durable operation.
+#derive(Debug, Eq)
 pub(all) enum DurableFunctionType {
   ReadLocal
   WriteLocal
   ReadRemote
   WriteRemote
-} derive(Debug, Eq)
+}
 
 ///|
 /// Errors of a custom durable operation.
+#derive(Debug, Eq)
 pub suberror DurabilityError {
   /// The replayed invocation does not match the operation.
   ReplayMismatch(String)
   /// A task spawned in the body was still running when the body returned.
   TaskOutlivedScope(String)
-} derive(Debug, Eq)
+}
 
 ///|
 fn DurableFunctionType::to_raw(

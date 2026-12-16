@@ -1066,6 +1066,24 @@ mod tests {
     }
 
     #[test]
+    fn v1_standard_shape_golden_vectors() {
+        use crate::schema::multimodal::{standard_multimodal_schema_type, task_update_schema_type};
+        let graph = SchemaGraph::empty();
+        assert_eq!(
+            schema_fingerprint_v1(&graph, Some(&standard_multimodal_schema_type()))
+                .unwrap()
+                .to_hex(),
+            "e63dbcc5c55aeff221d4ae7bc0717963151a79145504ba92ee596ff927ce78a6"
+        );
+        assert_eq!(
+            schema_fingerprint_v1(&graph, Some(&task_update_schema_type()))
+                .unwrap()
+                .to_hex(),
+            "24fe117264a0814aa8442754cffabf5c5002e91641fb483b4fa88e2d500c1e00"
+        );
+    }
+
+    #[test]
     fn sorts_set_values_and_rejects_duplicates() {
         let graph = SchemaGraph::empty();
         let left = SchemaType::Text {

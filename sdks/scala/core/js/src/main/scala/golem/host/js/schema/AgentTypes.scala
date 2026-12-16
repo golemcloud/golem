@@ -142,14 +142,20 @@ object JsAgentMethod {
 
 @js.native
 sealed trait JsAgentConfigDeclaration extends js.Object {
-  def source: JsAgentConfigSource = js.native
-  def path: js.Array[String]      = js.native
-  def valueType: Int              = js.native
+  def source: JsAgentConfigSource                 = js.native
+  def path: js.Array[String]                      = js.native
+  def valueType: Int                              = js.native
+  def defaultValue: js.UndefOr[JsSchemaValueTree] = js.native
 }
 object JsAgentConfigDeclaration {
-  def apply(source: JsAgentConfigSource, path: js.Array[String], valueType: Int): JsAgentConfigDeclaration =
+  def apply(
+    source: JsAgentConfigSource,
+    path: js.Array[String],
+    valueType: Int,
+    defaultValue: js.UndefOr[JsSchemaValueTree] = js.undefined
+  ): JsAgentConfigDeclaration =
     js.Dynamic
-      .literal("source" -> source, "path" -> path, "valueType" -> valueType)
+      .literal("source" -> source, "path" -> path, "valueType" -> valueType, "defaultValue" -> defaultValue)
       .asInstanceOf[JsAgentConfigDeclaration]
 }
 
@@ -195,6 +201,7 @@ sealed trait JsAgentType extends js.Object {
   def httpMount: js.UndefOr[JsHttpMountDetails]  = js.native
   def snapshotting: JsSnapshotting               = js.native
   def config: js.Array[JsAgentConfigDeclaration] = js.native
+  def a2a: js.UndefOr[JsA2aDetails]              = js.native
 }
 object JsAgentType {
   def apply(
@@ -210,7 +217,8 @@ object JsAgentType {
     serial: Boolean,
     snapshotting: JsSnapshotting,
     config: js.Array[JsAgentConfigDeclaration],
-    httpMount: js.UndefOr[JsHttpMountDetails] = js.undefined
+    httpMount: js.UndefOr[JsHttpMountDetails] = js.undefined,
+    a2a: js.UndefOr[JsA2aDetails] = js.undefined
   ): JsAgentType = {
     val obj = js.Dynamic.literal(
       "typeName"       -> typeName,
@@ -227,7 +235,53 @@ object JsAgentType {
       "config"         -> config
     )
     httpMount.foreach(h => obj.updateDynamic("httpMount")(h))
+    a2a.foreach(a => obj.updateDynamic("a2a")(a))
     obj.asInstanceOf[JsAgentType]
+  }
+}
+
+/**
+ * `golem:agent@2.0.0` `a2a-details`: the A2A handler declaration of an agent
+ * type.
+ */
+@js.native
+sealed trait JsA2aDetails extends js.Object {
+  def handler: String              = js.native
+  def accepts: js.Array[String]    = js.native
+  def produces: js.Array[String]   = js.native
+  def skills: js.Array[JsA2aSkill] = js.native
+}
+object JsA2aDetails {
+  def apply(
+    handler: String,
+    accepts: js.Array[String],
+    produces: js.Array[String],
+    skills: js.Array[JsA2aSkill]
+  ): JsA2aDetails =
+    js.Dynamic
+      .literal("handler" -> handler, "accepts" -> accepts, "produces" -> produces, "skills" -> skills)
+      .asInstanceOf[JsA2aDetails]
+}
+
+@js.native
+sealed trait JsA2aSkill extends js.Object {
+  def id: String                      = js.native
+  def name: String                    = js.native
+  def description: js.UndefOr[String] = js.native
+  def tags: js.Array[String]          = js.native
+  def examples: js.Array[String]      = js.native
+}
+object JsA2aSkill {
+  def apply(
+    id: String,
+    name: String,
+    description: js.UndefOr[String],
+    tags: js.Array[String],
+    examples: js.Array[String]
+  ): JsA2aSkill = {
+    val obj = js.Dynamic.literal("id" -> id, "name" -> name, "tags" -> tags, "examples" -> examples)
+    description.foreach(d => obj.updateDynamic("description")(d))
+    obj.asInstanceOf[JsA2aSkill]
   }
 }
 

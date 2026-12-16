@@ -1,7 +1,7 @@
 /**
  * @since 1.5.0
  */
-import { Cause, Effect, Exit, Layer, ManagedRuntime, Schema, Scope } from "effect"
+import { Cause, Effect, Exit, Layer, ManagedRuntime, Predicate, Schema, Scope } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as ApiHost from "golem:api/host@1.5.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
@@ -127,10 +127,8 @@ const userRuntime = ManagedRuntime.make(userRuntimeLayer)
  * `withInvocationParent` reads the host's invocation context via the
  * `TracingHost` service.
  */
-const runUserPromise = <A, E, R>(eff: Effect.Effect<A, E, R>): Promise<A> =>
-  userRuntime.runPromise(
-    withCustomScopes(GolemTracing.withInvocationParent(eff)) as Effect.Effect<A, E, never>,
-  )
+const runUserPromise = <A, E>(eff: Effect.Effect<A, E, HostServices>): Promise<A> =>
+  userRuntime.runPromise(withCustomScopes(GolemTracing.withInvocationParent(eff)))
 
 type AnyMethodSpec = MethodSpec<any, any, any>
 
@@ -392,6 +390,39 @@ export interface AgentMetadata<
    * `agent-type.serial`.
    */
   readonly serial?: true
+  /** Declares one of the methods as the agent's A2A handler; surfaced as `agent-type.a2a`. */
+  readonly a2a?: A2aHandler<keyof Methods & string>
+}
+
+/**
+ * A skill that the agent card of an A2A handler advertises.
+ *
+ * @since 2.0.0
+ * @category models
+ */
+export interface A2aSkill {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly tags?: ReadonlyArray<string>
+  readonly examples?: ReadonlyArray<string>
+}
+
+/**
+ * The A2A handler of an agent type. `handler` names the method that handles
+ * A2A messages: it takes one `Multimodal.standard()` input and returns a
+ * multimodal value, a stream of them or a stream of `TaskUpdate.schema`, with
+ * an optional typed error. `accepts` and `produces` are the media types the
+ * agent card advertises by default.
+ *
+ * @since 2.0.0
+ * @category models
+ */
+export interface A2aHandler<Handler extends string = string> {
+  readonly handler: Handler
+  readonly accepts?: ReadonlyArray<string>
+  readonly produces?: ReadonlyArray<string>
+  readonly skills?: ReadonlyArray<A2aSkill>
 }
 
 /**
@@ -810,7 +841,7 @@ export const registerAgent = <
         methods: methodHttpInputs,
       }))
 
-    let compiledConfig: CompiledConfig | null = null
+    let compiledConfig: Pick<CompiledConfig, "graphs" | "declarations" | "buildShape"> | null = null
     if (metadata.config !== undefined) compiledConfig = yield* metadata.config.__compile()
     const graphs: SchemaGraph[] = [
       constructorCodec.graph,
@@ -882,6 +913,38 @@ export const registerAgent = <
       snapshotting = { tag: "enabled", val: cs.witConfig }
     }
 
+    let a2a: AgentCommon.A2aDetails | undefined
+    if (metadata.a2a !== undefined) {
+      const handler = metadata.a2a.handler
+      const mc = methodCodecs.get(handler)
+      if (mc === undefined) {
+        return yield* Effect.fail({
+          _tag: "UnsupportedSchemaError",
+          reason: `agent '${metadata.name}' declares A2A handler '${handler}', but it has no method with that name`,
+        } as UnsupportedSchemaError)
+      }
+      const root = mc.inputCodec.graph.root
+      const fields = root.body.tag === "record" ? root.body.fields : []
+      if (fields.length !== 1 || fields[0]!.body.metadata.role?.tag !== "standard-multimodal") {
+        return yield* Effect.fail({
+          _tag: "UnsupportedSchemaError",
+          reason: `agent '${metadata.name}' A2A handler '${handler}' must take exactly one Multimodal.standard() input`,
+        } as UnsupportedSchemaError)
+      }
+      a2a = {
+        handler,
+        accepts: [...(metadata.a2a.accepts ?? [])],
+        produces: [...(metadata.a2a.produces ?? [])],
+        skills: (metadata.a2a.skills ?? []).map((skill) => ({
+          id: skill.id,
+          name: skill.name,
+          description: skill.description,
+          tags: [...(skill.tags ?? [])],
+          examples: [...(skill.examples ?? [])],
+        })),
+      }
+    }
+
     const agentType: AgentCommon.AgentType = {
       typeName: metadata.name,
       kind: routerHttp ? "http-router" : "regular",
@@ -901,6 +964,7 @@ export const registerAgent = <
       httpMount: compiledHttp.mount,
       snapshotting,
       config: [...configDeclarations],
+      a2a,
     }
 
     registry.set(metadata.name, {
@@ -1045,13 +1109,7 @@ const decodeConstructorInput = async (
   compiled: CompiledAgent,
   input: CoreTypes.SchemaValueTree,
 ): Promise<Record<string, unknown>> => {
-  return await Effect.runPromise(
-    compiled.constructorCodec.decode(input) as Effect.Effect<
-      Record<string, unknown>,
-      unknown,
-      never
-    >,
-  )
+  return await runUserPromise(compiled.constructorCodec.decode(input))
 }
 
 /**
@@ -1113,20 +1171,20 @@ const initAgentInstance = async (
       return { state, handlers }
     }).pipe(provideInvocationContext)
     if (compiled.compiledConfig !== null && compiled.metadata.config !== undefined) {
-      program = (program as Effect.Effect<unknown, unknown, never>).pipe(
+      program = program.pipe(
         // The config class is a Context.Service tag (Self/Identifier
         // resolved via the user's `defineConfig`-class declaration). We
         // erase the static generics here because the dispatcher works
         // generically over every registered agent.
         Effect.provideService(compiled.metadata.config as never, configShape as never),
-      ) as typeof program
+      )
     }
     // Use `Scope.provide` (NOT `Scope.use`) — the latter auto-closes
     // the scope when `program` finishes, which would tear down any
     // resources `impl` opened (e.g. SqliteClient handles) before the
     // agent's first method invocation.
     const built = await runUserPromise(Scope.provide(program, scope))
-    handlers = built.handlers as Record<string, Handler<AnyMethodSpec>>
+    handlers = built.handlers
     state = built.state
   } catch (e) {
     // Initialization failed; close the scope to release anything that
@@ -1225,13 +1283,10 @@ export const dispatchInvoke = async (
         }),
       ),
     input,
-  ) as Effect.Effect<CoreTypes.SchemaValueTree | undefined, unknown, never>
-  program = program.pipe(provideInvocationContext) as typeof program
+  ).pipe(provideInvocationContext)
   if (compiled.compiledConfig !== null && compiled.metadata.config !== undefined) {
     const shape = await runUserPromise(compiled.compiledConfig.buildShape())
-    program = program.pipe(
-      Effect.provideService(compiled.metadata.config as never, shape as never),
-    ) as typeof program
+    program = program.pipe(Effect.provideService(compiled.metadata.config as never, shape as never))
   }
   if (compiled.agentType.kind === "http-router") {
     const scope = Scope.makeUnsafe()
@@ -1390,8 +1445,15 @@ const encodeAutoSnapshot = async (
     )
   }
   const state = bundle === undefined ? saved : bundle.state
-  const encoded = Effect.runSync(
-    Schema.encodeUnknownEffect(snap.schema)(state) as Effect.Effect<unknown, Schema.SchemaError>,
+  const encoded = await runUserPromise(
+    // Snapshot metadata erases schema services. This boundary supplies only HostServices,
+    // not arbitrary schema dependencies; the public schema contract does not express that limit.
+    // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
+    Schema.encodeUnknownEffect(snap.schema)(state) as Effect.Effect<
+      unknown,
+      Schema.SchemaError,
+      HostServices
+    >,
   )
   const encodedState = encodeSnapshotState(encoded)
   if (snap.kind === "auto" && snap.declaredDatabases.length === 0) {
@@ -1429,22 +1491,29 @@ const encodeAutoSnapshot = async (
  * @category runtime hooks
  */
 export const dispatchSaveSnapshot = async (): Promise<ApiHost.Snapshot> => {
-  if (activeAgent === null) {
-    throw new Error("agent is not initialized; cannot save snapshot")
+  try {
+    if (activeAgent === null) {
+      throw new Error("agent is not initialized; cannot save snapshot")
+    }
+    const agent = activeAgent
+    const compiled = registry.get(agent.name)!
+    if (compiled.compiledSnapshot === null || agent.snapshot === null) {
+      throw new Error(
+        `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
+      )
+    }
+    const snap = agent.snapshot
+    if (snap.kind !== "custom") {
+      return await encodeAutoSnapshot(agent, compiled, snap)
+    }
+    const bytes = await saveSnapshotState(agent, compiled)
+    return encodeBinaryEnvelope(bytes as Uint8Array)
+  } catch (error) {
+    // Both failures and defects decline the save through the WIT result's string error arm.
+    throw Predicate.hasProperty(error, "message") && Predicate.isString(error.message)
+      ? error.message
+      : String(error)
   }
-  const agent = activeAgent
-  const compiled = registry.get(agent.name)!
-  if (compiled.compiledSnapshot === null || agent.snapshot === null) {
-    throw new Error(
-      `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
-    )
-  }
-  const snap = agent.snapshot
-  if (snap.kind !== "custom") {
-    return encodeAutoSnapshot(agent, compiled, snap)
-  }
-  const bytes = await saveSnapshotState(agent, compiled)
-  return encodeBinaryEnvelope(bytes as Uint8Array)
 }
 
 /**
@@ -1454,12 +1523,12 @@ const saveSnapshotState = async (agent: ActiveAgent, compiled: CompiledAgent): P
   let saveProgram = Effect.suspend(() => compiled.impl.snapshot!.save(agent.state)).pipe(
     provideInvocationContext,
     Effect.scoped,
-  ) as Effect.Effect<unknown, unknown, never>
+  )
   if (compiled.compiledConfig !== null && compiled.metadata.config !== undefined) {
     const shape = await runUserPromise(compiled.compiledConfig.buildShape())
     saveProgram = saveProgram.pipe(
       Effect.provideService(compiled.metadata.config as never, shape as never),
-    ) as Effect.Effect<unknown, unknown, never>
+    )
   }
   return runUserPromise(saveProgram)
 }
@@ -1561,10 +1630,13 @@ export const dispatchLoadSnapshot = async (
           )
       }
     }
-    const state = await Effect.runPromise(
-      Schema.decodeUnknownEffect(compiled.compiledSnapshot.schema)(
-        decodeSnapshotState(decoded.state),
-      ) as Effect.Effect<unknown, Schema.SchemaError>,
+    const decodeState = Schema.decodeUnknownEffect(compiled.compiledSnapshot.schema)(
+      decodeSnapshotState(decoded.state),
+    )
+    const state = await runUserPromise(
+      // Snapshot metadata erases schema services. Only the cached host context is available here.
+      // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
+      decodeState as Effect.Effect<unknown, Schema.SchemaError, HostServices>,
     )
     saved =
       config.kind === "multipart" && decoded.kind === "multipart"

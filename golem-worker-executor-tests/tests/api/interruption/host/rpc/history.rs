@@ -4,6 +4,7 @@ use golem_common::model::oplog::{
     PublicAgentInvocation, PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
 use golem_common::schema::FromSchema;
+use golem_test_framework::oplog::{Calls, Count, Key, OplogRules, OplogView, Terminals};
 
 const RPC: &str = "golem::rpc::wasm-rpc::invoke_and_await";
 
@@ -19,43 +20,50 @@ pub(super) fn invocation(
     method: &str,
     finished: usize,
 ) -> anyhow::Result<OplogIndex> {
-    let mut current = false;
-    let mut starts = Vec::new();
-    let mut ends = 0;
-    let mut accepted = Vec::new();
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::PendingAgentInvocation(pending) => {
-                if let PublicAgentInvocation::AgentMethodInvocation(call) = &pending.invocation
-                    && &call.invocation_id == key
-                {
-                    ensure!(call.method_name == method);
-                    accepted.push(entry.oplog_index);
-                }
-            }
-            PublicOplogEntry::AgentInvocationStarted(started) => {
-                current = matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(call) if &call.invocation_id == key && call.method_name == method);
-                if current {
-                    starts.push(entry.oplog_index);
-                }
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) if current => ends += 1,
-            _ => {}
-        }
-    }
+    OplogRules::of(entries)
+        .invocation(Key::MethodWithName(*key, method.to_string()))
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(finished))
+        .and()
+        .count("PendingAgentInvocation of the key", Count::exactly(1), {
+            let key = *key;
+            move |entry| is_pending_of(entry, &key)
+        })
+        .ensure()?;
+    let start = entries
+        .iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if &call.invocation_id == key && call.method_name == method))
+        })
+        .expect("the rules require one Started of the invocation")
+        .oplog_index;
+    let accepted = entries
+        .iter()
+        .find(|entry| is_pending_of(&entry.entry, key))
+        .expect("the rules require one PendingAgentInvocation of the key");
     ensure!(
-        starts.len() == 1 && ends == finished && accepted.len() == 1,
-        "{method}/{key}: {accepted:?} accepted, {starts:?} Started, {ends} Finished, expected {finished}"
+        matches!(&accepted.entry, PublicOplogEntry::PendingAgentInvocation(pending)
+            if matches!(&pending.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                if call.method_name == method)),
+        "the accepted invocation {key} is not of {method}"
     );
-    ensure!(accepted[0] < starts[0]);
-    Ok(starts[0])
+    ensure!(accepted.oplog_index < start);
+    Ok(start)
+}
+
+/// Whether `entry` is the `PendingAgentInvocation` of the method invocation `key`.
+fn is_pending_of(entry: &PublicOplogEntry, key: &golem_common::model::InvocationId) -> bool {
+    matches!(entry, PublicOplogEntry::PendingAgentInvocation(pending)
+        if matches!(&pending.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+            if &call.invocation_id == key))
 }
 
 pub(super) fn caller(
     entries: &[PublicOplogEntryWithIndex],
     key: &golem_common::model::InvocationId,
     target: &AgentId,
-    asynchronous: bool,
     completed: bool,
     finished: usize,
 ) -> anyhow::Result<Option<Call>> {
@@ -87,12 +95,10 @@ pub(super) fn caller(
     .map_err(anyhow::Error::msg)?;
     ensure!(&request.remote_agent_id == target && request.method_name == "inc_after_promise");
     // The invocation span is embedded in Start. The key derives from the call's own Start index.
-    if asynchronous {
-        ensure!(
-            call.span_started.is_some(),
-            "async RPC Start must carry its span"
-        );
-    }
+    ensure!(
+        call.span_started.is_some(),
+        "the RPC Start must carry its span"
+    );
     let golem_common::model::InvocationRequestKey::Internal(target_key) = &request.request_key
     else {
         bail!("RPC must carry an internal request key: {request:?}");
@@ -104,16 +110,12 @@ pub(super) fn caller(
     let target_key = target_key.clone();
     let invocation = invocation(entries, key, METHOD, finished)?;
     ensure!(invocation < start);
-    terminal(
-        entries,
-        start,
-        completed,
-        usize::from(asynchronous && completed),
-    )?;
-    ensure!(!entries.iter().any(|entry| matches!(
-        entry.entry,
-        PublicOplogEntry::Jump(_) | PublicOplogEntry::Revert(_)
-    )));
+    terminal(entries, start, completed, usize::from(completed))?;
+    ensure!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+    );
     Ok(Some(Call { start, target_key }))
 }
 
@@ -178,9 +180,42 @@ pub(super) fn target(
 }
 
 pub(super) fn settled(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Result<()> {
-    settled_history(entries, None)
+    let last = entries
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .context("Finished")?;
+    OplogRules::of(entries)
+        .calls(Calls::all())
+        .each_has(Terminals::exactly(1).ends_only())
+        .count_indexed(
+            "Start or End at or after last",
+            Count::exactly(0),
+            move |e| {
+                e.oplog_index >= last
+                    && matches!(
+                        e.entry,
+                        PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
+                    )
+            },
+        )
+        .count(
+            "Cancelled, CompletionDiscarded, Error, Interrupted or Exited",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Error(_)
+                        | PublicOplogEntry::Interrupted(_)
+                        | PublicOplogEntry::Exited(_)
+                )
+            },
+        )
+        .ensure()
 }
 
+/// The user `Interrupted` at `interrupt_index` is the only `Interrupted` entry and comes before
+/// the last `AgentInvocationFinished`; otherwise the history is settled as [`settled`] checks.
 pub(super) fn settled_after_user_interrupt(
     entries: &[PublicOplogEntryWithIndex],
     interrupt_index: OplogIndex,
@@ -194,39 +229,36 @@ pub(super) fn settled_after_user_interrupt(
         interrupts == [interrupt_index],
         "changed user Interrupt history: {interrupts:?}"
     );
-    settled_history(entries, Some(interrupt_index))
-}
-
-fn settled_history(
-    entries: &[PublicOplogEntryWithIndex],
-    user_interrupt: Option<OplogIndex>,
-) -> anyhow::Result<()> {
     let last = entries
-        .iter()
-        .rev()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .context("Finished")?
-        .oplog_index;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_) => {
-                let terminals = entries.iter().filter(|end| matches!(&end.entry, PublicOplogEntry::End(end) if end.start_index == entry.oplog_index)).count();
-                ensure!(
-                    entry.oplog_index < last && terminals == 1,
-                    "unsettled Start: {entry:?}"
-                );
-            }
-            PublicOplogEntry::End(_) => ensure!(entry.oplog_index < last),
-            PublicOplogEntry::Interrupted(_) if user_interrupt == Some(entry.oplog_index) => {
-                ensure!(entry.oplog_index < last);
-            }
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Error(_)
-            | PublicOplogEntry::Interrupted(_)
-            | PublicOplogEntry::Exited(_) => bail!("unexpected terminal: {entry:?}"),
-            _ => {}
-        }
-    }
-    Ok(())
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .context("Finished")?;
+    ensure!(interrupt_index < last);
+    OplogRules::of(entries)
+        .calls(Calls::all())
+        .each_has(Terminals::exactly(1).ends_only())
+        .count_indexed(
+            "Start or End at or after last",
+            Count::exactly(0),
+            move |e| {
+                e.oplog_index >= last
+                    && matches!(
+                        e.entry,
+                        PublicOplogEntry::Start(_) | PublicOplogEntry::End(_)
+                    )
+            },
+        )
+        .count(
+            "Cancelled, CompletionDiscarded, Error or Exited",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Error(_)
+                        | PublicOplogEntry::Exited(_)
+                )
+            },
+        )
+        .ensure()
 }

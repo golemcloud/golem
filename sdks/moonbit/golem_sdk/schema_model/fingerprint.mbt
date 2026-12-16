@@ -1,7 +1,8 @@
 ///|
 /// A BLAKE3-256 fingerprint of the deterministic-CBOR encoding of a schema
 /// closure. The byte representation is always 32 bytes.
-pub(all) struct SchemaFingerprintV1(FixedArray[Byte]) derive(Eq, Debug)
+#derive(Eq, Debug)
+pub(all) struct SchemaFingerprintV1(FixedArray[Byte])
 
 ///|
 pub extend SchemaFingerprintV1 with Debug::{to_repr}
@@ -10,10 +11,11 @@ pub extend SchemaFingerprintV1 with Debug::{to_repr}
 pub extend SchemaFingerprintV1 with Eq::{equal, not_equal}
 
 ///|
+#derive(Eq, Debug)
 pub suberror SchemaFingerprintError {
   InvalidSchema(String)
   DuplicateSetValue(field~ : String, value~ : String)
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend SchemaFingerprintError with Debug::{to_repr}
@@ -31,7 +33,7 @@ pub fn SchemaFingerprintV1::as_bytes(
 ///|
 pub fn SchemaFingerprintV1::to_hex(self : SchemaFingerprintV1) -> String {
   let digits = "0123456789abcdef"
-  let out = StringBuilder(size_hint=64)
+  let out = StringBuilder(capacity=64)
   for byte in self.0 {
     out.write_char(
       digits.code_unit_at((byte.to_int() >> 4) & 15).to_int().unsafe_to_char(),

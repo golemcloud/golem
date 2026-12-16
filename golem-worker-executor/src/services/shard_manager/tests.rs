@@ -69,6 +69,7 @@ fn registration(
 ) -> ShardRegistration {
     ShardRegistration {
         number_of_shards: SHARDS as u32,
+        golem_issuer: "https://issuer.golem-test.example".parse().unwrap(),
         lease: ShardLease {
             executor_count: NonZeroUsize::new(executor_count).unwrap(),
             shard_epochs: epoch_map(shard_epochs),
@@ -323,7 +324,12 @@ fn make_service(
     shutdown: Shutdown,
 ) -> (Arc<GrpcShardManagerService>, Arc<ShardServiceDefault>) {
     let shard_service = Arc::new(ShardServiceDefault::new());
-    let service = GrpcShardManagerService::new(mock, shard_service.clone(), shutdown);
+    let service = GrpcShardManagerService::new(
+        mock,
+        shard_service.clone(),
+        shutdown,
+        Arc::new(OnceLock::new()),
+    );
     (service, shard_service)
 }
 
@@ -339,9 +345,164 @@ fn make_service_with_rpc_deadline_floor(
         mock,
         shard_service.clone(),
         shutdown,
+        Arc::new(OnceLock::new()),
         floor,
     );
     (service, shard_service)
+}
+
+#[test]
+async fn registration_pins_the_issuer_for_services_built_before_registration() {
+    let expiry = Instant::now() + Duration::from_secs(60);
+    let mock = Arc::new(
+        MockShardManager::new().with_register(move |_| Ok(registration(expiry, [(0, 1)], 1))),
+    );
+    let config = crate::services::golem_config::GolemConfig::default();
+    let services_config = config.clone();
+    let shutdown = Shutdown::new();
+    let service = GrpcShardManagerService::new(
+        mock,
+        Arc::new(ShardServiceDefault::new()),
+        shutdown.clone(),
+        config.golem_issuer.clone(),
+    );
+
+    service.register(ENDPOINT, None).await.unwrap();
+
+    assert_eq!(
+        services_config.resolved_golem_issuer().as_str(),
+        "https://issuer.golem-test.example"
+    );
+    shutdown
+        .cancel_and_wait_for_tracked(Duration::from_secs(1))
+        .await;
+}
+
+#[test]
+async fn registration_compares_an_issuer_supplied_by_the_embedder() {
+    for matches in [true, false] {
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let mock = Arc::new(
+            MockShardManager::new().with_register(move |_| Ok(registration(expiry, [(0, 1)], 1))),
+        );
+        let supplied = if matches {
+            "https://issuer.golem-test.example"
+        } else {
+            "https://issuer.golem-test.example/"
+        };
+        let mut config = crate::services::golem_config::GolemConfig::default();
+        config.set_golem_issuer(supplied.parse().unwrap());
+        let shutdown = Shutdown::new();
+        let shard_service = Arc::new(ShardServiceDefault::new());
+        let service = GrpcShardManagerService::new(
+            mock.clone(),
+            shard_service.clone(),
+            shutdown.clone(),
+            config.golem_issuer.clone(),
+        );
+
+        let result = service.register(ENDPOINT, None).await;
+
+        assert_eq!(result.is_ok(), matches);
+        assert_eq!(config.resolved_golem_issuer().as_str(), supplied);
+        assert_eq!(shutdown.token().is_cancelled(), !matches);
+        assert_eq!(service.check_registration().is_ok(), matches);
+        if !matches {
+            let error =
+                tokio::time::timeout(Duration::from_secs(1), service.registration_failure())
+                    .await
+                    .unwrap();
+            assert!(error.to_string().contains("Golem issuer"));
+            assert!(shard_service.try_get_current_assignment().is_none());
+        }
+        shutdown
+            .cancel_and_wait_for_tracked(Duration::from_secs(1))
+            .await;
+        // The manager granted a lease either way, so the stop hands it back.
+        assert_eq!(mock.deregister_calls().len(), 1);
+    }
+}
+
+#[test]
+async fn reregistration_compares_the_issuer_across_manager_incarnations() {
+    for matches in [true, false] {
+        let registrations = Arc::new(AtomicUsize::new(0));
+        let shard_service = Arc::new(ShardServiceDefault::new());
+        let delivered_during_reply = shard_service.clone();
+        let mock = Arc::new(
+            MockShardManager::new()
+                .with_register(move |_| {
+                    let pass = registrations.fetch_add(1, Ordering::SeqCst);
+                    let mut grant = registration_from(
+                        Uuid::from_u128(100 + pass as u128),
+                        1,
+                        Instant::now() + Duration::from_secs(60),
+                        [(pass as i64, 5 + pass as u64)],
+                        1,
+                    );
+                    if pass > 0 && !matches {
+                        // A set delivered while the reply is in flight, so the mismatch has a
+                        // live assignment to drop.
+                        delivered_during_reply.register(
+                            1,
+                            &grant.lease.shard_epochs.clone().into_iter().collect(),
+                            Some(grant.lease.expires_at),
+                            grant.lease.revision,
+                            grant.lease.executor_count,
+                        );
+                        grant.golem_issuer = "https://issuer.golem-test.example/".parse().unwrap();
+                    }
+                    Ok(grant)
+                })
+                .with_renew(|_, _| Err(ShardLeaseError::LeaseNotFound("lost".to_string()))),
+        );
+        let shutdown = Shutdown::new();
+        let config = crate::services::golem_config::GolemConfig::default();
+        let service = GrpcShardManagerService::new(
+            mock.clone(),
+            shard_service.clone(),
+            shutdown.clone(),
+            config.golem_issuer.clone(),
+        );
+        let assignment = service.register(ENDPOINT, None).await.unwrap();
+        shard_service.register(
+            assignment.number_of_shards,
+            &assignment.shard_epochs,
+            assignment.expires_at,
+            assignment.revision.unwrap(),
+            assignment.executor_count,
+        );
+
+        service.renew_shard_lease().await;
+
+        assert_eq!(mock.register_calls().len(), 2);
+        assert_eq!(
+            config.resolved_golem_issuer().as_str(),
+            "https://issuer.golem-test.example"
+        );
+        assert_eq!(shutdown.token().is_cancelled(), !matches);
+        if matches {
+            let assignment = shard_service.try_get_current_assignment().unwrap();
+            assert_eq!(assignment.shard_epochs, epochs([(1, 6)]));
+            assert_eq!(
+                assignment.revision.unwrap().incarnation,
+                Uuid::from_u128(101)
+            );
+        } else {
+            assert!(service.check_registration().is_err());
+            let assignment = shard_service.current_assignment().unwrap();
+            assert!(assignment.shard_epochs.is_empty());
+            assert!(!assignment.lease_is_live(Instant::now()));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), service.registration_failure())
+                    .await
+                    .is_ok()
+            );
+        }
+        shutdown
+            .cancel_and_wait_for_tracked(Duration::from_secs(1))
+            .await;
+    }
 }
 
 #[test]
@@ -448,6 +609,7 @@ async fn a_registration_granting_zero_shards_is_refused() {
     let mock = Arc::new(MockShardManager::new().with_register(move |_| {
         Ok(ShardRegistration {
             number_of_shards: 0,
+            golem_issuer: "https://issuer.golem-test.example".parse().unwrap(),
             lease: ShardLease {
                 executor_count: NonZeroUsize::MIN,
                 shard_epochs: BTreeMap::new(),

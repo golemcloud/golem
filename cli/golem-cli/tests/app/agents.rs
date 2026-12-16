@@ -1,5 +1,6 @@
 use crate::app::{
-    CLOSED_OUTPUT_EXIT, CloseWhen, ClosedStream, TestContext, cmd, flag, merge_into_manifest,
+    CLOSED_OUTPUT_EXIT, CloseWhen, ClosedStream, Output, TestContext, cmd, flag,
+    merge_into_manifest,
 };
 use crate::{crate_path, workspace_path};
 use std::path::PathBuf;
@@ -52,6 +53,12 @@ pub(super) async fn streaming_invocation_context() -> TestContext {
                 componentWasm: component.wasm
                 presets:
                   release: {{}}
+
+            agents:
+              ConfiguredRpcTarget:
+                config:
+                  count: 0
+                  label: streaming-fixture
 
             environments:
               local:
@@ -2346,14 +2353,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_module = "streaming-rpc-target-client";
     let moonbit_main_pkg = formatdoc! {r#"
         import {{
-          "moonbitlang/async",
           "{moonbit_module}/client" @client,
           "{moonbit_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_driver = formatdoc! {r#"
         fn uint_input(values : Array[UInt]) -> @runtime.AgentStream[UInt] {{
@@ -2508,14 +2512,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_config_module = "configured-rpc-target-client";
     let moonbit_config_main_pkg = formatdoc! {r#"
         import {{
-          "moonbitlang/async",
           "{moonbit_config_module}/client" @client,
           "{moonbit_config_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_config_driver = formatdoc! {r#"
         async fn main {{
@@ -3495,12 +3496,12 @@ async fn test_rust_code_first_with_rpc_and_all_types() {
     )
     .await;
 
-    // Multimodal with the built-in unstructured text / binary element types
+    // The standard multimodal value, whose text and binary parts are records
     run_and_assert(
         &ctx,
         "fun_multi_modal_basic",
         &[
-            r#"[Text(Url(Url("https://example.com/foo"))), Binary(Inline(Binary("data:text/plain;base64,Zm9v")))]"#,
+            r#"[Text({ text: "foo", media_type: None, filename: None, metadata: None }), Binary({ content: Inline(Binary("data:text/plain;base64,Zm9v")), media_type: Some("text/plain"), filename: None, metadata: None })]"#,
         ],
     )
     .await;
@@ -4019,8 +4020,8 @@ async fn rust_ambient_native_client_executes_through_golem() {
         .await;
     assert!(denied.success_or_dump());
     assert!(
-        denied.stdout_contains("permission target Tool")
-            && denied.stdout_contains("is not allowed")
+        denied.stdout_contains("Access denied: tool invoke")
+            && !denied.stdout_contains("permission target")
             && !denied.stdout_contains("Evidence { value: \"denied\""),
         "the unauthorized agent must return a tool permission denial without native fixture evidence"
     );
@@ -5191,6 +5192,183 @@ async fn test_previous_invocation_failed_revert_workflow() {
     assert!(outputs.stdout_contains("1"));
 }
 
+/// The CLI shows the entry of each management control's effect with the profile's account as its
+/// requester, in text and in JSON, and the oplog search finds the entries by that account.
+#[test]
+async fn test_control_records_name_the_requesting_account() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, "control-records", flag::TEMPLATE, "ts"])
+        .await;
+    assert!(outputs.success_or_dump());
+    ctx.cd("control-records");
+
+    fs::write_str(
+        ctx.cwd_path_join("src/counter-agent.ts"),
+        indoc! { r#"
+            import { z } from 'zod';
+            import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+
+            export const CounterAgent = defineAgent({
+              name: 'CounterAgent',
+              id: { name: z.string() },
+              http: http.mount('/counters/{name}'),
+              methods: {
+                increment: method({ input: {}, returns: z.number() }),
+                slow: method({ input: {}, returns: z.number() }),
+              },
+            });
+
+            export const CounterAgentImpl = CounterAgent.implement({
+              init: () => ({ count: 0 }),
+              methods: {
+                increment() {
+                  this.count += 1;
+                  return this.count;
+                },
+                async slow() {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 120_000));
+                  return this.count;
+                },
+              },
+            });
+        "# },
+    )
+    .unwrap();
+
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(outputs.success_or_dump());
+
+    let agent = r#"CounterAgent("controls")"#;
+    for _ in 0..2 {
+        let outputs = ctx
+            .cli([flag::YES, cmd::AGENT, cmd::INVOKE, agent, "increment"])
+            .await;
+        assert!(outputs.success_or_dump());
+    }
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            "revert",
+            agent,
+            "--number-of-invocations",
+            "1",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+
+    let wait_for_call = || async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let status = get_update_await_metadata(&ctx, agent).await.status;
+                if status == "Running" || status == "Suspended" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the slow invocation must run before it is controlled");
+    };
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "resume", agent]).await;
+    assert!(outputs.success_or_dump());
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            cmd::INVOKE,
+            agent,
+            "slow",
+            "--trigger",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    wait_for_call().await;
+    let outputs = ctx
+        .cli([flag::YES, cmd::AGENT, "simulate-crash", agent])
+        .await;
+    assert!(outputs.success_or_dump());
+
+    // JSON: one entry with a requester per control, each requested by the profile's account in
+    // both roles.
+    let outputs = ctx
+        .cli([cmd::AGENT, "oplog", agent, flag::FORMAT, "json"])
+        .await;
+    assert!(outputs.success_or_dump());
+    let entries = outputs.stdout_json::<serde_json::Value>();
+    let records = entries
+        .iter()
+        .filter(|entry| !entry["entry"]["requester"].is_null())
+        .collect::<Vec<_>>();
+    let types = records
+        .iter()
+        .map(|entry| entry["entry"]["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        types,
+        ["Revert", "ResumeRequested", "SimulatedCrash"],
+        "{entries:#?}"
+    );
+    let requester = &records[0]["entry"]["requester"];
+    assert_eq!(requester["original"]["kind"], "account", "{requester}");
+    assert_eq!(requester["original"], requester["immediate"]);
+    for record in &records {
+        assert_eq!(&record["entry"]["requester"], requester, "{record}");
+    }
+    let account_id = requester["original"]["accountId"]
+        .as_str()
+        .expect("an account requester names its account")
+        .to_string();
+
+    // Text: every record shows its requester under "requested by:".
+    let outputs = ctx.cli([cmd::AGENT, "oplog", agent]).await;
+    assert!(outputs.success_or_dump());
+    let text = outputs.stdout_text();
+    let lines = text.lines().collect::<Vec<_>>();
+    let requested = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim() == "requested by:")
+        .map(|(index, _)| lines[index + 1].trim())
+        .collect::<Vec<_>>();
+    assert_eq!(requested.len(), 3, "{text}");
+    assert!(
+        requested
+            .iter()
+            .all(|line| line.starts_with("original caller:   account")),
+        "{text}"
+    );
+
+    // The search by the requesting account finds exactly the records.
+    let outputs = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            agent,
+            "--query",
+            &format!("requester.original:{account_id}"),
+            flag::FORMAT,
+            "json",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    let found = outputs
+        .stdout_json::<serde_json::Value>()
+        .into_iter()
+        .map(|entry| entry["index"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        records
+            .iter()
+            .map(|entry| entry["index"].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 async fn test_long_agent_key_rejected_in_invoke_repl_and_rpc() {
     let mut ctx = TestContext::new();
@@ -5414,13 +5592,13 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
         &ctx,
         "funOptional",
         &[
-            r#"{tag: "case0", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"{a: "foo"}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
             r#"{a: "foo"}"#,
             r#""foo""#,
-            r#"{tag: "case1", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
         ],
     )
     .await;
@@ -5443,19 +5621,25 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
 
     // function with a very complex object
     let argument = r#"
-      {a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "case1", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}
+      {a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "text", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}
     "#;
 
     run_and_assert(&ctx, "funObjectComplexType", &[argument]).await;
 
-    // union type that has anonymous terms
-    run_and_assert(&ctx, "funUnionType", &[r#"{tag: "case1", value: "foo"}"#]).await;
+    // Explicitly named cases replace anonymous sum branches.
+    run_and_assert(&ctx, "funUnionType", &[r#"{tag: "text", value: "foo"}"#]).await;
 
     // A complex union type
     run_and_assert(
         &ctx,
         "funUnionComplexType",
-        &[r#"{tag: "case1", value: "foo"}"#],
+        &[r#"{tag: "text", value: "foo"}"#],
+    )
+    .await;
+    run_and_assert(
+        &ctx,
+        "funUnionComplexType",
+        &[r#"{tag: "union", value: {tag: "text", value: "nested"}}"#],
     )
     .await;
 
@@ -5463,7 +5647,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funUnionWithLiterals",
-        &[r#"{tag: "case0", value: "lit1"}"#],
+        &[r#"{tag: "lit1", value: "lit1"}"#],
     )
     .await;
 
@@ -5471,7 +5655,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funUnionWithLiterals",
-        &[r#"{tag: "case3", value: true}"#],
+        &[r#"{tag: "boolean", value: true}"#],
     )
     .await;
 
@@ -5544,12 +5728,8 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     assert!(outputs.success_or_dump());
 
     // A tagged union
-    run_and_assert(
-        &ctx,
-        "funTaggedUnion",
-        &[r#"{tag: "case0", value: {tag: "a", val: "foo"}}"#],
-    )
-    .await;
+    run_and_assert(&ctx, "funTaggedUnion", &[r#"{tag: "a", value: "foo"}"#]).await;
+    run_and_assert(&ctx, "funTaggedUnion", &[r#"{tag: "i"}"#]).await;
 
     assert!(outputs.success_or_dump());
 
@@ -5581,7 +5761,7 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funResultExact",
-        &[r#"{tag: "case0", value: {tag: "ok", value: "foo"}}"#],
+        &[r#"{tag: "ok", value: {value: "foo"}}"#],
     )
     .await;
 
@@ -5601,13 +5781,13 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
     run_and_assert(
         &ctx,
         "funResultLikeWithVoid",
-        &[r#"{tag: "case1", value: {tag: "err", errVal: {}}}"#],
+        &[r#"{tag: "err", value: {errVal: {}}}"#],
     )
     .await;
     run_and_assert(
         &ctx,
         "funResultLikeWithVoid",
-        &[r#"{tag: "case0", value: {tag: "ok", okVal: {}}}"#],
+        &[r#"{tag: "ok", value: {okVal: {}}}"#],
     )
     .await;
 
@@ -5619,9 +5799,9 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
         &ctx,
         "funAll",
         &[
-            r#"{a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "case1", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}"#,
-            r#"{tag: "case1", value: "foo"}"#,
-            r#"{tag: "case1", value: "foo"}"#,
+            r#"{a: "foo", b: 42, c: true, d: {a: "foo", b: 42, c: true}, e: {tag: "text", value: "foo"}, f: ["foo", "foo", "foo"], g: [{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}], h: ["foo", 42, true], i: ["foo", 42, {a: "foo", b: 42, c: true}], j: {"foo" => 42, "foo" => 42, "foo" => 42}, k: {n: 42}}"#,
+            r#"{tag: "text", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"42"#,
             r#""foo""#,
             r#"true"#,
@@ -5630,16 +5810,16 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
             r#"["foo", 42, true]"#,
             r#"[{a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}, {a: "foo", b: 42, c: true}]"#,
             r#"{a: "foo", b: 42, c: true}"#,
-            r#"{tag: "case0", value: {tag: "okay", value: "foo"}}"#,
+            r#"{tag: "okay", value: {value: "foo"}}"#,
             r#"{ok: "foo", err: "foo"}"#,
-            r#"{tag: "case0", value: "foo"}"#,
+            r#"{tag: "text", value: "foo"}"#,
             r#"{a: "foo"}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
-            r#"{a: {tag: "case0", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
+            r#"{a: {tag: "text", value: "foo"}}"#,
             r#"{a: "foo"}"#,
             r#""foo""#,
-            r#"{tag: "case1", value: "foo"}"#,
-            r#"{tag: "case0", value: {tag: "a", val: "foo"}}"#
+            r#"{tag: "text", value: "foo"}"#,
+            r#"{tag: "a", value: "foo"}"#
         ],
     )
         .await;
@@ -6516,7 +6696,8 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
 
     let queued_agent = r#"UpdateAwaitAgent("queued")"#;
     // Disable-wakeup only suppresses immediate activation; shard recovery can still start queued
-    // work. An interrupted agent stays stopped through recovery as well.
+    // work. The agent stays busy in `wait` through recovery, and a manual update starts only on
+    // an idle agent, so the update stays queued.
     let outputs = ctx
         .cli([cmd::AGENT, cmd::INVOKE, queued_agent, "wait", "--trigger"])
         .await;
@@ -6531,13 +6712,7 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
         }
     })
     .await
-    .expect("the invocation must start before it can be interrupted");
-    let outputs = ctx.cli([cmd::AGENT, "interrupt", queued_agent]).await;
-    assert!(outputs.success_or_dump());
-    assert_eq!(
-        get_update_await_metadata(&ctx, queued_agent).await.status,
-        "Interrupted"
-    );
+    .expect("the invocation must start before the update is queued");
 
     ctx.server_process.take().unwrap().kill().await.unwrap();
     ctx.startup_ports = None;
@@ -6954,10 +7129,15 @@ async fn test_agent_oplog_served_viewer() {
     );
 
     let second_page: serde_json::Value = get(&format!(
-        "api/oplog?from=1&count=2&cursorIndex={}&cursorRevision={}",
-        cursor["nextOplogIndex"], cursor["currentComponentRevision"]
+        "api/oplog?from=1&count=2&cursorIndex={}&cursorRevision={}&cursorQueryHash={}",
+        cursor["nextOplogIndex"],
+        cursor["currentComponentRevision"],
+        url::form_urlencoded::byte_serialize(cursor["queryHash"].as_str().unwrap().as_bytes())
+            .collect::<String>()
     ))
     .await
+    .unwrap()
+    .error_for_status()
     .unwrap()
     .json()
     .await
@@ -6996,8 +7176,9 @@ async fn test_agent_oplog_served_viewer() {
 
 /// `--show-claims` shows the verified claims of a signed-in user on every output of the oplog
 /// that is not obfuscated: the text output, the JSON output, one page, the HTML export, the live
-/// viewer and the MCP `agent_oplog` tool. Each structured output gives the claims as a JSON
-/// object. Without the flag, no output shows claims.
+/// viewer and the MCP `agent_oplog` tool. `invocation get` also shows them, in its JSON and
+/// text outputs. Each structured output gives the claims as a JSON object. Without the flag, no
+/// output shows claims.
 #[test]
 #[timeout("20 minutes")]
 async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
@@ -7093,13 +7274,19 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
     let text = ctx.cli([cmd::AGENT, "oplog", agent, "--show-claims"]).await;
     assert!(text.success_or_dump());
     let text = text.stdout_text();
-    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
     assert!(text.contains("claims:"), "{text}");
     assert!(text.contains(r#""sub":"bob""#), "{text}");
     let text = ctx.cli([cmd::AGENT, "oplog", agent]).await;
     assert!(text.success_or_dump());
     let text = text.stdout_text();
-    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
     assert!(!text.contains("claims:"), "{text}");
 
     // JSON output: the stream of entries.
@@ -7213,4 +7400,234 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
         .cli([cmd::AGENT, "oplog", agent, "--show-claims", "--obfuscate"])
         .await;
     assert!(!refused.success());
+
+    // `invocation get` of the invocation of `bob`.
+    let listed = ctx
+        .cli([
+            flag::FORMAT,
+            "json",
+            "invocation",
+            cmd::LIST,
+            "--agent",
+            agent,
+        ])
+        .await;
+    assert!(listed.success_or_dump());
+    let listed = listed.stdout_json::<serde_json::Value>().remove(0);
+    let invocation_id = listed["invocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|invocation| invocation["operation"] == "increment")
+        .unwrap_or_else(|| panic!("no increment invocation in {listed}"))["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let invocation_id = invocation_id.as_str();
+    let original_caller = |show_claims: bool| {
+        let ctx = &ctx;
+        async move {
+            let mut args = vec![flag::FORMAT, "json", "invocation", cmd::GET, invocation_id];
+            if show_claims {
+                args.push("--show-claims");
+            }
+            let outputs = ctx.cli(args).await;
+            assert!(outputs.success_or_dump());
+            outputs.stdout_json::<serde_json::Value>().remove(0)["caller"]["original"].clone()
+        }
+    };
+    let shown = original_caller(true).await;
+    assert_eq!(shown["kind"], "user", "{shown}");
+    assert!(shown["claims"].is_object(), "{shown}");
+    assert_eq!(shown["claims"]["sub"], "bob", "{shown}");
+    assert_eq!(shown["claims"]["iss"], "http://test-idp.com", "{shown}");
+    let hidden = original_caller(false).await;
+    assert_eq!(hidden["kind"], "user", "{hidden}");
+    assert!(hidden.get("claims").is_none(), "{hidden}");
+
+    let text = ctx
+        .cli(["invocation", cmd::GET, invocation_id, "--show-claims"])
+        .await;
+    assert!(text.success_or_dump());
+    let text = text.stdout_text();
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
+    assert!(text.contains(r#""sub":"bob""#), "{text}");
+    let text = ctx.cli(["invocation", cmd::GET, invocation_id]).await;
+    assert!(text.success_or_dump());
+    let text = text.stdout_text();
+    assert!(
+        text.contains("original caller:   user bob (http://test-idp.com)"),
+        "{text}"
+    );
+    assert!(!text.contains("claims:"), "{text}");
+}
+
+/// `agent delete` asks before the delete request. A shell that cannot answer refuses, and the
+/// agent stays; `--yes` answers the question.
+#[test]
+#[timeout("10 minutes")]
+async fn agent_delete_asks_before_it_deletes() {
+    let ctx = super::mcp_serve::counters_context(&["local"]).await;
+    let agent = r#"Counter("delete-asks")"#;
+    super::mcp_serve::invoke(&ctx, "local", agent).await;
+    let get = async || ctx.cli(["-E", "local", cmd::AGENT, "get", agent]).await;
+
+    let refused = ctx.cli(["-E", "local", cmd::AGENT, "delete", agent]).await;
+    assert!(!refused.success(), "an unanswered delete succeeded");
+    assert!(
+        refused.stdout_contains("--yes"),
+        "{}",
+        refused.stdout_text()
+    );
+    assert!(
+        get().await.success_or_dump(),
+        "an unanswered delete deleted the agent"
+    );
+
+    let deleted = ctx
+        .cli([flag::YES, "-E", "local", cmd::AGENT, "delete", agent])
+        .await;
+    assert!(deleted.success_or_dump());
+    let missing = get().await;
+    assert!(
+        !missing.success(),
+        "the agent is still there after the delete"
+    );
+}
+
+/// The ID of the running `EphemeralCounter` that is not in `earlier`. An ephemeral agent has no
+/// key, so its ID is the only address that reaches it. A listing can still show the agent of an
+/// earlier run as running, so the caller names those agents.
+async fn running_ephemeral_counter(ctx: &TestContext, earlier: &[String]) -> String {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let outputs = ctx
+                .cli([
+                    "-E",
+                    "local",
+                    cmd::AGENT,
+                    cmd::LIST,
+                    "EphemeralCounter",
+                    "--mode",
+                    "ephemeral",
+                    flag::FORMAT,
+                    "json",
+                ])
+                .await;
+            let running = outputs
+                .stdout_json::<serde_json::Value>()
+                .into_iter()
+                .flat_map(|listing| listing["agents"].as_array().cloned().unwrap_or_default())
+                .find(|agent| {
+                    agent["status"] == "Running"
+                        && !earlier.iter().any(|id| agent["agentId"] == id.as_str())
+                });
+            if let Some(agent) = running {
+                return agent["agentId"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the ephemeral invocation did not start")
+}
+
+/// Runs `simulate-crash` on a new running ephemeral agent, with `--yes` or without it, and
+/// returns the agent's ID and the output of its invocation. The invocation runs until the test
+/// releases it after the crash command returns, so a crash request that the command sent at any
+/// point reached a running agent. An ephemeral agent is fail-stop, so such a crash fails the
+/// invocation; without a crash, the released invocation succeeds. `earlier` names the agents of
+/// earlier runs.
+async fn crash_a_running_ephemeral_agent(
+    ctx: &TestContext,
+    yes: bool,
+    earlier: &[String],
+) -> (String, Output) {
+    let agent = format!(r#"EphemeralCounter("crash-asks-{yes}")"#);
+    let gate_name = format!(r#""crash-gate-{yes}""#);
+    let gate = format!("Counter({gate_name})");
+    let invocation = ctx.cli([
+        "-E",
+        "local",
+        cmd::AGENT,
+        cmd::INVOKE,
+        &agent,
+        "spin_until_released",
+        &gate_name,
+        "300000",
+        "--no-stream",
+    ]);
+    let crash = async {
+        let agent_id = running_ephemeral_counter(ctx, earlier).await;
+        let mut args = vec![
+            "-E",
+            "local",
+            cmd::AGENT,
+            "simulate-crash",
+            &agent_id,
+            flag::FORMAT,
+            "json",
+        ];
+        if yes {
+            args.insert(0, flag::YES);
+        }
+        let crash = ctx.cli(args).await;
+        let release = ctx
+            .cli(["-E", "local", cmd::AGENT, cmd::INVOKE, &gate, "increment"])
+            .await;
+        assert!(release.success_or_dump(), "the release failed");
+        (agent_id.clone(), crash)
+    };
+    let (invocation, (agent_id, crash)) = tokio::join!(invocation, crash);
+    let reported = crash
+        .stdout_text()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|document| document["$type"] == "agent.simulate-crash")
+        .count();
+    if yes {
+        assert!(crash.success_or_dump(), "the answered crash failed");
+        assert_eq!(reported, 1);
+    } else {
+        assert!(!crash.success(), "an unanswered crash succeeded");
+        assert!(
+            crash.stdout_contains("--yes") || crash.stderr_contains("--yes"),
+            "{}\n{}",
+            crash.stdout_text(),
+            crash.stderr_text()
+        );
+        assert_eq!(reported, 0, "an unanswered crash reported a crash");
+    }
+    (agent_id, invocation)
+}
+
+/// `agent simulate-crash` asks before the crash request. A shell that cannot answer refuses,
+/// and the running agent's invocation succeeds; `--yes` answers the question, the crash goes
+/// through, and the invocation fails.
+#[test]
+#[timeout("10 minutes")]
+async fn agent_simulate_crash_asks_before_it_crashes() {
+    let ctx = super::mcp_serve::counters_context(&["local"]).await;
+
+    let (refused, invocation) = crash_a_running_ephemeral_agent(&ctx, false, &[]).await;
+    assert!(
+        invocation.success_or_dump(),
+        "an unanswered crash failed the invocation"
+    );
+    let (_, invocation) = crash_a_running_ephemeral_agent(&ctx, true, &[refused]).await;
+    assert!(
+        !invocation.success(),
+        "an answered crash of a running ephemeral agent did not fail its invocation"
+    );
+    // A restart, not a plain interrupt, ends a running ephemeral invocation with this error.
+    assert!(
+        invocation.stdout_contains("ephemeral agent cannot be restarted")
+            || invocation.stderr_contains("ephemeral agent cannot be restarted"),
+        "{}\n{}",
+        invocation.stdout_text(),
+        invocation.stderr_text()
+    );
 }

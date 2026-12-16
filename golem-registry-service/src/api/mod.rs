@@ -68,10 +68,12 @@ use self::plugin_registrations::PluginRegistrationsApi;
 use self::reports::ReportsApi;
 use self::resource_definitions::ResourceDefinitionsApi;
 use self::retry_policies::RetryPoliciesApi;
+mod volumes;
 use self::security_schemes::SecuritySchemesApi;
 use self::tokens::TokensApi;
 use self::tool_middleware_releases::ToolMiddlewareReleasesApi;
 use self::tool_releases::ToolReleasesApi;
+use self::volumes::VolumesApi;
 use crate::bootstrap::Services;
 use golem_service_base::api::HealthcheckApi;
 use poem_openapi::OpenApiService;
@@ -100,7 +102,7 @@ pub type Apis = (
         PluginRegistrationsApi,
     ),
     (ReportsApi, ResourceDefinitionsApi),
-    RetryPoliciesApi,
+    (RetryPoliciesApi, VolumesApi),
     SecuritySchemesApi,
     (TokensApi, ToolReleasesApi, ToolMiddlewareReleasesApi),
 );
@@ -208,9 +210,15 @@ pub fn make_open_api_service(services: &Services) -> OpenApiService<Apis, ()> {
                     services.auth_service.clone(),
                 ),
             ),
-            RetryPoliciesApi::new(
-                services.retry_policy_service.clone(),
-                services.auth_service.clone(),
+            (
+                RetryPoliciesApi::new(
+                    services.retry_policy_service.clone(),
+                    services.auth_service.clone(),
+                ),
+                VolumesApi::new(
+                    services.volume_service.clone(),
+                    services.auth_service.clone(),
+                ),
             ),
             SecuritySchemesApi::new(
                 services.security_scheme_service.clone(),

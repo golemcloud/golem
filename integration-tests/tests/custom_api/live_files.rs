@@ -1,24 +1,43 @@
-use super::http_test_context::{HttpTestContext, make_test_context_with_files};
+use super::http_test_context::HttpTestContext;
+use super::{SelectorRoute, assert_varies_on_credentials};
+use flate2::{Compression, write::GzEncoder};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    GetFileContentsResponse, get_file_contents_response,
+};
 use golem_common::agent_key;
 use golem_common::data_value;
-use golem_common::model::agent::{AgentTypeName, OwnedAgentId};
+use golem_common::model::AgentId;
+use golem_common::model::agent::{
+    AgentTypeName, OwnedAgentId, RevertLastInvocations, RevertWorkerTarget,
+};
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
+use golem_common::model::filesystem::FILE_READ_CHUNK_SIZE;
 use golem_common::model::http_api_deployment::{
-    HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation,
+    HttpApiDeploymentAgentOptions, HttpApiDeploymentAgentSecurity, TestSessionHeaderAgentSecurity,
 };
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::model::IFSEntry;
-use integration_tests::agents::derive_keyed_agent_id;
+use golem_test_framework::oplog::OplogView;
+use integration_tests::agents::{agent_type_id, create_agent, derive_keyed_agent_id};
+use prost::Message;
 use reqwest::{Method, StatusCode};
+use std::io::Write;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
+/// The size of `large.bin` and of [`large_file_contents`].
+const LARGE_FILE_SIZE: usize = 32 * 1024 * 1024;
+/// The request timeout of the HTTP/2 client that reads `large.bin`.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the mutation may take while a response of the same agent is held.
+const MUTATION_DEADLINE: Duration = Duration::from_secs(20);
+
 fn large_file_contents() -> Vec<u8> {
-    let mut contents = vec![0; 32 * 1024 * 1024];
+    let mut contents = vec![0; LARGE_FILE_SIZE];
     blake3::Hasher::new()
         .update(b"live-file-backpressure")
         .finalize_xof()
@@ -31,26 +50,21 @@ fn large_file_contents() -> Vec<u8> {
 async fn authenticated_live_files_preserve_no_store(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    use super::http_test_context::make_test_context;
-    use golem_common::model::http_api_deployment::{
-        HttpApiDeploymentAgentSecurity, TestSessionHeaderAgentSecurity,
-    };
-
-    let context = make_test_context(
-        deps,
-        vec![(
-            AgentTypeName("AuthenticatedLiveFiles".into()),
-            HttpApiDeploymentAgentOptions {
-                security: Some(HttpApiDeploymentAgentSecurity::TestSessionHeader(
-                    TestSessionHeaderAgentSecurity {
-                        header_name: "x-session".into(),
-                    },
-                )),
-            },
-        )],
+    let context = HttpTestContext::builder(
         "it_initial_file_system_release",
         "golem-it:initial-file-system",
     )
+    .agent_with(
+        "AuthenticatedLiveFiles",
+        HttpApiDeploymentAgentOptions {
+            security: Some(HttpApiDeploymentAgentSecurity::TestSessionHeader(
+                TestSessionHeaderAgentSecurity {
+                    header_name: "x-session".into(),
+                },
+            )),
+        },
+    )
+    .build(deps)
     .await?;
     context
         .user
@@ -64,12 +78,7 @@ async fn authenticated_live_files_preserve_no_store(
         ("missing.txt", StatusCode::NOT_FOUND, ""),
     ] {
         let response = context
-            .client
-            .get(
-                context
-                    .base_url
-                    .join(&format!("/private-files/cache-user/{path}"))?,
-            )
+            .get(&format!("/private-files/cache-user/{path}"))
             .header("x-session", "{}")
             .send()
             .await?;
@@ -82,16 +91,9 @@ async fn authenticated_live_files_preserve_no_store(
 
 #[test]
 fn large_file_exceeds_compressed_grpc_window() {
-    use flate2::{Compression, write::GzEncoder};
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        GetFileContentsResponse, get_file_contents_response,
-    };
-    use prost::Message;
-    use std::io::Write;
-
     let wire_size = |contents: &[u8]| -> usize {
         contents
-            .chunks(golem_common::model::filesystem::FILE_READ_CHUNK_SIZE)
+            .chunks(FILE_READ_CHUNK_SIZE)
             .map(|chunk| {
                 let message = GetFileContentsResponse {
                     result: Some(get_file_contents_response::Result::Success(chunk.to_vec())),
@@ -104,42 +106,33 @@ fn large_file_exceeds_compressed_grpc_window() {
     };
     // The old periodic payload fits inside the inner 2 MiB HTTP/2 receive window,
     // allowing the executor to reach EOF despite a backpressured HTTP response.
-    let periodic: Vec<u8> = (0..32 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let periodic: Vec<u8> = (0..LARGE_FILE_SIZE).map(|i| (i % 251) as u8).collect();
     assert!(wire_size(&periodic) < 2 * 1024 * 1024);
     assert!(wire_size(&large_file_contents()) > 30 * 1024 * 1024);
 }
 
 async fn context(deps: &EnvBasedTestDependencies) -> anyhow::Result<HttpTestContext> {
-    make_test_context_with_files(
-        deps,
-        ["LiveFiles", "LiveFilesByPath", "LiveFilesByQuery"]
-            .into_iter()
-            .map(|name| {
-                (
-                    AgentTypeName(name.into()),
-                    HttpApiDeploymentAgentOptions::default(),
-                )
-            })
-            .collect(),
+    HttpTestContext::builder(
         "it_initial_file_system_release",
         "golem-it:initial-file-system",
-        HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-        &[(
-            "LiveFiles",
-            vec![
-                IFSEntry {
-                    source_path: "initial-file-system/files/foo.txt".into(),
-                    target_path: CanonicalFilePath::from_abs_str("/public/ro.txt").unwrap(),
-                    permissions: AgentFilePermissions::ReadOnly,
-                },
-                IFSEntry {
-                    source_path: "initial-file-system/files/baz.txt".into(),
-                    target_path: CanonicalFilePath::from_abs_str("/public/rw.txt").unwrap(),
-                    permissions: AgentFilePermissions::ReadWrite,
-                },
-            ],
-        )],
     )
+    .agents(["LiveFiles", "LiveFilesByPath", "LiveFilesByQuery"])
+    .files(
+        "LiveFiles",
+        vec![
+            IFSEntry {
+                source_path: "initial-file-system/files/foo.txt".into(),
+                target_path: CanonicalFilePath::from_abs_str("/public/ro.txt").unwrap(),
+                permissions: AgentFilePermissions::ReadOnly,
+            },
+            IFSEntry {
+                source_path: "initial-file-system/files/baz.txt".into(),
+                target_path: CanonicalFilePath::from_abs_str("/public/rw.txt").unwrap(),
+                permissions: AgentFilePermissions::ReadWrite,
+            },
+        ],
+    )
+    .build(deps)
     .await
 }
 
@@ -152,22 +145,68 @@ async fn agent(context: &HttpTestContext, name: &str) -> anyhow::Result<OwnedAge
     .await
 }
 
-async fn effects(context: &HttpTestContext, name: &str) -> anyhow::Result<(usize, usize)> {
-    let mut counts = (0, 0);
-    for entry in context
+/// The agent invocations that the oplog of a `LiveFiles` agent starts.
+#[derive(Debug, PartialEq, Eq)]
+struct InvocationCounts {
+    initializations: usize,
+    method_calls: usize,
+}
+
+async fn invocation_counts(
+    context: &HttpTestContext,
+    name: &str,
+) -> anyhow::Result<InvocationCounts> {
+    let oplog = context
         .user
         .get_oplog(&agent(context, name).await?, OplogIndex::INITIAL)
+        .await?;
+    Ok(InvocationCounts {
+        initializations: oplog.count_of(|entry| {
+            matches!(entry, PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(start.invocation, PublicAgentInvocation::AgentInitialization(_)))
+        }),
+        method_calls: oplog.count_of(|entry| {
+            matches!(entry, PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(start.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))
+        }),
+    })
+}
+
+/// Calls `replace` on the `LiveFiles` agent `name` to write `contents` to `path`, and returns
+/// whether the agent wrote the file.
+async fn replace_file(
+    context: &HttpTestContext,
+    name: &str,
+    path: &str,
+    contents: &[u8],
+) -> anyhow::Result<bool> {
+    let component = context
+        .user
+        .get_latest_component_revision(&context.component_id)
+        .await?;
+    context
+        .user
+        .invoke_and_await_agent(
+            &component,
+            &agent_key!("LiveFiles", name),
+            "replace",
+            data_value!(path, contents.to_vec()),
+        )
         .await?
-    {
-        if let PublicOplogEntry::AgentInvocationStarted(start) = entry.entry {
-            match start.invocation {
-                PublicAgentInvocation::AgentInitialization(_) => counts.0 += 1,
-                PublicAgentInvocation::AgentMethodInvocation(_) => counts.1 += 1,
-                _ => {}
-            }
-        }
-    }
-    Ok(counts)
+        .into_typed::<bool>()
+}
+
+/// GETs `path` and checks the status and the body bytes of the response.
+async fn assert_served(
+    context: &HttpTestContext,
+    path: &str,
+    status: StatusCode,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    let response = context.get(path).send().await?;
+    assert_eq!(response.status(), status, "{path}");
+    assert_eq!(response.bytes().await?, body, "{path}");
+    Ok(())
 }
 
 #[test]
@@ -175,8 +214,6 @@ async fn effects(context: &HttpTestContext, name: &str) -> anyhow::Result<(usize
 async fn id_mounted_files_resolve_existing_targets_and_do_not_create_on_misses(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentId;
-    use integration_tests::agents::{agent_type_id, create_agent};
     let foreign = context(deps).await?;
     let context = context(deps).await?;
     let component = context
@@ -193,9 +230,9 @@ async fn id_mounted_files_resolve_existing_targets_and_do_not_create_on_misses(
         .user
         .get_latest_component_revision(&foreign.component_id)
         .await?;
-    for (agent_type, prefix, query) in [
-        ("LiveFilesByPath", "files-by-path", false),
-        ("LiveFilesByQuery", "files-by-query", true),
+    for (agent_type, route) in [
+        ("LiveFilesByPath", SelectorRoute::path("files-by-path")),
+        ("LiveFilesByQuery", SelectorRoute::query("files-by-query")),
     ] {
         let foreign_id = create_agent(
             &foreign.user,
@@ -203,13 +240,6 @@ async fn id_mounted_files_resolve_existing_targets_and_do_not_create_on_misses(
             &agent_key!(agent_type, "foreign"),
         )
         .await?;
-        let path = |id: AgentId, file: &str| {
-            if query {
-                format!("/{prefix}/{file}?instance={id}")
-            } else {
-                format!("/{prefix}/{id}/{file}")
-            }
-        };
         let existing = create_agent(
             &context.user,
             &component,
@@ -226,25 +256,21 @@ async fn id_mounted_files_resolve_existing_targets_and_do_not_create_on_misses(
             &agent_key!(agent_type, "keyed bytes"),
         )
         .await?;
-        let response = context
-            .client
-            .get(
-                context
-                    .base_url
-                    .join(&path(keyed.agent_id, "created.txt"))?,
-            )
-            .send()
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.text().await?, "keyed bytes");
+        assert_served(
+            &context,
+            &route.url(keyed.agent_id, "created.txt"),
+            StatusCode::OK,
+            b"keyed bytes",
+        )
+        .await?;
         for (file, bytes) in [("created.txt", "existing bytes"), ("only.txt", "fallback")] {
-            let response = context
-                .client
-                .get(context.base_url.join(&path(existing.agent_id, file))?)
-                .send()
-                .await?;
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.text().await?, bytes);
+            assert_served(
+                &context,
+                &route.url(existing.agent_id, file),
+                StatusCode::OK,
+                bytes.as_bytes(),
+            )
+            .await?;
         }
         let type_id =
             agent_type_id(&context.user, &component, &AgentTypeName(agent_type.into())).await?;
@@ -264,11 +290,7 @@ async fn id_mounted_files_resolve_existing_targets_and_do_not_create_on_misses(
         ] {
             for method in [Method::GET, Method::HEAD] {
                 let response = context
-                    .client
-                    .request(
-                        method.clone(),
-                        context.base_url.join(&path(target, "only.txt"))?,
-                    )
+                    .request(method.clone(), &route.url(target, "only.txt"))
                     .send()
                     .await?;
                 assert_eq!(
@@ -279,27 +301,20 @@ async fn id_mounted_files_resolve_existing_targets_and_do_not_create_on_misses(
             }
             if target != wrong_type.agent_id {
                 assert!(
-                    context
-                        .user
-                        .get_worker_metadata_opt(&OwnedAgentId::new(context.env_id, &target))
-                        .await?
-                        .is_none()
+                    !context.agent_exists(&target).await?,
+                    "{agent_type}: a live file read created agent {target}"
                 );
             }
         }
         assert!(
-            context
-                .user
-                .get_worker_metadata_opt(&wrong_type)
-                .await?
-                .is_some()
+            context.agent_exists(&wrong_type.agent_id).await?,
+            "the wrong-type agent {} must still exist",
+            wrong_type.agent_id
         );
         assert!(
-            foreign
-                .user
-                .get_worker_metadata_opt(&foreign_id)
-                .await?
-                .is_some()
+            foreign.agent_exists(&foreign_id.agent_id).await?,
+            "the foreign agent {} must still exist",
+            foreign_id.agent_id
         );
         // A real file miss can use the second binding; a directory is a denial, not a miss.
         for (file, expected) in [
@@ -308,8 +323,7 @@ async fn id_mounted_files_resolve_existing_targets_and_do_not_create_on_misses(
         ] {
             assert_eq!(
                 context
-                    .client
-                    .get(context.base_url.join(&path(existing.agent_id, file))?)
+                    .get(&route.url(existing.agent_id, file))
                     .send()
                     .await?
                     .status(),
@@ -322,16 +336,15 @@ async fn id_mounted_files_resolve_existing_targets_and_do_not_create_on_misses(
 
 #[test]
 #[timeout("180s")]
-async fn mounted_live_files_initialize_once_and_serve_current_files(
+async fn mounted_live_files_initialize_once_on_concurrent_reads(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let context = context(deps).await?;
     assert!(
-        context
-            .user
-            .get_worker_metadata_opt(&agent(&context, "first").await?)
-            .await?
-            .is_none()
+        !context
+            .agent_exists(&agent(&context, "first").await?.agent_id)
+            .await?,
+        "the agent first must not exist before it starts"
     );
     for name in ["first", "second"] {
         context
@@ -339,216 +352,274 @@ async fn mounted_live_files_initialize_once_and_serve_current_files(
             .start_agent(&context.component_id, agent_key!("LiveFiles", name))
             .await?;
     }
-    let url = context.base_url.join("/files/first/created.txt")?;
-    let (first, concurrent) = tokio::join!(
-        context.client.get(url.clone()).send(),
-        context.client.get(url).send(),
-    );
+    let path = "/files/first/created.txt";
+    let (first, concurrent) = tokio::join!(context.get(path).send(), context.get(path).send());
     for response in [first?, concurrent?] {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.bytes().await?, b"first".as_slice());
     }
-    assert_eq!(effects(&context, "first").await?, (1, 0));
-    for (method, suffix, headers, status, expected) in [
-        (
-            Method::GET,
-            "first/ro.txt",
-            vec![],
-            200,
-            b"foo\n".as_slice(),
-        ),
-        (
-            Method::GET,
-            "first/rw.txt",
-            vec![],
-            200,
-            b"baz\n".as_slice(),
-        ),
-        (
-            Method::GET,
-            "second/alias",
-            vec![],
-            200,
-            b"second".as_slice(),
-        ),
-        (
-            Method::GET,
-            "first/only.txt",
-            vec![],
-            200,
-            b"fallback".as_slice(),
-        ),
-        (
-            Method::HEAD,
-            "first/created.txt",
-            vec![("range", "bytes=1-2")],
-            200,
-            b"".as_slice(),
-        ),
-        (
-            Method::GET,
-            "first/created.txt",
-            vec![("range", "bytes=1-3")],
-            206,
-            b"irs".as_slice(),
-        ),
-        (
-            Method::GET,
-            "first/created.txt",
-            vec![("if-none-match", "*")],
-            304,
-            b"".as_slice(),
-        ),
-        (
-            Method::GET,
-            "first/created.txt",
-            vec![("range", "bytes=9-")],
-            416,
-            b"".as_slice(),
-        ),
-        (Method::GET, "first/directory", vec![], 403, b"".as_slice()),
-        (
-            Method::GET,
-            "first/created.txt/",
-            vec![],
-            403,
-            b"".as_slice(),
-        ),
-        (Method::GET, "first/link.txt", vec![], 403, b"".as_slice()),
-        (
-            Method::GET,
-            "first/parent-link/secret.txt",
-            vec![],
-            403,
-            b"".as_slice(),
-        ),
-        (
-            Method::GET,
-            "first/private/secret.txt",
-            vec![],
-            404,
-            b"".as_slice(),
-        ),
-    ] {
+    assert_eq!(
+        invocation_counts(&context, "first").await?,
+        InvocationCounts {
+            initializations: 1,
+            method_calls: 0
+        }
+    );
+    Ok(())
+}
+
+/// A live file request and the response it must get.
+struct FileRequest {
+    method: Method,
+    suffix: &'static str,
+    headers: &'static [(&'static str, &'static str)],
+    status: StatusCode,
+    body: &'static [u8],
+}
+
+#[test]
+#[timeout("180s")]
+async fn mounted_live_file_responses_apply_ranges_conditions_and_denials(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let context = context(deps).await?;
+    for name in ["first", "second"] {
+        context
+            .user
+            .start_agent(&context.component_id, agent_key!("LiveFiles", name))
+            .await?;
+    }
+    let requests = [
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/ro.txt",
+            headers: &[],
+            status: StatusCode::OK,
+            body: b"foo\n",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/rw.txt",
+            headers: &[],
+            status: StatusCode::OK,
+            body: b"baz\n",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "second/alias",
+            headers: &[],
+            status: StatusCode::OK,
+            body: b"second",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/only.txt",
+            headers: &[],
+            status: StatusCode::OK,
+            body: b"fallback",
+        },
+        FileRequest {
+            method: Method::HEAD,
+            suffix: "first/created.txt",
+            headers: &[("range", "bytes=1-2")],
+            status: StatusCode::OK,
+            body: b"",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/created.txt",
+            headers: &[("range", "bytes=1-3")],
+            status: StatusCode::PARTIAL_CONTENT,
+            body: b"irs",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/created.txt",
+            headers: &[("if-none-match", "*")],
+            status: StatusCode::NOT_MODIFIED,
+            body: b"",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/created.txt",
+            headers: &[("range", "bytes=9-")],
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            body: b"",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/directory",
+            headers: &[],
+            status: StatusCode::FORBIDDEN,
+            body: b"",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/created.txt/",
+            headers: &[],
+            status: StatusCode::FORBIDDEN,
+            body: b"",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/link.txt",
+            headers: &[],
+            status: StatusCode::FORBIDDEN,
+            body: b"",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/parent-link/secret.txt",
+            headers: &[],
+            status: StatusCode::FORBIDDEN,
+            body: b"",
+        },
+        FileRequest {
+            method: Method::GET,
+            suffix: "first/private/secret.txt",
+            headers: &[],
+            status: StatusCode::NOT_FOUND,
+            body: b"",
+        },
+    ];
+    for FileRequest {
+        method,
+        suffix,
+        headers,
+        status,
+        body,
+    } in requests
+    {
         let mut request = context
-            .client
-            .request(method, context.base_url.join(&format!("/files/{suffix}"))?)
+            .request(method, &format!("/files/{suffix}"))
             .header("origin", "https://allowed.test");
         for (key, value) in headers {
-            request = request.header(key, value);
+            request = request.header(*key, *value);
         }
         let response = request.send().await?;
-        assert_eq!(response.status().as_u16(), status, "{suffix}");
+        assert_eq!(response.status(), status, "{suffix}");
         assert_eq!(response.headers()["cache-control"], "no-store");
-        let vary = response.headers()["vary"].to_str()?;
-        for name in ["Authorization", "Cookie", "Golem-Token"] {
-            assert!(
-                vary.split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case(name))
-            );
-        }
+        assert_varies_on_credentials(response.headers(), &format!("/files/{suffix}"));
         assert_eq!(
             response.headers()["access-control-allow-origin"],
             "https://allowed.test"
         );
         assert!(!response.headers().contains_key("etag"));
         assert!(!response.headers().contains_key("last-modified"));
-        assert_eq!(response.bytes().await?, expected, "{suffix}");
+        assert_eq!(response.bytes().await?, body, "{suffix}");
     }
-    assert_eq!(effects(&context, "second").await?, (1, 0));
-    let component = context
-        .user
-        .get_latest_component_revision(&context.component_id)
-        .await?;
-    assert!(
-        !context
-            .user
-            .invoke_and_await_agent(
-                &component,
-                &agent_key!("LiveFiles", "first"),
-                "replace",
-                data_value!("/public/ro.txt", b"forbidden".to_vec()),
-            )
-            .await?
-            .into_typed::<bool>()?
+    assert_eq!(
+        invocation_counts(&context, "second").await?,
+        InvocationCounts {
+            initializations: 1,
+            method_calls: 0
+        }
     );
-    let protected = context
-        .client
-        .get(context.base_url.join("/files/first/ro.txt")?)
-        .send()
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+async fn mounted_live_files_follow_writes_crash_recovery_and_revert(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let context = context(deps).await?;
+    context
+        .user
+        .start_agent(&context.component_id, agent_key!("LiveFiles", "first"))
         .await?;
-    assert_eq!(protected.status(), StatusCode::OK);
-    assert_eq!(protected.bytes().await?, b"foo\n".as_slice());
+    write_files(&context).await?;
+    recover_after_crash(&context).await?;
+    revert_last_write(&context).await?;
+    Ok(())
+}
+
+/// The agent `first` cannot replace its read-only file, and the route serves its two writes.
+async fn write_files(context: &HttpTestContext) -> anyhow::Result<()> {
+    assert!(
+        !replace_file(context, "first", "/public/ro.txt", b"forbidden").await?,
+        "the agent replaced a read-only file"
+    );
+    assert_served(context, "/files/first/ro.txt", StatusCode::OK, b"foo\n").await?;
     for (path, contents) in [
         ("rw.txt", b"changed".as_slice()),
         ("dynamic.txt", b"new file".as_slice()),
     ] {
         assert!(
-            context
-                .user
-                .invoke_and_await_agent(
-                    &component,
-                    &agent_key!("LiveFiles", "first"),
-                    "replace",
-                    data_value!(format!("/public/{path}"), contents.to_vec()),
-                )
-                .await?
-                .into_typed::<bool>()?
+            replace_file(context, "first", &format!("/public/{path}"), contents).await?,
+            "the agent did not write {path}"
         );
-        let response = context
-            .client
-            .get(context.base_url.join(&format!("/files/first/{path}"))?)
-            .send()
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.bytes().await?, contents);
+        assert_served(
+            context,
+            &format!("/files/first/{path}"),
+            StatusCode::OK,
+            contents,
+        )
+        .await?;
     }
-    assert_eq!(effects(&context, "first").await?, (1, 3));
+    assert_eq!(
+        invocation_counts(context, "first").await?,
+        InvocationCounts {
+            initializations: 1,
+            method_calls: 3
+        }
+    );
+    Ok(())
+}
+
+/// After a crash, the route serves the restored file without a new invocation.
+async fn recover_after_crash(context: &HttpTestContext) -> anyhow::Result<()> {
     context
         .user
-        .simulated_crash(&agent(&context, "first").await?)
+        .simulated_crash(&agent(context, "first").await?)
         .await?;
-    let restored = context
-        .client
-        .get(context.base_url.join("/files/first/dynamic.txt")?)
-        .send()
-        .await?;
-    assert_eq!(restored.status(), StatusCode::OK);
-    assert_eq!(restored.bytes().await?, b"new file".as_slice());
-    assert_eq!(effects(&context, "first").await?, (1, 3));
+    assert_served(
+        context,
+        "/files/first/dynamic.txt",
+        StatusCode::OK,
+        b"new file",
+    )
+    .await?;
+    assert_eq!(
+        invocation_counts(context, "first").await?,
+        InvocationCounts {
+            initializations: 1,
+            method_calls: 3
+        }
+    );
+    Ok(())
+}
+
+/// Reverting the last write removes the file it created and keeps the earlier write.
+async fn revert_last_write(context: &HttpTestContext) -> anyhow::Result<()> {
     context
         .user
         .revert(
-            &agent(&context, "first").await?,
-            golem_common::model::agent::RevertWorkerTarget::RevertLastInvocations(
-                golem_common::model::agent::RevertLastInvocations {
-                    number_of_invocations: 1,
-                },
-            ),
+            &agent(context, "first").await?,
+            RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
+                number_of_invocations: 1,
+            }),
         )
         .await?;
-    let reverted = context
-        .client
-        .get(context.base_url.join("/files/first/dynamic.txt")?)
-        .send()
-        .await?;
+    let reverted = context.get("/files/first/dynamic.txt").send().await?;
     assert_eq!(reverted.status(), StatusCode::NOT_FOUND);
-    let retained = context
-        .client
-        .get(context.base_url.join("/files/first/rw.txt")?)
-        .send()
-        .await?;
+    let retained = context.get("/files/first/rw.txt").send().await?;
     assert_eq!(retained.bytes().await?, b"changed".as_slice());
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+async fn mounted_live_file_of_a_failed_constructor_hides_the_error(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let context = context(deps).await?;
     // The constructor of `fail` traps, so creating it may report the failure.
     let _ = context
         .user
         .try_start_agent(&context.component_id, agent_key!("LiveFiles", "fail"))
         .await?;
-    let response = context
-        .client
-        .get(context.base_url.join("/files/fail/created.txt")?)
-        .send()
-        .await?;
+    let response = context.get("/files/fail/created.txt").send().await?;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!response.text().await?.contains("private"));
     Ok(())
@@ -567,22 +638,20 @@ async fn mounted_live_files_of_a_missing_or_deleted_agent_are_not_found_and_crea
         .user
         .start_agent(&context.component_id, agent_key!("LiveFiles", "deleted"))
         .await?;
-    let served = context
-        .client
-        .get(context.base_url.join("/files/deleted/created.txt")?)
-        .send()
-        .await?;
-    assert_eq!(served.status(), StatusCode::OK);
-    assert_eq!(served.bytes().await?, b"deleted".as_slice());
+    assert_served(
+        &context,
+        "/files/deleted/created.txt",
+        StatusCode::OK,
+        b"deleted",
+    )
+    .await?;
     context.user.delete_worker(&deleted).await?;
 
     for name in ["missing", "deleted"] {
         assert!(
-            context
-                .user
-                .get_worker_metadata_opt(&agent(&context, name).await?)
-                .await?
-                .is_none(),
+            !context
+                .agent_exists(&agent(&context, name).await?.agent_id)
+                .await?,
             "{name}"
         );
         // An exact mapping, a mapping with a fallback, and a file the constructor would create.
@@ -594,11 +663,7 @@ async fn mounted_live_files_of_a_missing_or_deleted_agent_are_not_found_and_crea
             (Method::GET, "ro.txt"),
         ] {
             let response = context
-                .client
-                .request(
-                    method.clone(),
-                    context.base_url.join(&format!("/files/{name}/{suffix}"))?,
-                )
+                .request(method.clone(), &format!("/files/{name}/{suffix}"))
                 .send()
                 .await?;
             assert_eq!(
@@ -608,11 +673,9 @@ async fn mounted_live_files_of_a_missing_or_deleted_agent_are_not_found_and_crea
             );
         }
         assert!(
-            context
-                .user
-                .get_worker_metadata_opt(&agent(&context, name).await?)
-                .await?
-                .is_none(),
+            !context
+                .agent_exists(&agent(&context, name).await?.agent_id)
+                .await?,
             "{name}: a live file read created the agent"
         );
     }
@@ -621,7 +684,7 @@ async fn mounted_live_files_of_a_missing_or_deleted_agent_are_not_found_and_crea
 
 #[test]
 #[timeout("180s")]
-async fn mounted_live_stream_completion_and_disconnect_release_mutation(
+async fn mounted_live_stream_does_not_block_mutation(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let context = context(deps).await?;
@@ -646,7 +709,7 @@ async fn mounted_live_stream_completion_and_disconnect_release_mutation(
         let client = reqwest::Client::builder()
             .no_proxy()
             .resolve(domain, address)
-            .timeout(Duration::from_secs(60))
+            .timeout(CLIENT_TIMEOUT)
             .http2_prior_knowledge()
             .http2_initial_stream_window_size(64 * 1024)
             .build()?;
@@ -655,54 +718,44 @@ async fn mounted_live_stream_completion_and_disconnect_release_mutation(
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()["content-length"],
-            (32 * 1024 * 1024).to_string()
+            LARGE_FILE_SIZE.to_string()
         );
         let first = response.chunk().await?.unwrap();
         assert_eq!(first.as_ref(), &expected[..first.len()]);
         let parsed = agent_key!("LiveFiles", name.as_str());
-        let mut mutation = Box::pin(context.user.invoke_and_await_agent(
-            &component,
-            &parsed,
-            "replace",
-            data_value!("/public/large.bin", b"after".to_vec()),
-        ));
-        tokio::select! {
-            result = &mut mutation => panic!("mutation passed an active file read: {result:?}"),
-            admitted = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let oplog = context.user.get_oplog(&agent(&context, &name).await?, OplogIndex::INITIAL).await?;
-                    if oplog.iter().any(|entry| matches!(&entry.entry,
-                        PublicOplogEntry::PendingAgentInvocation(pending)
-                            if matches!(pending.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))) {
-                        break anyhow::Ok(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }) => admitted??,
-        }
-        let early_mutation = tokio::time::timeout(Duration::from_millis(200), &mut mutation).await;
+        // A file read runs beside the agent's invocations, so a mutation does not wait for a
+        // response that is still being read.
         assert!(
-            early_mutation.is_err(),
-            "mutation completed while the response was held (disconnect={disconnect}): {early_mutation:?}"
+            tokio::time::timeout(
+                MUTATION_DEADLINE,
+                context.user.invoke_and_await_agent(
+                    &component,
+                    &parsed,
+                    "replace",
+                    data_value!("/public/large.bin", b"after".to_vec()),
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!(
+                "the mutation waited for the held response (disconnect={disconnect})"
+            ))??
+            .into_typed::<bool>()?
         );
+        // The held response reads the file as it is, so its rest is not checked.
         if disconnect {
             drop(response);
         } else {
-            let mut offset = first.len();
-            while let Some(chunk) = response.chunk().await? {
-                assert_eq!(chunk.as_ref(), &expected[offset..offset + chunk.len()]);
-                offset += chunk.len();
-            }
-            assert_eq!(offset, 32 * 1024 * 1024);
+            while let Ok(Some(_)) = response.chunk().await {}
         }
-        assert!(
-            tokio::time::timeout(Duration::from_secs(20), mutation)
-                .await??
-                .into_typed::<bool>()?
-        );
         let response = client.get(url).send().await?;
         assert_eq!(response.bytes().await?, b"after".as_slice());
-        assert_eq!(effects(&context, &name).await?, (1, 1));
+        assert_eq!(
+            invocation_counts(&context, &name).await?,
+            InvocationCounts {
+                initializations: 1,
+                method_calls: 1
+            }
+        );
     }
     Ok(())
 }

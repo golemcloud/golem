@@ -20,18 +20,16 @@ const roundtrip = (s: Schema.Top, v: unknown) =>
   })
 
 describe("Schema.Union → WIT variant", () => {
-  it.effect("auto-names cases case0..caseN", () =>
+  it.effect("rejects unnamed payload sums", () =>
     Effect.gen(function* () {
       const U = Schema.Union([Schema.String, Schema.Number])
-      const wc = yield* compile(U)
-      const root = wc.graph.root.body as any
-      expect(root.tag).toBe("variant")
-      expect(root.cases.map((c: any) => c.name)).toEqual(["case0", "case1"])
-      expect(root.cases.every((c: any) => c.payload !== undefined)).toBe(true)
+      const result = yield* tryCompile(U)
+      expect(Result.isFailure(result)).toBe(true)
+      expect(Result.isFailure(result) ? result.failure.reason : "").toMatch(/explicit case names/)
     }),
   )
 
-  it.effect("withVariantCaseName overrides auto-names", () =>
+  it.effect("withVariantCaseName supplies stable case names", () =>
     Effect.gen(function* () {
       const U = Schema.Union([
         Schema.String.pipe(withVariantCaseName("text")),
@@ -44,9 +42,12 @@ describe("Schema.Union → WIT variant", () => {
     }),
   )
 
-  it.effect("dispatches encode in declaration order, then round-trips", () =>
+  it.effect("selects a uniquely matching named payload, then round-trips", () =>
     Effect.gen(function* () {
-      const U = Schema.Union([Schema.String, Int32])
+      const U = Schema.Union([
+        Schema.String.pipe(withVariantCaseName("text")),
+        Int32.pipe(withVariantCaseName("count")),
+      ])
       const a = yield* roundtrip(U, "hi")
       expect(a.back).toBe("hi")
       expect((a.sv as any).caseIndex).toBe(0)
@@ -165,7 +166,11 @@ describe("Schema.Union → WIT variant", () => {
 
   it.effect("Null | Undefined | T does NOT collapse to option, falls to variant", () =>
     Effect.gen(function* () {
-      const U = Schema.NullishOr(Schema.String)
+      const U = Schema.Union([
+        Schema.Null.pipe(withVariantCaseName("null")),
+        Schema.Undefined.pipe(withVariantCaseName("absent")),
+        Schema.String.pipe(withVariantCaseName("text")),
+      ])
       const wc = yield* compile(U)
       expect(wc.graph.root.body.tag).toBe("variant")
       // round-trips for both empties and the real value
@@ -211,8 +216,10 @@ describe("Schema.Union → WIT variant", () => {
   it.effect("mixed union: string | object-with-tag round-trips", () =>
     Effect.gen(function* () {
       const U = Schema.Union([
-        Schema.String,
-        Schema.Struct({ _tag: Schema.Literal("named"), name: Schema.String }),
+        Schema.String.pipe(withVariantCaseName("text")),
+        Schema.Struct({ _tag: Schema.Literal("named"), name: Schema.String }).pipe(
+          withVariantCaseName("named"),
+        ),
       ])
       const a = yield* roundtrip(U, "raw")
       expect(a.back).toBe("raw")

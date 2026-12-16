@@ -78,12 +78,12 @@ pub enum ComponentError {
     ComponentByNameNotFound(ComponentName),
     #[error("Plugin not found in the environment for grant id: {0}")]
     EnvironmentPluginNotFound(EnvironmentPluginGrantId),
-    #[error("Referenced plugin installation with grant id {0} not found")]
-    PluginInstallationNotFound(EnvironmentPluginGrantId),
+    #[error("Referenced plugin installation with name {0} not found")]
+    PluginInstallationNotFound(String),
     #[error("Multiple plugins with same priority {0}")]
     ConflictingPluginPriority(PluginPriority),
-    #[error("Multiple plugins with same environment plugin grant id {0}")]
-    ConflictingEnvironmentPluginGrantId(EnvironmentPluginGrantId),
+    #[error("Multiple plugins with same installation name {0}")]
+    ConflictingPluginInstallationName(String),
     #[error("agent type for name {0} not found in environment")]
     AgentTypeForNameNotFound(String),
     #[error("Multiple agent types with the same name: {0}")]
@@ -232,7 +232,7 @@ impl SafeDisplay for ComponentError {
             Self::PluginInstallationNotFound(_) => self.to_string(),
             Self::ParentEnvironmentNotFound(_) => self.to_string(),
             Self::DeploymentRevisionNotFound(_) => self.to_string(),
-            Self::ConflictingEnvironmentPluginGrantId(_) => self.to_string(),
+            Self::ConflictingPluginInstallationName(_) => self.to_string(),
             Self::ConflictingPluginPriority(_) => self.to_string(),
             Self::ComponentNotFound(_) => self.to_string(),
             Self::ComponentByNameNotFound(_) => self.to_string(),

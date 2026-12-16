@@ -26,6 +26,7 @@ pub(super) async fn claim_for_store(
     claim: StartClaim,
     store_continued_live: bool,
     required: bool,
+    deferred_observation: bool,
     on_claim: impl Fn(OplogIndex, &OplogEntry) + Clone + Send + Sync + 'static,
     admission: Option<(
         crate::durable_host::tool::operation::OwnerToolOperation,
@@ -33,11 +34,12 @@ pub(super) async fn claim_for_store(
     )>,
 ) -> Result<ReplayStartClaimOutcome, WorkerExecutorError> {
     let outcome = replay_state
-        .claim_start_for_store_with_admission(
+        .claim_start_for_store_with_observation(
             claim.clone(),
             store_continued_live && !required,
             on_claim,
             admission,
+            deferred_observation,
         )
         .await?;
     if !required {
@@ -242,6 +244,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                 .map(|operation| (operation, Pair::FQFN.to_string()));
             let owned_claim = claim.clone();
             let store_continued_live = self.store_continued_live();
+            let deferred_observation = self.claim_options.deferred_observation;
             let recorded_start_required = self.claim_options.require_recorded_start
                 || (!self.store_replay_state.is_incomplete_entity()
                     && self.replay_to_live_role() != ReplayToLiveRole::PrimaryAgent);
@@ -252,6 +255,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     owned_claim,
                     store_continued_live,
                     recorded_start_required,
+                    deferred_observation,
                     move |index, entry| {
                         if let Some((observer, _activity)) = &observer {
                             observer.clone().started(index, entry, true);
@@ -321,8 +325,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
             let finished = pending
                 .finish_at(Some(admission_refusal_before_start(&claim, Pair::FQFN)?))
                 .await?;
-            if finished == FinishReplayToLive::Live
-                && self.replay_to_live_role() == ReplayToLiveRole::PrimaryAgent
+            if matches!(
+                finished,
+                FinishReplayToLive::Live | FinishReplayToLive::Ended
+            ) && self.replay_to_live_role() == ReplayToLiveRole::PrimaryAgent
             {
                 process_pending_replay_events_initiation(access).await?;
             }
@@ -438,8 +444,10 @@ pub(in crate::durable_host::concurrent) async fn publish_incomplete_replay_tail_
         BeginReplayToLive::Pending(pending) => pending,
     };
     let outcome = pending.finish_at(boundary).await?;
-    if outcome == FinishReplayToLive::Live
-        && store_replay_state.role() == ReplayToLiveRole::PrimaryAgent
+    if matches!(
+        outcome,
+        FinishReplayToLive::Live | FinishReplayToLive::Ended
+    ) && store_replay_state.role() == ReplayToLiveRole::PrimaryAgent
     {
         access.process_replay_events().await?;
     }
@@ -473,7 +481,11 @@ where
     Ctx: WorkerCtx,
 {
     let outcome = pending.finish_at(boundary).await?;
-    if outcome == FinishReplayToLive::Live && primary_runtime {
+    if matches!(
+        outcome,
+        FinishReplayToLive::Live | FinishReplayToLive::Ended
+    ) && primary_runtime
+    {
         process_pending_replay_events_access(store, get_ctx).await?;
     }
     Ok(outcome)
@@ -553,7 +565,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// The claim of [`Self::claim_replay_access_with_options`] once the call's identity is
     /// captured.
     pub(super) async fn claim_replay_identified<T, D, Ctx>(
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         identity: AccessCallIdentity,
         function_type: DurableFunctionType,
@@ -736,29 +748,41 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         execution_scope: &BegunCallExecutionScope,
         retry: &InFunctionRetryController,
     ) -> Result<StartClaim, WorkerExecutorError> {
-        let claim = match (
-            execution_scope.parent_start_index,
-            claim_options.tool_rejection_function_name.as_ref(),
-        ) {
-            (Some(parent_start_index), Some(rejected_function_name)) => {
-                StartClaim::tool_invocation(
-                    &Pair::HOST_FUNCTION_NAME,
-                    rejected_function_name,
-                    retry.function_type(),
-                    parent_start_index,
-                )
-            }
-            (None, Some(_)) => {
-                return Err(WorkerExecutorError::runtime(
-                    "tool invocation replay claim requires an owner Start index",
-                ));
-            }
-            (Some(parent_start_index), None) => StartClaim::owned(
-                &Pair::HOST_FUNCTION_NAME,
+        let function_name = claim_options.function_name::<Pair>();
+        let claim = if claim_options.custom_function_name.is_some() {
+            StartClaim::custom_invocation(
+                &function_name,
                 retry.function_type(),
-                parent_start_index,
-            ),
-            (None, None) => StartClaim::unowned(&Pair::HOST_FUNCTION_NAME, retry.function_type()),
+                execution_scope.parent_start_index,
+                execution_scope.invocation_id.ok_or_else(|| {
+                    WorkerExecutorError::runtime(
+                        "custom durable invocation has no invocation identity",
+                    )
+                })?,
+            )
+        } else {
+            match (
+                execution_scope.parent_start_index,
+                claim_options.tool_rejection_function_name.as_ref(),
+            ) {
+                (Some(parent_start_index), Some(rejected_function_name)) => {
+                    StartClaim::tool_invocation(
+                        &function_name,
+                        rejected_function_name,
+                        retry.function_type(),
+                        parent_start_index,
+                    )
+                }
+                (None, Some(_)) => {
+                    return Err(WorkerExecutorError::runtime(
+                        "tool invocation replay claim requires an owner Start index",
+                    ));
+                }
+                (Some(parent_start_index), None) => {
+                    StartClaim::owned(&function_name, retry.function_type(), parent_start_index)
+                }
+                (None, None) => StartClaim::unowned(&function_name, retry.function_type()),
+            }
         };
         Ok(claim
             .with_observational_owner(execution_scope.observational_owner)
@@ -788,7 +812,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Publishing the child's replay tail does not change the parent's session-local state.
     pub(in crate::durable_host::concurrent) async fn resume_incomplete_scope_access<T, D, Ctx>(
         &mut self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     ) -> Result<(), WorkerExecutorError>
     where

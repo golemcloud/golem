@@ -17,17 +17,26 @@
 //! connections, so a refusal is checked at the peer as well as in the guest's error.
 
 use super::*;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::{AgentError, OplogIndex};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
+use golem_worker_executor_test_utils::{Teardown, TestExecutorOverrides, assert_worker_error};
+use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
 use test_r::{test, timeout};
+use tokio_util::task::AbortOnDropHandle;
 
 const API: [&str; 2] = ["p2", "p3"];
 
 /// A TCP peer that counts the connections it accepts.
 pub(super) struct CountingPeer {
-    pub(super) address: std::net::SocketAddr,
+    pub(super) address: SocketAddr,
     accepted: Arc<AtomicUsize>,
-    _task: tokio_util::task::AbortOnDropHandle<()>,
+    _task: AbortOnDropHandle<()>,
 }
 
 impl CountingPeer {
@@ -45,12 +54,84 @@ impl CountingPeer {
         Ok(Self {
             address,
             accepted,
-            _task: tokio_util::task::AbortOnDropHandle::new(task),
+            _task: AbortOnDropHandle::new(task),
         })
     }
 
     pub(super) fn accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+/// A started `Networking` agent of a component, with the calls the socket and DNS tests make on
+/// it.
+pub(super) struct NetworkingAgent<'a> {
+    pub(super) executor: &'a TestWorkerExecutor,
+    pub(super) component: &'a ComponentDto,
+    pub(super) agent: &'a ParsedAgentKey,
+}
+
+impl NetworkingAgent<'_> {
+    /// Runs the socket `operation` against `address` on `api`.
+    pub(super) async fn socket_operation(
+        &self,
+        api: &str,
+        operation: &str,
+        address: &str,
+    ) -> anyhow::Result<Result<String, String>> {
+        self.executor
+            .invoke_and_await_typed(
+                self.component,
+                self.agent,
+                &format!("socket_policy_{api}"),
+                data_value!(operation, address),
+            )
+            .await
+    }
+
+    /// Looks `name` up on `api` and returns whether the lookup found addresses.
+    pub(super) async fn resolve(
+        &self,
+        api: &str,
+        name: &str,
+    ) -> anyhow::Result<Result<bool, String>> {
+        Ok(if api == "p2" {
+            self.executor
+                .invoke_and_await_typed::<Result<String, String>>(
+                    self.component,
+                    self.agent,
+                    "probe_p2",
+                    data_value!("resolve-addresses", name, 0u16, Vec::<u8>::new()),
+                )
+                .await?
+                .map(|_| true)
+        } else {
+            self.executor
+                .invoke_and_await_typed::<Result<Vec<String>, String>>(
+                    self.component,
+                    self.agent,
+                    "resolve_p3",
+                    data_value!(name),
+                )
+                .await?
+                .map(|addresses| !addresses.is_empty())
+        })
+    }
+
+    /// Resolves the `record_type` records of `name` with `golem:network/dns`.
+    pub(super) async fn dns_resolve(
+        &self,
+        name: &str,
+        record_type: &str,
+    ) -> anyhow::Result<Result<Vec<String>, String>> {
+        self.executor
+            .invoke_and_await_typed(
+                self.component,
+                self.agent,
+                "dns_resolve",
+                data_value!(name, record_type),
+            )
+            .await
     }
 }
 
@@ -79,50 +160,27 @@ pub(super) async fn networking_component(
         .component_dep(&context.default_environment_id, host_api_tests)
         .unique()
         .without_default_host_permissions("Networking")
-        .update_agent_provision_config("Networking", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .extend(grants);
-        })
+        .grant("Networking", grants)
         .store()
         .await
 }
 
-pub(super) async fn socket_operation(
-    executor: &TestWorkerExecutor,
-    component: &ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentKey,
-    api: &str,
-    operation: &str,
-    address: &str,
-) -> anyhow::Result<Result<String, String>> {
-    executor
-        .invoke_and_await_agent(
-            component,
-            agent,
-            &format!("socket_policy_{api}"),
-            data_value!(operation, address),
-        )
-        .await?
-        .into_typed::<Result<String, String>>()
+fn is_access_denied(error: &str) -> bool {
+    normalized_error_contains(error, "accessdenied")
 }
 
+#[track_caller]
 pub(super) fn assert_denied(result: &Result<String, String>, what: &str) {
-    assert!(
-        result
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "accessdenied")),
-        "{what} must fail with access-denied, got {result:?}"
+    assert_guest_error(
+        result,
+        is_access_denied,
+        &format!("{what} must fail with access-denied"),
     );
 }
 
 fn assert_not_denied(result: &Result<String, String>, what: &str) {
     assert!(
-        !result
-            .as_ref()
-            .is_err_and(|error| normalized_error_contains(error, "accessdenied")),
+        !result.as_ref().is_err_and(|error| is_access_denied(error)),
         "{what} must not fail with access-denied, got {result:?}"
     );
 }
@@ -136,31 +194,34 @@ async fn agent_sockets_never_listen_and_bind_only_port_zero_or_loopback(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = networking_component(&executor, &context, host_api_tests, &[]).await?;
     let agent = agent_key!("Networking", "socket-policy-binds");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
 
     for api in API {
         let loopback = format!("127.0.0.1:{}", free_loopback_port()?);
-        let listen =
-            socket_operation(&executor, &component, &agent, api, "tcp-listen", &loopback).await?;
+        let listen = networking
+            .socket_operation(api, "tcp-listen", &loopback)
+            .await?;
         assert_denied(&listen, &format!("{api} TCP listen"));
         for operation in ["tcp-bind", "udp-bind"] {
             for address in ["0.0.0.0:8080", "[::]:8080"] {
-                let bound =
-                    socket_operation(&executor, &component, &agent, api, operation, address)
-                        .await?;
+                let bound = networking.socket_operation(api, operation, address).await?;
                 assert_denied(&bound, &format!("{api} {operation} {address}"));
             }
             let loopback = format!("127.0.0.1:{}", free_loopback_port()?);
             for address in ["0.0.0.0:0", loopback.as_str()] {
-                let bound =
-                    socket_operation(&executor, &component, &agent, api, operation, address)
-                        .await?;
+                let bound = networking.socket_operation(api, operation, address).await?;
                 assert_eq!(
                     bound,
                     Ok("bound".to_string()),
@@ -169,15 +230,9 @@ async fn agent_sockets_never_listen_and_bind_only_port_zero_or_loopback(
             }
         }
     }
-    let unbound = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-listen-unbound",
-        "0.0.0.0:0",
-    )
-    .await?;
+    let unbound = networking
+        .socket_operation("p3", "tcp-listen-unbound", "0.0.0.0:0")
+        .await?;
     assert_denied(&unbound, "P3 TCP listen with an implicit bind");
 
     executor.check_oplog_is_queryable(&worker).await?;
@@ -193,15 +248,21 @@ async fn wildcard_network_grants_do_not_reach_internal_socket_destinations(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let component =
         networking_component(&executor, &context, host_api_tests, &["*".to_string()]).await?;
     let agent = agent_key!("Networking", "socket-policy-wildcard");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
 
     let peer_address = peer.address.to_string();
     let destinations = [
@@ -213,9 +274,9 @@ async fn wildcard_network_grants_do_not_reach_internal_socket_destinations(
     for api in API {
         for operation in ["tcp-connect", "udp-send"] {
             for destination in destinations {
-                let result =
-                    socket_operation(&executor, &component, &agent, api, operation, destination)
-                        .await?;
+                let result = networking
+                    .socket_operation(api, operation, destination)
+                    .await?;
                 assert_denied(
                     &result,
                     &format!("{api} {operation} {destination} under a wildcard grant"),
@@ -228,15 +289,9 @@ async fn wildcard_network_grants_do_not_reach_internal_socket_destinations(
     // Replay returns the recorded denials: the agent recovers and runs again, and the peer
     // still has seen no connection.
     executor.simulated_crash(&worker).await?;
-    let after_crash = socket_operation(
-        &executor,
-        &component,
-        &agent,
-        "p3",
-        "tcp-connect",
-        &peer_address,
-    )
-    .await?;
+    let after_crash = networking
+        .socket_operation("p3", "tcp-connect", &peer_address)
+        .await?;
     assert_denied(&after_crash, "P3 connect after the crash");
     assert_eq!(peer.accepted(), 0);
     executor.check_oplog_is_queryable(&worker).await?;
@@ -252,9 +307,11 @@ async fn named_network_grants_reach_internal_socket_destinations_except_refused_
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let ipv6_peer = CountingPeer::start("[::1]:0").await?;
     let grpc_port = executor.grpc_port();
@@ -271,22 +328,20 @@ async fn named_network_grants_reach_internal_socket_destinations_except_refused_
     ];
     let component = networking_component(&executor, &context, host_api_tests, &grants).await?;
     let agent = agent_key!("Networking", "socket-policy-named");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
 
     let peer_address = peer.address.to_string();
     let ipv6_peer_address = ipv6_peer.address.to_string();
     for api in API {
         for destination in [&peer_address, &ipv6_peer_address] {
-            let connected = socket_operation(
-                &executor,
-                &component,
-                &agent,
-                api,
-                "tcp-connect",
-                destination,
-            )
-            .await?;
+            let connected = networking
+                .socket_operation(api, "tcp-connect", destination)
+                .await?;
             assert_eq!(
                 connected,
                 Ok("connected".to_string()),
@@ -298,15 +353,9 @@ async fn named_network_grants_reach_internal_socket_destinations_except_refused_
             format!("[::1]:{}", peer.address.port()),
             format!("127.0.0.1:{}", ipv6_peer.address.port()),
         ] {
-            let denied = socket_operation(
-                &executor,
-                &component,
-                &agent,
-                api,
-                "tcp-connect",
-                &destination,
-            )
-            .await?;
+            let denied = networking
+                .socket_operation(api, "tcp-connect", &destination)
+                .await?;
             assert_denied(
                 &denied,
                 &format!("{api} connect to the ungranted {destination}"),
@@ -320,9 +369,9 @@ async fn named_network_grants_reach_internal_socket_destinations_except_refused_
                 format!("127.0.0.1:{grpc_port}"),
                 format!("[::1]:{grpc_port}"),
             ] {
-                let refused =
-                    socket_operation(&executor, &component, &agent, api, operation, &destination)
-                        .await?;
+                let refused = networking
+                    .socket_operation(api, operation, &destination)
+                    .await?;
                 assert_denied(
                     &refused,
                     &format!("{api} {operation} {destination} against a grant that names it"),
@@ -331,15 +380,9 @@ async fn named_network_grants_reach_internal_socket_destinations_except_refused_
         }
         // UDP sends without a peer, so the named private address shows the grant check passing
         // without depending on a route to it.
-        let private = socket_operation(
-            &executor,
-            &component,
-            &agent,
-            api,
-            "udp-send",
-            "10.0.0.1:443",
-        )
-        .await?;
+        let private = networking
+            .socket_operation(api, "udp-send", "10.0.0.1:443")
+            .await?;
         assert_not_denied(
             &private,
             &format!("{api} UDP send to the granted 10.0.0.1:443"),
@@ -358,43 +401,18 @@ async fn named_network_grants_reach_internal_socket_destinations_except_refused_
         )
         .await;
     let error = read_only.expect_err("a socket connect from a read-only method must be refused");
-    let rendered = format!("{error:?}");
-    assert!(
-        rendered.contains("ReadOnlyViolation"),
-        "expected a read-only violation, got {rendered}"
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::ReadOnlyViolation { .. },
+            ..
+        },
+        "expected a read-only violation"
     );
     assert_eq!(peer.accepted(), 2);
 
     executor.check_oplog_is_queryable(&worker).await?;
     Ok(())
-}
-
-/// Looks `name` up on `api` and returns whether the lookup found addresses.
-async fn resolve(
-    executor: &TestWorkerExecutor,
-    component: &ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentKey,
-    api: &str,
-    name: &str,
-) -> anyhow::Result<Result<bool, String>> {
-    Ok(if api == "p2" {
-        executor
-            .invoke_and_await_agent(
-                component,
-                agent,
-                "probe_p2",
-                data_value!("resolve-addresses", name, 0u16, Vec::<u8>::new()),
-            )
-            .await?
-            .into_typed::<Result<String, String>>()?
-            .map(|_| true)
-    } else {
-        executor
-            .invoke_and_await_agent(component, agent, "resolve_p3", data_value!(name))
-            .await?
-            .into_typed::<Result<Vec<String>, String>>()?
-            .map(|addresses| !addresses.is_empty())
-    })
 }
 
 #[test]
@@ -406,9 +424,11 @@ async fn exact_hostname_grants_reach_the_addresses_of_recorded_lookups(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let peer_address = peer.address.to_string();
     let mut connected = 0;
@@ -422,38 +442,30 @@ async fn exact_hostname_grants_reach_the_addresses_of_recorded_lookups(
         )
         .await?;
         let agent = agent_key!("Networking", format!("socket-policy-links-{lookup_api}"));
-        configure_scope_card_root(&authority, &component, &agent)?;
-        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+        let networking = NetworkingAgent {
+            executor: &executor,
+            component: &component,
+            agent: &agent,
+        };
 
         // An address that no lookup returned has no hostname, so the hostname grant does not
         // reach it.
         for api in API {
-            let denied = socket_operation(
-                &executor,
-                &component,
-                &agent,
-                api,
-                "tcp-connect",
-                &peer_address,
-            )
-            .await?;
+            let denied = networking
+                .socket_operation(api, "tcp-connect", &peer_address)
+                .await?;
             assert_denied(
                 &denied,
                 &format!("{api} connect before the {lookup_api} lookup"),
             );
         }
-        let resolved = resolve(&executor, &component, &agent, lookup_api, "localhost").await?;
+        let resolved = networking.resolve(lookup_api, "localhost").await?;
         assert_eq!(resolved, Ok(true), "the {lookup_api} lookup of localhost");
         for api in API {
-            let result = socket_operation(
-                &executor,
-                &component,
-                &agent,
-                api,
-                "tcp-connect",
-                &peer_address,
-            )
-            .await?;
+            let result = networking
+                .socket_operation(api, "tcp-connect", &peer_address)
+                .await?;
             assert_eq!(
                 result,
                 Ok("connected".to_string()),
@@ -464,15 +476,9 @@ async fn exact_hostname_grants_reach_the_addresses_of_recorded_lookups(
 
         // Replay returns the lookup again, so the link survives the crash.
         executor.simulated_crash(&worker).await?;
-        let after_crash = socket_operation(
-            &executor,
-            &component,
-            &agent,
-            "p3",
-            "tcp-connect",
-            &peer_address,
-        )
-        .await?;
+        let after_crash = networking
+            .socket_operation("p3", "tcp-connect", &peer_address)
+            .await?;
         assert_eq!(
             after_crash,
             Ok("connected".to_string()),
@@ -494,9 +500,11 @@ async fn a_hostname_grant_with_a_port_allows_the_lookup_and_only_that_port(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let granted = CountingPeer::start("127.0.0.1:0").await?;
     let other = CountingPeer::start("127.0.0.1:0").await?;
     let component = networking_component(
@@ -507,39 +515,31 @@ async fn a_hostname_grant_with_a_port_allows_the_lookup_and_only_that_port(
     )
     .await?;
     let agent = agent_key!("Networking", "socket-policy-port-grant-lookup");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    executor.start_agent(&component.id, agent.clone()).await?;
+    start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
 
     for lookup_api in API {
-        let resolved = resolve(&executor, &component, &agent, lookup_api, "localhost").await?;
+        let resolved = networking.resolve(lookup_api, "localhost").await?;
         assert_eq!(resolved, Ok(true), "the {lookup_api} lookup of localhost");
     }
     let mut connected = 0;
     for api in API {
-        let result = socket_operation(
-            &executor,
-            &component,
-            &agent,
-            api,
-            "tcp-connect",
-            &granted.address.to_string(),
-        )
-        .await?;
+        let result = networking
+            .socket_operation(api, "tcp-connect", &granted.address.to_string())
+            .await?;
         assert_eq!(
             result,
             Ok("connected".to_string()),
             "{api} connect to the granted port"
         );
         connected += 1;
-        let denied = socket_operation(
-            &executor,
-            &component,
-            &agent,
-            api,
-            "tcp-connect",
-            &other.address.to_string(),
-        )
-        .await?;
+        let denied = networking
+            .socket_operation(api, "tcp-connect", &other.address.to_string())
+            .await?;
         assert_denied(&denied, &format!("{api} connect to another port"));
     }
     assert_eq!(granted.accepted(), connected);
@@ -556,26 +556,32 @@ async fn wildcard_grants_do_not_reach_internal_addresses_through_links(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let component =
         networking_component(&executor, &context, host_api_tests, &["*".to_string()]).await?;
     let agent = agent_key!("Networking", "socket-policy-wildcard-links");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
+    let networking = NetworkingAgent {
+        executor: &executor,
+        component: &component,
+        agent: &agent,
+    };
 
     let peer_address = peer.address.to_string();
     for lookup_api in API {
-        let resolved = resolve(&executor, &component, &agent, lookup_api, "localhost").await?;
+        let resolved = networking.resolve(lookup_api, "localhost").await?;
         assert_eq!(resolved, Ok(true), "the {lookup_api} lookup of localhost");
     }
     for api in API {
         for operation in ["tcp-connect", "udp-send"] {
-            let result =
-                socket_operation(&executor, &component, &agent, api, operation, &peer_address)
-                    .await?;
+            let result = networking
+                .socket_operation(api, operation, &peer_address)
+                .await?;
             assert_denied(
                 &result,
                 &format!("{api} {operation} to a linked loopback address under a wildcard grant"),
@@ -596,78 +602,81 @@ async fn hostname_links_are_rebuilt_after_snapshot_recovery(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let authority = Arc::new(ScopeCardAuthority::default());
-    let card_authority = authority.clone();
-    let overrides = TestExecutorOverrides {
-        create_card_service: Some(Arc::new(move || {
-            Arc::new(ScopeCardService {
-                authority: card_authority.clone(),
-            })
-        })),
-        configure: Some(Arc::new(|config| {
-            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
-        })),
-        ..TestExecutorOverrides::default()
-    }
-    .with_agent_sockets();
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start_with(deps, TestContext::new(last_unique_id), |overrides| {
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+            })),
+            ..overrides
+        }
+        .with_agent_sockets()
+    })
+    .await?;
     let peer = CountingPeer::start("127.0.0.1:0").await?;
     let port = peer.address.port();
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .unique()
         .without_default_host_permissions("SocketSession")
-        .update_agent_provision_config("SocketSession", |config| {
-            config
-                .initial_permissions
-                .lower_bound
-                .positive
-                .push(network_permission("localhost"));
-        })
+        .grant("SocketSession", [network_permission("localhost")])
         .store()
         .await?;
     let agent = agent_key!("SocketSession", "socket-policy-snapshot-links");
-    configure_scope_card_root(&authority, &component, &agent)?;
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let (_, worker) = start_card_agent(&executor, &authority, &component, &agent).await?;
 
     let resolved = executor
-        .invoke_and_await_agent(&component, &agent, "p3_resolve", data_value!("localhost"))
-        .await?
-        .into_typed::<Result<u32, String>>()?;
+        .invoke_and_await_typed::<Result<u32, String>>(
+            &component,
+            &agent,
+            "p3_resolve",
+            data_value!("localhost"),
+        )
+        .await?;
     assert!(
         resolved.as_ref().is_ok_and(|count| *count > 0),
         "the lookup of localhost, got {resolved:?}"
     );
     let connected = executor
-        .invoke_and_await_agent(&component, &agent, "p3_tcp_connect", data_value!("a", port))
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .invoke_and_await_typed::<Result<(), String>>(
+            &component,
+            &agent,
+            "p3_tcp_connect",
+            data_value!("a", port),
+        )
+        .await?;
     assert_eq!(connected, Ok(()), "connect through the link");
 
     // The open receive stream blocks snapshots, so the snapshot follows the close.
     let before_close = executor
         .get_oplog(&worker, OplogIndex::INITIAL)
         .await?
-        .last()
-        .map(|entry| entry.oplog_index)
+        .last_index_of(|_| true)
         .expect("the agent has an oplog");
     executor
         .invoke_and_await_agent(&component, &agent, "close", data_value!("a"))
         .await?;
-    crate::hot_update::wait_for_snapshot_after(&executor, &worker, before_close).await?;
+    executor
+        .wait_for_snapshot_after(&worker, before_close, SETTLE_TIMEOUT)
+        .await?;
 
     // The recovery loads the snapshot, so it does not replay the lookup: only the links that
     // the status record folded from the oplog give the connect its link.
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker).await?;
     let reconnected = executor
-        .invoke_and_await_agent(&component, &agent, "p3_tcp_connect", data_value!("b", port))
-        .await?
-        .into_typed::<Result<(), String>>()?;
+        .invoke_and_await_typed::<Result<(), String>>(
+            &component,
+            &agent,
+            "p3_tcp_connect",
+            data_value!("b", port),
+        )
+        .await?;
     assert_eq!(reconnected, Ok(()), "connect after the snapshot recovery");
-    crate::durability::assert_snapshot_recovery_loaded(&mut events).await;
+    assert_snapshot_recovery_loaded(&mut events).await;
     assert_eq!(peer.accepted(), 2);
     Ok(())
 }

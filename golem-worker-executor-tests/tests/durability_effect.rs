@@ -19,24 +19,27 @@ use crate::Tracing;
 use axum::Router;
 use axum::extract::Query;
 use axum::routing::any;
+use golem_common::model::OwnedAgentId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
-    DurableInvocationId, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
-    PublicOplogEntryWithIndex,
+    DurableInvocationId, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestWorkerExecutor,
+    WorkerExecutorTestDependencies,
 };
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::watch;
-use tracing::Instrument;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -49,34 +52,39 @@ inherit_test_dep!(Tracing);
 const GENERATOR: &str = "golem-it::test-generator";
 const PARENT: &str = "golem-it::test-generator-parent";
 const FAILING: &str = "golem-it::test-failing";
+const CUSTOM_PREFIX: &str = "golem-it::";
 const HTTP_SEND: &str = "http::client::send";
 const TIMER_SLEEP: &str = "clocks::monotonic-clock::wait-for";
 
+/// A payload that [`GateServer`] answers only after the event `until` was published.
+struct Hold {
+    payload: &'static str,
+    until: &'static str,
+}
+
 /// Answers `/callback?payload=<p>` with `<n>-<p>`, where `n` counts answered requests. A held
-/// payload is answered only after its key is published: `arrived:<p>` and `responded:<p>` are
-/// published by the server, any other key by the test through `release`.
+/// payload is answered only after its event is published: `arrived:<p>` and `responded:<p>` are
+/// published by the server, any other event by the test through `release`.
 struct GateServer {
     port: u16,
     history: Arc<Mutex<Vec<String>>>,
     events: Arc<watch::Sender<HashSet<String>>>,
-    handle: tokio::task::JoinHandle<()>,
+    _http_server: LocalHttpServer,
 }
 
 impl GateServer {
-    async fn start(holds: &[(&str, &str)]) -> anyhow::Result<Self> {
+    async fn start(holds: &[Hold]) -> anyhow::Result<Self> {
         #[derive(Deserialize)]
         struct Params {
             payload: String,
         }
 
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-        let port = listener.local_addr()?.port();
         let history = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(watch::channel(HashSet::new()).0);
         let holds: Arc<HashMap<String, String>> = Arc::new(
             holds
                 .iter()
-                .map(|(payload, key)| (payload.to_string(), key.to_string()))
+                .map(|hold| (hold.payload.to_string(), hold.until.to_string()))
                 .collect(),
         );
         let counter = Arc::new(AtomicU32::new(0));
@@ -107,14 +115,13 @@ impl GateServer {
                 }
             }),
         );
-        let handle = tokio::spawn(
-            async move { axum::serve(listener, route).await.unwrap() }.in_current_span(),
-        );
+        let http_server = LocalHttpServer::serve(route).await?;
+        let port = http_server.port();
         Ok(Self {
             port,
             history,
             events,
-            handle,
+            _http_server: http_server,
         })
     }
 
@@ -126,8 +133,9 @@ impl GateServer {
 
     async fn wait_for(&self, key: &str) -> anyhow::Result<()> {
         let mut keys = self.events.subscribe();
-        tokio::time::timeout(
-            Duration::from_secs(30),
+        within(
+            SETTLE_TIMEOUT,
+            format!("the {key} event"),
             keys.wait_for(|keys| keys.contains(key)),
         )
         .await?
@@ -144,9 +152,64 @@ impl GateServer {
     }
 }
 
-impl Drop for GateServer {
-    fn drop(&mut self) {
-        self.handle.abort();
+/// An `EffectCustomDurability` agent that called `warmup`, with the [`GateServer`] it calls.
+struct EffectAgent {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    server: GateServer,
+    port: f64,
+}
+
+impl EffectAgent {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        component: &PrecompiledComponent,
+        name: &str,
+        holds: &[Hold],
+    ) -> anyhow::Result<Self> {
+        let ExecutorTest {
+            executor,
+            component,
+            ..
+        } = ExecutorTest::start(deps, last_unique_id, component).await?;
+        let server = GateServer::start(holds).await?;
+        let port = server.port as f64;
+        let agent_id = agent_key!("EffectCustomDurability", name);
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "warmup", data_value!())
+            .await?;
+        Ok(Self {
+            executor,
+            component,
+            agent_id,
+            worker_id,
+            server,
+            port,
+        })
+    }
+
+    /// Invokes a method that takes the server port and returns the answers it collected.
+    async fn invoke_list(&self, method: &str) -> anyhow::Result<Vec<String>> {
+        self.executor
+            .invoke_and_await_typed::<Vec<String>>(
+                &self.component,
+                &self.agent_id,
+                method,
+                data_value!(self.port),
+            )
+            .await
+    }
+
+    async fn oplog(&self) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        self.executor
+            .get_oplog(&self.worker_id, OplogIndex::INITIAL)
+            .await
     }
 }
 
@@ -159,34 +222,28 @@ struct Call {
     owner: Option<OplogIndex>,
 }
 
+fn call_of(entry: &PublicOplogEntryWithIndex) -> Option<Call> {
+    match &entry.entry {
+        PublicOplogEntry::Start(params) => Some(Call {
+            index: entry.oplog_index,
+            function: params.function_name.clone(),
+            parent: params.parent_start_index,
+            id: params.invocation_id,
+            owner: params.observational_owner,
+        }),
+        _ => None,
+    }
+}
+
 fn calls(oplog: &[PublicOplogEntryWithIndex]) -> Vec<Call> {
-    oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) => Some(Call {
-                index: entry.oplog_index,
-                function: params.function_name.clone(),
-                parent: params.parent_start_index,
-                id: params.invocation_id,
-                owner: params.observational_owner,
-            }),
-            _ => None,
-        })
-        .collect()
+    oplog.iter().filter_map(call_of).collect()
 }
 
 fn anchor(oplog: &[PublicOplogEntryWithIndex], method: &str) -> OplogIndex {
     oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params)
-                if matches!(&params.invocation,
-                    PublicAgentInvocation::AgentMethodInvocation(call) if call.method_name == method) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .method_starts(method)
+        .first()
+        .map(|entry| entry.oplog_index)
         .unwrap_or_else(|| panic!("no invocation of {method}"))
 }
 
@@ -195,7 +252,7 @@ fn anchor(oplog: &[PublicOplogEntryWithIndex], method: &str) -> OplogIndex {
 fn custom_calls(oplog: &[PublicOplogEntryWithIndex], anchor: OplogIndex) -> Vec<Call> {
     let all: Vec<_> = calls(oplog)
         .into_iter()
-        .filter(|call| call.function.starts_with("golem-it::"))
+        .filter(|call| call.function.starts_with(CUSTOM_PREFIX))
         .collect();
     let mut anchors = HashSet::from([anchor]);
     let mut customs: Vec<Call> = Vec::new();
@@ -225,30 +282,40 @@ fn custom_calls(oplog: &[PublicOplogEntryWithIndex], anchor: OplogIndex) -> Vec<
     customs
 }
 
+fn custom_start_count(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+    oplog.count_of(|entry| {
+        matches!(entry, PublicOplogEntry::Start(params)
+            if params.function_name.starts_with(CUSTOM_PREFIX))
+    })
+}
+
 /// HTTP sends recorded as observational effects of the custom operation at `owner`.
 fn owned_sends(oplog: &[PublicOplogEntryWithIndex], owner: OplogIndex) -> usize {
-    calls(oplog)
-        .iter()
-        .filter(|call| call.function == HTTP_SEND && call.owner == Some(owner))
+    oplog
+        .owned_starts(owner)
+        .into_iter()
+        .filter_map(call_of)
+        .filter(|call| call.function == HTTP_SEND)
         .inspect(|call| assert_eq!(call.id, None, "an observational effect has no identity"))
         .count()
 }
 
 /// HTTP sends of the agent invocation at `anchor` that no custom operation owns.
 fn root_sends(oplog: &[PublicOplogEntryWithIndex], anchor: OplogIndex) -> Vec<Call> {
-    calls(oplog)
+    oplog
+        .starts_of(HTTP_SEND)
         .into_iter()
-        .filter(|call| call.function == HTTP_SEND && call.owner.is_none())
+        .filter_map(call_of)
+        .filter(|call| call.owner.is_none())
         .filter(|call| call.id.is_some_and(|id| id.anchor == anchor))
         .collect()
 }
 
 fn ends(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> Vec<OplogIndex> {
     oplog
+        .call(start)
+        .ends
         .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start)
-        })
         .map(|entry| entry.oplog_index)
         .collect()
 }
@@ -287,87 +354,34 @@ fn assert_reversed_siblings(oplog: &[PublicOplogEntryWithIndex], method: &str) {
     );
 }
 
-#[test]
-#[tracing::instrument]
-#[timeout("4m")]
-async fn effect_custom_durability_isolates_concurrent_fibers_and_replays_completed(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("custom_durability_effect")] custom_durability_effect: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let server = GateServer::start(&[
-        ("slow", "arrived:fast-done"),
-        ("fast", "arrived:slow"),
-        ("timer-slow", "arrived:timer-fast-done"),
-        ("timer-fast", "arrived:timer-slow"),
-        ("nested-a", "arrived:nested-b-done"),
-        ("nested-b", "arrived:nested-a"),
-        ("held", "responded:outside"),
-    ])
-    .await?;
-    let port = server.port as f64;
-    let component = executor
-        .component_dep(&context.default_environment_id, custom_durability_effect)
-        .store()
-        .await?;
-    let agent_id = agent_key!("EffectCustomDurability", "concurrent-fibers");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "warmup", data_value!())
-        .await?;
-    macro_rules! invoke {
-        ($method:expr) => {
-            executor
-                .invoke_and_await_agent(&component, &agent_id, $method, data_value!(port))
-                .await?
-                .into_typed::<Vec<String>>()?
-        };
-    }
-
-    assert_eq!(invoke!("nestedNoInput"), vec!["0-nested", "1-root-sibling"]);
-    assert_eq!(invoke!("concurrentNoInput"), vec!["4-slow", "2-fast"]);
-    assert_eq!(
-        invoke!("concurrentTimerBodies"),
-        vec!["7-timer-slow", "5-timer-fast"]
-    );
-    assert_eq!(
-        invoke!("concurrentNested"),
-        vec!["10-nested-a", "8-nested-b"]
-    );
-    assert_eq!(invoke!("outsideScopeCall"), vec!["12-held", "11-outside"]);
-    assert_eq!(invoke!("encoderCall"), vec!["13-encoder-body"]);
-
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-
-    let nested_anchor = anchor(&oplog, "nestedNoInput");
-    let nested = custom_calls(&oplog, nested_anchor);
+/// `nestedNoInput`: the generator inside the parent operation is its child and completes first;
+/// the later generator is a root operation.
+fn assert_nested_scope(oplog: &[PublicOplogEntryWithIndex]) {
+    let nested_anchor = anchor(oplog, "nestedNoInput");
+    let nested = custom_calls(oplog, nested_anchor);
     assert_eq!(nested.len(), 3);
     let outer = nested.iter().find(|call| call.function == PARENT).unwrap();
     assert_eq!(outer.parent, None);
-    assert_eq!(owned_sends(&oplog, outer.index), 0);
+    assert_eq!(owned_sends(oplog, outer.index), 0);
     let inner = nested
         .iter()
         .find(|call| call.function == GENERATOR && call.parent == Some(outer.index))
         .expect("the nested generator has the outer operation as its parent");
-    assert_eq!(owned_sends(&oplog, inner.index), 1);
+    assert_eq!(owned_sends(oplog, inner.index), 1);
     let sibling = nested
         .iter()
         .find(|call| call.function == GENERATOR && call.parent.is_none())
         .expect("the later generator is a root operation");
-    assert_eq!(owned_sends(&oplog, sibling.index), 1);
-    assert!(single_end(&oplog, inner.index) < single_end(&oplog, outer.index));
-    assert_eq!(root_sends(&oplog, nested_anchor), vec![]);
+    assert_eq!(owned_sends(oplog, sibling.index), 1);
+    assert!(single_end(oplog, inner.index) < single_end(oplog, outer.index));
+    assert_eq!(root_sends(oplog, nested_anchor), vec![]);
+}
 
-    assert_reversed_siblings(&oplog, "concurrentNoInput");
-    assert_reversed_siblings(&oplog, "concurrentTimerBodies");
-
-    let concurrent_nested_anchor = anchor(&oplog, "concurrentNested");
-    let concurrent_nested = custom_calls(&oplog, concurrent_nested_anchor);
+/// `concurrentNested`: two sibling parents each own exactly their own child, and the second
+/// child completes first.
+fn assert_concurrent_nested(oplog: &[PublicOplogEntryWithIndex]) {
+    let concurrent_nested_anchor = anchor(oplog, "concurrentNested");
+    let concurrent_nested = custom_calls(oplog, concurrent_nested_anchor);
     assert_eq!(concurrent_nested.len(), 4);
     let parents: Vec<_> = concurrent_nested
         .iter()
@@ -377,81 +391,172 @@ async fn effect_custom_durability_isolates_concurrent_fibers_and_replays_complet
     let mut children_by_parent = HashMap::new();
     for parent in &parents {
         assert_eq!(parent.parent, None, "concurrent parents are siblings");
-        assert_eq!(owned_sends(&oplog, parent.index), 0);
+        assert_eq!(owned_sends(oplog, parent.index), 0);
         let children: Vec<_> = concurrent_nested
             .iter()
             .filter(|call| call.function == GENERATOR && call.parent == Some(parent.index))
             .collect();
         assert_eq!(children.len(), 1, "each parent has exactly its own child");
-        assert_eq!(owned_sends(&oplog, children[0].index), 1);
-        assert!(single_end(&oplog, children[0].index) < single_end(&oplog, parent.index));
+        assert_eq!(owned_sends(oplog, children[0].index), 1);
+        assert!(single_end(oplog, children[0].index) < single_end(oplog, parent.index));
         children_by_parent.insert(parent.index, children[0].index);
     }
     assert!(
-        single_end(&oplog, children_by_parent[&parents[1].index])
-            < single_end(&oplog, children_by_parent[&parents[0].index]),
+        single_end(oplog, children_by_parent[&parents[1].index])
+            < single_end(oplog, children_by_parent[&parents[0].index]),
         "the second child completes first"
     );
     assert_eq!(
-        root_sends(&oplog, concurrent_nested_anchor).len(),
+        root_sends(oplog, concurrent_nested_anchor).len(),
         1,
         "only the completion signal is unowned"
     );
+}
 
-    let outside_anchor = anchor(&oplog, "outsideScopeCall");
-    let outside = custom_calls(&oplog, outside_anchor);
+/// `outsideScopeCall`: a call that a sibling fiber makes while an operation waits stays a root
+/// call.
+fn assert_outside_scope(oplog: &[PublicOplogEntryWithIndex]) {
+    let outside_anchor = anchor(oplog, "outsideScopeCall");
+    let outside = custom_calls(oplog, outside_anchor);
     assert_eq!(outside.len(), 1);
     assert_eq!(
-        owned_sends(&oplog, outside[0].index),
+        owned_sends(oplog, outside[0].index),
         1,
         "the waiting operation does not own its sibling's call"
     );
     assert_eq!(
-        root_sends(&oplog, outside_anchor).len(),
+        root_sends(oplog, outside_anchor).len(),
         1,
         "the unscoped sibling call stays a root call"
     );
+}
 
-    let encoder_anchor = anchor(&oplog, "encoderCall");
-    let encoder = custom_calls(&oplog, encoder_anchor);
+/// `encoderCall`: the call that the response encoder makes belongs to the operation.
+fn assert_encoder_owns_call(oplog: &[PublicOplogEntryWithIndex]) {
+    let encoder_anchor = anchor(oplog, "encoderCall");
+    let encoder = custom_calls(oplog, encoder_anchor);
     assert_eq!(encoder.len(), 1);
     assert_eq!(
-        owned_sends(&oplog, encoder[0].index),
+        owned_sends(oplog, encoder[0].index),
         2,
         "the response encoder's call belongs to the operation"
     );
-    assert_eq!(root_sends(&oplog, encoder_anchor), vec![]);
+    assert_eq!(root_sends(oplog, encoder_anchor), vec![]);
+}
 
-    let history = server.history();
-    let custom_starts = calls(&oplog)
-        .iter()
-        .filter(|call| call.function.starts_with("golem-it::"))
-        .count();
-    executor.simulated_crash(&worker_id).await?;
-    let after = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
+/// Crashes the agent and invokes it again: the replay of the completed invocations repeats no
+/// server call and records no new custom `Start`.
+async fn assert_replay_repeats_nothing(
+    agent: &EffectAgent,
+    oplog: &[PublicOplogEntryWithIndex],
+) -> anyhow::Result<()> {
+    let history = agent.server.history();
+    let custom_starts = custom_start_count(oplog);
+    agent.executor.simulated_crash(&agent.worker_id).await?;
+    let after = agent
+        .executor
+        .invoke_and_await_typed::<String>(
+            &agent.component,
+            &agent.agent_id,
             "callback",
-            data_value!(port, "after".to_string()),
+            data_value!(agent.port, "after".to_string()),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
     assert_eq!(after, format!("{}-after", history.len()));
     assert_eq!(
-        server.history(),
+        agent.server.history(),
         [history, vec!["after".to_string()]].concat(),
         "replay does not repeat completed effects"
     );
-    let recovered = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let recovered = agent.oplog().await?;
     assert_eq!(
-        calls(&recovered)
-            .iter()
-            .filter(|call| call.function.starts_with("golem-it::"))
-            .count(),
+        custom_start_count(&recovered),
         custom_starts + 1,
         "replay records no new custom Starts"
     );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn effect_custom_durability_isolates_concurrent_fibers_and_replays_completed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("custom_durability_effect")] custom_durability_effect: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let agent = EffectAgent::start(
+        deps,
+        last_unique_id,
+        custom_durability_effect,
+        "concurrent-fibers",
+        &[
+            Hold {
+                payload: "slow",
+                until: "arrived:fast-done",
+            },
+            Hold {
+                payload: "fast",
+                until: "arrived:slow",
+            },
+            Hold {
+                payload: "timer-slow",
+                until: "arrived:timer-fast-done",
+            },
+            Hold {
+                payload: "timer-fast",
+                until: "arrived:timer-slow",
+            },
+            Hold {
+                payload: "nested-a",
+                until: "arrived:nested-b-done",
+            },
+            Hold {
+                payload: "nested-b",
+                until: "arrived:nested-a",
+            },
+            Hold {
+                payload: "held",
+                until: "responded:outside",
+            },
+        ],
+    )
+    .await?;
+
+    assert_eq!(
+        agent.invoke_list("nestedNoInput").await?,
+        vec!["0-nested", "1-root-sibling"]
+    );
+    assert_eq!(
+        agent.invoke_list("concurrentNoInput").await?,
+        vec!["4-slow", "2-fast"]
+    );
+    assert_eq!(
+        agent.invoke_list("concurrentTimerBodies").await?,
+        vec!["7-timer-slow", "5-timer-fast"]
+    );
+    assert_eq!(
+        agent.invoke_list("concurrentNested").await?,
+        vec!["10-nested-a", "8-nested-b"]
+    );
+    assert_eq!(
+        agent.invoke_list("outsideScopeCall").await?,
+        vec!["12-held", "11-outside"]
+    );
+    assert_eq!(
+        agent.invoke_list("encoderCall").await?,
+        vec!["13-encoder-body"]
+    );
+
+    let oplog = agent.oplog().await?;
+    assert_nested_scope(&oplog);
+    assert_reversed_siblings(&oplog, "concurrentNoInput");
+    assert_reversed_siblings(&oplog, "concurrentTimerBodies");
+    assert_concurrent_nested(&oplog);
+    assert_outside_scope(&oplog);
+    assert_encoder_owns_call(&oplog);
+    assert_replay_repeats_nothing(&agent, &oplog).await?;
     Ok(())
 }
 
@@ -464,46 +569,45 @@ async fn effect_custom_durability_recovers_one_completed_and_one_incomplete_sibl
     #[tagged_as("custom_durability_effect")] custom_durability_effect: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let server = GateServer::start(&[
-        ("first", "arrived:second"),
-        ("second", "resume"),
-        ("release", "resume"),
-    ])
+    let agent = EffectAgent::start(
+        deps,
+        last_unique_id,
+        custom_durability_effect,
+        "partial-recovery",
+        &[
+            Hold {
+                payload: "first",
+                until: "arrived:second",
+            },
+            Hold {
+                payload: "second",
+                until: "resume",
+            },
+            Hold {
+                payload: "release",
+                until: "resume",
+            },
+        ],
+    )
     .await?;
-    let port = server.port as f64;
-    let component = executor
-        .component_dep(&context.default_environment_id, custom_durability_effect)
-        .store()
-        .await?;
-    let agent_id = agent_key!("EffectCustomDurability", "partial-recovery");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "warmup", data_value!())
-        .await?;
-    let invocation = tokio::spawn({
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &agent_id,
-                    "concurrentFirstFinishes",
-                    data_value!(port),
-                )
-                .await
-        }
-        .in_current_span()
-    });
+    let EffectAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        server,
+        port,
+    } = &agent;
+    let invocation = executor.spawn_invoke_and_await(
+        component,
+        agent_id,
+        "concurrentFirstFinishes",
+        data_value!(*port),
+    );
     // The agent sends "release" only after the first operation finished.
     server.wait_for("arrived:release").await?;
     executor.commit_oplog(&worker_id.agent_id).await?;
-    let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let before = agent.oplog().await?;
     let invocation_anchor = anchor(&before, "concurrentFirstFinishes");
     let siblings = custom_calls(&before, invocation_anchor);
     assert_eq!(siblings.len(), 2);
@@ -518,9 +622,10 @@ async fn effect_custom_durability_recovers_one_completed_and_one_incomplete_sibl
     assert_eq!(release.len(), 1, "the release request is a root call");
     assert!(release[0].id.unwrap().ordinal > siblings[1].id.unwrap().ordinal);
     assert_eq!(ends(&before, release[0].index), vec![]);
-    let timer_owners: Vec<_> = calls(&before)
+    let timer_owners: Vec<_> = before
+        .starts_of(TIMER_SLEEP)
         .into_iter()
-        .filter(|call| call.function == TIMER_SLEEP)
+        .filter_map(call_of)
         .filter(|call| call.index > invocation_anchor)
         .map(|call| call.owner)
         .collect();
@@ -530,7 +635,7 @@ async fn effect_custom_durability_recovers_one_completed_and_one_incomplete_sibl
         "the body's timer sleep belongs to the completed sibling"
     );
 
-    executor.simulated_crash(&worker_id).await?;
+    executor.simulated_crash(worker_id).await?;
     server.release("resume");
     let result = invocation.await??.into_typed::<Vec<String>>()?;
     assert_eq!(result[0], "0-first");
@@ -546,7 +651,7 @@ async fn effect_custom_durability_recovers_one_completed_and_one_incomplete_sibl
         "the incomplete sibling re-executes"
     );
 
-    let recovered = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let recovered = agent.oplog().await?;
     assert_eq!(
         custom_calls(&recovered, invocation_anchor),
         siblings,
@@ -560,7 +665,7 @@ async fn effect_custom_durability_recovers_one_completed_and_one_incomplete_sibl
     assert!(
         recovered
             .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
         "call-local recovery does not roll back sibling history"
     );
     assert_eq!(
@@ -572,58 +677,11 @@ async fn effect_custom_durability_recovers_one_completed_and_one_incomplete_sibl
     Ok(())
 }
 
-#[test]
-#[tracing::instrument]
-#[timeout("4m")]
-async fn effect_custom_durability_cleans_up_failure_interruption_and_escaped_work(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("custom_durability_effect")] custom_durability_effect: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let server = GateServer::start(&[
-        ("interrupted", "never"),
-        ("cancel", "arrived:interrupted"),
-        ("survivor", "responded:root-probe"),
-    ])
-    .await?;
-    let port = server.port as f64;
-    let component = executor
-        .component_dep(&context.default_environment_id, custom_durability_effect)
-        .store()
-        .await?;
-    let agent_id = agent_key!("EffectCustomDurability", "cleanup");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "warmup", data_value!())
-        .await?;
-    macro_rules! invoke {
-        ($method:expr) => {
-            executor
-                .invoke_and_await_agent(&component, &agent_id, $method, data_value!(port))
-                .await?
-                .into_typed::<Vec<String>>()?
-        };
-    }
-
-    assert_eq!(
-        invoke!("failureAndInterruption"),
-        vec!["failed:0-failing", "1-cancel", "2-after-cancel"]
-    );
-    assert_eq!(
-        invoke!("escapedWork"),
-        vec!["3-escape-body", "4-escaped", "5-after-escape"]
-    );
-    assert_eq!(invoke!("survivingChild"), vec!["parent-body", "7-survivor"]);
-
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-
-    let cleanup_anchor = anchor(&oplog, "failureAndInterruption");
-    let cleanup = custom_calls(&oplog, cleanup_anchor);
+/// `failureAndInterruption`: the failed and the interrupted operations leave no scope open; the
+/// racing cancel request is a root call.
+fn assert_failure_cleanup(oplog: &[PublicOplogEntryWithIndex]) {
+    let cleanup_anchor = anchor(oplog, "failureAndInterruption");
+    let cleanup = custom_calls(oplog, cleanup_anchor);
     assert_eq!(
         cleanup
             .iter()
@@ -636,18 +694,21 @@ async fn effect_custom_durability_cleans_up_failure_interruption_and_escaped_wor
             call.parent, None,
             "no operation is nested under a closed scope"
         );
-        assert_eq!(owned_sends(&oplog, call.index), 1);
+        assert_eq!(owned_sends(oplog, call.index), 1);
     }
-    single_end(&oplog, cleanup[0].index);
-    single_end(&oplog, cleanup[2].index);
+    single_end(oplog, cleanup[0].index);
+    single_end(oplog, cleanup[2].index);
     assert_eq!(
-        root_sends(&oplog, cleanup_anchor).len(),
+        root_sends(oplog, cleanup_anchor).len(),
         1,
         "the racing cancel request is a root call"
     );
+}
 
-    let escape_anchor = anchor(&oplog, "escapedWork");
-    let escape = custom_calls(&oplog, escape_anchor);
+/// `escapedWork`: work that escapes a closed scope runs in the root context.
+fn assert_escaped_work(oplog: &[PublicOplogEntryWithIndex]) {
+    let escape_anchor = anchor(oplog, "escapedWork");
+    let escape = custom_calls(oplog, escape_anchor);
     assert_eq!(
         escape
             .iter()
@@ -655,17 +716,20 @@ async fn effect_custom_durability_cleans_up_failure_interruption_and_escaped_wor
             .collect::<Vec<_>>(),
         vec![PARENT, GENERATOR]
     );
-    assert_eq!(owned_sends(&oplog, escape[0].index), 1);
+    assert_eq!(owned_sends(oplog, escape[0].index), 1);
     assert_eq!(escape[1].parent, None);
-    assert_eq!(owned_sends(&oplog, escape[1].index), 1);
+    assert_eq!(owned_sends(oplog, escape[1].index), 1);
     assert_eq!(
-        root_sends(&oplog, escape_anchor).len(),
+        root_sends(oplog, escape_anchor).len(),
         1,
         "work that escapes a closed scope runs in the root context"
     );
+}
 
-    let surviving_anchor = anchor(&oplog, "survivingChild");
-    let surviving = custom_calls(&oplog, surviving_anchor);
+/// `survivingChild`: a parent finishes only after its surviving child closed.
+fn assert_surviving_child(oplog: &[PublicOplogEntryWithIndex]) {
+    let surviving_anchor = anchor(oplog, "survivingChild");
+    let surviving = custom_calls(oplog, surviving_anchor);
     assert_eq!(
         surviving
             .iter()
@@ -675,12 +739,62 @@ async fn effect_custom_durability_cleans_up_failure_interruption_and_escaped_wor
     );
     assert_eq!(surviving[0].parent, None);
     assert_eq!(surviving[1].parent, Some(surviving[0].index));
-    assert_eq!(owned_sends(&oplog, surviving[0].index), 0);
-    assert_eq!(owned_sends(&oplog, surviving[1].index), 1);
+    assert_eq!(owned_sends(oplog, surviving[0].index), 0);
+    assert_eq!(owned_sends(oplog, surviving[1].index), 1);
     assert!(
-        single_end(&oplog, surviving[1].index) < single_end(&oplog, surviving[0].index),
+        single_end(oplog, surviving[1].index) < single_end(oplog, surviving[0].index),
         "a parent finishes only after its surviving child closed"
     );
-    assert_eq!(root_sends(&oplog, surviving_anchor).len(), 1);
+    assert_eq!(root_sends(oplog, surviving_anchor).len(), 1);
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn effect_custom_durability_cleans_up_failure_interruption_and_escaped_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("custom_durability_effect")] custom_durability_effect: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let agent = EffectAgent::start(
+        deps,
+        last_unique_id,
+        custom_durability_effect,
+        "cleanup",
+        &[
+            Hold {
+                payload: "interrupted",
+                until: "never",
+            },
+            Hold {
+                payload: "cancel",
+                until: "arrived:interrupted",
+            },
+            Hold {
+                payload: "survivor",
+                until: "responded:root-probe",
+            },
+        ],
+    )
+    .await?;
+
+    assert_eq!(
+        agent.invoke_list("failureAndInterruption").await?,
+        vec!["failed:0-failing", "1-cancel", "2-after-cancel"]
+    );
+    assert_eq!(
+        agent.invoke_list("escapedWork").await?,
+        vec!["3-escape-body", "4-escaped", "5-after-escape"]
+    );
+    assert_eq!(
+        agent.invoke_list("survivingChild").await?,
+        vec!["parent-body", "7-survivor"]
+    );
+
+    let oplog = agent.oplog().await?;
+    assert_failure_cleanup(&oplog);
+    assert_escaped_work(&oplog);
+    assert_surviving_child(&oplog);
     Ok(())
 }

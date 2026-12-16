@@ -227,6 +227,7 @@ pub(crate) fn route_append_via_stream_chunk(
     route_stream_chunk(generation_handle, file, WritePlacement::Append, bytes)
 }
 
+#[cfg(test)]
 pub(super) fn route_stream_chunk(
     generation_handle: &FilesystemGenerationHandle,
     file: &AgentFile,

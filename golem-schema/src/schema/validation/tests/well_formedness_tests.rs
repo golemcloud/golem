@@ -53,7 +53,7 @@ fn optional_json_uses_null_as_none_in_canonical_json() {
 }
 
 #[test]
-fn reserved_a2a_roles_reject_every_shape_and_location() {
+fn a2a_roles_reject_wrong_shapes_and_declaration_positions() {
     use crate::schema::{MetadataEnvelope, Role};
 
     for role in [Role::StandardMultimodal, Role::TaskUpdate] {
@@ -122,6 +122,238 @@ fn reserved_a2a_roles_reject_every_shape_and_location() {
             validate_graph(&SchemaGraph::anonymous(other)).unwrap();
         }
     }
+}
+
+#[test]
+fn a2a_roles_accept_their_shapes_inline_and_through_references() {
+    use crate::schema::MetadataEnvelope;
+    use crate::schema::multimodal::{standard_multimodal_schema_type, task_update_schema_type};
+
+    for ty in [standard_multimodal_schema_type(), task_update_schema_type()] {
+        validate_graph(&SchemaGraph::anonymous(ty.clone())).unwrap();
+        validate_graph(&SchemaGraph::anonymous(SchemaType::stream(Some(
+            ty.clone(),
+        ))))
+        .unwrap();
+
+        let role = ty.metadata().role.clone();
+        let mut body = ty.clone();
+        body.metadata_mut().role = None;
+        let graph = SchemaGraph {
+            defs: vec![SchemaTypeDef {
+                id: TypeId::new("value"),
+                name: None,
+                body,
+            }],
+            root: SchemaType::ref_to(TypeId::new("value")).with_metadata(MetadataEnvelope {
+                role: role.clone(),
+                ..Default::default()
+            }),
+        };
+        validate_graph(&graph).unwrap();
+    }
+
+    // The parts of a task update may be a reference to the standard multimodal.
+    let SchemaType::Variant {
+        mut cases,
+        metadata,
+    } = task_update_schema_type()
+    else {
+        unreachable!()
+    };
+    cases[0].payload = Some(SchemaType::ref_to(TypeId::new("parts")));
+    let graph = SchemaGraph {
+        defs: vec![SchemaTypeDef {
+            id: TypeId::new("parts"),
+            name: None,
+            body: standard_multimodal_schema_type(),
+        }],
+        root: SchemaType::Variant { cases, metadata },
+    };
+    validate_graph(&graph).unwrap();
+}
+
+/// Every single-step mutation of a role's shape: a case or field removed,
+/// renamed, or given a different payload.
+fn shape_mutations(ty: &SchemaType) -> Vec<(String, SchemaType)> {
+    fn walk(ty: &SchemaType, path: &str, root: &SchemaType, out: &mut Vec<(String, SchemaType)>) {
+        match ty {
+            SchemaType::Variant { cases, .. } => {
+                for i in 0..cases.len() {
+                    let name = &cases[i].name;
+                    out.push((
+                        format!("{path}{name} removed"),
+                        edit(root, path, &mut |t| {
+                            if let SchemaType::Variant { cases, .. } = t {
+                                cases.remove(i);
+                            }
+                        }),
+                    ));
+                    out.push((
+                        format!("{path}{name} renamed"),
+                        edit(root, path, &mut |t| {
+                            if let SchemaType::Variant { cases, .. } = t {
+                                cases[i].name = format!("{}-x", cases[i].name);
+                            }
+                        }),
+                    ));
+                    out.push((
+                        format!("{path}{name} payload changed"),
+                        edit(root, path, &mut |t| {
+                            if let SchemaType::Variant { cases, .. } = t {
+                                cases[i].payload = Some(SchemaType::s32());
+                            }
+                        }),
+                    ));
+                    if let Some(payload) = &cases[i].payload {
+                        walk(payload, &format!("{path}{name}."), root, out);
+                    }
+                }
+            }
+            SchemaType::Record { fields, .. } => {
+                for i in 0..fields.len() {
+                    let name = &fields[i].name;
+                    out.push((
+                        format!("{path}{name} removed"),
+                        edit(root, path, &mut |t| {
+                            if let SchemaType::Record { fields, .. } = t {
+                                fields.remove(i);
+                            }
+                        }),
+                    ));
+                    out.push((
+                        format!("{path}{name} renamed"),
+                        edit(root, path, &mut |t| {
+                            if let SchemaType::Record { fields, .. } = t {
+                                fields[i].name = format!("{}-x", fields[i].name);
+                            }
+                        }),
+                    ));
+                    out.push((
+                        format!("{path}{name} payload changed"),
+                        edit(root, path, &mut |t| {
+                            if let SchemaType::Record { fields, .. } = t {
+                                fields[i].body = SchemaType::s32();
+                            }
+                        }),
+                    ));
+                    walk(&fields[i].body, &format!("{path}{name}."), root, out);
+                }
+            }
+            SchemaType::List { element, .. } => walk(element, &format!("{path}[]."), root, out),
+            SchemaType::Option { inner, .. } => walk(inner, &format!("{path}?."), root, out),
+            SchemaType::Map { value, .. } => walk(value, &format!("{path}{{}}."), root, out),
+            _ => {}
+        }
+    }
+
+    /// Apply `f` to the node at `path` (segments ending in `.`).
+    fn edit(root: &SchemaType, path: &str, f: &mut dyn FnMut(&mut SchemaType)) -> SchemaType {
+        fn go(t: &mut SchemaType, segments: &[&str], f: &mut dyn FnMut(&mut SchemaType)) {
+            let Some((head, rest)) = segments.split_first() else {
+                return f(t);
+            };
+            match (t, *head) {
+                (SchemaType::List { element, .. }, "[]") => go(element, rest, f),
+                (SchemaType::Option { inner, .. }, "?") => go(inner, rest, f),
+                (SchemaType::Map { value, .. }, "{}") => go(value, rest, f),
+                (SchemaType::Variant { cases, .. }, name) => {
+                    let case = cases.iter_mut().find(|c| c.name == name).unwrap();
+                    go(case.payload.as_mut().unwrap(), rest, f)
+                }
+                (SchemaType::Record { fields, .. }, name) => {
+                    let field = fields.iter_mut().find(|c| c.name == name).unwrap();
+                    go(&mut field.body, rest, f)
+                }
+                (other, head) => panic!("cannot follow `{head}` into {other:?}"),
+            }
+        }
+        let mut copy = root.clone();
+        let segments: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+        go(&mut copy, &segments, f);
+        copy
+    }
+
+    let mut out = Vec::new();
+    walk(ty, "", ty, &mut out);
+    out
+}
+
+#[test]
+fn a2a_roles_reject_every_removed_renamed_or_changed_case_and_field() {
+    use crate::schema::multimodal::{standard_multimodal_schema_type, task_update_schema_type};
+
+    for ty in [standard_multimodal_schema_type(), task_update_schema_type()] {
+        let mutations = shape_mutations(&ty);
+        assert!(mutations.len() > 30, "{}", mutations.len());
+        for (what, mutated) in mutations {
+            let errors = validate_graph(&SchemaGraph::anonymous(mutated))
+                .expect_err(&format!("{what} must be rejected"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, SchemaError::RoleShapeMismatch { .. })),
+                "{what}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a2a_role_shape_errors_name_the_role_and_the_difference() {
+    use crate::schema::Role;
+    use crate::schema::multimodal::task_update_schema_type;
+
+    let SchemaType::Variant {
+        mut cases,
+        metadata,
+    } = task_update_schema_type()
+    else {
+        unreachable!()
+    };
+    // Parts without the standard multimodal role, but with its structure.
+    cases[0].payload.as_mut().unwrap().metadata_mut().role = None;
+    let errors = validate_graph(&SchemaGraph::anonymous(SchemaType::Variant {
+        cases,
+        metadata,
+    }))
+    .unwrap_err();
+    assert_eq!(
+        errors,
+        vec![SchemaError::RoleShapeMismatch {
+            role: Role::TaskUpdate,
+            reason: "`progress` must have role Some(StandardMultimodal), found None".into(),
+        }]
+    );
+}
+
+#[test]
+fn multimodal_role_on_the_old_shape_is_still_accepted() {
+    use crate::schema::Role;
+    use crate::schema::multimodal::{
+        is_multimodal_schema_type, is_standard_multimodal_schema_type,
+    };
+    use crate::schema::unstructured::{
+        unstructured_binary_schema_type, unstructured_text_schema_type,
+    };
+
+    let mut old = SchemaType::list(SchemaType::variant(vec![
+        VariantCaseType {
+            name: "Text".into(),
+            payload: Some(unstructured_text_schema_type(Default::default())),
+            metadata: Default::default(),
+        },
+        VariantCaseType {
+            name: "Binary".into(),
+            payload: Some(unstructured_binary_schema_type(Default::default())),
+            metadata: Default::default(),
+        },
+    ]));
+    old.metadata_mut().role = Some(Role::Multimodal);
+    let graph = SchemaGraph::anonymous(old);
+    validate_graph(&graph).unwrap();
+    assert!(is_multimodal_schema_type(&graph, &graph.root).unwrap());
+    assert!(!is_standard_multimodal_schema_type(&graph, &graph.root).unwrap());
 }
 
 proptest! {

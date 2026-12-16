@@ -20,6 +20,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::Sdk;
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, ResultKey, RunConfig,
 };
@@ -30,7 +31,7 @@ use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use std::time::{Duration, Instant};
 use tracing::Level;
 
-pub struct Streaming<const TOOL: bool> {
+pub struct Streaming<const TOOL: bool, const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -44,19 +45,16 @@ pub struct IterationContext {
     agent_ids: Vec<ParsedAgentKey>,
     chunk_count: u32,
     env_id: EnvironmentId,
+    recorder: BenchmarkRecorder,
 }
 
 #[async_trait]
-impl<const TOOL: bool> Benchmark for Streaming<TOOL> {
+impl<const TOOL: bool, const SDK: usize> Benchmark for Streaming<TOOL, SDK> {
     type BenchmarkContext = StreamingContext;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
-        if TOOL {
-            "streaming-tool"
-        } else {
-            "streaming-rpc"
-        }
+        Sdk::ALL[SDK].streaming_name(if TOOL { 0 } else { 1 })
     }
 
     fn description() -> &'static str {
@@ -98,7 +96,7 @@ impl<const TOOL: bool> Benchmark for Streaming<TOOL> {
     async fn setup_iteration(
         &self,
         context: &StreamingContext,
-        _recorder: BenchmarkRecorder,
+        recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<IterationContext> {
         let user = context
             .deps
@@ -110,9 +108,17 @@ impl<const TOOL: bool> Benchmark for Streaming<TOOL> {
             .await
             .map_err(|error| BenchmarkError::new("setup-environment", error))?;
         let (component, caller) = if TOOL {
+            let (fixture, name) = if SDK == 0 {
+                (
+                    "golem_it_tool_streaming_rust_caller_release",
+                    "golem-it:tool-streaming-rust-caller",
+                )
+            } else {
+                Sdk::ALL[SDK].streaming_fixture()
+            };
             let component = user
-                .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
-                .name("golem-it:tool-streaming-rust-caller")
+                .component(&env.id, fixture)
+                .name(name)
                 .store()
                 .await
                 .map_err(|error| BenchmarkError::new("setup-caller-component", error))?;
@@ -125,9 +131,10 @@ impl<const TOOL: bool> Benchmark for Streaming<TOOL> {
                 .map_err(|error| BenchmarkError::new("setup-provider-component", error))?;
             (component, "ToolStreamingCaller")
         } else {
+            let (fixture, name) = Sdk::ALL[SDK].streaming_fixture();
             let component = user
-                .component(&env.id, "golem_it_agent_rpc_rust_release")
-                .name("golem-it:agent-rpc-rust")
+                .component(&env.id, fixture)
+                .name(name)
                 .store()
                 .await
                 .map_err(|error| BenchmarkError::new("setup-rpc-component", error))?;
@@ -144,6 +151,7 @@ impl<const TOOL: bool> Benchmark for Streaming<TOOL> {
                 BenchmarkError::new("setup-parameters", format!("invalid chunk count: {error}"))
             })?,
             env_id: env.id,
+            recorder,
         })
     }
 
@@ -217,8 +225,8 @@ async fn invoke_streaming_caller(
 ) -> BenchmarkResultValue<InvokeResult> {
     // Measure the whole request, without retrying or discarding timed-out intervals.
     let started = Instant::now();
-    let value = tokio::time::timeout(
-        Duration::from_secs(600),
+    let value = streaming_call(
+        &iteration.recorder,
         iteration.user.invoke_and_await_agent(
             &iteration.component,
             agent_id,
@@ -226,14 +234,7 @@ async fn invoke_streaming_caller(
             data_value!(iteration.chunk_count, 4096_u32),
         ),
     )
-    .await
-    .map_err(|_| {
-        BenchmarkError::new(
-            "stream-complete",
-            "streaming benchmark exceeded its 10-minute deadline",
-        )
-    })?
-    .map_err(|error| BenchmarkError::new("stream-complete", error))?;
+    .await?;
     Ok(InvokeResult {
         accumulated_time: started.elapsed(),
         agent_id: Some(value.agent_id().clone()),
@@ -245,6 +246,27 @@ async fn invoke_streaming_caller(
         timeouts: 0,
         failures: vec![],
     })
+}
+
+async fn streaming_call<T>(
+    recorder: &BenchmarkRecorder,
+    invocation: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> BenchmarkResultValue<T> {
+    tokio::time::timeout(Duration::from_secs(600), invocation)
+        .await
+        .map_err(|_| {
+            BenchmarkError::new(
+                "stream-complete",
+                "streaming benchmark exceeded its 10-minute deadline",
+            )
+        })?
+        .map_err(|error| {
+            let error = BenchmarkError::from_error("stream-complete", error);
+            if let Some(reason) = &error.invalid_reason {
+                recorder.invalidate(reason.clone());
+            }
+            error
+        })
 }
 
 fn stream_result(value: &[SchemaValue], expected_chunks: u32) -> BenchmarkResultValue<(u64, u64)> {
@@ -278,4 +300,76 @@ fn stream_result(value: &[SchemaValue], expected_chunks: u32) -> BenchmarkResult
         ));
     }
     Ok((*first, *total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_test_framework::benchmark::{BenchmarkRunResult, InvalidReason};
+    use test_r::test;
+
+    #[test]
+    async fn streaming_invalidity_survives_earlier_failure_and_pending_sibling() {
+        for pending in [false, true] {
+            for status in [403, 422] {
+                let recorder = BenchmarkRecorder::new();
+                let body = serde_json::json!({
+                    "code": "LIMIT_EXCEEDED",
+                    "error": "monthly compute exhausted"
+                });
+                let error = if status == 403 {
+                    golem_client::api::AgentError::Error403(serde_json::from_value(body).unwrap())
+                } else {
+                    golem_client::api::AgentError::Error422(serde_json::from_value(body).unwrap())
+                };
+                let batch = async {
+                    let results = (
+                        streaming_call(&recorder, async {
+                            if pending {
+                                std::future::pending::<()>().await;
+                            }
+                            Err::<(), _>(anyhow::anyhow!("ordinary failure"))
+                        }),
+                        streaming_call(&recorder, async {
+                            Err::<(), _>(anyhow::Error::new(golem_client::Error::Item(error)))
+                        }),
+                    )
+                        .join()
+                        .await;
+                    results.0?;
+                    results.1
+                };
+                let result = tokio::time::timeout(Duration::from_millis(50), batch).await;
+                if pending {
+                    assert!(result.is_err());
+                } else {
+                    let error = result.unwrap().unwrap_err();
+                    assert!(error.invalid_reason.is_none());
+                    assert_eq!(error.message, "ordinary failure");
+                }
+                let mut run = BenchmarkRunResult::new(RunConfig {
+                    cluster_size: 1,
+                    size: 2,
+                    length: 1,
+                    disable_compilation_cache: false,
+                });
+                run.add_iteration(0, recorder.clone());
+                let saved: BenchmarkRunResult =
+                    serde_json::from_value(serde_json::to_value(run).unwrap()).unwrap();
+                let expected = if status == 403 {
+                    InvalidReason::Authentication {
+                        route: "stream-complete".into(),
+                        status,
+                    }
+                } else {
+                    InvalidReason::Cap {
+                        cap: "monthly compute exhausted".into(),
+                    }
+                };
+                assert_eq!(saved.invalid_reasons, vec![expected]);
+                // The same boundary runs in warmup, where no measurement samples belong.
+                assert!(recorder.durations().is_empty());
+            }
+        }
+    }
 }

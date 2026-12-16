@@ -17,18 +17,21 @@
 //! that had already succeeded. The agent records each step and compensation as it
 //! runs, so the recorded order is the assertion.
 
+use super::go_agent;
 use crate::Tracing;
+use crate::agent::keyed_agent_id;
 use golem_common::model::oplog::payload::{
     HostRequestGolemRetryNextDelay, HostResponseGolemRetryNextDelay,
 };
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::retry_policy::{NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy};
 use golem_common::schema::FromSchema;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -42,6 +45,87 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
+/// The host function that asks the retry policy for the delay before the next attempt.
+const NEXT_RETRY_DELAY: &str = "golem::api::retry::next_retry_delay";
+/// The host function of the durable timer that a retry waits on.
+const WAIT_UNTIL: &str = "clocks::monotonic-clock::wait-until";
+/// The retries that the bounded saga policy allows after the first attempt.
+const MAX_RETRIES: u32 = 2;
+/// The attempts of the saga under the bounded policy: the first one and every retry.
+const ATTEMPTS: u32 = MAX_RETRIES + 1;
+
+/// The result of `exhaustRetries` in the `SagaAgent`.
+#[derive(Debug, FromSchema)]
+#[schema(rename_all = "camelCase")]
+struct RetryOutcome {
+    attempts: u32,
+    compensations: u32,
+    exhausted: bool,
+    rolled_back_fully: bool,
+    policy_error: bool,
+    error: String,
+    elapsed_nanos: u64,
+}
+
+/// A policy that retries the `saga` verb of the agent at `noun_uri` [`MAX_RETRIES`] times,
+/// `delay` apart, and a lower-priority policy that never retries any other saga.
+fn bounded_saga_policies(noun_uri: &str, delay: Duration) -> Vec<NamedRetryPolicy> {
+    vec![
+        NamedRetryPolicy {
+            name: "bounded-saga".to_string(),
+            priority: 100,
+            predicate: Predicate::And(
+                Box::new(Predicate::PropEq {
+                    property: "verb".to_string(),
+                    value: PredicateValue::Text("saga".to_string()),
+                }),
+                Box::new(Predicate::PropMatches {
+                    property: "noun-uri".to_string(),
+                    pattern: noun_uri.to_string(),
+                }),
+            ),
+            policy: RetryPolicy::CountBox {
+                max_retries: MAX_RETRIES,
+                inner: Box::new(RetryPolicy::Periodic(delay)),
+            },
+        },
+        NamedRetryPolicy {
+            name: "unmatched-saga-must-not-retry".to_string(),
+            priority: 0,
+            predicate: Predicate::True,
+            policy: RetryPolicy::Never,
+        },
+    ]
+}
+
+/// Asserts that between the `End` of one retry decision at `end_index` and the next decision
+/// at `next_index`, a durable timer starts, ends and has its completion delivered.
+fn assert_retry_waits_for_durable_timer(
+    oplog: &[PublicOplogEntryWithIndex],
+    end_index: OplogIndex,
+    next_index: OplogIndex,
+) {
+    assert!(
+        oplog.iter().any(|entry| {
+            entry.oplog_index > end_index
+                && entry.oplog_index < next_index
+                && matches!(&entry.entry, PublicOplogEntry::Start(wait)
+                    if wait.function_name == WAIT_UNTIL)
+                && oplog.iter().any(|terminal| {
+                    terminal.oplog_index < next_index
+                        && matches!(&terminal.entry, PublicOplogEntry::End(end)
+                            if end.start_index == entry.oplog_index)
+                })
+                && oplog.iter().any(|delivered| {
+                    delivered.oplog_index < next_index
+                        && matches!(&delivered.entry, PublicOplogEntry::CompletionDelivered(done)
+                            if done.start_index == entry.oplog_index)
+                })
+        }),
+        "retry must wait for a durable timer completion before the next attempt"
+    );
+}
+
 /// All steps succeed: the transaction commits and no compensation runs.
 #[test]
 #[tracing::instrument]
@@ -52,28 +136,22 @@ async fn go_transaction_commits(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SagaAgent", "go-saga-ok");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let saga = go_agent(&test, "SagaAgent", "go-saga-ok", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let outcome = executor
-        .invoke_and_await_agent(&component, &agent_id, "run", data_value!(false))
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &saga.key, "run", data_value!(false))
+        .await?;
     let recorded = executor
-        .invoke_and_await_agent(&component, &agent_id, "log", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .invoke_and_await_typed::<Vec<String>>(&component, &saga.key, "log", data_value!())
+        .await?;
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&saga.id).await?;
     drop(executor);
 
     assert_eq!(outcome, "committed");
@@ -93,28 +171,22 @@ async fn go_transaction_rolls_back_with_compensation(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SagaAgent", "go-saga-fail");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let saga = go_agent(&test, "SagaAgent", "go-saga-fail", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let outcome = executor
-        .invoke_and_await_agent(&component, &agent_id, "run", data_value!(true))
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &saga.key, "run", data_value!(true))
+        .await?;
     let recorded = executor
-        .invoke_and_await_agent(&component, &agent_id, "log", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .invoke_and_await_typed::<Vec<String>>(&component, &saga.key, "log", data_value!())
+        .await?;
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&saga.id).await?;
     drop(executor);
 
     assert_eq!(outcome, "rolled-back");
@@ -138,21 +210,9 @@ async fn go_infallible_saga_exhausts_after_durable_waits(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    #[derive(Debug, FromSchema)]
-    #[schema(rename_all = "camelCase")]
-    struct RetryOutcome {
-        attempts: u32,
-        compensations: u32,
-        exhausted: bool,
-        rolled_back_fully: bool,
-        policy_error: bool,
-        error: String,
-        elapsed_nanos: u64,
-    }
-
     let context = TestContext::new(last_unique_id);
-    let agent_id = agent_key!("SagaAgent", "go-saga-exhaustion");
-    let saga_agent = crate::agent::keyed_agent_id(context.default_environment_id, &agent_id);
+    let saga_key = agent_key!("SagaAgent", "go-saga-exhaustion");
+    let saga_agent = keyed_agent_id(context.default_environment_id, &saga_key);
     let noun_uri = format!(
         "urn:agent:{}/{}",
         saga_agent.environment_id, saga_agent.agent_id
@@ -162,32 +222,7 @@ async fn go_infallible_saga_exhausts_after_durable_waits(
         deps,
         &context,
         TestExecutorOverrides {
-            retry_policies: Some(vec![
-                NamedRetryPolicy {
-                    name: "bounded-saga".to_string(),
-                    priority: 100,
-                    predicate: Predicate::And(
-                        Box::new(Predicate::PropEq {
-                            property: "verb".to_string(),
-                            value: PredicateValue::Text("saga".to_string()),
-                        }),
-                        Box::new(Predicate::PropMatches {
-                            property: "noun-uri".to_string(),
-                            pattern: noun_uri.clone(),
-                        }),
-                    ),
-                    policy: RetryPolicy::CountBox {
-                        max_retries: 2,
-                        inner: Box::new(RetryPolicy::Periodic(delay)),
-                    },
-                },
-                NamedRetryPolicy {
-                    name: "unmatched-saga-must-not-retry".to_string(),
-                    priority: 0,
-                    predicate: Predicate::True,
-                    policy: RetryPolicy::Never,
-                },
-            ]),
+            retry_policies: Some(bounded_saga_policies(&noun_uri, delay)),
             ..Default::default()
         },
     )
@@ -196,79 +231,72 @@ async fn go_infallible_saga_exhausts_after_durable_waits(
         .component_dep(&context.default_environment_id, agent_sdk_go)
         .store()
         .await?;
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest {
+        context,
+        executor,
+        component,
+    };
+    let saga = go_agent(&test, "SagaAgent", "go-saga-exhaustion", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
+
     let outcome = executor
-        .invoke_and_await_agent(&component, &agent_id, "exhaustRetries", data_value!())
-        .await?
-        .into_typed::<RetryOutcome>()?;
-    assert_eq!(outcome.attempts, 3);
-    assert_eq!(outcome.compensations, 3);
+        .invoke_and_await_typed::<RetryOutcome>(
+            &component,
+            &saga.key,
+            "exhaustRetries",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(outcome.attempts, ATTEMPTS);
+    assert_eq!(outcome.compensations, ATTEMPTS);
     assert!(outcome.exhausted && outcome.rolled_back_fully);
     assert!(!outcome.policy_error);
     assert_eq!(outcome.error, "retryable saga failure");
-    assert!(outcome.elapsed_nanos >= 2 * delay.as_nanos() as u64);
+    assert!(outcome.elapsed_nanos >= MAX_RETRIES as u64 * delay.as_nanos() as u64);
     let recorded = executor
-        .invoke_and_await_agent(&component, &agent_id, "log", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()?;
-    assert_eq!(recorded, ["attempt", "compensate"].repeat(3));
+        .invoke_and_await_typed::<Vec<String>>(&component, &saga.key, "log", data_value!())
+        .await?;
+    assert_eq!(
+        recorded,
+        ["attempt", "compensate"].repeat(ATTEMPTS as usize)
+    );
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let decisions = oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == "golem::api::retry::next_retry_delay" =>
-            {
-                Some((entry.oplog_index, start))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(decisions.len(), 3);
+    let oplog = executor.get_oplog(&saga.id, OplogIndex::INITIAL).await?;
+    let decisions = oplog.starts_of(NEXT_RETRY_DELAY);
+    assert_eq!(decisions.len(), ATTEMPTS as usize);
     let mut state = Vec::new();
-    for (attempt, (index, start)) in decisions.iter().enumerate() {
+    for (attempt, decision) in decisions.iter().enumerate() {
+        let PublicOplogEntry::Start(start) = &decision.entry else {
+            unreachable!("starts_of selects Start entries")
+        };
         let request = HostRequestGolemRetryNextDelay::from_value(
             start.request.as_ref().expect("retry request").value(),
         )?;
         assert_eq!(request.verb, "saga");
         assert_eq!(request.noun_uri, noun_uri);
         assert_eq!(request.state, state);
-        let (end_index, end) = oplog
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) if end.start_index == *index => {
-                    Some((entry.oplog_index, end))
-                }
-                _ => None,
-            })
-            .expect("durable retry decision completed");
+        let call = oplog.call(decision.oplog_index);
+        let end = call.ends.first().expect("durable retry decision completed");
+        let end_index = end.oplog_index;
+        let PublicOplogEntry::End(end) = &end.entry else {
+            unreachable!("CallRecord::ends holds only End entries")
+        };
         let response = HostResponseGolemRetryNextDelay::from_value(
             end.response.as_ref().expect("retry response").value(),
         )?;
         let (next_state, next_delay) = response.result.expect("valid retry policy");
-        assert_eq!(next_delay, (attempt < 2).then_some(delay.as_nanos() as u64));
+        assert_eq!(
+            next_delay,
+            (attempt < MAX_RETRIES as usize).then_some(delay.as_nanos() as u64)
+        );
         state = next_state;
 
-        if let Some((next_index, _)) = decisions.get(attempt + 1) {
-            assert!(oplog.iter().any(|entry| {
-                entry.oplog_index > end_index
-                    && entry.oplog_index < *next_index
-                    && matches!(&entry.entry, PublicOplogEntry::Start(wait)
-                        if wait.function_name == "clocks::monotonic-clock::wait-until")
-                    && oplog.iter().any(|terminal| {
-                        terminal.oplog_index < *next_index
-                            && matches!(&terminal.entry, PublicOplogEntry::End(end)
-                                if end.start_index == entry.oplog_index)
-                    })
-                    && oplog.iter().any(|delivered| {
-                        delivered.oplog_index < *next_index
-                            && matches!(&delivered.entry, PublicOplogEntry::CompletionDelivered(done)
-                                if done.start_index == entry.oplog_index)
-                    })
-            }), "retry must wait for a durable timer completion before the next attempt");
+        if let Some(next) = decisions.get(attempt + 1) {
+            assert_retry_waits_for_durable_timer(&oplog, end_index, next.oplog_index);
         }
     }
     Ok(())

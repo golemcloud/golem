@@ -97,6 +97,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-gcm-siv"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae0784134ba9375416d469ec31e7c5f9fa94405049cf08c5ce5b4698be673e0d"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher 0.4.4",
+ "ctr",
+ "polyval",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "aes256ctr_poly1305aes"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -118,6 +133,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -1844,7 +1860,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -2956,7 +2972,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3260,7 +3276,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4023,6 +4039,7 @@ dependencies = [
  "a2a-pb",
  "bytes",
  "futures",
+ "golem-schema",
  "poem",
  "serde",
  "serde_json",
@@ -4250,6 +4267,7 @@ dependencies = [
 name = "golem-common"
 version = "0.0.0"
 dependencies = [
+ "aes-gcm-siv",
  "anyhow",
  "applying",
  "arc-swap",
@@ -4408,6 +4426,7 @@ dependencies = [
  "walkdir",
  "wasm-rquickjs",
  "wasmtime",
+ "wasmtime-wasi",
 ]
 
 [[package]]
@@ -4542,6 +4561,7 @@ dependencies = [
  "itertools 0.14.0",
  "jiff 1.0.3",
  "lazy_static",
+ "libsqlite3-sys",
  "mime",
  "oauth2",
  "openidconnect",
@@ -4558,6 +4578,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.10.9",
  "sqlx",
  "strum 0.27.2",
@@ -4613,6 +4634,7 @@ dependencies = [
  "golem-schema-derive",
  "http",
  "jiff 1.0.3",
+ "jsonschema",
  "mac_address",
  "miette",
  "nonempty-collections",
@@ -4764,6 +4786,7 @@ dependencies = [
  "arc-swap",
  "async-rwlock",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "conditional-trait-gen",
  "desert_rust",
@@ -4789,6 +4812,7 @@ dependencies = [
  "kube",
  "libc",
  "prometheus",
+ "prost",
  "prost-types",
  "rcgen",
  "rsa",
@@ -4898,6 +4922,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
+ "tokio-util",
  "tonic",
  "tracing",
  "tracing-core",
@@ -5041,6 +5066,7 @@ dependencies = [
  "applying",
  "async-lock",
  "async-trait",
+ "axum",
  "blake3",
  "bytes",
  "desert_rust",
@@ -5112,6 +5138,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "httparse",
  "jiff 1.0.3",
  "libc",
  "log",
@@ -5176,6 +5203,7 @@ dependencies = [
  "golem-async-trait",
  "golem-client",
  "golem-common",
+ "golem-mcp-import",
  "golem-schema",
  "golem-service-base",
  "golem-test-framework",
@@ -5208,7 +5236,6 @@ dependencies = [
  "proptest",
  "prost",
  "prost-types",
- "rand 0.9.5",
  "redis",
  "regex",
  "reqwest 0.13.5",
@@ -5787,7 +5814,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -6181,12 +6208,15 @@ dependencies = [
  "futures-concurrency",
  "goldenfile",
  "golem-api-grpc",
+ "golem-cli",
  "golem-client",
  "golem-common",
  "golem-schema",
  "golem-service-base",
  "golem-shard-manager",
+ "golem-size-analysis",
  "golem-test-framework",
+ "golem-worker-executor",
  "h2",
  "headers",
  "http",
@@ -6218,6 +6248,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "wasmtime",
 ]
 
 [[package]]
@@ -6290,7 +6321,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7452,7 +7483,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8796,7 +8827,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.15.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -8817,7 +8848,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9065,7 +9096,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -9104,9 +9135,9 @@ dependencies = [
  "cfg_aliases 0.2.2",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9837,7 +9868,7 @@ checksum = "fbcebf2228827bc4b61cb54dfd84cf43aacf06ca2dfe4c014b136a0e32b876e2"
 [[package]]
 name = "rustic_core"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/rustic_core?rev=2269cbb0b2b89dc55cd4dca0172ead894b7b43fd#2269cbb0b2b89dc55cd4dca0172ead894b7b43fd"
+source = "git+https://github.com/golemcloud/rustic_core?rev=1b451593a0aa152438703d381fd718f47d4d2542#1b451593a0aa152438703d381fd718f47d4d2542"
 dependencies = [
  "aes256ctr_poly1305aes",
  "backon",
@@ -9919,7 +9950,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9997,7 +10028,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11388,10 +11419,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11410,7 +11441,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13499,7 +13530,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

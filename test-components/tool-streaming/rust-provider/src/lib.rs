@@ -1,7 +1,7 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{
-    AgentStream, InputStream, InvocationContext, OutputStream, Principal, Secret as ConfigSecret,
-    pump_tool_stdin, spawn_local,
+    AgentStream, Caller, InputStream, InvocationContext, OutputStream, Principal,
+    Secret as ConfigSecret, pump_tool_stdin, spawn_local,
 };
 use golem_rust::golem_agentic::golem::agent::host as agent_host;
 use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure, ToolRpc};
@@ -20,8 +20,10 @@ use golem_rust::{
     agent_definition, agent_implementation, decode_schema_value, encode_schema_graph,
     tool_definition, tool_implementation,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::task::{Poll, Waker};
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
 mod wallet_recovery;
@@ -270,6 +272,50 @@ impl NapFetchOwner for NapFetchOwnerImpl {
     }
 }
 
+/// The same methods as [`NapFetchOwner`] on an agent that is not serial, so that its
+/// invocations, and the tool invocations it hosts, overlap.
+#[agent_definition(serial = false)]
+pub trait ConcurrentNapFetchOwner {
+    fn new(name: String) -> Self;
+
+    async fn nap_then_fetch(&self, nap_ms: u32, authority: String, watchdog_ms: u32) -> String;
+
+    async fn follow_up(&self) -> String;
+}
+
+struct ConcurrentNapFetchOwnerImpl;
+
+#[agent_implementation]
+impl ConcurrentNapFetchOwner for ConcurrentNapFetchOwnerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    async fn nap_then_fetch(&self, nap_ms: u32, authority: String, watchdog_ms: u32) -> String {
+        nap_then_fetch(nap_ms, &authority, watchdog_ms).await
+    }
+
+    async fn follow_up(&self) -> String {
+        "settled".to_string()
+    }
+}
+
+/// The caller that this component's start-up code read, in a Store that runs under Golem.
+static START_UP_CALLER: OnceLock<String> = OnceLock::new();
+
+/// Start-up code that reads the caller while the component starts. Rust 1.100 runs every
+/// constructor in the reactor `_initialize`, which the component's start function calls. It reads
+/// the caller only under Golem: metadata discovery starts the component without
+/// `GOLEM_AGENT_ID`, and every Golem host function traps there.
+#[ctor::ctor]
+fn read_the_caller_at_start_up() {
+    if std::env::var_os("GOLEM_AGENT_ID").is_some() {
+        let caller: Caller =
+            golem_rust::golem_agentic::golem::agent::invocation_context::caller().into();
+        let _ = START_UP_CALLER.set(caller_text(&caller));
+    }
+}
+
 /// Both roles of a caller: `<original>|<immediate>`, each as `<kind> <pair text>` or `anonymous`.
 fn caller_text(caller: &golem_rust::agentic::Caller) -> String {
     format!("{}|{}", caller.original(), caller.immediate())
@@ -351,6 +397,13 @@ pub trait ClockRace {
         watchdog_ms: u32,
     ) -> Result<String, ClockRaceError>;
     async fn follow_up(&self) -> Result<String, ClockRaceError>;
+    async fn fail(&self, message: String) -> Result<String, ClockRaceError>;
+    async fn write_fetch_read(
+        &self,
+        path: String,
+        contents: String,
+        authority: String,
+    ) -> Result<String, ClockRaceError>;
     async fn read_clocks(&self) -> Result<u64, ClockRaceError>;
     async fn write_blob(
         &self,
@@ -452,6 +505,24 @@ impl ClockRace for ClockRaceImpl {
 
     async fn follow_up(&self) -> Result<String, ClockRaceError> {
         Ok("settled".to_string())
+    }
+
+    async fn fail(&self, message: String) -> Result<String, ClockRaceError> {
+        Err(ClockRaceError::Failed { message })
+    }
+
+    // Writes `contents` to the agent's file at `path`, waits for `GET /checkpoint`, then reads
+    // the file back, so a body that runs meanwhile can write it too.
+    async fn write_fetch_read(
+        &self,
+        path: String,
+        contents: String,
+        authority: String,
+    ) -> Result<String, ClockRaceError> {
+        let failed = |message: String| ClockRaceError::Failed { message };
+        write_owner_file(&path, contents.as_bytes()).map_err(failed)?;
+        fetch_checkpoint(&authority).await;
+        read_owner_file(&path).map_err(failed)
     }
 
     async fn read_clocks(&self) -> Result<u64, ClockRaceError> {
@@ -769,11 +840,7 @@ fn matrix_resource_evidence(caller: &golem_rust::agentic::Caller) -> (String, St
         .agent_id
         .uuid
         .to_string();
-    (
-        "rust".to_string(),
-        matrix_principal(caller),
-        owner_agent_id,
-    )
+    ("rust".to_string(), matrix_principal(caller), owner_agent_id)
 }
 
 #[tool_definition]
@@ -794,8 +861,7 @@ impl Secret for SecretImpl {
         secret: GuestSecretHandle,
         context: InvocationContext,
     ) -> SecretExchange {
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         let revealed = reveal_string(&secret)
             .map(|value| value == "matrix-secret-value")
             .unwrap_or(false);
@@ -827,8 +893,7 @@ impl Quota for QuotaImpl {
         token: MatrixCapacityToken,
         context: InvocationContext,
     ) -> QuotaExchange {
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         let reserved = token
             .0
             .reserve(1)
@@ -864,8 +929,7 @@ impl Permissions for PermissionsImpl {
     ) -> PermissionExchange {
         // Panics unless the received card is present and known to the host.
         let _ = card.id();
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         PermissionExchange {
             provider,
             principal,
@@ -959,6 +1023,34 @@ impl EnvironmentProbe for EnvironmentProbeImpl {
             marker,
             secret,
             reserved,
+        }
+    }
+}
+
+#[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub struct EnvOverlayObservation {
+    pub term: Option<String>,
+    pub columns: Option<String>,
+    pub lines: Option<String>,
+    pub golem_agent_id: Option<String>,
+}
+
+/// Reports the environment variables that an env overlay sets or must not replace.
+#[tool_definition(version = "1.0.0")]
+pub trait EnvOverlayProbe {
+    async fn observe(&self) -> EnvOverlayObservation;
+}
+
+struct EnvOverlayProbeImpl;
+
+#[tool_implementation]
+impl EnvOverlayProbe for EnvOverlayProbeImpl {
+    async fn observe(&self) -> EnvOverlayObservation {
+        EnvOverlayObservation {
+            term: std::env::var("TERM").ok(),
+            columns: std::env::var("COLUMNS").ok(),
+            lines: std::env::var("LINES").ok(),
+            golem_agent_id: std::env::var("GOLEM_AGENT_ID").ok(),
         }
     }
 }
@@ -1317,7 +1409,10 @@ async fn run_bash(script: &str) -> String {
 }
 
 /// Writes `text` to stdout and finishes it.
-async fn write_text(mut stdout: OutputStream, text: String) -> Result<StreamSummary, StreamingError> {
+async fn write_text(
+    mut stdout: OutputStream,
+    text: String,
+) -> Result<StreamSummary, StreamingError> {
     let output_closed = !write_chunk(&mut stdout, text.into_bytes()).await;
     let _ = stdout.finish().await;
     Ok(StreamSummary {
@@ -2155,6 +2250,29 @@ async fn wait_at_promise_checkpoint(name: &str) {
     golem_rust::await_promise(&promise).await;
 }
 
+fn read_owner_file(path: &str) -> Result<String, String> {
+    let (root, _) = wasi::filesystem::preopens::get_directories()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "capable tool has no preopened owner filesystem".to_string())?;
+    let file = root
+        .open_at(
+            PathFlags::empty(),
+            path.trim_start_matches('/'),
+            OpenFlags::empty(),
+            DescriptorFlags::READ,
+        )
+        .map_err(|error| format!("failed to open owner file: {error:?}"))?;
+    let size = file
+        .stat()
+        .map_err(|error| format!("failed to stat owner file: {error:?}"))?
+        .size;
+    let (bytes, _) = file
+        .read(size, 0)
+        .map_err(|error| format!("failed to read owner file: {error:?}"))?;
+    String::from_utf8(bytes).map_err(|error| format!("owner file is not UTF-8: {error}"))
+}
+
 fn append_owner_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     let (root, _) = wasi::filesystem::preopens::get_directories()
         .into_iter()
@@ -2240,26 +2358,80 @@ impl Streaming for StreamingImpl {
         }
         if let Some(arguments) = mode.strip_prefix("rdbms-drop-trap:") {
             use golem_rust::bindings::golem::rdbms::postgres::DbConnection;
+            let (behavior, arguments) = arguments.split_once('|').expect("behavior and database");
             let (address, table) = arguments.split_once('|').expect("database and table");
-            let connection = DbConnection::open(address).expect("open postgres");
-            let transaction = connection.begin_transaction().expect("begin transaction");
+            let connection = DbConnection::open(address.to_string())
+                .await
+                .expect("open postgres");
+            let transaction = connection
+                .begin_transaction()
+                .await
+                .expect("begin transaction");
             transaction
                 .execute(
-                    &format!("INSERT INTO {table} VALUES (nextval('{table}_effects'))"),
+                    format!("INSERT INTO {table} VALUES (nextval('{table}_effects'))"),
                     vec![],
                 )
+                .await
                 .expect("insert uncommitted row");
             let schedule = unsafe { std::ptr::read_volatile(&DISPOSAL_SCHEDULE[24]) };
+            let cursor = if behavior.starts_with("cursor-") {
+                let cursor = transaction
+                    .query_stream("SELECT generate_series(1, 101)".to_string(), vec![])
+                    .await
+                    .expect("open transaction cursor larger than one batch");
+                let first = cursor
+                    .get_next()
+                    .await
+                    .expect("read first cursor batch")
+                    .expect("nonempty cursor");
+                assert_eq!(first.len(), 2, "configured cursor batch size");
+                Some(cursor)
+            } else {
+                assert_eq!(behavior, "drop");
+                None
+            };
+            if behavior == "cursor-commit" {
+                let mut commit = Box::pin(transaction.commit());
+                std::future::poll_fn(|cx| {
+                    assert!(commit.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                if schedule == b'1' {
+                    drop(commit);
+                } else {
+                    std::mem::forget(commit);
+                }
+                connection
+                    .query("SELECT 1".to_string(), vec![])
+                    .await
+                    .expect("recorded query after selecting commit");
+                // Keep the SQLx cursor's transaction mutex held until trapped Store cleanup.
+                std::mem::forget(cursor);
+                stdout
+                    .write(b"transaction-ready".to_vec())
+                    .await
+                    .expect("ready marker");
+                stdout.finish().await.expect("finish ready marker");
+                panic!("selected commit blocked on cursor followed by isolated tool trap");
+            }
             let mut transaction = Some(transaction);
             if schedule == b'1' {
                 drop(transaction.take());
             }
             connection
-                .query("SELECT 1", vec![])
+                .query("SELECT 1".to_string(), vec![])
+                .await
                 .expect("intervening recorded query");
             // The live trapped Store owns the handle until disposal. Replay can collect it
             // earlier, but must retain the same rollback terminal through Store destruction.
-            std::mem::forget(transaction);
+            std::mem::forget((transaction, cursor));
+            stdout
+                .write(b"transaction-ready".to_vec())
+                .await
+                .expect("ready marker");
+            stdout.finish().await.expect("finish ready marker");
             panic!("transaction drop followed by isolated tool trap");
         }
         if mode.starts_with("http-") {
@@ -2308,6 +2480,45 @@ impl Streaming for StreamingImpl {
         if mode == "caller" {
             return write_text(stdout, caller_text(context.caller())).await;
         }
+        if mode == "start-up-caller" {
+            let start_up = START_UP_CALLER.get().map_or("not set", String::as_str);
+            return write_text(
+                stdout,
+                format!("{start_up}\n{}", caller_text(context.caller())),
+            )
+            .await;
+        }
+        if let Some(name) = mode.strip_prefix("late-create-agent:") {
+            // A task of the body creates another agent once the body has returned its result. It
+            // waits on a signal that the body sets right before it returns. The executor drops a
+            // returned tool Store's pending calls, so the task makes only this one call.
+            let signal = Rc::new(RefCell::new((false, None::<Waker>)));
+            let wait = signal.clone();
+            let name = name.to_string();
+            spawn_local(async move {
+                std::future::poll_fn(|cx| {
+                    let mut state = wait.borrow_mut();
+                    if state.0 {
+                        Poll::Ready(())
+                    } else {
+                        state.1 = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await;
+                let _created = CallerReportClient::upsert(name);
+            });
+            let summary = write_text(stdout, "started".to_string()).await;
+            let waker = {
+                let mut state = signal.borrow_mut();
+                state.0 = true;
+                state.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            return summary;
+        }
         if mode == "nested-caller" {
             let nested = run_nested_caller().await;
             return write_text(
@@ -2340,14 +2551,19 @@ impl Streaming for StreamingImpl {
         if let Some(name) = mode.strip_prefix("schedule-bump:") {
             CallerReportClient::upsert(name.to_string())
                 .schedule_bump(two_seconds_from_now())
+                .await
                 .expect("schedule bump");
             return write_text(stdout, "scheduled".to_string()).await;
         }
         if let Some(name) = mode.strip_prefix("schedule-and-cancel-bump:") {
-            let token = CallerReportClient::upsert(name.to_string())
-                .schedule_cancelable_bump(two_seconds_from_now())
-                .expect("schedule cancelable bump");
-            token.cancel();
+            let invocation = CallerReportClient::upsert(name.to_string())
+                .schedule_bump(two_seconds_from_now())
+                .await
+                .expect("schedule bump");
+            assert!(
+                invocation.cancel().await.expect("cancel scheduled bump"),
+                "a scheduled bump that has not started must be cancellable"
+            );
             return write_text(stdout, "cancelled".to_string()).await;
         }
         if let Some(script) = mode.strip_prefix("bash:") {

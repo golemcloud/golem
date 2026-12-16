@@ -594,6 +594,7 @@ fn filesystem_snapshots_enabled_config_reads_the_upload_settings() {
         "repository_key": KEY,
         "max_concurrent_uploads": 3,
         "max_concurrent_restores": 5,
+        "snapshot_read_idle_timeout": "7s",
         "confirmation_wait": "10s",
         "store_check_limit": "3s",
         "capture_wait": "2s",
@@ -614,6 +615,7 @@ fn filesystem_snapshots_enabled_config_reads_the_upload_settings() {
         (
             uploads.max_concurrent_uploads().get(),
             uploads.max_concurrent_restores().get(),
+            uploads.snapshot_read_idle_timeout(),
             uploads.confirmation_wait(),
             uploads.store_check_limit(),
             uploads.capture_wait(),
@@ -625,6 +627,7 @@ fn filesystem_snapshots_enabled_config_reads_the_upload_settings() {
         (
             3,
             5,
+            Duration::from_secs(7),
             Duration::from_secs(10),
             Duration::from_secs(3),
             Duration::from_secs(2),
@@ -651,6 +654,7 @@ fn filesystem_snapshots_enabled_config_gives_the_upload_defaults() {
         (
             uploads.max_concurrent_uploads().get(),
             uploads.max_concurrent_restores().get(),
+            uploads.snapshot_read_idle_timeout(),
             uploads.confirmation_wait(),
             uploads.store_check_limit(),
             uploads.capture_wait(),
@@ -662,6 +666,7 @@ fn filesystem_snapshots_enabled_config_gives_the_upload_defaults() {
         (
             4,
             8,
+            Duration::from_secs(60),
             Duration::from_secs(60),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -768,6 +773,10 @@ fn filesystem_snapshots_enabled_config_refuses_zero_counts_zero_waits_and_a_bad_
         (
             json!({ "repository_key": KEY, "max_concurrent_restores": 0 }),
             "max_concurrent_restores must be greater than zero",
+        ),
+        (
+            json!({ "repository_key": KEY, "snapshot_read_idle_timeout": "0s" }),
+            "snapshot_read_idle_timeout must be greater than zero",
         ),
         (
             json!({ "repository_key": KEY, "confirmation_wait": "0s" }),
@@ -927,17 +936,31 @@ fn the_golem_issuer_is_not_a_configuration_key_of_the_executor() {
             "https://id.acme.example",
         );
         let config = super::make_config_loader().load()?;
-        // The registry service gives the issuer at start, whatever the environment says.
-        assert_eq!(config.golem_issuer, None);
+        // Registration supplies the issuer, whatever the environment says.
+        assert!(config.golem_issuer.get().is_none());
         Ok(())
     });
 }
 
 #[test]
-fn set_golem_issuer_keeps_the_value_that_the_registry_gave() {
+fn set_golem_issuer_pins_the_issuer_that_the_embedder_supplies() {
     let issuer: golem_common::model::golem_issuer::GolemIssuer =
         "https://id.acme.example".parse().unwrap();
     let mut config = GolemConfig::default();
     config.set_golem_issuer(issuer.clone());
     assert_eq!(config.resolved_golem_issuer(), &issuer);
+}
+
+#[test]
+fn an_embedder_issuer_reaches_configuration_cloned_before_it_was_set() {
+    let issuer = "https://issuer.golem-test.example".parse().unwrap();
+    let mut config = GolemConfig::default();
+    let services_config = config.clone();
+
+    config.set_golem_issuer(issuer);
+
+    assert_eq!(
+        services_config.resolved_golem_issuer(),
+        config.resolved_golem_issuer()
+    );
 }

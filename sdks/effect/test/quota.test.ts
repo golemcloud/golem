@@ -175,8 +175,7 @@ describe("Quota — operational API", () => {
         Quota.withReservation(token, 50n, () =>
           Effect.gen(function* () {
             bodyEntered = true
-            yield* Effect.never
-            return { used: 999n, value: "unreachable" }
+            return yield* Effect.never
           }),
         ),
       )

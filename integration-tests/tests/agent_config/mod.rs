@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod context;
 mod local_agent_config;
 mod rpc;
 mod shared_agent_config;
 mod ts_optional_group_agent_config;
 
 use crate::Tracing;
-use convert_case::ccase;
+use context::{RustTestContext, TestContext, TsTestContext};
 use golem_test_framework::config::EnvBasedTestDependencies;
 use std::sync::Arc;
 use test_r::{inherit_test_dep, test_dep};
@@ -26,56 +27,12 @@ use test_r::{inherit_test_dep, test_dep};
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
 
-trait TestContext: std::fmt::Debug + Send + Sync {
-    fn test_component_file(&self) -> &'static str;
-    fn test_component_name(&self) -> &'static str;
-    fn agent_method_name(&self) -> &'static str;
-
-    fn case_config_path_segment(&self, segment: &str) -> String;
-}
-
 #[test_dep(scope = PerWorker, tagged_as = "ts")]
 fn test_context_ts() -> Arc<dyn TestContext> {
-    #[derive(Debug)]
-    struct TsTestContext;
-
-    impl TestContext for TsTestContext {
-        fn test_component_file(&self) -> &'static str {
-            "golem_it_agent_sdk_ts"
-        }
-        fn test_component_name(&self) -> &'static str {
-            "golem-it:agent-sdk-ts"
-        }
-        fn agent_method_name(&self) -> &'static str {
-            "echoLocalConfig"
-        }
-        fn case_config_path_segment(&self, segment: &str) -> String {
-            ccase!(kebab -> camel, segment)
-        }
-    }
-
     Arc::new(TsTestContext)
 }
 
 #[test_dep(scope = PerWorker, tagged_as = "rust")]
 fn test_context_rust() -> Arc<dyn TestContext> {
-    #[derive(Debug)]
-    struct TsTestContext;
-
-    impl TestContext for TsTestContext {
-        fn test_component_file(&self) -> &'static str {
-            "golem_it_agent_sdk_rust_release"
-        }
-        fn test_component_name(&self) -> &'static str {
-            "golem-it:agent-sdk-rust"
-        }
-        fn agent_method_name(&self) -> &'static str {
-            "echo_local_config"
-        }
-        fn case_config_path_segment(&self, segment: &str) -> String {
-            ccase!(kebab -> snake, segment)
-        }
-    }
-
-    Arc::new(TsTestContext)
+    Arc::new(RustTestContext)
 }

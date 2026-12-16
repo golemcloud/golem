@@ -257,7 +257,6 @@ catalog! {
     ListAgents("list-agents") => [(Verb::Agent(AgentVerb::View), None, [Environment])]
         rows ViewAgent,
     DeleteAgent("delete-agent") => [(Verb::Agent(AgentVerb::Delete), None, [Agent])],
-    InterruptAgent("interrupt-agent") => [(Verb::Agent(AgentVerb::Interrupt), None, [Agent])],
     ResumeAgent("resume-agent") => [(Verb::Agent(AgentVerb::Resume), None, [Agent])],
     UpdateAgentRevision("update-agent-revision") => [
         (Verb::Agent(AgentVerb::UpdateRevision), None, [Agent]),
@@ -536,6 +535,26 @@ catalog! {
     /// Reading another tool's environment variables is management inspection: `view` on that
     /// tool. A tool reads its own environment variables with no decision.
     InspectToolEnvVars("inspect-tool-env-vars") => [(Verb::Tool(ToolVerb::View), None, [Tool])],
+
+    // Management: descriptions and live output, appended (the binary encoding is the position).
+
+    /// The description of a tool by name. A tool is not a 5.3 Rule 21 kind, so a denial is a
+    /// `403`.
+    ViewTool("view-tool") => [(Verb::Tool(ToolVerb::View), None, [Tool])],
+    /// The description of a tool bound to an agent: `view` on the agent, then `view` on a tool of
+    /// the agent's environment. The agent part comes first, so that an agent the caller may not
+    /// see looks unknown before the tool is named.
+    ViewHostedTool("view-hosted-tool") => [
+        (Verb::Agent(AgentVerb::View), None, [Agent]),
+        (Verb::Tool(ToolVerb::View), None, [Tool]),
+    ] linked by [SameEnvironment(0, 1)],
+    /// A live output connection to an agent. It names no invocation and can carry the output of
+    /// every invocation of the agent, so it is invocation `read` on the agent, decided once, when
+    /// the connection opens. Without the grant the connection does not open; it never opens and
+    /// holds back the output of some invocations.
+    ReadAgentOutput("read-agent-output") => [
+        (Verb::Invocation(InvocationVerb::Read), None, [Agent]),
+    ],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class

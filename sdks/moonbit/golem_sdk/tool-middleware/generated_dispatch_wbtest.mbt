@@ -125,7 +125,8 @@ fn projected_stdout_producer(
 }
 
 ///|
-priv suberror ProjectedStdoutSourceFailure derive(Debug)
+#derive(Debug)
+priv suberror ProjectedStdoutSourceFailure
 
 ///|
 #warnings("-unused_async")

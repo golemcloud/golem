@@ -1,8 +1,9 @@
 ///|
 /// Safe categories only: provider document contents are never included.
+#derive(Eq)
 pub suberror OpenApiJsonError {
   OpenApiJsonError(String)
-} derive(Eq)
+}
 
 ///|
 /// Serializes a JSON OpenAPI document without fetching or resolving references.
@@ -45,7 +46,7 @@ fn openapi_string(value : String) -> String raise OpenApiJsonError {
   if decoded != value {
     raise OpenApiJsonError("invalid-unicode")
   }
-  value.to_json().stringify()
+  ToJson::to_json(value).stringify()
 }
 
 ///|

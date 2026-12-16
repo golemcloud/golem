@@ -1,19 +1,21 @@
 ///|
 /// A task record
 #derive.golem_schema
+#derive(ToJson, @json.FromJson)
 pub(all) struct Task {
   id : Int
   title : String
   mut completed : Bool
   created_at : String
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 /// Request to create a new task
 #derive.golem_schema
+#derive(ToJson, @json.FromJson)
 pub(all) struct CreateTaskRequest {
   title : String
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 /// Task agent in MoonBit

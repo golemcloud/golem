@@ -18,15 +18,16 @@ pub fn[T : @json.FromJson] json_reader(String, offset? : String, cursor? : Strin
 
 pub fn[T] json_reader_with_codec(String, (String) -> T raise, offset? : String, cursor? : String, transport? : @durable-streams.DurableStreamTransport, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32, idle_delay_ms? : UInt64) -> Reader[T] raise
 
-pub fn[T : ToJson] json_writer(String, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[T] raise
+pub fn[T : @json.ToJson] json_writer(String, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[T] raise
 
 pub fn[T] json_writer_with_codec(String, (T) -> String raise, producer_id? : String, epoch? : UInt64, auth? : @types.Secret, timeout_ms? : UInt64, max_retries? : Int32) -> Writer[T] raise
 
 // Errors
+#derive(@debug.Debug)
 pub suberror DurableStreamError {
   Remote(@durable-streams.DurableStreamError)
   InvalidState(String)
-} derive(@debug.Debug)
+}
 
 // Types and methods
 pub struct Reader[T] {

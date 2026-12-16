@@ -45,11 +45,12 @@ use crate::services::{HasAll, HasOplog, HasWorker, worker_enumeration};
 use crate::worker::instance::{OwnerExecution, OwnerRuntimeResources};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker, WorkerDeletionHook};
 use async_trait::async_trait;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
+use golem_common::model::caller::Caller;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
@@ -59,6 +60,7 @@ use golem_common::model::oplog::{
     AgentError, HostResponseEntityInvocation, OplogEntry, SnapshotAssistedUpdateDetails,
 };
 use golem_common::model::regions::OplogRegion;
+use golem_common::model::tool::CompiledToolBinding;
 use golem_common::model::{
     AgentId, AgentInvocationOutput, AgentStatusRecord, InvocationId, OplogIndex, OwnedAgentId,
 };
@@ -68,8 +70,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
-use wasmtime::component::Instance;
-use wasmtime::{ResourceLimiterAsync, Store};
+use wasmtime::ResourceLimiterAsync;
 use wasmtime_wasi::WasiView;
 use wasmtime_wasi_http::WasiHttpView;
 
@@ -185,6 +186,9 @@ pub trait ReplayAdmissionHook: Send + Sync {
     /// Runs synchronously on the Store-holding direct path right before a positional replay
     /// read expecting the `expected` marker entry.
     fn before_positional_replay_read(&self, expected: &str);
+
+    /// Runs synchronously while the Store queues an intercepted HTTP write acknowledgement.
+    fn http_request_write_ready(&self, _function: &'static str) {}
 }
 
 /// WorkerCtx is the primary customization and extension point of worker executor. It is the context
@@ -379,11 +383,34 @@ pub trait WorkerCtx:
     fn max_disk_space(&self) -> u64;
 }
 
+/// The identity of a call into an entity Store: the caller of the call, and the tool that the
+/// entity wraps when it is a middleware layer. The Store installs both with the invocation, before
+/// it starts the component, and removes both with it.
+#[derive(Clone, Debug)]
+pub struct EntityCallIdentity {
+    /// The caller that the code of the invocation reads.
+    pub caller: Caller,
+    /// The tool that a middleware layer wraps. The layer's own calls carry its identity.
+    pub middleware_wrapped_tool: Option<CompiledToolBinding>,
+}
+
+impl EntityCallIdentity {
+    /// The identity of a call into an entity that is not a middleware layer.
+    pub fn new(caller: Caller) -> Self {
+        Self {
+            caller,
+            middleware_wrapped_tool: None,
+        }
+    }
+}
+
 /// Installs the per-call identity used while a transient entity Store executes.
 pub trait EntityInvocationManagement {
+    /// Installs the entity invocation that the Store runs, with the identity of its call, before
+    /// the Store starts the component; or removes the invocation with that identity.
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError>;
 
     fn entity_invocation_scope(&self) -> Option<&EntityInvocationScope>;
@@ -593,7 +620,7 @@ pub trait UpdateManagement {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send;
@@ -616,7 +643,7 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
         latest_worker_status: &AgentStatusRecord,
     ) -> impl Future<Output = Result<Option<LastError>, crate::services::oplog::UnreadableOplog>> + Send;
 
-    /// Prepares a wasmtime instance after it has been created, but before it can be invoked.
+    /// Prepares a primary runtime after it has been created, but before it can be invoked.
     /// This can be used to restore the previous state of the worker, but by general it can be no-op.
     ///
     /// If the result is:
@@ -628,8 +655,7 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
     /// - Ok(PreparedInstance::Retry(RetryDecision::None)) - the preparation has been interrupted and should not be retried, but it is not an error (example: suspend after resuming a previously interrupted invocation)
     fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut Store<Ctx>,
+        runtime: &mut crate::worker::instance::PrimaryRuntime<Ctx>,
     ) -> impl Future<Output = Result<PreparedInstance, WorkerExecutorError>> + Send;
 
     /// Callback called when the executor's shard assignment has been changed

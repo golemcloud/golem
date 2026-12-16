@@ -568,11 +568,14 @@ impl MoonBitBridgeGenerator {
         } else {
             self.type_derives()
         };
+        if !derives.is_empty() {
+            writer.line(derives);
+        }
         match resolved {
             SchemaType::Record { fields, .. } => {
                 let field_names = self.record_field_idents(fields);
                 if fields.is_empty() {
-                    writer.line(format!("pub(all) struct {name} {{}} {}", derives));
+                    writer.line(format!("pub(all) struct {name} {{}}"));
                 } else {
                     writer.line(format!("pub(all) struct {name} {{"));
                     writer.indent();
@@ -581,7 +584,7 @@ impl MoonBitBridgeGenerator {
                         writer.line(format!("{} : {field_type}", field_names[idx]));
                     }
                     writer.dedent();
-                    writer.line(format!("}} {derives}"));
+                    writer.line("}");
                 }
             }
             SchemaType::Variant { cases, .. } => {
@@ -598,7 +601,7 @@ impl MoonBitBridgeGenerator {
                     }
                 }
                 writer.dedent();
-                writer.line(format!("}} {derives}"));
+                writer.line("}");
             }
             SchemaType::Enum { cases, .. } => {
                 let case_names = self.variant_case_idents(cases.iter().map(|c| c.as_str()));
@@ -608,12 +611,12 @@ impl MoonBitBridgeGenerator {
                     writer.line(case_name.clone());
                 }
                 writer.dedent();
-                writer.line(format!("}} {derives}"));
+                writer.line("}");
             }
             SchemaType::Flags { flags, .. } => {
                 let flag_names = self.record_field_idents_from(flags.iter().map(|f| f.as_str()));
                 if flag_names.is_empty() {
-                    writer.line(format!("pub(all) struct {name} {{}} {}", derives));
+                    writer.line(format!("pub(all) struct {name} {{}}"));
                 } else {
                     writer.line(format!("pub(all) struct {name} {{"));
                     writer.indent();
@@ -621,7 +624,7 @@ impl MoonBitBridgeGenerator {
                         writer.line(format!("{flag_name} : Bool"));
                     }
                     writer.dedent();
-                    writer.line(format!("}} {derives}"));
+                    writer.line("}");
                 }
             }
             SchemaType::Union { spec, .. } => {
@@ -634,7 +637,7 @@ impl MoonBitBridgeGenerator {
                     writer.line(format!("{}({payload_type})", branch_names[idx]));
                 }
                 writer.dedent();
-                writer.line(format!("}} {derives}"));
+                writer.line("}");
             }
             other => {
                 bail!("Unexpected non-composite type reached write_type_definition: {other:?}")
@@ -657,8 +660,8 @@ impl MoonBitBridgeGenerator {
 
     fn type_derives(&self) -> &'static str {
         match self.mode {
-            MoonBitBridgeMode::ExternalRest => "derive(Debug, Eq)",
-            MoonBitBridgeMode::GuestWasmRpc => "derive(Eq)",
+            MoonBitBridgeMode::ExternalRest => "#derive(Debug, Eq)",
+            MoonBitBridgeMode::GuestWasmRpc => "#derive(Eq)",
         }
     }
 
@@ -738,13 +741,6 @@ impl MoonBitBridgeGenerator {
         for mm in &self.multimodals {
             writer
                 .doc("A multimodal value: a sequence of modality items, each carrying a payload.");
-            writer.line(format!("pub(all) enum {} {{", mm.name));
-            writer.indent();
-            for (idx, (_, payload)) in mm.cases.iter().enumerate() {
-                let ty = self.type_reference(payload)?;
-                writer.line(format!("{}({ty})", mm.case_idents[idx]));
-            }
-            writer.dedent();
             let mut derives = self.type_derives();
             if self.mode == MoonBitBridgeMode::GuestWasmRpc {
                 for (_, payload) in &mm.cases {
@@ -759,7 +755,17 @@ impl MoonBitBridgeGenerator {
                     }
                 }
             }
-            writer.line(format!("}} {derives}"));
+            if !derives.is_empty() {
+                writer.line(derives);
+            }
+            writer.line(format!("pub(all) enum {} {{", mm.name));
+            writer.indent();
+            for (idx, (_, payload)) in mm.cases.iter().enumerate() {
+                let ty = self.type_reference(payload)?;
+                writer.line(format!("{}({ty})", mm.case_idents[idx]));
+            }
+            writer.dedent();
+            writer.line("}");
             if !derives.is_empty() {
                 self.write_type_extensions(writer, &mm.name);
             }
@@ -836,23 +842,26 @@ impl MoonBitBridgeGenerator {
     }
 
     fn write_guest_codec_support(&self, writer: &mut MoonBitWriter) {
-        let source = r#"pub(all) suberror CodecError { CodecError(String) } derive(Debug, Eq)
+        let source = r#"#derive(Debug, Eq)
+pub(all) suberror CodecError { CodecError(String) }
 
 pub extend CodecError with Debug::{to_repr}
 pub extend CodecError with Eq::{equal, not_equal}
 
+#derive(Debug, Eq)
 pub(all) enum UnstructuredText {
   Inline(String, String?)
   Url(String)
-} derive(Debug, Eq)
+}
 
 pub extend UnstructuredText with Debug::{to_repr}
 pub extend UnstructuredText with Eq::{equal, not_equal}
 
+#derive(Debug, Eq)
 pub(all) enum UnstructuredBinary {
   Inline(FixedArray[Byte], String?)
   Url(String)
-} derive(Debug, Eq)
+}
 
 pub extend UnstructuredBinary with Debug::{to_repr}
 pub extend UnstructuredBinary with Eq::{equal, not_equal}
@@ -1575,7 +1584,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
         // argument card.
         writer.line("self.client.check_scope_card(scope_card?)");
         self.write_guest_invocation_input(writer, &method.input_schema, "input", &method.name)?;
-        match decode {
+        match &decode {
             None if ephemeral => {
                 writer.line(format!(
                     "let response = self.client.invoke_and_await({method_name}, input, scope_card?)"
@@ -1611,9 +1620,9 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                     writer.line("errdefer value.release_resources(@model_host.resource_drops())");
                 }
                 if ephemeral {
-                    writer.line(format!("let decoded = {decode} catch {{"));
+                    writer.line(format!("let decoded = try {{ {decode} }} catch {{"));
                 } else {
-                    writer.line(format!("{decode} catch {{"));
+                    writer.line(format!("try {{ {decode} }} catch {{"));
                 }
                 writer.indent();
                 writer.line(format!(
@@ -1642,72 +1651,89 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
         if method.uses_streams(&self.agent_type.schema) {
             return Ok(());
         }
-        let trigger_ret_ty = if ephemeral {
-            "@rpc.InvocationMetadata"
-        } else {
-            "Unit"
+        let handle_ty = format!("@rpc.Invocation[{ret_ty}]");
+        let decode_output = |writer: &mut MoonBitWriter| match &decode {
+            None => writer.line("_ => (),"),
+            Some(decode) => {
+                writer.line("fn(output) raise {");
+                writer.indent();
+                writer.line("match output {");
+                writer.indent();
+                writer.line("Some(tree) => {");
+                writer.indent();
+                writer.line("let value = @model_host.schema_value_from_wit(tree) catch {");
+                writer.indent();
+                writer.line(format!(
+                    "error => raise @common.AgentError::InvalidType({} + repr(error))",
+                    moonbit_string_literal(&format!("{context}: "))
+                ));
+                writer.dedent();
+                writer.line("}");
+                writer.line(format!("try {{ {decode} }} catch {{"));
+                writer.indent();
+                writer.line(format!(
+                    "error => raise @common.AgentError::InvalidType({} + repr(error))",
+                    moonbit_string_literal(&format!("{context}: "))
+                ));
+                writer.dedent();
+                writer.line("}");
+                writer.dedent();
+                writer.line("}");
+                writer.line(format!(
+                    "None => raise @common.AgentError::InvalidType({})",
+                    moonbit_string_literal(&format!("{context}: expected a value"))
+                ));
+                writer.dedent();
+                writer.line("}");
+                writer.dedent();
+                writer.line("},");
+            }
         };
+
         writer.line("#warnings(\"-unused_try\")");
         writer.line(format!(
-            "pub fn {client}::trigger_{base}(self : {self_decls}) -> {trigger_ret_ty} raise @common.AgentError {{"
+            "pub async fn {client}::trigger_{base}(self : {self_decls}) -> {handle_ty} {{"
         ));
         writer.indent();
         self.write_guest_invocation_input(writer, &method.input_schema, "input", &method.name)?;
-        if ephemeral {
-            writer.line(format!("self.client.invoke({method_name}, input)"));
-        } else {
-            writer.line(format!("let _ = self.client.invoke({method_name}, input)"));
-        }
+        writer.line(format!("self.client.trigger({method_name}, input,"));
+        writer.indent();
+        decode_output(writer);
+        writer.dedent();
+        writer.line(")");
         writer.dedent();
         writer.line("}");
         writer.blank();
 
         let schedule_decls = prepend_param("scheduled_at : @systemClock.Instant", &param_decls);
         let schedule_self_decls = prepend_self_decl(client, &schedule_decls);
-        let schedule_ret_ty = if ephemeral {
-            "@rpc.ScheduledInvocationReceipt"
-        } else {
-            "Unit"
-        };
         writer.line("#warnings(\"-unused_try\")");
         writer.line(format!(
-            "pub fn {client}::schedule_{base}(self : {schedule_self_decls}) -> {schedule_ret_ty} raise @common.AgentError {{"
+            "pub async fn {client}::schedule_{base}(self : {schedule_self_decls}) -> {handle_ty} {{"
         ));
         writer.indent();
         self.write_guest_invocation_input(writer, &method.input_schema, "input", &method.name)?;
-        if ephemeral {
-            writer.line(format!(
-                "self.client.schedule_invocation(scheduled_at, {method_name}, input)"
-            ));
-        } else {
-            writer.line(format!(
-                "let _ = self.client.schedule_invocation(scheduled_at, {method_name}, input)"
-            ));
-        }
+        writer.line(format!(
+            "self.client.schedule(scheduled_at, {method_name}, input,"
+        ));
+        writer.indent();
+        decode_output(writer);
+        writer.dedent();
+        writer.line(")");
         writer.dedent();
         writer.line("}");
         writer.blank();
 
-        let schedule_cancelable_ret_ty = if ephemeral {
-            "@rpc.CancelableScheduledInvocationReceipt"
-        } else {
-            "@agentHost.CancellationToken"
-        };
         writer.line("#warnings(\"-unused_try\")");
         writer.line(format!(
-            "pub fn {client}::schedule_cancelable_{base}(self : {schedule_self_decls}) -> {schedule_cancelable_ret_ty} raise @common.AgentError {{"
+            "pub fn {client}::get_{base}_invocation(id : @rpc.InvocationId) -> {handle_ty} {{"
         ));
         writer.indent();
-        self.write_guest_invocation_input(writer, &method.input_schema, "input", &method.name)?;
-        if ephemeral {
-            writer.line(format!(
-                "self.client.schedule_cancelable_invocation(scheduled_at, {method_name}, input)"
-            ));
-        } else {
-            writer.line(format!(
-                "self.client.schedule_cancelable_invocation(scheduled_at, {method_name}, input).cancellation_token"
-            ));
-        }
+        writer.line("@rpc.Invocation::get(id,");
+        writer.indent();
+        decode_output(writer);
+        writer.dedent();
+        writer.line(")");
         writer.dedent();
         writer.line("}");
         writer.blank();
@@ -2276,10 +2302,11 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
     /// Computes the base identifier for every method's wrappers in one pass.
     ///
     /// Each method emits three associated functions: `<base>` (await),
-    /// `trigger_<base>`, and `schedule_<base>`. A base is chosen so that all
-    /// three names are free of the reserved associated-function names and of
-    /// every name already claimed by an earlier method (its base and its
-    /// `trigger_`/`schedule_` forms), so distinct methods whose names normalize
+    /// `trigger_<base>`, and `schedule_<base>`; the guest bridge also emits
+    /// `get_<base>_invocation`. A base is chosen so that all these names are
+    /// free of the reserved associated-function names and of every name
+    /// already claimed by an earlier method (its base and its derived
+    /// forms), so distinct methods whose names normalize
     /// to the same identifier — or whose names collide with another method's
     /// generated `trigger_`/`schedule_` wrapper — never produce duplicate
     /// definitions. Wire encoding uses the original method name, so renaming a
@@ -2311,7 +2338,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 || used.contains(&format!("trigger_{candidate}"))
                 || used.contains(&format!("schedule_{candidate}"))
                 || (self.mode == MoonBitBridgeMode::GuestWasmRpc
-                    && used.contains(&format!("schedule_cancelable_{candidate}")))
+                    && used.contains(&format!("get_{candidate}_invocation")))
             {
                 candidate = format!("{ident}_{n}");
                 n += 1;
@@ -2320,7 +2347,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
             used.insert(format!("trigger_{candidate}"));
             used.insert(format!("schedule_{candidate}"));
             if self.mode == MoonBitBridgeMode::GuestWasmRpc {
-                used.insert(format!("schedule_cancelable_{candidate}"));
+                used.insert(format!("get_{candidate}_invocation"));
             }
             bases.push(candidate);
         }
@@ -3755,6 +3782,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         };
         let dir = TempDir::new().unwrap();
         let target = Utf8Path::from_path(dir.path()).unwrap();
@@ -3822,6 +3850,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         };
         let dir = TempDir::new().unwrap();
         let target = Utf8Path::from_path(dir.path()).unwrap();
@@ -3841,6 +3870,6 @@ mod tests {
         assert!(!client.contains("trigger_exchange"));
         assert!(!client.contains("schedule_exchange"));
         let manifest = std::fs::read_to_string(target.join("moon.mod")).unwrap();
-        assert!(manifest.contains("\"moonbitlang/async@0.21.2\""));
+        assert!(manifest.contains("\"moonbitlang/async@0.22.11\""));
     }
 }

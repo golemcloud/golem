@@ -85,6 +85,32 @@ pub(super) type InvocationSessionStream =
 
 type ResponseLease = Arc<std::sync::Mutex<Option<Arc<crate::worker::EphemeralResponseLease>>>>;
 
+/// Frames and attachment aborts share one FIFO; an abort is not a session completion.
+#[derive(Clone)]
+pub struct InvocationSessionSender(mpsc::Sender<Result<InvocationResponse, Status>>);
+
+impl InvocationSessionSender {
+    pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<Result<InvocationResponse, Status>>) {
+        let (sender, receiver) = mpsc::channel(capacity);
+        (Self(sender), receiver)
+    }
+
+    pub async fn send(
+        &self,
+        response: InvocationResponse,
+    ) -> Result<(), mpsc::error::SendError<Result<InvocationResponse, Status>>> {
+        self.0.send(Ok(response)).await
+    }
+
+    async fn abort(&self, error: Status) {
+        let _ = self.0.send(Err(error)).await;
+    }
+
+    async fn closed(&self) {
+        self.0.closed().await;
+    }
+}
+
 pub(super) async fn invoke_agent_session<
     Ctx: WorkerCtx,
     Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static,
@@ -95,7 +121,7 @@ pub(super) async fn invoke_agent_session<
     let mut inbound = request.into_inner();
     // A decode failure has no invocation identity and must remain a transport error.
     let first = inbound.message().await?;
-    let (responses, receiver) = mpsc::channel(32);
+    let (responses, receiver) = InvocationSessionSender::channel(32);
     let response_lease = ResponseLease::default();
     let handler_lease = response_lease.clone();
     let executor = (*executor).clone();
@@ -126,16 +152,16 @@ pub(super) async fn invoke_agent_session<
 }
 
 fn retained_response_stream(
-    receiver: mpsc::Receiver<InvocationResponse>,
+    receiver: mpsc::Receiver<Result<InvocationResponse, Status>>,
     response_lease: ResponseLease,
 ) -> InvocationSessionStream {
     Box::pin(futures::stream::unfold(
-        (receiver, response_lease),
-        |(mut receiver, lease)| async move {
-            receiver
-                .recv()
-                .await
-                .map(|response| (Ok(response), (receiver, lease)))
+        (Some(receiver), response_lease),
+        |(receiver, lease)| async move {
+            let mut receiver = receiver?;
+            let response = receiver.recv().await?;
+            let next = response.is_ok().then_some(receiver);
+            Some((response, (next, lease)))
         },
     ))
 }
@@ -187,10 +213,11 @@ use request::{effective_session_identity, require_expected_callee_fingerprint};
 
 mod response;
 use response::{
+    ResumeIdentity, abort_worker_failure, end_unless_current_attachment,
     persisted_invocation_result, persisted_result_and_finished, pre_acceptance_rejection_reason,
-    rejection_worker_error, send_attachment_revocation, send_protocol_failure, send_rejection,
-    send_rejection_with_worker_error, send_resumed_finished, send_unvalidated_rejection,
-    send_worker_failure,
+    resume_preparation_failure, resume_rejection, send_attachment_revocation, send_or_abort,
+    send_protocol_failure, send_rejection, send_rejection_with_worker_error, send_resumed_finished,
+    send_unvalidated_rejection, send_worker_failure, start_preparation_failure,
 };
 
 mod attachment;

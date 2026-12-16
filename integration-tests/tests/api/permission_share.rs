@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreatePermissionShareError,
-    RegistryServiceGetPermissionShareError,
-};
+use golem_client::api::RegistryServiceClient;
+use golem_common::model::api::error_code;
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName, PermissionShareUpdate,
 };
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_test_framework::dsl::TestDslExtended;
+use integration_tests::api_error::assert_api_error;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test};
 
@@ -42,7 +42,7 @@ async fn create_list_update_and_delete_permission_share(
     let owner = deps.user().await?;
     let target = deps.user().await?;
 
-    let client = deps.registry_service().client(&owner.token).await;
+    let client = owner.registry_service_client().await;
 
     let creation = PermissionShareCreation {
         target_account_email: target.account_email.clone(),
@@ -84,7 +84,7 @@ async fn create_list_update_and_delete_permission_share(
     }
 
     {
-        let target_client = deps.registry_service().client(&target.token).await;
+        let target_client = target.registry_service_client().await;
         let received = target_client
             .list_received_permission_shares(&target.account_id.0)
             .await?;
@@ -112,12 +112,7 @@ async fn create_list_update_and_delete_permission_share(
         .await?;
 
     let deleted_get = client.get_permission_share(&updated.id.0).await;
-    assert!(matches!(
-        deleted_get,
-        Err(golem_client::Error::Item(
-            RegistryServiceGetPermissionShareError::Error404(_)
-        ))
-    ));
+    assert_api_error(&deleted_get, 404, error_code::PERMISSION_SHARE_NOT_FOUND);
 
     let owned = client
         .list_owned_permission_shares(&owner.account_id.0)
@@ -136,7 +131,7 @@ async fn permission_share_names_are_unique_per_owner(
     let target_1 = deps.user().await?;
     let target_2 = deps.user().await?;
 
-    let client = deps.registry_service().client(&owner.token).await;
+    let client = owner.registry_service_client().await;
 
     let creation = PermissionShareCreation {
         target_account_email: target_1.account_email.clone(),
@@ -163,12 +158,7 @@ async fn permission_share_names_are_unique_per_owner(
     let result = client
         .create_permission_share(&owner.account_id.0, &duplicate)
         .await;
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreatePermissionShareError::Error409(_)
-        ))
-    ));
+    assert_api_error(&result, 409, error_code::PERMISSION_SHARE_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -182,7 +172,7 @@ async fn permission_share_rejects_third_party_recipient(
     let target = deps.user().await?;
     let third_party = deps.user().await?;
 
-    let client = deps.registry_service().client(&owner.token).await;
+    let client = owner.registry_service_client().await;
 
     let creation = PermissionShareCreation {
         target_account_email: target.account_email.clone(),
@@ -198,12 +188,7 @@ async fn permission_share_rejects_third_party_recipient(
         .create_permission_share(&owner.account_id.0, &creation)
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreatePermissionShareError::Error400(_)
-        ))
-    ));
+    assert_api_error(&result, 400, error_code::INVALID_PERMISSION_SHARE_GRANT);
 
     Ok(())
 }
@@ -217,7 +202,7 @@ async fn permission_share_rejects_non_derivable_grant(
     let other_owner = deps.user().await?;
     let target = deps.user().await?;
 
-    let client = deps.registry_service().client(&owner.token).await;
+    let client = owner.registry_service_client().await;
 
     let creation = PermissionShareCreation {
         target_account_email: target.account_email.clone(),
@@ -233,12 +218,7 @@ async fn permission_share_rejects_non_derivable_grant(
         .create_permission_share(&owner.account_id.0, &creation)
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreatePermissionShareError::Error403(_)
-        ))
-    ));
+    assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
 
     Ok(())
 }

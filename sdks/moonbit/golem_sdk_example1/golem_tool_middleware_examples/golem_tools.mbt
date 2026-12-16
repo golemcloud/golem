@@ -24,10 +24,7 @@ fn __golem_tool_concat_globals(
 
 ///|
 ///
-fn __golem_tool_rebase_node(
-  node : @tool.CommandNodeDef,
-  offset : Int32,
-) -> @tool.CommandNodeDef {
+fn __golem_tool_rebase_node(node : @tool.CommandNodeDef, offset : Int) -> @tool.CommandNodeDef {
   {
     name: node.name,
     aliases: node.aliases,
@@ -52,14 +49,11 @@ fn __golem_tool_extract_prepared(def : @tool.ToolDef) -> @tool.ToolDef {
 
 ///|
 ///
-fn __golem_tool_append_prepared(
-  def : @tool.ToolDef,
-  child : @tool.ToolDef,
-) -> @tool.ToolDef {
+fn __golem_tool_append_prepared(def : @tool.ToolDef, child : @tool.ToolDef) -> @tool.ToolDef {
   let offset = def.commands.length()
   let commands = def.commands.copy()
   let root = commands[0]
-  commands[0] = {
+  commands[0] =  {
     name: root.name,
     aliases: root.aliases,
     doc: root.doc,
@@ -83,7 +77,7 @@ fn __golem_tool_append_prepared(
 ///
 fn __golem_tool_def_raw_Messages() -> @tool.ToolDef {
   try {
-    let def : @tool.ToolDef = {
+    let def :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -96,7 +90,7 @@ fn __golem_tool_def_raw_Messages() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [], },
+          globals: { options: [], flags: [] },
           subcommands: [1],
           body: None,
           http: None,
@@ -104,53 +98,59 @@ fn __golem_tool_def_raw_Messages() -> @tool.ToolDef {
         {
           name: "send",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [],
-          body: Some({
-            positionals: {
-              fixed: [
+          body: Some(
+            {
+              positionals: {
+                fixed: [
+                  {
+                    name: "message",
+                    doc: { summary: "", description: "", examples: [] },
+                    value_name: None,
+                    type_: @schema.into_schema_graph(
+                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                    ),
+                    default: None,
+                    required: true,
+                    accepts_stdio: false,
+                  },
+                ],
+                tail: None,
+              },
+              options: [],
+              flags: [],
+              constraints: [],
+              stdin: None,
+              stdout: None,
+              stderr: None,
+              result: Some(
                 {
-                  name: "message",
-                  doc: { summary: "", description: "", examples: [], },
-                  value_name: None,
                   type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                   ),
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
+                  doc: { summary: "", description: "", examples: [] },
+                  formatters: [
+                    {
+                      name: "default",
+                      doc: { summary: "", description: "", examples: [] },
+                    },
+                  ],
+                  default_formatter: "default",
                 },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some({
-              type_: @schema.into_schema_graph(
-                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
               ),
-              doc: { summary: "", description: "", examples: [], },
-              formatters: [
+              errors: [],
+              annotations: Some(
                 {
-                  name: "default",
-                  doc: { summary: "", description: "", examples: [], },
+                  read_only: false,
+                  destructive: true,
+                  idempotent: false,
+                  open_world: true,
                 },
-              ],
-              default_formatter: "default",
-            }),
-            errors: [],
-            annotations: Some({
-              read_only: false,
-              destructive: true,
-              idempotent: false,
-              open_world: true,
-            }),
-          }),
+              ),
+            },
+          ),
           http: None,
         },
       ],
@@ -172,7 +172,7 @@ fn __golem_tool_def_prepare_Messages(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier : @tool.ToolDef = {
+    let carrier :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -180,7 +180,7 @@ fn __golem_tool_def_prepare_Messages(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
+          doc: { summary: "", description: "", examples: [] },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -209,9 +209,9 @@ fn __golem_tool_def_prepare_Messages(
 ///|
 ///
 fn __golem_tool_def_Messages() -> @tool.ToolDef {
-  __golem_tool_def_prepare_Messages(
-    { options: [], flags: [], },
-    { options: [], flags: [], },
+  try __golem_tool_def_prepare_Messages(
+    { options: [], flags: [] },
+    { options: [], flags: [] },
     None,
     None,
     None,
@@ -232,8 +232,9 @@ async fn __golem_tool_invoke_Messages(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() == 1 &&
-    ["send"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["send"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -276,7 +277,7 @@ async fn __golem_tool_invoke_Messages(
         ),
       )
     }
-    let message : String = @schema.FromWire::read_wire(
+    let message :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -285,28 +286,31 @@ async fn __golem_tool_invoke_Messages(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool messages command send: failed decoding `message`: " +
-            repr(__golem_error),
+            "tool messages command send: failed decoding `message`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool messages command send: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let __golem_value = Messages::send(message)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) =>
+          @types.ToolError::InvalidResult(message) => {
             return Err(@types.ToolError::InvalidResult(message))
-          error => raise error
+          }
+          error => raise  error
         },
       )
     }
@@ -322,7 +326,7 @@ async fn __golem_tool_invoke_Messages(
 ///
 fn __golem_tool_def_raw_PublicFiles() -> @tool.ToolDef {
   try {
-    let def : @tool.ToolDef = {
+    let def :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -335,7 +339,7 @@ fn __golem_tool_def_raw_PublicFiles() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [], },
+          globals: { options: [], flags: [] },
           subcommands: [1],
           body: None,
           http: None,
@@ -343,53 +347,59 @@ fn __golem_tool_def_raw_PublicFiles() -> @tool.ToolDef {
         {
           name: "read",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [],
-          body: Some({
-            positionals: {
-              fixed: [
+          body: Some(
+            {
+              positionals: {
+                fixed: [
+                  {
+                    name: "path",
+                    doc: { summary: "", description: "", examples: [] },
+                    value_name: None,
+                    type_: @schema.into_schema_graph(
+                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                    ),
+                    default: None,
+                    required: true,
+                    accepts_stdio: false,
+                  },
+                ],
+                tail: None,
+              },
+              options: [],
+              flags: [],
+              constraints: [],
+              stdin: None,
+              stdout: None,
+              stderr: None,
+              result: Some(
                 {
-                  name: "path",
-                  doc: { summary: "", description: "", examples: [], },
-                  value_name: None,
                   type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                   ),
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
+                  doc: { summary: "", description: "", examples: [] },
+                  formatters: [
+                    {
+                      name: "default",
+                      doc: { summary: "", description: "", examples: [] },
+                    },
+                  ],
+                  default_formatter: "default",
                 },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some({
-              type_: @schema.into_schema_graph(
-                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
               ),
-              doc: { summary: "", description: "", examples: [], },
-              formatters: [
+              errors: [],
+              annotations: Some(
                 {
-                  name: "default",
-                  doc: { summary: "", description: "", examples: [], },
+                  read_only: false,
+                  destructive: true,
+                  idempotent: false,
+                  open_world: true,
                 },
-              ],
-              default_formatter: "default",
-            }),
-            errors: [],
-            annotations: Some({
-              read_only: false,
-              destructive: true,
-              idempotent: false,
-              open_world: true,
-            }),
-          }),
+              ),
+            },
+          ),
           http: None,
         },
       ],
@@ -411,7 +421,7 @@ fn __golem_tool_def_prepare_PublicFiles(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier : @tool.ToolDef = {
+    let carrier :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -419,7 +429,7 @@ fn __golem_tool_def_prepare_PublicFiles(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
+          doc: { summary: "", description: "", examples: [] },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -448,9 +458,9 @@ fn __golem_tool_def_prepare_PublicFiles(
 ///|
 ///
 fn __golem_tool_def_PublicFiles() -> @tool.ToolDef {
-  __golem_tool_def_prepare_PublicFiles(
-    { options: [], flags: [], },
-    { options: [], flags: [], },
+  try __golem_tool_def_prepare_PublicFiles(
+    { options: [], flags: [] },
+    { options: [], flags: [] },
     None,
     None,
     None,
@@ -471,8 +481,9 @@ async fn __golem_tool_invoke_PublicFiles(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() == 1 &&
-    ["read"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["read"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -515,7 +526,7 @@ async fn __golem_tool_invoke_PublicFiles(
         ),
       )
     }
-    let path : String = @schema.FromWire::read_wire(
+    let path :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -524,28 +535,31 @@ async fn __golem_tool_invoke_PublicFiles(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool public-files command read: failed decoding `path`: " +
-            repr(__golem_error),
+            "tool public-files command read: failed decoding `path`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool public-files command read: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let __golem_value = PublicFiles::read(path)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) =>
+          @types.ToolError::InvalidResult(message) => {
             return Err(@types.ToolError::InvalidResult(message))
-          error => raise error
+          }
+          error => raise  error
         },
       )
     }
@@ -561,7 +575,7 @@ async fn __golem_tool_invoke_PublicFiles(
 ///
 fn __golem_tool_def_raw_Storage() -> @tool.ToolDef {
   try {
-    let def : @tool.ToolDef = {
+    let def :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -574,7 +588,7 @@ fn __golem_tool_def_raw_Storage() -> @tool.ToolDef {
             description: "",
             examples: [],
           },
-          globals: { options: [], flags: [], },
+          globals: { options: [], flags: [] },
           subcommands: [1],
           body: None,
           http: None,
@@ -582,53 +596,59 @@ fn __golem_tool_def_raw_Storage() -> @tool.ToolDef {
         {
           name: "fetch",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
-          globals: { options: [], flags: [], },
+          doc: { summary: "", description: "", examples: [] },
+          globals: { options: [], flags: [] },
           subcommands: [],
-          body: Some({
-            positionals: {
-              fixed: [
+          body: Some(
+            {
+              positionals: {
+                fixed: [
+                  {
+                    name: "key",
+                    doc: { summary: "", description: "", examples: [] },
+                    value_name: None,
+                    type_: @schema.into_schema_graph(
+                      (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                    ),
+                    default: None,
+                    required: true,
+                    accepts_stdio: false,
+                  },
+                ],
+                tail: None,
+              },
+              options: [],
+              flags: [],
+              constraints: [],
+              stdin: None,
+              stdout: None,
+              stderr: None,
+              result: Some(
                 {
-                  name: "key",
-                  doc: { summary: "", description: "", examples: [], },
-                  value_name: None,
                   type_: @schema.into_schema_graph(
-                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                   ),
-                  default: None,
-                  required: true,
-                  accepts_stdio: false,
+                  doc: { summary: "", description: "", examples: [] },
+                  formatters: [
+                    {
+                      name: "default",
+                      doc: { summary: "", description: "", examples: [] },
+                    },
+                  ],
+                  default_formatter: "default",
                 },
-              ],
-              tail: None,
-            },
-            options: [],
-            flags: [],
-            constraints: [],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: Some({
-              type_: @schema.into_schema_graph(
-                (@schema.TypeTag::{ } : @schema.TypeTag[String]),
               ),
-              doc: { summary: "", description: "", examples: [], },
-              formatters: [
+              errors: [],
+              annotations: Some(
                 {
-                  name: "default",
-                  doc: { summary: "", description: "", examples: [], },
+                  read_only: false,
+                  destructive: true,
+                  idempotent: false,
+                  open_world: true,
                 },
-              ],
-              default_formatter: "default",
-            }),
-            errors: [],
-            annotations: Some({
-              read_only: false,
-              destructive: true,
-              idempotent: false,
-              open_world: true,
-            }),
-          }),
+              ),
+            },
+          ),
           http: None,
         },
       ],
@@ -650,7 +670,7 @@ fn __golem_tool_def_prepare_Storage(
   override_http : @toolCommon.CommandHttp?,
 ) -> @tool.ToolDef {
   try {
-    let carrier : @tool.ToolDef = {
+    let carrier :@tool.ToolDef = {
       version: "0.0.0",
       requires_filesystem: false,
       http_mount: None,
@@ -658,7 +678,7 @@ fn __golem_tool_def_prepare_Storage(
         {
           name: "__golem_ancestry",
           aliases: [],
-          doc: { summary: "", description: "", examples: [], },
+          doc: { summary: "", description: "", examples: [] },
           globals: strict_ancestors,
           subcommands: [],
           body: None,
@@ -687,9 +707,9 @@ fn __golem_tool_def_prepare_Storage(
 ///|
 ///
 fn __golem_tool_def_Storage() -> @tool.ToolDef {
-  __golem_tool_def_prepare_Storage(
-    { options: [], flags: [], },
-    { options: [], flags: [], },
+  try __golem_tool_def_prepare_Storage(
+    { options: [], flags: [] },
+    { options: [], flags: [] },
     None,
     None,
     None,
@@ -710,8 +730,9 @@ async fn __golem_tool_invoke_Storage(
   __golem_stderr : @tool.ProviderOutput?,
   __golem_context : @tool.InvocationContext,
 ) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
-  if __golem_command_path.length() == 1 &&
-    ["fetch"].contains(__golem_command_path[0]) {
+  if __golem_command_path.length() == 1 && ["fetch"].contains(
+    __golem_command_path[0],
+  ) {
     let __golem_reader = @schema.WireReader::new(__golem_input.value)
     let __golem_fields = @schema.wire_record(
       __golem_reader,
@@ -754,7 +775,7 @@ async fn __golem_tool_invoke_Storage(
         ),
       )
     }
-    let key : String = @schema.FromWire::read_wire(
+    let key :String = @schema.FromWire::read_wire(
       __golem_reader,
       __golem_fields[0],
     ) catch {
@@ -763,28 +784,31 @@ async fn __golem_tool_invoke_Storage(
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
-            "tool storage command fetch: failed decoding `key`: " +
-            repr(__golem_error),
+            "tool storage command fetch: failed decoding `key`: " + repr(
+              __golem_error,
+            ),
           ),
         )
       }
     }
     __golem_reader.finish() catch {
-      __golem_error =>
+      __golem_error => {
         return @tool.reject_undecoded_invocation(
           __golem_stdin,
           @types.ToolError::InvalidInput(
             "tool storage command fetch: " + repr(__golem_error),
           ),
         )
+      }
     }
     return {
       let __golem_value = Storage::fetch(key)
       Ok(
         @tool.invocation_result_wire(__golem_value) catch {
-          @types.ToolError::InvalidResult(message) =>
+          @types.ToolError::InvalidResult(message) => {
             return Err(@types.ToolError::InvalidResult(message))
-          error => raise error
+          }
+          error => raise  error
         },
       )
     }
@@ -801,7 +825,7 @@ async fn __golem_tool_invoke_Storage(
 fn __golem_tool_wire_Messages() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes : Array[@toolCommon.CommandNode] = [
+    let nodes :Array[@toolCommon.CommandNode] = [
       {
         name: "messages",
         aliases: [],
@@ -810,7 +834,7 @@ fn __golem_tool_wire_Messages() -> @toolCommon.Tool {
           description: "",
           examples: [],
         },
-        globals: { options: [], flags: [], },
+        globals: { options: [], flags: [] },
         subcommands: [1],
         body: None,
         http: None,
@@ -818,55 +842,61 @@ fn __golem_tool_wire_Messages() -> @toolCommon.Tool {
       {
         name: "send",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [],
-        body: Some({
-          positionals: {
-            fixed: [
+        body: Some(
+          {
+            positionals: {
+              fixed: [
+                {
+                  name: "message",
+                  doc: { summary: "", description: "", examples: [] },
+                  value_name: None,
+                  type_: @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ).index,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+              ],
+              tail: None,
+            },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some(
               {
-                name: "message",
-                doc: { summary: "", description: "", examples: [], },
-                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                 ).index,
-                default: None,
-                required: true,
-                accepts_stdio: false,
+                doc: { summary: "", description: "", examples: [] },
+                formatters: [
+                  {
+                    name: "default",
+                    doc: { summary: "", description: "", examples: [] },
+                  },
+                ],
+                default_formatter: "default",
               },
-            ],
-            tail: None,
-          },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: Some({
-            type_: @tool.wire_tool_type(
-              __golem_schema,
-              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-            ).index,
-            doc: { summary: "", description: "", examples: [], },
-            formatters: [
+            ),
+            errors: [],
+            annotations: Some(
               {
-                name: "default",
-                doc: { summary: "", description: "", examples: [], },
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
               },
-            ],
-            default_formatter: "default",
-          }),
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+            ),
+          },
+        ),
         http: None,
       },
     ]
@@ -892,7 +922,7 @@ fn __golem_tool_wire_Messages() -> @toolCommon.Tool {
 fn __golem_tool_wire_PublicFiles() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes : Array[@toolCommon.CommandNode] = [
+    let nodes :Array[@toolCommon.CommandNode] = [
       {
         name: "public-files",
         aliases: [],
@@ -901,7 +931,7 @@ fn __golem_tool_wire_PublicFiles() -> @toolCommon.Tool {
           description: "",
           examples: [],
         },
-        globals: { options: [], flags: [], },
+        globals: { options: [], flags: [] },
         subcommands: [1],
         body: None,
         http: None,
@@ -909,55 +939,61 @@ fn __golem_tool_wire_PublicFiles() -> @toolCommon.Tool {
       {
         name: "read",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [],
-        body: Some({
-          positionals: {
-            fixed: [
+        body: Some(
+          {
+            positionals: {
+              fixed: [
+                {
+                  name: "path",
+                  doc: { summary: "", description: "", examples: [] },
+                  value_name: None,
+                  type_: @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ).index,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+              ],
+              tail: None,
+            },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some(
               {
-                name: "path",
-                doc: { summary: "", description: "", examples: [], },
-                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                 ).index,
-                default: None,
-                required: true,
-                accepts_stdio: false,
+                doc: { summary: "", description: "", examples: [] },
+                formatters: [
+                  {
+                    name: "default",
+                    doc: { summary: "", description: "", examples: [] },
+                  },
+                ],
+                default_formatter: "default",
               },
-            ],
-            tail: None,
-          },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: Some({
-            type_: @tool.wire_tool_type(
-              __golem_schema,
-              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-            ).index,
-            doc: { summary: "", description: "", examples: [], },
-            formatters: [
+            ),
+            errors: [],
+            annotations: Some(
               {
-                name: "default",
-                doc: { summary: "", description: "", examples: [], },
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
               },
-            ],
-            default_formatter: "default",
-          }),
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+            ),
+          },
+        ),
         http: None,
       },
     ]
@@ -983,7 +1019,7 @@ fn __golem_tool_wire_PublicFiles() -> @toolCommon.Tool {
 fn __golem_tool_wire_Storage() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
-    let nodes : Array[@toolCommon.CommandNode] = [
+    let nodes :Array[@toolCommon.CommandNode] = [
       {
         name: "storage",
         aliases: [],
@@ -992,7 +1028,7 @@ fn __golem_tool_wire_Storage() -> @toolCommon.Tool {
           description: "",
           examples: [],
         },
-        globals: { options: [], flags: [], },
+        globals: { options: [], flags: [] },
         subcommands: [1],
         body: None,
         http: None,
@@ -1000,55 +1036,61 @@ fn __golem_tool_wire_Storage() -> @toolCommon.Tool {
       {
         name: "fetch",
         aliases: [],
-        doc: { summary: "", description: "", examples: [], },
-        globals: { options: [], flags: [], },
+        doc: { summary: "", description: "", examples: [] },
+        globals: { options: [], flags: [] },
         subcommands: [],
-        body: Some({
-          positionals: {
-            fixed: [
+        body: Some(
+          {
+            positionals: {
+              fixed: [
+                {
+                  name: "key",
+                  doc: { summary: "", description: "", examples: [] },
+                  value_name: None,
+                  type_: @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{  } : @schema.TypeTag[String]),
+                  ).index,
+                  default: None,
+                  required: true,
+                  accepts_stdio: false,
+                },
+              ],
+              tail: None,
+            },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: Some(
               {
-                name: "key",
-                doc: { summary: "", description: "", examples: [], },
-                value_name: None,
                 type_: @tool.wire_tool_type(
                   __golem_schema,
-                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  (@schema.TypeTag::{  } : @schema.TypeTag[String]),
                 ).index,
-                default: None,
-                required: true,
-                accepts_stdio: false,
+                doc: { summary: "", description: "", examples: [] },
+                formatters: [
+                  {
+                    name: "default",
+                    doc: { summary: "", description: "", examples: [] },
+                  },
+                ],
+                default_formatter: "default",
               },
-            ],
-            tail: None,
-          },
-          options: [],
-          flags: [],
-          constraints: [],
-          stdin: None,
-          stdout: None,
-          stderr: None,
-          result: Some({
-            type_: @tool.wire_tool_type(
-              __golem_schema,
-              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-            ).index,
-            doc: { summary: "", description: "", examples: [], },
-            formatters: [
+            ),
+            errors: [],
+            annotations: Some(
               {
-                name: "default",
-                doc: { summary: "", description: "", examples: [], },
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
               },
-            ],
-            default_formatter: "default",
-          }),
-          errors: [],
-          annotations: Some({
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-          }),
-        }),
+            ),
+          },
+        ),
         http: None,
       },
     ]
