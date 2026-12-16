@@ -25,35 +25,32 @@
 //!
 //! `HELD_HTTP_CRASH_REPETITIONS` repeats every case on fresh owners in one executor.
 
+use super::support::{
+    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, canonical_command_input, extracted_metadata,
+    provider_tool, rust_provider_deployment,
+};
 use super::*;
 use anyhow::Context;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
-use golem_worker_executor_test_utils::callers;
-use golem_worker_executor_test_utils::{ReplayAdmissionGateHandle, ReplayAdmissionStage};
+use golem_common::schema::tool::Tool;
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::ReplayAdmissionGateHandle;
 use std::time::Instant;
 use test_r::test;
 
-inherit_test_dep!(WorkerExecutorTestDependencies);
-inherit_test_dep!(LastUniqueId);
-inherit_test_dep!(Tracing);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_provider")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_caller")]
-    PrecompiledComponent
-);
-
 const NAP_MS: u32 = 300;
 const WATCHDOG_MS: u32 = 600_000;
-const CHECKPOINT_RESPONSE: &str = "checkpoint";
+pub(super) const CHECKPOINT_RESPONSE: &str = "checkpoint";
+const CLOCK_RACE_TOOL: &str = "clock-race";
+const HTTP_SEND_FN: &str = "http::client::send";
+const WAIT_FOR_FN: &str = "clocks::monotonic-clock::wait-for";
 const FIRST_GET_TIMEOUT: Duration = Duration::from_secs(30);
 const RESENT_GET_TIMEOUT: Duration = Duration::from_secs(30);
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
 const IN_FLIGHT_START_TIMEOUT: Duration = Duration::from_secs(10);
-const REPLAY_GATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the test commits and reads the owner oplog while it waits for the in-flight window.
+const IN_FLIGHT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The order in which the two replayed `wait-for` calls reach their `Start` claims.
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +74,7 @@ fn repetitions() -> usize {
 }
 
 /// Holds every `GET /checkpoint` until released and records each arrival.
-struct HeldCheckpointServer {
+pub(super) struct HeldCheckpointServer {
     port: u16,
     started: Instant,
     arrivals: tokio::sync::watch::Receiver<Vec<Duration>>,
@@ -106,7 +103,7 @@ async fn held_checkpoint(State(state): State<HeldCheckpointState>) -> &'static s
 }
 
 impl HeldCheckpointServer {
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let started = Instant::now();
@@ -133,17 +130,21 @@ impl HeldCheckpointServer {
         })
     }
 
-    fn authority(&self) -> String {
+    pub(super) fn authority(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
-    fn arrival_count(&self) -> usize {
+    pub(super) fn arrival_count(&self) -> usize {
         self.arrivals.borrow().len()
     }
 
-    async fn wait_for_arrivals(&mut self, count: usize, timeout: Duration) -> anyhow::Result<()> {
+    pub(super) async fn wait_for_arrivals(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
         let arrivals = &mut self.arrivals;
-        let reached = tokio::time::timeout(timeout, async move {
+        let reached = within(timeout, format!("GET /checkpoint #{count}"), async move {
             arrivals
                 .wait_for(|arrivals| arrivals.len() >= count)
                 .await
@@ -152,14 +153,11 @@ impl HeldCheckpointServer {
         .await;
         match reached {
             Ok(result) => Ok(result?),
-            Err(_) => anyhow::bail!(
-                "GET /checkpoint #{count} did not arrive within {timeout:?}; observed {}",
-                self.arrival_count()
-            ),
+            Err(error) => anyhow::bail!("{error}; observed {}", self.arrival_count()),
         }
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.release.send_replace(true);
     }
 
@@ -184,8 +182,25 @@ struct Fixture {
     executor: TestWorkerExecutor,
     owner_component: ComponentDto,
     owner_type: &'static str,
-    clock_race: Option<golem_common::schema::tool::Tool>,
-    caller: golem_common::model::caller::Caller,
+    clock_race: Option<Tool>,
+    caller: Caller,
+}
+
+/// An owner agent of the fixture.
+struct Owner {
+    agent: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+}
+
+/// One repetition of a case: its owner, the idempotency key of the original invocation and the
+/// arguments of `nap_then_fetch`.
+struct HeldGetRun {
+    form: Form,
+    owner: Owner,
+    key: IdempotencyKey,
+    nap_ms: u32,
+    authority: String,
+    watchdog_ms: u32,
 }
 
 async fn fixture(
@@ -199,10 +214,7 @@ async fn fixture(
     let executor = start_with_overrides(
         deps,
         context,
-        TestExecutorOverrides {
-            environment_state_service: Some(environment_state.clone()),
-            ..Default::default()
-        },
+        TestExecutorOverrides::default().with_environment_state(&environment_state),
     )
     .await?;
     let provider_component = executor
@@ -218,44 +230,29 @@ async fn fixture(
                 .component_dep(&context.default_environment_id, caller)
                 .store()
                 .await?,
-            "ToolStreamingCaller",
+            CALLER_AGENT_TYPE,
         ),
     };
     let clock_race = match form {
         Form::AgentMethod => None,
         Form::OwnerComponentTool | Form::SeparateComponentTool => {
-            let metadata = extract_component_metadata(
-                &deps
-                    .component_directory
-                    .join(format!("{}.wasm", provider.wasm_name)),
-                false,
-                true,
-            )
-            .await?;
-            let clock_race_name = ToolName::try_from("clock-race").unwrap();
-            let clock_race = metadata
-                .tools
-                .iter()
-                .find(|tool| {
-                    tool.commands
-                        .nodes
-                        .first()
-                        .is_some_and(|root| root.name == clock_race_name.as_str())
-                })
+            let metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+            let clock_race = provider_tool(&metadata.tools, CLOCK_RACE_TOOL)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("provider does not export clock-race"))?;
             environment_state.set_tool_deployment(
                 context.default_environment_id,
                 owner_component.id,
                 owner_component.revision,
-                Some(deployment_state(
-                    context.account_id,
-                    provider_component.id,
-                    provider_component.revision,
-                    "golem-it:tool-streaming-rust-provider",
-                    owner_type,
-                    metadata.tools,
-                )),
+                Some(
+                    rust_provider_deployment(
+                        context.account_id,
+                        &provider_component,
+                        metadata.tools,
+                    )
+                    .bound_to(owner_type)
+                    .build(),
+                ),
             );
             Some(clock_race)
         }
@@ -269,41 +266,7 @@ async fn fixture(
     })
 }
 
-fn clock_race_input(
-    definition: &golem_common::schema::tool::Tool,
-    command: &str,
-    values: Vec<(&str, SchemaValue)>,
-) -> anyhow::Result<TypedSchemaValue> {
-    let command_index = definition
-        .command_index_by_path(&[command.to_string()])
-        .ok_or_else(|| anyhow::anyhow!("clock-race has no `{command}` command"))?;
-    let schema = definition.canonical_input_record_schema(command_index)?;
-    let SchemaType::Record { fields, .. } = &schema.root else {
-        anyhow::bail!("clock-race `{command}` input is not a record");
-    };
-    let normalize = |name: &str| name.replace(['-', '_'], "").to_lowercase();
-    let mut values = values
-        .into_iter()
-        .map(|(name, value)| (normalize(name), value))
-        .collect::<BTreeMap<_, _>>();
-    let mut ordered = Vec::with_capacity(fields.len());
-    for field in fields {
-        ordered.push(values.remove(&normalize(&field.name)).ok_or_else(|| {
-            anyhow::anyhow!("no value for clock-race `{command}` field `{}`", field.name)
-        })?);
-    }
-    anyhow::ensure!(
-        values.is_empty(),
-        "unused clock-race `{command}` inputs: {:?}",
-        values.keys().collect::<Vec<_>>()
-    );
-    Ok(TypedSchemaValue::new(
-        schema,
-        SchemaValue::Record { fields: ordered },
-    ))
-}
-
-fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String> {
+pub(super) fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String> {
     let AgentInvocationResult::ExternalTool { result: Ok(result) } = output else {
         anyhow::bail!("expected a successful external tool result, got {output:?}");
     };
@@ -313,58 +276,55 @@ fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String>
     }
 }
 
+/// Calls `clock-race <command>` of `worker_id` from outside with `key` and `input`, and returns
+/// its string result.
+async fn invoke_clock_race(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    key: IdempotencyKey,
+    command: &str,
+    input: TypedSchemaValue,
+    caller: Caller,
+) -> anyhow::Result<String> {
+    let fingerprint = executor.get_worker_metadata(worker_id).await?.fingerprint;
+    let output = executor
+        .invoke_external_tool(
+            &worker_id.agent_id,
+            fingerprint,
+            key,
+            ToolName::try_from(CLOCK_RACE_TOOL).unwrap(),
+            vec![command.to_string()],
+            input,
+            InvocationContextStack::fresh(),
+            caller,
+            None,
+        )
+        .await?;
+    external_tool_string(output.result)
+}
+
 impl Fixture {
-    async fn start_owner(&self, name: &str) -> anyhow::Result<(ParsedAgentKey, OwnedAgentId)> {
+    async fn start_owner(&self, name: &str) -> anyhow::Result<Owner> {
         let agent = agent_key!(self.owner_type, name.to_string());
         let worker_id = self
             .executor
             .start_agent(&self.owner_component.id, agent.clone())
             .await?;
-        Ok((agent, worker_id))
+        Ok(Owner { agent, worker_id })
     }
 
-    async fn invoke_tool(
-        &self,
-        worker_id: &OwnedAgentId,
-        key: IdempotencyKey,
-        command: &str,
-        input: TypedSchemaValue,
-    ) -> anyhow::Result<String> {
-        let fingerprint = self
-            .executor
-            .get_worker_metadata(worker_id)
-            .await?
-            .fingerprint;
-        let output = self
-            .executor
-            .invoke_external_tool(
-                &worker_id.agent_id,
-                fingerprint,
-                key,
-                ToolName::try_from("clock-race").unwrap(),
-                vec![command.to_string()],
-                input,
-                InvocationContextStack::fresh(),
-                self.caller.clone(),
-                None,
-            )
-            .await?;
-        external_tool_string(output.result)
+    fn clock_race(&self) -> &Tool {
+        self.clock_race.as_ref().expect("tool form has clock-race")
     }
 
-    fn nap_then_fetch_input(
-        &self,
-        nap_ms: u32,
-        authority: &str,
-        watchdog_ms: u32,
-    ) -> anyhow::Result<TypedSchemaValue> {
-        clock_race_input(
-            self.clock_race.as_ref().expect("tool form has clock-race"),
+    fn nap_then_fetch_input(&self, run: &HeldGetRun) -> anyhow::Result<TypedSchemaValue> {
+        canonical_command_input(
+            self.clock_race(),
             "nap-then-fetch",
             vec![
-                ("nap_ms", SchemaValue::U32(nap_ms)),
-                ("authority", SchemaValue::String(authority.to_string())),
-                ("watchdog_ms", SchemaValue::U32(watchdog_ms)),
+                ("nap_ms", SchemaValue::U32(run.nap_ms)),
+                ("authority", SchemaValue::String(run.authority.clone())),
+                ("watchdog_ms", SchemaValue::U32(run.watchdog_ms)),
             ],
         )
     }
@@ -372,105 +332,87 @@ impl Fixture {
     /// Starts `nap_then_fetch` without awaiting its result.
     async fn trigger(
         &self,
-        form: Form,
-        agent: &ParsedAgentKey,
-        worker_id: &OwnedAgentId,
-        key: &IdempotencyKey,
-        nap_ms: u32,
-        authority: &str,
-        watchdog_ms: u32,
+        run: &HeldGetRun,
     ) -> anyhow::Result<Option<tokio::task::JoinHandle<anyhow::Result<String>>>> {
-        match form {
+        match run.form {
             Form::AgentMethod => {
                 self.executor
                     .invoke_agent_with_key(
                         &self.owner_component,
-                        agent,
-                        key,
+                        &run.owner.agent,
+                        &run.key,
                         "nap_then_fetch",
-                        data_value!(nap_ms, authority.to_string(), watchdog_ms),
+                        data_value!(run.nap_ms, run.authority.clone(), run.watchdog_ms),
                     )
                     .await?;
                 Ok(None)
             }
             Form::OwnerComponentTool | Form::SeparateComponentTool => {
-                let input = self.nap_then_fetch_input(nap_ms, authority, watchdog_ms)?;
+                let input = self.nap_then_fetch_input(run)?;
                 let executor = self.executor.clone();
-                let worker_id = worker_id.clone();
-                let key = key.clone();
+                let worker_id = run.owner.worker_id.clone();
+                let key = run.key.clone();
                 let caller = self.caller.clone();
                 Ok(Some(tokio::spawn(async move {
-                    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-                    let output = executor
-                        .invoke_external_tool(
-                            &worker_id.agent_id,
-                            fingerprint,
-                            key,
-                            ToolName::try_from("clock-race").unwrap(),
-                            vec!["nap-then-fetch".to_string()],
-                            input,
-                            InvocationContextStack::fresh(),
-                            caller,
-                            None,
-                        )
-                        .await?;
-                    external_tool_string(output.result)
+                    invoke_clock_race(&executor, &worker_id, key, "nap-then-fetch", input, caller)
+                        .await
                 })))
             }
         }
     }
 
-    /// Awaits the result recorded under `key`, attaching to the original invocation.
-    async fn await_original(
-        &self,
-        form: Form,
-        agent: &ParsedAgentKey,
-        worker_id: &OwnedAgentId,
-        key: &IdempotencyKey,
-        nap_ms: u32,
-        authority: &str,
-        watchdog_ms: u32,
-    ) -> anyhow::Result<String> {
-        match form {
+    /// Awaits the result recorded under the key of `run`, attaching to the original invocation.
+    async fn await_original(&self, run: &HeldGetRun) -> anyhow::Result<String> {
+        match run.form {
             Form::AgentMethod => Ok(self
                 .executor
                 .invoke_and_await_agent_with_key(
                     &self.owner_component,
-                    agent,
-                    key,
+                    &run.owner.agent,
+                    &run.key,
                     "nap_then_fetch",
-                    data_value!(nap_ms, authority.to_string(), watchdog_ms),
+                    data_value!(run.nap_ms, run.authority.clone(), run.watchdog_ms),
                 )
                 .await?
                 .into_typed::<String>()?),
             Form::OwnerComponentTool | Form::SeparateComponentTool => {
-                let input = self.nap_then_fetch_input(nap_ms, authority, watchdog_ms)?;
-                self.invoke_tool(worker_id, key.clone(), "nap-then-fetch", input)
-                    .await
+                let input = self.nap_then_fetch_input(run)?;
+                invoke_clock_race(
+                    &self.executor,
+                    &run.owner.worker_id,
+                    run.key.clone(),
+                    "nap-then-fetch",
+                    input,
+                    self.caller.clone(),
+                )
+                .await
             }
         }
     }
 
-    async fn follow_up(
-        &self,
-        form: Form,
-        agent: &ParsedAgentKey,
-        worker_id: &OwnedAgentId,
-    ) -> anyhow::Result<String> {
+    async fn follow_up(&self, form: Form, owner: &Owner) -> anyhow::Result<String> {
         match form {
             Form::AgentMethod => Ok(self
                 .executor
-                .invoke_and_await_agent(&self.owner_component, agent, "follow_up", data_value!())
+                .invoke_and_await_agent(
+                    &self.owner_component,
+                    &owner.agent,
+                    "follow_up",
+                    data_value!(),
+                )
                 .await?
                 .into_typed::<String>()?),
             Form::OwnerComponentTool | Form::SeparateComponentTool => {
-                let input = clock_race_input(
-                    self.clock_race.as_ref().expect("tool form has clock-race"),
+                let input = canonical_command_input(self.clock_race(), "follow-up", Vec::new())?;
+                invoke_clock_race(
+                    &self.executor,
+                    &owner.worker_id,
+                    IdempotencyKey::fresh(),
                     "follow-up",
-                    Vec::new(),
-                )?;
-                self.invoke_tool(worker_id, IdempotencyKey::fresh(), "follow-up", input)
-                    .await
+                    input,
+                    self.caller.clone(),
+                )
+                .await
             }
         }
     }
@@ -526,39 +468,37 @@ impl Fixture {
         nap_ms: u32,
         watchdog_ms: u32,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-        let deadline = Instant::now() + IN_FLIGHT_START_TIMEOUT;
-        loop {
-            self.executor.commit_oplog(&worker_id.agent_id).await?;
-            let oplog = self
-                .executor
-                .get_oplog(worker_id, OplogIndex::INITIAL)
-                .await?;
-            let terminated = |start: OplogIndex| {
-                oplog.iter().any(|entry| match &entry.entry {
-                    PublicOplogEntry::End(end) => end.start_index == start,
-                    PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
-                    _ => false,
-                })
-            };
-            let delivered = |start: OplogIndex| {
-                oplog.iter().any(|entry| {
-                    matches!(&entry.entry, PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index == start)
-                })
-            };
-            let starts = |function_name: &str| {
-                oplog
-                    .iter()
-                    .filter(|entry| {
-                        matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == function_name)
-                    })
-                    .map(|entry| entry.oplog_index)
-                    .collect::<Vec<_>>()
-            };
-            let sends = starts("http::client::send");
-            if let [send] = sends.as_slice()
-                && !terminated(*send)
-            {
-                let waits = starts("clocks::monotonic-clock::wait-for");
+        poll_until(
+            IN_FLIGHT_START_TIMEOUT,
+            IN_FLIGHT_POLL_INTERVAL,
+            "the in-flight window of the held GET",
+            || async move {
+                self.executor.commit_oplog(&worker_id.agent_id).await?;
+                let oplog = self
+                    .executor
+                    .get_oplog(worker_id, OplogIndex::INITIAL)
+                    .await?;
+                let terminated = |start: OplogIndex| oplog.call(start).terminal_count() > 0;
+                let delivered = |start: OplogIndex| !oplog.call(start).deliveries.is_empty();
+                let starts = |function_name: &str| {
+                    oplog
+                        .starts_of(function_name)
+                        .into_iter()
+                        .map(|entry| entry.oplog_index)
+                        .collect::<Vec<_>>()
+                };
+                let sends = starts(HTTP_SEND_FN);
+                let no_held_send = format!(
+                    "the held GET has no single unterminated `http::client::send` Start: {sends:?}"
+                );
+                let [send] = sends.as_slice() else {
+                    anyhow::ensure!(sends.len() <= 1, no_held_send);
+                    return Ok(Err(no_held_send));
+                };
+                if terminated(*send) {
+                    return Ok(Err(no_held_send));
+                }
+                let waits = starts(WAIT_FOR_FN);
                 let open_waits = waits.iter().filter(|wait| !terminated(**wait)).count();
                 let completed_waits = waits
                     .iter()
@@ -569,22 +509,16 @@ impl Fixture {
                 // Without an initial wait the send and the watchdog start concurrently, so the
                 // watchdog's `Start` can still be on its way to the oplog.
                 if open_waits == expected_open && completed_waits == expected_completed {
-                    return Ok(oplog);
+                    Ok(Ok(oplog))
+                } else {
+                    Ok(Err(format!(
+                        "in-flight window has {open_waits} open and {completed_waits} completed waits, \
+                         expected {expected_open} open and {expected_completed} completed"
+                    )))
                 }
-                anyhow::ensure!(
-                    Instant::now() < deadline,
-                    "in-flight window has {open_waits} open and {completed_waits} completed waits, \
-                     expected {expected_open} open and {expected_completed} completed"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                continue;
-            }
-            anyhow::ensure!(
-                sends.len() <= 1 && Instant::now() < deadline,
-                "the held GET has no single unterminated `http::client::send` Start: {sends:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            },
+        )
+        .await
     }
 
     /// Arms the replay gates of [`ClaimOrder::WatchdogFirst`] before the crash, so that no
@@ -613,131 +547,35 @@ impl Fixture {
         claim_order: ClaimOrder,
     ) -> anyhow::Result<()> {
         let mut server = HeldCheckpointServer::start().await?;
-        let authority = server.authority();
-        let (agent, worker_id) = self.start_owner(owner_name).await?;
-        let key = IdempotencyKey::fresh();
+        let run = HeldGetRun {
+            form,
+            authority: server.authority(),
+            owner: self.start_owner(owner_name).await?,
+            key: IdempotencyKey::fresh(),
+            nap_ms,
+            watchdog_ms,
+        };
         let mut pre_crash_oplog = None;
         let mut original_waiter = None;
 
         let outcome = async {
-            original_waiter = self
-                .trigger(
-                    form,
-                    &agent,
-                    &worker_id,
-                    &key,
-                    nap_ms,
-                    &authority,
-                    watchdog_ms,
-                )
-                .await?;
-            server.wait_for_arrivals(1, FIRST_GET_TIMEOUT).await?;
-            pre_crash_oplog = Some(
-                self.persist_in_flight_window(&worker_id, nap_ms, watchdog_ms)
-                    .await?,
-            );
-            let gates = match claim_order {
-                ClaimOrder::Natural => None,
-                ClaimOrder::WatchdogFirst => Some(self.arm_watchdog_first_gates(&worker_id)),
-            };
-            self.executor.simulated_crash(&worker_id).await?;
-            if let Some(gates) = gates {
-                gates.release_watchdog_first().await?;
-            }
-            server
-                .wait_for_arrivals(2, RESENT_GET_TIMEOUT)
-                .await
-                .context("replay did not resend the held GET")?;
-            server.release();
-
-            let result = tokio::time::timeout(
-                COMPLETION_TIMEOUT,
-                self.await_original(
-                    form,
-                    &agent,
-                    &worker_id,
-                    &key,
-                    nap_ms,
-                    &authority,
-                    watchdog_ms,
-                ),
+            self.crash_during_held_get(
+                &run,
+                &mut server,
+                claim_order,
+                &mut pre_crash_oplog,
+                &mut original_waiter,
             )
-            .await
-            .context("original invocation did not complete")??;
-            anyhow::ensure!(
-                result == format!("200 {CHECKPOINT_RESPONSE}"),
-                "original invocation returned {result:?}"
-            );
-            anyhow::ensure!(
-                server.arrival_count() == 2,
-                "expected the held GET and exactly one resend, observed {}",
-                server.arrival_count()
-            );
-
-            let follow_up =
-                tokio::time::timeout(COMPLETION_TIMEOUT, self.follow_up(form, &agent, &worker_id))
-                    .await
-                    .context("follow-up invocation did not complete")??;
-            anyhow::ensure!(
-                follow_up == "settled",
-                "follow-up invocation returned {follow_up:?}"
-            );
-            let status = self.executor.get_worker_metadata(&worker_id).await?.status;
-            anyhow::ensure!(
-                status != AgentStatus::Failed,
-                "owner is {status:?} after a successful follow-up"
-            );
-
-            // A restart after settlement replays the completed history, including the resent GET.
-            self.executor.simulated_crash(&worker_id).await?;
-            let replayed_follow_up =
-                tokio::time::timeout(COMPLETION_TIMEOUT, self.follow_up(form, &agent, &worker_id))
-                    .await
-                    .context("follow-up invocation after a settled restart did not complete")??;
-            anyhow::ensure!(
-                replayed_follow_up == "settled",
-                "follow-up invocation after a settled restart returned {replayed_follow_up:?}"
-            );
-            anyhow::ensure!(
-                server.arrival_count() == 2,
-                "replay of the completed GET must not resend it, observed {} GETs",
-                server.arrival_count()
-            );
-            let status = self.executor.get_worker_metadata(&worker_id).await?.status;
-            anyhow::ensure!(
-                status != AgentStatus::Failed,
-                "owner is {status:?} after a settled restart"
-            );
-            self.executor.check_oplog_is_queryable(&worker_id).await?;
-            let oplog = self
-                .executor
-                .get_oplog(&worker_id, OplogIndex::INITIAL)
-                .await?;
-            let sends = oplog
-                .iter()
-                .filter(|entry| {
-                    matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "http::client::send")
-                })
-                .map(|entry| entry.oplog_index)
-                .collect::<Vec<_>>();
-            let [send] = sends.as_slice() else {
-                anyhow::bail!("the resent GET must complete under the recorded Start, found sends at {sends:?}");
-            };
-            let send_ends = oplog
-                .iter()
-                .filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == *send))
-                .count();
-            anyhow::ensure!(
-                send_ends == 1,
-                "the recorded GET Start at {send} has {send_ends} End entries"
-            );
-            Ok::<_, anyhow::Error>(())
+            .await?;
+            self.assert_original_completes(&run, &server).await?;
+            self.assert_follow_up_settles(&run).await?;
+            self.assert_settled_restart_replays(&run, &server).await
         }
         .await;
 
         if let Err(error) = outcome {
             let report = self
-                .diagnostics(&worker_id, &server, &pre_crash_oplog)
+                .diagnostics(&run.owner.worker_id, &server, &pre_crash_oplog)
                 .await;
             let original = match original_waiter {
                 Some(waiter) if waiter.is_finished() => format!("{:?}", waiter.await),
@@ -761,6 +599,140 @@ impl Fixture {
         }
         Ok(())
     }
+
+    /// Starts the original invocation, crashes the owner while its GET is held after the
+    /// in-flight window is persisted, and releases the GET once replay has resent it.
+    async fn crash_during_held_get(
+        &self,
+        run: &HeldGetRun,
+        server: &mut HeldCheckpointServer,
+        claim_order: ClaimOrder,
+        pre_crash_oplog: &mut Option<Vec<PublicOplogEntryWithIndex>>,
+        original_waiter: &mut Option<tokio::task::JoinHandle<anyhow::Result<String>>>,
+    ) -> anyhow::Result<()> {
+        let worker_id = &run.owner.worker_id;
+        *original_waiter = self.trigger(run).await?;
+        server.wait_for_arrivals(1, FIRST_GET_TIMEOUT).await?;
+        *pre_crash_oplog = Some(
+            self.persist_in_flight_window(worker_id, run.nap_ms, run.watchdog_ms)
+                .await?,
+        );
+        let gates = match claim_order {
+            ClaimOrder::Natural => None,
+            ClaimOrder::WatchdogFirst => Some(self.arm_watchdog_first_gates(worker_id)),
+        };
+        self.executor.simulated_crash(worker_id).await?;
+        if let Some(gates) = gates {
+            gates.release_watchdog_first().await?;
+        }
+        server
+            .wait_for_arrivals(2, RESENT_GET_TIMEOUT)
+            .await
+            .context("replay did not resend the held GET")?;
+        server.release();
+        Ok(())
+    }
+
+    /// The original invocation completes with the response of the resent GET, and the GET was
+    /// sent exactly twice.
+    async fn assert_original_completes(
+        &self,
+        run: &HeldGetRun,
+        server: &HeldCheckpointServer,
+    ) -> anyhow::Result<()> {
+        let result = within(
+            RESTART_CALL_TIMEOUT,
+            "the original invocation",
+            self.await_original(run),
+        )
+        .await??;
+        anyhow::ensure!(
+            result == format!("200 {CHECKPOINT_RESPONSE}"),
+            "original invocation returned {result:?}"
+        );
+        anyhow::ensure!(
+            server.arrival_count() == 2,
+            "expected the held GET and exactly one resend, observed {}",
+            server.arrival_count()
+        );
+        Ok(())
+    }
+
+    /// A follow-up invocation finds the owner settled and not failed.
+    async fn assert_follow_up_settles(&self, run: &HeldGetRun) -> anyhow::Result<()> {
+        let follow_up = within(
+            RESTART_CALL_TIMEOUT,
+            "the follow-up invocation",
+            self.follow_up(run.form, &run.owner),
+        )
+        .await??;
+        anyhow::ensure!(
+            follow_up == "settled",
+            "follow-up invocation returned {follow_up:?}"
+        );
+        let status = self
+            .executor
+            .get_worker_metadata(&run.owner.worker_id)
+            .await?
+            .status;
+        anyhow::ensure!(
+            status != AgentStatus::Failed,
+            "owner is {status:?} after a successful follow-up"
+        );
+        Ok(())
+    }
+
+    /// A restart after settlement replays the completed history, including the resent GET,
+    /// without sending it again, and the resent GET completed under the recorded `Start`.
+    async fn assert_settled_restart_replays(
+        &self,
+        run: &HeldGetRun,
+        server: &HeldCheckpointServer,
+    ) -> anyhow::Result<()> {
+        let worker_id = &run.owner.worker_id;
+        self.executor.simulated_crash(worker_id).await?;
+        let replayed_follow_up = within(
+            RESTART_CALL_TIMEOUT,
+            "the follow-up invocation after a settled restart",
+            self.follow_up(run.form, &run.owner),
+        )
+        .await??;
+        anyhow::ensure!(
+            replayed_follow_up == "settled",
+            "follow-up invocation after a settled restart returned {replayed_follow_up:?}"
+        );
+        anyhow::ensure!(
+            server.arrival_count() == 2,
+            "replay of the completed GET must not resend it, observed {} GETs",
+            server.arrival_count()
+        );
+        let status = self.executor.get_worker_metadata(worker_id).await?.status;
+        anyhow::ensure!(
+            status != AgentStatus::Failed,
+            "owner is {status:?} after a settled restart"
+        );
+        self.executor.check_oplog_is_queryable(worker_id).await?;
+        let oplog = self
+            .executor
+            .get_oplog(worker_id, OplogIndex::INITIAL)
+            .await?;
+        let sends = oplog
+            .starts_of(HTTP_SEND_FN)
+            .into_iter()
+            .map(|entry| entry.oplog_index)
+            .collect::<Vec<_>>();
+        let [send] = sends.as_slice() else {
+            anyhow::bail!(
+                "the resent GET must complete under the recorded Start, found sends at {sends:?}"
+            );
+        };
+        let send_ends = oplog.call(*send).ends.len();
+        anyhow::ensure!(
+            send_ends == 1,
+            "the recorded GET Start at {send} has {send_ends} End entries"
+        );
+        Ok(())
+    }
 }
 
 struct WatchdogFirstGates {
@@ -773,16 +745,25 @@ struct WatchdogFirstGates {
 
 impl WatchdogFirstGates {
     async fn release_watchdog_first(mut self) -> anyhow::Result<()> {
-        tokio::time::timeout(REPLAY_GATE_TIMEOUT, self.first_wait.entered())
-            .await
-            .context("the first replayed wait did not reach its claim")?;
-        tokio::time::timeout(REPLAY_GATE_TIMEOUT, self.second_wait.entered())
-            .await
-            .context("the second replayed wait did not reach its claim")?;
+        within(
+            SETTLE_TIMEOUT,
+            "the first replayed wait to reach its claim",
+            self.first_wait.entered(),
+        )
+        .await?;
+        within(
+            SETTLE_TIMEOUT,
+            "the second replayed wait to reach its claim",
+            self.second_wait.entered(),
+        )
+        .await?;
         self.second_wait.release();
-        tokio::time::timeout(REPLAY_GATE_TIMEOUT, self.second_wait_claimed.entered())
-            .await
-            .context("the second replayed wait did not claim its Start")?;
+        within(
+            SETTLE_TIMEOUT,
+            "the second replayed wait to claim its Start",
+            self.second_wait_claimed.entered(),
+        )
+        .await?;
         self.first_wait.release();
         self.second_wait_claimed.release();
         Ok(())

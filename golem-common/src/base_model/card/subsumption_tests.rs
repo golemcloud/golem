@@ -233,7 +233,7 @@ pub(super) fn agents_of_type(
 ) -> Vec<(&'static str, AgentOwnerLeafPattern)> {
     use crate::base_model::environment::EnvironmentId;
     use crate::base_model::type_id::TypeId;
-    use crate::base_model::{AgentFingerprint, AgentId, IdempotencyKey};
+    use crate::base_model::{AgentFingerprint, AgentId, IdempotencyKey, IdempotencyScope};
     use crate::model::agent::{AgentKey, AgentTypeName};
     use crate::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 
@@ -255,7 +255,15 @@ pub(super) fn agents_of_type(
         ("unkeyed", AgentId::random(type_id)),
         (
             "unkeyed with an idempotency key",
-            AgentId::idempotent_create(environment, type_id, "user:acct", &idempotency_key("k")),
+            AgentId::idempotent_create(
+                environment,
+                type_id,
+                &IdempotencyScope::Pair {
+                    issuer: "golem".to_string(),
+                    subject: "account:acct".to_string(),
+                },
+                &idempotency_key("k"),
+            ),
         ),
         (
             "ephemeral",
@@ -699,6 +707,45 @@ pub(super) fn glob_resource_cases() -> Vec<(
             false,
         ),
     ]
+}
+
+#[test]
+fn filesystem_patterns_take_escaped_asterisks_as_literal_text() {
+    let parse = |text| FilesystemResourcePattern::parse_resource(text);
+    let segments = |text| {
+        let FilesystemResourcePattern::Path(path) = parse(text).unwrap();
+        path.segments
+    };
+    assert_eq!(
+        segments("/logs/a\\*b.log"),
+        vec![fs_lit("logs"), fs_lit("a\\*b.log")]
+    );
+    assert_eq!(segments("/logs/\\*"), vec![fs_lit("logs"), fs_lit("\\*")]);
+    assert_eq!(
+        segments("/logs/\\*\\*/a\\\\b"),
+        vec![fs_lit("logs"), fs_lit("\\*\\*"), fs_lit("a\\\\b")]
+    );
+    assert_eq!(
+        segments("/logs/*/**"),
+        vec![
+            fs_lit("logs"),
+            FilesystemPathSegmentPattern::Star,
+            FilesystemPathSegmentPattern::GlobStar
+        ]
+    );
+    for text in [
+        "/logs/a*b",
+        "/logs/a\\\\*b",
+        "/logs/\\**",
+        "/logs/*\\*",
+        "/logs/***",
+    ] {
+        assert!(parse(text).is_err(), "{text}");
+    }
+
+    let named_star = fs_path(vec![fs_lit("logs"), fs_lit("\\*")]);
+    assert!(!named_star.subsumes(&fs_path(vec![fs_lit("logs"), fs_lit("x")])));
+    assert!(parse("/logs/*").unwrap().subsumes(&named_star));
 }
 
 #[test_gen]

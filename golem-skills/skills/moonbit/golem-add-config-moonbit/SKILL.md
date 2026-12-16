@@ -29,7 +29,30 @@ pub(all) struct AppConfig {
 
 ### Supported field types
 
-All primitive types that implement `ConfigField`: `String`, `Bool`, `Int`, `UInt`, `Int64`, `UInt64`, `Float`, `Double`, `Byte`, `Char`, `Bytes`, plus `T?` (optional), `Array[T]`, `Result[T, E]`, and nested `#derive.config` structs.
+Use `#derive.config` structs for groups of independent declaration paths. A `#derive.golem_schema` data record, enum or variant is one whole static value; its fields do not become separate declarations. Standard data containers can hold these schema types. Keep nested config groups outside containers.
+
+Portable defaults are canonical JSON strings on static fields:
+
+```moonbit
+#derive.golem_schema
+pub(all) struct Settings {
+  max_chars : UInt
+}
+
+#derive.config
+pub(all) struct Defaults {
+  #derive.config(default="{\"maxChars\":31}")
+  settings : Settings
+  #derive.config(default="null")
+  label : String?
+}
+```
+
+Defaults fill missing static values below deployment values and creation overrides; an invalid supplied value still fails. They are not runtime read fallbacks. A group cannot have a default: put defaults on its leaves or use a whole data record. An omitted default differs from `default="null"` on an optional field. Never use a callback or a MoonBit expression as a portable default.
+
+Implicit declaration paths, static record fields and Enum/Variant case names use lowerCamelCase: `app_name` becomes `appName`, `httpURL` becomes `httpUrl`, and `HTTPReady` becomes `httpReady`. Collisions after projection are errors. Native field access and ordinary method schemas retain their source names. String data, arbitrary map keys, union branch tags and discriminator literals remain unchanged. Examples follow the schema projection, including examples attached to nested nodes.
+
+Explicit `#derive.config(name="Settings/Exact")` names are exact declaration path segments; dots, double quotes, backslashes, empty names and a leading `$` are invalid. A dot separates groups in CLI paths, not characters within a declared name. Catalog selectors are values and are not recased.
 
 ## 2. Inject Config into the Agent Constructor
 
@@ -42,7 +65,7 @@ pub(all) struct MyAgent {
 }
 
 fn MyAgent::new(config : @config.Config[AppConfig]) -> MyAgent {
-  { config }
+  { config, }
 }
 ```
 
@@ -57,9 +80,11 @@ pub fn MyAgent::do_work(self : Self) -> Unit {
 }
 ```
 
+`Config.value` is the whole constructor-materialized record, not a host-reading getter. Repeated method calls do not refresh it. A config field named `value` is valid: read it as `self.config.value.value`. Snapshot restoration loads a new `Config` through the existing restoration path.
+
 ## 3. Add Secrets with `@config.Secret[T]`
 
-Wrap sensitive fields in `@config.Secret[T]`. Secrets are stored per-environment and fetched dynamically (not snapshot-cached like regular config):
+Wrap sensitive fields in `@config.Secret[T]`. Secrets are stored per-environment and fetched dynamically. Regular config is materialized by `load_config` and remains that loaded value; restoring an agent loads a new config value.
 
 ```moonbit
 #derive.config
@@ -70,12 +95,12 @@ pub(all) struct DatabaseConfig {
 }
 ```
 
-Access the current secret value with `get!()`:
+Access the current secret value with `get()`. Import the agent common package as `@common` and propagate or handle `AgentError`:
 
 ```moonbit
-pub fn MyAgent::connect(self : Self) -> Unit {
+pub fn MyAgent::connect(self : Self) -> Unit raise @common.AgentError {
   let db = self.config.value.database
-  let password = db.password.get!()
+  let password = db.password.get()
   // use password...
 }
 ```
@@ -84,18 +109,18 @@ pub fn MyAgent::connect(self : Self) -> Unit {
 
 ### In `golem.yaml` (application manifest)
 
-Config values are typed — they match the schema defined in code:
+Config values use the canonical schema JSON/YAML, not MoonBit's native `ToJson` representation. `UInt64` and `Int64` values are decimal strings:
 
 ```yaml
 agents:
   MyAgent:
     config:
-      app_name: "my-app"
+      appName: "my-app"
       debug: true
       database:
         host: "localhost"
         port: 5432
-        timeout: 30000
+        timeout: "30000"
 ```
 
 ### Secrets via `secretDefaults` in the manifest
@@ -121,8 +146,8 @@ golem secret update database.password --value "new-pwd"
    - `collect_entries(path)` — declares the config schema to the platform (field paths and WIT types)
    - `load(path)` — loads typed values from the host at runtime
 3. `@config.load_config()` is called during agent construction, which recursively loads all fields.
-4. `Secret[T]` fields store only the key path and expected type; the actual value is fetched on each `get!()` call via `@host.get_config_value`.
-5. The platform validates that all required config and secrets are provided at deploy time.
+4. `Secret[T]` fields store only the key path and expected type; each `get()` obtains a fresh secret handle and explicitly reveals its value.
+5. Missing required secrets fail agent creation, not deployment. Static defaults and manifest values use canonical JSON/YAML; in particular, 64-bit integers are decimal strings.
 
 ## Key Constraints
 
@@ -130,4 +155,5 @@ golem secret update database.password --value "new-pwd"
 - Config types cannot have cycles (validated at build time)
 - `#derive.config` types cannot be nested inside `Option`, `Array`, `Result`, or `Tuple` containers — only direct nesting of one config struct inside another is allowed
 - `Secret` cannot wrap a `#derive.config` type — only primitive/leaf types
-- Config values (non-secret) are loaded once at construction; secrets are fetched dynamically on each `get!()` call
+- Config values (non-secret) are materialized at construction; secrets are fetched dynamically on each `get()` call
+- A whole data record is one creation override; use a nested `#derive.config` group when its fields must have independent paths

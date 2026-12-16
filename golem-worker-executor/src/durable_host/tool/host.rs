@@ -223,6 +223,14 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         source: StreamReader<Result<Vec<u8>, ByteStreamFailure>>,
     ) -> anyhow::Result<Resource<ToolStdinEntry>> {
         let ctx = access.get();
+        if ctx.state.durability_is_suppressed() {
+            // The snapshot hooks run read-only for now, so they refuse the constructor before
+            // it creates anything.
+            ctx.state
+                .check_never_live_execution("golem::tool::host::create-stdin-from-stream")?;
+            ctx.check_read_only_allows("golem::tool::host::create-stdin-from-stream")
+                .map_err(wasmtime::Error::from)?;
+        }
         let memory = AttachmentMemory::for_store(
             ctx.public_state.worker().active_agents(),
             ctx.state.is_live(),
@@ -256,9 +264,25 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         use golem_common::model::oplog::HostResponseToolAttachmentCreated;
         use golem_common::model::oplog::attachment::{ToolAttachmentId, ToolAttachmentSlot};
         use golem_common::model::oplog::host_functions::GolemToolCreateOutput;
+        use golem_common::model::oplog::payload::HostPayloadPair;
         use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentCreated;
 
         if accessor.with(|mut access| access.get().state.durability_is_suppressed()) {
+            // The snapshot hooks run read-only for now, so they refuse the constructor before
+            // it creates anything. Outside snapshotting mode the durable call below refuses it.
+            accessor.with(|mut access| {
+                access
+                    .get()
+                    .state
+                    .check_never_live_execution(GolemToolCreateOutput::FQFN)
+            })?;
+            accessor
+                .with(|mut access| {
+                    access
+                        .get()
+                        .check_read_only_allows(GolemToolCreateOutput::FQFN)
+                })
+                .map_err(wasmtime::Error::from)?;
             let (target, consumer) = create_output_attachment(accessor, false)?;
             return accessor.with(|mut access| {
                 match StreamReader::new(&mut access, consumer.into_stream_producer()) {
@@ -451,7 +475,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
         let stderr_rep = stderr.as_ref().map(Resource::rep);
         let admission_activity = tool_admission_activity(accessor);
         // The next layer gets the middleware's own caller: no middleware changes the roles.
-        let caller = accessor.with(|mut access| access.get().invocation_caller());
+        let caller = accessor.with(|mut access| access.get().invocation_caller())?;
         let dispatch = dispatch_tool_attempt(
             accessor,
             attempt,
@@ -462,6 +486,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             EntityCallMode::Asynchronous,
             None,
             caller,
+            None,
         )
         .await;
         let state = match dispatch {
@@ -843,9 +868,16 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         use golem_common::model::oplog::HostResponseToolAttachmentCreated;
         use golem_common::model::oplog::attachment::{ToolAttachmentId, ToolAttachmentSlot};
         use golem_common::model::oplog::host_functions::GolemToolCreateStdin;
+        use golem_common::model::oplog::payload::HostPayloadPair;
         use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentCreated;
 
         if self.state.durability_is_suppressed() {
+            // The snapshot hooks run read-only for now, so they refuse the constructor before
+            // it creates anything. Outside snapshotting mode the durable call below refuses it.
+            self.state
+                .check_never_live_execution(GolemToolCreateStdin::FQFN)?;
+            self.check_read_only_allows(GolemToolCreateStdin::FQFN)
+                .map_err(wasmtime::Error::from)?;
             return allocate_stdin(
                 self,
                 self.state.config.limits.max_tool_attachment_bytes,

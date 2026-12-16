@@ -20,15 +20,14 @@ pub use crate::caller::{
 pub type InputStream = wit_bindgen::StreamReader<
     Result<Vec<u8>, crate::golem_agentic::golem::tool::streams::ByteStreamFailure>,
 >;
+pub use crate::agent_config::*;
 pub use agent::*;
-pub use agent_config::*;
 #[doc(hidden)]
 pub use agent_impl::install_agent_exports;
 pub use agent_initiator::*;
 pub use agent_registry::*;
 pub use agent_stream::*;
 pub use ambient_tool_rpc::*;
-pub use async_utils::*;
 pub use errors::*;
 #[doc(hidden)]
 pub use exports::Component;
@@ -62,21 +61,13 @@ pub use unstructured_text::*;
 pub use webhook::*;
 pub use wit_bindgen::spawn_local;
 
-#[derive(Debug)]
-pub struct EphemeralInvocationResult<T> {
-    pub metadata: reflection::InvocationMetadata,
-    pub value: T,
-}
-
 mod agent;
-mod agent_config;
 #[cfg(feature = "export_golem_agentic")]
 mod agent_impl;
 mod agent_initiator;
 mod agent_registry;
 mod agent_stream;
 pub mod ambient_tool_rpc;
-mod async_utils;
 mod errors;
 pub(crate) mod exports;
 mod extended_agent_type;

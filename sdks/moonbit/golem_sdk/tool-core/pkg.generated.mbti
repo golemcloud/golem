@@ -139,6 +139,7 @@ pub fn[T : @schema.WireSchema] wire_tool_type(@schema.WireTypeEncoder, @schema.T
 pub fn wire_value_is_literal(WireToolType, ToolLiteral) -> @types.SchemaValueTree raise ToolBuildError
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub suberror ToolBuildError {
   EmptyCommandTree
   CommandNotFound(String)
@@ -153,46 +154,50 @@ pub suberror ToolBuildError {
   InvalidNumericBound(String)
   ValueIsTypeMismatch(String)
   UnresolvedValueIsLiteral(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn ToolBuildError::equal(Self, Self) -> Bool
 pub fn ToolBuildError::not_equal(Self, Self) -> Bool
 pub fn ToolBuildError::schema_model(String) -> Self
 pub fn ToolBuildError::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) suberror ToolStreamError {
   Cancelled
   Abandoned
   ResourceExhausted
   Failed(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn ToolStreamError::equal(Self, Self) -> Bool
 pub fn ToolStreamError::not_equal(Self, Self) -> Bool
 pub fn ToolStreamError::to_repr(Self) -> @debug.Repr
 
 // Types and methods
+#derive(Eq)
 pub(all) struct CanonicalInputField {
   name : String
   aliases : Array[String]
   short : Char?
   type_ : @schema_model.SchemaGraph
-} derive(Eq)
+}
 pub fn CanonicalInputField::equal(Self, Self) -> Bool
 pub fn CanonicalInputField::not_equal(Self, Self) -> Bool
 
+#derive(Eq)
 pub(all) struct CanonicalInputModel {
   fields : Array[CanonicalInputField]
   record_graph : @schema_model.SchemaGraph
-} derive(Eq)
+}
 pub fn CanonicalInputModel::equal(Self, Self) -> Bool
 pub fn CanonicalInputModel::not_equal(Self, Self) -> Bool
 
+#derive(Eq)
 pub(all) struct CanonicalInputValue {
   name : String
   aliases : Array[String]
   short : Char?
   type_ : @schema_model.SchemaGraph
   value : @schema_model.SchemaValue
-} derive(Eq)
+}
 pub fn CanonicalInputValue::equal(Self, Self) -> Bool
 pub fn CanonicalInputValue::not_equal(Self, Self) -> Bool
 
@@ -351,11 +356,12 @@ pub fn ToolDef::normalize_inherited_globals(Self) -> Self raise ToolBuildError
 pub fn ToolDef::to_tool(Self) -> @common.Tool raise ToolBuildError
 pub fn ToolDef::tool_name(Self) -> Result[String, ToolBuildError]
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ToolLiteral {
   Scalar(String)
   List(Array[String])
   Map(Array[(String, String)])
-} derive(Eq, @debug.Debug)
+}
 pub fn ToolLiteral::equal(Self, Self) -> Bool
 pub fn ToolLiteral::not_equal(Self, Self) -> Bool
 pub fn ToolLiteral::to_repr(Self) -> @debug.Repr

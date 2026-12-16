@@ -1,9 +1,13 @@
 use super::*;
 use anyhow::{Context as _, ensure};
+use golem_common::model::InterruptKind;
 use golem_common::model::PromiseId;
-use golem_common::model::oplog::host_functions::GolemApiGenerateIdempotencyKey;
+use golem_common::model::oplog::host_functions::{
+    GolemApiGenerateIdempotencyKey, HostFunctionName,
+};
 use golem_common::model::oplog::payload::HostPayloadPair;
 use golem_common::model::oplog::{DurableInvocationId, OplogEntry};
+use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, spin_until, within};
 use golem_worker_executor::services::HasOplog;
 use golem_worker_executor::services::oplog::CommitLevel;
 use golem_worker_executor::worker::Worker;
@@ -11,8 +15,16 @@ use golem_worker_executor::workerctx::default::Context;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 use test_r::test;
+use tokio_util::task::AbortOnDropHandle;
 
 const CUSTOM_WAIT: &str = "golem-it::test-promise";
+const GET_PROMISE_RESULT: &str = "golem::api::get_promise_result";
+const CONCURRENT_PROMISES: &str = "concurrent_promises";
+/// How long the custom operation's Store and permit take to be released after a stop.
+const PHYSICAL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The wait-suspend grace that keeps the quota test's promise waits from suspending on
+/// their own.
+const QUOTA_WAIT_SUSPEND_GRACE: Duration = Duration::from_secs(300);
 
 async fn history(worker: &Worker<Context>) -> anyhow::Result<BTreeMap<OplogIndex, OplogEntry>> {
     Ok(worker
@@ -26,18 +38,9 @@ async fn history(worker: &Worker<Context>) -> anyhow::Result<BTreeMap<OplogIndex
 
 fn roots(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-    key: &golem_common::model::InvocationId,
+    key: &InvocationId,
 ) -> Vec<(OplogIndex, DurableInvocationId)> {
-    let anchors: Vec<_> = entries
-        .iter()
-        .filter_map(|(index, entry)| match entry {
-            OplogEntry::AgentInvocationStarted {
-                invocation_id: idempotency_key,
-                ..
-            } if idempotency_key == key => Some(*index),
-            _ => None,
-        })
-        .collect();
+    let anchors = stored_key_starts(entries, key);
     assert!(
         anchors.len() <= 1,
         "reconstruction must retain the original invocation acceptance"
@@ -91,7 +94,7 @@ fn observations(entries: &BTreeMap<OplogIndex, OplogEntry>, owner: OplogIndex) -
 
 fn finished_for_key(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-    key: &golem_common::model::InvocationId,
+    key: &InvocationId,
 ) -> Vec<OplogIndex> {
     let mut current = false;
     let mut finished = Vec::new();
@@ -113,7 +116,7 @@ fn finished_for_key(
 fn assert_completed(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     original: &[(OplogIndex, DurableInvocationId)],
-    key: &golem_common::model::InvocationId,
+    key: &InvocationId,
 ) {
     assert_eq!(roots(entries, key), original);
     for (start, _) in original {
@@ -148,20 +151,23 @@ fn assert_completed(
     assert!(
         !entries
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
 }
 
 async fn physical_stop(worker: &Worker<Context>) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while worker.is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-        worker.join_accepted_stops_for_test().await?;
-        worker.retained_cleanup_for_test().await
-    })
-    .await
-    .context("custom-operation Store and permit were not released")??;
+    within(
+        PHYSICAL_STOP_TIMEOUT,
+        "custom-operation Store and permit were not released",
+        async {
+            while worker.is_loaded().await {
+                tokio::task::yield_now().await;
+            }
+            worker.join_accepted_stops_for_test().await?;
+            worker.retained_cleanup_for_test().await
+        },
+    )
+    .await??;
     Ok(())
 }
 
@@ -173,33 +179,17 @@ async fn concurrent_custom_promises_auto_suspend_and_reconstruct_original_scopes
     #[tagged_as("host_api_tests")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(available_quota_policy()));
-    let shutdown = CancellationToken::new();
-    let _shutdown = shutdown.clone().drop_guard();
     let metering = ResourceUsageMeteringConfig {
         compute: false,
         memory: false,
         filesystem: false,
     };
-    let limits = ResourceLimitsGrpc::new(
-        registry,
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits,
-        Arc::new(move |config| config.resource_usage_metering = metering),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
+    let quota = QuotaSetup::metering(Resource::Memory, metering)
+        .policy(available_quota_policy())
+        .start(deps, last_unique_id)
         .await?;
+    let executor = &quota.executor;
+    let component = quota.store(fixture).await?;
     let name = agent_key!("CustomDurability", "custom-promise-auto-suspend");
     let id = executor.start_agent(&component.id, name.clone()).await?;
     let first = executor
@@ -213,16 +203,16 @@ async fn concurrent_custom_promises_auto_suspend_and_reconstruct_original_scopes
     assert_eq!(first.agent_id, id.agent_id);
     assert_eq!(second.agent_id, id.agent_id);
     let worker = executor
-        .production_active_agent(&id.clone())
+        .production_active_agent(&id)
         .await
         .context("custom owner not cached")?
         .primary();
     let key = IdempotencyKey::fresh();
     let stored_key = executor
-        .external_invocation_key(&id.agent_id, &key, "concurrent_promises")
+        .external_invocation_key(&id.agent_id, &key, CONCURRENT_PROMISES)
         .await?;
     let inputs = (first.clone(), second.clone());
-    let invocation = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let invocation = AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
         let name = name.clone();
@@ -233,14 +223,14 @@ async fn concurrent_custom_promises_auto_suspend_and_reconstruct_original_scopes
                     &component,
                     &name,
                     &key,
-                    "concurrent_promises",
+                    CONCURRENT_PROMISES,
                     data_value!(inputs.0, inputs.1),
                 )
                 .await
         }
     }));
     executor
-        .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(20))
+        .wait_for_status(&id, AgentStatus::Suspended, CALL_TIMEOUT)
         .await?;
     physical_stop(&worker).await?;
     assert!(!invocation.is_finished());
@@ -276,7 +266,7 @@ async fn concurrent_custom_promises_auto_suspend_and_reconstruct_original_scopes
         )
         .await?;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(20), invocation)
+        within(CALL_TIMEOUT, "the custom invocation's result", invocation)
             .await???
             .into_typed::<Vec<String>>()?,
         vec!["first", "second"]
@@ -316,37 +306,15 @@ async fn quota_custom_finish(
     fixture: &PrecompiledComponent,
     completing_sibling: usize,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let available = available_quota_policy();
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(available.clone()));
-    let shutdown = CancellationToken::new();
-    let _shutdown = shutdown.clone().drop_guard();
-    let metering = ResourceUsageMeteringConfig {
-        compute: false,
-        memory: true,
-        filesystem: false,
-    };
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.resource_usage_metering = metering;
-            config.suspend.wait_suspend_grace = Duration::from_secs(300);
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
+    let quota = QuotaSetup::metering_only(Resource::Memory)
+        .policy(available.clone())
+        .configure(|config| config.suspend.wait_suspend_grace = QUOTA_WAIT_SUSPEND_GRACE)
+        .start(deps, last_unique_id)
         .await?;
+    let executor = &quota.executor;
+    let (registry, limits) = (&quota.registry, &quota.limits);
+    let component = quota.store(fixture).await?;
     let name = agent_key!("CustomDurability", "custom-promise-quota-finish");
     let id = executor.start_agent(&component.id, name.clone()).await?;
     let first = executor
@@ -358,16 +326,16 @@ async fn quota_custom_finish(
         .await?
         .into_typed::<PromiseId>()?;
     let worker = executor
-        .production_active_agent(&id.clone())
+        .production_active_agent(&id)
         .await
         .context("custom owner not cached")?
         .primary();
     let key = IdempotencyKey::fresh();
     let stored_key = executor
-        .external_invocation_key(&id.agent_id, &key, "concurrent_promises")
+        .external_invocation_key(&id.agent_id, &key, CONCURRENT_PROMISES)
         .await?;
     let inputs = (first.clone(), second.clone());
-    let invocation = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let invocation = AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
         let name = name.clone();
@@ -378,31 +346,47 @@ async fn quota_custom_finish(
                     &component,
                     &name,
                     &key,
-                    "concurrent_promises",
+                    CONCURRENT_PROMISES,
                     data_value!(inputs.0, inputs.1),
                 )
                 .await
         }
     }));
-    let original = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            worker.commit_oplog_and_update_state(CommitLevel::Always).await?;
-            let entries = history(&worker).await?;
-            let calls = roots(&entries, &stored_key);
-            if calls.len() == 2 && calls.iter().all(|(start, _)| entries.values().any(|entry| matches!(entry,
-                OplogEntry::Start { function_name, observational_owner: Some(owner), .. }
-                    if owner == start && function_name.to_string() == "golem::api::get_promise_result"))) {
-                return Ok::<_, anyhow::Error>(calls);
-            }
-            ensure!(!invocation.is_finished(), "custom body returned before both promise waits");
-            tokio::task::yield_now().await;
-        }
-    }).await.context("both scoped promise waits must enter before quota exhaustion")??;
+    let original = {
+        let (worker, stored_key, invocation) = (&worker, &stored_key, &invocation);
+        spin_until(
+            CALL_TIMEOUT,
+            "both scoped promise waits must enter before quota exhaustion",
+            move || async move {
+                worker
+                    .commit_oplog_and_update_state(CommitLevel::Always)
+                    .await?;
+                let entries = history(worker).await?;
+                let calls = roots(&entries, stored_key);
+                if calls.len() == 2
+                    && calls.iter().all(|(start, _)| {
+                        entries.values().any(|entry| {
+                            matches!(entry,
+                                OplogEntry::Start { function_name, observational_owner: Some(owner), .. }
+                                    if owner == start
+                                        && function_name.to_string() == GET_PROMISE_RESULT)
+                        })
+                    })
+                {
+                    return Ok(Ok(calls));
+                }
+                ensure!(
+                    !invocation.is_finished(),
+                    "custom body returned before both promise waits"
+                );
+                Ok(Err(format!("{} custom calls", calls.len())))
+            },
+        )
+        .await?
+    };
     let (accepted, release) = executor.gate_oplog_function_end_at(
         &id.agent_id,
-        golem_common::model::oplog::host_functions::HostFunctionName::Custom(
-            CUSTOM_WAIT.to_string(),
-        ),
+        HostFunctionName::Custom(CUSTOM_WAIT.to_string()),
         original[completing_sibling].0,
         false,
     );
@@ -415,25 +399,20 @@ async fn quota_custom_finish(
     executor
         .complete_promise(&executor.context.default_environment_id, completing, value)
         .await?;
-    tokio::time::timeout(Duration::from_secs(20), accepted)
-        .await
-        .context(
-            "selected promise completed but its custom End did not reach the dependency gate",
-        )??;
+    within(
+        CALL_TIMEOUT,
+        "selected promise completed but its custom End did not reach the dependency gate",
+        accepted,
+    )
+    .await??;
     let interrupt = worker.await_interrupt_for_test();
-    let mut exhausted = available.clone();
-    exhausted.available_memory_gb_seconds = 0;
-    registry.set_policy(exhausted);
-    let refresh = applied_refresh(&limits, &registry, context.account_id).await?;
-    let kind = tokio::time::timeout(Duration::from_secs(10), interrupt).await?;
-    assert!(matches!(
-        kind,
-        golem_common::model::InterruptKind::Suspend(_)
-    ));
+    let refresh = quota.exhaust().await?;
+    let kind = within(GATE_TIMEOUT, "the quota stop", interrupt).await?;
+    assert!(matches!(kind, InterruptKind::Suspend(_)));
     assert!(!invocation.is_finished());
     release.send(()).unwrap();
     executor
-        .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(20))
+        .wait_for_status(&id, AgentStatus::Suspended, CALL_TIMEOUT)
         .await?;
     physical_stop(&worker).await?;
     refresh.await?;
@@ -470,10 +449,13 @@ async fn quota_custom_finish(
         .complete_promise(&executor.context.default_environment_id, waiting, remaining)
         .await?;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(20), invocation)
-            .await
-            .context("original custom invocation did not finish after quota recovery")???
-            .into_typed::<Vec<String>>()?,
+        within(
+            CALL_TIMEOUT,
+            "original custom invocation did not finish after quota recovery",
+            invocation
+        )
+        .await???
+        .into_typed::<Vec<String>>()?,
         vec!["first", "second"]
     );
     let after = history(&worker).await?;

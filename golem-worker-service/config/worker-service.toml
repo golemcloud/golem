@@ -19,6 +19,9 @@ eviction_period = "1m"
 max_capacity = 10000
 ttl = "1h"
 
+[advanced.worker_service.audit]
+retry_after = "5s"
+
 [advanced.worker_service.auth_service]
 auth_ctx_cache_eviction_period = "1m"
 auth_ctx_cache_max_capacity = 1024
@@ -99,7 +102,6 @@ id = "local-development"
 key = "0udALeSRcimBmmLXm6iKY1jg4+IZNXv6LaFkdIQ4hLA="
 
 [advanced.worker_service.mcp]
-session_idle_timeout = "5m"
 sse_keep_alive_interval = "15s"
 
 [advanced.worker_service.registry_service]

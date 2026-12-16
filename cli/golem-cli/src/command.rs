@@ -20,6 +20,7 @@ use crate::command::api::secret::SecretSubcommand;
 use crate::command::api_token::ApiTokenSubcommand;
 use crate::command::card::CardSubcommand;
 use crate::command::component::ComponentSubcommand;
+use crate::command::config::ConfigSubcommand;
 use crate::command::environment::EnvironmentSubcommand;
 use crate::command::exec::ExecSubcommand;
 use crate::command::invocation::InvocationSubcommand;
@@ -34,6 +35,7 @@ use crate::command::shared_args::{
     BuildArgs, ForceBuildArg, OptionalComponentName, OptionalComponentNames, PostDeployArgs,
 };
 use crate::command::tool::ToolSubcommand;
+use crate::command::volume::VolumeSubcommand;
 use crate::command::worker::AgentSubcommand;
 use crate::config::ProfileName;
 use crate::error::ShowClapHelpTarget;
@@ -1012,10 +1014,24 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: SecretSubcommand,
     },
+    /// Inspect static config resolved from local manifests and built owner schemas
+    Config {
+        #[clap(subcommand)]
+        subcommand: ConfigSubcommand,
+    },
     /// Manage retry policies
     RetryPolicy {
         #[clap(subcommand)]
         subcommand: RetryPolicySubcommand,
+    },
+    /// Manage the environment's volume catalog
+    ///
+    /// With a manifest environment, volume commands can create a missing application or
+    /// environment without a deployment. Qualified environment references only look up
+    /// existing records.
+    Volume {
+        #[clap(subcommand)]
+        subcommand: VolumeSubcommand,
     },
     /// Manage quota resource definitions
     Resource {
@@ -1125,6 +1141,9 @@ pub mod shared_args {
         /// faster start. Mutually exclusive with `--step`.
         #[clap(long, default_value = "false", conflicts_with = "step")]
         pub skip_check: bool,
+        /// Calculate and report gzip sizes of final components, reusing cached measurements when unchanged.
+        #[arg(long)]
+        pub gzip_size: bool,
         #[command(flatten)]
         pub force_build: ForceBuildArg,
         /// Internal flag for REPL reload
@@ -1183,9 +1202,32 @@ pub mod shared_args {
             long,
             value_name = "N",
             default_value_t = crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES,
-            requires = "obfuscate"
+            requires = "export"
         )]
         pub max_entry_bytes: u64,
+        /// Follow the agent calls that the oplog records, up to DEPTH calls deep (1 without a
+        /// value). At each followed call, the export shows the invocation that the call started in
+        /// the callee, nested at the call. Without `--obfuscate`, the report shows the values in
+        /// clear.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "1",
+            require_equals = true,
+            value_name = "DEPTH",
+            conflicts_with_all = ["html", "serve"],
+            hide = true
+        )]
+        pub follow_rpc: Option<u32>,
+        /// The largest number of agents that `--follow-rpc` exports, the root included. Default: 20.
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "follow_rpc",
+            value_parser = clap::value_parser!(u32).range(1..=100),
+            hide = true
+        )]
+        pub max_agents: Option<u32>,
     }
 
     #[derive(Debug, Args)]
@@ -1646,8 +1688,8 @@ pub mod component {
         ManifestTrace {
             #[command(flatten)]
             component_name: OptionalComponentNames,
-            /// Build the selected components first, so that the trace includes the agent types of
-            /// every component. Up-to-date components are not rebuilt.
+            /// Build the selected components and resolve static config using their schemas and
+            /// code defaults. Up-to-date components are not rebuilt. Does not inspect deployed state.
             #[clap(long, default_value = "false")]
             build: bool,
         },
@@ -1888,6 +1930,34 @@ pub mod worker {
             #[command(flatten)]
             stream_args: StreamArgs,
         },
+        /// Read the agent's recorded output: its stdout, stderr and log channels as its oplog
+        /// recorded them, from the retained start of the oplog. The read never loads the agent,
+        /// so it also reads an unloaded or failed agent. Use `agent stream` to follow the live
+        /// output. Each entry names the invocation that wrote it: background work that an
+        /// invocation left running names that invocation, also when it writes after that
+        /// invocation ended and `agent stream` showed the write with another invocation or with
+        /// none. Structured
+        /// formats emit one `agent.log` document per recorded write or log record; with
+        /// `--page`, one `agent.log-page` document with one page of entries and the cursor of the
+        /// next page. An entry larger than an oplog page holds is shown as omitted, with its
+        /// oplog index; `agent oplog --from <index>` reads it.
+        #[command(after_help = crate::command_examples::AGENT_LOG)]
+        Log {
+            #[command(flatten)]
+            agent_id: AgentIdArgs,
+            /// Read one page of the recorded output and print it as one `agent.log-page`
+            /// document, with the `cursor` of the next page when the oplog has entries after the
+            /// page. A page ends early when the server's scan budget ends the read, so a page with
+            /// a cursor can have fewer entries, or none.
+            #[arg(long)]
+            page: bool,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged.
+            /// A cursor of another read, such as `agent oplog`, or one past the end of the oplog,
+            /// is refused as stale (`STALE_CURSOR`). A cursor below the retained start of the
+            /// oplog is expired (`OPLOG_EXPIRED`).
+            #[arg(long, requires = "page")]
+            cursor: Option<OplogCursor>,
+        },
         /// Like stream, but for helping Bridge SDK-based REPLs. Shows the output of the
         /// invocation whose accepted ID, `<AGENT_ID>.<INVOCATION_ID>`, arrives as the first line
         /// of stdin, then exits.
@@ -1914,13 +1984,7 @@ pub mod worker {
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
         },
-        /// Interrupts a running agent
-        #[command(after_help = crate::command_examples::AGENT_INTERRUPT)]
-        Interrupt {
-            #[command(flatten)]
-            agent_id: AgentIdArgs,
-        },
-        /// Resume an interrupted agent
+        /// Resume a suspended, interrupted or retrying agent
         #[command(after_help = crate::command_examples::AGENT_RESUME)]
         Resume {
             #[command(flatten)]
@@ -1928,21 +1992,30 @@ pub mod worker {
         },
         /// Simulates a crash on an agent for testing purposes.
         ///
-        /// The agent starts recovering and resuming immediately.
+        /// A durable agent recovers from its oplog and continues its running invocation. An
+        /// ephemeral agent cannot recover, so the invocation that it runs fails. Use `-Y/--yes` to
+        /// skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_SIMULATE_CRASH)]
         SimulateCrash {
             #[command(flatten)]
             agent_id: AgentIdArgs,
         },
-        /// Queries and streams an agent's full oplog.
+        /// Queries and streams an agent's oplog. An obfuscated export first requests a page at
+        /// index 1. If the retained start is later, the request expires before `--from` is used.
+        /// The export's data pages honor `--from`.
         /// Structured formats emit one output document per oplog entry; with `--page`, one
         /// `agent.oplog-page` document with one page of entries and the cursor of the next page.
         /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
         #[command(after_help = crate::command_examples::AGENT_OPLOG)]
+        #[command(group(
+            clap::ArgGroup::new("export")
+                .args(["obfuscate", "follow_rpc"])
+                .multiple(true)
+        ))]
         Oplog {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Index of the first oplog entry to get. If missing, the whole oplog is returned. Mutually exclusive with --query and --cursor.
+            /// Index of the first oplog entry to get. If missing, the oplog is returned from its retained start, the first entry that the oplog keeps. An index below the retained start is expired. Mutually exclusive with --query and --cursor.
             #[arg(long, conflicts_with_all = ["query", "cursor"])]
             from: Option<u64>,
             #[arg(
@@ -1957,23 +2030,24 @@ pub mod worker {
             /// Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by
             /// default), for example an entry with a large snapshot, invocation input or host call
             /// response. By default the CLI reads each omitted entry in full.
-            #[arg(long, conflicts_with = "obfuscate")]
+            #[arg(long, conflicts_with_all = ["obfuscate", "follow_rpc"])]
             omit_payloads: bool,
             /// Show the verified claims of the users among the callers of each invocation. The
             /// server shows them only to a reader who may read the oplog. An obfuscated export
             /// never shows claims.
-            #[arg(long, conflicts_with = "obfuscate")]
+            #[arg(long, conflicts_with_all = ["obfuscate", "follow_rpc"])]
             show_claims: bool,
             /// Read one page of at most the HTTP batch size (50) entries and print it as one
             /// `agent.oplog-page` document, with the `cursor` of the next page when the oplog has
             /// entries after the page. A search page ends early when the server's scan budget ends
             /// the search, so a page with a cursor can have fewer entries, or none.
-            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate"])]
+            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate", "follow_rpc"])]
             page: bool,
             /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged,
             /// with the same `--query`. The cursor is opaque; use `--from` to start at an oplog
-            /// index. A cursor of another query, or one past the end of the oplog, is refused as
-            /// stale (`STALE_CURSOR`).
+            /// index. A cursor of another query or of another incarnation of the agent, or one
+            /// past the end of the oplog, is refused as stale (`STALE_CURSOR`). A cursor below the retained start of the oplog is expired
+            /// (`OPLOG_EXPIRED`).
             #[arg(long, requires = "page")]
             cursor: Option<OplogCursor>,
             #[command(flatten)]
@@ -2010,14 +2084,24 @@ pub mod worker {
         /// The path is resolved inside the agent's guest filesystem (the
         /// sandboxed filesystem visible to the agent's WASM component), NOT
         /// the host filesystem of the machine running the CLI.
+        ///
+        /// Each listed name is in its escaped form: `\\` for a backslash, `\*`
+        /// for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another
+        /// control character or of a name that is not UTF-8.
         #[command(after_help = crate::command_examples::AGENT_FILES)]
         Files {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g. `/`,
-            /// `/data`). Always starts with `/`.
+            /// `/data`), in the escaped form of a listing. Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
+            /// List the live directory: load an unloaded agent that can run instead of listing
+            /// its newest filesystem snapshot. A failed, exited or never-live agent still lists
+            /// the directory of its newest snapshot, or gives AGENT_FILES_NOT_RECONSTRUCTIBLE
+            /// without one.
+            #[arg(long)]
+            latest: bool,
         },
         /// Get contents of a file in an agent.
         ///
@@ -2030,46 +2114,57 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g.
-            /// `/data/state.json`). Always starts with `/`.
+            /// `/data/state.json`), in the escaped form of a listing, such as
+            /// `/logs/a\*b.log` for the file `a*b.log`. Always starts with `/`.
             path: String,
             /// Local (host) path (including filename) to save the file contents
             /// to. Use `-` to write the raw bytes to stdout. If omitted, the file
-            /// is saved in the current directory using the guest file basename,
-            /// or output.bin if no basename is available.
+            /// is saved in the current directory under the escaped text after the
+            /// last `/` of PATH, on every OS: `/logs/a\*b.log` saves as
+            /// `a\*b.log`. On Windows a backslash separates paths, so a name with
+            /// one fails and needs `--output`. If PATH has no file name, the file
+            /// is saved as output.bin.
             #[arg(long)]
             output: Option<String>,
+            /// Read the live file: load an unloaded agent that can run instead of reading its
+            /// newest filesystem snapshot. A failed, exited or never-live agent still gives the
+            /// file of its newest snapshot, or AGENT_FILES_NOT_RECONSTRUCTIBLE without one.
+            #[arg(long)]
+            latest: bool,
         },
-        /// Activate a plugin for a specific agent instance.
+        /// Activate an oplog processor installation for a specific agent instance.
         ///
-        /// The plugin must be one of the installed plugins for the agent's current component version.
-        /// Use `golem component get` to list installed plugins with their names and priorities.
-        #[command(after_help = crate::command_examples::AGENT_ACTIVATE_PLUGIN)]
-        ActivatePlugin {
+        /// The processor must be one of the processor installations of the agent's type in its
+        /// current component revision. Delivery starts again at the activation: the processor
+        /// receives the entries that the agent records from now on. It does not receive the
+        /// entries that the agent recorded while the installation was deactivated, unless a batch
+        /// was still outstanding at the deactivation and the installation is activated before the
+        /// processor confirms it: delivery then continues after that batch and includes those
+        /// entries. Use `golem component get` to list the installations.
+        #[command(after_help = crate::command_examples::AGENT_ACTIVATE_PROCESSOR)]
+        ActivateProcessor {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Name of the plugin to activate
+            /// Installation name of the processor to activate
             #[arg(long)]
-            plugin_name: String,
-            /// Priority of the plugin installation to activate.
-            /// Only required when multiple installations of the same plugin exist.
-            #[arg(long)]
-            plugin_priority: Option<i32>,
+            processor_name: String,
         },
-        /// Deactivate a plugin for a specific agent instance.
+        /// Deactivate an oplog processor installation for a specific agent instance.
         ///
-        /// The plugin must be one of the installed plugins for the agent's current component version.
-        /// Use `golem component get` to list installed plugins with their names and priorities.
-        #[command(after_help = crate::command_examples::AGENT_DEACTIVATE_PLUGIN)]
-        DeactivatePlugin {
+        /// The processor must be one of the processor installations of the agent's type in its
+        /// current component revision. The processor stops receiving this agent's entries; the
+        /// entries that the agent records until the next activation are not delivered to it,
+        /// except when a batch is still outstanding at the deactivation and the installation is
+        /// activated before the processor confirms it. Other agents of the type keep their
+        /// delivery. Use `golem component get` to list the
+        /// installations.
+        #[command(after_help = crate::command_examples::AGENT_DEACTIVATE_PROCESSOR)]
+        DeactivateProcessor {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Name of the plugin to deactivate
+            /// Installation name of the processor to deactivate
             #[arg(long)]
-            plugin_name: String,
-            /// Priority of the plugin installation to deactivate.
-            /// Only required when multiple installations of the same plugin exist.
-            #[arg(long)]
-            plugin_priority: Option<i32>,
+            processor_name: String,
         },
     }
 }
@@ -2276,7 +2371,7 @@ pub mod api {
     }
 
     pub mod secret {
-        use crate::args::parse_secret_path;
+        use crate::args::{parse_secret_destination, parse_secret_path};
         use clap::Subcommand;
         use golem_common::model::agent_secret::{AgentSecretId, AgentSecretPath};
 
@@ -2287,10 +2382,8 @@ pub mod api {
             Create {
                 /// Path of the secret (dot-separated, e.g. "apiKey" or "db.password").
                 ///
-                /// Each segment is normalized to lowerCamelCase on creation, so
-                /// `db.password`, `Db.Password` and `db.PASSWORD` all resolve to the
-                /// same canonical path `db.password`. The canonical form is what is
-                /// used for lookups and shown in `secret get` / `secret list`.
+                /// Each segment is case-sensitive, so `db.password` and `Db.Password`
+                /// identify different secrets.
                 #[arg(value_parser = parse_secret_path)]
                 path: AgentSecretPath,
                 /// Type of the secret, in the source language of the current
@@ -2318,6 +2411,11 @@ pub mod api {
                 /// Create the secret without a value
                 #[arg(long, conflicts_with_all = ["value", "value_stdin"])]
                 no_value: bool,
+                /// Allowed destination for the secret. Repeat to supply multiple destinations.
+                /// With `--update-existing`, replaces destinations when supplied; otherwise keeps them.
+                /// New secrets default to no destinations.
+                #[arg(long = "destination", value_parser = parse_secret_destination)]
+                destinations: Vec<String>,
                 /// If a secret already exists at the path, update its value instead of failing.
                 /// Fails if the existing secret has a different type, unless
                 /// `--replace-on-type-change` is also given.
@@ -2330,7 +2428,7 @@ pub mod api {
                 replace_on_type_change: bool,
             },
 
-            /// Get Secret by path or ID
+            /// Get Secret metadata by path or ID. Secret values are never returned.
             #[command(after_help = crate::command_examples::SECRET_GET)]
             Get {
                 /// Path of the secret (dot-separated). Mutually exclusive with `--id`.
@@ -2341,7 +2439,7 @@ pub mod api {
                 id: Option<AgentSecretId>,
             },
 
-            /// Update Secret value
+            /// Update Secret value or destinations
             #[command(after_help = crate::command_examples::SECRET_UPDATE)]
             Update {
                 /// Path of the secret (dot-separated). Mutually exclusive with `--id`.
@@ -2351,8 +2449,8 @@ pub mod api {
                 #[arg(long, required_unless_present = "path", conflicts_with = "path")]
                 id: Option<AgentSecretId>,
                 /// New value of the secret (e.g. "my-key" for strings, 42 for numbers). Uses the
-                /// project's language syntax or JSON. When no value option is given, the value is
-                /// prompted for with hidden input.
+                /// project's language syntax or JSON. When neither a value option nor
+                /// `--destination` is given, the value is prompted for with hidden input.
                 #[arg(long, conflicts_with_all = ["value_stdin", "unset"])]
                 value: Option<String>,
                 /// Read the new value of the secret from STDIN (one trailing newline is removed)
@@ -2361,6 +2459,11 @@ pub mod api {
                 /// Remove the value of the secret
                 #[arg(long, conflicts_with_all = ["value", "value_stdin"])]
                 unset: bool,
+                /// Replace the allowed destinations. Repeat to supply multiple destinations.
+                /// Without a value option, keeps the current value and does not prompt.
+                /// If omitted, keeps the current destinations.
+                #[arg(long = "destination", value_parser = parse_secret_destination)]
+                destinations: Vec<String>,
             },
 
             /// DESTRUCTIVE: Permanently deletes the secret. Any agent or API binding referencing it will start failing. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
@@ -2704,6 +2807,33 @@ pub mod resource_definition {
     }
 }
 
+pub mod config {
+    use clap::Subcommand;
+    use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::component::ComponentName;
+
+    #[derive(Debug, Subcommand)]
+    pub enum ConfigSubcommand {
+        /// List static field types, resolved fills and source layers
+        List {
+            /// Limit inspection to one agent type, using its exact declared name
+            #[arg(long)]
+            agent_type: Option<AgentTypeName>,
+            /// Limit inspection to one component
+            #[arg(long)]
+            component: Option<ComponentName>,
+        },
+        /// Inspect an exact AgentType.field path
+        Get {
+            /// Exact AgentType.field path to inspect
+            field: String,
+            /// Limit inspection to one component
+            #[arg(long)]
+            component: Option<ComponentName>,
+        },
+    }
+}
+
 pub mod invocation {
     use crate::model::agent::RawAgentId;
     use clap::{Args, Subcommand, ValueEnum};
@@ -2719,6 +2849,9 @@ pub mod invocation {
         Get {
             #[command(flatten)]
             selector: InvocationSelector,
+            /// Show verified caller claims; requires oplog read permission for the request entry
+            #[arg(long)]
+            show_claims: bool,
         },
         /// List the invocations of an agent, newest change first
         #[command(after_help = crate::command_examples::INVOCATION_LIST)]
@@ -2761,6 +2894,21 @@ pub mod invocation {
         Cancel {
             #[command(flatten)]
             selector: InvocationSelector,
+        },
+        /// Show the call tree below an invocation
+        ///
+        /// Follows the calls that the invocation made, and the calls that those made, through
+        /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
+        /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
+        #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
+        Trace {
+            /// Invocation ID, `<agent ID>.<UUID>`.
+            /// It is resolved in the current environment; select another one with
+            /// `--environment`.
+            invocation_id: String,
+            /// The largest number of nodes in the tree, at most 1000
+            #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
+            max_nodes: u32,
         },
     }
 
@@ -2817,6 +2965,62 @@ pub mod invocation {
         Method,
         Constructor,
         Tool,
+    }
+}
+
+pub mod volume {
+    #[derive(Debug, Clone, clap::Subcommand)]
+    pub enum VolumeSubcommand {
+        /// Register an S3 volume
+        Create {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+            #[clap(flatten)]
+            target: VolumeTargetArgs,
+        },
+        /// Replace the full storage target. Omit --prefix for the bucket root and --endpoint to remove the custom endpoint.
+        Update {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+            #[clap(flatten)]
+            target: VolumeTargetArgs,
+        },
+        /// Retire the name without deleting files or entry revisions
+        Delete {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+        },
+        /// List active catalog entries
+        List,
+    }
+
+    #[derive(Clone, clap::Args)]
+    pub struct VolumeTargetArgs {
+        /// S3 bucket name
+        #[clap(long)]
+        pub bucket: String,
+        /// Empty for the bucket root, or a relative directory path ending in '/' (at most 1024 bytes)
+        #[clap(long, default_value = "")]
+        pub prefix: String,
+        /// AWS signing region
+        #[clap(long)]
+        pub region: String,
+        /// S3-compatible endpoint, if different from AWS
+        #[clap(long)]
+        pub endpoint: Option<String>,
+        /// Exact dot-separated environment secret path, for example aws.corpus-reader
+        #[clap(long, allow_hyphen_values = true)]
+        pub auth: String,
+    }
+
+    impl std::fmt::Debug for VolumeTargetArgs {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("VolumeTargetArgs")
+                .field("bucket", &self.bucket)
+                .field("prefix", &self.prefix)
+                .field("region", &self.region)
+                .finish_non_exhaustive()
+        }
     }
 }
 
@@ -3631,6 +3835,124 @@ mod test {
     }
 
     #[test]
+    fn oplog_max_entry_bytes_with_follow_rpc_only() {
+        let export =
+            oplog_export_args(parse_oplog(&["--follow-rpc", "--max-entry-bytes", "1024"]).unwrap());
+        assert_eq!(export.follow_rpc, Some(1));
+        assert!(!export.obfuscate);
+        assert_eq!(export.max_entry_bytes, 1024);
+        let error = parse_oplog(&["--max-entry-bytes", "1024"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse_oplog(&["--max-entry-bytes", "1024", "--obfuscate"]).is_ok());
+        assert!(parse_oplog(&["--max-entry-bytes", "1024", "--obfuscate", "--follow-rpc"]).is_ok());
+    }
+
+    #[test]
+    fn oplog_omit_payloads_conflicts_with_follow_rpc() {
+        for flag in ["--omit-payloads", "--show-claims", "--page"] {
+            let error = parse_oplog(&[flag, "--follow-rpc"]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn oplog_keep_flags_need_obfuscate_with_follow_rpc() {
+        for flag in ["--keep-scalars", "--keep-shape", "--keep-error-text"] {
+            let error = parse_oplog(&["--follow-rpc", flag]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+            assert!(
+                parse_oplog(&["--follow-rpc", flag, "--obfuscate"]).is_ok(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn oplog_follow_rpc_conflicts_with_html_and_serve() {
+        for extra in [vec!["--html", "report.html"], vec!["--serve"]] {
+            for obfuscate in [false, true] {
+                let mut args = vec!["--follow-rpc"];
+                args.extend(extra.iter().copied());
+                if obfuscate {
+                    args.push("--obfuscate");
+                }
+                let error = parse_oplog(&args).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oplog_follow_rpc_parses_depth() {
+        assert_eq!(
+            oplog_export_args(parse_oplog(&[]).unwrap()).follow_rpc,
+            None
+        );
+        assert_eq!(
+            oplog_export_args(parse_oplog(&["--follow-rpc"]).unwrap()).follow_rpc,
+            Some(1)
+        );
+        assert_eq!(
+            oplog_export_args(parse_oplog(&["--follow-rpc=3"]).unwrap()).follow_rpc,
+            Some(3)
+        );
+        let before_address = GolemCliCommand::try_parse_from([
+            "golem",
+            "agent",
+            "oplog",
+            "--follow-rpc",
+            "Agent(\"x\")",
+        ])
+        .unwrap();
+        match before_address.subcommand {
+            GolemCliSubcommand::Agent {
+                subcommand:
+                    crate::command::worker::AgentSubcommand::Oplog {
+                        agent_id, export, ..
+                    },
+            } => {
+                assert_eq!(export.follow_rpc, Some(1));
+                assert!(
+                    format!("{:?}", agent_id.agent_id).contains("Agent(\\\"x\\\")"),
+                    "{agent_id:?}"
+                );
+            }
+            _ => panic!("expected agent oplog"),
+        }
+        let export =
+            oplog_export_args(parse_oplog(&["--follow-rpc=2", "--max-agents", "100"]).unwrap());
+        assert_eq!(export.max_agents, Some(100));
+        for bad in ["0", "101"] {
+            let error = parse_oplog(&["--follow-rpc", "--max-agents", bad]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
+        let error = parse_oplog(&["--max-agents", "5"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
     fn oplog_omit_payloads_and_page_conflict_with_obfuscate() {
         for flag in ["--omit-payloads", "--page"] {
             let error = parse_oplog(&[flag, "--obfuscate"]).unwrap_err();
@@ -3644,10 +3966,12 @@ mod test {
     }
 
     #[test]
-    fn oplog_show_claims_conflicts_only_with_obfuscate() {
-        // An obfuscated export never shows claims.
-        let error = parse_oplog(&["--show-claims", "--obfuscate"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    fn oplog_show_claims_conflicts_only_with_the_export() {
+        // An export never shows claims.
+        for export in ["--obfuscate", "--follow-rpc"] {
+            let error = parse_oplog(&["--show-claims", export]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
         // Every other output of the oplog takes the flag: the text and structured output, one
         // page, a search, the HTML export and the live viewer.
         for allowed in [
@@ -3659,6 +3983,21 @@ mod test {
         ] {
             assert!(parse_oplog(&allowed).is_ok(), "{allowed:?}");
         }
+    }
+
+    #[test]
+    fn invocation_get_accepts_claims_but_not_obfuscation() {
+        let args = [
+            "golem",
+            "invocation",
+            "get",
+            "report.00000000-0000-0000-0000-000000000001",
+            "--show-claims",
+        ];
+        assert!(GolemCliCommand::try_parse_from(args).is_ok());
+        let error =
+            GolemCliCommand::try_parse_from(args.into_iter().chain(["--obfuscate"])).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

@@ -76,14 +76,14 @@ func (UnstructuredBinary[M]) unstructuredMimeTypes() []string {
 	return m.MimeTypes()
 }
 
-// Modality is one item of a [Multimodal] list: a [TextModality] or a
+// Modality is one item of a MultimodalOf[Modality] list: a [TextModality] or a
 // [BinaryModality].
 type Modality interface{ isModality() }
 
-// TextModality is a text item of a [Multimodal] list.
+// TextModality is a text item of a MultimodalOf[Modality] list.
 type TextModality struct{ Value UnstructuredText[AnyLanguage] }
 
-// BinaryModality is a binary item of a [Multimodal] list.
+// BinaryModality is a binary item of a MultimodalOf[Modality] list.
 type BinaryModality struct {
 	Value UnstructuredBinary[AnyMimeType]
 }
@@ -96,9 +96,6 @@ func (BinaryModality) isModality() {}
 type MultimodalOf[T any] []T
 
 func (MultimodalOf[T]) multimodalElem() reflect.Type { return reflect.TypeFor[T]() }
-
-// Multimodal is a list of text and binary items.
-type Multimodal = MultimodalOf[Modality]
 
 // UnstructuredTextLanguages reports the languages an UnstructuredText accepts,
 // nil for any.

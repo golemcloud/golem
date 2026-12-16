@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{AgentMetadataForGuests, SerializableScheduleId};
+use super::AgentMetadataForGuests;
+use crate::model::AgentMetadata;
 use crate::model::agent::TypedAgentConfigEntry;
-use crate::model::{AgentMetadata, ScheduleId};
 
 impl From<AgentMetadata> for AgentMetadataForGuests {
     fn from(mut value: AgentMetadata) -> Self {
@@ -37,15 +37,5 @@ impl From<AgentMetadata> for AgentMetadataForGuests {
                 .unwrap_or_default() as u64,
             environment_id: value.environment_id,
         }
-    }
-}
-
-impl SerializableScheduleId {
-    pub fn from_domain(schedule_id: ScheduleId) -> Self {
-        Self { id: schedule_id.id }
-    }
-
-    pub fn into_domain(self) -> ScheduleId {
-        ScheduleId { id: self.id }
     }
 }

@@ -1,0 +1,6 @@
+members = [
+  ".",
+  "../../../sdks/moonbit/golem_sdk",
+  "../../../sdks/moonbit/golem_sdk_tools",
+  "golem-temp/bridge-sdk/moonbit/internal/streaming-tool-guest-client",
+]

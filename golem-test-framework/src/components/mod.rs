@@ -752,8 +752,8 @@ pub(crate) fn new_reqwest_client_with_tracing() -> reqwest_middleware::ClientWit
 }
 
 /// The Golem issuer of the installation that the framework starts. The registry service stores it,
-/// and every worker service and executor asks the registry for it, so that the principals of
-/// agents and accounts are the same in all of them.
+/// and the worker service and shard manager ask the registry for it. Executor registration supplies
+/// it, so that the principals of agents and accounts are the same in all services.
 pub const TEST_GOLEM_ISSUER: &str = "https://issuer.golem-test.example";
 
 #[cfg(test)]

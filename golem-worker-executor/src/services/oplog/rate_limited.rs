@@ -14,6 +14,7 @@
 
 use crate::metrics::oplog::record_oplog_rate_limited;
 use crate::model::ExecutionStatus;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
     OplogCloseCompletion, OplogError, OplogLifecycleGuard, OplogService, OrderedOplogStart,
@@ -29,7 +30,9 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, PayloadId, RawOplogPayload};
 use golem_common::model::type_id::TypeId;
-use golem_common::model::{AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor};
+use golem_common::model::{
+    AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
+};
 use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
@@ -226,7 +229,7 @@ impl Oplog for RateLimitedOplog {
         self.inner.drop_prefix(last_dropped_id).await
     }
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         self.inner.try_drop_prefix(last_dropped_id).await
     }
 
@@ -605,7 +608,7 @@ impl OplogService for RateLimitedOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> Result<OplogIndex, String> {
+    ) -> Result<OplogIndex, UnreadableOplog> {
         self.inner
             .try_get_last_index(owned_agent_id, agent_mode)
             .await
@@ -622,15 +625,30 @@ impl OplogService for RateLimitedOplogService {
             .await
     }
 
+    async fn retention(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        self.inner.retention(owned_agent_id, agent_mode).await
+    }
+
     async fn delete(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         self.inner
-            .delete(lifecycle, owned_agent_id, agent_mode, expected_epoch)
+            .delete(
+                lifecycle,
+                owned_agent_id,
+                agent_mode,
+                fingerprint,
+                expected_epoch,
+            )
             .await
     }
 
@@ -738,7 +756,6 @@ mod tests {
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent::AgentMode;
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::regions::OplogRegion;
     use golem_common::model::{
         AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, Timestamp,
     };
@@ -872,13 +889,7 @@ mod tests {
     }
 
     fn dummy_entry() -> OplogEntry {
-        OplogEntry::jump(
-            None,
-            OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(1),
-            },
-        )
+        OplogEntry::grow_memory(1)
     }
 
     // When writes exceed the configured rate, subsequent adds are delayed.

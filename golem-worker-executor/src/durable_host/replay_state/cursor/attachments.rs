@@ -99,7 +99,7 @@ impl ReplayState {
             ),
             None => None,
         };
-        // Re-read acceptance after the download: a Jump can remove it while hydration awaits.
+        // Re-read acceptance after the download: a change to the replay target can remove it.
         let current = self.cursor.tool_attachment_reconstruction.lock().unwrap();
         if current.history.observations.get(&source) != Some(&read)
             || current.history.observations.get(&requested_index) != Some(&requested_read)
@@ -637,6 +637,7 @@ mod read_error_tests {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            false,
             crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await

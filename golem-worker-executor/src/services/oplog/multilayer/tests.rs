@@ -129,6 +129,7 @@ async fn open_idle_multilayer(
         primary,
         service.clone(),
         Box::new(|| {}),
+        crate::services::oplog::tests::TEST_FINGERPRINT,
         None,
     )
     .await
@@ -287,7 +288,12 @@ async fn observer_open_after_primary_growth(archived: u64) {
     }
     writer.commit(CommitLevel::Always).await.unwrap();
     let deep_archive = deepest
-        .open(&owned, AgentMode::Durable, None)
+        .open(
+            &owned,
+            AgentMode::Durable,
+            crate::services::oplog::tests::TEST_FINGERPRINT,
+            None,
+        )
         .await
         .unwrap();
     if archived > 0 {
@@ -329,6 +335,7 @@ async fn observer_open_after_primary_growth(archived: u64) {
         observer,
         service,
         Box::new(|| {}),
+        crate::services::oplog::tests::TEST_FINGERPRINT,
         None,
     )
     .await

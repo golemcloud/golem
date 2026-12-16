@@ -81,7 +81,6 @@ where
         | OplogEntry::Suspend { .. }
         | OplogEntry::Error { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Resumed { .. }
         | OplogEntry::Exited { .. }
@@ -102,6 +101,8 @@ where
         | OplogEntry::ActivatePlugin { .. }
         | OplogEntry::DeactivatePlugin { .. }
         | OplogEntry::Revert { .. }
+        | OplogEntry::SimulatedCrash { .. }
+        | OplogEntry::ResumeRequested { .. }
         | OplogEntry::CancelPendingInvocation { .. }
         | OplogEntry::BeginRemoteTransaction { .. }
         | OplogEntry::PreCommitRemoteTransaction { .. }
@@ -126,7 +127,11 @@ where
         | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
-        | OplogEntry::SpanClosed { .. } => {}
+        | OplogEntry::PeriodicSnapshotRejections { .. }
+        | OplogEntry::SecretStandInCreated { .. }
+        | OplogEntry::SpanClosed { .. }
+        | OplogEntry::RpcWaiterRegistered { .. }
+        | OplogEntry::RpcWaitersWoken { .. } => {}
     }
     if let OplogEntry::AgentInvocationFinished {
         invocation_id,

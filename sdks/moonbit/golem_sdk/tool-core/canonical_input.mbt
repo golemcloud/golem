@@ -1,31 +1,34 @@
 ///|
+#derive(Eq)
 pub(all) struct CanonicalInputField {
   name : String
   aliases : Array[String]
   short : Char?
   type_ : @model.SchemaGraph
-} derive(Eq)
+}
 
 ///|
 pub extend CanonicalInputField with Eq::{equal, not_equal}
 
 ///|
+#derive(Eq)
 pub(all) struct CanonicalInputValue {
   name : String
   aliases : Array[String]
   short : Char?
   type_ : @model.SchemaGraph
   value : @model.SchemaValue
-} derive(Eq)
+}
 
 ///|
 pub extend CanonicalInputValue with Eq::{equal, not_equal}
 
 ///|
+#derive(Eq)
 pub(all) struct CanonicalInputModel {
   fields : Array[CanonicalInputField]
   record_graph : @model.SchemaGraph
-} derive(Eq)
+}
 
 ///|
 pub extend CanonicalInputModel with Eq::{equal, not_equal}

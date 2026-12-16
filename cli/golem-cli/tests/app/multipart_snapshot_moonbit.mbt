@@ -8,9 +8,10 @@ struct MultipartIndex {
 }
 
 ///|
+#derive(ToJson, FromJson)
 priv struct Saved {
   revision : Int
-} derive(ToJson, FromJson)
+}
 
 ///|
 fn MultipartIndex::new(name : String) -> MultipartIndex {

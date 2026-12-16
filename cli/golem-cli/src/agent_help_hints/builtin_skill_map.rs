@@ -128,13 +128,12 @@ pub const SKILL_BINDINGS: &[SkillBinding] = &[
     SkillBinding { cli_path: &["invocation", "get"],    basename: "golem-cancel-queued-invocation", kind: SkillKind::Common, summary: "Inspect an invocation's state and result." },
     SkillBinding { cli_path: &["invocation", "list"],   basename: "golem-cancel-queued-invocation", kind: SkillKind::Common, summary: "List the invocations of an agent." },
     SkillBinding { cli_path: &["invocation", "cancel"], basename: "golem-cancel-queued-invocation", kind: SkillKind::Common, summary: "Cancel a queued invocation." },
-    SkillBinding { cli_path: &["agent", "interrupt"],   basename: "golem-interrupt-resume-agent", kind: SkillKind::Common, summary: "Interrupt or resume an agent." },
-    SkillBinding { cli_path: &["agent", "resume"],      basename: "golem-interrupt-resume-agent", kind: SkillKind::Common, summary: "Interrupt or resume an agent." },
+    SkillBinding { cli_path: &["agent", "resume"],      basename: "golem-resume-agent",          kind: SkillKind::Common, summary: "Resume an agent." },
     SkillBinding { cli_path: &["agent", "update"],      basename: "golem-update-running-agents",  kind: SkillKind::Common, summary: "Update components used by running agents." },
     SkillBinding { cli_path: &["agent", "stream"],      basename: "golem-view-agent-logs",        kind: SkillKind::Common, summary: "Stream live agent logs." },
     SkillBinding { cli_path: &["agent", "simulate-crash"], basename: "golem-test-crash-recovery", kind: SkillKind::Common, summary: "Test crash recovery by simulating an agent crash." },
-    SkillBinding { cli_path: &["agent", "activate-plugin"],   basename: "golem-manage-plugins",   kind: SkillKind::Common, summary: "Manage Golem plugins on agents." },
-    SkillBinding { cli_path: &["agent", "deactivate-plugin"], basename: "golem-manage-plugins",   kind: SkillKind::Common, summary: "Manage Golem plugins on agents." },
+    SkillBinding { cli_path: &["agent", "activate-processor"],   basename: "golem-manage-plugins",   kind: SkillKind::Common, summary: "Manage Golem plugins on agents." },
+    SkillBinding { cli_path: &["agent", "deactivate-processor"], basename: "golem-manage-plugins",   kind: SkillKind::Common, summary: "Manage Golem plugins on agents." },
 
     // ── secrets ──────────────────────────────────────────────────────────
     SkillBinding { cli_path: &["secret", "create"],       basename: "golem-add-secret", kind: SkillKind::PerLanguage(ALL_LANGS), summary: "Add a typed secret available to your agents." },

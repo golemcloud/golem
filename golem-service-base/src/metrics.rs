@@ -151,3 +151,29 @@ pub mod tls {
         RELOAD_FAILURES_TOTAL.with_label_values(&[use_name]).inc();
     }
 }
+
+pub mod authorization {
+    use golem_common::metrics::catalog;
+    use lazy_static::lazy_static;
+    use prometheus::*;
+
+    lazy_static! {
+        static ref DECISIONS_TOTAL: IntCounterVec =
+            catalog::AUTHORIZATION_DECISIONS_TOTAL.register();
+        static ref DENIALS_TOTAL: IntCounterVec = catalog::AUTHORIZATION_DENIALS_TOTAL.register();
+        static ref AUDIT_RECORDS_LOST_TOTAL: IntCounterVec =
+            catalog::AUDIT_RECORDS_LOST_TOTAL.register();
+    }
+
+    pub fn record_decision(class: &str, outcome: &str) {
+        DECISIONS_TOTAL.with_label_values(&[class, outcome]).inc();
+    }
+
+    pub fn record_denial(class: &str, surface: &str) {
+        DENIALS_TOTAL.with_label_values(&[class, surface]).inc();
+    }
+
+    pub fn record_lost_audit_record(surface: &str) {
+        AUDIT_RECORDS_LOST_TOTAL.with_label_values(&[surface]).inc();
+    }
+}

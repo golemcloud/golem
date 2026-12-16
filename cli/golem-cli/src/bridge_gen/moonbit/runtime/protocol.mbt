@@ -27,10 +27,11 @@ pub(all) struct AgentConfigEntry {
 ///|
 /// An agent and the incarnation of it that a create, upsert or lookup reached.
 /// `agent_fingerprint` identifies the incarnation.
+#derive(Debug, Eq)
 pub(all) struct AgentReference {
   agent_id : AgentId
   agent_fingerprint : String
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend AgentReference with Debug::{to_repr}

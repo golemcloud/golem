@@ -29,6 +29,32 @@ const EXECUTOR_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
 const INCARNATION: &str = "12345678-1234-4321-8765-123456789abc";
 
 #[test]
+fn registration_carries_the_installation_issuer() {
+    let now = Timestamp::new(1_700_000_000, 0).unwrap();
+    let issuer = "https://issuer.golem-test.example".parse().unwrap();
+    let registration = registration_to_proto(
+        RegisterAck {
+            number_of_shards: 8,
+            grant: ShardLeaseGrant {
+                shard_epochs: BTreeMap::new(),
+                expires_at: now + jiff::SignedDuration::from_secs(45),
+                executor_count: 2,
+                revision: ShardLeaseRevision(7),
+            },
+        },
+        now,
+        INCARNATION.to_string(),
+        &issuer,
+    )
+    .unwrap();
+
+    assert_eq!(
+        registration.golem_issuer,
+        "https://issuer.golem-test.example"
+    );
+}
+
+#[test]
 fn registration_renewal_and_assignment_encode_the_delivered_executor_count() {
     let now = Timestamp::new(1_700_000_000, 0).unwrap();
     [
@@ -51,6 +77,7 @@ fn registration_renewal_and_assignment_encode_the_delivered_executor_count() {
             },
             now,
             INCARNATION.to_string(),
+            &"https://issuer.golem-test.example".parse().unwrap(),
         )
         .unwrap();
         assert_eq!(registration.executor_count, registration_count);
@@ -120,6 +147,7 @@ fn registration_and_renewal_refuse_invalid_executor_counts_as_internal_errors() 
             },
             now,
             INCARNATION.to_string(),
+            &"https://issuer.golem-test.example".parse().unwrap(),
         )
         .unwrap_err()
         .into();

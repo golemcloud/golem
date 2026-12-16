@@ -2,7 +2,7 @@ import {
   "golemcloud/golem_sdk/interface/wasi/io/streams",
 }
 
-warnings = "-44"
+warnings = "-44-deprecated_syntax"
 
 supported_targets = "+wasm+wasm-gc"
 

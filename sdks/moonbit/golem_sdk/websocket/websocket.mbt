@@ -1,6 +1,7 @@
 ///|
 /// What a connection does after runtime reconstruction (suspension, restart
 /// or crash), when its physical session is gone.
+#derive(Debug, Eq)
 pub(all) enum ReconstructionPolicy {
   /// Opens a replacement connection with the same URL and headers on the
   /// first live access. Choose it only when the peer accepts a new session in
@@ -10,17 +11,32 @@ pub(all) enum ReconstructionPolicy {
   /// connection stays lost. This is the host default, used when `connect`
   /// gets no policy.
   ReportConnectionLoss
-} derive(Debug, Eq)
+}
 
 ///|
 /// A WebSocket message: text or binary.
+#derive(Debug, Eq)
 pub(all) enum Message {
   Text(String)
   Binary(Bytes)
-} derive(Debug, Eq)
+}
+
+///|
+/// The value-free reason authenticated egress was refused.
+#derive(Debug, Eq)
+pub(all) enum EgressAuthKind {
+  Destination
+  Hold
+  Network
+  DeletedRevision
+  ConsentPending
+  BodyTooLarge
+  TokenEndpoint
+}
 
 ///|
 /// The `golem:websocket/client` error variant.
+#derive(Debug, Eq)
 pub(all) suberror WebsocketError {
   ConnectionFailure(String)
   SendFailure(String)
@@ -33,7 +49,8 @@ pub(all) suberror WebsocketError {
   /// connection that reports connection loss. An earlier send may still have
   /// reached the peer.
   SessionLost
-} derive(Debug, Eq)
+  EgressAuth(EgressAuthKind)
+}
 
 ///|
 /// An open outbound WebSocket connection.
@@ -146,5 +163,17 @@ fn from_host(error : @client.Error_) -> WebsocketError {
     Closed(info) => Closed(info.map(info => (info.code, info.reason)))
     Other(message) => Other(message)
     SessionLost => SessionLost
+    EgressAuth(kind) =>
+      EgressAuth(
+        match kind {
+          @secrets.EgressAuthKind::DESTINATION => Destination
+          @secrets.EgressAuthKind::HOLD => Hold
+          @secrets.EgressAuthKind::NETWORK => Network
+          @secrets.EgressAuthKind::DELETED_REVISION => DeletedRevision
+          @secrets.EgressAuthKind::CONSENT_PENDING => ConsentPending
+          @secrets.EgressAuthKind::BODY_TOO_LARGE => BodyTooLarge
+          @secrets.EgressAuthKind::TOKEN_ENDPOINT => TokenEndpoint
+        },
+      )
   }
 }

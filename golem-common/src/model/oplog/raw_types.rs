@@ -15,7 +15,7 @@
 use crate::base_model::account::AccountId;
 use crate::base_model::agent::{AgentMode, OwnerKind};
 use crate::base_model::caller::Caller;
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use crate::base_model::component::PluginInstallationId;
 use crate::base_model::regions::OplogRegion;
 use crate::base_model::{AgentId, IdempotencyKey, OplogIndex};
 use crate::model::Timestamp;
@@ -81,7 +81,7 @@ pub struct CreateParameters {
     pub parent: Option<AgentId>,
     pub component_size: u64,
     pub initial_total_linear_memory_size: u64,
-    pub initial_active_plugins: HashSet<EnvironmentPluginGrantId>,
+    pub initial_active_plugins: HashSet<PluginInstallationId>,
     pub local_agent_config: Vec<UntypedAgentConfigEntry>,
     pub instance_id: Uuid,
     pub create_request: CreateRequest,
@@ -193,7 +193,7 @@ pub struct CreateProjectionParameters {
     pub parent: Option<AgentId>,
     pub component_size: u64,
     pub initial_total_linear_memory_size: u64,
-    pub initial_active_plugins: HashSet<EnvironmentPluginGrantId>,
+    pub initial_active_plugins: HashSet<PluginInstallationId>,
     pub local_agent_config: Vec<UntypedAgentConfigEntry>,
     pub instance_id: Uuid,
     pub never_live: bool,

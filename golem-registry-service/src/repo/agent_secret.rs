@@ -26,6 +26,7 @@ use conditional_trait_gen::trait_gen;
 use futures::FutureExt;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
+    SecretDestination,
 };
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{AgentFingerprint, AgentId};
@@ -36,6 +37,18 @@ use golem_service_base::repo::{PoolLabelledTransaction, ResultExt};
 use indoc::indoc;
 use tracing::{Instrument, Span, info_span};
 use uuid::Uuid;
+
+pub(crate) fn normalize_destinations(
+    destinations: Vec<SecretDestination>,
+) -> anyhow::Result<Vec<SecretDestination>> {
+    let mut destinations = destinations
+        .into_iter()
+        .map(|destination| destination.to_string().parse().map_err(anyhow::Error::from))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    destinations.sort_by_cached_key(ToString::to_string);
+    destinations.dedup();
+    Ok(destinations)
+}
 
 #[async_trait]
 pub trait AgentSecretRepo: Send + Sync {
@@ -278,11 +291,7 @@ impl DbAgentSecretRepo<PostgresPool> {
                 .bind(revision.agent_secret_revision_data)
                 .bind_deletable_revision_audit(revision.audit),
             AgentSecretDestinations::Set(destinations) => {
-                let mut canonical = destinations.into_iter()
-                    .map(|destination| destination.to_string().parse().map_err(anyhow::Error::from))
-                    .collect::<anyhow::Result<Vec<golem_common::model::agent_secret::SecretDestination>>>()?;
-                canonical.sort_by_cached_key(ToString::to_string);
-                canonical.dedup();
+                let canonical = normalize_destinations(destinations)?;
                 sqlx::query_as(indoc! { r#"
                     INSERT INTO agent_secret_revisions
                     (agent_secret_id, revision_id, agent_secret_revision_data, created_at, created_by, deleted, destinations)

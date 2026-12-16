@@ -449,13 +449,15 @@ impl StreamSession {
             mappings,
         } = metadata.recoverable_mappings_after(*covered);
         drop(metadata);
-        let materialized = self
-            .producer
-            .materialize_bindings(&mappings)
-            .await
-            .map_err(SessionError::from)?;
-        for (binding, mapping) in mappings.into_iter().zip(materialized) {
-            self.insert_binding_mapping(binding, mapping)?;
+        if !mappings.is_empty() {
+            let materialized = self
+                .producer
+                .materialize_bindings(&mappings)
+                .await
+                .map_err(SessionError::from)?;
+            for (binding, mapping) in mappings.into_iter().zip(materialized) {
+                self.insert_binding_mapping(binding, mapping)?;
+            }
         }
         *covered = horizon;
         Ok(())

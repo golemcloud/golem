@@ -22,8 +22,11 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::{
+    BenchmarkLanguage, LANGUAGE_GROUPS, RUST, SCALA, TYPESCRIPT,
+};
 use golem_test_framework::benchmark::{
-    Benchmark, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
+    Benchmark, BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
 use golem_test_framework::config::benchmark::TestMode;
 use golem_test_framework::config::dsl_impl::TestUserContext;
@@ -36,7 +39,7 @@ use tracing::{Instrument, Level};
 pub struct ColdStartUnknownSmall {
     config: RunConfig,
 }
-pub struct ColdStartUnknownMedium {
+pub struct ColdStartUnknownMedium<const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -67,8 +70,7 @@ impl Benchmark for ColdStartUnknownSmall {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ColdStartUnknownBenchmark::new(
-            "benchmark_agent_rust_release",
-            "RustBenchmarkAgent",
+            &RUST,
             mode,
             verbosity,
             cluster_size,
@@ -90,9 +92,11 @@ impl Benchmark for ColdStartUnknownSmall {
     async fn setup_iteration(
         &self,
         benchmark_context: &Self::BenchmarkContext,
-        _recorder: BenchmarkRecorder,
+        recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
-        Ok(benchmark_context.setup_iteration(&self.config).await)
+        benchmark_context
+            .setup_iteration(&self.config, &recorder)
+            .await
     }
 
     async fn warmup(
@@ -110,8 +114,7 @@ impl Benchmark for ColdStartUnknownSmall {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder).await;
-        Ok(())
+        benchmark_context.run(context, recorder).await
     }
 
     async fn cleanup_iteration(
@@ -126,12 +129,18 @@ impl Benchmark for ColdStartUnknownSmall {
 }
 
 #[async_trait]
-impl Benchmark for ColdStartUnknownMedium {
+impl<const SDK: usize> Benchmark for ColdStartUnknownMedium<SDK> {
     type BenchmarkContext = ColdStartUnknownBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
-        "cold-start-unknown-medium"
+        [
+            "cold-start-unknown-medium",
+            "cold-start-unknown-effect",
+            "cold-start-unknown-scala",
+            "cold-start-unknown-moonbit",
+            "cold-start-unknown-go",
+        ][SDK]
     }
 
     fn description() -> &'static str {
@@ -152,8 +161,11 @@ impl Benchmark for ColdStartUnknownMedium {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ColdStartUnknownBenchmark::new(
-            "benchmark_agent_ts",
-            "BenchmarkAgent",
+            if SDK == 0 {
+                &TYPESCRIPT
+            } else {
+                &LANGUAGE_GROUPS[SDK][0]
+            },
             mode,
             verbosity,
             cluster_size,
@@ -175,9 +187,20 @@ impl Benchmark for ColdStartUnknownMedium {
     async fn setup_iteration(
         &self,
         benchmark_context: &Self::BenchmarkContext,
-        _recorder: BenchmarkRecorder,
+        recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
-        Ok(benchmark_context.setup_iteration(&self.config).await)
+        if let Err(error) = &benchmark_context.validation {
+            recorder.non_measurement(
+                &"invocation".into(),
+                golem_test_framework::benchmark::NonMeasurement::Invalid {
+                    reason: error.to_string(),
+                },
+            );
+            return Err(error.clone());
+        }
+        benchmark_context
+            .setup_iteration(&self.config, &recorder)
+            .await
     }
 
     async fn warmup(
@@ -195,8 +218,7 @@ impl Benchmark for ColdStartUnknownMedium {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder).await;
-        Ok(())
+        benchmark_context.run(context, recorder).await
     }
 
     async fn cleanup_iteration(
@@ -210,32 +232,45 @@ impl Benchmark for ColdStartUnknownMedium {
     }
 }
 
-pub struct IterationContext {
+pub struct IterationContext(Vec<IterationAccount>);
+
+struct IterationAccount {
     user: TestUserContext<BenchmarkTestDependencies>,
     agents: Vec<(ComponentDto, ParsedAgentKey)>,
-    /// One env_id per size (cold_start creates one env per component).
     env_ids: Vec<EnvironmentId>,
 }
 
 pub struct ColdStartUnknownBenchmark {
-    component_name: String,
-    agent_type_name: String,
+    language: &'static BenchmarkLanguage,
     deps: BenchmarkTestDependencies,
+    validation: BenchmarkResultValue,
 }
 
 impl ColdStartUnknownBenchmark {
     pub async fn new(
-        component_name: &str,
-        agent_type_name: &str,
+        language: &'static BenchmarkLanguage,
         mode: &TestMode,
         verbosity: Level,
         cluster_size: usize,
         disable_compilation_cache: bool,
         otlp: bool,
     ) -> Self {
+        let validation =
+            if language.fixture == RUST.fixture || language.fixture == TYPESCRIPT.fixture {
+                Ok(())
+            } else {
+                crate::benchmarks::validate_sdk_component(
+                    mode,
+                    language,
+                    verbosity,
+                    disable_compilation_cache,
+                    otlp,
+                )
+                .await
+            };
         Self {
-            component_name: component_name.to_string(),
-            agent_type_name: agent_type_name.to_string(),
+            language,
+            validation,
             deps: BenchmarkTestDependencies::new(
                 mode,
                 verbosity,
@@ -251,33 +286,52 @@ impl ColdStartUnknownBenchmark {
         self.deps.kill_all().await
     }
 
-    pub async fn setup_iteration(&self, config: &RunConfig) -> IterationContext {
-        let user = self.deps.user().await.unwrap();
-        let mut agents = vec![];
-        let mut env_ids = vec![];
-
-        for _ in 0..config.size {
-            // Agent types names are unique within one environment,
-            // so make sure each component get its own env
-            let (_, env) = user.app_and_env().await.unwrap();
-            env_ids.push(env.id);
-
-            let component = user
-                .component(&env.id, &self.component_name)
-                .unique()
-                .store()
-                .await
-                .unwrap();
-
-            let agent_id = agent_key!(&self.agent_type_name, "test");
-            agents.push((component, agent_id));
+    pub async fn setup_iteration(
+        &self,
+        config: &RunConfig,
+        recorder: &BenchmarkRecorder,
+    ) -> BenchmarkResultValue<IterationContext> {
+        // Do not charge the large Scala fixture's repeated uploads to the same account.
+        let uploads_per_account = if self.language.fixture == SCALA.fixture {
+            1
+        } else {
+            config.size.max(1)
+        };
+        let mut accounts = Vec::new();
+        let result = async {
+            for start in (0..config.size).step_by(uploads_per_account) {
+                let user = self.deps.user().await?;
+                accounts.push(IterationAccount {
+                    user,
+                    agents: Vec::new(),
+                    env_ids: Vec::new(),
+                });
+                let account = accounts.last_mut().unwrap();
+                for _ in start..(start + uploads_per_account).min(config.size) {
+                    // Each environment can deploy only one agent type with this name.
+                    let (_, env) = account.user.app_and_env().await?;
+                    account.env_ids.push(env.id);
+                    let component = account
+                        .user
+                        .component(&env.id, self.language.fixture)
+                        .unique()
+                        .store()
+                        .await?;
+                    account
+                        .agents
+                        .push((component, agent_key!(self.language.agent_type, "test")));
+                }
+            }
+            Ok::<_, anyhow::Error>(())
         }
+        .await;
 
-        IterationContext {
-            user,
-            agents,
-            env_ids,
+        if let Err(error) = result {
+            self.cleanup_iteration(IterationContext(accounts), recorder.clone())
+                .await;
+            return Err(BenchmarkError::from_error("setup", error));
         }
+        Ok(IterationContext(accounts))
     }
 
     pub async fn warmup(&self, config: &RunConfig) {
@@ -294,14 +348,28 @@ impl ColdStartUnknownBenchmark {
         }
     }
 
-    pub async fn run(&self, iteration: &IterationContext, recorder: BenchmarkRecorder) {
+    pub async fn run(
+        &self,
+        iteration: &IterationContext,
+        recorder: BenchmarkRecorder,
+    ) -> BenchmarkResultValue {
+        let recorder = &recorder;
         let result_futures = iteration
-            .agents
+            .0
             .iter()
-            .map(move |(component, agent_id)| async move {
-                let user_clone = iteration.user.clone();
+            .flat_map(|account| {
+                account
+                    .agents
+                    .iter()
+                    .map(move |agent| (&account.user, agent))
+            })
+            .enumerate()
+            .map(move |(idx, (user, (component, agent_id)))| async move {
                 invoke_and_await_agent(
-                    &user_clone,
+                    recorder,
+                    "",
+                    Some(idx),
+                    user,
                     component,
                     agent_id,
                     "echo",
@@ -311,10 +379,12 @@ impl ColdStartUnknownBenchmark {
             })
             .collect::<Vec<_>>();
 
-        let results = result_futures.join().await;
-        for (idx, result) in results.iter().enumerate() {
-            result.record(&recorder, "", idx.to_string().as_str());
-        }
+        result_futures
+            .join()
+            .await
+            .into_iter()
+            .collect::<BenchmarkResultValue<Vec<_>>>()?;
+        Ok(())
     }
 
     pub async fn cleanup_iteration(
@@ -322,24 +392,22 @@ impl ColdStartUnknownBenchmark {
         iteration: IterationContext,
         recorder: BenchmarkRecorder,
     ) {
-        let agent_ids = iteration
-            .agents
-            .iter()
-            .map(|(component, key)| lookup_keyed_agent(&iteration.user, component, key))
-            .collect::<Vec<_>>()
-            .join()
-            .await
-            .into_iter()
-            .filter_map(|result| result.ok())
-            .collect::<Vec<_>>();
-        delete_workers(&iteration.user, &agent_ids, &recorder).await;
-        // Clean up each env/app individually, then delete the account once.
-        // This avoids the account being deleted on the first env cleanup and
-        // causing subsequent cleanup calls to fail (since the user token would
-        // be invalid after account deletion).
-        for env_id in &iteration.env_ids {
-            cleanup_env_and_app(&iteration.user, env_id, &recorder).await;
+        for account in iteration.0 {
+            let agent_ids = account
+                .agents
+                .iter()
+                .map(|(component, key)| lookup_keyed_agent(&account.user, component, key))
+                .collect::<Vec<_>>()
+                .join()
+                .await
+                .into_iter()
+                .filter_map(|result| result.ok())
+                .collect::<Vec<_>>();
+            delete_workers(&account.user, &agent_ids, &recorder).await;
+            for env_id in &account.env_ids {
+                cleanup_env_and_app(&account.user, env_id, &recorder).await;
+            }
+            cleanup_account(&account.user, &recorder).await;
         }
-        cleanup_account(&iteration.user, &recorder).await;
     }
 }

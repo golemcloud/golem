@@ -169,13 +169,13 @@ pub enum WorkerExecutorError {
         kind: ComponentServiceRefusal,
         reason: String,
     },
-    /// The agent's oplog failed: it does not give the entries a replay or a recovery needs (a
-    /// source of the oplog failed or gave corrupt data), or an archive layer did not store its
-    /// entries. The agent fails and does not run; its oplog is left as it is, so it can be
-    /// inspected. Crosses the wire as `RuntimeError` with this text.
+    /// The agent's oplog failed, or a read reached below its retained start: the oplog does not
+    /// give the entries that a replay, a recovery or a read needs. The operation that reads fails.
+    /// When that operation is the start or the replay of the agent, the agent fails and does not
+    /// run, and its oplog is left as it is. The failure tells why.
     OplogFailed {
         agent_id: AgentId,
-        details: String,
+        failure: OplogFailure,
     },
     /// An oplog read refuses its cursor, because the cursor did not come from a page of this
     /// read. The caller starts again without a cursor.
@@ -190,6 +190,31 @@ pub enum WorkerExecutorError {
     /// A cancel request for an invocation that is running. Cancelling a running invocation is
     /// not supported yet; until it is, this typed answer replaces the spec's `202`.
     CannotCancelRunningInvocation,
+    /// The agent is a never-live sandbox fork. It runs only to replay its history for a pending
+    /// automatic update, so it refuses new work and the reads that need a running instance:
+    /// wallet reads, and file reads and listings in `Live` mode. Other file reads and listings
+    /// give its filesystem snapshot.
+    AgentNeverLive {
+        agent_id: AgentId,
+    },
+    /// A never-live agent reached a host call or a native operation that would execute now and
+    /// can reach a peer. The boundary names the host function or the native operation. It is
+    /// raised as a trap and fails the update as not replayable.
+    NeverLiveEffectRefused {
+        boundary: String,
+    },
+}
+
+/// Why the oplog of an agent failed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, BinaryCodec)]
+#[desert(evolution())]
+pub enum OplogFailure {
+    /// A source of the oplog failed or gave corrupt data, or an archive layer did not store its
+    /// entries. Crosses the wire as `RuntimeError` with the text of the error.
+    Failed { details: String },
+    /// The read reaches below the retained start of the oplog, where the oplog gives no entries.
+    /// Crosses the wire as `OplogExpired`.
+    Expired { retained_start: OplogIndex },
 }
 
 /// Why an oplog read refuses a cursor.
@@ -202,7 +227,8 @@ pub enum StaleCursorReason {
     /// made up.
     PastEnd { last_oplog_index: OplogIndex },
     /// The cursor came from the pages of another query: a search of another query, a search for
-    /// a read without a query, or a read without a query for a search.
+    /// a read without a query, or a read without a query for a search. Or it came from the pages
+    /// of another incarnation of the agent, which was deleted and created again under the same ID.
     QueryMismatch,
 }
 
@@ -275,6 +301,18 @@ impl Display for ComponentRef<'_> {
 }
 
 impl WorkerExecutorError {
+    /// Whether this error is a refusal of a never-live agent: a refused peer effect, or the end
+    /// of its replay where a live continuation would begin.
+    pub fn is_never_live_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::NeverLiveEffectRefused { .. }
+                | Self::Interrupted {
+                    kind: InterruptKind::NeverLive
+                }
+        )
+    }
+
     pub fn failed_to_resume_worker(agent_id: AgentId, reason: WorkerExecutorError) -> Self {
         Self::FailedToResumeAgent {
             agent_id,
@@ -359,7 +397,16 @@ impl WorkerExecutorError {
     pub fn oplog_failed(agent_id: AgentId, details: impl Into<String>) -> Self {
         Self::OplogFailed {
             agent_id,
-            details: details.into(),
+            failure: OplogFailure::Failed {
+                details: details.into(),
+            },
+        }
+    }
+
+    pub fn oplog_expired(agent_id: AgentId, retained_start: OplogIndex) -> Self {
+        Self::OplogFailed {
+            agent_id,
+            failure: OplogFailure::Expired { retained_start },
         }
     }
 
@@ -558,9 +605,17 @@ impl Display for WorkerExecutorError {
                 "The component service refused {} ({kind}): {reason}",
                 ComponentRef(component_id, component_revision.as_ref())
             ),
-            Self::OplogFailed { agent_id, details } => {
-                write!(f, "The oplog of {agent_id} failed: {details}")
-            }
+            Self::OplogFailed {
+                agent_id,
+                failure: OplogFailure::Failed { details },
+            } => write!(f, "The oplog of {agent_id} failed: {details}"),
+            Self::OplogFailed {
+                agent_id,
+                failure: OplogFailure::Expired { retained_start },
+            } => write!(
+                f,
+                "The oplog of {agent_id} expired: it starts at index {retained_start}"
+            ),
             Self::StaleCursor {
                 agent_id,
                 next_oplog_index,
@@ -577,12 +632,24 @@ impl Display for WorkerExecutorError {
             } => write!(
                 f,
                 "Stale oplog cursor: the cursor to index {next_oplog_index} of the oplog of \
-                 {agent_id} comes from the pages of another query"
+                 {agent_id} comes from the pages of another query or of another incarnation \
+                 of the agent"
             ),
             Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
             Self::CannotCancelRunningInvocation => {
                 write!(f, "The invocation is running and cannot be cancelled yet")
             }
+            Self::AgentNeverLive { agent_id } => write!(
+                f,
+                "Agent {agent_id} is a never-live sandbox fork. It does not accept invocations, \
+                 and its wallet and its live files cannot be read; a file read or a listing gives \
+                 the files of its filesystem snapshot."
+            ),
+            Self::NeverLiveEffectRefused { boundary } => write!(
+                f,
+                "A never-live agent cannot execute {boundary}: replaying its history needs an \
+                 effect on a peer"
+            ),
         }
     }
 }
@@ -637,6 +704,8 @@ impl Error for WorkerExecutorError {
             Self::StaleCursor { .. } => "Stale oplog cursor",
             Self::InvocationCancelled => "Invocation cancelled",
             Self::CannotCancelRunningInvocation => "Cannot cancel a running invocation yet",
+            Self::AgentNeverLive { .. } => "Agent is a never-live sandbox fork",
+            Self::NeverLiveEffectRefused { .. } => "A never-live agent refused a peer effect",
         }
     }
 }
@@ -683,6 +752,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::StaleCursor { .. } => "StaleCursor",
             Self::InvocationCancelled => "InvocationCancelled",
             Self::CannotCancelRunningInvocation => "CannotCancelRunningInvocation",
+            Self::AgentNeverLive { .. } => "AgentNeverLive",
+            Self::NeverLiveEffectRefused { .. } => "NeverLiveEffectRefused",
         }
     }
 
@@ -702,6 +773,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::StaleCursor { .. }
             | Self::InvocationCancelled
             | Self::CannotCancelRunningInvocation
+            | Self::AgentNeverLive { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -726,6 +798,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::FileSystemError { .. }
             | Self::ReadOnlyViolation { .. }
             | Self::PermissionDenied { .. }
+            | Self::NeverLiveEffectRefused { .. }
             | Self::OplogFailed { .. } => false,
         }
     }
@@ -790,6 +863,8 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::InvocationCancelled
             | WorkerExecutorError::CannotCancelRunningInvocation
             | WorkerExecutorError::AgentKeyCollision { .. }
+            | WorkerExecutorError::AgentNeverLive { .. }
+            | WorkerExecutorError::NeverLiveEffectRefused { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }) => {
                 let code = if matches!(error, WorkerExecutorError::AgentAlreadyExists { .. }) {
                     tonic::Code::AlreadyExists
@@ -800,7 +875,11 @@ impl From<WorkerExecutorError> for Status {
                 let details = golem::worker::v1::WorkerExecutionError::from(error).encode_to_vec();
                 Self::with_details(code, message, details.into())
             }
-            error @ WorkerExecutorError::StaleCursor { .. } => {
+            error @ (WorkerExecutorError::StaleCursor { .. }
+            | WorkerExecutorError::OplogFailed {
+                failure: OplogFailure::Expired { .. },
+                ..
+            }) => {
                 let message = error.to_string();
                 let details = golem::worker::v1::WorkerExecutionError::from(error).encode_to_vec();
                 Self::with_details(tonic::Code::InvalidArgument, message, details.into())
@@ -1149,6 +1228,19 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     },
                 )),
             },
+            WorkerExecutorError::OplogFailed {
+                agent_id,
+                failure: OplogFailure::Expired { retained_start },
+            } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::OplogExpired(
+                        golem::worker::v1::OplogExpired {
+                            agent_id: Some(agent_id.into()),
+                            retained_start: retained_start.into(),
+                        },
+                    ),
+                ),
+            },
             failed @ WorkerExecutorError::OplogFailed { .. } => Self {
                 error: Some(golem::worker::v1::worker_execution_error::Error::RuntimeError(
                     golem::worker::v1::RuntimeError {
@@ -1246,6 +1338,22 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                                 }
                             }),
                         },
+                    ),
+                ),
+            },
+            WorkerExecutorError::AgentNeverLive { agent_id } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::AgentNeverLive(
+                        golem::worker::v1::AgentNeverLive {
+                            agent_id: Some(agent_id.into()),
+                        },
+                    ),
+                ),
+            },
+            WorkerExecutorError::NeverLiveEffectRefused { boundary } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::NeverLiveEffectRefused(
+                        golem::worker::v1::NeverLiveEffectRefused { boundary },
                     ),
                 ),
             },
@@ -1488,6 +1596,14 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
                     details: error.details,
                 })
             }
+            Some(golem::worker::v1::worker_execution_error::Error::OplogExpired(error)) => {
+                Ok(Self::OplogFailed {
+                    agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
+                    failure: OplogFailure::Expired {
+                        retained_start: OplogIndex::from_u64(error.retained_start),
+                    },
+                })
+            }
             Some(golem::worker::v1::worker_execution_error::Error::StaleCursor(error)) => {
                 Ok(Self::StaleCursor {
                     agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
@@ -1510,6 +1626,16 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             Some(
                 golem::worker::v1::worker_execution_error::Error::CannotCancelRunningInvocation(_),
             ) => Ok(Self::CannotCancelRunningInvocation),
+            Some(golem::worker::v1::worker_execution_error::Error::AgentNeverLive(error)) => {
+                Ok(Self::AgentNeverLive {
+                    agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
+                })
+            }
+            Some(golem::worker::v1::worker_execution_error::Error::NeverLiveEffectRefused(
+                error,
+            )) => Ok(Self::NeverLiveEffectRefused {
+                boundary: error.boundary,
+            }),
         }
     }
 }
@@ -1638,6 +1764,12 @@ mod read_only_violation_trap_tests {
             },
             WorkerExecutorError::InvocationCancelled,
             WorkerExecutorError::CannotCancelRunningInvocation,
+            WorkerExecutorError::AgentNeverLive {
+                agent_id: golem_common::model::AgentId::from_parts(7, 4),
+            },
+            WorkerExecutorError::NeverLiveEffectRefused {
+                boundary: "golem::rpc::wasm-rpc::invoke-and-await".to_string(),
+            },
         ] {
             let status: Status = expected.clone().into();
             assert_eq!(status.code(), tonic::Code::FailedPrecondition);
@@ -1689,6 +1821,9 @@ mod read_only_violation_trap_tests {
             );
         }
     }
+
+    #[path = "retention/tests.rs"]
+    mod retention;
 
     #[test]
     fn trap_display_includes_method_and_host_function() {

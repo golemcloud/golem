@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod call_link;
 pub mod matcher;
 pub mod payload;
+mod processor_batch;
 mod protobuf;
 mod public_types;
 pub(crate) mod raw_types;
@@ -59,6 +61,7 @@ impl OplogEntry {
     ///
     /// A recovery `Error` never names an invocation. An invocation `Error` names the invocation
     /// whose work failed; it names none only when a host call fails while no invocation runs.
+    /// A periodic snapshot rejection set names at most the two records that a start can select.
     pub fn check_well_formed(&self) -> Result<(), String> {
         match self {
             OplogEntry::Error {
@@ -66,6 +69,9 @@ impl OplogEntry {
                 invocation_id: Some(_),
                 ..
             } => Err("a recovery error must not name an invocation".to_string()),
+            OplogEntry::PeriodicSnapshotRejections { indexes, .. } if indexes.len() > 2 => {
+                Err("a periodic snapshot rejection set names at most two indexes".to_string())
+            }
             _ => Ok(()),
         }
     }
@@ -91,10 +97,6 @@ impl OplogEntry {
                 ..
             }
             | OplogEntry::AgentInvocationFailed {
-                entity_parent_start_index,
-                ..
-            }
-            | OplogEntry::Jump {
                 entity_parent_start_index,
                 ..
             }
@@ -182,7 +184,8 @@ impl OplogEntry {
                 entity_parent_start_index,
                 ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
-            OplogEntry::Create { .. }
+            OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::Create { .. }
             | OplogEntry::Start { .. }
             | OplogEntry::End { .. }
             | OplogEntry::Cancelled { .. }
@@ -209,6 +212,8 @@ impl OplogEntry {
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
+            | OplogEntry::SimulatedCrash { .. }
+            | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
@@ -217,7 +222,10 @@ impl OplogEntry {
             | OplogEntry::RolledBackRemoteTransaction { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::PeriodicSnapshotRejections { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. }
             | OplogEntry::HostStreamFrame { .. } => EntityAttribution::Unattributed,
         }
     }
@@ -261,6 +269,11 @@ impl OplogEntry {
             OplogEntry::SuccessfulUpdate {
                 target_revision, ..
             } => Some(*target_revision),
+            // The entries before a revert stay in the oplog, so a read walks through the dropped
+            // region and the revert switches back to the revision of the retained history.
+            OplogEntry::Revert {
+                restored_revision, ..
+            } => Some(*restored_revision),
             // Keep this exhaustive so a new entry cannot silently fail to update the revision used
             // to interpret the entries that follow it.
             OplogEntry::Start { .. }
@@ -277,7 +290,6 @@ impl OplogEntry {
             | OplogEntry::Suspend { .. }
             | OplogEntry::Error { .. }
             | OplogEntry::RecoverySucceeded { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::Interrupted { .. }
             | OplogEntry::Exited { .. }
             | OplogEntry::PendingAgentInvocation { .. }
@@ -292,7 +304,8 @@ impl OplogEntry {
             | OplogEntry::Resumed { .. }
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
-            | OplogEntry::Revert { .. }
+            | OplogEntry::SimulatedCrash { .. }
+            | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
@@ -301,6 +314,8 @@ impl OplogEntry {
             | OplogEntry::RolledBackRemoteTransaction { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::PeriodicSnapshotRejections { .. }
+            | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }
@@ -321,7 +336,9 @@ impl OplogEntry {
             | OplogEntry::StreamSession { .. }
             | OplogEntry::ToolAttachmentControl { .. }
             | OplogEntry::ToolAttachmentRead { .. }
-            | OplogEntry::SpanClosed { .. } => None,
+            | OplogEntry::SpanClosed { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. } => None,
         }
     }
 }
@@ -371,9 +388,9 @@ impl OplogScopeProjection {
                 parent_start_index: Some(parent_start_index),
                 ..
             } => self.starts.contains(parent_start_index),
+            OplogEntry::SecretStandInCreated { .. } => false,
             OplogEntry::Error { .. }
             | OplogEntry::AgentInvocationFailed { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::CreateResource { .. }
             | OplogEntry::DropResource { .. }
             | OplogEntry::SetRetryPolicy { .. }
@@ -433,10 +450,15 @@ impl OplogScopeProjection {
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
+            | OplogEntry::SimulatedCrash { .. }
+            | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
-            | OplogEntry::OplogProcessorCheckpoint { .. } => false,
+            | OplogEntry::PeriodicSnapshotRejections { .. }
+            | OplogEntry::OplogProcessorCheckpoint { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. } => false,
         }
     }
 }

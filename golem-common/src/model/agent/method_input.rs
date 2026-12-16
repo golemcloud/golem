@@ -321,8 +321,9 @@ mod tests {
                                 elements: vec![
                                     SchemaValue::Secret(SecretValuePayload {
                                         secret_id: Uuid::from_u128(41),
+                                        environment_id: Uuid::from_u128(43).into(),
+                                        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                                         config_key: Some(vec!["private-config-key".into()]),
-                                        version: 9,
                                         resolved_at: jiff::Timestamp::UNIX_EPOCH,
                                         category: None,
                                     }),

@@ -15,9 +15,11 @@
 use crate::Tracing;
 use golem_common::model::AgentStatus;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationFinishedParams;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{
+    GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, poll_until, spin_until, within,
+};
 use golem_worker_executor::services::resource_limits::AtomicResourceEntry;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, SharedResourceLimits, TestContext,
@@ -35,11 +37,15 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
+/// The seconds that `sleep_for` sleeps: 50 ms, which spans several epoch ticks of 10 ms each.
+const SLEEP_SECONDS: f64 = 0.05;
+
+/// How often the zero-fuel test checks whether the suspended agent is still loaded.
+const UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Extracts the `consumed_fuel` values from all `AgentInvocationFinished`
 /// entries in an oplog, in order.
-fn consumed_fuel_from_oplog(
-    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
-) -> Vec<i64> {
+fn consumed_fuel_from_oplog(oplog: &[PublicOplogEntryWithIndex]) -> Vec<i64> {
     oplog
         .iter()
         .filter_map(|e| {
@@ -83,7 +89,12 @@ async fn fuel_is_consumed_during_invocation(
 
     // Sleep for 50ms — guaranteed to span multiple epoch ticks (default 10ms each)
     executor
-        .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.05f64))
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "sleep_for",
+            data_value!(SLEEP_SECONDS),
+        )
         .await?;
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -137,26 +148,39 @@ async fn zero_fuel_suspends_and_unloads_runnable_constructor(
     tokio::pin!(create);
     tokio::select! {
         result = &mut create => panic!("zero-fuel construction must remain pending: {result:?}"),
-        result = tokio::time::timeout(Duration::from_secs(30), async {
-            while executor.get_worker_metadata_opt(&worker_id).await?.is_none() {
-                tokio::task::yield_now().await;
-            }
+        result = within(SETTLE_TIMEOUT, "the zero-fuel agent to suspend", async {
+            spin_until(SETTLE_TIMEOUT, "the zero-fuel agent to exist", || async {
+                Ok(if executor.get_worker_metadata_opt(&worker_id).await?.is_none() {
+                    Err("the agent has no metadata".to_string())
+                } else {
+                    Ok(())
+                })
+            })
+            .await?;
             executor.wait_for_status(
-                &worker_id, AgentStatus::Suspended, Duration::from_secs(30),
+                &worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT,
             ).await
         }) => { result??; },
     }
 
     let owned_agent_id = worker_id.clone();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_loaded(&owned_agent_id).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    poll_until(
+        GATE_TIMEOUT,
+        UNLOAD_POLL_INTERVAL,
+        "the suspended agent to unload",
+        || async {
+            Ok(if executor.worker_is_loaded(&owned_agent_id).await {
+                Err("the agent is loaded".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await?;
 
-    let oplog = tokio::time::timeout(
-        Duration::from_secs(10),
+    let oplog = within(
+        GATE_TIMEOUT,
+        "the oplog of the suspended agent",
         executor.get_oplog(&worker_id, OplogIndex::INITIAL),
     )
     .await??;
@@ -208,10 +232,20 @@ async fn each_invocation_fuel_is_accounted_independently(
 
     // Two identical 50ms invocations
     executor
-        .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.05f64))
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "sleep_for",
+            data_value!(SLEEP_SECONDS),
+        )
         .await?;
     executor
-        .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.05f64))
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "sleep_for",
+            data_value!(SLEEP_SECONDS),
+        )
         .await?;
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;

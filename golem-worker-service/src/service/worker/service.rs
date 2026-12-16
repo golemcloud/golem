@@ -45,6 +45,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::SafeDisplay;
 use golem_common::base_model::json::NormalizedJsonValue;
+use golem_common::base_model::path::escape_file_path;
 use golem_common::model::AgentInvocationOutput;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
@@ -55,14 +56,15 @@ use golem_common::model::agent::{
     ParsedAgentKey,
 };
 use golem_common::model::agent::{
-    AgentMetadataDto, AgentTarget, ResolvedRevert, RevertWorkerTarget, ScheduleId,
+    AgentMetadataDto, AgentTarget, ResolvedRevert, RevertWorkerTarget,
 };
 use golem_common::model::application::ApplicationName;
 use golem_common::model::authority::{
-    AgentTarget as DecisionAgentTarget, AuthorizationRequest, CatalogOperation, EntityIdText,
-    EnvironmentTarget, Grantors, InvocationOwner as DecisionInvocationOwner, InvocationTarget,
-    Operation, OperationShapeError, PromiseOwner, PromiseTarget, Resource,
-    Target as DecisionTarget, ToolTarget,
+    AgentTarget as DecisionAgentTarget, AgentVerb as DecisionAgentVerb, AuthorizationRequest,
+    CatalogOperation, DesignatedKind, EntityIdText, EnvironmentTarget, Grantors,
+    InvocationOwner as DecisionInvocationOwner, InvocationTarget, Operation, OperationPart,
+    OperationShapeError, PromiseOwner, PromiseTarget, Resource, Target as DecisionTarget,
+    ToolTarget, ToolVerb as DecisionToolVerb,
 };
 use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
@@ -76,22 +78,26 @@ use golem_common::model::component::{
     CanonicalFilePath, ComponentId, ComponentRevision, PluginPriority,
 };
 use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::entity::EnvOverlay;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::filesystem::{
-    FileByteSelection, FileReadError, FileReadHead, validate_file_read_path,
+    FileByteSelection, FileReadError, FileReadHead, FileReadMode, FileReadSource,
+    unescape_file_read_path, validate_file_read_path,
 };
 use golem_common::model::golem_issuer::GolemIssuer;
+use golem_common::model::invocation_session_public::validate_env_overlay;
 use golem_common::model::invocation_session_public::{
     InvocationSelector, JsonMethodInput, PublicAgentTarget, PublicConfigEntry, PublicErrorCode,
     PublicNativeToolTarget, PublicTypedValue,
 };
 use golem_common::model::oplog::OplogCursor;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
-use golem_common::model::tool::{ToolBindingOwner, ToolName, ToolSource};
+use golem_common::model::tool::{ToolBindingOwner, ToolName};
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
-    AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, InvocationId, InvocationRequestKey,
-    OwnedAgentId, PageScanRequest, PromiseId, ScanCursor, StandaloneToolInvocation,
+    AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, IdempotencyScope, InvocationId,
+    InvocationRequestKey, OwnedAgentId, OwnedInvocationId, PageScanRequest, PromiseId, ScanCursor,
+    StandaloneToolInvocation,
 };
 use golem_common::schema::ExternalSchemaValue;
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
@@ -107,11 +113,16 @@ use golem_common::schema::{
 };
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::auth::audit::DecisionAudit;
+use golem_service_base::model::auth::denial::UnknownId;
+use golem_service_base::model::auth::surface::Surface;
 use golem_service_base::model::auth::{
     AuthCtx, AuthorizationError, Authorizer, CompatibilityAuthorizer, decide_with_todays_checks,
 };
 use golem_service_base::model::component::Component;
-use golem_service_base::model::{ComponentFileSystemNode, FileReadResponse, GetOplogResponse};
+use golem_service_base::model::{
+    AgentLogPage, ComponentFileSystemNode, FileReadResponse, GetOplogResponse,
+};
 use std::pin::Pin;
 use std::{collections::HashMap, sync::Arc};
 
@@ -456,27 +467,37 @@ fn list_agents(component: &Component) -> WorkerResult<Operation> {
     .map_err(|error| WorkerServiceError::Internal(error.to_string()))
 }
 
-/// Authorizes a request to every agent of a component, such as describing its baseline tools.
-fn authorize_component_agents(
-    auth_ctx: &AuthCtx,
+/// Today's check of a request to every agent of a component, such as describing its baseline
+/// tools.
+fn component_agents_check(
     component: &Component,
     verb: AgentVerb,
     resource: AgentResourcePattern,
-) -> WorkerResult<()> {
-    auth_ctx
-        .authorize_permission(&PermissionTarget::Agent(ClassPermissionTarget {
-            owner: AgentOwnerPattern::ComponentAgents {
-                account: component.account_email.clone(),
-                application: component.application_name.clone(),
-                environment: component.environment_name.clone(),
-                component: component.component_name.clone(),
-            },
-            verb: Some(verb),
-            resource,
-        }))
-        .map_err(AuthServiceError::Unauthorized)?;
+) -> PermissionTarget {
+    PermissionTarget::Agent(ClassPermissionTarget {
+        owner: AgentOwnerPattern::ComponentAgents {
+            account: component.account_email.clone(),
+            application: component.application_name.clone(),
+            environment: component.environment_name.clone(),
+            component: component.component_name.clone(),
+        },
+        verb: Some(verb),
+        resource,
+    })
+}
 
-    Ok(())
+/// Where a management request comes from. Every caller states it; there is no default.
+#[derive(Clone, Debug)]
+pub enum RequestOrigin {
+    /// An entry point: REST, or a service that acts for itself.
+    EntryPoint,
+    /// A typed internal call made for an invocation, such as a command of the `golem` tool: the
+    /// caller chain and the attributed invocation, both from the executor's attribution, never
+    /// from a field that the client sets.
+    Invocation {
+        caller: Box<Caller>,
+        invocation: InvocationTarget,
+    },
 }
 
 /// An agent operation as the decision request names it, with the card checks that today's code
@@ -492,18 +513,29 @@ pub(crate) struct AgentAccess {
     /// The caller that the request names, such as the calling agent of a fork or an update that
     /// an agent asks for. Without it, the decision names the account of the request's token.
     caller: Option<Caller>,
+    /// The invocation that the request is attributed to, for a typed internal call made for an
+    /// invocation.
+    invocation: Option<InvocationTarget>,
 }
 
 #[derive(Clone, Debug)]
 enum AccessTarget {
     Agent,
     Promise(PromiseId),
-    Invocation(golem_common::model::InvocationId),
+    /// An invocation. `owner` is its owner as the request names it, which the answer of an unknown
+    /// invocation names; without one, the invocation is the agent's own.
+    Invocation {
+        id: InvocationId,
+        owner: Option<golem_common::model::InvocationOwner>,
+    },
     /// The tool part of a hosted exec. It has no card check today.
     HostedExec {
         tool: ToolName,
         command: String,
     },
+    /// The tool part of the description of a tool bound to the agent. It has no card check
+    /// today.
+    HostedTool(ToolName),
     /// No decision yet; see `AgentAccess::unclassified`.
     Unclassified,
 }
@@ -520,6 +552,7 @@ impl AgentAccess {
             other: AccessTarget::Agent,
             permissions: permissions.into_iter().collect(),
             caller: None,
+            invocation: None,
         }
     }
 
@@ -528,16 +561,54 @@ impl AgentAccess {
         Self { caller, ..self }
     }
 
+    /// The caller that the decision of this access names: the caller that the request names,
+    /// else the acting account of `auth`. A control records it as its requester.
+    fn requester(&self, auth: &AuthCtx, issuer: &str) -> Caller {
+        self.caller
+            .clone()
+            .unwrap_or_else(|| auth.acting_caller(issuer))
+    }
+
+    /// The same access, made from `origin`: for an invocation, decided for its caller and
+    /// attributed to it.
+    fn with_origin(self, origin: &RequestOrigin) -> Self {
+        match origin {
+            RequestOrigin::EntryPoint => self,
+            RequestOrigin::Invocation { caller, invocation } => Self {
+                caller: Some(caller.as_ref().clone()),
+                invocation: Some(invocation.clone()),
+                ..self
+            },
+        }
+    }
+
     /// The decision request of `operation`: the caller that the request names asks on its own
-    /// authority, else `entry` gives the request of the account of the request's token.
+    /// authority, else `entry` gives the request of the account of the request's token. It names
+    /// the invocation that the request is attributed to, if any.
     fn decision_request(
         &self,
         operation: Operation,
         entry: impl FnOnce(Operation) -> AuthorizationRequest,
     ) -> AuthorizationRequest {
-        match &self.caller {
+        let request = match &self.caller {
             Some(caller) => AuthorizationRequest::new(caller.clone(), operation),
             None => entry(operation),
+        };
+        match &self.invocation {
+            Some(invocation) => request.with_invocation(invocation.clone()),
+            None => request,
+        }
+    }
+
+    fn tool_invocation_method_name(&self) -> WorkerResult<Option<&str>> {
+        match self.permissions.as_slice() {
+            [AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Any)] => Ok(None),
+            [AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Method(name))] => {
+                Ok(Some(&name.0))
+            }
+            _ => Err(WorkerServiceError::Internal(
+                "fresh tool invocation requires invocation access".into(),
+            )),
         }
     }
 
@@ -656,11 +727,30 @@ impl AgentAccess {
     /// An operation on one invocation of the agent.
     fn on_invocation(
         operation: CatalogOperation,
-        invocation_id: golem_common::model::InvocationId,
+        invocation_id: InvocationId,
         permission: AgentPermission,
     ) -> Self {
         Self {
-            other: AccessTarget::Invocation(invocation_id),
+            other: AccessTarget::Invocation {
+                id: invocation_id,
+                owner: None,
+            },
+            ..Self::new(operation, Resource::None, [permission])
+        }
+    }
+
+    /// An operation on an invocation that the request names with its owner, as the invocation
+    /// API does: the agent, or the tool of a standalone invocation.
+    fn on_named_invocation(
+        operation: CatalogOperation,
+        invocation: &OwnedInvocationId,
+        permission: AgentPermission,
+    ) -> Self {
+        Self {
+            other: AccessTarget::Invocation {
+                id: invocation.id(),
+                owner: Some(invocation.owner().clone()),
+            },
             ..Self::new(operation, Resource::None, [permission])
         }
     }
@@ -686,6 +776,39 @@ impl AgentAccess {
                 AgentResourcePattern::Any,
             )
         }
+    }
+
+    /// The description of a tool bound to the agent: `agent : view` on the agent, which today's
+    /// `view : *` answers, and `tool : view`, which today's REST path does not check.
+    fn hosted_tool(tool: ToolName) -> Self {
+        Self {
+            other: AccessTarget::HostedTool(tool),
+            ..Self::agent(
+                CatalogOperation::ViewHostedTool,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )
+        }
+    }
+
+    /// The error of a denial of this access on `agent_id`. Its target is the target that the
+    /// request names, so that REST answers as for a missing target of that kind: a promise, an
+    /// invocation, or else the agent (5.3 Rule 21, D27).
+    fn denied(&self, agent_id: AgentId) -> WorkerServiceError {
+        let target = match &self.other {
+            AccessTarget::Promise(promise_id) => {
+                UnknownId::new(DesignatedKind::Promise, promise_id)
+            }
+            AccessTarget::Invocation { id, owner } => UnknownId::new(
+                DesignatedKind::Invocation,
+                OwnedInvocationId::new(owner.clone().unwrap_or_else(|| agent_id.into()), *id),
+            ),
+            AccessTarget::Agent
+            | AccessTarget::HostedExec { .. }
+            | AccessTarget::HostedTool(_)
+            | AccessTarget::Unclassified => UnknownId::new(DesignatedKind::Agent, agent_id),
+        };
+        WorkerServiceError::AgentAccessDenied { agent_id, target }
     }
 
     /// The decision's operation on `agent`, and today's checks for each of its parts.
@@ -719,12 +842,12 @@ impl AgentAccess {
                 )?,
                 vec![checks.into()],
             )),
-            AccessTarget::Invocation(invocation_id) => Ok((
+            AccessTarget::Invocation { id, .. } => Ok((
                 Operation::single(
                     self.operation,
                     self.resource.clone(),
                     DecisionTarget::Invocation(InvocationTarget {
-                        invocation_id: *invocation_id,
+                        invocation_id: *id,
                         owner: DecisionInvocationOwner::Agent(agent),
                     }),
                 )?,
@@ -741,6 +864,30 @@ impl AgentAccess {
                         vec![exec_check(owner.clone())].into(),
                         PartChecks::NotCheckedToday,
                     ],
+                ))
+            }
+            AccessTarget::HostedTool(tool) => {
+                let tool = ToolTarget {
+                    environment_id: agent.environment_id,
+                    tool_name: tool.clone(),
+                };
+                Ok((
+                    Operation::new(
+                        CatalogOperation::ViewHostedTool,
+                        vec![
+                            OperationPart::new(
+                                DecisionAgentVerb::View,
+                                Resource::None,
+                                DecisionTarget::Agent(agent),
+                            ),
+                            OperationPart::new(
+                                DecisionToolVerb::View,
+                                Resource::None,
+                                DecisionTarget::Tool(tool),
+                            ),
+                        ],
+                    )?,
+                    vec![checks.into(), PartChecks::NotCheckedToday],
                 ))
             }
         }
@@ -847,6 +994,13 @@ pub enum AgentBinding {
     Id(AgentId),
 }
 
+/// The requester that a cancel gives to its effect. The worker service's own work, which asks
+/// as `AuthCtx::System` and names no caller or invocation origin, such as the cleanup of an
+/// unfinished HTTP session, gives none.
+fn effect_requester(auth: &AuthCtx, named: bool, requester: Caller) -> Option<Caller> {
+    (named || !matches!(auth, AuthCtx::System)).then_some(requester)
+}
+
 /// An existing agent that a request names by its ID, with the component of its Create entry.
 pub struct ManagedAgent {
     pub agent_id: OwnedAgentId,
@@ -854,6 +1008,8 @@ pub struct ManagedAgent {
     pub metadata: AgentMetadataDto,
     /// The index of the latest oplog entry other than an invocation settlement.
     pub state_oplog_index: OplogIndex,
+    /// The caller that the decision on this agent named. A control records it as its requester.
+    pub requester: Caller,
 }
 
 impl ManagedAgent {
@@ -884,6 +1040,17 @@ impl ManagedAgent {
     }
 }
 
+/// Why a request asks whether its caller may see the agents of a type.
+#[derive(Clone, Copy, Debug)]
+enum TypeQuestion {
+    /// The request lists agents. The listing makes one decision of its own, whatever the number
+    /// of registrations of the type, so it has one audit record, allowed or denied.
+    Listing(Surface),
+    /// A lookup before another operation, which decides and records itself. The lookup writes
+    /// nothing; its caller records the refusal that answers the request, and only that one.
+    Lookup(Surface),
+}
+
 pub struct WorkerService {
     component_service: Arc<dyn ComponentService>,
     _auth_service: Arc<dyn AuthService>,
@@ -892,10 +1059,11 @@ pub struct WorkerService {
     agent_resolution_cache: Arc<AgentResolutionCache>,
     agent_types: Arc<AgentTypeResolver>,
     golem_issuer: GolemIssuer,
-    /// The decision requests that this service made. Only its unit tests count them; production
+    audit: DecisionAudit,
+    /// The decision requests that this service made. Only its unit tests read them; production
     /// builds do not compile this field.
     #[cfg(test)]
-    decisions: Arc<std::sync::atomic::AtomicUsize>,
+    decisions: Arc<std::sync::Mutex<Vec<AuthorizationRequest>>>,
 }
 
 pub struct PublicAgentSessionStart {
@@ -921,6 +1089,7 @@ pub struct PublicToolSessionStart {
     pub idempotency_key: String,
     pub attempt_id: uuid::Uuid,
     pub expected_deployment_revision: Option<DeploymentRevision>,
+    pub env_overlay: EnvOverlay,
 }
 
 pub struct StartedPublicAgentSession {
@@ -973,6 +1142,7 @@ impl WorkerService {
         agent_resolution_cache: Arc<AgentResolutionCache>,
         agent_types: Arc<AgentTypeResolver>,
         golem_issuer: GolemIssuer,
+        audit: DecisionAudit,
     ) -> Self {
         Self {
             component_service,
@@ -982,35 +1152,95 @@ impl WorkerService {
             agent_resolution_cache,
             agent_types,
             golem_issuer,
+            audit,
             #[cfg(test)]
             decisions: Arc::default(),
         }
     }
 
     /// Whether the caller may list the agents of `agent_type`, which `component` implements, as
-    /// today's type-wide `agent : view` check answers. A listing asks it before it scans.
+    /// today's type-wide `agent : view` check answers. It writes no record: a listing and a
+    /// lookup ask it for each registration of the type, and record their own answer.
     async fn may_list_agent_type(
         &self,
         auth: &AuthCtx,
         component: &Component,
         agent_type: &AgentTypeName,
-    ) -> bool {
+    ) -> WorkerResult<bool> {
         if auth.is_system() {
-            return true;
+            return Ok(true);
         }
-        let Ok(listing) = list_agents(component) else {
-            return false;
+        let Ok(operation) = list_agents(component) else {
+            return Ok(false);
         };
         let authorizer = CompatibilityAuthorizer::new(auth, Vec::new()).with_type_checks([(
             agent_type.clone(),
             vec![agent_type_check(component, agent_type)],
         )]);
-        let request = self.entry_request(auth, listing);
-        authorizer
+        let request = self.entry_request(auth, operation);
+        Ok(authorizer
             .scope(&request)
             .await
             .agent_types
-            .contains(agent_type)
+            .contains(agent_type))
+    }
+
+    /// Decides the listing of the agents of `agent_type` in the components that implement it,
+    /// with the type-wide check of each of them and its audit record. A listing makes this one
+    /// decision, whatever the number of registrations of the type, so its record names every card
+    /// that allows a registration that the listing scans.
+    async fn decide_type_listing(
+        &self,
+        auth: &AuthCtx,
+        components: &[&Component],
+        agent_type: &AgentTypeName,
+        surface: Surface,
+    ) -> WorkerResult<bool> {
+        let Some(Ok(operation)) = components.first().map(|component| list_agents(component)) else {
+            return Ok(false);
+        };
+        let checks = components
+            .iter()
+            .map(|component| agent_type_check(component, agent_type))
+            .collect::<Vec<_>>();
+        match self
+            .decide_with(
+                &self.audit,
+                auth,
+                self.entry_request(auth, operation),
+                vec![checks.into()],
+                surface,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Records the refused lookup of `agent_type`, which `component` implements, when that
+    /// refusal is the request's answer: the same type-wide check, decided with an audit that
+    /// records denials only. A lost record does not change the answer.
+    async fn record_type_refusal(
+        &self,
+        auth: &AuthCtx,
+        component: &Component,
+        agent_type: &AgentTypeName,
+        surface: Surface,
+    ) {
+        let Ok(operation) = list_agents(component) else {
+            return;
+        };
+        let _ = self
+            .decide_with(
+                &self.audit.denials_only(),
+                auth,
+                self.entry_request(auth, operation),
+                vec![vec![agent_type_check(component, agent_type)].into()],
+                surface,
+            )
+            .await;
     }
 
     /// The caller of a request that an account token authenticated: the account in both roles.
@@ -1035,22 +1265,52 @@ impl WorkerService {
         access: &AgentAccess,
         operation: Operation,
         checks: Vec<PartChecks>,
+        surface: Surface,
     ) -> Result<Grantors, AuthorizationError> {
-        let request =
-            access.decision_request(operation, |operation| self.entry_request(auth, operation));
-        #[cfg(test)]
-        self.decisions
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        decide_with_todays_checks(auth, request, checks).await
+        self.decide_with(
+            &self.audit,
+            auth,
+            self.access_request(auth, access, operation),
+            checks,
+            surface,
+        )
+        .await
     }
 
-    /// Decides `access` on one agent. An owner without an agent type has no decision target, so
-    /// it keeps today's checks.
+    /// The decision request of `operation` of `access`: for the caller that the access names, else
+    /// for the account of `auth`.
+    fn access_request(
+        &self,
+        auth: &AuthCtx,
+        access: &AgentAccess,
+        operation: Operation,
+    ) -> AuthorizationRequest {
+        access.decision_request(operation, |operation| self.entry_request(auth, operation))
+    }
+
+    /// Decides `request` from today's checks, with the records written as `audit` says.
+    async fn decide_with(
+        &self,
+        audit: &DecisionAudit,
+        auth: &AuthCtx,
+        request: AuthorizationRequest,
+        checks: Vec<PartChecks>,
+        surface: Surface,
+    ) -> Result<Grantors, AuthorizationError> {
+        #[cfg(test)]
+        self.decisions.lock().unwrap().push(request.clone());
+        decide_with_todays_checks(auth, request, checks, audit, surface).await
+    }
+
+    /// Decides `access` on one agent, with the records written as `audit` says. An owner without
+    /// an agent type has no decision target, so it keeps today's checks.
     async fn decide_on_agent(
         &self,
+        audit: &DecisionAudit,
         auth: &AuthCtx,
         agent: DecidedAgent<'_>,
         access: &AgentAccess,
+        surface: Surface,
     ) -> Result<(), AuthorizationError> {
         let todays_checks = || {
             access.permissions.iter().try_for_each(|permission| {
@@ -1071,7 +1331,13 @@ impl WorkerService {
         };
         match access.decision(target, &agent.owner) {
             Ok((operation, checks)) => self
-                .decide(auth, access, operation, checks)
+                .decide_with(
+                    audit,
+                    auth,
+                    self.access_request(auth, access, operation),
+                    checks,
+                    surface,
+                )
                 .await
                 .map(|_| ()),
             Err(error) => {
@@ -1085,16 +1351,31 @@ impl WorkerService {
     }
 
     /// Decides `access` on an agent that a request names by its ID. A denial has the same text
-    /// as the denial of a missing agent.
+    /// as the denial of a missing agent, and names the access's target.
     async fn authorize_managed(
         &self,
         agent: &ManagedAgent,
         auth_ctx: &AuthCtx,
         access: &AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<()> {
-        self.decide_on_agent(auth_ctx, agent.decided(), access)
+        self.authorize_managed_with(&self.audit, agent, auth_ctx, access, surface)
             .await
-            .map_err(|_| WorkerServiceError::AgentAccessDenied(agent.agent_id.agent_id))
+    }
+
+    /// [`Self::authorize_managed`] with the audit that the caller chooses. A denial names the
+    /// access's target; an audit record that cannot be written stays the retryable `503`.
+    async fn authorize_managed_with(
+        &self,
+        audit: &DecisionAudit,
+        agent: &ManagedAgent,
+        auth_ctx: &AuthCtx,
+        access: &AgentAccess,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        self.decide_on_agent(audit, auth_ctx, agent.decided(), access, surface)
+            .await
+            .map_err(|error| error.hide_denial(|| access.denied(agent.agent_id.agent_id)))
     }
 
     /// Decides `access` on the agent of a request that names it by its key or creates it, against
@@ -1105,6 +1386,7 @@ impl WorkerService {
         component: &Component,
         target: &RoutedTarget,
         access: &AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<()> {
         let agent = DecidedAgent {
             environment_id: component.environment_id,
@@ -1113,7 +1395,7 @@ impl WorkerService {
             fingerprint: None,
             owner: agent_owner(component, target.agent_id, target.agent_type.clone()),
         };
-        self.decide_on_agent(auth_ctx, agent, access)
+        self.decide_on_agent(&self.audit, auth_ctx, agent, access, surface)
             .await
             .map_err(AuthServiceError::Unauthorized)?;
         Ok(())
@@ -1130,86 +1412,136 @@ impl WorkerService {
         tool_name: &str,
         command_path: &[String],
         access: &AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<()> {
+        if !access.is_lookup() {
+            let (operation, checks) =
+                golem_service_base::model::auth::tool_invocation::tool_invocation_authorization(
+                    component,
+                    owner_agent,
+                    ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?,
+                    command_path,
+                    access.tool_invocation_method_name()?,
+                )
+                .map_err(WorkerServiceError::TypeChecker)?;
+            self.decide(auth_ctx, access, operation, checks, surface)
+                .await
+                .map_err(AuthServiceError::Unauthorized)?;
+            return Ok(());
+        }
         let owner = agent_owner(component, owner_agent, None);
         let checks = access
             .permissions
             .iter()
             .map(|permission| permission.target(owner.clone()))
             .collect::<Vec<_>>();
-        let operation = ToolName::try_from(tool_name)
-            .map_err(|error| error.to_string())
-            .and_then(|tool_name| {
-                Operation::single(
-                    CatalogOperation::InvokeTool,
-                    Resource::Command(command_path.join(" ")),
-                    DecisionTarget::Tool(ToolTarget {
-                        environment_id: component.environment_id,
-                        tool_name,
-                    }),
-                )
-                .map_err(|error| error.to_string())
-            });
-        let result = match operation {
-            Ok(operation) if !access.is_lookup() => self
-                .decide(auth_ctx, access, operation, vec![checks.into()])
-                .await
-                .map(|_| ()),
-            other => {
-                if let Err(error) = other {
-                    tracing::error!("Tool call {tool_name} has no valid decision request: {error}");
-                }
-                checks
-                    .iter()
-                    .try_for_each(|check| auth_ctx.authorize_permission(check))
-            }
-        };
-        result.map_err(AuthServiceError::Unauthorized)?;
+        checks
+            .iter()
+            .try_for_each(|check| auth_ctx.authorize_permission(check))
+            .map_err(AuthServiceError::Unauthorized)?;
         Ok(())
+    }
+
+    /// The caller scope of the idempotency keys of a request that an account token
+    /// authenticated: the scope of [`Self::rest_caller`]. This service builds it from the
+    /// verified authority of the request, never from a caller that the request carries. A
+    /// system request has no account behind it, so it has no scope, and its keys never
+    /// deduplicate.
+    pub fn rest_idempotency_scope(&self, auth: &AuthCtx) -> Option<IdempotencyScope> {
+        match auth {
+            AuthCtx::System => None,
+            _ => auth.idempotency_scope(&self.rest_caller(auth)),
+        }
     }
 
     /// Reads the agent that a request names by its ID; this never creates the agent. When it
     /// is missing, a caller that `permissions` would allow on the type's current implementer
     /// gets not found, and every other caller gets the denial that an existing agent gives, so
     /// the answer never tells an unauthorized caller whether the agent exists. A caller that
-    /// expects another incarnation gets not found.
+    /// expects another incarnation gets not found, and, as for a missing agent, only a denial
+    /// gets a record.
     async fn read_agent(
         &self,
         agent_id: &OwnedAgentId,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: &AuthCtx,
         access: &AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<ManagedAgent> {
+        let (agent, _) = self
+            .read_agent_with_access(
+                agent_id,
+                expected_fingerprint,
+                auth_ctx,
+                false,
+                |_| access.clone(),
+                surface,
+            )
+            .await?;
+        Ok(agent)
+    }
+
+    async fn read_agent_with_access(
+        &self,
+        agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        auth_ctx: &AuthCtx,
+        include_retained_start: bool,
+        access: impl FnOnce(Option<OplogIndex>) -> AgentAccess,
+        surface: Surface,
+    ) -> WorkerResult<(ManagedAgent, Option<OplogIndex>)> {
         match self
             .worker_client
             .get_metadata(
                 &agent_id.agent_id,
                 agent_id.environment_id,
+                include_retained_start,
                 auth_ctx.clone(),
             )
             .await
         {
             Ok(existing) => {
+                let retained_start = existing.retained_start;
+                if include_retained_start
+                    && !retained_start.is_some_and(|start| start >= OplogIndex::INITIAL)
+                {
+                    return Err(WorkerServiceError::Internal(
+                        "Missing or invalid retained start in agent metadata".to_string(),
+                    ));
+                }
                 let component = self
                     .component_service
                     .get_revision(existing.component_id, existing.metadata.component_revision)
                     .await?;
+                let access = access(retained_start);
                 let agent = ManagedAgent {
                     agent_id: agent_id.clone(),
                     component,
                     metadata: existing.metadata,
                     state_oplog_index: existing.state_oplog_index,
+                    requester: access.requester(auth_ctx, &self.golem_issuer.to_string()),
                 };
                 if expected_fingerprint
                     .is_some_and(|expected| expected != agent.metadata.fingerprint)
                 {
-                    self.authorize_managed(&agent, auth_ctx, access).await?;
+                    // Nothing is read or changed: an allowed caller learns only that this
+                    // incarnation is not found, so the decision records a denial but no allowed
+                    // read or control.
+                    self.authorize_managed_with(
+                        &self.audit.denials_only(),
+                        &agent,
+                        auth_ctx,
+                        &access,
+                        surface,
+                    )
+                    .await?;
                     return Err(WorkerServiceError::AgentNotFound(agent_id.agent_id));
                 }
-                Ok(agent)
+                Ok((agent, retained_start))
             }
             Err(error) if is_agent_not_found(&error) => {
-                self.authorize_missing(agent_id, auth_ctx, access).await?;
+                self.authorize_missing(agent_id, auth_ctx, &access(None), surface)
+                    .await?;
                 Err(WorkerServiceError::AgentNotFound(agent_id.agent_id))
             }
             Err(error) => Err(error),
@@ -1223,11 +1555,13 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: &AuthCtx,
         access: &AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<ManagedAgent> {
         let agent = self
-            .read_agent(agent_id, expected_fingerprint, auth_ctx, access)
+            .read_agent(agent_id, expected_fingerprint, auth_ctx, access, surface)
             .await?;
-        self.authorize_managed(&agent, auth_ctx, access).await?;
+        self.authorize_managed(&agent, auth_ctx, access, surface)
+            .await?;
         Ok(agent)
     }
 
@@ -1236,11 +1570,12 @@ impl WorkerService {
         agent_id: &OwnedAgentId,
         auth_ctx: &AuthCtx,
         access: &AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<()> {
         if auth_ctx.is_system() {
             return Ok(());
         }
-        let denied = || WorkerServiceError::AgentAccessDenied(agent_id.agent_id);
+        let denied = || access.denied(agent_id.agent_id);
         self.agent_types
             .authorize_environment(agent_id.environment_id, auth_ctx)
             .await
@@ -1274,19 +1609,23 @@ impl WorkerService {
             fingerprint: None,
             owner: agent_owner(&component, agent_id.agent_id, Some(tagged.name.clone())),
         };
-        self.decide_on_agent(auth_ctx, agent, access)
+        // The agent does not exist: an allowed caller learns only that, so the decision records
+        // a denial but no allowed read or control.
+        self.decide_on_agent(&self.audit.denials_only(), auth_ctx, agent, access, surface)
             .await
-            .map_err(|_| denied())
+            .map_err(|error| error.hide_denial(denied))
     }
 
     /// The agent type of the environment's current deployment that has the name, with the
     /// component revision that implements it. A caller without the permission to view the
-    /// type's agents gets not found, as from the registry's lookup by names.
+    /// type's agents gets not found, as from the registry's lookup by names, and the refusal
+    /// gets its audit record.
     pub async fn deployed_agent_type(
         &self,
         environment_id: EnvironmentId,
         agent_type_name: &AgentTypeName,
         auth_ctx: &AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<(Arc<RegisteredAgentType>, Component)> {
         let not_found = || {
             WorkerServiceError::RegistryServiceError(RegistryServiceError::NotFound(format!(
@@ -1310,8 +1649,10 @@ impl WorkerService {
         }
         if !self
             .may_list_agent_type(auth_ctx, &component, agent_type_name)
-            .await
+            .await?
         {
+            self.record_type_refusal(auth_ctx, &component, agent_type_name, surface)
+                .await;
             return Err(not_found());
         }
         Ok((registered, component))
@@ -1319,13 +1660,68 @@ impl WorkerService {
 
     /// Authorizes the retained namespace before scanning agents, without requiring its
     /// current implementer. Every returned agent still needs its recorded owner's permission.
+    /// A listing makes one decision, on every registration that the caller may see, else on the
+    /// first registration. A lookup that the caller may make on no registration is not found,
+    /// and its first refusal is the answer that gets a record.
     async fn retained_agent_types(
         &self,
         environment_id: EnvironmentId,
         name: &AgentTypeName,
         auth: &AuthCtx,
+        question: TypeQuestion,
     ) -> WorkerResult<Vec<(RegisteredAgentType, Component)>> {
+        let not_found =
+            || RegistryServiceError::NotFound(format!("Agent type {name} not found")).into();
+        let (allowed, refused) = self
+            .split_retained_agent_types(environment_id, name, auth)
+            .await?;
+        match question {
+            TypeQuestion::Listing(surface) => {
+                let decided = if allowed.is_empty() {
+                    &refused[..refused.len().min(1)]
+                } else {
+                    &allowed[..]
+                };
+                let components = decided
+                    .iter()
+                    .map(|(_, component)| component)
+                    .collect::<Vec<_>>();
+                if !components.is_empty()
+                    && !self
+                        .decide_type_listing(auth, &components, name, surface)
+                        .await?
+                {
+                    return Err(not_found());
+                }
+            }
+            TypeQuestion::Lookup(surface) => {
+                if allowed.is_empty()
+                    && let Some((_, component)) = refused.first()
+                {
+                    self.record_type_refusal(auth, component, name, surface)
+                        .await;
+                }
+            }
+        }
+        if allowed.is_empty() {
+            return Err(not_found());
+        }
+        Ok(allowed)
+    }
+
+    /// The retained registrations of the type that the caller may see, and the ones it may not
+    /// see. It records nothing: its caller records the decision that answers the request.
+    async fn split_retained_agent_types(
+        &self,
+        environment_id: EnvironmentId,
+        name: &AgentTypeName,
+        auth: &AuthCtx,
+    ) -> WorkerResult<(
+        Vec<(RegisteredAgentType, Component)>,
+        Vec<(RegisteredAgentType, Component)>,
+    )> {
         let mut allowed = Vec::new();
+        let mut refused = Vec::new();
         for registered in self.agent_types.retained(environment_id, name).await? {
             let component = self
                 .component_service
@@ -1334,16 +1730,13 @@ impl WorkerService {
                     registered.implemented_by.component_revision,
                 )
                 .await?;
-            if self.may_list_agent_type(auth, &component, name).await {
+            if self.may_list_agent_type(auth, &component, name).await? {
                 allowed.push((registered, component));
+            } else {
+                refused.push((registered, component));
             }
         }
-        if allowed.is_empty() {
-            return Err(
-                RegistryServiceError::NotFound(format!("Agent type {name} not found")).into(),
-            );
-        }
-        Ok(allowed)
+        Ok((allowed, refused))
     }
 
     /// The fingerprint of the incarnation a streaming invocation reaches. An expected
@@ -1365,7 +1758,7 @@ impl WorkerService {
             let expected = expected.map(|expected| AgentFingerprint(uuid::Uuid::from(expected)));
             return match self
                 .worker_client
-                .get_metadata(&target.agent_id, component.environment_id, auth_ctx)
+                .get_metadata(&target.agent_id, component.environment_id, false, auth_ctx)
                 .await
             {
                 Ok(existing)
@@ -1415,8 +1808,9 @@ impl WorkerService {
         caller: golem_api_grpc::proto::golem::component::Caller,
         idempotency_key: Option<IdempotencyKey>,
         access: AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<(AgentId, ComponentRevision, AgentFingerprint)> {
-        self.authorize_routed(&auth_ctx, component, target, &access)
+        self.authorize_routed(&auth_ctx, component, target, &access, surface)
             .await?;
 
         let (agent_id, fingerprint) = self
@@ -1459,6 +1853,7 @@ impl WorkerService {
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
         invocation: Option<InvocationStart>,
+        surface: Surface,
     ) -> WorkerResult<(AgentId, ComponentRevision, AgentFingerprint)> {
         let component = self
             .component_service
@@ -1494,6 +1889,7 @@ impl WorkerService {
                     Resource::None,
                     [AgentPermission::Agent(AgentVerb::Invoke, resource.clone())],
                 ),
+                surface,
             )
             .await?;
         if prepare {
@@ -1513,6 +1909,7 @@ impl WorkerService {
                 idempotency_key,
                 freshness_disposition,
                 invocation,
+                surface,
             )
             .await
         } else {
@@ -1527,6 +1924,7 @@ impl WorkerService {
                 caller,
                 idempotency_key,
                 AgentAccess::create_agent(resource),
+                surface,
             )
             .await
         }
@@ -1548,6 +1946,7 @@ impl WorkerService {
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
         invocation: Option<InvocationStart>,
+        surface: Surface,
     ) -> WorkerResult<(AgentId, ComponentRevision, AgentFingerprint)> {
         if invocation
             .as_ref()
@@ -1562,6 +1961,7 @@ impl WorkerService {
             component,
             target,
             &AgentAccess::invoke(&method_name),
+            surface,
         )
         .await?;
 
@@ -1591,6 +1991,7 @@ impl WorkerService {
         agent_id: &OwnedAgentId,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<ConnectWorkerStream> {
         let agent = self
             .managed_agent(
@@ -1602,6 +2003,7 @@ impl WorkerService {
                     AgentVerb::View,
                     AgentResourcePattern::Empty,
                 ),
+                surface,
             )
             .await?;
         let account_id = agent.component.account_id;
@@ -1633,6 +2035,8 @@ impl WorkerService {
         agent_id: &OwnedAgentId,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
+        origin: RequestOrigin,
     ) -> WorkerResult<()> {
         // Deleting an agent that does not exist is an error, and that answer has to survive
         // the routing layer's retries. A retried delete cannot tell "I already deleted it"
@@ -1647,7 +2051,9 @@ impl WorkerService {
                     CatalogOperation::DeleteAgent,
                     AgentVerb::Delete,
                     AgentResourcePattern::Empty,
-                ),
+                )
+                .with_origin(&origin),
+                surface,
             )
             .await?;
 
@@ -1669,6 +2075,7 @@ impl WorkerService {
         promise_id: PromiseId,
         data: Vec<u8>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<bool> {
         let agent_id = OwnedAgentId::new(environment_id, &promise_id.agent_id);
         self.managed_agent(
@@ -1679,6 +2086,7 @@ impl WorkerService {
                 promise_id.clone(),
                 AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Any),
             ),
+            surface,
         )
         .await?;
 
@@ -1690,12 +2098,41 @@ impl WorkerService {
         Ok(result)
     }
 
-    pub async fn interrupt(
+    /// Interrupts the agent as the worker service's own work: the cleanup of an unfinished HTTP
+    /// session. No caller asks for it, so it makes no decision, and the `Interrupted` entry
+    /// names no requester.
+    pub async fn interrupt(&self, agent_id: &OwnedAgentId) -> WorkerResult<()> {
+        let existing = self
+            .worker_client
+            .get_metadata(
+                &agent_id.agent_id,
+                agent_id.environment_id,
+                false,
+                AuthCtx::System,
+            )
+            .await?;
+
+        self.worker_client
+            .interrupt(
+                &agent_id.agent_id,
+                agent_id.environment_id,
+                existing.metadata.fingerprint,
+                AuthCtx::System,
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    /// Simulates a crash of the agent: the executor records a `SimulatedCrash` with the caller as
+    /// its requester, then restarts the agent from its oplog.
+    pub async fn simulate_crash(
         &self,
         agent_id: &OwnedAgentId,
-        recover_immediately: bool,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
+        origin: RequestOrigin,
     ) -> WorkerResult<()> {
         let agent = self
             .managed_agent(
@@ -1703,19 +2140,21 @@ impl WorkerService {
                 expected_fingerprint,
                 &auth_ctx,
                 &AgentAccess::agent(
-                    CatalogOperation::InterruptAgent,
-                    AgentVerb::Interrupt,
+                    CatalogOperation::SimulateCrash,
+                    AgentVerb::SimulateCrash,
                     AgentResourcePattern::Empty,
-                ),
+                )
+                .with_origin(&origin),
+                surface,
             )
             .await?;
 
         self.worker_client
-            .interrupt(
+            .simulate_crash(
                 &agent_id.agent_id,
-                recover_immediately,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -1728,6 +2167,7 @@ impl WorkerService {
         agent_id: &OwnedAgentId,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<AgentMetadataDto> {
         if !self
             .agent_types
@@ -1741,6 +2181,7 @@ impl WorkerService {
                     AgentVerb::View,
                     AgentResourcePattern::Empty,
                 )]),
+                surface,
             )
             .await?;
             return Err(WorkerServiceError::AgentNotFound(agent_id.agent_id));
@@ -1755,6 +2196,7 @@ impl WorkerService {
                     AgentVerb::View,
                     AgentResourcePattern::Empty,
                 ),
+                surface,
             )
             .await?;
         Ok(agent.metadata)
@@ -1766,6 +2208,7 @@ impl WorkerService {
         &self,
         agent_id: &OwnedAgentId,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<(AgentFingerprint, OplogIndex)> {
         let agent = self
             .managed_agent(
@@ -1777,6 +2220,7 @@ impl WorkerService {
                     AgentVerb::View,
                     AgentResourcePattern::Empty,
                 ),
+                surface,
             )
             .await?;
         Ok((agent.metadata.fingerprint, agent.state_oplog_index))
@@ -1799,9 +2243,15 @@ impl WorkerService {
         precise: bool,
         page_scan: Option<PageScanRequest>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<FoundAgents<AgentMetadataDto>> {
         let registered = self
-            .retained_agent_types(environment_id, agent_type_name, &auth_ctx)
+            .retained_agent_types(
+                environment_id,
+                agent_type_name,
+                &auth_ctx,
+                TypeQuestion::Listing(surface),
+            )
             .await?;
 
         self.find_retained_metadata(
@@ -1903,12 +2353,17 @@ impl WorkerService {
         })
     }
 
+    /// `caller` is who asked for the resume when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn resume(
         &self,
         agent_id: &OwnedAgentId,
         force: bool,
+        wake: bool,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<()> {
         let agent = self
             .managed_agent(
@@ -1919,7 +2374,9 @@ impl WorkerService {
                     CatalogOperation::ResumeAgent,
                     AgentVerb::Resume,
                     AgentResourcePattern::Empty,
-                ),
+                )
+                .called_by(caller),
+                surface,
             )
             .await?;
 
@@ -1927,8 +2384,10 @@ impl WorkerService {
             .resume(
                 &agent_id.agent_id,
                 force,
+                wake,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -1937,7 +2396,7 @@ impl WorkerService {
     }
 
     /// `requester` is who asked for the update, which the agent records; `None` records the
-    /// account of `auth_ctx`.
+    /// acting account of `auth_ctx`.
     #[allow(clippy::too_many_arguments)]
     pub async fn update(
         &self,
@@ -1948,12 +2407,14 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         requester: Option<Caller>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<OplogIndex> {
         self.require_agent_address(
             agent_id,
             &auth_ctx,
             AgentVerb::UpdateRevision,
             AgentResourcePattern::Empty,
+            surface,
         )
         .await?;
         let agent = self
@@ -1962,17 +2423,17 @@ impl WorkerService {
                 expected_fingerprint,
                 &auth_ctx,
                 &AgentAccess::update_revision(requester.clone()),
+                surface,
             )
             .await?;
 
-        let requester = requester.unwrap_or_else(|| self.rest_caller(&auth_ctx));
         self.worker_client
             .update(
                 &agent_id.agent_id,
                 update_mode,
                 target_revision,
                 disable_wakeup,
-                requester,
+                agent.requester,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
                 auth_ctx,
@@ -1982,52 +2443,66 @@ impl WorkerService {
 
     /// Reads an oplog page. With `range`, the read is a range read: it reads no entry after
     /// `range.to`, and the response accounts its scan. `claims` asks for the users' verified
-    /// claims among the callers; it reaches the executor only after the oplog read check.
+    /// claims among the callers. With no start or cursor, the service uses the retained start.
+    /// It authorizes the page window before the executor reads the page or resolves its claims.
     pub async fn get_oplog(
         &self,
         agent_id: &OwnedAgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
         expected_fingerprint: Option<AgentFingerprint>,
         range: Option<OplogRangeRead>,
         claims: ClaimVisibility,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> Result<GetOplogResponse, WorkerServiceError> {
         let start = cursor
             .as_ref()
             .map(|cursor| cursor.next_oplog_index)
-            .unwrap_or_else(|| from_oplog_index.into());
-        let end = start
-            .checked_add(count.saturating_sub(1))
-            .map(|end| match range {
-                Some(range) => end.min(range.to.into()),
-                None => end,
-            });
-        self.managed_agent(
-            agent_id,
-            expected_fingerprint,
-            &auth_ctx,
-            &AgentAccess::new(
+            .or(from_oplog_index.map(|index| index.as_u64()));
+        let to = range.as_ref().map(|range| range.to.into());
+        let access = |retained_start: Option<OplogIndex>| {
+            AgentAccess::new(
                 CatalogOperation::ReadAgentOplog,
                 Resource::None,
-                [AgentPermission::Oplog(OplogResourcePattern::range(
-                    Some(start),
-                    end,
+                [AgentPermission::Oplog(oplog_page_window(
+                    start
+                        .or(retained_start.map(|index| index.as_u64()))
+                        .unwrap_or(1)
+                        .max(1),
+                    count,
+                    to,
                 ))],
-            ),
-        )
-        .await?;
+            )
+        };
+        let (agent, retained_start) = self
+            .read_agent_with_access(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                start.is_none(),
+                access,
+                surface,
+            )
+            .await?;
+        self.authorize_managed(&agent, &auth_ctx, &access(retained_start), surface)
+            .await?;
 
         self.worker_client
             .get_oplog(
                 &agent_id.agent_id,
-                from_oplog_index,
+                if start.is_none() {
+                    retained_start
+                } else {
+                    from_oplog_index
+                },
                 cursor,
                 count,
                 range,
                 claims,
                 agent_id.environment_id,
+                agent.metadata.fingerprint,
                 auth_ctx,
             )
             .await
@@ -2045,21 +2520,24 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         claims: ClaimVisibility,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError> {
-        self.managed_agent(
-            agent_id,
-            expected_fingerprint,
-            &auth_ctx,
-            &AgentAccess::new(
-                CatalogOperation::ReadAgentOplog,
-                Resource::None,
-                [AgentPermission::Oplog(OplogResourcePattern::range(
-                    Some(oplog_index.into()),
-                    Some(oplog_index.into()),
-                ))],
-            ),
-        )
-        .await?;
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::new(
+                    CatalogOperation::ReadAgentOplog,
+                    Resource::None,
+                    [AgentPermission::Oplog(OplogResourcePattern::range(
+                        Some(oplog_index.into()),
+                        Some(oplog_index.into()),
+                    ))],
+                ),
+                surface,
+            )
+            .await?;
 
         self.worker_client
             .get_oplog_entry(
@@ -2068,6 +2546,7 @@ impl WorkerService {
                 component_revision,
                 claims,
                 agent_id.environment_id,
+                agent.metadata.fingerprint,
                 auth_ctx,
             )
             .await
@@ -2084,18 +2563,21 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         claims: ClaimVisibility,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> Result<GetOplogResponse, WorkerServiceError> {
-        self.managed_agent(
-            agent_id,
-            expected_fingerprint,
-            &auth_ctx,
-            &AgentAccess::new(
-                CatalogOperation::ReadAgentOplog,
-                Resource::None,
-                [AgentPermission::Oplog(OplogResourcePattern::Any)],
-            ),
-        )
-        .await?;
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::new(
+                    CatalogOperation::ReadAgentOplog,
+                    Resource::None,
+                    [AgentPermission::Oplog(OplogResourcePattern::Any)],
+                ),
+                surface,
+            )
+            .await?;
 
         self.worker_client
             .search_oplog(
@@ -2105,18 +2587,66 @@ impl WorkerService {
                 query,
                 claims,
                 agent_id.environment_id,
+                agent.metadata.fingerprint,
                 auth_ctx,
             )
             .await
     }
 
+    /// Reads a page of the agent's recorded output: the `Log` entries of its oplog, which hold
+    /// its stdout, stderr and `wasi:logging` output. It is the output that the live stream
+    /// shows, so it needs the stream's `agent : view`, not an oplog read, and it returns only the
+    /// output: not the attribution or the trace context of the entries. The read never loads
+    /// the agent. It reads the incarnation that it authorized.
+    pub async fn get_agent_log(
+        &self,
+        agent_id: &OwnedAgentId,
+        cursor: Option<OplogCursor>,
+        count: u64,
+        expected_fingerprint: Option<AgentFingerprint>,
+        auth_ctx: AuthCtx,
+        surface: Surface,
+    ) -> Result<AgentLogPage, WorkerServiceError> {
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::agent(
+                    CatalogOperation::ReadAgentOutput,
+                    AgentVerb::View,
+                    AgentResourcePattern::Empty,
+                ),
+                surface,
+            )
+            .await?;
+
+        let page = self
+            .worker_client
+            .get_agent_log(
+                &agent_id.agent_id,
+                cursor,
+                count,
+                agent_id.environment_id,
+                agent.metadata.fingerprint,
+                auth_ctx,
+            )
+            .await?;
+        Ok(page.into())
+    }
+
+    /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the
+    /// files.
     pub async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+        surface: Surface,
+    ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
+        let raw_path = unescape_file_read_path(&path)?;
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2130,18 +2660,25 @@ impl WorkerService {
                         AgentPermission::filesystem(FilesystemVerb::List, &path)?,
                     ],
                 ),
+                surface,
             )
             .await?;
 
-        self.worker_client
+        match self
+            .worker_client
             .get_file_system_node(
                 &agent_id.agent_id,
-                path,
+                raw_path,
+                mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
             )
             .await
+        {
+            Err(WorkerServiceError::FileNotFound(_)) => Err(WorkerServiceError::FileNotFound(path)),
+            result => result,
+        }
     }
 
     pub async fn get_agent_wallet(
@@ -2149,6 +2686,7 @@ impl WorkerService {
         agent_id: &OwnedAgentId,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Vec<StoredCard>> {
         let agent = self
             .managed_agent(
@@ -2160,6 +2698,7 @@ impl WorkerService {
                     AgentVerb::View,
                     AgentResourcePattern::Empty,
                 ),
+                surface,
             )
             .await?;
 
@@ -2185,8 +2724,18 @@ impl WorkerService {
         selection: FileByteSelection,
         environment_id: EnvironmentId,
         account_id: AccountId,
+        surface: Surface,
     ) -> WorkerResult<FileReadResponse> {
         validate_file_read_path(path)?;
+        // A mounted route takes the raw path, not the escaped form of a listing, so it keeps
+        // refusing the names that only the escaped form can name.
+        if path.chars().any(|c| c.is_control() || c == '\\') {
+            return Err(FileReadError::InvalidTarget.into());
+        }
+        // The access names the file by its escaped form, as a REST read does, so an asterisk in
+        // the name is not a wildcard.
+        let escaped = CanonicalFilePath::from_abs_str(&escape_file_path(path.as_bytes()))
+            .map_err(|_| FileReadError::InvalidTarget)?;
         let path =
             CanonicalFilePath::from_abs_str(path).map_err(|_| FileReadError::InvalidTarget)?;
         let (registered, component) = self
@@ -2233,9 +2782,10 @@ impl WorkerService {
                 &AuthCtx::System,
                 &AgentAccess::new(
                     CatalogOperation::ReadFile,
-                    Resource::Path(path.as_abs_str().to_string()),
-                    [AgentPermission::filesystem(FilesystemVerb::Read, &path)?],
+                    Resource::Path(escaped.as_abs_str().to_string()),
+                    [AgentPermission::filesystem(FilesystemVerb::Read, &escaped)?],
                 ),
+                surface,
             )
             .await
             .map_err(|error| {
@@ -2262,6 +2812,7 @@ impl WorkerService {
                 &target,
                 path,
                 selection,
+                FileReadMode::Live,
                 environment_id,
                 account_id,
                 AuthCtx::System,
@@ -2276,13 +2827,21 @@ impl WorkerService {
             })
     }
 
+    /// Reads the file at `path` of the agent in `mode`, and gives where the read found it with the
+    /// bytes of the file.
     pub async fn get_file_contents(
         &self,
         agent_id: &OwnedAgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Pin<Box<dyn Stream<Item = WorkerResult<Bytes>> + Send + 'static>>> {
+        surface: Surface,
+    ) -> WorkerResult<(
+        FileReadSource,
+        Pin<Box<dyn Stream<Item = WorkerResult<Bytes>> + Send + 'static>>,
+    )> {
+        let raw_path = unescape_file_read_path(&path)?;
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2293,6 +2852,7 @@ impl WorkerService {
                     Resource::Path(path.as_abs_str().to_string()),
                     [AgentPermission::filesystem(FilesystemVerb::Read, &path)?],
                 ),
+                surface,
             )
             .await?;
 
@@ -2300,18 +2860,22 @@ impl WorkerService {
             .worker_client
             .get_file_contents(
                 &RoutedTarget::existing(agent_id.agent_id, agent.metadata.agent_type_name.clone()),
-                path.clone(),
+                raw_path,
                 FileByteSelection::Full,
+                mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
             )
             .await?;
         match contents_stream.head {
-            FileReadHead::File(_) => Ok(Box::pin(
-                contents_stream
-                    .body
-                    .map(|item| item.map_err(WorkerServiceError::FileRead)),
+            FileReadHead::File(_) => Ok((
+                contents_stream.source,
+                Box::pin(
+                    contents_stream
+                        .body
+                        .map(|item| item.map_err(WorkerServiceError::FileRead)),
+                ),
             )),
             FileReadHead::Absent => Err(WorkerServiceError::FileNotFound(path)),
             FileReadHead::NotRegular | FileReadHead::Symlink => {
@@ -2357,7 +2921,8 @@ impl WorkerService {
         verb: AgentVerb,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: &AuthCtx,
-    ) -> WorkerResult<AgentFingerprint> {
+        surface: Surface,
+    ) -> WorkerResult<ManagedAgent> {
         let operation = if verb == AgentVerb::DeactivatePlugin {
             CatalogOperation::DeactivateProcessor
         } else {
@@ -2370,14 +2935,20 @@ impl WorkerService {
                 expected_fingerprint,
                 auth_ctx,
                 &access(AgentResourcePattern::Any),
+                surface,
             )
             .await?;
         let plugin_name = Self::agent_plugin_name(&agent, plugin_priority);
         let plugin_name = match plugin_name {
             Ok(plugin_name) => plugin_name,
             Err(error) => {
-                self.authorize_managed(&agent, auth_ctx, &access(AgentResourcePattern::Any))
-                    .await?;
+                self.authorize_managed(
+                    &agent,
+                    auth_ctx,
+                    &access(AgentResourcePattern::Any),
+                    surface,
+                )
+                .await?;
                 return Err(error);
             }
         };
@@ -2387,9 +2958,10 @@ impl WorkerService {
             &access(AgentResourcePattern::PluginName(AgentPluginName(
                 plugin_name,
             ))),
+            surface,
         )
         .await?;
-        Ok(agent.metadata.fingerprint)
+        Ok(agent)
     }
 
     pub async fn activate_plugin(
@@ -2398,14 +2970,16 @@ impl WorkerService {
         plugin_priority: PluginPriority,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<()> {
-        let fingerprint = self
+        let agent = self
             .plugin_agent(
                 agent_id,
                 plugin_priority,
                 AgentVerb::ActivatePlugin,
                 expected_fingerprint,
                 &auth_ctx,
+                surface,
             )
             .await?;
 
@@ -2414,7 +2988,8 @@ impl WorkerService {
                 &agent_id.agent_id,
                 plugin_priority,
                 agent_id.environment_id,
-                fingerprint,
+                agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await
@@ -2426,14 +3001,16 @@ impl WorkerService {
         plugin_priority: PluginPriority,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<()> {
-        let fingerprint = self
+        let agent = self
             .plugin_agent(
                 agent_id,
                 plugin_priority,
                 AgentVerb::DeactivatePlugin,
                 expected_fingerprint,
                 &auth_ctx,
+                surface,
             )
             .await?;
 
@@ -2442,7 +3019,8 @@ impl WorkerService {
                 &agent_id.agent_id,
                 plugin_priority,
                 agent_id.environment_id,
-                fingerprint,
+                agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await
@@ -2459,12 +3037,14 @@ impl WorkerService {
         caller: Option<Caller>,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<AgentId> {
         self.require_agent_address(
             source_agent_id,
             &auth_ctx,
             AgentVerb::Fork,
             AgentResourcePattern::Empty,
+            surface,
         )
         .await?;
         let agent = self
@@ -2473,6 +3053,7 @@ impl WorkerService {
                 expected_fingerprint,
                 &auth_ctx,
                 &AgentAccess::fork(caller.clone()),
+                surface,
             )
             .await?;
 
@@ -2511,36 +3092,55 @@ impl WorkerService {
         target: RevertWorkerTarget,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
+        surface: Surface,
+        origin: RequestOrigin,
     ) -> WorkerResult<()> {
-        self.revert_worker_prepared(agent_id, target, None, expected_fingerprint, auth_ctx)
-            .await
+        self.revert_worker_prepared(
+            agent_id,
+            target,
+            None,
+            expected_fingerprint,
+            None,
+            auth_ctx,
+            surface,
+            origin,
+        )
+        .await
     }
 
+    /// `caller` is who asked for the revert when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn revert_worker_prepared(
         &self,
         agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         prepared_revert: Option<ResolvedRevert>,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
+        surface: Surface,
+        origin: RequestOrigin,
     ) -> WorkerResult<()> {
         self.require_agent_address(
             agent_id,
             &auth_ctx,
             AgentVerb::Revert,
             AgentResourcePattern::Any,
+            surface,
         )
         .await?;
+        let access = |resource| {
+            AgentAccess::agent(CatalogOperation::RevertAgent, AgentVerb::Revert, resource)
+                .called_by(caller.clone())
+                .with_origin(&origin)
+        };
         let agent = self
             .read_agent(
                 agent_id,
                 expected_fingerprint,
                 &auth_ctx,
-                &AgentAccess::agent(
-                    CatalogOperation::RevertAgent,
-                    AgentVerb::Revert,
-                    AgentResourcePattern::Any,
-                ),
+                &access(AgentResourcePattern::Any),
+                surface,
             )
             .await?;
 
@@ -2573,11 +3173,8 @@ impl WorkerService {
                         self.authorize_managed(
                             &agent,
                             &auth_ctx,
-                            &AgentAccess::agent(
-                                CatalogOperation::RevertAgent,
-                                AgentVerb::Revert,
-                                AgentResourcePattern::Any,
-                            ),
+                            &access(AgentResourcePattern::Any),
+                            surface,
                         )
                         .await?;
                         return Err(error);
@@ -2595,11 +3192,8 @@ impl WorkerService {
         self.authorize_managed(
             &agent,
             &auth_ctx,
-            &AgentAccess::agent(
-                CatalogOperation::RevertAgent,
-                AgentVerb::Revert,
-                AgentResourcePattern::OplogIndex(last_oplog_index.into()),
-            ),
+            &access(AgentResourcePattern::OplogIndex(last_oplog_index.into())),
+            surface,
         )
         .await?;
 
@@ -2610,6 +3204,7 @@ impl WorkerService {
                 resolved_revert,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -2617,13 +3212,18 @@ impl WorkerService {
         Ok(())
     }
 
+    /// `caller` is who asked for the cancel when the request names one, as an agent's request
+    /// does; `None` names the acting account of `auth_ctx`. The agent records it.
     pub async fn cancel_invocation(
         &self,
         agent_id: &OwnedAgentId,
         idempotency_key: &IdempotencyKey,
         expected_fingerprint: Option<AgentFingerprint>,
+        caller: Option<Caller>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<bool> {
+        let named = caller.is_some();
         let accepted_id = parse_final_invocation_id(&idempotency_key.value)?;
         let invocation_id = AgentInvocationIdPattern::Uuid(accepted_id.0);
         let agent = self
@@ -2638,7 +3238,9 @@ impl WorkerService {
                         AgentVerb::CancelInvocation,
                         AgentResourcePattern::InvocationId(invocation_id),
                     ),
-                ),
+                )
+                .called_by(caller),
+                surface,
             )
             .await?;
 
@@ -2647,45 +3249,32 @@ impl WorkerService {
                 &agent_id.agent_id,
                 &accepted_id,
                 agent_id.environment_id,
+                effect_requester(&auth_ctx, named, agent.requester),
                 auth_ctx,
-                None,
                 Some(agent.metadata.fingerprint),
             )
             .await
     }
 
-    /// Internal token control uses the recorded scheduling caller, not operator permission: the
-    /// target cancels only when `canceller` is the immediate caller recorded for the call.
-    pub async fn cancel_scheduled_invocation(
+    /// The target, not the routing service, authorizes the persisted starter or manager.
+    pub async fn invocation_handle(
         &self,
-        target: &OwnedAgentId,
-        key: &golem_common::model::InvocationId,
-        receipt: ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: AuthCtx,
-    ) -> WorkerResult<bool> {
-        if !matches!(&auth, AuthCtx::System | AuthCtx::Agent(_)) {
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess>
+    {
+        let auth: AuthCtx = request
+            .auth_ctx
+            .clone()
+            .ok_or_else(|| WorkerExecutorError::invalid_request("auth_ctx not found"))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        if !matches!(auth, AuthCtx::System | AuthCtx::Agent(_)) {
             return Err(WorkerExecutorError::invalid_request(
-                "schedule cancellation requires an authenticated internal caller",
+                "invocation handles require an authenticated internal caller",
             )
             .into());
         }
-        self.worker_client
-            .cancel_invocation(
-                &target.agent_id(),
-                key,
-                target.environment_id,
-                auth,
-                Some(
-                    golem_api_grpc::proto::golem::worker::ScheduledInvocationCancellation {
-                        schedule_id: Some(receipt.id.into()),
-                        target_environment_id: Some(target.environment_id.into()),
-                        canceller: Some(canceller.clone().into()),
-                    },
-                ),
-                None,
-            )
-            .await
+        self.worker_client.invocation_handle(request).await
     }
 
     pub async fn process_oplog_entries(
@@ -2696,7 +3285,7 @@ impl WorkerService {
         component_revision: ComponentRevision,
         idempotency_key: golem_common::model::InvocationId,
         _account_id: AccountId,
-        config: std::collections::HashMap<String, String>,
+        config: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
@@ -2739,6 +3328,7 @@ impl WorkerService {
         expected_consumer_fingerprint: AgentFingerprint,
         payload: Vec<u8>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<bool> {
         self.managed_agent(
             &OwnedAgentId::new(producer_environment_id, producer_agent_id),
@@ -2748,6 +3338,7 @@ impl WorkerService {
                 AgentVerb::Invoke,
                 AgentResourcePattern::Any,
             )]),
+            surface,
         )
         .await?;
         self.worker_client
@@ -2772,6 +3363,7 @@ impl WorkerService {
         expected_consumer_fingerprint: Option<AgentFingerprint>,
         payload: Vec<u8>,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<Vec<u8>> {
         let read: golem_common::model::durable_stream::DurableStreamReadRequest =
             golem_common::serialization::deserialize(&payload)
@@ -2786,6 +3378,7 @@ impl WorkerService {
                         AgentVerb::View,
                         AgentResourcePattern::Any,
                     )]),
+                    surface,
                 )
                 .await?;
             }
@@ -2848,6 +3441,7 @@ impl WorkerService {
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: &AuthCtx,
         access: AgentAccess,
+        surface: Surface,
     ) -> WorkerResult<(RoutedTarget, Component)> {
         match (target, constructor) {
             (AgentTarget::Key(key), None) => {
@@ -2870,7 +3464,7 @@ impl WorkerService {
                     &component,
                     &ParsedAgentKey::from(key),
                 )?;
-                self.authorize_routed(auth_ctx, &component, &target, &access)
+                self.authorize_routed(auth_ctx, &component, &target, &access, surface)
                     .await?;
                 Ok((target, component))
             }
@@ -2884,7 +3478,7 @@ impl WorkerService {
                     .creating_component(environment_id, component_id)
                     .await?;
                 let target = RoutedTarget::unkeyed(agent_id, &component, &constructor)?;
-                self.authorize_routed(auth_ctx, &component, &target, &access)
+                self.authorize_routed(auth_ctx, &component, &target, &access, surface)
                     .await?;
                 Ok((target, component))
             }
@@ -2895,6 +3489,7 @@ impl WorkerService {
                         expected_fingerprint,
                         auth_ctx,
                         &access,
+                        surface,
                     )
                     .await?;
                 Ok((agent.routed(), agent.component))
@@ -2994,6 +3589,25 @@ impl WorkerService {
         Ok((registered, component))
     }
 
+    /// The fingerprint of the agent's current lifetime, or `None` when the agent does not exist.
+    /// An internal read, such as for the target of a route's access decision, that is not itself
+    /// decided.
+    pub async fn current_agent_fingerprint(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+    ) -> WorkerResult<Option<AgentFingerprint>> {
+        match self
+            .worker_client
+            .get_metadata(agent_id, environment_id, false, AuthCtx::System)
+            .await
+        {
+            Ok(existing) => Ok(Some(existing.metadata.fingerprint)),
+            Err(error) if is_agent_not_found(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The target of an invocation of `operation` from an internal caller that names the agent
     /// by the component that implements its type and by its constructor, such as an HTTP route
     /// or an MCP tool, with the agent that `binding` selects. Returns the target, the deployed
@@ -3008,6 +3622,7 @@ impl WorkerService {
         request_key: &InvocationRequestKey,
         operation: &str,
         auth_ctx: &AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<(RoutedTarget, Component, InvocationFreshnessDisposition)> {
         let (registered, component) = self
             .implementing_component(component_id, agent_type)
@@ -3081,6 +3696,7 @@ impl WorkerService {
             &component,
             &target,
             &AgentAccess::invoke(operation),
+            surface,
         )
         .await?;
         Ok((target, component, freshness_disposition))
@@ -3107,6 +3723,8 @@ impl WorkerService {
         caller: golem_api_grpc::proto::golem::component::Caller,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
+        requires_own_record: bool,
+        surface: Surface,
     ) -> WorkerResult<AgentInvocationOutput> {
         let (target, component) = self
             .resolve_requested_target(
@@ -3118,6 +3736,7 @@ impl WorkerService {
                 expected_fingerprint,
                 &auth_ctx,
                 AgentAccess::invocation(mode, method_name.as_ref(), request_key_text(&request_key)),
+                surface,
             )
             .await?;
         let freshness_disposition = if trusted_internal_caller {
@@ -3150,6 +3769,7 @@ impl WorkerService {
             caller,
             scope_card,
             expected_fingerprint,
+            requires_own_record,
         )
         .await
     }
@@ -3158,6 +3778,7 @@ impl WorkerService {
         &self,
         mut start: InvocationStart,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<AgentInvocationOutput> {
         let environment_id = start_environment_id(&start)?;
         let AgentTarget::Id(agent_id) = start_target(&start)? else {
@@ -3182,6 +3803,7 @@ impl WorkerService {
                     invocation_id,
                     AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
                 ),
+                surface,
             )
             .await?;
         agent.routed().apply(&mut start);
@@ -3204,6 +3826,7 @@ impl WorkerService {
         tail: InvocationRequestStream,
         trusted_internal_caller: bool,
         auth_ctx: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<InvocationResponseStream> {
         let environment_id = start_environment_id(&start)?;
         let observation_only =
@@ -3221,7 +3844,10 @@ impl WorkerService {
             .transpose()
             .map_err(WorkerServiceError::TypeChecker)?
             .unwrap_or_else(|| {
-                InvocationRequestKey::external(auth_ctx.idempotency_scope(), raw_key.as_ref())
+                InvocationRequestKey::external(
+                    self.rest_idempotency_scope(&auth_ctx),
+                    raw_key.as_ref(),
+                )
             });
         let expected_fingerprint = start
             .expected_callee_fingerprint
@@ -3240,35 +3866,21 @@ impl WorkerService {
             let Some(tool) = start.external_tool.as_ref() else {
                 unreachable!("a fresh owner is an external tool's");
             };
-            let component = self
-                .creating_component(environment_id, component_id)
-                .await?;
-            let command_path = self
-                .canonical_tool_command_path(
-                    &component,
-                    &ToolBindingOwner::ComponentBaseline {
-                        component_id: component.id,
-                    },
+            let (target, component, command_path, final_key) = self
+                .standalone_tool_target(
+                    environment_id,
+                    component_id,
                     &tool.tool_name,
                     &tool.command_path,
+                    &request_key,
+                    &access,
+                    &auth_ctx,
+                    surface,
                 )
-                .await?;
-            let (owner, final_key) = self
-                .standalone_tool_owner(&component, &tool.tool_name, &command_path, &request_key)
                 .await?;
             if let Some(final_key) = final_key {
                 start.idempotency_key = Some(final_key.into());
             }
-            let target = RoutedTarget::fresh_tool_owner(owner, component.id);
-            self.authorize_fresh_tool_owner(
-                &auth_ctx,
-                &component,
-                target.agent_id,
-                &tool.tool_name,
-                &command_path,
-                &access,
-            )
-            .await?;
             if let Some(tool) = start.external_tool.as_mut() {
                 tool.command_path = command_path;
             }
@@ -3289,6 +3901,7 @@ impl WorkerService {
                 expected_fingerprint,
                 &auth_ctx,
                 access,
+                surface,
             )
             .await?
         };
@@ -3467,6 +4080,7 @@ impl WorkerService {
             PublicStreamReference,
             Option<&SchemaType>,
         ) -> Result<SchemaValueStream, PublicSchemaValueError>,
+        surface: Surface,
     ) -> Result<StartedPublicAgentSession, PublicAgentSessionStartError> {
         let app_name = ApplicationName::try_from(start.selector.application)
             .map_err(WorkerServiceError::TypeChecker)?;
@@ -3475,8 +4089,10 @@ impl WorkerService {
         let agent_type_name = AgentTypeName(start.selector.agent_type);
         let method_name = start.selector.method;
         let idempotency_key = IdempotencyKey::new(start.idempotency_key);
-        let request_key =
-            InvocationRequestKey::external(auth.idempotency_scope(), Some(&idempotency_key));
+        let request_key = InvocationRequestKey::external(
+            self.rest_idempotency_scope(&auth),
+            Some(&idempotency_key),
+        );
         let resolved = self
             .agent_resolution_cache
             .resolve(&app_name, &env_name, &agent_type_name, None, &auth)
@@ -3546,6 +4162,7 @@ impl WorkerService {
                     &component,
                     &target,
                     &AgentAccess::invoke(&method_name),
+                    surface,
                 )
                 .await?;
                 (target, component, None)
@@ -3568,6 +4185,7 @@ impl WorkerService {
                         expected_fingerprint,
                         &auth,
                         AgentAccess::invoke(&method_name),
+                        surface,
                     )
                     .await?;
                 if target.agent_type.as_ref() != Some(&agent_type_name) {
@@ -3616,6 +4234,7 @@ impl WorkerService {
         };
         let component_revision = invocation_component.revision;
         let mut trusted_start = InvocationStart {
+            requires_own_record: false,
             target: None,
             constructor: None,
             component_id: None,
@@ -3681,11 +4300,12 @@ impl WorkerService {
         mut resume: ResumeAttach,
         tail: InvocationRequestStream,
         auth: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<InvocationResponseStream> {
         let caller: golem_api_grpc::proto::golem::component::Caller =
             self.rest_caller(&auth).into();
         resume.caller = Some(caller);
-        self.resume_agent_session(resume, tail, auth).await
+        self.resume_agent_session(resume, tail, auth, surface).await
     }
 
     pub(crate) async fn selected_public_method_schema(
@@ -3739,6 +4359,7 @@ impl WorkerService {
         resume: PublicAgentSessionResume,
         tail: InvocationRequestStream,
         auth: AuthCtx,
+        surface: Surface,
     ) -> Result<StartedPublicAgentSession, PublicAgentSessionStartError> {
         let app_name = ApplicationName::try_from(resume.session.application.clone())
             .map_err(WorkerServiceError::TypeChecker)?;
@@ -3749,7 +4370,9 @@ impl WorkerService {
             method: method_name,
         } = &resume.identity.target
         else {
-            return self.resume_public_tool_session_v1(resume, tail, auth).await;
+            return self
+                .resume_public_tool_session_v1(resume, tail, auth, surface)
+                .await;
         };
         let agent_type_name = AgentTypeName(agent_type.clone());
         let resolved = self
@@ -3801,6 +4424,7 @@ impl WorkerService {
                     AgentResourcePattern::Method(AgentMethodName(method_name.clone())),
                 )],
             ),
+            surface,
         )
         .await?;
         let output_schema = None;
@@ -3858,10 +4482,11 @@ impl WorkerService {
         tail: InvocationRequestStream,
         auth: AuthCtx,
         validate_identity: impl FnOnce(&SessionAgentIdentity) -> Result<(), PublicSchemaValueError>,
+        surface: Surface,
     ) -> Result<StartedPublicAgentSession, PublicAgentSessionStartError> {
         let caller = self.rest_caller(&auth);
         let request_key = InvocationRequestKey::external(
-            auth.idempotency_scope(),
+            self.rest_idempotency_scope(&auth),
             Some(&IdempotencyKey::new(start.idempotency_key.clone())),
         );
         self.invoke_internal_tool_session_v1(
@@ -3871,6 +4496,7 @@ impl WorkerService {
             caller,
             request_key,
             validate_identity,
+            surface,
         )
         .await
     }
@@ -3883,6 +4509,7 @@ impl WorkerService {
         caller: Caller,
         request_key: InvocationRequestKey,
         validate_identity: impl FnOnce(&SessionAgentIdentity) -> Result<(), PublicSchemaValueError>,
+        surface: Surface,
     ) -> Result<StartedPublicAgentSession, PublicAgentSessionStartError> {
         let app_name = ApplicationName::try_from(start.application)
             .map_err(WorkerServiceError::TypeChecker)?;
@@ -3913,6 +4540,7 @@ impl WorkerService {
                 &start.command_path,
                 AgentVerb::Invoke,
                 &auth,
+                surface,
             )
             .await?;
         if component.application_name != app_name || component.environment_name != env_name {
@@ -3951,6 +4579,7 @@ impl WorkerService {
         validate_identity(&identity)?;
         let caller: golem_api_grpc::proto::golem::component::Caller = caller.into();
         let mut trusted_start = InvocationStart {
+            requires_own_record: false,
             target: None,
             constructor: None,
             component_id: None,
@@ -3987,6 +4616,7 @@ impl WorkerService {
                 expected_deployment_revision: start
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),
+                env_overlay: start.env_overlay.into_iter().collect(),
             }),
         };
         routed.apply(&mut trusted_start);
@@ -4018,6 +4648,7 @@ impl WorkerService {
         resume: PublicAgentSessionResume,
         tail: InvocationRequestStream,
         auth: AuthCtx,
+        surface: Surface,
     ) -> Result<StartedPublicAgentSession, PublicAgentSessionStartError> {
         let app_name = ApplicationName::try_from(resume.session.application.clone())
             .map_err(WorkerServiceError::TypeChecker)?;
@@ -4066,6 +4697,7 @@ impl WorkerService {
                     AgentVerb::Invoke,
                     AgentResourcePattern::Any,
                 )]),
+                surface,
             )
             .await?;
         let caller: golem_api_grpc::proto::golem::component::Caller =
@@ -4116,6 +4748,7 @@ impl WorkerService {
         mut resume: ResumeAttach,
         tail: InvocationRequestStream,
         auth: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<InvocationResponseStream> {
         let agent_id: AgentId = resume
             .agent_id
@@ -4139,6 +4772,7 @@ impl WorkerService {
                 AgentVerb::Invoke,
                 AgentResourcePattern::Any,
             )]),
+            surface,
         )
         .await?;
         resume.auth_ctx = Some(auth.into());
@@ -4175,6 +4809,7 @@ impl WorkerService {
         caller: golem_api_grpc::proto::golem::component::Caller,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
+        requires_own_record: bool,
     ) -> WorkerResult<AgentInvocationOutput> {
         let observation_only =
             mode == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32;
@@ -4214,6 +4849,7 @@ impl WorkerService {
                 caller,
                 scope_card,
                 expected_fingerprint,
+                requires_own_record,
             )
             .await?;
         output.agent_id.get_or_insert(target.agent_id);
@@ -4243,7 +4879,9 @@ impl WorkerService {
     }
 
     /// Creates an unkeyed agent for an authenticated mount using the shared REST create policy.
-    /// HTTP route authentication does not provide an idempotency scope.
+    /// `caller` is the caller of the route's verified session, and it is the scope of the
+    /// idempotency key: the retry of a signed-in caller reaches the agent that its first attempt
+    /// made. An anonymous caller has no scope, so its key is ignored.
     pub(crate) async fn create_mounted_agent(
         &self,
         component_id: ComponentId,
@@ -4252,6 +4890,7 @@ impl WorkerService {
         request: CreateAgentRequest,
         idempotency_key: Option<IdempotencyKey>,
         caller: Caller,
+        surface: Surface,
     ) -> WorkerResult<AgentReference> {
         if request.keyed {
             return Err(WorkerServiceError::TypeChecker(
@@ -4266,13 +4905,16 @@ impl WorkerService {
                 "The component does not belong to the route's environment".into(),
             ));
         }
+        let scope = IdempotencyScope::of(&caller);
         self.create_resolved_agent(
             &registered,
             &component,
             request,
             idempotency_key,
+            scope,
             AuthCtx::System,
             caller,
+            surface,
         )
         .await
     }
@@ -4289,18 +4931,22 @@ impl WorkerService {
         request: CreateAgentRequest,
         idempotency_key: Option<IdempotencyKey>,
         auth: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<AgentReference> {
         let (registered, component) = self
-            .deployed_agent_type(environment_id, agent_type_name, &auth)
+            .deployed_agent_type(environment_id, agent_type_name, &auth, surface)
             .await?;
         let caller = self.rest_caller(&auth);
+        let scope = self.rest_idempotency_scope(&auth);
         self.create_resolved_agent(
             &registered,
             &component,
             request,
             idempotency_key,
+            scope,
             auth,
             caller,
+            surface,
         )
         .await
     }
@@ -4311,8 +4957,10 @@ impl WorkerService {
         component: &Component,
         request: CreateAgentRequest,
         idempotency_key: Option<IdempotencyKey>,
+        scope: Option<IdempotencyScope>,
         auth: AuthCtx,
         caller: Caller,
+        surface: Surface,
     ) -> WorkerResult<AgentReference> {
         let environment_id = component.environment_id;
         if registered.agent_type.mode == AgentMode::Ephemeral {
@@ -4322,18 +4970,14 @@ impl WorkerService {
             )));
         }
         let constructor = Self::rest_constructor(registered, request.parameters)?;
-        let request_key =
-            InvocationRequestKey::external(auth.idempotency_scope(), idempotency_key.as_ref());
+        let request_key = InvocationRequestKey::external(scope, idempotency_key.as_ref());
         let target = if request.keyed {
             RoutedTarget::keyed(environment_id, registered.type_id, component, &constructor)?
         } else {
             let agent_id = match &request_key {
-                InvocationRequestKey::External { scope, key } => AgentId::idempotent_create(
-                    environment_id,
-                    registered.type_id,
-                    &scope.to_string(),
-                    key,
-                ),
+                InvocationRequestKey::External { scope, key } => {
+                    AgentId::idempotent_create(environment_id, registered.type_id, scope, key)
+                }
                 _ => AgentId::random(registered.type_id),
             };
             RoutedTarget::unkeyed(agent_id, component, &constructor)?
@@ -4351,6 +4995,7 @@ impl WorkerService {
                 caller.into(),
                 Some(request_key.owner_key("create")),
                 AgentAccess::create_agent(AgentResourcePattern::Any),
+                surface,
             )
             .await?;
 
@@ -4367,9 +5012,10 @@ impl WorkerService {
         agent_type_name: &AgentTypeName,
         request: AgentKeyRequest,
         auth: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<AgentReference> {
         let (registered, component) = self
-            .deployed_agent_type(environment_id, agent_type_name, &auth)
+            .deployed_agent_type(environment_id, agent_type_name, &auth, surface)
             .await?;
         if registered.agent_type.mode == AgentMode::Ephemeral {
             return Err(WorkerServiceError::TypeChecker(
@@ -4393,6 +5039,7 @@ impl WorkerService {
                 caller,
                 None,
                 AgentAccess::upsert_agent(),
+                surface,
             )
             .await?;
 
@@ -4410,9 +5057,15 @@ impl WorkerService {
         agent_type_name: &AgentTypeName,
         request: AgentKeyRequest,
         auth: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<AgentReference> {
         let mut retained = self
-            .retained_agent_types(environment_id, agent_type_name, &auth)
+            .retained_agent_types(
+                environment_id,
+                agent_type_name,
+                &auth,
+                TypeQuestion::Lookup(surface),
+            )
             .await?;
         let (registered, component) = match self
             .agent_types
@@ -4451,6 +5104,7 @@ impl WorkerService {
                     AgentVerb::View,
                     AgentResourcePattern::Empty,
                 ),
+                surface,
             )
             .await?;
         if agent.metadata.canonical_key.as_deref() != Some(key.to_string().as_str()) {
@@ -4482,6 +5136,7 @@ impl WorkerService {
         command_path: &[String],
         verb: AgentVerb,
         auth: &AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<(
         RoutedTarget,
         Component,
@@ -4499,6 +5154,7 @@ impl WorkerService {
                     auth,
                     verb,
                     AgentResourcePattern::Any,
+                    surface,
                 )
                 .await?;
                 let agent = self
@@ -4513,6 +5169,7 @@ impl WorkerService {
                             tool_name,
                             command_path,
                         ),
+                        surface,
                     )
                     .await?;
                 if agent.metadata.owner_kind != OwnerKind::ComponentAgent {
@@ -4531,7 +5188,13 @@ impl WorkerService {
                     },
                 };
                 let command_path = self
-                    .canonical_tool_command_path(&agent.component, &owner, tool_name, command_path)
+                    .canonical_tool_command_path(
+                        &agent.component,
+                        &owner,
+                        tool_name,
+                        command_path,
+                        auth,
+                    )
                     .await?;
                 let fingerprint = agent.metadata.fingerprint;
                 Ok((
@@ -4545,34 +5208,22 @@ impl WorkerService {
                 ))
             }
             (None, Some(component_id)) => {
-                let component = self
-                    .creating_component(environment_id, Some(component_id))
-                    .await?;
-                let command_path = self
-                    .canonical_tool_command_path(
-                        &component,
-                        &ToolBindingOwner::ComponentBaseline { component_id },
+                let (target, component, command_path, final_key) = self
+                    .standalone_tool_target(
+                        environment_id,
+                        Some(component_id),
                         tool_name,
                         command_path,
+                        request_key,
+                        &AgentAccess::new(
+                            CatalogOperation::InvokeTool,
+                            Resource::None,
+                            [AgentPermission::Agent(verb, AgentResourcePattern::Any)],
+                        ),
+                        auth,
+                        surface,
                     )
                     .await?;
-                let (owner, final_key) = self
-                    .standalone_tool_owner(&component, tool_name, &command_path, request_key)
-                    .await?;
-                let target = RoutedTarget::fresh_tool_owner(owner, component_id);
-                self.authorize_fresh_tool_owner(
-                    auth,
-                    &component,
-                    target.agent_id,
-                    tool_name,
-                    &command_path,
-                    &AgentAccess::new(
-                        CatalogOperation::InvokeTool,
-                        Resource::None,
-                        [AgentPermission::Agent(verb, AgentResourcePattern::Any)],
-                    ),
-                )
-                .await?;
                 Ok((target, component, None, true, command_path, final_key, name))
             }
             _ => Err(WorkerServiceError::TypeChecker(
@@ -4587,12 +5238,14 @@ impl WorkerService {
         request: NativeToolInvocationRequest,
         idempotency_key: Option<IdempotencyKey>,
         auth: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<NativeToolInvocationResponse> {
         if request.input.is_none() {
             return Err(WorkerServiceError::TypeChecker(
                 "external tool input is required".to_string(),
             ));
         }
+        validate_env_overlay(&request.env_overlay).map_err(WorkerServiceError::TypeChecker)?;
         if request.schedule_at.is_some()
             && !matches!(request.mode, NativeToolInvocationMode::Schedule)
         {
@@ -4600,8 +5253,10 @@ impl WorkerService {
                 "schedule_at requires schedule mode".to_string(),
             ));
         }
-        let request_key =
-            InvocationRequestKey::external(auth.idempotency_scope(), idempotency_key.as_ref());
+        let request_key = InvocationRequestKey::external(
+            self.rest_idempotency_scope(&auth),
+            idempotency_key.as_ref(),
+        );
         let proto_mode = match request.mode {
             NativeToolInvocationMode::Await => {
                 golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32
@@ -4628,6 +5283,7 @@ impl WorkerService {
                 &request.command_path,
                 agent_verb_for_invocation_mode(proto_mode),
                 &auth,
+                surface,
             )
             .await?;
 
@@ -4643,6 +5299,7 @@ impl WorkerService {
         let caller: golem_api_grpc::proto::golem::component::Caller =
             self.rest_caller(&auth).into();
         let mut start = InvocationStart {
+            requires_own_record: false,
             target: None,
             constructor: None,
             component_id: None,
@@ -4681,6 +5338,7 @@ impl WorkerService {
                 stderr: false,
                 fresh_owner,
                 expected_deployment_revision: None,
+                env_overlay: request.env_overlay.into_iter().collect(),
             }),
         };
         target.apply(&mut start);
@@ -4748,7 +5406,12 @@ impl WorkerService {
         environment_id: EnvironmentId,
         request: NativeToolDescribeRequest,
         auth: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<NativeToolDefinition> {
+        // A tool name that is not valid names no tool, so the request is refused before any
+        // check, and reveals nothing.
+        let tool_name = ToolName::try_from(request.tool_name.as_str())
+            .map_err(WorkerServiceError::TypeChecker)?;
         let (component, owner) = match (request.agent_id, request.component_id) {
             (Some(agent_id), None) => {
                 self.require_agent_address(
@@ -4756,6 +5419,7 @@ impl WorkerService {
                     &auth,
                     AgentVerb::View,
                     AgentResourcePattern::Any,
+                    surface,
                 )
                 .await?;
                 let agent = self
@@ -4763,11 +5427,8 @@ impl WorkerService {
                         &OwnedAgentId::new(environment_id, &agent_id),
                         None,
                         &auth,
-                        &AgentAccess::agent(
-                            CatalogOperation::ViewAgent,
-                            AgentVerb::View,
-                            AgentResourcePattern::Any,
-                        ),
+                        &AgentAccess::hosted_tool(tool_name.clone()),
+                        surface,
                     )
                     .await?;
                 let agent_type_name =
@@ -4791,12 +5452,8 @@ impl WorkerService {
                 let component = self
                     .creating_component(environment_id, Some(component_id))
                     .await?;
-                authorize_component_agents(
-                    &auth,
-                    &component,
-                    AgentVerb::View,
-                    AgentResourcePattern::Any,
-                )?;
+                self.authorize_component_tool(&auth, &component, &tool_name, surface)
+                    .await?;
                 (
                     component,
                     ToolBindingOwner::ComponentBaseline { component_id },
@@ -4809,13 +5466,44 @@ impl WorkerService {
             }
         };
         let (definition, deployment_revision) = self
-            .effective_tool_definition(&component, &owner, &request.tool_name)
+            .effective_tool_definition(&component, &owner, tool_name.as_str(), &auth)
             .await?;
         Ok(NativeToolDefinition {
             definition,
             component_revision: component.revision,
             deployment_revision,
         })
+    }
+
+    /// Decides the description of a tool of `component`'s environment by name: `tool : view` on
+    /// the tool, which today's `view : *` on every agent of the component answers.
+    async fn authorize_component_tool(
+        &self,
+        auth: &AuthCtx,
+        component: &Component,
+        tool_name: &ToolName,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let check = component_agents_check(component, AgentVerb::View, AgentResourcePattern::Any);
+        let operation = Operation::single(
+            CatalogOperation::ViewTool,
+            Resource::None,
+            DecisionTarget::Tool(ToolTarget {
+                environment_id: component.environment_id,
+                tool_name: tool_name.clone(),
+            }),
+        )
+        .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+        self.decide_with(
+            &self.audit,
+            auth,
+            self.entry_request(auth, operation),
+            vec![vec![check].into()],
+            surface,
+        )
+        .await
+        .map_err(AuthServiceError::Unauthorized)?;
+        Ok(())
     }
 
     /// The definition of the tool named `tool_name` as `owner` of `component` sees it, with the
@@ -4825,6 +5513,7 @@ impl WorkerService {
         component: &Component,
         owner: &ToolBindingOwner,
         tool_name: &str,
+        auth: &AuthCtx,
     ) -> WorkerResult<(golem_common::schema::tool::Tool, DeploymentRevision)> {
         let state = self
             .component_service
@@ -4836,9 +5525,51 @@ impl WorkerService {
                 )
             })?;
         let tool_name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
-        let registered = state.registered_tools.get(&tool_name).ok_or_else(|| {
-            WorkerServiceError::TypeChecker(format!("tool '{tool_name}' is not registered"))
-        })?;
+        let Some(registered) = state.registered_tools.get(&tool_name) else {
+            if !state.mcp_imports.is_empty() {
+                self.agent_types
+                    .authorize_environment(component.environment_id, auth)
+                    .await?;
+            }
+            for index in 0..state.mcp_imports.len() {
+                let source = golem_common::model::mcp_import::McpImportSource {
+                    environment_id: component.environment_id,
+                    deployment_revision: state.deployment_revision,
+                    import_index: index.try_into().map_err(|_| {
+                        WorkerServiceError::TypeChecker("too many MCP imports".into())
+                    })?,
+                    upstream_tool_name: String::new(),
+                };
+                let observation = self
+                    .component_service
+                    .resolve_mcp_import(&source, auth)
+                    .await?;
+                if let Some(tool) = observation
+                    .tools
+                    .into_iter()
+                    .find(|tool| tool.definition.name() == Some(tool_name.as_str()))
+                {
+                    let activation =
+                        golem_service_base::model::mcp_import::tool_activation_from_mcp(
+                            source,
+                            observation.protocol_version,
+                            tool,
+                            &state,
+                            component,
+                            owner,
+                        )
+                        .map_err(WorkerServiceError::TypeChecker)?;
+                    let definition = activation
+                        .middleware_chain
+                        .map(|chain| chain.effective_definition)
+                        .unwrap_or(activation.registered_tool.definition);
+                    return Ok((definition, state.deployment_revision));
+                }
+            }
+            return Err(WorkerServiceError::TypeChecker(format!(
+                "tool '{tool_name}' is not registered"
+            )));
+        };
         if !state
             .tool_bindings
             .get(owner)
@@ -4863,6 +5594,7 @@ impl WorkerService {
         auth: &AuthCtx,
         verb: AgentVerb,
         resource: AgentResourcePattern,
+        surface: Surface,
     ) -> WorkerResult<()> {
         if self
             .agent_types
@@ -4874,7 +5606,7 @@ impl WorkerService {
         let access = AgentAccess::unclassified([AgentPermission::Agent(verb, resource)]);
         match self
             .worker_client
-            .get_metadata(&id.agent_id, id.environment_id, auth.clone())
+            .get_metadata(&id.agent_id, id.environment_id, false, auth.clone())
             .await
         {
             Ok(existing) => {
@@ -4887,14 +5619,16 @@ impl WorkerService {
                     component,
                     metadata: existing.metadata,
                     state_oplog_index: existing.state_oplog_index,
+                    requester: access.requester(auth, &self.golem_issuer.to_string()),
                 };
-                self.authorize_managed(&agent, auth, &access).await?;
+                self.authorize_managed(&agent, auth, &access, surface)
+                    .await?;
             }
             Err(error) if is_agent_not_found(&error) => {
-                self.authorize_missing(id, auth, &access).await?;
+                self.authorize_missing(id, auth, &access, surface).await?;
                 // No Create entry exists against which to authorize the non-agent address.
                 if !auth.is_system() {
-                    return Err(WorkerServiceError::AgentAccessDenied(id.agent_id));
+                    return Err(access.denied(id.agent_id));
                 }
             }
             Err(error) => return Err(error),
@@ -4905,6 +5639,246 @@ impl WorkerService {
         .into())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn standalone_tool_target(
+        &self,
+        environment_id: EnvironmentId,
+        component_id: Option<ComponentId>,
+        tool_name: &str,
+        command_path: &[String],
+        request_key: &InvocationRequestKey,
+        access: &AgentAccess,
+        auth: &AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<(RoutedTarget, Component, Vec<String>, Option<IdempotencyKey>)> {
+        let component_id = component_id.ok_or_else(|| {
+            WorkerServiceError::TypeChecker("component_id is required for a standalone tool".into())
+        })?;
+        let name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
+        // The root has no aliases. Named retries use the current presentation, not the
+        // retained activation: an old canonical spelling may now name another command.
+        let retained_path = if command_path.is_empty() {
+            Some(Vec::new())
+        } else {
+            let component = self
+                .creating_component(environment_id, Some(component_id))
+                .await?;
+            let state = self
+                .component_service
+                .get_tool_deployment_state(environment_id, component_id, component.revision)
+                .await?;
+            if let Some(state) = state {
+                let owner = ToolBindingOwner::ComponentBaseline { component_id };
+                let registrations = state
+                    .registered_tool_middlewares
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let definition = if let Some(registered) = state.registered_tools.get(&name) {
+                    if !state
+                        .tool_bindings
+                        .get(&owner)
+                        .is_some_and(|bindings| bindings.contains_key(&name))
+                    {
+                        return Err(WorkerServiceError::TypeChecker(format!(
+                            "tool '{name}' is not bound to the target owner"
+                        )));
+                    }
+                    Some(
+                        state
+                            .tool_middleware_chains
+                            .get(&owner)
+                            .and_then(|chains| chains.get(&name))
+                            .map(|chain| &chain.effective_definition)
+                            .unwrap_or(&registered.registration.definition),
+                    )
+                } else if !state.mcp_imports.is_empty() {
+                    let configuration = &state.tool_middleware_configuration;
+                    golem_common::model::tool_middleware::compile::tool_middleware_command_presentation(
+                        &registrations,
+                        &configuration.universal,
+                        configuration.environment_bindings.get(&name),
+                        None,
+                    )
+                    .map_err(WorkerServiceError::TypeChecker)?
+                } else {
+                    None
+                };
+                definition.and_then(|definition| definition.canonical_command_path(command_path))
+            } else {
+                None
+            }
+        };
+        if let Some(command_path) = retained_path
+            && let Some(type_id) = self.agent_types.tool_type_id(environment_id, &name).await?
+        {
+            let (owner, final_key) = Self::standalone_tool_identity(
+                environment_id,
+                type_id,
+                &name,
+                &command_path,
+                request_key,
+            );
+            // Authorize the candidate owner against its pinned binding component before the
+            // metadata probe, so a denied caller never reaches the executor and a probe failure
+            // cannot hide the denial.
+            let component = self
+                .creating_component(environment_id, Some(component_id))
+                .await?;
+            self.authorize_fresh_tool_owner(
+                auth,
+                &component,
+                owner,
+                tool_name,
+                &command_path,
+                access,
+                surface,
+            )
+            .await?;
+            match self
+                .worker_client
+                .get_metadata(&owner, environment_id, false, auth.clone())
+                .await
+            {
+                Ok(existing) => {
+                    let pinned_revision = component.revision;
+                    let component = self
+                        .component_service
+                        .get_revision(existing.component_id, existing.metadata.component_revision)
+                        .await?;
+                    let agent = ManagedAgent {
+                        agent_id: OwnedAgentId::new(environment_id, &owner),
+                        component,
+                        metadata: existing.metadata,
+                        state_oplog_index: existing.state_oplog_index,
+                        requester: access.requester(auth, &self.golem_issuer.to_string()),
+                    };
+                    if agent.metadata.owner_kind != OwnerKind::StandaloneTool
+                        || agent.component.id != component_id
+                    {
+                        return Err(WorkerExecutorError::CreateIdempotencyKeyConflict {
+                            agent_id: owner,
+                        }
+                        .into());
+                    }
+                    // The retained owner keeps the revision it started with; authorize that
+                    // revision too when it differs from the current binding component.
+                    if agent.component.revision != pinned_revision {
+                        self.authorize_fresh_tool_owner(
+                            auth,
+                            &agent.component,
+                            owner,
+                            tool_name,
+                            &command_path,
+                            access,
+                            surface,
+                        )
+                        .await?;
+                    }
+                    return Ok((
+                        RoutedTarget::fresh_tool_owner(owner, component_id),
+                        agent.component,
+                        command_path,
+                        final_key,
+                    ));
+                }
+                Err(error) if is_agent_not_found(&error) => {
+                    // The candidate's canonical path already determines its identity. It was
+                    // authorized before discovery; validate that the current tool exposes it.
+                    let command_path = self
+                        .canonical_tool_command_path(
+                            &component,
+                            &ToolBindingOwner::ComponentBaseline { component_id },
+                            tool_name,
+                            &command_path,
+                            auth,
+                        )
+                        .await?;
+                    return Ok((
+                        RoutedTarget::fresh_tool_owner(owner, component_id),
+                        component,
+                        command_path,
+                        final_key,
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let component = self
+            .creating_component(environment_id, Some(component_id))
+            .await?;
+        let command_path = self
+            .canonical_tool_command_path(
+                &component,
+                &ToolBindingOwner::ComponentBaseline { component_id },
+                tool_name,
+                command_path,
+                auth,
+            )
+            .await?;
+        let retained = self.agent_types.tool_type_id(environment_id, &name).await?;
+        let allocation = match retained {
+            Some(type_id) => {
+                golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation::Allowed(
+                    type_id,
+                )
+            }
+            None if access.is_lookup() => {
+                return Err(WorkerServiceError::TypeChecker(format!(
+                    "tool '{name}' is not registered"
+                )));
+            }
+            None => {
+                self.agent_types
+                    .allocate_imported_tool_type_id(
+                        &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation {
+                            environment_id,
+                            component_id,
+                            component_revision: component.revision,
+                            tool_name: name.clone(),
+                            command_path: command_path.clone(),
+                            unique: StandaloneToolInvocation::for_request(
+                                environment_id,
+                                &name,
+                                &command_path,
+                                request_key,
+                            ),
+                            method_name: access.tool_invocation_method_name()?.map(str::to_string),
+                        },
+                        auth,
+                    )
+                    .await?
+            }
+        };
+        use golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation;
+        let (ToolTypeIdAllocation::Allowed(type_id) | ToolTypeIdAllocation::Denied(type_id)) =
+            allocation;
+        let (owner, final_key) = Self::standalone_tool_identity(
+            environment_id,
+            type_id,
+            &name,
+            &command_path,
+            request_key,
+        );
+        let target = RoutedTarget::fresh_tool_owner(owner, component_id);
+        self.authorize_fresh_tool_owner(
+            auth,
+            &component,
+            owner,
+            tool_name,
+            &command_path,
+            access,
+            surface,
+        )
+        .await?;
+        if matches!(allocation, ToolTypeIdAllocation::Denied(_)) {
+            return Err(WorkerServiceError::Internal(
+                "tool allocation and ordinary admission decisions disagree".into(),
+            ));
+        }
+        Ok((target, component, command_path, final_key))
+    }
+
     pub(crate) async fn standalone_tool_owner(
         &self,
         component: &Component,
@@ -4913,57 +5887,35 @@ impl WorkerService {
         request_key: &InvocationRequestKey,
     ) -> WorkerResult<(AgentId, Option<IdempotencyKey>)> {
         let name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
-        let state = self
-            .component_service
-            .get_tool_deployment_state(component.environment_id, component.id, component.revision)
+        let type_id = self
+            .agent_types
+            .tool_type_id(component.environment_id, &name)
             .await?
             .ok_or_else(|| {
-                WorkerServiceError::TypeChecker(
-                    "no tool deployment is active for the target".into(),
-                )
+                WorkerServiceError::TypeChecker(format!("tool '{name}' is not registered"))
             })?;
-        let tool = state.registered_tools.get(&name).ok_or_else(|| {
-            WorkerServiceError::TypeChecker(format!("tool '{name}' is not registered"))
-        })?;
-        if matches!(tool.registration.source, ToolSource::Component { .. }) {
-            let unique = match request_key {
-                InvocationRequestKey::External { scope, key } => {
-                    StandaloneToolInvocation::unique_part(
-                        component.environment_id,
-                        &name,
-                        Some(*scope),
-                        &command_path.join(" "),
-                        Some(key),
-                    )
-                }
-                InvocationRequestKey::Unkeyed(uuid) => InvocationId(*uuid),
-                InvocationRequestKey::Internal(_) | InvocationRequestKey::RouteSession { .. } => {
-                    let operation = golem_common::model::InvocationOperation::tool_operation(
-                        &name,
-                        command_path,
-                    );
-                    InvocationId(uuid::Uuid::new_v5(
-                        &component.environment_id.0,
-                        request_key.owner_key(&operation).value.as_bytes(),
-                    ))
-                }
-            };
-            Ok((
-                AgentId::standalone_tool_invocation(component.environment_id, tool.type_id, unique),
-                Some(IdempotencyKey::new(unique.to_string())),
-            ))
-        } else {
-            let operation =
-                golem_common::model::InvocationOperation::tool_operation(&name, command_path);
-            Ok((
-                AgentId::external_tool_owner(
-                    component.environment_id,
-                    component.id,
-                    &request_key.owner_key(&operation),
-                ),
-                None,
-            ))
-        }
+        Ok(Self::standalone_tool_identity(
+            component.environment_id,
+            type_id,
+            &name,
+            command_path,
+            request_key,
+        ))
+    }
+
+    fn standalone_tool_identity(
+        environment_id: EnvironmentId,
+        type_id: golem_common::model::type_id::TypeId,
+        name: &ToolName,
+        command_path: &[String],
+        request_key: &InvocationRequestKey,
+    ) -> (AgentId, Option<IdempotencyKey>) {
+        let unique =
+            StandaloneToolInvocation::for_request(environment_id, name, command_path, request_key);
+        (
+            AgentId::standalone_tool_invocation(environment_id, type_id, unique),
+            Some(IdempotencyKey::new(unique.to_string())),
+        )
     }
 
     /// The canonical form of `command_path` in the tool named `tool_name` as `owner` of
@@ -4975,9 +5927,10 @@ impl WorkerService {
         owner: &ToolBindingOwner,
         tool_name: &str,
         command_path: &[String],
+        auth: &AuthCtx,
     ) -> WorkerResult<Vec<String>> {
         let (definition, _) = self
-            .effective_tool_definition(component, owner, tool_name)
+            .effective_tool_definition(component, owner, tool_name, auth)
             .await?;
         definition
             .canonical_command_path(command_path)
@@ -4998,6 +5951,7 @@ impl WorkerService {
         request: AgentInvocationRequest,
         idempotency_key: Option<IdempotencyKey>,
         auth: AuthCtx,
+        surface: Surface,
     ) -> WorkerResult<AgentInvocationResult> {
         let method_name = request.method.clone();
         let proto_mode = match request.mode {
@@ -5008,15 +5962,17 @@ impl WorkerService {
                 golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule as i32
             }
         };
-        let request_key =
-            InvocationRequestKey::external(auth.idempotency_scope(), idempotency_key.as_ref());
+        let request_key = InvocationRequestKey::external(
+            self.rest_idempotency_scope(&auth),
+            idempotency_key.as_ref(),
+        );
         let access = AgentAccess::invoke(&method_name);
         let expected_fingerprint = request.expected_fingerprint;
         let (target, component, freshness_disposition) =
             match (request.agent_id, request.parameters) {
                 (Some(agent_id), None) => {
-                    let retained = self
-                        .retained_agent_types(environment_id, agent_type_name, &auth)
+                    let (retained, refused) = self
+                        .split_retained_agent_types(environment_id, agent_type_name, &auth)
                         .await
                         .map_err(|error| match error {
                             WorkerServiceError::RegistryServiceError(
@@ -5024,10 +5980,25 @@ impl WorkerService {
                             ) => WorkerServiceError::AgentNotFound(agent_id),
                             other => other,
                         })?;
-                    if !retained
-                        .iter()
-                        .any(|(registered, _)| agent_id.type_id() == Some(registered.type_id))
-                    {
+                    let of_the_agent = |(registered, _): &&(RegisteredAgentType, Component)| {
+                        agent_id.type_id() == Some(registered.type_id)
+                    };
+                    if !retained.iter().any(|entry| of_the_agent(&entry)) {
+                        // The refusal that answers the request gets its record: the refusal of the
+                        // agent's own registration, else the first one when none is allowed. A
+                        // refusal of another registration is not the answer, so it writes nothing.
+                        let answer = refused
+                            .iter()
+                            .find(of_the_agent)
+                            .or(if retained.is_empty() {
+                                refused.first()
+                            } else {
+                                None
+                            });
+                        if let Some((_, component)) = answer {
+                            self.record_type_refusal(&auth, component, agent_type_name, surface)
+                                .await;
+                        }
                         return Err(WorkerServiceError::AgentNotFound(agent_id));
                     }
                     let agent = self
@@ -5036,6 +6007,7 @@ impl WorkerService {
                             expected_fingerprint,
                             &auth,
                             &access,
+                            surface,
                         )
                         .await?;
                     if agent.metadata.agent_type_name.as_ref() != Some(agent_type_name) {
@@ -5049,7 +6021,7 @@ impl WorkerService {
                 }
                 (None, Some(parameters)) => {
                     let (registered, component) = self
-                        .deployed_agent_type(environment_id, agent_type_name, &auth)
+                        .deployed_agent_type(environment_id, agent_type_name, &auth, surface)
                         .await?;
                     let constructor = Self::rest_constructor(&registered, parameters)?;
                     let (target, freshness_disposition) = Self::invocation_target(
@@ -5060,7 +6032,7 @@ impl WorkerService {
                         &request_key,
                         &method_name,
                     )?;
-                    self.authorize_routed(&auth, &component, &target, &access)
+                    self.authorize_routed(&auth, &component, &target, &access, surface)
                         .await?;
                     let freshness_disposition = if expected_fingerprint.is_some() {
                         InvocationFreshnessDisposition::MayExist
@@ -5118,6 +6090,7 @@ impl WorkerService {
                 caller,
                 None,
                 expected_fingerprint,
+                false,
             )
             .await?;
 
@@ -5248,26 +6221,41 @@ fn native_tool_result(
     })
 }
 
+/// The window of an oplog page read that a grant must cover: `count` indexes from `start`, cut at
+/// `to` for a range read. The window has no end when its end is after the last index that a
+/// `u64` holds.
+fn oplog_page_window(start: u64, count: u64, to: Option<u64>) -> OplogResourcePattern {
+    OplogResourcePattern::range(
+        Some(start),
+        start
+            .checked_add(count.saturating_sub(1))
+            .map(|end| to.map_or(end, |to| end.min(to))),
+    )
+}
+
 mod invocations;
 
 pub use invocations::InvocationListQuery;
+pub(crate) use invocations::recorded_failure;
 
 #[cfg(test)]
 mod tests {
     use golem_common::model::caller::ClaimVisibility;
+    use golem_service_base::model::auth::surface::Surface;
 
     fn test_golem_issuer() -> GolemIssuer {
         "https://golem.test".parse().unwrap()
     }
 
     use super::{
-        AgentBinding, PublicAgentSessionStart, PublicAgentSessionStartError, WorkerService,
-        agent_verb_for_invocation_mode, decode_public_agent_config, decode_public_schema_value,
+        AgentBinding, PublicAgentSessionStart, PublicAgentSessionStartError, RequestOrigin,
+        WorkerService, agent_verb_for_invocation_mode, decode_public_agent_config,
+        decode_public_schema_value,
     };
     use crate::api::agents::{
         AgentInvocationMode, AgentInvocationRequest, AgentKeyRequest, CreateAgentRequest,
-        NativeToolDescribeRequest, NativeToolInvocationMode, NativeToolInvocationRequest,
-        NativeToolResult,
+        NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationMode,
+        NativeToolInvocationRequest, NativeToolResult,
     };
     use crate::service::agent_resolution_cache::AgentResolutionCache;
     use crate::service::agent_types::AgentTypeResolver;
@@ -5276,7 +6264,8 @@ mod tests {
     use crate::service::limit::{LimitService, LimitServiceError};
     use crate::service::worker::FoundAgents;
     use crate::service::worker::{
-        ExistingAgent, RoutedTarget, WorkerClient, WorkerResult, WorkerServiceError, WorkerStream,
+        ExistingAgent, InvocationCallerRead, RoutedTarget, WorkerClient, WorkerResult,
+        WorkerServiceError, WorkerStream,
     };
     use async_trait::async_trait;
     use futures::{StreamExt, stream};
@@ -5287,7 +6276,6 @@ mod tests {
     use golem_common::base_model::component_metadata::KnownExports;
     use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::base_model::plugin_registration::PluginRegistrationId;
-    use golem_common::model::AgentInvocationOutput;
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent::{
         AgentConfigEntryDto, AgentMetadataDto, AgentTarget, AgentUpdateMode, ResolvedRevert,
@@ -5315,7 +6303,9 @@ mod tests {
     use golem_common::model::deployment::{CurrentDeploymentRevision, DeploymentRevision};
     use golem_common::model::diff::Hash;
     use golem_common::model::environment::{EnvironmentId, EnvironmentName};
-    use golem_common::model::filesystem::{FileByteSelection, FileReadHead};
+    use golem_common::model::filesystem::{
+        FileByteSelection, FileReadHead, FileReadMode, FileReadSource,
+    };
     use golem_common::model::golem_issuer::GolemIssuer;
     use golem_common::model::invocation_session_public::{
         InvocationSelector, PublicAgentTarget, PublicConfigEntry,
@@ -5328,6 +6318,7 @@ mod tests {
         AgentFilter, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationRequestKey,
         OwnedAgentId, PageScanGrant, PageScanRequest, ScanCursor, Timestamp,
     };
+    use golem_common::model::{AgentInvocationOutput, IdempotencyScope};
     use golem_common::schema::agent::AgentConfigDeclarationSchema;
     use golem_common::schema::{
         AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, ExternalSchemaValue,
@@ -5362,11 +6353,13 @@ mod tests {
         let declarations = vec![
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["optional".to_string()],
                 value_type: SchemaType::option(SchemaType::string()),
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["result".to_string()],
                 value_type: SchemaType::result(golem_common::schema::ResultSpec {
                     ok: Some(Box::new(SchemaType::string())),
@@ -5375,6 +6368,7 @@ mod tests {
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["variant".to_string()],
                 value_type: SchemaType::variant(vec![golem_common::schema::VariantCaseType {
                     name: "payload".to_string(),
@@ -5384,6 +6378,7 @@ mod tests {
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["union".to_string()],
                 value_type: SchemaType::union(golem_common::schema::UnionSpec {
                     branches: vec![golem_common::schema::UnionBranch {
@@ -5431,6 +6426,8 @@ mod tests {
     struct TestRegistryService {
         resolved: ResolvedAgentType,
         removed: bool,
+        /// More retained registrations of the type, after the resolved one.
+        older: Vec<RegisteredAgentType>,
         provisional_tool_state: Option<golem_common::model::tool::ToolDeploymentState>,
     }
 
@@ -5645,8 +6642,9 @@ mod tests {
             let registered = &self.resolved.registered_agent_type;
             Ok((environment_id == self.resolved.environment_id
                 && *name == registered.agent_type.type_name)
-                .then(|| registered.clone())
+                .then(|| std::iter::once(registered.clone()).chain(self.older.iter().cloned()))
                 .into_iter()
+                .flatten()
                 .collect())
         }
 
@@ -5873,6 +6871,93 @@ mod tests {
 
     type RecordedCardTransfer = (AgentId, EnvironmentId, Uuid, CardId, StoredCard, AuthCtx);
 
+    /// The type IDs that `TestRegistryService` assigns to the tools `weather` and
+    /// `renamed-weather`; the executor addresses of their standalone owners carry these tags.
+    const STANDALONE_TOOL_TYPE_IDS: [u32; 2] = [1, 44];
+
+    /// The attribution of the output of the tool `secret-tool`, run as `bin/secret-tool`.
+    fn secret_tool_attribution() -> golem_common::model::oplog::PublicOplogEntryAttribution {
+        use golem_common::model::oplog::{
+            PublicAgentEntity, PublicAgentEntityKind, PublicEntityCallMode, PublicEntityInvocation,
+            PublicEntityInvocationContext, PublicEntityInvocationOperation,
+            PublicOplogEntryAttribution, PublicToolInvocationOperation,
+        };
+        PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+            invocation: PublicEntityInvocation {
+                entity: PublicAgentEntity {
+                    kind: PublicAgentEntityKind::Tool,
+                    name: "secret-tool".to_string(),
+                },
+                start_index: OplogIndex::from_u64(3),
+                call_mode: PublicEntityCallMode::Synchronous,
+                operation: Some(PublicEntityInvocationOperation::Tool(
+                    PublicToolInvocationOperation {
+                        command_path: vec!["bin".to_string(), "secret-tool".to_string()],
+                        has_stdin: false,
+                        has_stdout: true,
+                        declares_stdout: true,
+                        has_stderr: false,
+                        declares_stderr: false,
+                    },
+                )),
+                env_overlay: Some(
+                    [("SECRET_TOOL_TOKEN".to_string(), "secret-value".to_string())].into(),
+                ),
+            },
+            ancestors: Vec::new(),
+        })
+    }
+
+    /// The time of each entry of [`entity_log_page_entries`].
+    const ENTITY_LOG_TIME: &str = "2026-01-02T03:04:05Z";
+    /// The invocation that wrote the line of [`entity_log_page_entries`].
+    const ENTITY_LOG_INVOCATION: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+
+    /// A page of the recorded output of a tool: a line with a trace context, an entry that is not
+    /// a `Log` entry, and a line that the page leaves out because it is too large.
+    fn entity_log_page_entries() -> Vec<golem_common::model::oplog::PublicOplogPageEntry> {
+        use golem_common::model::invocation_context::{SpanId, TraceId};
+        use golem_common::model::oplog::public_oplog_entry::{LogParams, SuspendParams};
+        use golem_common::model::oplog::{
+            LogLevel, LogTraceContext, OmittedOplogEntry, PublicOplogEntry,
+            PublicOplogEntryWithIndex, PublicOplogPageEntry,
+        };
+        use std::str::FromStr;
+        let timestamp = golem_common::model::Timestamp::from_str(ENTITY_LOG_TIME).unwrap();
+        vec![
+            PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
+                oplog_index: OplogIndex::from_u64(4),
+                attribution: secret_tool_attribution(),
+                entry: PublicOplogEntry::Log(LogParams {
+                    timestamp,
+                    invocation_id: Some(
+                        uuid::Uuid::from_str(ENTITY_LOG_INVOCATION).unwrap().into(),
+                    ),
+                    level: LogLevel::Warn,
+                    context: "tool-context".to_string(),
+                    message: "hello\n".to_string(),
+                    trace_context: Some(LogTraceContext {
+                        trace_id: TraceId::generate(),
+                        span_id: SpanId::generate(),
+                    }),
+                }),
+            }),
+            PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
+                oplog_index: OplogIndex::from_u64(5),
+                attribution: secret_tool_attribution(),
+                entry: PublicOplogEntry::Suspend(SuspendParams { timestamp }),
+            }),
+            PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                oplog_index: OplogIndex::from_u64(6),
+                attribution: secret_tool_attribution(),
+                timestamp,
+                entry_type: "Log".to_string(),
+                size: 1 << 20,
+                component_revision: ComponentRevision::INITIAL,
+            }),
+        ]
+    }
+
     struct RecordingWorkerClient {
         component_id: ComponentId,
         metadata_agent_type_name: Mutex<Option<AgentTypeName>>,
@@ -5883,6 +6968,8 @@ mod tests {
         created_callers: Mutex<Vec<Caller>>,
         forked_callers: Mutex<Vec<Caller>>,
         updated_callers: Mutex<Vec<Caller>>,
+        /// Each control that reached the executor, with the requester that it carried.
+        control_requesters: Mutex<Vec<(&'static str, Caller)>>,
         creating_idempotency_keys: Mutex<Vec<Option<IdempotencyKey>>>,
         creating_ignore_already_existing: Mutex<Vec<bool>>,
         metadata_environment_id: Mutex<Option<EnvironmentId>>,
@@ -5899,16 +6986,34 @@ mod tests {
         invocation_output: Mutex<AgentInvocationOutput>,
         invocation_error: Mutex<Option<WorkerExecutorError>>,
         metadata_component_revision: Mutex<Option<ComponentRevision>>,
+        retained_metadata: Mutex<HashMap<AgentId, ExistingAgent>>,
         listed_agents: Mutex<(Option<ScanCursor>, Vec<ExistingAgent>)>,
         file_read_missing: Mutex<bool>,
+        file_listing_missing: Mutex<bool>,
+        /// The paths of the file reads and listings that reached the executor, in order.
+        file_paths: Mutex<Vec<String>>,
         find_calls: std::sync::atomic::AtomicUsize,
         deleted_agent_ids: Mutex<Vec<AgentId>>,
         fingerprint: AgentFingerprint,
+        /// The fingerprint of an incarnation that replaced the one of `fingerprint`: the agent
+        /// was deleted and created again under the same ID.
+        recreated_fingerprint: Mutex<Option<AgentFingerprint>>,
+        /// The fingerprint of an incarnation that replaces the current one right after the next
+        /// metadata read: the agent is deleted and created again after the worker service checked
+        /// it and before the executor reads.
+        recreate_after_metadata: Mutex<Option<AgentFingerprint>>,
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>, ClaimVisibility)>>,
         invocation_summary:
             Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
+        invocation_caller: Mutex<Option<Caller>>,
+        invocation_request_indexes: Mutex<std::collections::VecDeque<u64>>,
+        invocation_caller_reads: Mutex<Vec<InvocationCallerRead>>,
         invocation_reads: Mutex<Vec<(AgentId, golem_common::model::InvocationId)>>,
         revert_resolution_error: Mutex<Option<String>>,
+        oplog_page_first_index: Mutex<u64>,
+        oplog_page_requests: Mutex<Vec<(Option<OplogIndex>, ClaimVisibility)>>,
+        oplog_page_error: Mutex<Option<WorkerExecutorError>>,
+        metadata_retention_requests: Mutex<Vec<bool>>,
     }
 
     impl RecordingWorkerClient {
@@ -5925,6 +7030,7 @@ mod tests {
                 created_callers: Mutex::new(Vec::new()),
                 forked_callers: Mutex::new(Vec::new()),
                 updated_callers: Mutex::new(Vec::new()),
+                control_requesters: Mutex::new(Vec::new()),
                 creating_idempotency_keys: Mutex::new(Vec::new()),
                 creating_ignore_already_existing: Mutex::new(Vec::new()),
                 metadata_environment_id: Mutex::new(None),
@@ -5941,15 +7047,27 @@ mod tests {
                 invocation_output: Mutex::new(invocation_output),
                 invocation_error: Mutex::new(None),
                 metadata_component_revision: Mutex::new(None),
+                retained_metadata: Mutex::new(HashMap::new()),
                 listed_agents: Mutex::new((None, Vec::new())),
                 file_read_missing: Mutex::new(false),
+                file_listing_missing: Mutex::new(false),
+                file_paths: Mutex::new(Vec::new()),
                 find_calls: std::sync::atomic::AtomicUsize::new(0),
                 deleted_agent_ids: Mutex::new(Vec::new()),
                 fingerprint: AgentFingerprint::new(),
+                recreated_fingerprint: Mutex::new(None),
+                recreate_after_metadata: Mutex::new(None),
                 oplog_entry_reads: Mutex::new(Vec::new()),
                 invocation_summary: Mutex::new(None),
+                invocation_caller: Mutex::new(None),
+                invocation_request_indexes: Mutex::new([6].into()),
+                invocation_caller_reads: Mutex::new(Vec::new()),
                 invocation_reads: Mutex::new(Vec::new()),
                 revert_resolution_error: Mutex::new(None),
+                oplog_page_first_index: Mutex::new(0),
+                oplog_page_requests: Mutex::new(Vec::new()),
+                oplog_page_error: Mutex::new(None),
+                metadata_retention_requests: Mutex::new(Vec::new()),
             }
         }
 
@@ -5967,8 +7085,91 @@ mod tests {
             *self.metadata_component_revision.lock().unwrap() = Some(component_revision);
         }
 
+        /// The fingerprint of the incarnation that this fake executor holds now: the recreated
+        /// one, else the first. Like the real executor, it serves an oplog read from whichever
+        /// incarnation exists when the read arrives.
+        fn current_fingerprint(&self) -> AgentFingerprint {
+            self.recreated_fingerprint
+                .lock()
+                .unwrap()
+                .unwrap_or(self.fingerprint)
+        }
+
+        /// Fails a read that names another incarnation than the one this fake executor holds, as
+        /// the executor fails it.
+        fn check_incarnation(
+            &self,
+            agent_id: &AgentId,
+            expected_fingerprint: AgentFingerprint,
+        ) -> Result<(), super::WorkerServiceError> {
+            if expected_fingerprint != self.current_fingerprint() {
+                return Err(WorkerExecutorError::worker_not_found(*agent_id).into());
+            }
+            Ok(())
+        }
+
+        /// A `Log` entry whose message is the fingerprint of the incarnation that served it.
+        fn incarnation_entry(
+            &self,
+            oplog_index: OplogIndex,
+        ) -> golem_common::model::oplog::PublicOplogEntryWithIndex {
+            golem_common::model::oplog::PublicOplogEntryWithIndex {
+                oplog_index,
+                attribution: golem_common::model::oplog::PublicOplogEntryAttribution::agent(),
+                entry: golem_common::model::oplog::PublicOplogEntry::Log(
+                    golem_common::model::oplog::public_oplog_entry::LogParams {
+                        timestamp: golem_common::model::Timestamp::now_utc(),
+                        invocation_id: None,
+                        level: golem_common::model::oplog::LogLevel::Info,
+                        context: String::new(),
+                        message: self.current_fingerprint().0.to_string(),
+                        trace_context: None,
+                    },
+                ),
+            }
+        }
+
         fn set_invocation_output(&self, output: AgentInvocationOutput) {
             *self.invocation_output.lock().unwrap() = output;
+        }
+
+        /// Whether the standalone tool owner `agent_id` exists: a create or an invocation already
+        /// reached it, or the executor reports the invocation it owns.
+        fn has_tool_owner(&self, environment_id: EnvironmentId, agent_id: &AgentId) -> bool {
+            let reported = self
+                .invocation_summary
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|summary| summary.invocation_id)
+                .zip(agent_id.type_id())
+                .is_some_and(|(invocation_id, type_id)| {
+                    AgentId::standalone_tool_invocation(
+                        environment_id,
+                        type_id,
+                        golem_common::model::InvocationId(invocation_id.into()),
+                    ) == *agent_id
+                });
+            reported
+                || self.created_agent_ids.lock().unwrap().contains(agent_id)
+                || self
+                    .invoked_targets
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|target| target.agent_id == *agent_id)
+                || self
+                    .invocations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(invoked, _, _)| invoked == agent_id)
+                || self
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(started, _)| started == agent_id)
         }
 
         fn created_agent_id(&self) -> AgentId {
@@ -6033,6 +7234,14 @@ mod tests {
 
     #[async_trait]
     impl WorkerClient for RecordingWorkerClient {
+        async fn invocation_handle(
+            &self,
+            _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+        ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess>
+        {
+            unreachable!("this test does not observe invocation handles")
+        }
+
         async fn prepare(
             &self,
             target: &RoutedTarget,
@@ -6122,7 +7331,6 @@ mod tests {
         async fn interrupt(
             &self,
             _: &AgentId,
-            _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
@@ -6132,13 +7340,35 @@ mod tests {
             Ok(())
         }
 
+        async fn simulate_crash(
+            &self,
+            _: &AgentId,
+            _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
+            requester: Caller,
+            _: AuthCtx,
+        ) -> WorkerResult<()> {
+            assert_eq!(expected_fingerprint, self.fingerprint);
+            self.effects.lock().unwrap().push("simulate-crash");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("simulate-crash", requester));
+            Ok(())
+        }
+
         async fn get_metadata(
             &self,
             agent_id: &AgentId,
             environment_id: EnvironmentId,
+            include_retained_start: bool,
             _: AuthCtx,
         ) -> WorkerResult<ExistingAgent> {
             self.effects.lock().unwrap().push("metadata");
+            self.metadata_retention_requests
+                .lock()
+                .unwrap()
+                .push(include_retained_start);
             if self
                 .metadata_environment_id
                 .lock()
@@ -6147,11 +7377,30 @@ mod tests {
             {
                 return Err(WorkerServiceError::AgentNotFound(*agent_id));
             }
+            if let Some(metadata) = self.retained_metadata.lock().unwrap().get(agent_id) {
+                return Ok(metadata.clone());
+            }
+            // A standalone tool owner exists only once a call created it, as on a real executor,
+            // and then it is a standalone owner with no agent type. A test primes a conflicting
+            // owner through `retained_metadata`.
+            let standalone_tool = agent_id
+                .type_id()
+                .is_some_and(|type_id| STANDALONE_TOOL_TYPE_IDS.contains(&type_id.get()));
+            if standalone_tool && !self.has_tool_owner(environment_id, agent_id) {
+                return Err(WorkerServiceError::AgentNotFound(*agent_id));
+            }
             let canonical_key = self.metadata_canonical_key.lock().unwrap().clone();
+            let fingerprint = self.current_fingerprint();
+            if let Some(recreated) = self.recreate_after_metadata.lock().unwrap().take() {
+                *self.recreated_fingerprint.lock().unwrap() = Some(recreated);
+            }
             match *self.metadata_component_revision.lock().unwrap() {
                 Some(component_revision) => Ok(ExistingAgent {
                     component_id: self.component_id,
                     state_oplog_index: OplogIndex::INITIAL,
+                    retained_start: include_retained_start.then(|| {
+                        OplogIndex::from_u64((*self.oplog_page_first_index.lock().unwrap()).max(1))
+                    }),
                     metadata: AgentMetadataDto {
                         agent_id: *agent_id,
                         environment_id,
@@ -6174,14 +7423,15 @@ mod tests {
                         skipped_regions: Vec::new(),
                         deleted_regions: Vec::new(),
                         last_oplog_index: OplogIndex::INITIAL,
-                        fingerprint: self.fingerprint,
-                        owner_kind: if agent_id.type_id().is_some() {
-                            OwnerKind::ComponentAgent
+                        fingerprint,
+                        owner_kind: if standalone_tool {
+                            OwnerKind::StandaloneTool
                         } else {
-                            OwnerKind::EphemeralExternalTool
+                            OwnerKind::ComponentAgent
                         },
                         agent_type_name: agent_id
                             .type_id()
+                            .filter(|_| !standalone_tool)
                             .and(self.metadata_agent_type_name.lock().unwrap().clone()),
                         origin: if canonical_key.is_some() {
                             golem_common::model::agent::AgentOrigin::Keyed
@@ -6225,12 +7475,18 @@ mod tests {
             &self,
             _: &AgentId,
             _: bool,
+            _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("resume");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("resume", requester));
             Ok(())
         }
 
@@ -6247,19 +7503,24 @@ mod tests {
         ) -> WorkerResult<OplogIndex> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("update");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("update", requester.clone()));
             self.updated_callers.lock().unwrap().push(requester);
             Ok(OplogIndex::INITIAL)
         }
 
         async fn get_oplog(
             &self,
-            _: &AgentId,
-            _: OplogIndex,
+            agent_id: &AgentId,
+            from: Option<OplogIndex>,
             _: Option<OplogCursor>,
             _: u64,
             _: Option<super::OplogRangeRead>,
             claims: ClaimVisibility,
             _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
         ) -> Result<GetOplogResponse, super::WorkerServiceError> {
             self.effects.lock().unwrap().push(if claims.is_shown() {
@@ -6267,10 +7528,20 @@ mod tests {
             } else {
                 "get-oplog"
             });
+            self.check_incarnation(agent_id, expected_fingerprint)?;
+            self.oplog_page_requests
+                .lock()
+                .unwrap()
+                .push((from, claims));
+            if let Some(error) = self.oplog_page_error.lock().unwrap().take() {
+                return Err(error.into());
+            }
             Ok(GetOplogResponse {
-                entries: Vec::new(),
+                entries: vec![golem_common::model::oplog::PublicOplogPageEntry::Included(
+                    self.incarnation_entry(OplogIndex::INITIAL),
+                )],
                 next: None,
-                first_index_in_chunk: 0,
+                first_index_in_chunk: *self.oplog_page_first_index.lock().unwrap(),
                 last_index: 0,
                 scan: None,
             })
@@ -6278,11 +7549,12 @@ mod tests {
 
         async fn get_oplog_entry(
             &self,
-            _: &AgentId,
+            agent_id: &AgentId,
             oplog_index: OplogIndex,
             component_revision: Option<ComponentRevision>,
             claims: ClaimVisibility,
             _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
         ) -> Result<golem_common::model::oplog::PublicOplogEntryWithIndex, super::WorkerServiceError>
         {
@@ -6290,29 +7562,43 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((oplog_index, component_revision, claims));
-            Ok(golem_common::model::oplog::PublicOplogEntryWithIndex {
-                oplog_index,
-                attribution: golem_common::model::oplog::PublicOplogEntryAttribution::agent(),
-                entry: golem_common::model::oplog::PublicOplogEntry::Log(
-                    golem_common::model::oplog::public_oplog_entry::LogParams {
-                        timestamp: golem_common::model::Timestamp::now_utc(),
-                        level: golem_common::model::oplog::LogLevel::Info,
-                        context: String::new(),
-                        message: String::new(),
-                        trace_context: None,
-                    },
-                ),
+            self.check_incarnation(agent_id, expected_fingerprint)?;
+            Ok(self.incarnation_entry(oplog_index))
+        }
+
+        async fn get_agent_log(
+            &self,
+            agent_id: &AgentId,
+            _: Option<OplogCursor>,
+            _: u64,
+            _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
+            _: AuthCtx,
+        ) -> Result<GetOplogResponse, super::WorkerServiceError> {
+            self.effects.lock().unwrap().push("agent-log");
+            self.check_incarnation(agent_id, expected_fingerprint)?;
+            Ok(GetOplogResponse {
+                entries: entity_log_page_entries(),
+                next: Some(OplogCursor {
+                    next_oplog_index: 7,
+                    current_component_revision: 3,
+                    query_hash: "log-query".to_string(),
+                }),
+                first_index_in_chunk: 4,
+                last_index: 9,
+                scan: None,
             })
         }
 
         async fn search_oplog(
             &self,
-            _: &AgentId,
+            agent_id: &AgentId,
             _: Option<OplogCursor>,
             _: u64,
             _: String,
             claims: ClaimVisibility,
             _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
         ) -> Result<GetOplogResponse, super::WorkerServiceError> {
             self.effects.lock().unwrap().push(if claims.is_shown() {
@@ -6320,8 +7606,11 @@ mod tests {
             } else {
                 "search-oplog"
             });
+            self.check_incarnation(agent_id, expected_fingerprint)?;
             Ok(GetOplogResponse {
-                entries: Vec::new(),
+                entries: vec![golem_common::model::oplog::PublicOplogPageEntry::Included(
+                    self.incarnation_entry(OplogIndex::INITIAL),
+                )],
                 next: None,
                 first_index_in_chunk: 0,
                 last_index: 0,
@@ -6332,13 +7621,18 @@ mod tests {
         async fn get_file_system_node(
             &self,
             _: &AgentId,
-            _: CanonicalFilePath,
+            path: CanonicalFilePath,
+            _: FileReadMode,
             _: EnvironmentId,
             _: AccountId,
             _: AuthCtx,
-        ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+        ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
             self.effects.lock().unwrap().push("filesystem-node");
-            Ok(Vec::new())
+            self.file_paths.lock().unwrap().push(path.to_abs_string());
+            if *self.file_listing_missing.lock().unwrap() {
+                return Err(WorkerServiceError::FileNotFound(path));
+            }
+            Ok((FileReadSource::Live, Vec::new()))
         }
 
         async fn get_agent_wallet(
@@ -6354,13 +7648,15 @@ mod tests {
         async fn get_file_contents(
             &self,
             target: &RoutedTarget,
-            _: CanonicalFilePath,
+            path: CanonicalFilePath,
             _: FileByteSelection,
+            _: FileReadMode,
             _: EnvironmentId,
             _: AccountId,
             _: AuthCtx,
         ) -> WorkerResult<golem_service_base::model::FileReadResponse> {
             self.effects.lock().unwrap().push("file-contents");
+            self.file_paths.lock().unwrap().push(path.to_abs_string());
             if *self.file_read_missing.lock().unwrap() {
                 return Err(WorkerExecutorError::worker_not_found(target.agent_id).into());
             }
@@ -6373,6 +7669,7 @@ mod tests {
                     },
                     modified_at: None,
                 }),
+                source: FileReadSource::Live,
                 body: Box::pin(futures::stream::empty()),
             })
         }
@@ -6383,10 +7680,15 @@ mod tests {
             _: PluginPriority,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("activate-plugin");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("activate-plugin", requester));
             Ok(())
         }
 
@@ -6396,10 +7698,15 @@ mod tests {
             _: PluginPriority,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("deactivate-plugin");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("deactivate-plugin", requester));
             Ok(())
         }
 
@@ -6428,10 +7735,15 @@ mod tests {
             _: Option<ResolvedRevert>,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
+            requester: Caller,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("revert");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("revert", requester));
             Ok(())
         }
 
@@ -6455,12 +7767,18 @@ mod tests {
             _: &AgentId,
             _: &golem_common::model::InvocationId,
             _: EnvironmentId,
+            requester: Option<Caller>,
             _: AuthCtx,
-            _: Option<golem_api_grpc::proto::golem::worker::ScheduledInvocationCancellation>,
             expected_fingerprint: Option<AgentFingerprint>,
         ) -> WorkerResult<bool> {
             assert_eq!(expected_fingerprint, Some(self.fingerprint));
             self.effects.lock().unwrap().push("cancel-invocation");
+            if let Some(requester) = requester {
+                self.control_requesters
+                    .lock()
+                    .unwrap()
+                    .push(("cancel-invocation", requester));
+            }
             Ok(true)
         }
 
@@ -6469,19 +7787,50 @@ mod tests {
             agent_id: &AgentId,
             invocation_id: &golem_common::model::InvocationId,
             _: EnvironmentId,
+            caller_read: InvocationCallerRead,
             _: AuthCtx,
-        ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>
+        ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess>
         {
             self.invocation_reads
                 .lock()
                 .unwrap()
                 .push((*agent_id, *invocation_id));
-            Ok(self
+            self.invocation_caller_reads
+                .lock()
+                .unwrap()
+                .push(caller_read);
+            let invocation = self
                 .invocation_summary
                 .lock()
                 .unwrap()
                 .clone()
-                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into())))
+                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into()));
+            let caller = self.invocation_caller.lock().unwrap();
+            // Each read takes the next request index; the last one stays, as a started
+            // invocation keeps its request entry.
+            let mut indexes = self.invocation_request_indexes.lock().unwrap();
+            let request_index = if indexes.len() > 1 {
+                indexes.pop_front()
+            } else {
+                indexes.front().copied()
+            }
+            .filter(|_| caller.is_some());
+            let claims = match caller_read {
+                InvocationCallerRead::Skip => None,
+                InvocationCallerRead::Hidden => Some(ClaimVisibility::Hidden),
+                InvocationCallerRead::Shown {
+                    request_index: authorized,
+                } => (Some(authorized) == request_index).then_some(ClaimVisibility::Shown),
+            };
+            Ok(
+                golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess {
+                    invocation,
+                    caller: caller.as_ref().zip(claims).map(|(caller, claims)| {
+                        golem_common::model::caller::PublicCaller::new(caller, claims).into()
+                    }),
+                    request_index,
+                },
+            )
         }
 
         async fn list_invocations(
@@ -6498,6 +7847,7 @@ mod tests {
         async fn lookup_invocations(
             &self,
             _: &AgentId,
+            _: &IdempotencyScope,
             _: &IdempotencyKey,
             operation: Option<String>,
             _: EnvironmentId,
@@ -6536,6 +7886,7 @@ mod tests {
             _: golem_api_grpc::proto::golem::component::Caller,
             _: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
             expected_fingerprint: Option<AgentFingerprint>,
+            _requires_own_record: bool,
         ) -> WorkerResult<AgentInvocationOutput> {
             let agent_id = target.agent_id;
             self.invocation_inputs.lock().unwrap().push(input);
@@ -6680,7 +8031,7 @@ mod tests {
             _: ComponentRevision,
             _: golem_common::model::InvocationId,
             _: AccountId,
-            _: HashMap<String, String>,
+            _: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
             _: golem_api_grpc::proto::golem::worker::AgentMetadata,
             _: OplogIndex,
             _: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
@@ -6814,6 +8165,7 @@ mod tests {
             *worker_client.metadata_environment_id.lock().unwrap() = Some(environment_id);
             let registry = Arc::new(TestRegistryService {
                 removed: false,
+                older: Vec::new(),
                 provisional_tool_state: None,
                 resolved: ResolvedAgentType {
                     registered_agent_type: RegisteredAgentType {
@@ -6865,6 +8217,7 @@ mod tests {
                     agent_resolution_cache,
                     agent_types,
                     test_golem_issuer(),
+                    crate::service::worker::test_audit::test_audit(),
                 ),
                 worker_client,
                 agent_type_name,
@@ -6923,6 +8276,7 @@ mod tests {
             *worker_client.metadata_environment_id.lock().unwrap() = Some(environment_id);
             let registry = Arc::new(TestRegistryService {
                 removed: false,
+                older: Vec::new(),
                 provisional_tool_state: None,
                 resolved: ResolvedAgentType {
                     registered_agent_type: RegisteredAgentType {
@@ -6963,6 +8317,7 @@ mod tests {
                     agent_resolution_cache,
                     agent_types,
                     test_golem_issuer(),
+                    crate::service::worker::test_audit::test_audit(),
                 ),
                 worker_client,
                 agent_type_name,
@@ -7031,6 +8386,7 @@ mod tests {
                     request,
                     idempotency_key,
                     auth,
+                    Surface::Rest,
                 )
                 .await
         }
@@ -7044,6 +8400,7 @@ mod tests {
                 input: Some(empty_constructor_parameters().try_into().unwrap()),
                 mode: NativeToolInvocationMode::Await,
                 schedule_at: None,
+                env_overlay: Default::default(),
             }
         }
 
@@ -7140,6 +8497,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         }
     }
 
@@ -7163,12 +8521,14 @@ mod tests {
                 system_card: false,
             },
             env: BTreeMap::new(),
-            config: Vec::new(),
+            config: Default::default(),
             plugins: vec![InstalledPlugin {
-                environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+                installation_id: Default::default(),
+                installation_name: "test-installation".to_string(),
+                environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
                 priority: PluginPriority(7),
                 parameters: BTreeMap::new(),
-                plugin_registration_id: PluginRegistrationId::new(),
+                plugin_registration_id: Some(PluginRegistrationId::new()),
                 plugin_name: "audit-plugin".to_string(),
                 plugin_version: "1.0.0".to_string(),
                 oplog_processor_component_id: None,
@@ -7308,6 +8668,7 @@ mod tests {
             .unwrap();
         harness.worker_service.agent_types = agent_type_resolver(Arc::new(TestRegistryService {
             removed: true,
+            older: Vec::new(),
             provisional_tool_state: None,
             resolved: ResolvedAgentType {
                 registered_agent_type: RegisteredAgentType {
@@ -7335,6 +8696,7 @@ mod tests {
                     parameters: empty_json_tuple(),
                 },
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -7344,6 +8706,7 @@ mod tests {
             .get_metadata(
                 &reference.agent_id,
                 harness.environment_id,
+                false,
                 AuthCtx::system(),
             )
             .await
@@ -7361,6 +8724,7 @@ mod tests {
                 false,
                 None,
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap()
@@ -7383,6 +8747,7 @@ mod tests {
                 request,
                 None,
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await;
         assert!(
@@ -7398,6 +8763,7 @@ mod tests {
                         parameters: empty_json_tuple()
                     },
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await
                 .is_err(),
@@ -7414,7 +8780,12 @@ mod tests {
         let current_id = AgentId::from_parts(harness.type_id.get(), 1);
         let current = harness
             .worker_client
-            .get_metadata(&current_id, harness.environment_id, AuthCtx::system())
+            .get_metadata(
+                &current_id,
+                harness.environment_id,
+                false,
+                AuthCtx::system(),
+            )
             .await
             .unwrap();
         let current_component = harness
@@ -7462,6 +8833,7 @@ mod tests {
                     false,
                     None,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -7488,7 +8860,12 @@ mod tests {
         let allowed_id = AgentId::from_parts(harness.type_id.get(), 1);
         let allowed = harness
             .worker_client
-            .get_metadata(&allowed_id, harness.environment_id, AuthCtx::system())
+            .get_metadata(
+                &allowed_id,
+                harness.environment_id,
+                false,
+                AuthCtx::system(),
+            )
             .await
             .unwrap();
         let current_component = harness
@@ -7531,6 +8908,7 @@ mod tests {
                 false,
                 None,
                 caller,
+                Surface::Rest,
             )
             .await
             .unwrap()
@@ -7564,6 +8942,7 @@ mod tests {
             .get_metadata(
                 &AgentId::from_parts(harness.type_id.get(), 1),
                 harness.environment_id,
+                false,
                 AuthCtx::system(),
             )
             .await
@@ -7583,6 +8962,7 @@ mod tests {
                     false,
                     page_scan,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await
                 .expect_err("the listed agent has no component")
@@ -7617,6 +8997,7 @@ mod tests {
                 false,
                 Some(PageScanRequest::FIRST),
                 auth_ctx_with_permissions(vec![]),
+                Surface::Rest,
             )
             .await
             .expect_err("the caller may not view the type");
@@ -7730,6 +9111,7 @@ mod tests {
                     Some(key.clone()),
                     InvocationFreshnessDisposition::MayExist,
                     None,
+                    Surface::Rest,
                 )
                 .await;
             if allowed {
@@ -7774,6 +9156,7 @@ mod tests {
                     input: Some(SchemaValue::Record { fields: vec![] }.try_into().unwrap()),
                     ..Default::default()
                 }),
+                Surface::Rest,
             )
             .await;
         assert!(
@@ -7828,6 +9211,7 @@ mod tests {
                 key,
                 InvocationFreshnessDisposition::MayExist,
                 None,
+                Surface::Rest,
             )
         };
 
@@ -7882,7 +9266,9 @@ mod tests {
                 &harness.owned(&agent_id),
                 &IdempotencyKey::from("raw-request-key"),
                 None,
+                None,
                 AuthCtx::System,
+                Surface::Rest,
             )
             .await;
         assert!(result.unwrap_err().to_string().contains("expected a UUID"));
@@ -7902,7 +9288,6 @@ mod tests {
         let invocation_id = "00000000-0000-0000-0000-000000000001";
         let permissions = vec![
             agent_target(&agent_id, AgentVerb::Delete, AgentResourcePattern::Empty),
-            agent_target(&agent_id, AgentVerb::Interrupt, AgentResourcePattern::Empty),
             agent_target(&agent_id, AgentVerb::Resume, AgentResourcePattern::Empty),
             agent_target(
                 &agent_id,
@@ -7927,17 +9312,26 @@ mod tests {
 
         harness
             .worker_service
-            .delete(&owned, None, auth_ctx.clone())
+            .delete(
+                &owned,
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
             .await
             .unwrap();
         harness
             .worker_service
-            .interrupt(&owned, false, None, auth_ctx.clone())
-            .await
-            .unwrap();
-        harness
-            .worker_service
-            .resume(&owned, false, None, auth_ctx.clone())
+            .resume(
+                &owned,
+                false,
+                false,
+                None,
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         harness
@@ -7950,6 +9344,7 @@ mod tests {
                 None,
                 None,
                 auth_ctx.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -7964,6 +9359,7 @@ mod tests {
                     None,
                     None,
                     auth_ctx.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap(),
@@ -7973,24 +9369,39 @@ mod tests {
             .worker_service
             .get_oplog(
                 &owned,
-                OplogIndex::from_u64(5),
+                Some(OplogIndex::from_u64(5)),
                 None,
                 3,
                 None,
                 None,
                 ClaimVisibility::Hidden,
                 auth_ctx.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
         harness
             .worker_service
-            .get_file_system_node(&owned, path.clone(), None, auth_ctx.clone())
+            .get_file_system_node(
+                &owned,
+                path.clone(),
+                FileReadMode::NewestSnapshot,
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         let _contents = harness
             .worker_service
-            .get_file_contents(&owned, path, None, auth_ctx.clone())
+            .get_file_contents(
+                &owned,
+                path,
+                FileReadMode::NewestSnapshot,
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert!(
@@ -8000,7 +9411,9 @@ mod tests {
                     &owned,
                     &IdempotencyKey::new(invocation_id.to_string()),
                     None,
+                    None,
                     auth_ctx,
+                    Surface::Rest,
                 )
                 .await
                 .unwrap()
@@ -8011,8 +9424,6 @@ mod tests {
             vec![
                 "metadata",
                 "delete",
-                "metadata",
-                "interrupt",
                 "metadata",
                 "resume",
                 "metadata",
@@ -8030,6 +9441,102 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    async fn agent_log_reads_need_the_agent_view_permission_not_an_oplog_read() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let agent_id = harness.keyed_agent_id();
+        let owned = harness.owned(&agent_id);
+        let read = |auth_ctx: AuthCtx| {
+            harness
+                .worker_service
+                .get_agent_log(&owned, None, 10, None, auth_ctx, Surface::Rest)
+        };
+
+        let oplog_reader =
+            auth_ctx_with_permissions(vec![oplog_target(&agent_id, OplogResourcePattern::Any)]);
+        assert!(
+            read(oplog_reader).await.is_err(),
+            "an oplog read permission does not cover the recorded output"
+        );
+        assert!(
+            !harness
+                .worker_client
+                .effects
+                .lock()
+                .unwrap()
+                .contains(&"agent-log"),
+            "a denied recorded-output read reached the worker client"
+        );
+
+        let viewer = auth_ctx_with_permissions(vec![agent_target(
+            &agent_id,
+            AgentVerb::View,
+            AgentResourcePattern::Empty,
+        )]);
+        let page = read(viewer).await.unwrap();
+        assert!(
+            harness
+                .worker_client
+                .effects
+                .lock()
+                .unwrap()
+                .contains(&"agent-log"),
+            "an allowed recorded-output read did not reach the worker client"
+        );
+
+        // The view of the agent shows its output, as the live stream does, and not what only an
+        // oplog read shows: the attribution of a tool's line, also of a line that the page leaves
+        // out, the trace context, and the entries that are not `Log` entries. The page keeps its
+        // cursor and the last oplog index, which the unpaged read stops at.
+        let page = serde_json::to_value(&page).unwrap();
+        let time = serde_json::to_value(
+            <golem_common::model::Timestamp as std::str::FromStr>::from_str(ENTITY_LOG_TIME)
+                .unwrap(),
+        )
+        .unwrap();
+        let level = serde_json::to_value(golem_common::model::oplog::LogLevel::Warn).unwrap();
+        let expected = serde_json::json!({
+            "entries": [
+                {
+                    "type": "Line",
+                    "oplogIndex": 4,
+                    "timestamp": time,
+                    "invocationId": ENTITY_LOG_INVOCATION,
+                    "level": level,
+                    "context": "tool-context",
+                    "message": "hello\n",
+                },
+                {
+                    "type": "Omitted",
+                    "oplogIndex": 6,
+                    "timestamp": time,
+                    "size": 1 << 20,
+                },
+            ],
+            "next": { "nextOplogIndex": 7, "currentComponentRevision": 3, "queryHash": "log-query" },
+            "lastIndex": 9,
+        });
+        assert_eq!(page, expected, "{page:#}");
+        let text = page.to_string();
+        for oplog_only in ["attribution", "secret-tool", "traceContext", "entryType"] {
+            assert!(
+                !text.contains(oplog_only),
+                "the recorded output shows `{oplog_only}`: {page:#}"
+            );
+        }
+    }
+
+    #[path = "retention/tests.rs"]
+    mod retention;
+
+    #[path = "incarnation_race/tests.rs"]
+    mod incarnation_race;
+    #[path = "self_target/tests.rs"]
+    mod self_target;
 
     #[test]
     async fn oplog_entry_reads_require_permission_for_the_exact_oplog_index() {
@@ -8053,6 +9560,7 @@ mod tests {
                 None,
                 ClaimVisibility::Hidden,
                 auth_ctx.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -8066,6 +9574,7 @@ mod tests {
                 None,
                 ClaimVisibility::Shown,
                 auth_ctx.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -8081,6 +9590,7 @@ mod tests {
                         None,
                         claims,
                         auth_ctx.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .is_err(),
@@ -8118,13 +9628,14 @@ mod tests {
                 .worker_service
                 .get_oplog(
                     &owned,
-                    OplogIndex::INITIAL,
+                    Some(OplogIndex::INITIAL),
                     None,
                     10,
                     None,
                     None,
                     claims,
                     allowed.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -8138,6 +9649,7 @@ mod tests {
                     None,
                     claims,
                     allowed.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -8148,13 +9660,14 @@ mod tests {
                     .worker_service
                     .get_oplog(
                         &owned,
-                        OplogIndex::INITIAL,
+                        Some(OplogIndex::INITIAL),
                         None,
                         10,
                         None,
                         None,
                         claims,
                         denied.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .is_err()
@@ -8170,6 +9683,7 @@ mod tests {
                         None,
                         claims,
                         denied.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .is_err()
@@ -8216,12 +9730,18 @@ mod tests {
 
         harness
             .worker_service
-            .activate_plugin(&owned, PluginPriority(7), None, auth_ctx.clone())
+            .activate_plugin(
+                &owned,
+                PluginPriority(7),
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         harness
             .worker_service
-            .deactivate_plugin(&owned, PluginPriority(7), None, auth_ctx)
+            .deactivate_plugin(&owned, PluginPriority(7), None, auth_ctx, Surface::Rest)
             .await
             .unwrap();
         assert_eq!(
@@ -8247,6 +9767,7 @@ mod tests {
                     PluginPriority(7),
                     None,
                     auth_ctx_with_permissions(vec![wrong_permission]),
+                    Surface::Rest,
                 )
                 .await
                 .is_err()
@@ -8288,6 +9809,8 @@ mod tests {
                 }),
                 None,
                 auth_ctx_with_permissions(vec![exact_permission.clone()]),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
             )
             .await
             .unwrap();
@@ -8300,6 +9823,8 @@ mod tests {
                 }),
                 None,
                 auth_ctx_with_permissions(vec![exact_permission]),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
             )
             .await
             .unwrap();
@@ -8318,6 +9843,8 @@ mod tests {
                         AgentVerb::Revert,
                         AgentResourcePattern::OplogIndex(OplogIndex::from_u64(41).into()),
                     )]),
+                    Surface::Rest,
+                    RequestOrigin::EntryPoint,
                 )
                 .await
                 .is_err(),
@@ -8344,10 +9871,17 @@ mod tests {
 
         let missing = harness
             .worker_service
-            .revert_worker(&owned, target(), None, unauthorized.clone())
+            .revert_worker(
+                &owned,
+                target(),
+                None,
+                unauthorized.clone(),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
             .await;
         assert!(
-            matches!(missing, Err(WorkerServiceError::AgentAccessDenied(_))),
+            matches!(missing, Err(WorkerServiceError::AgentAccessDenied { .. })),
             "missing agent: {missing:?}"
         );
 
@@ -8361,16 +9895,30 @@ mod tests {
             .unwrap() = Some("Could not find 1000 invocations to revert".to_string());
         let existing = harness
             .worker_service
-            .revert_worker(&owned, target(), None, unauthorized)
+            .revert_worker(
+                &owned,
+                target(),
+                None,
+                unauthorized,
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
             .await;
         assert!(
-            matches!(existing, Err(WorkerServiceError::AgentAccessDenied(_))),
+            matches!(existing, Err(WorkerServiceError::AgentAccessDenied { .. })),
             "an unauthorized caller learns that the agent exists: {existing:?}"
         );
 
         let authorized = harness
             .worker_service
-            .revert_worker(&owned, target(), None, AuthCtx::system())
+            .revert_worker(
+                &owned,
+                target(),
+                None,
+                AuthCtx::system(),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
             .await;
         assert!(
             matches!(authorized, Err(WorkerServiceError::GolemError(_))),
@@ -8463,7 +10011,7 @@ mod tests {
                 harness.component_revision,
                 golem_common::model::InvocationId::new(),
                 AccountId::new(),
-                HashMap::new(),
+                Vec::new(),
                 golem_api_grpc::proto::golem::worker::AgentMetadata::default(),
                 OplogIndex::INITIAL,
                 Vec::new(),
@@ -8488,7 +10036,7 @@ mod tests {
                     harness.component_revision,
                     golem_common::model::InvocationId::new(),
                     AccountId::new(),
-                    HashMap::new(),
+                    Vec::new(),
                     golem_api_grpc::proto::golem::worker::AgentMetadata::default(),
                     OplogIndex::INITIAL,
                     Vec::new(),
@@ -8532,6 +10080,7 @@ mod tests {
                     harness.worker_service.agent_types =
                         agent_type_resolver(Arc::new(TestRegistryService {
                             removed: false,
+                            older: Vec::new(),
                             provisional_tool_state: None,
                             resolved: ResolvedAgentType {
                                 registered_agent_type: RegisteredAgentType {
@@ -8602,6 +10151,7 @@ mod tests {
                         FileByteSelection::Full,
                         harness.environment_id,
                         AccountId::new(),
+                        Surface::Rest,
                     )
                     .await;
                 let readable = matches!(state, "existing" | "retained-owner")
@@ -8639,6 +10189,62 @@ mod tests {
                 assert!(harness.worker_client.invoked_targets().is_empty());
             }
         }
+    }
+
+    #[test]
+    async fn a_mounted_read_decides_on_the_escaped_path_and_sends_the_raw_path() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        *harness.worker_client.metadata_canonical_key.lock().unwrap() =
+            Some(harness.agent_key().to_string());
+        let constructor = harness.constructor();
+        // A mounted route takes the raw path, so its asterisk is file name text. The
+        // permission of the read names the file by its escaped form, in which the asterisk is
+        // not a wildcard.
+        let paths = ["/public/a*b.log", "/public/*", "/public/plain.txt"];
+
+        for raw in paths {
+            harness
+                .worker_service
+                .read_mounted_file(
+                    harness.component_id,
+                    &harness.agent_type_name,
+                    Some(&constructor),
+                    AgentBinding::Constructor,
+                    raw,
+                    FileByteSelection::Full,
+                    harness.environment_id,
+                    AccountId::new(),
+                    Surface::HttpRoute,
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            *harness.worker_client.file_paths.lock().unwrap(),
+            paths.map(str::to_string)
+        );
+        let decided = harness
+            .worker_service
+            .decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.operation.name()
+                    == golem_common::model::authority::CatalogOperation::ReadFile
+            })
+            .flat_map(|request| request.operation.parts().to_vec())
+            .map(|part| part.resource)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decided,
+            ["/public/a\\*b.log", "/public/\\*", "/public/plain.txt"]
+                .map(|escaped| golem_common::model::authority::Resource::Path(escaped.to_string()))
+        );
     }
 
     #[test]
@@ -8692,6 +10298,7 @@ mod tests {
             harness.create_request(false),
             None,
             Caller::anonymous(),
+            Surface::Rest,
         );
         let deploy = async {
             gate.started.acquire().await.unwrap().forget();
@@ -8711,6 +10318,62 @@ mod tests {
         assert_eq!(
             *harness.worker_client.created_callers.lock().unwrap(),
             vec![Caller::anonymous()]
+        );
+    }
+
+    /// A create route gives the worker service the caller of the verified session. That caller
+    /// is the scope of the route's idempotency key: a signed-in caller's retry names the first
+    /// agent, another caller gets another agent, and an anonymous caller has no scope.
+    #[test]
+    async fn a_create_route_scopes_the_idempotency_key_by_its_caller() {
+        use golem_common::model::Timestamp;
+        use golem_common::model::caller::{Claims, Pair, UserPrincipal};
+
+        let harness = RestHarness::new(AgentMode::Durable);
+        let key = IdempotencyKey::new("create-key".to_string());
+        let user = |subject: &str| {
+            Caller::entry(Principal::User(UserPrincipal {
+                pair: Pair::new("https://idp.example", subject),
+                claims: Claims::from_json(format!(r#"{{"sub":"{subject}"}}"#)).unwrap(),
+                authenticated_at: "2026-01-02T03:04:05.678Z".parse::<Timestamp>().unwrap(),
+            }))
+        };
+        let create = |caller: Caller| {
+            let harness = &harness;
+            let key = key.clone();
+            async move {
+                harness
+                    .worker_service
+                    .create_mounted_agent(
+                        harness.component_id,
+                        harness.environment_id,
+                        &harness.agent_type_name,
+                        harness.create_request(false),
+                        Some(key),
+                        caller,
+                        Surface::HttpRoute,
+                    )
+                    .await
+                    .unwrap()
+                    .agent_id
+            }
+        };
+
+        let of_alice = create(user("alice")).await;
+        assert_eq!(
+            of_alice,
+            AgentId::idempotent_create(
+                harness.environment_id,
+                test_type_id(),
+                &IdempotencyScope::of(&user("alice")).expect("a user has a pair"),
+                &key,
+            )
+        );
+        assert_eq!(of_alice, create(user("alice")).await);
+        assert_ne!(of_alice, create(user("bob")).await);
+        assert_ne!(
+            create(Caller::anonymous()).await,
+            create(Caller::anonymous()).await
         );
     }
 
@@ -8761,6 +10424,7 @@ mod tests {
                 None,
                 None,
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -8774,6 +10438,7 @@ mod tests {
                 Some(explicit.clone()),
                 None,
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -8807,6 +10472,7 @@ mod tests {
                     None,
                     None,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -8848,6 +10514,7 @@ mod tests {
                 None,
                 Some(requester.clone()),
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -8863,6 +10530,608 @@ mod tests {
         );
     }
 
+    /// The surface of `positive` for an account, as `auth_ctx_with_permissions` builds it.
+    fn surface(positive: Vec<PermissionTarget>) -> EffectiveSurface {
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive,
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        }
+    }
+
+    /// Every permission on every agent, and the view of every environment.
+    fn every_agent_permission() -> Vec<PermissionTarget> {
+        vec![
+            PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: None,
+                resource: AgentResourcePattern::Any,
+            }),
+            PermissionTarget::Environment(ClassPermissionTarget {
+                owner: golem_common::model::card::owner::EnvironmentOwnerPattern::AnyEnvironments,
+                verb: Some(golem_common::model::card::EnvironmentVerb::View),
+                resource: golem_common::model::card::EnvironmentResourcePattern::Any,
+            }),
+        ]
+    }
+
+    /// `admin` acting as `target`, with `target`'s surface.
+    fn impersonating(
+        admin: AccountId,
+        target: AccountId,
+        positive: Vec<PermissionTarget>,
+    ) -> AuthCtx {
+        AuthCtx::admin_impersonation(
+            admin,
+            target,
+            AccountEmail::new("target@golem"),
+            BTreeSet::new(),
+            golem_common::model::plan::PlanId::new(),
+            surface(positive),
+        )
+    }
+
+    /// The caller that an account token of `account_id` names, written out field by field.
+    fn account_caller(harness: &RestHarness, account_id: AccountId) -> Caller {
+        let principal = Principal::Account(golem_common::model::caller::AccountPrincipal {
+            issuer: harness.worker_service.golem_issuer.to_string(),
+            account_id,
+            authentication: golem_common::model::caller::AccountAuthentication::ApiToken,
+        });
+        Caller {
+            original: principal.clone(),
+            immediate: principal,
+            tokens: Vec::new(),
+        }
+    }
+
+    /// The controls, in this order: simulate-crash, resume, update, activate and deactivate a
+    /// plugin, revert, cancel by key, and cancel by invocation ID.
+    const CONTROLS: [&str; 8] = [
+        "simulate-crash",
+        "resume",
+        "update",
+        "activate-plugin",
+        "deactivate-plugin",
+        "revert",
+        "cancel-invocation",
+        "cancel-invocation",
+    ];
+
+    /// Sends every control of `CONTROLS` on the harness's agent with `auth`, and returns the
+    /// decision requests that each control made.
+    async fn send_every_control(
+        harness: &RestHarness,
+        auth: AuthCtx,
+    ) -> Vec<Vec<golem_common::model::authority::AuthorizationRequest>> {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind, InvocationLifecycleState,
+        };
+        let agent_id = harness.keyed_agent_id();
+        let owned = harness.owned(&agent_id);
+        let service = &harness.worker_service;
+        let mut decisions = Vec::new();
+        let mut decided = |service: &WorkerService| {
+            let made = std::mem::take(&mut *service.decisions.lock().unwrap());
+            assert!(!made.is_empty(), "a control made no decision");
+            decisions.push(made);
+        };
+        service.decisions.lock().unwrap().clear();
+
+        service
+            .simulate_crash(
+                &owned,
+                None,
+                auth.clone(),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .resume(
+                &owned,
+                false,
+                false,
+                None,
+                None,
+                auth.clone(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .update(
+                &owned,
+                AgentUpdateMode::Automatic,
+                ComponentRevision::new(1).unwrap(),
+                false,
+                None,
+                None,
+                auth.clone(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .activate_plugin(&owned, PluginPriority(7), None, auth.clone(), Surface::Rest)
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .deactivate_plugin(&owned, PluginPriority(7), None, auth.clone(), Surface::Rest)
+            .await
+            .unwrap();
+        decided(service);
+        service
+            .revert_worker(
+                &owned,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: OplogIndex::from_u64(42),
+                }),
+                None,
+                auth.clone(),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        let by_key = golem_common::model::InvocationId(Uuid::new_v4());
+        service
+            .cancel_invocation(
+                &owned,
+                &IdempotencyKey::new(by_key.0.to_string()),
+                None,
+                None,
+                auth.clone(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        let by_id = golem_common::model::InvocationId(Uuid::new_v4());
+        *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+            by_id,
+            InvocationLifecycleState::Pending,
+            InvocationKind::Method,
+            None,
+        ));
+        service
+            .cancel_invocation_by_id(
+                harness.environment_id,
+                &golem_common::model::OwnedInvocationId::new(agent_id, by_id),
+                auth,
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        decided(service);
+        decisions
+    }
+
+    /// The controls that reached the executor since the last call, with their requesters.
+    fn take_control_requesters(harness: &RestHarness) -> Vec<(&'static str, Caller)> {
+        std::mem::take(&mut *harness.worker_client.control_requesters.lock().unwrap())
+    }
+
+    /// The worker service's own interrupt and cancel ask as `AuthCtx::System` and name no
+    /// caller, as the cleanup of an unfinished HTTP session does. They reach the executor
+    /// without a requester, so their effects name none. The interrupt is no management
+    /// operation: it makes no decision.
+    #[test]
+    async fn the_services_own_interrupt_and_cancel_send_no_requester() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let owned = harness.owned(&harness.keyed_agent_id());
+        let service = &harness.worker_service;
+        harness.worker_client.effects.lock().unwrap().clear();
+        service.decisions.lock().unwrap().clear();
+
+        service.interrupt(&owned).await.unwrap();
+        service
+            .cancel_invocation(
+                &owned,
+                &IdempotencyKey::new(Uuid::new_v4().to_string()),
+                None,
+                None,
+                AuthCtx::System,
+                Surface::HttpRoute,
+            )
+            .await
+            .unwrap();
+
+        let effects = harness
+            .worker_client
+            .effects
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|effect| *effect != "metadata")
+            .collect::<Vec<_>>();
+        assert_eq!(effects, vec!["interrupt", "cancel-invocation"]);
+        assert!(take_control_requesters(&harness).is_empty());
+        let operations = service
+            .decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|decision| decision.operation.name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            operations,
+            vec![golem_common::model::authority::CatalogOperation::CancelInvocation]
+        );
+    }
+
+    /// Every control carries the acting account to the executor: the user's own account, and
+    /// under admin impersonation the admin's account, not the impersonated one. The requester is
+    /// the caller of each decision of the control, and the impersonated account's authority
+    /// still decides.
+    #[test]
+    async fn every_control_sends_the_acting_account_as_its_requester() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let user = AccountId::new();
+        let admin = AccountId::new();
+        let target = AccountId::new();
+        for (name, auth, actor, authority) in [
+            (
+                "user",
+                AuthCtx::agent_with_effective_surface(
+                    user,
+                    AccountEmail::new("user@golem"),
+                    surface(every_agent_permission()),
+                ),
+                user,
+                user,
+            ),
+            (
+                "admin impersonation",
+                impersonating(admin, target, every_agent_permission()),
+                admin,
+                target,
+            ),
+        ] {
+            let decisions = send_every_control(&harness, auth).await;
+            let requesters = take_control_requesters(&harness);
+            let expected = account_caller(&harness, actor);
+
+            assert_eq!(
+                requesters
+                    .iter()
+                    .map(|(control, _)| *control)
+                    .collect::<Vec<_>>(),
+                CONTROLS,
+                "{name}: a control did not reach the executor"
+            );
+            for (control, requester) in &requesters {
+                assert_eq!(
+                    requester, &expected,
+                    "{name}: {control} sent another requester"
+                );
+            }
+            let authority = account_caller(&harness, authority).immediate;
+            for ((control, requester), decisions) in requesters.iter().zip(&decisions) {
+                for decision in decisions {
+                    assert_eq!(
+                        &decision.caller, requester,
+                        "{name}: {control} recorded a caller that its decision did not name"
+                    );
+                    assert!(
+                        decision.principal.same_record(&authority),
+                        "{name}: {control} was decided on the authority of {:?}",
+                        decision.principal
+                    );
+                }
+            }
+        }
+    }
+
+    /// Under admin impersonation, the impersonated account's cards decide: without the
+    /// permission the control is denied and nothing reaches the executor.
+    #[test]
+    async fn an_impersonated_control_is_decided_by_the_target_account() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let owned = harness.owned(&harness.keyed_agent_id());
+        let without_simulate_crash = vec![
+            agent_target(
+                &harness.keyed_agent_id(),
+                AgentVerb::View,
+                AgentResourcePattern::Empty,
+            ),
+            every_agent_permission().remove(1),
+        ];
+
+        let denied = harness
+            .worker_service
+            .simulate_crash(
+                &owned,
+                None,
+                impersonating(AccountId::new(), AccountId::new(), without_simulate_crash),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
+            .await;
+
+        assert!(
+            denied.is_err(),
+            "the admin's impersonation was not decided by the target"
+        );
+        assert!(take_control_requesters(&harness).is_empty());
+    }
+
+    /// A request that names its caller, as an agent's resume, revert or cancel does, records that
+    /// caller and is decided for it.
+    #[test]
+    async fn a_control_that_names_its_caller_records_that_caller() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let owned = harness.owned(&harness.keyed_agent_id());
+        let named = Caller {
+            original: account_caller(&harness, AccountId::new()).original,
+            immediate: Principal::Anonymous,
+            tokens: Vec::new(),
+        };
+        let service = &harness.worker_service;
+        service.decisions.lock().unwrap().clear();
+
+        service
+            .resume(
+                &owned,
+                false,
+                false,
+                None,
+                Some(named.clone()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        service
+            .revert_worker_prepared(
+                &owned,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: OplogIndex::from_u64(42),
+                }),
+                None,
+                None,
+                Some(named.clone()),
+                AuthCtx::system(),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
+            .await
+            .unwrap();
+        service
+            .cancel_invocation(
+                &owned,
+                &IdempotencyKey::new(Uuid::new_v4().to_string()),
+                None,
+                Some(named.clone()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            take_control_requesters(&harness),
+            vec![
+                ("resume", named.clone()),
+                ("revert", named.clone()),
+                ("cancel-invocation", named.clone()),
+            ]
+        );
+        let decisions = std::mem::take(&mut *service.decisions.lock().unwrap());
+        assert!(!decisions.is_empty());
+        for decision in decisions {
+            assert_eq!(decision.caller, named, "a decision named another caller");
+        }
+    }
+
+    /// An agent's resume, revert and cancel through the internal gRPC API must carry their
+    /// caller: without one they are refused, and with one the service receives exactly it. A
+    /// wake needs no caller: the service names the account of its auth context. A wake is still
+    /// decided as a resume: without the Resume permission it is refused before the executor.
+    #[test]
+    async fn an_agents_control_records_the_caller_that_it_carries() {
+        use crate::grpcapi::worker::WorkerGrpcApi;
+        use golem_api_grpc::proto::golem::worker::v1::worker_service_server::WorkerService as _;
+        use golem_api_grpc::proto::golem::worker::v1::{
+            AgentError, CancelInvocationRequest, ResumeWorkerRequest, RevertWorkerRequest,
+            agent_error, cancel_invocation_response, resume_worker_response,
+            revert_worker_response,
+        };
+
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let agent_id = harness.keyed_agent_id();
+        let environment_id = harness.environment_id;
+        let system_caller = harness.worker_service.rest_caller(&AuthCtx::system());
+        let may_resume = auth_ctx_with_permissions(vec![agent_target(
+            &agent_id,
+            AgentVerb::Resume,
+            AgentResourcePattern::Empty,
+        )]);
+        let may_not_resume = auth_ctx_with_permissions(Vec::new());
+        let resuming_account = harness.worker_service.rest_caller(&may_resume);
+        let named = Caller {
+            original: account_caller(&harness, AccountId::new()).original,
+            immediate: Principal::Anonymous,
+            tokens: Vec::new(),
+        };
+        let RestHarness {
+            worker_service,
+            worker_client,
+            ..
+        } = harness;
+        let api = WorkerGrpcApi::new(Arc::new(worker_service));
+        let take_control_requesters =
+            || std::mem::take(&mut *worker_client.control_requesters.lock().unwrap());
+        let refused = |error: Option<AgentError>| {
+            matches!(
+                error.and_then(|error| error.error),
+                Some(agent_error::Error::BadRequest(body)) if body.errors == vec!["caller is missing".to_string()]
+            )
+        };
+        let resume = |caller: Option<Caller>| ResumeWorkerRequest {
+            agent_id: Some(agent_id.into()),
+            force: Some(false),
+            auth_ctx: Some(AuthCtx::system().into()),
+            environment_id: Some(environment_id.into()),
+            expected_fingerprint: None,
+            wake: false,
+            caller: caller.map(Into::into),
+        };
+        let revert = |caller: Option<Caller>| RevertWorkerRequest {
+            agent_id: Some(agent_id.into()),
+            target: Some(
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: OplogIndex::from_u64(42),
+                })
+                .into(),
+            ),
+            auth_ctx: Some(AuthCtx::system().into()),
+            resolved_revert: None,
+            environment_id: Some(environment_id.into()),
+            caller: caller.map(Into::into),
+        };
+        let cancel = |caller: Option<Caller>| CancelInvocationRequest {
+            agent_id: Some(agent_id.into()),
+            idempotency_key: Some(Uuid::new_v4().into()),
+            auth_ctx: Some(AuthCtx::system().into()),
+            environment_id: Some(environment_id.into()),
+            caller: caller.map(Into::into),
+        };
+
+        let resume_response = api
+            .resume_worker(tonic::Request::new(resume(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(refused(match resume_response.result {
+            Some(resume_worker_response::Result::Error(error)) => Some(error),
+            _ => None,
+        }));
+        let revert_response = api
+            .revert_worker(tonic::Request::new(revert(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(refused(match revert_response.result {
+            Some(revert_worker_response::Result::Error(error)) => Some(error),
+            _ => None,
+        }));
+        let cancel_response = api
+            .cancel_invocation(tonic::Request::new(cancel(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(refused(match cancel_response.result {
+            Some(cancel_invocation_response::Result::Error(error)) => Some(error),
+            _ => None,
+        }));
+        assert!(
+            take_control_requesters().is_empty(),
+            "a control without a caller reached the executor"
+        );
+
+        let wake_response = api
+            .resume_worker(tonic::Request::new(ResumeWorkerRequest {
+                wake: true,
+                ..resume(None)
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(
+                wake_response.result,
+                Some(resume_worker_response::Result::Success(_))
+            ),
+            "a wake without a caller was refused: {:?}",
+            wake_response.result
+        );
+        assert_eq!(take_control_requesters(), vec![("resume", system_caller)]);
+
+        let wake_as = |auth: &AuthCtx| ResumeWorkerRequest {
+            auth_ctx: Some(auth.clone().into()),
+            wake: true,
+            ..resume(None)
+        };
+        let denied_wake = api
+            .resume_worker(tonic::Request::new(wake_as(&may_not_resume)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(
+                denied_wake.result,
+                Some(resume_worker_response::Result::Error(_))
+            ),
+            "a wake without the Resume permission was accepted: {:?}",
+            denied_wake.result
+        );
+        assert!(
+            take_control_requesters().is_empty(),
+            "a wake without the Resume permission reached the executor"
+        );
+        let allowed_wake = api
+            .resume_worker(tonic::Request::new(wake_as(&may_resume)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(
+                allowed_wake.result,
+                Some(resume_worker_response::Result::Success(_))
+            ),
+            "a wake with the Resume permission was refused: {:?}",
+            allowed_wake.result
+        );
+        assert_eq!(
+            take_control_requesters(),
+            vec![("resume", resuming_account)]
+        );
+
+        api.resume_worker(tonic::Request::new(resume(Some(named.clone()))))
+            .await
+            .unwrap();
+        api.revert_worker(tonic::Request::new(revert(Some(named.clone()))))
+            .await
+            .unwrap();
+        api.cancel_invocation(tonic::Request::new(cancel(Some(named.clone()))))
+            .await
+            .unwrap();
+        assert_eq!(
+            take_control_requesters(),
+            vec![
+                ("resume", named.clone()),
+                ("revert", named.clone()),
+                ("cancel-invocation", named),
+            ]
+        );
+    }
+
     #[test]
     async fn rest_create_records_the_account_caller() {
         let harness = RestHarness::new(AgentMode::Durable);
@@ -8875,6 +11144,7 @@ mod tests {
                 harness.create_request(true),
                 None,
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -8908,6 +11178,7 @@ mod tests {
                 harness.create_request(true),
                 None,
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -8943,6 +11214,7 @@ mod tests {
                     harness.create_request(keyed),
                     None,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap_err();
@@ -8959,7 +11231,10 @@ mod tests {
     async fn create_agent_rest_without_a_key_derives_a_retry_stable_id_from_the_idempotency_key() {
         let harness = RestHarness::new(AgentMode::Durable);
         let auth = scoped_invocation_auth();
-        let scope = auth.idempotency_scope().unwrap();
+        let scope = harness
+            .worker_service
+            .rest_idempotency_scope(&auth)
+            .unwrap();
         let key = IdempotencyKey::new("create-key".to_string());
 
         let mut created = Vec::new();
@@ -8973,18 +11248,15 @@ mod tests {
                         harness.create_request(false),
                         Some(key.clone()),
                         auth.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap()
                     .agent_id,
             );
         }
-        let expected = AgentId::idempotent_create(
-            harness.environment_id,
-            test_type_id(),
-            &scope.to_string(),
-            &key,
-        );
+        let expected =
+            AgentId::idempotent_create(harness.environment_id, test_type_id(), &scope, &key);
         assert_eq!(created, vec![expected, expected]);
         assert_ne!(expected, harness.keyed_agent_id());
 
@@ -8999,6 +11271,7 @@ mod tests {
                         harness.create_request(false),
                         None,
                         auth.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap()
@@ -9020,6 +11293,104 @@ mod tests {
         );
     }
 
+    /// The scope of the idempotency key of a create is the pair of the original caller, which
+    /// for a REST request is the pair of the account.
+    #[test]
+    async fn create_agent_rest_scopes_the_idempotency_key_by_the_original_caller() {
+        use golem_common::model::auth::AccountRole;
+        use golem_common::model::plan::PlanId;
+        use golem_service_base::model::auth::UserAuthCtx;
+        use std::collections::BTreeSet;
+
+        let harness = RestHarness::new(AgentMode::Durable);
+        let key = IdempotencyKey::new("create-key".to_string());
+        let surface = || EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![PermissionTarget::Agent(ClassPermissionTarget {
+                    owner: AgentOwnerPattern::AnyAgents,
+                    verb: None,
+                    resource: AgentResourcePattern::Any,
+                })],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        };
+        let email = || AccountEmail::new("caller@golem");
+        let as_user = |account_id| {
+            AuthCtx::User(UserAuthCtx {
+                account_id,
+                account_email: email(),
+                account_plan_id: PlanId(uuid::Uuid::nil()),
+                account_roles: BTreeSet::<AccountRole>::new(),
+                effective_surface: surface(),
+                delegation_surface: None,
+                authenticated_by: None,
+            })
+        };
+        let as_agent =
+            |account_id| AuthCtx::agent_with_effective_surface(account_id, email(), surface());
+        let as_admin = |admin, target| {
+            AuthCtx::admin_impersonation(
+                admin,
+                target,
+                email(),
+                BTreeSet::new(),
+                PlanId(uuid::Uuid::nil()),
+                surface(),
+            )
+        };
+        let create = |auth: AuthCtx| {
+            let harness = &harness;
+            let key = key.clone();
+            async move {
+                harness
+                    .worker_service
+                    .create_agent_rest(
+                        harness.environment_id,
+                        &harness.agent_type_name,
+                        harness.create_request(false),
+                        Some(key),
+                        auth,
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap()
+                    .agent_id
+            }
+        };
+        let account = AccountId::new();
+        let admin = AccountId::new();
+
+        let first = create(as_user(account)).await;
+        let expected = AgentId::idempotent_create(
+            harness.environment_id,
+            test_type_id(),
+            &IdempotencyScope::of(&harness.worker_service.rest_caller(&as_user(account)))
+                .expect("an account has a pair"),
+            &key,
+        );
+        assert_eq!(first, expected);
+        // One original caller gets one agent, whatever kind of authority its request has.
+        assert_eq!(first, create(as_user(account)).await);
+        assert_eq!(first, create(as_agent(account)).await);
+        // Two original callers never share a key.
+        assert_ne!(first, create(as_user(AccountId::new())).await);
+        // An admin that acts as the account does not get the agent of the account, and two
+        // admins do not share an agent.
+        let of_the_admin = create(as_admin(admin, account)).await;
+        assert_ne!(first, of_the_admin);
+        assert_eq!(of_the_admin, create(as_admin(admin, account)).await);
+        assert_ne!(
+            of_the_admin,
+            create(as_admin(AccountId::new(), account)).await
+        );
+        // A system request has no caller scope: the key is ignored, and each create is new.
+        let of_the_system = create(AuthCtx::system()).await;
+        assert_ne!(of_the_system, create(AuthCtx::system()).await);
+        assert_ne!(first, of_the_system);
+    }
+
     #[test]
     async fn lookup_distinguishes_an_authorized_key_collision_from_absence() {
         let harness = RestHarness::new(AgentMode::Durable);
@@ -9031,6 +11402,7 @@ mod tests {
                     parameters: empty_json_tuple(),
                 },
                 auth,
+                Surface::Rest,
             )
         };
         assert!(matches!(
@@ -9082,6 +11454,7 @@ mod tests {
                         harness.create_request(false),
                         Some(key),
                         auth,
+                        Surface::Rest,
                     )
                     .await
                     .unwrap()
@@ -9156,6 +11529,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 AuthCtx::system(),
                 |_, _| panic!("stream resolver called for a stream-free input"),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -9281,6 +11655,7 @@ mod tests {
                     Box::pin(stream::empty()),
                     AuthCtx::system(),
                     |_, _| panic!("stream-free input"),
+                    Surface::Rest,
                 )
                 .await;
             if case == "existing" {
@@ -9346,6 +11721,7 @@ mod tests {
                     Box::pin(stream::empty()),
                     AuthCtx::system(),
                     |_, _| panic!("rejected input"),
+                    Surface::Rest,
                 )
                 .await;
             assert!(matches!(
@@ -9384,6 +11760,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 AuthCtx::system(),
                 |_, _| panic!("stream-free input"),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -9404,6 +11781,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 AuthCtx::system(),
                 |_, _| panic!("stream resolver called for a rejected start"),
+                Surface::Rest,
             )
             .await;
 
@@ -9447,6 +11825,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 AuthCtx::system(),
                 |_, _| panic!("stream bindings must wait for the selected execution schema"),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -9487,6 +11866,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 AuthCtx::system(),
                 |_, _| panic!("stream resolver called for a stream-free input"),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -9514,6 +11894,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 AuthCtx::system(),
                 |_, _| panic!("stream resolver called for a stream-free input"),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -9554,7 +11935,13 @@ mod tests {
 
         let _responses = harness
             .worker_service
-            .invoke_agent_session(start, Box::pin(stream::empty()), true, AuthCtx::system())
+            .invoke_agent_session(
+                start,
+                Box::pin(stream::empty()),
+                true,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
 
@@ -9585,7 +11972,7 @@ mod tests {
         let stale_caller = resume.caller.clone();
         let _responses = harness
             .worker_service
-            .resume_public_agent_session(resume, Box::pin(stream::empty()), auth)
+            .resume_public_agent_session(resume, Box::pin(stream::empty()), auth, Surface::Rest)
             .await
             .unwrap();
 
@@ -9626,6 +12013,7 @@ mod tests {
                 takeover.clone(),
                 Box::pin(stream::empty()),
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -9677,7 +12065,12 @@ mod tests {
 
         let _responses = harness
             .worker_service
-            .resume_agent_session(resume, Box::pin(stream::empty()), AuthCtx::system())
+            .resume_agent_session(
+                resume,
+                Box::pin(stream::empty()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
 
@@ -9702,7 +12095,12 @@ mod tests {
 
         let error = match harness
             .worker_service
-            .resume_public_agent_session(resume, Box::pin(stream::empty()), AuthCtx::system())
+            .resume_public_agent_session(
+                resume,
+                Box::pin(stream::empty()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
         {
             Err(error) => error,
@@ -9731,14 +12129,22 @@ mod tests {
 
         let error = match harness
             .worker_service
-            .resume_public_agent_session(harness.public_resume(), Box::pin(stream::empty()), auth)
+            .resume_public_agent_session(
+                harness.public_resume(),
+                Box::pin(stream::empty()),
+                auth,
+                Surface::Rest,
+            )
             .await
         {
             Err(error) => error,
             Ok(_) => panic!("an empty permission surface must reject resume"),
         };
 
-        assert!(matches!(error, WorkerServiceError::AgentAccessDenied(_)));
+        assert!(matches!(
+            error,
+            WorkerServiceError::AgentAccessDenied { .. }
+        ));
         assert_eq!(harness.worker_client.invocation_session_resume_count(), 0);
     }
 
@@ -9793,6 +12199,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 auth,
                 |_, _| panic!("stream resolver called before authorization"),
+                Surface::Rest,
             )
             .await
         {
@@ -9890,6 +12297,8 @@ mod tests {
                         Caller::anonymous().into(),
                         None,
                         fingerprint,
+                        false,
+                        Surface::Rest,
                     )
                     .await
                     .unwrap();
@@ -9952,6 +12361,8 @@ mod tests {
                 Caller::anonymous().into(),
                 None,
                 fingerprint,
+                false,
+                Surface::Rest,
             )
         };
 
@@ -10006,6 +12417,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 true,
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await;
         assert!(
@@ -10024,6 +12436,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 true,
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await;
         assert!(
@@ -10094,6 +12507,8 @@ mod tests {
                     Caller::anonymous().into(),
                     None,
                     None,
+                    false,
+                    Surface::Rest,
                 )
                 .await;
             assert!(result.is_ok(), "unexpected result: {result:?}");
@@ -10168,6 +12583,7 @@ mod tests {
             components.get_current_by_id(a.id).await.unwrap();
             let agent_types = agent_type_resolver(Arc::new(TestRegistryService {
                 removed: false,
+                older: Vec::new(),
                 provisional_tool_state: None,
                 resolved: ResolvedAgentType {
                     registered_agent_type: RegisteredAgentType {
@@ -10274,6 +12690,7 @@ mod tests {
                 harness.worker_service.agent_resolution_cache.clone(),
                 agent_types,
                 test_golem_issuer(),
+                crate::service::worker::test_audit::test_audit(),
             ));
             let handler = CallAgentHandler::new(worker_service.clone());
             let mut request = RichRequest::new(
@@ -10322,6 +12739,8 @@ mod tests {
                     Caller::anonymous().into(),
                     None,
                     None,
+                    false,
+                    Surface::Rest,
                 )
             };
             invoke(input)
@@ -10454,8 +12873,11 @@ mod tests {
         let harness = RestHarness::new(AgentMode::Ephemeral);
         let idempotency_key = IdempotencyKey::new("caller-selected-key".to_string());
         let auth = scoped_invocation_auth();
-        let seed = InvocationRequestKey::external(auth.idempotency_scope(), Some(&idempotency_key))
-            .owner_key("run");
+        let seed = InvocationRequestKey::external(
+            harness.worker_service.rest_idempotency_scope(&auth),
+            Some(&idempotency_key),
+        )
+        .owner_key("run");
         let request = harness.invoke_request();
 
         harness
@@ -10488,8 +12910,11 @@ mod tests {
         let harness = RestHarness::new(AgentMode::Ephemeral);
         let idempotency_key = IdempotencyKey::new("scheduled-tool-call".to_string());
         let auth = scoped_invocation_auth();
-        let seed = InvocationRequestKey::external(auth.idempotency_scope(), Some(&idempotency_key))
-            .owner_key("run");
+        let seed = InvocationRequestKey::external(
+            harness.worker_service.rest_idempotency_scope(&auth),
+            Some(&idempotency_key),
+        )
+        .owner_key("run");
         let schedule_at = JiffTimestamp::now();
         let expected_schedule_at = ::prost_types::Timestamp {
             seconds: schedule_at.as_second(),
@@ -10541,6 +12966,7 @@ mod tests {
                     &request_key,
                     "run",
                     &AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -10555,7 +12981,9 @@ mod tests {
         let harness = RestHarness::new(AgentMode::Ephemeral);
         let idempotency_key = IdempotencyKey::new("session-tool-call".to_string());
         let request_key = InvocationRequestKey::external(
-            scoped_invocation_auth().idempotency_scope(),
+            harness
+                .worker_service
+                .rest_idempotency_scope(&scoped_invocation_auth()),
             Some(&idempotency_key),
         );
         let seed = request_key.owner_key("run");
@@ -10574,6 +13002,7 @@ mod tests {
                     &request_key,
                     "run",
                     &AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -10609,6 +13038,7 @@ mod tests {
                 Box::pin(stream::empty()),
                 true,
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -10654,7 +13084,13 @@ mod tests {
             golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32;
         let _responses = harness
             .worker_service
-            .invoke_agent_session(start, Box::pin(stream::empty()), false, AuthCtx::system())
+            .invoke_agent_session(
+                start,
+                Box::pin(stream::empty()),
+                false,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
 
@@ -10752,25 +13188,28 @@ mod tests {
     async fn prepared_session_owners_are_scoped_by_caller_and_operation_and_survive_retry() {
         let harness = RestHarness::new(AgentMode::Ephemeral);
         let raw = IdempotencyKey::from("shared-raw-key");
-        let account = AccountId::new();
+        let scope = |subject: &str| IdempotencyScope::Pair {
+            issuer: "https://issuer.example".to_string(),
+            subject: subject.to_string(),
+        };
         let requests = [
             (
                 InvocationRequestKey::External {
-                    scope: golem_common::model::IdempotencyScope::User(account),
+                    scope: scope("caller"),
                     key: raw.clone(),
                 },
                 "run",
             ),
             (
                 InvocationRequestKey::External {
-                    scope: golem_common::model::IdempotencyScope::User(AccountId::new()),
+                    scope: scope("another-caller"),
                     key: raw.clone(),
                 },
                 "run",
             ),
             (
                 InvocationRequestKey::External {
-                    scope: golem_common::model::IdempotencyScope::User(account),
+                    scope: scope("caller"),
                     key: raw.clone(),
                 },
                 "other",
@@ -10790,6 +13229,7 @@ mod tests {
                     &prepared,
                     method,
                     &AuthCtx::System,
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -10804,7 +13244,13 @@ mod tests {
             target.apply(&mut start);
             let _ = harness
                 .worker_service
-                .invoke_agent_session(start, Box::pin(stream::empty()), true, AuthCtx::System)
+                .invoke_agent_session(
+                    start,
+                    Box::pin(stream::empty()),
+                    true,
+                    AuthCtx::System,
+                    Surface::Rest,
+                )
                 .await
                 .unwrap();
             let (owner, admitted) = harness
@@ -10829,7 +13275,13 @@ mod tests {
             assert_eq!(admitted.idempotency_key, Some(raw.clone().into()));
             let _ = harness
                 .worker_service
-                .invoke_agent_session(admitted, Box::pin(stream::empty()), true, AuthCtx::System)
+                .invoke_agent_session(
+                    admitted,
+                    Box::pin(stream::empty()),
+                    true,
+                    AuthCtx::System,
+                    Surface::Rest,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -10869,6 +13321,7 @@ mod tests {
                     ..Default::default()
                 },
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -10936,6 +13389,7 @@ mod tests {
                     parameters: empty_json_tuple(),
                 },
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -11001,6 +13455,7 @@ mod tests {
                             &agent.agent_id,
                             Default::default(),
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11013,6 +13468,7 @@ mod tests {
                             None,
                             None,
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11025,11 +13481,20 @@ mod tests {
                             Some(&tool),
                             None,
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
                     service
-                        .fork_worker(&agent, None, OplogIndex::INITIAL, None, None, auth.clone())
+                        .fork_worker(
+                            &agent,
+                            None,
+                            OplogIndex::INITIAL,
+                            None,
+                            None,
+                            auth.clone(),
+                            Surface::Rest,
+                        )
                         .await
                         .unwrap_err(),
                     service
@@ -11041,6 +13506,7 @@ mod tests {
                             None,
                             None,
                             auth.clone(),
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11052,6 +13518,8 @@ mod tests {
                             }),
                             None,
                             auth.clone(),
+                            Surface::Rest,
+                            RequestOrigin::EntryPoint,
                         )
                         .await
                         .unwrap_err(),
@@ -11065,6 +13533,7 @@ mod tests {
                             &[],
                             AgentVerb::Invoke,
                             &auth,
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11077,6 +13546,7 @@ mod tests {
                                 tool_name: "weather".into(),
                             },
                             auth,
+                            Surface::Rest,
                         )
                         .await
                         .unwrap_err(),
@@ -11086,7 +13556,7 @@ mod tests {
                         continue;
                     }
                     assert!(
-                        matches!(&error, WorkerServiceError::AgentAccessDenied(id) if *id == agent.agent_id)
+                        matches!(&error, WorkerServiceError::AgentAccessDenied { agent_id, .. } if *agent_id == agent.agent_id)
                             || matches!(
                                 error,
                                 WorkerServiceError::RegistryServiceError(
@@ -11105,9 +13575,12 @@ mod tests {
             ] {
                 let read = harness
                     .worker_service
-                    .get_metadata(&agent, None, auth.clone())
+                    .get_metadata(&agent, None, auth.clone(), Surface::Rest)
                     .await;
-                let delete = harness.worker_service.delete(&agent, None, auth).await;
+                let delete = harness
+                    .worker_service
+                    .delete(&agent, None, auth, Surface::Rest, RequestOrigin::EntryPoint)
+                    .await;
                 for error in [read.unwrap_err(), delete.unwrap_err()] {
                     if allowed {
                         assert!(
@@ -11116,7 +13589,7 @@ mod tests {
                         );
                     } else {
                         assert!(
-                            matches!(error, WorkerServiceError::AgentAccessDenied(_)),
+                            matches!(error, WorkerServiceError::AgentAccessDenied { .. }),
                             "tag={tag}: {error:?}"
                         );
                     }
@@ -11130,15 +13603,26 @@ mod tests {
         for auth in [authorized, auth_ctx_with_permissions(vec![])] {
             let read = harness
                 .worker_service
-                .get_metadata(&missing_environment_agent, None, auth.clone())
+                .get_metadata(
+                    &missing_environment_agent,
+                    None,
+                    auth.clone(),
+                    Surface::Rest,
+                )
                 .await;
             let delete = harness
                 .worker_service
-                .delete(&missing_environment_agent, None, auth)
+                .delete(
+                    &missing_environment_agent,
+                    None,
+                    auth,
+                    Surface::Rest,
+                    RequestOrigin::EntryPoint,
+                )
                 .await;
             for error in [read.unwrap_err(), delete.unwrap_err()] {
                 assert!(
-                    matches!(error, WorkerServiceError::AgentAccessDenied(id) if id == missing_environment_agent.agent_id),
+                    matches!(error, WorkerServiceError::AgentAccessDenied { agent_id, .. } if agent_id == missing_environment_agent.agent_id),
                     "{error:?}"
                 );
             }
@@ -11151,6 +13635,115 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A denied read or cancel of an invocation, or completion of a promise, gets the REST answer
+    /// of an unknown ID of that kind, with the ID that the request names, whether the agent exists
+    /// or not; an operation on the agent keeps the answer of an unknown agent (5.3 Rule 21, D27).
+    #[test]
+    async fn a_denied_invocation_or_promise_id_gets_the_answer_of_an_unknown_one() {
+        use crate::api::common::{ApiEndpointError, RestDenials};
+        use golem_common::model::authority::DesignatedKind;
+        use golem_common::model::card::owner::EnvironmentOwnerPattern;
+        use golem_common::model::card::{EnvironmentResourcePattern, EnvironmentVerb};
+        use golem_common::model::{InvocationId, OwnedInvocationId, PromiseId};
+        use golem_service_base::model::auth::denial::{DenialRenderer, UnknownId};
+
+        /// The code and text of the REST answer.
+        fn answer(error: ApiEndpointError) -> (String, String) {
+            match error {
+                ApiEndpointError::NotFound(body) => (body.0.code, body.0.error),
+                other => panic!("expected a not-found answer, got {other:?}"),
+            }
+        }
+
+        let environment_only =
+            auth_ctx_with_permissions(vec![PermissionTarget::Environment(ClassPermissionTarget {
+                owner: EnvironmentOwnerPattern::AnyEnvironments,
+                verb: Some(EnvironmentVerb::View),
+                resource: EnvironmentResourcePattern::Any,
+            })]);
+        let agent_only =
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: None,
+                resource: AgentResourcePattern::Any,
+            })]);
+        for exists in [false, true] {
+            let harness = RestHarness::new(AgentMode::Durable);
+            if exists {
+                harness
+                    .worker_client
+                    .set_metadata_component_revision(harness.component_revision);
+            }
+            let agent = harness.some_agent_id();
+            let invocation = OwnedInvocationId::new(agent.agent_id, InvocationId(Uuid::new_v4()));
+            let promise = PromiseId {
+                agent_id: agent.agent_id,
+                fingerprint: AgentFingerprint::new(),
+                oplog_idx: OplogIndex::from_u64(7),
+            };
+            // A caller with a grant on every agent may act on an existing one, so it is denied
+            // only for a missing agent, where the environment decides.
+            let mut denied = vec![auth_ctx_with_permissions(vec![]), environment_only.clone()];
+            if !exists {
+                denied.push(agent_only.clone());
+            }
+            for (caller, auth) in denied.into_iter().enumerate() {
+                let service = &harness.worker_service;
+                let case = format!("exists={exists}, caller={caller}");
+                let unknown_invocation = answer(
+                    RestDenials.unknown(&UnknownId::new(DesignatedKind::Invocation, &invocation)),
+                );
+                let read = service
+                    .get_invocation(
+                        agent.environment_id,
+                        &invocation,
+                        ClaimVisibility::Hidden,
+                        auth.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(answer(read.into()), unknown_invocation, "read, {case}");
+                let cancel = service
+                    .cancel_invocation_by_id(
+                        agent.environment_id,
+                        &invocation,
+                        auth.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(answer(cancel.into()), unknown_invocation, "cancel, {case}");
+                let complete = service
+                    .complete_promise(
+                        agent.environment_id,
+                        promise.clone(),
+                        Vec::new(),
+                        auth.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    answer(complete.into()),
+                    answer(RestDenials.unknown(&UnknownId::new(DesignatedKind::Promise, &promise))),
+                    "complete, {case}"
+                );
+                let delete = service
+                    .delete(&agent, None, auth, Surface::Rest, RequestOrigin::EntryPoint)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    answer(delete.into()),
+                    answer(
+                        RestDenials.unknown(&UnknownId::new(DesignatedKind::Agent, agent.agent_id))
+                    ),
+                    "delete, {case}"
+                );
+            }
+        }
     }
 
     /// #3133's answer survives the routing layer, which is the whole point of
@@ -11173,7 +13766,13 @@ mod tests {
 
         let err = harness
             .worker_service
-            .delete(&harness.some_agent_id(), None, AuthCtx::system())
+            .delete(
+                &harness.some_agent_id(),
+                None,
+                AuthCtx::system(),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
             .await
             .expect_err("deleting an agent that is not there must fail");
 
@@ -11211,7 +13810,13 @@ mod tests {
 
         harness
             .worker_service
-            .delete(&agent_id, None, AuthCtx::system())
+            .delete(
+                &agent_id,
+                None,
+                AuthCtx::system(),
+                Surface::Rest,
+                RequestOrigin::EntryPoint,
+            )
             .await
             .unwrap();
 
@@ -11357,7 +13962,12 @@ mod tests {
         };
         let described = harness
             .worker_service
-            .describe_tool_rest(harness.environment_id, request.clone(), AuthCtx::system())
+            .describe_tool_rest(
+                harness.environment_id,
+                request.clone(),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -11373,7 +13983,12 @@ mod tests {
         agent_request.agent_id = Some(harness.keyed_agent_id());
         let described = harness
             .worker_service
-            .describe_tool_rest(harness.environment_id, agent_request, AuthCtx::system())
+            .describe_tool_rest(
+                harness.environment_id,
+                agent_request,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -11422,22 +14037,23 @@ mod tests {
         assert!(
             harness
                 .worker_service
-                .describe_tool_rest(harness.environment_id, request.clone(), auth)
+                .describe_tool_rest(harness.environment_id, request.clone(), auth, Surface::Rest)
                 .await
                 .is_err()
         );
         assert!(components.tool_queries.lock().unwrap().is_empty());
         assert!(harness.worker_client.effects.lock().unwrap().is_empty());
-        request.agent_id = Some(AgentId::external_tool_owner(
-            harness.environment_id,
-            harness.component_id,
-            &IdempotencyKey::fresh(),
-        ));
+        request.agent_id = Some(AgentId::from_parts(0, 1));
         request.component_id = None;
         assert!(
             harness
                 .worker_service
-                .describe_tool_rest(harness.environment_id, request.clone(), AuthCtx::system())
+                .describe_tool_rest(
+                    harness.environment_id,
+                    request.clone(),
+                    AuthCtx::system(),
+                    Surface::Rest
+                )
                 .await
                 .is_err()
         );
@@ -11459,7 +14075,12 @@ mod tests {
         assert!(
             harness
                 .worker_service
-                .describe_tool_rest(harness.environment_id, request, AuthCtx::system())
+                .describe_tool_rest(
+                    harness.environment_id,
+                    request,
+                    AuthCtx::system(),
+                    Surface::Rest
+                )
                 .await
                 .is_err()
         );
@@ -11473,6 +14094,464 @@ mod tests {
         );
     }
 
+    async fn mcp_description_harness(
+        statically_registered: bool,
+        bound: bool,
+    ) -> (
+        RestHarness,
+        Arc<crate::service::component::tests::TestRegistry>,
+    ) {
+        use crate::config::ComponentServiceConfig;
+        use crate::service::component::RemoteComponentService;
+        use crate::service::component::tests::TestRegistry;
+        use golem_common::model::mcp_import::McpImport;
+
+        let (mut harness, components) = tool_description_harness().await;
+        let mut state = components.tool_state.clone().unwrap();
+        if !statically_registered {
+            state.registered_tools.clear();
+        }
+        if !bound {
+            state.tool_bindings.clear();
+        }
+        state.mcp_imports.push(McpImport {
+            url: "https://upstream.example/mcp".into(),
+            auth: None,
+            security_scheme: None,
+            prefix: None,
+            include: None,
+            exclude: None,
+            version: None,
+        });
+        let component = components
+            .components
+            .iter()
+            .find(|component| component.revision == harness.component_revision)
+            .unwrap()
+            .clone();
+        let registry = Arc::new(TestRegistry::new(
+            components.components.clone(),
+            Some(component),
+        ));
+        *registry.deployed_tools.lock().unwrap() = Some(state);
+        harness.worker_service.component_service = Arc::new(RemoteComponentService::new(
+            registry.clone(),
+            &ComponentServiceConfig::default(),
+        ));
+        (harness, registry)
+    }
+
+    #[test]
+    async fn describe_tool_keeps_static_precedence_over_mcp_imports() {
+        for bound in [true, false] {
+            let (harness, registry) = mcp_description_harness(true, bound).await;
+            let result = harness
+                .worker_service
+                .describe_tool_rest(
+                    harness.environment_id,
+                    NativeToolDescribeRequest {
+                        agent_id: None,
+                        component_id: Some(harness.component_id),
+                        tool_name: "weather".into(),
+                    },
+                    scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await;
+            if bound {
+                assert_eq!(
+                    result.unwrap().definition.commands.nodes[0].doc.summary,
+                    "component middleware"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
+                );
+                let invocation = harness
+                    .worker_service
+                    .invoke_tool_rest(
+                        harness.environment_id,
+                        harness.tool_request(),
+                        Some(RestHarness::tool_key()),
+                        scoped_invocation_auth(),
+                        Surface::Rest,
+                    )
+                    .await;
+                assert!(
+                    matches!(invocation, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
+                );
+            }
+            assert!(registry.mcp_requests().is_empty());
+        }
+    }
+
+    #[test]
+    async fn describe_tool_discovers_with_caller_authority_and_preserves_typed_failures() {
+        use golem_common::model::mcp_import::McpImportSource;
+        use golem_mcp_import::tool::{Limits, ProjectedTool};
+        use golem_service_base::model::mcp_import::McpImportObservation;
+
+        for failure in [
+            None,
+            Some(RegistryServiceError::Unauthorized(
+                "inspection denied".into(),
+            )),
+            Some(RegistryServiceError::NotFound("import missing".into())),
+            Some(RegistryServiceError::BadRequest(vec![
+                "invalid import".into(),
+            ])),
+            Some(RegistryServiceError::InternalServerError(
+                "discovery unavailable".into(),
+            )),
+        ] {
+            let (harness, registry) = mcp_description_harness(false, false).await;
+            let source = McpImportSource {
+                environment_id: harness.environment_id,
+                deployment_revision: DeploymentRevision::INITIAL,
+                import_index: 0,
+                upstream_tool_name: String::new(),
+            };
+            let projection = ProjectedTool::new(
+                &serde_json::json!({
+                    "name": "upstream-weather",
+                    "description": "projected weather",
+                    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+                }),
+                "weather",
+                Limits::default(),
+            ).unwrap();
+            registry.set_mcp_observation(Some(match &failure {
+                Some(error) => Err(error.clone()),
+                None => Ok(McpImportObservation {
+                    source: source.clone(),
+                    protocol_version: "2025-06-18".into(),
+                    tools: vec![projection.clone()],
+                    diagnostics: vec![],
+                }),
+            }));
+            let auth = scoped_invocation_auth();
+            let result = harness
+                .worker_service
+                .describe_tool_rest(
+                    harness.environment_id,
+                    NativeToolDescribeRequest {
+                        agent_id: None,
+                        component_id: Some(harness.component_id),
+                        tool_name: "weather".into(),
+                    },
+                    auth.clone(),
+                    Surface::Rest,
+                )
+                .await;
+            match failure {
+                Some(expected) => match result {
+                    Err(WorkerServiceError::RegistryServiceError(actual)) => {
+                        assert_eq!(
+                            std::mem::discriminant(&actual),
+                            std::mem::discriminant(&expected)
+                        );
+                        assert_eq!(actual.to_string(), expected.to_string());
+                    }
+                    other => panic!("expected registry failure, got {other:?}"),
+                },
+                None => {
+                    let described = result.unwrap();
+                    assert_eq!(described.definition, projection.definition);
+                    assert_eq!(described.deployment_revision, DeploymentRevision::INITIAL);
+                }
+            }
+            assert_eq!(registry.mcp_requests(), vec![(source, auth, false)]);
+            assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+            assert!(
+                harness
+                    .worker_client
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    async fn mcp_description_checks_environment_before_discovery() {
+        let (harness, registry) = mcp_description_harness(false, false).await;
+        let auth =
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: None,
+                resource: AgentResourcePattern::Any,
+            })]);
+        let result = harness
+            .worker_service
+            .describe_tool_rest(
+                harness.environment_id,
+                NativeToolDescribeRequest {
+                    agent_id: None,
+                    component_id: Some(harness.component_id),
+                    tool_name: "weather".into(),
+                },
+                auth,
+                Surface::Rest,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(registry.mcp_requests().is_empty());
+        assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+        assert!(
+            harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    async fn mcp_description_and_canonicalization_apply_owner_middleware() {
+        use golem_common::model::mcp_import::McpImportSource;
+        use golem_common::model::tool::{
+            ToolBindingInput, ToolFilesystemAccess, ToolProvisionConfig,
+        };
+        use golem_common::model::tool_middleware::{
+            RegisteredToolMiddleware, ToolMiddlewareInstallation, ToolMiddlewareName,
+            ToolMiddlewareSource,
+        };
+        use golem_common::schema::tool::{
+            CommandIndex, Doc, MonomorphicToolMiddlewareScope, ToolMiddleware, ToolMiddlewareScope,
+        };
+        use golem_mcp_import::tool::{Limits, ProjectedTool};
+        use golem_service_base::model::mcp_import::McpImportObservation;
+        use std::collections::BTreeMap;
+
+        let (harness, registry) = mcp_description_harness(false, false).await;
+        let projection = ProjectedTool::new(
+            &serde_json::json!({
+                "name": "upstream-weather",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+            }),
+            "weather",
+            Limits::default(),
+        )
+        .unwrap();
+        let mut presented = projection.definition.clone();
+        let mut child = presented.commands.nodes[0].clone();
+        child.name = "execute".into();
+        child.aliases = vec!["run".into()];
+        presented.commands.nodes[0].body = None;
+        presented.commands.nodes[0].subcommands = vec![CommandIndex(1)];
+        presented.commands.nodes.push(child);
+        let name = ToolMiddlewareName::try_from("project").unwrap();
+        let middleware = RegisteredToolMiddleware {
+            deployment_revision: DeploymentRevision::INITIAL,
+            release_id: None,
+            definition: ToolMiddleware {
+                name: name.to_string(),
+                version: "1.0.0".into(),
+                aliases: vec![],
+                doc: Doc::default(),
+                parameter_schema: SchemaGraph::empty(),
+                scope: ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
+                    presented: presented.clone(),
+                    expected: Some(projection.definition.clone()),
+                })),
+            },
+            provision: ToolProvisionConfig::default(),
+            source: ToolMiddlewareSource::Component {
+                component_id: harness.component_id,
+                component_revision: harness.component_revision,
+                component_name: ComponentName("middleware:project".into()),
+            },
+            owner_account_id: AccountId::new(),
+            owner_account_email: AccountEmail::new("middleware@example.com"),
+            metadata_version: "0.1.0".into(),
+            metadata_digest: Default::default(),
+        };
+        let installation = ToolMiddlewareInstallation {
+            name: name.clone(),
+            version: Some("1.0.0".into()),
+            parameters: NormalizedJsonValue::new(serde_json::json!({})),
+            account: Some(AccountEmail::new("middleware@example.com")),
+            secret_keys_readable: None,
+            secret_keys_revealable: None,
+            filesystem_access: ToolFilesystemAccess::Denied,
+        };
+        {
+            let mut deployed = registry.deployed_tools.lock().unwrap();
+            let state = deployed.as_mut().unwrap();
+            state.registered_tool_middlewares.insert(name, middleware);
+            state.tool_middleware_configuration.agent_bindings.insert(
+                harness.agent_type_name.clone(),
+                BTreeMap::from([(
+                    ToolName::try_from("weather").unwrap(),
+                    ToolBindingInput {
+                        middleware: Some(vec![installation]),
+                        ..Default::default()
+                    },
+                )]),
+            );
+        }
+        registry.set_mcp_observation(Some(Ok(McpImportObservation {
+            source: McpImportSource {
+                environment_id: harness.environment_id,
+                deployment_revision: DeploymentRevision::INITIAL,
+                import_index: 0,
+                upstream_tool_name: String::new(),
+            },
+            protocol_version: golem_common::model::mcp_import::PROTOCOL_VERSION.into(),
+            tools: vec![projection.clone()],
+            diagnostics: vec![],
+        })));
+        harness
+            .worker_client
+            .set_metadata_component_revision(ComponentRevision::INITIAL);
+        let described = harness
+            .worker_service
+            .describe_tool_rest(
+                harness.environment_id,
+                NativeToolDescribeRequest {
+                    agent_id: Some(harness.keyed_agent_id()),
+                    component_id: None,
+                    tool_name: "weather".into(),
+                },
+                scoped_invocation_auth(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        assert_eq!(described.definition, presented);
+        let component = harness
+            .worker_service
+            .component_service
+            .get_revision(harness.component_id, ComponentRevision::INITIAL)
+            .await
+            .unwrap();
+        let agent = ToolBindingOwner::AgentType {
+            agent_type_name: harness.agent_type_name.clone(),
+        };
+        let baseline = ToolBindingOwner::ComponentBaseline {
+            component_id: harness.component_id,
+        };
+        let auth = scoped_invocation_auth();
+        let service = &harness.worker_service;
+        assert_eq!(
+            service
+                .canonical_tool_command_path(&component, &agent, "weather", &["run".into()], &auth,)
+                .await
+                .unwrap(),
+            vec!["execute".to_string()]
+        );
+        assert!(
+            service
+                .canonical_tool_command_path(&component, &agent, "weather", &[], &auth,)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            service
+                .canonical_tool_command_path(&component, &baseline, "weather", &[], &auth,)
+                .await
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(
+            service
+                .canonical_tool_command_path(
+                    &component,
+                    &baseline,
+                    "weather",
+                    &["run".into()],
+                    &auth,
+                )
+                .await
+                .is_err()
+        );
+        assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+        assert!(
+            harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    async fn standalone_native_and_dynamic_tools_use_registry_tool_ids() {
+        use golem_common::model::InvocationId;
+        use golem_common::model::tool::{HostToolId, ToolSource};
+        let (mut harness, components) = tool_description_harness().await;
+        let mut components = StaticComponentService {
+            components: components.components.clone(),
+            tool_state: components.tool_state.clone(),
+            tool_queries: Mutex::new(Vec::new()),
+            revision_gate: Mutex::new(None),
+        };
+        let name = ToolName::try_from("weather").unwrap();
+        let source = ToolSource::Host {
+            host_tool_id: HostToolId::try_from("native".to_string()).unwrap(),
+            implementation_version: "1".into(),
+        };
+        let state = components.tool_state.as_mut().unwrap();
+        state
+            .registered_tools
+            .get_mut(&name)
+            .unwrap()
+            .registration
+            .source = source.clone();
+        for bindings in state.tool_bindings.values_mut() {
+            if let Some(binding) = bindings.get_mut(&name) {
+                binding.source = source.clone();
+            }
+        }
+        let component = components.components[0].clone();
+        harness.worker_service.component_service = Arc::new(components);
+        let key = InvocationRequestKey::Unkeyed(Uuid::new_v4());
+        let (native, invocation) = harness
+            .worker_service
+            .standalone_tool_owner(&component, "weather", &[], &key)
+            .await
+            .unwrap();
+        assert_eq!(native.type_id(), Some(1u32.try_into().unwrap()));
+        let InvocationRequestKey::Unkeyed(uuid) = key else {
+            unreachable!()
+        };
+        assert_eq!(
+            native,
+            AgentId::standalone_tool_invocation(
+                harness.environment_id,
+                1u32.try_into().unwrap(),
+                InvocationId(uuid)
+            )
+        );
+        assert_eq!(invocation, Some(IdempotencyKey::new(uuid.to_string())));
+
+        let (harness, registry) = mcp_description_harness(false, false).await;
+        let component = harness
+            .worker_service
+            .component_service
+            .get_current_by_id(harness.component_id)
+            .await
+            .unwrap();
+        let (dynamic, invocation) = harness
+            .worker_service
+            .standalone_tool_owner(&component, "weather", &[], &key)
+            .await
+            .unwrap();
+        assert_eq!(
+            dynamic,
+            AgentId::standalone_tool_invocation(
+                harness.environment_id,
+                1u32.try_into().unwrap(),
+                InvocationId(uuid)
+            )
+        );
+        assert_eq!(invocation, Some(IdempotencyKey::new(uuid.to_string())));
+        assert!(registry.mcp_requests().is_empty());
+    }
+
     #[test]
     async fn standalone_tool_trusted_keys_are_stable_and_provenance_separated() {
         let harness = RestHarness::new(AgentMode::Durable);
@@ -11480,7 +14559,13 @@ mod tests {
         request.mode = NativeToolInvocationMode::Schedule;
         harness
             .worker_service
-            .invoke_tool_rest(harness.environment_id, request, None, AuthCtx::system())
+            .invoke_tool_rest(
+                harness.environment_id,
+                request,
+                None,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         let template = harness
@@ -11509,6 +14594,7 @@ mod tests {
                         Box::pin(futures::stream::empty()),
                         true,
                         AuthCtx::system(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap();
@@ -11550,6 +14636,7 @@ mod tests {
                         Some(&ToolName::try_from(name).unwrap()),
                         Some(command),
                         denied.clone(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap_err()
@@ -11562,7 +14649,13 @@ mod tests {
             errors.push(
                 harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, denied.clone())
+                    .get_invocation(
+                        harness.environment_id,
+                        &id,
+                        ClaimVisibility::Hidden,
+                        denied.clone(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -11570,7 +14663,12 @@ mod tests {
             errors.push(
                 harness
                     .worker_service
-                    .cancel_invocation_by_id(harness.environment_id, &id, denied.clone())
+                    .cancel_invocation_by_id(
+                        harness.environment_id,
+                        &id,
+                        denied.clone(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -11615,6 +14713,7 @@ mod tests {
                 request,
                 Some(key.clone()),
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -11683,6 +14782,7 @@ mod tests {
                 request,
                 Some(IdempotencyKey::fresh()),
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -11705,16 +14805,194 @@ mod tests {
     }
 
     #[test]
-    async fn invocation_get_preserves_final_virtual_owner_and_key() {
+    async fn invocation_get_claims_require_permission_for_the_request_entry() {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind, InvocationLifecycleState,
+        };
+        use golem_common::model::authority::DesignatedKind;
+        use golem_common::model::caller::{
+            Claims, Pair, PrincipalRef, PublicCaller, TokenProvenance, UserPrincipal,
+        };
+        use golem_service_base::model::auth::denial::UnknownId;
         let harness = RestHarness::new(AgentMode::Durable);
         harness
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
-        let final_owner = AgentId::external_tool_owner(
-            harness.environment_id,
-            harness.component_id,
-            &IdempotencyKey::from("prepared-owner-seed"),
+        let agent_id = harness.keyed_agent_id();
+        let id = golem_common::model::OwnedInvocationId::new(
+            agent_id,
+            golem_common::model::InvocationId(Uuid::from_u128(83)),
         );
+        // A claims denial answers as the invocation that the request names, not as its agent.
+        let unknown_invocation = UnknownId::new(DesignatedKind::Invocation, &id);
+        *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+            id.id(),
+            InvocationLifecycleState::Pending,
+            InvocationKind::Method,
+            Some("m".into()),
+        ));
+        let caller = Caller {
+            original: Principal::User(UserPrincipal {
+                pair: Pair::new("https://idp.example", "user-17"),
+                claims: Claims::from_json(
+                    r#"{"email":"private@example.com","groups":["support"]}"#.into(),
+                )
+                .unwrap(),
+                authenticated_at: Timestamp::from(1000),
+            }),
+            immediate: Principal::Anonymous,
+            tokens: vec![TokenProvenance {
+                id: Uuid::from_u128(37),
+                maker: Some(PrincipalRef::new(Pair::new(
+                    "https://idp.example",
+                    "maker-9",
+                ))),
+            }],
+        };
+        *harness.worker_client.invocation_caller.lock().unwrap() = Some(caller.clone());
+        for oplog_index in [None, Some(5), Some(6), Some(7)] {
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            if let Some(index) = oplog_index {
+                permissions.push(oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                ));
+            }
+            let auth = auth_ctx_with_permissions(permissions);
+            let hidden = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Hidden,
+                    auth.clone(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hidden.caller,
+                Some(PublicCaller::new(&caller, ClaimVisibility::Hidden))
+            );
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth,
+                    Surface::Rest,
+                )
+                .await;
+            if oplog_index == Some(6) {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
+                    "{shown:?}"
+                );
+            }
+        }
+        // The invocation starts between the reads: its request entry moves from 6 to 9.
+        for (permitted, allowed) in [(vec![6, 9], true), (vec![6], false)] {
+            *harness
+                .worker_client
+                .invocation_request_indexes
+                .lock()
+                .unwrap() = [6, 9].into();
+            harness
+                .worker_client
+                .invocation_caller_reads
+                .lock()
+                .unwrap()
+                .clear();
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            permissions.extend(permitted.into_iter().map(|index| {
+                oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                )
+            }));
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth_ctx_with_permissions(permissions),
+                    Surface::Rest,
+                )
+                .await;
+            if allowed {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+                assert_eq!(
+                    *harness
+                        .worker_client
+                        .invocation_caller_reads
+                        .lock()
+                        .unwrap(),
+                    vec![
+                        InvocationCallerRead::Skip,
+                        InvocationCallerRead::Shown { request_index: 6 },
+                        InvocationCallerRead::Shown { request_index: 9 },
+                    ]
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
+                    "{shown:?}"
+                );
+            }
+        }
+        *harness.worker_client.invocation_caller.lock().unwrap() = None;
+        let unknown = harness
+            .worker_service
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Shown,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(unknown)
+                .unwrap()
+                .get("caller")
+                .is_none()
+        );
+    }
+
+    #[test]
+    async fn invocation_get_preserves_final_owner_and_key() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let final_owner = harness.keyed_agent_id();
         let final_key = IdempotencyKey::fresh();
         let id = golem_common::model::OwnedInvocationId::new(
             final_owner,
@@ -11728,7 +15006,13 @@ mod tests {
         ));
         harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, AuthCtx::System)
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                AuthCtx::System,
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -11750,17 +15034,13 @@ mod tests {
     }
 
     #[test]
-    async fn native_tool_rejects_a_virtual_existing_owner_before_dispatch() {
+    async fn native_tool_rejects_an_untyped_existing_owner_before_dispatch() {
         let harness = RestHarness::new(AgentMode::Durable);
         harness
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
         let mut request = harness.tool_request();
-        request.agent_id = Some(AgentId::external_tool_owner(
-            harness.environment_id,
-            harness.component_id,
-            &IdempotencyKey::fresh(),
-        ));
+        request.agent_id = Some(AgentId::from_parts(0, 1));
         request.component_id = None;
 
         let result = harness
@@ -11770,6 +15050,7 @@ mod tests {
                 request,
                 Some(RestHarness::tool_key()),
                 AuthCtx::system(),
+                Surface::Rest,
             )
             .await;
         assert!(
@@ -11816,6 +15097,7 @@ mod tests {
                     harness.tool_request(),
                     Some(RestHarness::tool_key()),
                     auth,
+                    Surface::Rest,
                 )
                 .await
                 .is_err()
@@ -11839,7 +15121,7 @@ mod tests {
             assert!(matches!(
                 harness
                     .worker_service
-                    .get_metadata(&id, None, AuthCtx::system())
+                    .get_metadata(&id, None, AuthCtx::system(), Surface::Rest)
                     .await,
                 Err(WorkerServiceError::AgentNotFound(_))
             ));
@@ -11853,6 +15135,7 @@ mod tests {
                     None,
                     None,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await;
             let fork = harness
@@ -11864,6 +15147,7 @@ mod tests {
                     None,
                     None,
                     AuthCtx::system(),
+                    Surface::Rest,
                 )
                 .await;
             let revert = harness
@@ -11875,6 +15159,8 @@ mod tests {
                     }),
                     None,
                     AuthCtx::system(),
+                    Surface::Rest,
+                    RequestOrigin::EntryPoint,
                 )
                 .await;
             for error in [update.unwrap_err(), fork.unwrap_err(), revert.unwrap_err()] {
@@ -11911,7 +15197,13 @@ mod tests {
         ));
         let got = harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, AuthCtx::system())
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(got.summary.invocation_id, id.to_string());
@@ -11985,7 +15277,13 @@ mod tests {
 
         let got = harness
             .worker_service
-            .get_invocation(harness.environment_id, &owned, AuthCtx::system())
+            .get_invocation(
+                harness.environment_id,
+                &owned,
+                ClaimVisibility::Hidden,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
             .await;
         let got = got.unwrap_or_else(|error| {
             panic!("get of a completed invocation with unknown operation failed: {error}")
@@ -12004,14 +15302,14 @@ mod tests {
         ))
         .unwrap();
         let access = super::AgentAccess::agent(
-            golem_common::model::authority::CatalogOperation::InterruptAgent,
-            AgentVerb::Interrupt,
+            golem_common::model::authority::CatalogOperation::SimulateCrash,
+            AgentVerb::SimulateCrash,
             AgentResourcePattern::Empty,
         );
         for grant in [
-            "agent(acme/shop/prod/cart/*) @ acme : interrupt :",
+            "agent(acme/shop/prod/cart/*) @ acme : simulate-crash :",
             "agent(acme/shop/prod/cart/*) @ acme : view :",
-            "agent(acme/shop/prod/billing/*) @ acme : interrupt :",
+            "agent(acme/shop/prod/billing/*) @ acme : simulate-crash :",
         ] {
             let surface = EffectiveSurface::from_grants(
                 &[parse_permission(grant).unwrap()],
@@ -12027,11 +15325,1206 @@ mod tests {
                 surface,
             );
             let today = auth.authorize_permission(
-                &super::AgentPermission::Agent(AgentVerb::Interrupt, AgentResourcePattern::Empty)
-                    .target(owner.clone()),
+                &super::AgentPermission::Agent(
+                    AgentVerb::SimulateCrash,
+                    AgentResourcePattern::Empty,
+                )
+                .target(owner.clone()),
             );
             let typeless = super::authorize_typeless_owner_with_1_6_check(&auth, &owner, &access);
             assert_eq!(typeless.is_ok(), today.is_ok(), "{grant}");
+        }
+    }
+
+    /// The audit of the worker service's decisions.
+    mod audit {
+        use super::*;
+        use crate::service::worker::test_audit::{TestAuditSink, audit_into};
+        use golem_common::model::authority::CatalogOperation;
+        use golem_service_base::model::auth::AuthorizationError;
+        use golem_service_base::model::auth::audit::AuditOutcome;
+        use test_r::test;
+
+        /// An existing agent of the harness, and a caller whose cards allow reading its oplog
+        /// from index 5 to 7.
+        fn oplog_reader(harness: &RestHarness) -> (OwnedAgentId, AuthCtx) {
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let auth_ctx = auth_ctx_with_permissions(vec![oplog_target(
+                &agent_id,
+                OplogResourcePattern::range(Some(5), Some(7)),
+            )]);
+            (harness.owned(&agent_id), auth_ctx)
+        }
+
+        async fn read_oplog(
+            harness: &RestHarness,
+            owned: &OwnedAgentId,
+            auth_ctx: AuthCtx,
+        ) -> WorkerResult<GetOplogResponse> {
+            read_oplog_of_incarnation(harness, owned, auth_ctx, None).await
+        }
+
+        /// Reads the oplog of the incarnation that `expected` names.
+        async fn read_oplog_of_incarnation(
+            harness: &RestHarness,
+            owned: &OwnedAgentId,
+            auth_ctx: AuthCtx,
+            expected: Option<AgentFingerprint>,
+        ) -> WorkerResult<GetOplogResponse> {
+            harness
+                .worker_service
+                .get_oplog(
+                    owned,
+                    Some(OplogIndex::from_u64(5)),
+                    None,
+                    3,
+                    expected,
+                    None,
+                    ClaimVisibility::Hidden,
+                    auth_ctx,
+                    Surface::Rest,
+                )
+                .await
+        }
+
+        fn read_the_oplog(harness: &RestHarness) -> bool {
+            harness
+                .worker_client
+                .effects
+                .lock()
+                .unwrap()
+                .contains(&"get-oplog")
+        }
+
+        fn is_audit_unavailable(error: &WorkerServiceError) -> bool {
+            matches!(
+                error,
+                WorkerServiceError::AuthError(AuthServiceError::Unauthorized(
+                    AuthorizationError::AuditUnavailable(_)
+                ))
+            )
+        }
+
+        #[test]
+        async fn an_allowed_oplog_read_writes_its_record_with_its_surface() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            let (owned, auth_ctx) = oplog_reader(&harness);
+
+            read_oplog(&harness, &owned, auth_ctx).await.unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].operation,
+                CatalogOperation::ReadAgentOplog.name()
+            );
+            assert_eq!(records[0].surface, "rest");
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+            assert!(read_the_oplog(&harness));
+        }
+
+        #[test]
+        async fn an_allowed_agent_log_read_reads_the_output_without_an_audit_record() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+            let (owned, _) = oplog_reader(&harness);
+            let viewer = auth_ctx_with_permissions(vec![agent_target(
+                &owned.agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Empty,
+            )]);
+
+            harness
+                .worker_service
+                .get_agent_log(&owned, None, 10, None, viewer, Surface::Rest)
+                .await
+                .unwrap();
+
+            assert!(
+                harness
+                    .worker_client
+                    .effects
+                    .lock()
+                    .unwrap()
+                    .contains(&"agent-log")
+            );
+        }
+
+        #[test]
+        async fn a_file_read_and_listing_check_the_escaped_path_and_send_the_raw_path() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            // A backslash separates paths on Windows, where a read refuses a name that holds one.
+            let paths = [
+                ("/logs/a\\*b.log", "/logs/a*b.log"),
+                ("/logs/\\*", "/logs/*"),
+                ("/logs/two\\nlines.log", "/logs/two\nlines.log"),
+                ("/logs/control\\x7f", "/logs/control\u{7f}"),
+            ]
+            .into_iter()
+            .chain(cfg!(not(windows)).then_some(("/logs/back\\\\slash", "/logs/back\\slash")))
+            .collect::<Vec<_>>();
+            // Each grant names one escaped path, so a wildcard never covers the read.
+            let auth_ctx = auth_ctx_with_permissions(
+                paths
+                    .iter()
+                    .flat_map(|(escaped, _)| {
+                        [
+                            FilesystemVerb::Stat,
+                            FilesystemVerb::List,
+                            FilesystemVerb::Read,
+                        ]
+                        .map(|verb| filesystem_target(&agent_id, verb, escaped))
+                    })
+                    .collect(),
+            );
+
+            for &(escaped, _) in &paths {
+                let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
+                harness
+                    .worker_service
+                    .get_file_system_node(
+                        &owned,
+                        path.clone(),
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap();
+                let _contents = harness
+                    .worker_service
+                    .get_file_contents(
+                        &owned,
+                        path,
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(
+                *harness.worker_client.file_paths.lock().unwrap(),
+                paths
+                    .iter()
+                    .flat_map(|(_, raw)| [raw.to_string(), raw.to_string()])
+                    .collect::<Vec<_>>()
+            );
+            let audited = sink
+                .records()
+                .iter()
+                .flat_map(|record| record.parts.clone())
+                .map(|part| match part.resource {
+                    golem_service_base::model::auth::audit::AuditResource::Path { path } => path,
+                    resource => panic!("{resource:?}"),
+                })
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                audited,
+                paths
+                    .iter()
+                    .map(|(escaped, _)| escaped.to_string())
+                    .collect::<HashSet<_>>()
+            );
+        }
+
+        #[test]
+        async fn a_missing_listing_names_the_escaped_path() {
+            let harness = RestHarness::new(AgentMode::Durable);
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            *harness.worker_client.file_listing_missing.lock().unwrap() = true;
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            let auth_ctx = auth_ctx_with_permissions(
+                [FilesystemVerb::Stat, FilesystemVerb::List]
+                    .map(|verb| filesystem_target(&agent_id, verb, "/**"))
+                    .to_vec(),
+            );
+
+            let result = harness
+                .worker_service
+                .get_file_system_node(
+                    &owned,
+                    CanonicalFilePath::from_abs_str("/logs/a\\nb").unwrap(),
+                    FileReadMode::NewestSnapshot,
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    &result,
+                    WorkerServiceError::FileNotFound(path) if path.as_abs_str() == "/logs/a\\nb"
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                *harness.worker_client.file_paths.lock().unwrap(),
+                vec!["/logs/a\nb".to_string()]
+            );
+        }
+
+        #[test]
+        async fn a_file_read_and_listing_of_a_path_that_no_name_escapes_to_are_invalid_targets() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            let auth_ctx = auth_ctx_with_permissions(
+                [
+                    FilesystemVerb::Stat,
+                    FilesystemVerb::List,
+                    FilesystemVerb::Read,
+                ]
+                .map(|verb| filesystem_target(&agent_id, verb, "/**"))
+                .to_vec(),
+            );
+            let invalid = |result: WorkerServiceError| {
+                matches!(
+                    result,
+                    WorkerServiceError::FileRead(
+                        golem_common::model::filesystem::FileReadError::InvalidTarget
+                    )
+                )
+            };
+
+            // A bare asterisk, an escape that escape_file_path does not give, a name that is not
+            // UTF-8, and a raw path that a read refuses: one with a NUL, and on Windows one with a
+            // backslash.
+            for escaped in [
+                "/logs/a*b.log",
+                "/logs/*",
+                "/logs/\\x41",
+                "/logs/bad\\xff.log",
+                "/logs/bad\\x00.log",
+            ]
+            .into_iter()
+            .chain(cfg!(windows).then_some("/logs/back\\\\slash"))
+            {
+                let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
+                let listed = harness
+                    .worker_service
+                    .get_file_system_node(
+                        &owned,
+                        path.clone(),
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap_err();
+                let read = harness
+                    .worker_service
+                    .get_file_contents(
+                        &owned,
+                        path,
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(invalid(listed), "{escaped}");
+                assert!(invalid(read), "{escaped}");
+            }
+            assert!(harness.worker_client.file_paths.lock().unwrap().is_empty());
+            assert!(sink.records().is_empty());
+        }
+
+        #[test]
+        async fn an_oplog_read_whose_record_cannot_be_written_is_unavailable_and_reads_nothing() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+            let (owned, auth_ctx) = oplog_reader(&harness);
+
+            let error = read_oplog(&harness, &owned, auth_ctx).await.unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
+            assert!(!read_the_oplog(&harness));
+        }
+
+        #[test]
+        async fn a_denied_oplog_read_stays_denied_when_its_record_cannot_be_written() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+            let (owned, _) = oplog_reader(&harness);
+
+            let error = read_oplog(&harness, &owned, auth_ctx_with_permissions(Vec::new()))
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(error, WorkerServiceError::AgentAccessDenied { .. }),
+                "{error:?}"
+            );
+            assert!(!read_the_oplog(&harness));
+        }
+
+        #[test]
+        async fn a_simulated_crash_whose_record_cannot_be_written_is_unavailable_and_does_not_crash()
+         {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
+                &agent_id,
+                AgentVerb::SimulateCrash,
+                AgentResourcePattern::Empty,
+            )]);
+
+            let error = harness
+                .worker_service
+                .simulate_crash(
+                    &harness.owned(&agent_id),
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                    RequestOrigin::EntryPoint,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
+            assert!(
+                !harness
+                    .worker_client
+                    .effects
+                    .lock()
+                    .unwrap()
+                    .contains(&"simulate-crash")
+            );
+        }
+
+        #[test]
+        async fn a_simulated_crash_writes_one_record_of_its_own_operation() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
+                &agent_id,
+                AgentVerb::SimulateCrash,
+                AgentResourcePattern::Empty,
+            )]);
+
+            harness
+                .worker_service
+                .simulate_crash(
+                    &harness.owned(&agent_id),
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                    RequestOrigin::EntryPoint,
+                )
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0].operation, CatalogOperation::SimulateCrash.name());
+            assert_eq!(records[0].parts[0].verb, "simulate-crash");
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        }
+
+        /// May view every agent, which today's check of a tool description asks.
+        fn agent_viewer() -> AuthCtx {
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: Some(AgentVerb::View),
+                resource: AgentResourcePattern::Any,
+            })])
+        }
+
+        async fn describe_weather(
+            harness: &RestHarness,
+            agent_id: Option<AgentId>,
+            component_id: Option<ComponentId>,
+            auth: AuthCtx,
+        ) -> WorkerResult<NativeToolDefinition> {
+            describe_tool(harness, "weather", agent_id, component_id, auth).await
+        }
+
+        async fn describe_tool(
+            harness: &RestHarness,
+            tool_name: &str,
+            agent_id: Option<AgentId>,
+            component_id: Option<ComponentId>,
+            auth: AuthCtx,
+        ) -> WorkerResult<NativeToolDefinition> {
+            harness
+                .worker_service
+                .describe_tool_rest(
+                    harness.environment_id,
+                    NativeToolDescribeRequest {
+                        agent_id,
+                        component_id,
+                        tool_name: tool_name.into(),
+                    },
+                    auth,
+                    Surface::Rest,
+                )
+                .await
+        }
+
+        #[test]
+        async fn a_description_of_a_component_tool_writes_one_record_of_view_tool() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, _) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            let component_id = Some(harness.component_id);
+
+            describe_weather(&harness, None, component_id, agent_viewer())
+                .await
+                .unwrap();
+            let denied = describe_weather(
+                &harness,
+                None,
+                component_id,
+                auth_ctx_with_permissions(Vec::new()),
+            )
+            .await
+            .unwrap_err();
+
+            // The denial keeps today's error.
+            assert!(
+                matches!(
+                    denied,
+                    WorkerServiceError::AuthError(AuthServiceError::Unauthorized(
+                        AuthorizationError::PermissionNotAllowed(_)
+                    ))
+                ),
+                "{denied:?}"
+            );
+            let records = sink.records();
+            assert_eq!(records.len(), 2, "{records:?}");
+            for record in &records {
+                assert_eq!(record.operation, CatalogOperation::ViewTool.name());
+                assert_eq!(record.parts.len(), 1);
+                assert_eq!(record.parts[0].target.kind, "tool");
+                assert_eq!(record.parts[0].target.id, "weather");
+                assert_eq!(record.target_environment_id(), Some(harness.environment_id));
+            }
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+            assert!(records[1].outcome != AuditOutcome::Allowed);
+        }
+
+        #[test]
+        async fn a_description_of_a_component_tool_whose_record_cannot_be_written_describes_nothing()
+         {
+            let (mut harness, components) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error =
+                describe_weather(&harness, None, Some(harness.component_id), agent_viewer())
+                    .await
+                    .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
+            assert!(components.tool_queries.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        async fn a_description_of_a_hosted_tool_writes_one_record_of_view_hosted_tool() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, _) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+
+            describe_weather(&harness, Some(agent_id), None, agent_viewer())
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            let record = &records[0];
+            assert_eq!(record.operation, CatalogOperation::ViewHostedTool.name());
+            assert_eq!(record.outcome, AuditOutcome::Allowed);
+            let targets = record
+                .parts
+                .iter()
+                .map(|part| (part.target.kind.as_str(), part.target.id.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                targets,
+                [
+                    ("agent", agent_id.as_uuid().to_string()),
+                    ("tool", "weather".to_string())
+                ]
+            );
+        }
+
+        #[test]
+        async fn a_description_of_a_malformed_tool_name_is_refused_before_any_check() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, components) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+
+            for (agent_id, component_id) in
+                [(None, Some(harness.component_id)), (Some(agent_id), None)]
+            {
+                for auth in [agent_viewer(), auth_ctx_with_permissions(Vec::new())] {
+                    let error = describe_tool(&harness, "Not_Kebab", agent_id, component_id, auth)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(error, WorkerServiceError::TypeChecker(_)),
+                        "{agent_id:?} {component_id:?}: {error:?}"
+                    );
+                }
+            }
+
+            let records = sink.records();
+            assert!(records.is_empty(), "{records:?}");
+            assert!(components.tool_queries.lock().unwrap().is_empty());
+        }
+
+        fn is_type_not_found(error: &WorkerServiceError) -> bool {
+            matches!(
+                error,
+                WorkerServiceError::RegistryServiceError(RegistryServiceError::NotFound(_))
+            )
+        }
+
+        #[test]
+        async fn a_refused_type_lookup_is_not_found_and_writes_one_denial() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+
+            let error = harness
+                .worker_service
+                .deployed_agent_type(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    &auth_ctx_with_permissions(Vec::new()),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(is_type_not_found(&error), "{error:?}");
+            let records = sink.records();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
+            assert_eq!(
+                records[0].outcome,
+                AuditOutcome::Forbidden {
+                    missing_grant: None
+                }
+            );
+            assert_eq!(records[0].surface, "rest");
+            assert_eq!(
+                records[0].target_environment_id(),
+                Some(harness.environment_id)
+            );
+        }
+
+        #[test]
+        async fn a_refused_type_lookup_is_not_found_also_when_the_sink_fails() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error = harness
+                .worker_service
+                .deployed_agent_type(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    &auth_ctx_with_permissions(Vec::new()),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(is_type_not_found(&error), "{error:?}");
+        }
+
+        /// May view every environment, so a missing agent reaches its decision.
+        fn environment_viewer() -> PermissionTarget {
+            use golem_common::model::card::owner::EnvironmentOwnerPattern;
+            use golem_common::model::card::{EnvironmentResourcePattern, EnvironmentVerb};
+            PermissionTarget::Environment(ClassPermissionTarget {
+                owner: EnvironmentOwnerPattern::AnyEnvironments,
+                verb: Some(EnvironmentVerb::View),
+                resource: EnvironmentResourcePattern::Any,
+            })
+        }
+
+        #[test]
+        async fn an_authorized_read_of_a_missing_agent_is_not_found_and_writes_no_record() {
+            for sink in [TestAuditSink::keeping(), TestAuditSink::failing()] {
+                let mut harness = RestHarness::new(AgentMode::Durable);
+                harness.worker_service.audit = audit_into(sink.clone());
+                // No metadata: the keyed agent does not exist.
+                let agent_id = harness.keyed_agent_id();
+                let auth_ctx = auth_ctx_with_permissions(vec![
+                    environment_viewer(),
+                    oplog_target(&agent_id, OplogResourcePattern::range(Some(5), Some(7))),
+                ]);
+
+                let error = read_oplog(&harness, &harness.owned(&agent_id), auth_ctx)
+                    .await
+                    .unwrap_err();
+
+                assert!(
+                    matches!(error, WorkerServiceError::AgentNotFound(_)),
+                    "{error:?}"
+                );
+                assert!(sink.records().is_empty());
+            }
+
+            // The agent exists, but the request names another incarnation: not found and no
+            // record, as for a missing agent, also when the record could not be written.
+            for sink in [TestAuditSink::keeping(), TestAuditSink::failing()] {
+                let mut harness = RestHarness::new(AgentMode::Durable);
+                harness.worker_service.audit = audit_into(sink.clone());
+                let (owned, auth_ctx) = oplog_reader(&harness);
+
+                let error = read_oplog_of_incarnation(
+                    &harness,
+                    &owned,
+                    auth_ctx,
+                    Some(AgentFingerprint::new()),
+                )
+                .await
+                .unwrap_err();
+
+                assert!(
+                    matches!(error, WorkerServiceError::AgentNotFound(_)),
+                    "{error:?}"
+                );
+                assert!(sink.records().is_empty());
+                assert!(!read_the_oplog(&harness));
+            }
+        }
+
+        #[test]
+        async fn an_unauthorized_read_of_another_incarnation_writes_one_denial() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            let (owned, _) = oplog_reader(&harness);
+
+            let error = read_oplog_of_incarnation(
+                &harness,
+                &owned,
+                auth_ctx_with_permissions(Vec::new()),
+                Some(AgentFingerprint::new()),
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(error, WorkerServiceError::AgentAccessDenied { .. }),
+                "{error:?}"
+            );
+            let records = sink.records();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].outcome != AuditOutcome::Allowed);
+            assert!(!read_the_oplog(&harness));
+        }
+
+        #[test]
+        async fn an_unauthorized_read_of_a_missing_agent_writes_one_denial() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            let agent_id = harness.keyed_agent_id();
+
+            let error = read_oplog(
+                &harness,
+                &harness.owned(&agent_id),
+                auth_ctx_with_permissions(vec![environment_viewer()]),
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(error, WorkerServiceError::AgentAccessDenied { .. }),
+                "{error:?}"
+            );
+            let records = sink.records();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].outcome != AuditOutcome::Allowed);
+        }
+
+        #[test]
+        async fn a_listing_of_agents_writes_one_record_with_its_surface() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+
+            harness
+                .worker_service
+                .find_metadata(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    None,
+                    None,
+                    ScanCursor::default(),
+                    10,
+                    false,
+                    None,
+                    scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
+            assert_eq!(records[0].surface, "rest");
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        }
+
+        #[test]
+        async fn a_listing_whose_record_cannot_be_written_fails_as_audit_unavailable() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error = harness
+                .worker_service
+                .find_metadata(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    None,
+                    None,
+                    ScanCursor::default(),
+                    10,
+                    false,
+                    None,
+                    scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
+        }
+
+        #[test]
+        async fn a_lookup_of_an_agent_type_before_an_invocation_writes_no_listing_record() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+
+            let _ = harness
+                .worker_service
+                .deployed_agent_type(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    &scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+
+            assert!(sink.records().is_empty());
+        }
+
+        /// The agent that calls the worker service through the executor, as a request names it.
+        fn calling_agent() -> Caller {
+            use golem_common::model::caller::{AgentPrincipal, Principal};
+            Caller::entry(Principal::Agent(AgentPrincipal {
+                issuer: "golem".to_string(),
+                agent_id: Uuid::from_u128(0xa1),
+                address: AgentId::from_parts(0, 10),
+                fingerprint: AgentFingerprint(Uuid::from_u128(0xf2)),
+                agent_type: AgentTypeName("Caller".to_string()),
+                environment_id: EnvironmentId(Uuid::from_u128(1)),
+            }))
+        }
+
+        #[test]
+        async fn a_fork_or_an_update_for_a_named_calling_agent_is_recorded_for_that_agent() {
+            use golem_service_base::model::auth::audit::AuditPrincipal;
+
+            let caller = calling_agent();
+            let agent = AuditPrincipal::from(&caller.immediate);
+            for (operation, verb) in [
+                (CatalogOperation::ForkAgent, AgentVerb::Fork),
+                (
+                    CatalogOperation::UpdateAgentRevision,
+                    AgentVerb::UpdateRevision,
+                ),
+            ] {
+                let sink = TestAuditSink::keeping();
+                let mut harness = RestHarness::new(AgentMode::Durable);
+                harness.worker_service.audit = audit_into(sink.clone());
+                harness
+                    .worker_client
+                    .set_metadata_component_revision(ComponentRevision::INITIAL);
+                let agent_id = harness.keyed_agent_id();
+                let owned = harness.owned(&agent_id);
+                let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
+                    &agent_id,
+                    verb,
+                    AgentResourcePattern::Empty,
+                )]);
+
+                // The record is written when the call is decided, before the executor is asked,
+                // so the answer of the executor double does not matter here.
+                if operation == CatalogOperation::ForkAgent {
+                    let _ = harness
+                        .worker_service
+                        .fork_worker(
+                            &owned,
+                            None,
+                            OplogIndex::from_u64(1),
+                            Some(caller.clone()),
+                            None,
+                            auth_ctx,
+                            Surface::Internal,
+                        )
+                        .await;
+                } else {
+                    let _ = harness
+                        .worker_service
+                        .update(
+                            &owned,
+                            AgentUpdateMode::Automatic,
+                            ComponentRevision::INITIAL,
+                            false,
+                            None,
+                            Some(caller.clone()),
+                            auth_ctx,
+                            Surface::Internal,
+                        )
+                        .await;
+                }
+
+                let records = sink.records();
+                let record = records
+                    .iter()
+                    .find(|record| record.operation == operation.name())
+                    .unwrap_or_else(|| panic!("no {operation} record in {records:?}"));
+                assert_eq!(record.outcome, AuditOutcome::Allowed, "{operation}");
+                assert_eq!(record.surface, "internal", "{operation}");
+                assert_eq!(record.caller.original, agent, "{operation}");
+                assert_eq!(record.caller.immediate, agent, "{operation}");
+                assert_eq!(record.principal, agent, "{operation}");
+            }
+        }
+
+        #[test]
+        async fn an_impersonated_read_is_recorded_for_the_admin_on_the_target_accounts_authority() {
+            use golem_common::model::caller::{AccountAuthentication, AccountPrincipal, Principal};
+            use golem_common::model::plan::PlanId;
+            use golem_service_base::model::auth::audit::AuditPrincipal;
+
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            let (owned, _) = oplog_reader(&harness);
+            let admin = AccountId(Uuid::from_u128(0xad));
+            let target = AccountId(Uuid::from_u128(0x7a));
+            // The admin acts on the target account, whose cards allow the read.
+            let auth_ctx = AuthCtx::admin_impersonation(
+                admin,
+                target,
+                AccountEmail::new("target@golem"),
+                BTreeSet::new(),
+                PlanId(Uuid::from_u128(0x91)),
+                EffectiveSurface {
+                    source_card_ids: Vec::new(),
+                    lower: vec![GrantSurface {
+                        positive: vec![oplog_target(
+                            &owned.agent_id,
+                            OplogResourcePattern::range(Some(5), Some(7)),
+                        )],
+                        negative: Vec::new(),
+                    }],
+                    upper: Vec::new(),
+                },
+            );
+
+            read_oplog(&harness, &owned, auth_ctx).await.unwrap();
+
+            let account = |account_id| {
+                AuditPrincipal::from(&Principal::Account(AccountPrincipal {
+                    issuer: harness.worker_service.golem_issuer.to_string(),
+                    account_id,
+                    authentication: AccountAuthentication::ApiToken,
+                }))
+            };
+            let records = sink.records();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+            assert_eq!(records[0].caller.original, account(admin));
+            assert_eq!(records[0].caller.immediate, account(admin));
+            assert_eq!(records[0].principal, account(target));
+        }
+
+        /// The other registration of the harness's agent type: an older component that
+        /// implements it, which the caller may not see.
+        fn older_type_id() -> TypeId {
+            TypeId::try_from(43u32).unwrap()
+        }
+
+        /// A harness whose agent type also has `older_type_id`'s registration, and a caller that
+        /// may see the harness's own component and invoke its keyed agent.
+        async fn harness_with_a_hidden_older_registration(
+            sink: Arc<TestAuditSink>,
+        ) -> (RestHarness, AuthCtx) {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink);
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let current = harness
+                .worker_service
+                .component_service
+                .get_revision(harness.component_id, harness.component_revision)
+                .await
+                .unwrap();
+            let mut older = current.clone();
+            older.id = ComponentId(Uuid::from_u128(0x01d));
+            older.component_name = ComponentName("older-weather-component".to_string());
+            harness.worker_service.component_service = Arc::new(StaticComponentService {
+                components: vec![current.clone(), older.clone()],
+                tool_state: None,
+                tool_queries: Mutex::new(vec![]),
+                revision_gate: Mutex::new(None),
+            });
+            let registered = |component: &Component, type_id| RegisteredAgentType {
+                type_id,
+                agent_type: current.metadata.agent_types()[0].clone(),
+                implemented_by: RegisteredAgentTypeImplementer {
+                    component_id: component.id,
+                    component_revision: component.revision,
+                    component_name: component.component_name.0.clone(),
+                    account_id: component.account_id,
+                    account_email: component.account_email.clone(),
+                },
+            };
+            harness.worker_service.agent_types =
+                agent_type_resolver(Arc::new(TestRegistryService {
+                    removed: false,
+                    older: vec![registered(&older, older_type_id())],
+                    provisional_tool_state: None,
+                    resolved: ResolvedAgentType {
+                        registered_agent_type: registered(&current, harness.type_id),
+                        environment_id: harness.environment_id,
+                        deployment_revision: DeploymentRevision::INITIAL,
+                        current_deployment_revision: Some(CurrentDeploymentRevision::INITIAL),
+                    },
+                }));
+            let auth = auth_ctx_with_permissions(vec![
+                super::super::agent_type_check(&current, &harness.agent_type_name),
+                agent_target(
+                    &harness.keyed_agent_id(),
+                    AgentVerb::Invoke,
+                    AgentResourcePattern::Any,
+                ),
+            ]);
+            (harness, auth)
+        }
+
+        #[test]
+        async fn a_listing_of_a_type_with_two_registrations_writes_one_record() {
+            let sink = TestAuditSink::keeping();
+            let (harness, sees_current) =
+                harness_with_a_hidden_older_registration(sink.clone()).await;
+            let older = harness
+                .worker_service
+                .component_service
+                .get_revision(
+                    ComponentId(Uuid::from_u128(0x01d)),
+                    harness.component_revision,
+                )
+                .await
+                .unwrap();
+            let current = harness
+                .worker_service
+                .component_service
+                .get_revision(harness.component_id, harness.component_revision)
+                .await
+                .unwrap();
+            // One card for each registration, so that the record names the cards that allow it.
+            let (card_of_current, card_of_older) = (CardId::new(), CardId::new());
+            let with_cards = |cards: Vec<(CardId, PermissionTarget)>| {
+                let (source_card_ids, lower) = cards
+                    .into_iter()
+                    .map(|(card_id, check)| {
+                        (
+                            card_id,
+                            GrantSurface {
+                                positive: vec![check],
+                                negative: Vec::new(),
+                            },
+                        )
+                    })
+                    .unzip();
+                AuthCtx::agent_with_effective_surface(
+                    AccountId::new(),
+                    AccountEmail::new("caller@golem"),
+                    EffectiveSurface {
+                        source_card_ids,
+                        lower,
+                        upper: Vec::new(),
+                    },
+                )
+            };
+            let current_check = super::super::agent_type_check(&current, &harness.agent_type_name);
+            let older_check = super::super::agent_type_check(&older, &harness.agent_type_name);
+            let sees_older = with_cards(vec![(card_of_older, older_check.clone())]);
+            let sees_both = with_cards(vec![
+                (card_of_current, current_check),
+                (card_of_older, older_check),
+            ]);
+            let sees_none = auth_ctx_with_permissions(Vec::new());
+
+            for (caller, auth, allowed, grantors) in [
+                (
+                    "a caller that sees the current registration",
+                    sees_current,
+                    true,
+                    vec![],
+                ),
+                (
+                    "a caller that sees the older registration",
+                    sees_older,
+                    true,
+                    vec![card_of_older],
+                ),
+                (
+                    "a caller that sees both registrations",
+                    sees_both,
+                    true,
+                    vec![card_of_current, card_of_older],
+                ),
+                (
+                    "a caller that sees no registration",
+                    sees_none,
+                    false,
+                    vec![],
+                ),
+            ] {
+                let before = sink.records().len();
+                let listed = harness
+                    .worker_service
+                    .find_metadata(
+                        harness.environment_id,
+                        &harness.agent_type_name,
+                        None,
+                        None,
+                        ScanCursor::default(),
+                        10,
+                        false,
+                        None,
+                        auth,
+                        Surface::Rest,
+                    )
+                    .await;
+
+                assert_eq!(listed.is_ok(), allowed, "{caller}: {listed:?}");
+                let records = sink.records().split_off(before);
+                assert_eq!(records.len(), 1, "{caller}: {records:?}");
+                assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
+                assert_eq!(
+                    records[0].outcome == AuditOutcome::Allowed,
+                    allowed,
+                    "{caller}: {records:?}"
+                );
+                // The record names every card that allows a registration that the listing
+                // scans.
+                let named = records[0]
+                    .grantors
+                    .iter()
+                    .map(|grantor| grantor.card_id)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    named,
+                    grantors.into_iter().collect::<BTreeSet<_>>(),
+                    "{caller}"
+                );
+            }
+        }
+
+        #[test]
+        async fn an_invoke_by_agent_id_writes_no_denial_for_another_registration_of_its_type() {
+            let sink = TestAuditSink::keeping();
+            let (harness, auth) = harness_with_a_hidden_older_registration(sink.clone()).await;
+            let mut request = harness.invoke_request();
+            request.agent_id = Some(harness.keyed_agent_id());
+            request.parameters = None;
+
+            harness.invoke_rest(request, None, auth).await.unwrap();
+
+            let records = sink.records();
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record.operation != CatalogOperation::ListAgents.name()),
+                "{records:?}"
+            );
+        }
+
+        #[test]
+        async fn an_invoke_by_agent_id_of_a_hidden_registration_is_not_found_and_writes_one_denial()
+        {
+            let sink = TestAuditSink::keeping();
+            let (harness, auth) = harness_with_a_hidden_older_registration(sink.clone()).await;
+            // An agent of the older registration's type, which the caller may not see.
+            let agent_id = AgentId::keyed(
+                harness.environment_id,
+                older_type_id(),
+                &harness.agent_key(),
+            );
+            let mut request = harness.invoke_request();
+            request.agent_id = Some(agent_id);
+            request.parameters = None;
+
+            let error = harness.invoke_rest(request, None, auth).await.unwrap_err();
+
+            assert!(
+                matches!(error, WorkerServiceError::AgentNotFound(id) if id == agent_id),
+                "{error:?}"
+            );
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
+            assert_ne!(records[0].outcome, AuditOutcome::Allowed);
         }
     }
 
@@ -12101,15 +16594,15 @@ mod tests {
             ),
             (
                 "describe a tool of an agent",
-                agent(Op::ViewAgent, AgentVerb::View, R::Any),
+                AgentAccess::hosted_tool(ToolName::try_from("weather").unwrap()),
             ),
             (
                 "delete",
                 agent(Op::DeleteAgent, AgentVerb::Delete, R::Empty),
             ),
             (
-                "interrupt",
-                agent(Op::InterruptAgent, AgentVerb::Interrupt, R::Empty),
+                "simulate a crash",
+                agent(Op::SimulateCrash, AgentVerb::SimulateCrash, R::Empty),
             ),
             (
                 "resume",
@@ -12232,9 +16725,13 @@ mod tests {
         for (part, part_checks) in parts.iter().zip(checks) {
             let PartChecks::Checks(part_checks) = part_checks else {
                 assert!(
-                    operation.name() == CatalogOperation::HostedExec
-                        && part.verb == Verb::Tool(ToolVerb::Invoke),
-                    "{site}: only the tool part of a hosted exec is not checked today"
+                    matches!(
+                        (operation.name(), part.verb),
+                        (CatalogOperation::HostedExec, Verb::Tool(ToolVerb::Invoke))
+                            | (CatalogOperation::ViewHostedTool, Verb::Tool(ToolVerb::View))
+                    ),
+                    "{site}: only the tool part of a hosted exec or a hosted tool's description \
+                     is not checked today"
                 );
                 continue;
             };
@@ -12324,13 +16821,16 @@ mod tests {
                         request,
                         Some(RestHarness::tool_key()),
                         AuthCtx::system(),
+                        Surface::Rest,
                     )
                     .await
                     .unwrap();
                 let id: OwnedInvocationId = response.invocation_id.parse().unwrap();
                 assert_eq!(id.id(), response.idempotency_key);
                 let expected = OwnedInvocationId::new(
-                    if owner_kind != "component" {
+                    // A standalone owner, native or component, is addressed by its tool; only a
+                    // call hosted by an existing agent is addressed by that agent.
+                    if owner_kind == "hosted" {
                         InvocationOwner::Agent(response.agent_id)
                     } else {
                         InvocationOwner::Tool(ToolName::try_from("weather").unwrap())
@@ -12346,7 +16846,13 @@ mod tests {
                 ));
                 let got = harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, AuthCtx::system())
+                    .get_invocation(
+                        harness.environment_id,
+                        &id,
+                        ClaimVisibility::Hidden,
+                        AuthCtx::system(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap();
                 assert_eq!(got.summary.invocation_id, response.invocation_id);
@@ -12537,8 +17043,6 @@ mod tests {
     /// A public session decides `invoke-agent` once, by agent ID as by key.
     #[test]
     async fn a_public_session_decides_once_by_agent_id_and_by_key() {
-        use std::sync::atomic::Ordering;
-
         let harness = RestHarness::new_with_output(
             AgentMode::Durable,
             OutputSchema::Single(Box::new(SchemaType::stream(Some(SchemaType::u32())))),
@@ -12546,7 +17050,7 @@ mod tests {
         harness
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
-        let decisions = || harness.worker_service.decisions.load(Ordering::SeqCst);
+        let decisions = || harness.worker_service.decisions.lock().unwrap().len();
 
         let mut by_id = harness.public_invocation_start(IdempotencyKey::fresh());
         by_id.selector.target = PublicAgentTarget::Id {
@@ -12568,6 +17072,7 @@ mod tests {
                     Box::pin(stream::empty()),
                     AuthCtx::system(),
                     |_, _| panic!("stream-free input"),
+                    Surface::Attach,
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{target}: {error:?}"));
@@ -12617,5 +17122,8 @@ mod tests {
         assert_checks_belong_to_parts("list agents", &listing, &[vec![type_check].into()]);
     }
 
-    include!("tool_lookup_tests.rs");
+    #[path = "provisional_dynamic_retry/tests.rs"]
+    mod provisional_dynamic_retry;
+    #[path = "tool_lookup/tests.rs"]
+    mod tool_lookup;
 }

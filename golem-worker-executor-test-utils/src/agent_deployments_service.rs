@@ -15,15 +15,17 @@
 use async_trait::async_trait;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
-    CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
-use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
+use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::tool::{ToolBindingOwner, ToolDeploymentState, ToolName};
+use golem_common::model::type_id::TypeId;
 use golem_common::schema::tool::DiscoveredTool;
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -131,7 +133,13 @@ struct TestToolDeployment {
 
 #[derive(Default)]
 pub struct TestEnvironmentStateService {
+    retry_policies: RwLock<Vec<NamedRetryPolicy>>,
+    environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
+    environment_owner_calls: AtomicUsize,
+    environment_owner_failures: AtomicUsize,
     agent_secrets: RwLock<HashMap<EnvironmentId, HashMap<CanonicalAgentSecretPath, AgentSecret>>>,
+    agent_secret_history:
+        RwLock<HashMap<(EnvironmentId, AgentSecretId, AgentSecretRevision), AgentSecret>>,
     tool_deployments:
         RwLock<HashMap<(EnvironmentId, ComponentId, ComponentRevision), TestToolDeployment>>,
     agent_secret_revision_calls: AtomicUsize,
@@ -144,6 +152,7 @@ pub struct TestEnvironmentStateService {
     tool_deployment_revisions:
         RwLock<HashMap<(EnvironmentId, DeploymentRevision), Arc<ToolDeploymentState>>>,
     tool_deployment_revision_lookups: RwLock<Vec<(EnvironmentId, DeploymentRevision)>>,
+    tool_type_ids: RwLock<HashMap<(EnvironmentId, ToolName), TypeId>>,
     mcp_observations: RwLock<
         Vec<(
             McpImportSource,
@@ -164,7 +173,41 @@ pub struct TestEnvironmentStateService {
 }
 
 impl TestEnvironmentStateService {
+    pub fn set_retry_policies(&self, policies: Vec<NamedRetryPolicy>) {
+        *self.retry_policies.write().unwrap() = policies;
+    }
+
+    pub fn set_environment_owner(&self, id: EnvironmentId, owner: EnvironmentOwnerPattern) {
+        self.environment_owners.write().unwrap().insert(id, owner);
+    }
+
+    pub fn remove_environment_owner(&self, id: EnvironmentId) {
+        self.environment_owners.write().unwrap().remove(&id);
+    }
+
+    pub fn fail_next_environment_owner_lookups(&self, count: usize) {
+        self.environment_owner_failures
+            .store(count, Ordering::SeqCst);
+    }
+
+    pub fn environment_owner_calls(&self) -> usize {
+        self.environment_owner_calls.load(Ordering::SeqCst)
+    }
+
     pub fn set_agent_secret(&self, secret: AgentSecret) {
+        self.agent_secret_history.write().unwrap().insert(
+            (secret.environment_id, secret.id, secret.revision),
+            secret.clone(),
+        );
+        self.environment_owners
+            .write()
+            .unwrap()
+            .entry(secret.environment_id)
+            .or_insert_with(|| EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "test-app".try_into().unwrap(),
+                environment: "test-env".try_into().unwrap(),
+            });
         self.agent_secrets
             .write()
             .unwrap()
@@ -211,6 +254,27 @@ impl TestEnvironmentStateService {
                 deployments.remove(&key);
             }
         }
+    }
+
+    /// Publishes `deployment` as the tool deployment of `component`: its environment, ID and
+    /// revision.
+    pub fn deploy_tools(&self, component: &ComponentDto, deployment: ToolDeploymentState) {
+        self.set_tool_deployment(
+            component.environment_id,
+            component.id,
+            component.revision,
+            Some(deployment),
+        );
+    }
+
+    /// Removes the tool deployment of `component`.
+    pub fn remove_tools(&self, component: &ComponentDto) {
+        self.set_tool_deployment(
+            component.environment_id,
+            component.id,
+            component.revision,
+            None,
+        );
     }
 
     pub fn accessible_tools_calls(&self) -> usize {
@@ -271,6 +335,13 @@ impl TestEnvironmentStateService {
         }
     }
 
+    pub fn set_tool_type_id(&self, environment: EnvironmentId, name: ToolName, type_id: TypeId) {
+        self.tool_type_ids
+            .write()
+            .unwrap()
+            .insert((environment, name), type_id);
+    }
+
     pub fn clear_mcp_observations(&self) {
         self.mcp_observations.write().unwrap().clear();
     }
@@ -313,6 +384,30 @@ impl TestEnvironmentStateService {
 
 #[async_trait]
 impl EnvironmentStateService for TestEnvironmentStateService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
+        self.environment_owner_calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .environment_owner_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(WorkerExecutorError::runtime(
+                "environment owner lookup outage",
+            ));
+        }
+        Ok(self
+            .environment_owners
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .cloned())
+    }
+
     async fn get_mcp_runtime_credential(
         &self,
         source: &McpImportSource,
@@ -384,28 +479,31 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .write()
             .unwrap()
             .push((selector, mode));
-        Ok(self
-            .agent_secrets
-            .read()
-            .unwrap()
-            .get(&environment_id)
-            .and_then(|secrets| secrets.get(&path))
-            .filter(|secret| {
-                secret.id == agent_secret_id
-                    && secret.owner == owner
-                    && match selector {
-                        AgentSecretRevisionSelector::Current => true,
-                        AgentSecretRevisionSelector::Fixed(revision) => secret.revision == revision,
-                    }
-            })
-            .cloned())
+        let secret = match selector {
+            AgentSecretRevisionSelector::Current => self
+                .agent_secrets
+                .read()
+                .unwrap()
+                .get(&environment_id)
+                .and_then(|secrets| secrets.get(&path))
+                .cloned(),
+            AgentSecretRevisionSelector::Fixed(revision) => self
+                .agent_secret_history
+                .read()
+                .unwrap()
+                .get(&(environment_id, agent_secret_id, revision))
+                .cloned(),
+        };
+        Ok(secret.filter(|secret| {
+            secret.id == agent_secret_id && secret.owner == owner && secret.path == path
+        }))
     }
 
     async fn get_retry_policies(
         &self,
         _environment_id: EnvironmentId,
     ) -> Result<Vec<NamedRetryPolicy>, WorkerExecutorError> {
-        Ok(Vec::new())
+        Ok(self.retry_policies.read().unwrap().clone())
     }
 
     async fn get_live_tool_deployment_state(
@@ -477,6 +575,19 @@ impl EnvironmentStateService for TestEnvironmentStateService {
                     "no test MCP observation configured for {source:?}"
                 )))
             })
+    }
+
+    async fn resolve_tool_type_id(
+        &self,
+        environment: EnvironmentId,
+        name: &ToolName,
+    ) -> Result<Option<TypeId>, ToolDiscoveryError> {
+        Ok(self
+            .tool_type_ids
+            .read()
+            .unwrap()
+            .get(&(environment, name.clone()))
+            .copied())
     }
 
     async fn get_tool_activation(

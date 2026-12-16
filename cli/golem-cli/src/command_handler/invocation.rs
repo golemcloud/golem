@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::call_tree::CallTreeWalk;
 use crate::command::invocation::{
     InvocationKindArg, InvocationSelector, InvocationStateArg, InvocationSubcommand,
 };
@@ -24,7 +25,9 @@ use crate::model::agent::RawAgentId;
 use crate::model::environment::EnvironmentResolveMode;
 use crate::model::invocation::{
     InvocationCancelView, InvocationGetMatchesView, InvocationGetView, InvocationListView,
+    InvocationTraceView,
 };
+use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
 use golem_client::model::{InvocationKind, InvocationState};
@@ -47,7 +50,10 @@ impl InvocationCommandHandler {
 
     pub async fn handle_command(&self, command: InvocationSubcommand) -> anyhow::Result<()> {
         match command {
-            InvocationSubcommand::Get { selector } => self.cmd_get(selector).await,
+            InvocationSubcommand::Get {
+                selector,
+                show_claims,
+            } => self.cmd_get(selector, show_claims).await,
             InvocationSubcommand::List {
                 agent,
                 operation,
@@ -64,10 +70,40 @@ impl InvocationCommandHandler {
                 .await
             }
             InvocationSubcommand::Cancel { selector } => self.cmd_cancel(selector).await,
+            InvocationSubcommand::Trace {
+                invocation_id,
+                max_nodes,
+            } => self.cmd_trace(invocation_id, max_nodes).await,
         }
     }
 
-    async fn cmd_get(&self, selector: InvocationSelector) -> anyhow::Result<()> {
+    async fn cmd_trace(&self, invocation_id: String, max_nodes: u32) -> anyhow::Result<()> {
+        let invocation_id = invocation_id
+            .parse::<OwnedInvocationId>()
+            .map_err(|error| anyhow!(error))?;
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let clients = self.ctx.golem_clients().await?;
+        let tree = CallTreeWalk {
+            reads: &clients.worker,
+            range_reads: &clients.worker_range_reads,
+            environment_id: environment.environment_id.0,
+            max_nodes: max_nodes as usize,
+            page_size: self.ctx.http_batch_size(),
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+        }
+        .walk(&invocation_id)
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(InvocationTraceView(tree))?;
+        Ok(())
+    }
+
+    async fn cmd_get(&self, selector: InvocationSelector, show_claims: bool) -> anyhow::Result<()> {
         let (environment_id, invocation_ids) = self.resolve_all(selector).await?;
         let clients = self.ctx.golem_clients().await?;
         let mut invocations = Vec::with_capacity(invocation_ids.len());
@@ -75,7 +111,11 @@ impl InvocationCommandHandler {
             invocations.push(
                 clients
                     .invocation
-                    .get_invocation(&environment_id, invocation_id)
+                    .get_invocation(
+                        &environment_id,
+                        invocation_id,
+                        show_claims.then_some(&golem_common::model::oplog::OplogInclude::Claims),
+                    )
                     .await
                     .map_service_error()?,
             );
@@ -90,7 +130,9 @@ impl InvocationCommandHandler {
         } else {
             self.ctx
                 .log_handler()
-                .log_output(InvocationGetMatchesView { invocations })?;
+                .log_output(InvocationGetMatchesView {
+                    invocations: invocations.into_iter().map(InvocationGetView).collect(),
+                })?;
         }
         if cancelled {
             bail!(PipedExitCode(CANCELLED_EXIT));

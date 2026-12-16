@@ -129,8 +129,9 @@ fn secret_value_is_redacted_by_default() {
     let graph = SchemaGraph::anonymous(ty.clone());
     let value = SchemaValue::Secret(SecretValuePayload {
         secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: None,
-        version: 0,
         resolved_at: JiffTimestamp::new(0, 0).unwrap(),
         category: None,
     });
@@ -167,8 +168,9 @@ fn secret_metadata_rendering_keeps_other_capabilities_redacted() {
         fields: vec![
             SchemaValue::Secret(SecretValuePayload {
                 secret_id,
+                environment_id: uuid::Uuid::nil().into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                 config_key: Some(vec!["database".to_string(), "password".to_string()]),
-                version: 7,
                 resolved_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
                 category: Some("api-key".to_string()),
             }),
@@ -196,7 +198,6 @@ fn secret_metadata_rendering_keeps_other_capabilities_redacted() {
         &secret_id.to_string(),
         "database",
         "password",
-        "\"version\":7",
         "\"resolvedAt\":\"2023-11-14T22:13:20Z\"",
         "\"category\":\"api-key\"",
         "<redacted: quota-token>",
@@ -276,8 +277,9 @@ fn capability_value_is_redacted_inside_record() {
             SchemaValue::String("svc".to_string()),
             SchemaValue::Secret(SecretValuePayload {
                 secret_id: uuid::Uuid::nil(),
+                environment_id: uuid::Uuid::nil().into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                 config_key: None,
-                version: 0,
                 resolved_at: JiffTimestamp::new(0, 0).unwrap(),
                 category: None,
             }),

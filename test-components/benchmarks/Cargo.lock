@@ -43,6 +43,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "benchmark_recovery_rust"
+version = "0.0.1"
+dependencies = [
+ "golem-rust",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -375,6 +382,7 @@ dependencies = [
  "golem-rust-macro",
  "golem-schema",
  "golem-tool-metadata",
+ "heck 0.5.0",
  "http",
  "http-body",
  "http-body-util",
@@ -428,6 +436,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
+ "serde_json",
  "syn 2.0.119",
 ]
 

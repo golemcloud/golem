@@ -499,7 +499,8 @@ test "guest boundary preserves protocol errors and transfers raw custom errors" 
 }
 
 ///|
-priv suberror RegistryInvokerFailure derive(Debug)
+#derive(Debug)
+priv suberror RegistryInvokerFailure
 
 ///|
 #warnings("-unused_async")

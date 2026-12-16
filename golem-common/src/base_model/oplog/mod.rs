@@ -17,6 +17,7 @@ pub mod multipart;
 mod oplog_macro;
 pub(crate) mod public_types;
 mod replay_divergence;
+pub mod secret;
 
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
@@ -27,7 +28,9 @@ use crate::base_model::durable_stream::{
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::regions::OplogRegion;
-use crate::base_model::{AgentId, InvocationId, OplogIndex, Timestamp, TransactionId};
+use crate::base_model::{
+    AgentFingerprint, AgentId, InvocationId, OplogIndex, Timestamp, TransactionId,
+};
 use crate::model::account::AccountId;
 #[cfg(feature = "full")]
 use crate::model::card::{CardHolder, InvocationWalletPin, StoredCard};
@@ -44,7 +47,7 @@ use uuid::Uuid;
 #[cfg(feature = "full")]
 mod raw_imports {
     pub use crate::base_model::caller::Caller;
-    pub use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+    pub use crate::base_model::component::PluginInstallationId;
     pub use crate::base_model::invocation_context::TraceId;
 
     pub use crate::model::oplog::payload;
@@ -205,6 +208,7 @@ oplog_entry! {
             wallet_pin: Box<InvocationWalletPin>,
         }
         public {
+            invocation_id: InvocationId,
             invocation: PublicAgentInvocation,
             wallet_pin: PublicInvocationWalletPin,
         }
@@ -250,6 +254,9 @@ oplog_entry! {
             method_name: Option<String>,
             consumed_fuel: i64,
             component_revision: ComponentRevision,
+            /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            /// closes it.
+            awaits_settlement: bool,
         }
     },
     /// A method returned an error, completing only this invocation.
@@ -272,6 +279,10 @@ oplog_entry! {
             invocation_id: InvocationId,
             error: String,
             start_index: OplogIndex,
+            /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            /// closes it, unless an entity body recorded it (entity attribution): such an entry
+            /// ends only that entity body.
+            awaits_settlement: bool,
         }
     },
     /// The background work of an agent invocation ended after its result was recorded.
@@ -337,22 +348,6 @@ oplog_entry! {
         wit_public_type: "timestamp"
         raw {}
         public {}
-    },
-    /// The worker needs to recover up to the given target oplog index and continue running from
-    /// the source oplog index from there.
-    /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-    /// ignore all recorded operations in between.
-    Jump {
-        hint: true
-        wit_raw_type: "jump-parameters"
-        wit_public_type: "jump-parameters"
-        raw {
-            entity_parent_start_index: Option<OplogIndex>,
-            jump: OplogRegion,
-        }
-        public {
-            jump: OplogRegion,
-        }
     },
     /// Indicates that the worker has been interrupted at this point.
     /// Only used to recompute the worker's (cached) status, has no effect on execution.
@@ -423,7 +418,7 @@ oplog_entry! {
             target_revision: ComponentRevision,
             new_component_size: u64,
             new_total_linear_memory_size: Option<u64>,
-            new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+            new_active_plugins: HashSet<PluginInstallationId>,
             snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
             /// The bootstrap range of the target revision: the entries of the durable calls that
             /// its core initializer claimed while the update instantiated it, its own block for a
@@ -523,16 +518,20 @@ oplog_entry! {
     /// The worker emitted a log message
     Log {
         hint: true
-        wit_raw_type: "log-parameters"
+        wit_raw_type: "raw-log-parameters"
         wit_public_type: "log-parameters"
         raw {
+            /// The entity `Start` that encloses the writer.
             parent_start_index: Option<OplogIndex>,
+            /// The `AgentInvocationStarted` of the agent invocation that wrote the line with no enclosing entity `Start`, as a guest read records it.
+            invocation: Option<OplogIndex>,
             level: LogLevel,
             context: String,
             message: String,
             trace_context: Option<LogTraceContext>,
         }
         public {
+            invocation_id: Option<InvocationId>,
             level: LogLevel,
             context: String,
             message: String,
@@ -547,60 +546,79 @@ oplog_entry! {
         raw {}
         public {}
     },
-    /// Marks that an unfinished durable invocation was admitted to resume
+    /// Marks that an unfinished durable invocation was admitted to resume. `requester` is who
+    /// asked for the start with a management resume; a start that no resume asked for has none.
     Resumed {
         hint: true
-        wit_raw_type: "timestamp"
-        wit_public_type: "timestamp"
-        raw {}
-        public {}
+        wit_raw_type: "raw-resumed-parameters"
+        wit_public_type: "resumed-parameters"
+        raw {
+            requester: Option<Box<Caller>>,
+        }
+        public {
+            requester: Option<PublicCaller>,
+        }
     },
-    /// Activates a plugin for the worker
+    /// Activates a plugin for the worker. `requester` is who asked for the activation.
     ActivatePlugin {
         hint: true
         wit_raw_type: "raw-activate-plugin-parameters"
         wit_public_type: "activate-plugin-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
+            requester: Box<Caller>,
         }
         public {
-            plugin: PluginInstallationDescription
+            plugin: PluginInstallationDescription,
+            requester: PublicCaller,
         }
     },
-    /// Deactivates a plugin for the worker
+    /// Deactivates a plugin for the worker. `requester` is who asked for the deactivation.
     DeactivatePlugin {
         hint: true
         wit_raw_type: "raw-deactivate-plugin-parameters"
         wit_public_type: "deactivate-plugin-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
+            requester: Box<Caller>,
         }
         public {
-            plugin: PluginInstallationDescription
+            plugin: PluginInstallationDescription,
+            requester: PublicCaller,
         }
     },
-    /// Similar to `Jump` but caused by an external revert request.
+    /// Drops an oplog region after an external revert request. `requester` is who asked for the
+    /// revert.
     Revert {
         hint: true
-        wit_raw_type: "revert-parameters"
+        wit_raw_type: "raw-revert-parameters"
         wit_public_type: "revert-parameters"
         raw {
             dropped_region: OplogRegion,
+            /// The component revision that the agent runs the entries after the revert with: the
+            /// revision in effect at the end of the retained history.
+            restored_revision: ComponentRevision,
+            requester: Box<Caller>,
         }
         public {
             dropped_region: OplogRegion,
+            restored_revision: ComponentRevision,
+            requester: PublicCaller,
         }
     },
-    /// Removes a pending invocation from the invocation queue
+    /// Removes a pending invocation from the invocation queue. `requester` is who asked for the
+    /// cancel; a withdrawal that no one asked for, such as internal cleanup, has none.
     CancelPendingInvocation {
         hint: true
-        wit_raw_type: "cancel-pending-invocation-parameters"
+        wit_raw_type: "raw-cancel-pending-invocation-parameters"
         wit_public_type: "cancel-pending-invocation-parameters"
         raw {
             invocation_id: InvocationId,
+            requester: Option<Box<Caller>>,
         }
         public {
             invocation_id: InvocationId,
+            requester: Option<PublicCaller>,
         }
     },
     /// Marks the beginning of a remote transaction
@@ -698,7 +716,7 @@ oplog_entry! {
         wit_raw_type: "raw-oplog-processor-checkpoint-parameters"
         wit_public_type: "oplog-processor-checkpoint-parameters"
         raw {
-            plugin_grant_id: EnvironmentPluginGrantId,
+            installation_id: PluginInstallationId,
             source_component_revision: ComponentRevision,
             target_agent_id: AgentId,
             confirmed_up_to: OplogIndex,
@@ -1164,6 +1182,92 @@ oplog_entry! {
         public {
             resource_start_index: Option<OplogIndex>,
             span_finished: PublicSpanFinished,
+        }
+    },
+    /// Commits a holder-bound secret stand-in before any caller can observe it.
+    SecretStandInCreated {
+        hint: true
+        wit_raw_type: "raw-secret-stand-in-created-parameters"
+        wit_public_type: "secret-stand-in-created-parameters"
+        raw {
+            mapping: Box<secret::SecretStandInMapping>,
+        }
+        public {
+            secret: String,
+        }
+    },
+    /// Records that an agent, suspended while it waits on the result of one of this agent's
+    /// invocations, asked to be woken when that result is committed. A wake is a hint: it only
+    /// activates the waiter, which reads the result itself.
+    RpcWaiterRegistered {
+        hint: true
+        wit_raw_type: "rpc-waiter-registered-parameters"
+        wit_public_type: "rpc-waiter-registered-parameters"
+        raw {
+            invocation_id: InvocationId,
+            waiter_agent_id: AgentId,
+            waiter_environment_id: EnvironmentId,
+            waiter_fingerprint: AgentFingerprint,
+        }
+        public {
+            invocation_id: InvocationId,
+            waiter_agent_id: AgentId,
+            waiter_environment_id: EnvironmentId,
+            waiter_fingerprint: AgentFingerprint,
+        }
+    },
+    /// Records that the waiters registered on the invocation before this entry are no longer
+    /// registered: they were woken after its result was committed, or the entry replaces a
+    /// registration that a fork copied.
+    RpcWaitersWoken {
+        hint: true
+        wit_raw_type: "rpc-waiters-woken-parameters"
+        wit_public_type: "rpc-waiters-woken-parameters"
+        raw {
+            invocation_id: InvocationId,
+        }
+        public {
+            invocation_id: InvocationId,
+        }
+    },
+    /// Replaces the rejected periodic snapshot indexes of this agent incarnation.
+    PeriodicSnapshotRejections {
+        hint: true
+        wit_raw_type: "raw-periodic-snapshot-rejections-parameters"
+        wit_public_type: "periodic-snapshot-rejections-parameters"
+        raw {
+            fingerprint: AgentFingerprint,
+            indexes: Vec<OplogIndex>,
+        }
+        public {
+            indexes: Vec<OplogIndex>,
+        }
+    },
+    /// Records an accepted simulated crash and who requested it. It is committed when the
+    /// interrupt queue accepts the crash's restart, before the restart, and changes no status.
+    SimulatedCrash {
+        hint: true
+        wit_raw_type: "raw-simulated-crash-parameters"
+        wit_public_type: "simulated-crash-parameters"
+        raw {
+            requester: Box<Caller>,
+        }
+        public {
+            requester: PublicCaller,
+        }
+    },
+    /// Records an accepted management resume that writes no `Resumed`, and who requested it. It
+    /// is committed under the instance lock before the resume starts or wakes the agent, and
+    /// changes no status.
+    ResumeRequested {
+        hint: true
+        wit_raw_type: "raw-resume-requested-parameters"
+        wit_public_type: "resume-requested-parameters"
+        raw {
+            requester: Box<Caller>,
+        }
+        public {
+            requester: PublicCaller,
         }
     }
 }

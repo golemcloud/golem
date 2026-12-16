@@ -14,6 +14,7 @@
 
 #[macro_use]
 mod entry_conversion;
+mod attribution;
 mod cards;
 mod public_entries;
 mod raw_entries;
@@ -38,8 +39,9 @@ use tracing::{
 pub(crate) use values::reject_quota_handles_in_oplog_entries;
 use values::{
     decode_untyped_schema_value, encode_public_typed_schema_value, encode_untyped_schema_value,
-    oplog_payload_from_wit, oplog_payload_to_wit, replay_divergence_from_wit,
-    replay_divergence_to_wit, requester_from_wit, requester_to_wit, update_failure_class_from_wit,
+    oplog_payload_from_wit, oplog_payload_to_wit, optional_requester_from_wit,
+    optional_requester_to_wit, replay_divergence_from_wit, replay_divergence_to_wit,
+    requester_from_wit, requester_to_wit, update_failure_class_from_wit,
     update_failure_class_to_wit,
 };
 
@@ -66,14 +68,16 @@ use golem_common::model::oplog::public_oplog_entry::{
     CommittedRemoteTransactionParams, CompletionDeliveredParams, CompletionDiscardedParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
-    HostStreamFrameParams, InterruptedParams, JumpParams, LogParams, ManualUpdateParameters,
+    HostStreamFrameParams, InterruptedParams, LogParams, ManualUpdateParameters,
     MemorySizeReconciledParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
-    PendingUpdateParams, PluginInstallationDescription, PreCommitRemoteTransactionParams,
-    PreRollbackRemoteTransactionParams, PublicAgentInvocation, PublicAgentInvocationResult,
-    PublicAttribute, PublicAttributeValue, PublicDurableFunctionType, PublicExternalToolResult,
-    PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanOutcome,
-    PublicSpanStarted, RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams,
-    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, SetRetryPolicyParams,
+    PendingUpdateParams, PeriodicSnapshotRejectionsParams, PluginInstallationDescription,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PublicAgentInvocation,
+    PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
+    PublicExternalToolResult, PublicSpanAttributes, PublicSpanData, PublicSpanFinished,
+    PublicSpanKind, PublicSpanOutcome, PublicSpanStarted, RecoverySucceededParams,
+    RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SecretStandInCreatedParams, SetRetryPolicyParams, SimulatedCrashParams,
     SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
     StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, StringAttributeValue,
     SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams, ToolAttachmentReadParams,
@@ -320,9 +324,10 @@ impl From<golem_common::model::oplog::LogLevel> for oplog::LogLevel {
 impl From<PluginInstallationDescription> for oplog::PluginInstallationDescription {
     fn from(value: PluginInstallationDescription) -> Self {
         Self {
-            environment_plugin_grant_id: oplog::EnvironmentPluginGrantId {
-                uuid: value.environment_plugin_grant_id.0.into(),
+            installation_id: oplog::PluginInstallationId {
+                uuid: value.installation_id.0.into(),
             },
+            installation_name: value.installation_name,
             plugin_priority: value.plugin_priority.0,
             plugin_name: value.plugin_name,
             plugin_version: value.plugin_version,
@@ -417,12 +422,10 @@ impl From<oplog::LogLevel> for golem_common::model::oplog::LogLevel {
     }
 }
 
-impl From<golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId>
-    for oplog::EnvironmentPluginGrantId
+impl From<golem_common::base_model::component::PluginInstallationId>
+    for oplog::PluginInstallationId
 {
-    fn from(
-        value: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId,
-    ) -> Self {
+    fn from(value: golem_common::base_model::component::PluginInstallationId) -> Self {
         Self {
             uuid: value.0.into(),
         }

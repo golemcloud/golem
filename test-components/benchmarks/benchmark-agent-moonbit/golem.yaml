@@ -1,0 +1,29 @@
+manifestVersion: 2.0.0
+app: benchmark-agent-moonbit
+
+components:
+  benchmark:agent-moonbit:
+    dir: component
+    templates: moonbit
+    dependencies:
+      tools:
+      - streaming
+    presets:
+      release:
+        customCommands:
+          copy:
+          - command: cp ../_build/wasm/release/benchmark_agent_moonbit.agent.wasm ../../../benchmark_agent_moonbit.wasm
+  # Builds only to give the `streaming` tool client its metadata. The benchmark deploys
+  # the provider from the tool-streaming application's artifact.
+  golem-it:tool-streaming-rust-provider:
+    dir: ../../tool-streaming/rust-provider
+    templates: rust
+
+tools:
+  streaming:
+    component: golem-it:tool-streaming-rust-provider
+
+environments:
+  local:
+    server: local
+    componentPresets: release

@@ -80,6 +80,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         &self,
         request: golem::workerexecutor::v1::AssignShardsRequest,
     ) -> Result<(), WorkerExecutorError> {
+        self.shard_manager_service()
+            .check_registration()
+            .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
         let shard_epochs: HashMap<ShardId, ShardEpoch> =
             shard_epochs_from_proto(request.shard_epochs)
                 .map_err(WorkerExecutorError::invalid_request)?;

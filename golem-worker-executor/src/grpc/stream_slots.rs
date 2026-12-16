@@ -66,22 +66,6 @@ pub(crate) fn expiry_policy_from_proto(
     }
 }
 
-pub(crate) fn creation_intent_from_proto(
-    value: i32,
-) -> Result<worker::StreamSessionCreationIntent, WorkerExecutorError> {
-    match proto::StreamSessionCreationIntent::try_from(value) {
-        Ok(proto::StreamSessionCreationIntent::ExplicitPut) => {
-            Ok(worker::StreamSessionCreationIntent::ExplicitPut)
-        }
-        Ok(proto::StreamSessionCreationIntent::LazyPost) => {
-            Ok(worker::StreamSessionCreationIntent::LazyPost)
-        }
-        Ok(proto::StreamSessionCreationIntent::Unspecified) | Err(_) => Err(
-            WorkerExecutorError::invalid_request("stream session creation intent is required"),
-        ),
-    }
-}
-
 impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
     type Error = WorkerExecutorError;
 
@@ -107,10 +91,17 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
             wait_millis: request.wait_millis,
             expected_method: request.expected_method,
             admission: match proto::StreamSlotReadAdmission::try_from(request.admission) {
-                Ok(proto::StreamSlotReadAdmission::TouchingOriginGet)
-                    if request.invocation_key.is_none() =>
-                {
-                    worker::StreamSlotReadAdmission::TouchingOriginGet
+                Ok(proto::StreamSlotReadAdmission::TouchingOriginGet) => {
+                    worker::StreamSlotReadAdmission::TouchingOriginGet(
+                        request
+                            .invocation_key
+                            .ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "a touching stream read requires an invocation key",
+                                )
+                            })?
+                            .into(),
+                    )
                 }
                 Ok(proto::StreamSlotReadAdmission::Head) if request.invocation_key.is_none() => {
                     worker::StreamSlotReadAdmission::Head
@@ -142,9 +133,12 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
     }
 }
 
-impl From<worker::ReadStreamSlotResult> for proto::ReadStreamSlotSuccess {
-    fn from(value: worker::ReadStreamSlotResult) -> Self {
-        Self {
+impl TryFrom<worker::ReadStreamSlotResult> for proto::ReadStreamSlotSuccess {
+    type Error = WorkerExecutorError;
+
+    fn try_from(value: worker::ReadStreamSlotResult) -> Result<Self, Self::Error> {
+        use proto::stream_slot_invocation_outcome::Outcome;
+        Ok(Self {
             items: value
                 .items
                 .into_iter()
@@ -182,7 +176,22 @@ impl From<worker::ReadStreamSlotResult> for proto::ReadStreamSlotSuccess {
             invocation_key: Some(value.invocation_key.into()),
             expiry_policy: Some(expiry_policy_to_proto(value.expiry_policy)),
             expiry_deadline_millis: value.expiry_deadline_millis,
-        }
+            agent_fingerprint: Some(value.agent_fingerprint.0.into()),
+            stream_id: value.stream_id.map(|stream_id| stream_id.0.into()),
+            terminal: value
+                .terminal
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(WorkerExecutorError::runtime)?,
+            outcome: value
+                .outcome
+                .map(|outcome| proto::StreamSlotInvocationOutcome {
+                    outcome: Some(match outcome {
+                        Ok(()) => Outcome::Completed(Empty {}),
+                        Err(error) => Outcome::Failed(error.into()),
+                    }),
+                }),
+        })
     }
 }
 
@@ -251,14 +260,17 @@ impl From<worker::AppendToStreamSlotResult> for proto::AppendToStreamSlotRespons
     }
 }
 
-impl From<proto::ExportStreamControl> for worker::ExportStreamControlRequest {
-    fn from(request: proto::ExportStreamControl) -> Self {
-        Self {
+impl TryFrom<proto::ExportStreamControl> for worker::ExportStreamControlRequest {
+    type Error = WorkerExecutorError;
+
+    fn try_from(request: proto::ExportStreamControl) -> Result<Self, Self::Error> {
+        Ok(Self {
+            requester: super::extract_caller(&request.caller)?,
             session: request.session,
             route_scope: request.route_scope,
             slot: request.slot,
             expected_method: request.expected_method,
-        }
+        })
     }
 }
 
@@ -313,7 +325,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         )
         .map_err(WorkerExecutorError::invalid_request)?;
         let expiry_policy = stream_slots::expiry_policy_from_proto(request.expiry_policy)?;
-        let creation_intent = stream_slots::creation_intent_from_proto(request.creation_intent)?;
         let mut request = request
             .invocation
             .ok_or_else(|| WorkerExecutorError::invalid_request("invocation not found"))?;
@@ -328,8 +339,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let resolved = self.resolve_request_target(&request).await?;
         let id = resolved.owned_agent_id.clone();
         self.ensure_worker_belongs_to_this_executor(&id)?;
+        // An expected fingerprint names the incarnation that the caller's decision allowed. A
+        // missing agent or another incarnation fails as not found before anything is created.
+        let expected_fingerprint = request
+            .expected_callee_fingerprint
+            .map(|fingerprint| golem_common::model::AgentFingerprint(fingerprint.into()));
         let (worker, _response_lease) = match self
-            .get_or_create_pending_for_lookup(&request, &resolved, None)
+            .get_or_create_pending_for_lookup(&request, &resolved, expected_fingerprint)
             .await?
         {
             Some(worker) => worker,
@@ -348,13 +364,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .as_deref()
             .ok_or_else(|| WorkerExecutorError::invalid_request("method_name not found"))?;
         let admission = worker
-            .begin_stream_session_creation(
-                public_session_id,
-                route_scope,
-                operation,
-                expiry_policy,
-                creation_intent,
-            )
+            .begin_stream_session_creation(public_session_id, route_scope, operation, expiry_policy)
             .await?;
         let key = *admission.invocation_key();
         request.idempotency_key =
@@ -422,7 +432,7 @@ mod tests {
             oplog_index: 23,
             invocation_key: Some(uuid::Uuid::from_u128(906).into()),
         };
-        let result = proto::ReadStreamSlotSuccess::from(worker::ReadStreamSlotResult {
+        let result = proto::ReadStreamSlotSuccess::try_from(worker::ReadStreamSlotResult {
             items: vec![
                 worker::StreamSlotItem {
                     offset: first,
@@ -449,7 +459,27 @@ mod tests {
             invocation_key: uuid::Uuid::from_u128(905).into(),
             expiry_policy: StreamSessionExpiryPolicy::Sliding { ttl_seconds: 30 },
             expiry_deadline_millis: Some(40_000),
-        });
+            agent_fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from_u128(907)),
+            stream_id: Some(golem_common::model::durable_stream::StreamId(
+                uuid::Uuid::from_u128(908),
+            )),
+            terminal: Some(golem_common::model::durable_stream::StreamTerminal::Finished),
+            outcome: Some(Err(WorkerExecutorError::InvocationCancelled)),
+        })
+        .unwrap();
+        assert_eq!(
+            result.agent_fingerprint,
+            Some(uuid::Uuid::from_u128(907).into())
+        );
+        assert_eq!(result.stream_id, Some(uuid::Uuid::from_u128(908).into()));
+        assert!(matches!(
+            result.terminal.and_then(|terminal| terminal.terminal),
+            Some(golem_api_grpc::proto::golem::worker::stream_terminal::Terminal::Finished(_))
+        ));
+        assert!(matches!(
+            result.outcome.and_then(|outcome| outcome.outcome),
+            Some(proto::stream_slot_invocation_outcome::Outcome::Failed(_))
+        ));
         assert_eq!(
             result.items,
             vec![
@@ -514,11 +544,35 @@ mod tests {
         assert_eq!(
             worker::ReadStreamSlotRequest::try_from(proto::ReadStreamSlotRequest {
                 from_offset: vec![],
-                ..request
+                ..request.clone()
             })
             .unwrap()
             .from_offset,
             None
+        );
+
+        // A touching read names the invocation it was decided on; a HEAD names none.
+        let key = golem_common::model::InvocationId(uuid::Uuid::from_u128(0x1a));
+        let touching = proto::ReadStreamSlotRequest {
+            admission: proto::StreamSlotReadAdmission::TouchingOriginGet as i32,
+            ..request.clone()
+        };
+        assert!(worker::ReadStreamSlotRequest::try_from(touching.clone()).is_err());
+        assert!(matches!(
+            worker::ReadStreamSlotRequest::try_from(proto::ReadStreamSlotRequest {
+                invocation_key: Some(key.0.into()),
+                ..touching
+            })
+            .unwrap()
+            .admission,
+            worker::StreamSlotReadAdmission::TouchingOriginGet(decided) if decided == key
+        ));
+        assert!(
+            worker::ReadStreamSlotRequest::try_from(proto::ReadStreamSlotRequest {
+                invocation_key: Some(key.0.into()),
+                ..request
+            })
+            .is_err()
         );
     }
 

@@ -16,8 +16,7 @@
 //! unloaded-worker TTL.
 
 use crate::Tracing;
-use golem_worker_executor_test_utils::callers;
-
+use crate::persistent_storage::sqlite_scalar;
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode, AgentTarget, InvocationFreshnessDisposition, InvocationStart, agent_target,
 };
@@ -25,11 +24,12 @@ use golem_common::model::agent::AgentKey;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::{AgentId, IdempotencyKey, OwnedAgentId};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, sqlite_storage_config, start_with_overrides,
+    WorkerExecutorTestDependencies, callers, sqlite_storage_config, start_with_overrides,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -46,6 +46,10 @@ inherit_test_dep!(Tracing);
 /// inside every TTL and the worker could never expire.
 const TEST_TTL: Duration = Duration::from_secs(2);
 const SWEEP_INTERVAL: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const RECONCILIATION_INTERVAL: Duration = Duration::from_millis(5);
+/// Ten sweep ticks, all inside the TTL that the commit before them restarted.
+const CACHED_WINDOW: Duration = Duration::from_millis(SWEEP_INTERVAL.as_millis() as u64 * 10);
 
 /// Rows the ephemeral compressed layers hold for one agent, read from the executor's
 /// indexed-storage database directly.
@@ -60,33 +64,13 @@ pub(super) async fn ephemeral_layer_rows(
         Some(stem) => format!("{stem}-indexed.db"),
         None => format!("{}-indexed", key_value.database),
     };
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&database)
-        .create_if_missing(false);
-    let pool = sqlx::SqlitePool::connect_with(options).await?;
-    let count: i64 = sqlx::query_scalar(
+    sqlite_scalar(
+        &database,
         "SELECT COUNT(*) FROM index_storage \
          WHERE namespace LIKE 'ephemeral-worker-c%-oplog' AND key = ?",
+        Some(OwnedAgentId::new(context.default_environment_id, agent_id).storage_key()),
     )
-    .bind(OwnedAgentId::new(context.default_environment_id, agent_id).storage_key())
-    .fetch_one(&pool)
-    .await?;
-    pool.close().await;
-    Ok(count)
-}
-
-async fn wait_until(
-    message: &str,
-    mut condition: impl AsyncFnMut() -> anyhow::Result<bool>,
-) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !condition().await? {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Ok::<(), anyhow::Error>(())
-    })
     .await
-    .map_err(|_| anyhow::anyhow!("timed out waiting for {message}"))?
 }
 
 /// A worker built by an invocation lookup can sit over an oplog a crash stranded. The sweep leaves
@@ -109,7 +93,7 @@ async fn a_lookup_created_worker_expires_and_its_stranded_oplog_is_swept(
             configure: Some(Arc::new(|config| {
                 config.active_agents.ttl = TEST_TTL;
                 config.oplog.sweep.interval = SWEEP_INTERVAL;
-                config.durable_stream.reconciliation_interval = Duration::from_millis(5);
+                config.durable_stream.reconciliation_interval = RECONCILIATION_INTERVAL;
             })),
             ..Default::default()
         },
@@ -122,12 +106,7 @@ async fn a_lookup_created_worker_expires_and_its_stranded_oplog_is_swept(
         .await?;
     let parsed_agent_id = agent_key!("EphemeralCounter", "swept-after-lookup");
     executor
-        .create_unkeyed_agent(
-            &component.id,
-            None,
-            parsed_agent_id.clone(),
-            std::collections::HashMap::new(),
-        )
+        .create_unkeyed_agent(&component.id, None, parsed_agent_id.clone(), HashMap::new())
         .await?;
     let idempotency_key = IdempotencyKey::fresh();
     executor
@@ -149,14 +128,27 @@ async fn a_lookup_created_worker_expires_and_its_stranded_oplog_is_swept(
     let agent_id = owned_agent_id.agent_id;
 
     // Teardown removes the worker and drains its layer.
-    wait_until("the invocation's teardown", || async {
-        Ok(!executor.worker_is_cached(&owned_agent_id).await
-            && ephemeral_layer_rows(deps, &context, &agent_id).await? == 0)
-    })
+    poll_until(
+        SETTLE_TIMEOUT,
+        POLL_INTERVAL,
+        "the invocation's teardown",
+        || async {
+            if executor.worker_is_cached(&owned_agent_id).await {
+                return Ok(Err("the worker is still cached".to_string()));
+            }
+            let rows = ephemeral_layer_rows(deps, &context, &agent_id).await?;
+            Ok(if rows == 0 {
+                Ok(())
+            } else {
+                Err(format!("layer rows: {rows}"))
+            })
+        },
+    )
     .await?;
 
     executor
         .invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(AgentTarget {
                 target: Some(agent_target::Target::Id(agent_id.into())),
             }),
@@ -208,9 +200,7 @@ async fn a_lookup_created_worker_expires_and_its_stranded_oplog_is_swept(
         "the committed entry should be in an ephemeral compressed layer"
     );
 
-    // Ten ticks inside the TTL, which the commit above restarted, so the worker is still cached
-    // and the sweep has to leave the entry where it is.
-    tokio::time::sleep(SWEEP_INTERVAL * 10).await;
+    tokio::time::sleep(CACHED_WINDOW).await;
     assert!(
         executor.worker_is_cached(&owned_agent_id).await,
         "the suspended worker should still be cached inside its TTL"
@@ -220,9 +210,19 @@ async fn a_lookup_created_worker_expires_and_its_stranded_oplog_is_swept(
         "the sweep should leave the entry alone while the worker is cached"
     );
 
-    wait_until("the sweep to archive the stranded entry", || async {
-        Ok(ephemeral_layer_rows(deps, &context, &agent_id).await? == 0)
-    })
+    poll_until(
+        SETTLE_TIMEOUT,
+        POLL_INTERVAL,
+        "the sweep to archive the stranded entry",
+        || async {
+            let rows = ephemeral_layer_rows(deps, &context, &agent_id).await?;
+            Ok(if rows == 0 {
+                Ok(())
+            } else {
+                Err(format!("layer rows: {rows}"))
+            })
+        },
+    )
     .await?;
     Ok(())
 }

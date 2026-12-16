@@ -15,12 +15,55 @@
 //! A tool result is an async guest event. The guest receives it only at a blocked wait, and the
 //! oplog records that boundary, so a rebuild releases the result at the same point.
 
+use super::support::{
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, RESTART_CALL_TIMEOUT, RedactionEvidence,
+    RustProviderFixture, StreamEvidence, assert_evidence, assert_no_error_entries,
+    extracted_metadata, replay_probe, rust_provider_deployment,
+};
 use super::*;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::card::{CardId, parse_polymorphic_permission};
+use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::{StreamItemsPayload, StreamItemsRecord};
+use golem_common::schema::tool::Tool;
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::active_agents::ActiveAgent;
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::resource_limits::AtomicResourceEntry;
-use golem_worker_executor_test_utils::SharedResourceLimits;
+use golem_worker_executor_test_utils::{
+    EntityReconstructionBodyGateHandle, SharedResourceLimits, Teardown, TestWorkerCtx,
+};
 use prost::Message;
 use test_r::test;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+/// The host function that creates a promise; only the guest tail after the tool call calls it.
+const CREATE_PROMISE_FN: &str = "golem::api::create_promise";
+
+/// The suffix of the timer import that the guest tails enter.
+const WAIT_FOR_SUFFIX: &str = "monotonic-clock::wait-for";
+
+/// The suffix of the HTTP import that the HTTP probe issues before it returns.
+const HTTP_SEND_SUFFIX: &str = "http::client::send";
+
+/// What the executor reports when a tool guest returns a payload that does not decode.
+const INVALID_RESULT_PAYLOAD: &str = "tool guest returned an invalid result payload";
+
+/// How long the executor lets the tail work of a returned tool settle.
+const TAIL_WORK_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long the test holds the real authority boundary while the raw export issues its import
+/// and returns. This is a validation pause, not padding in the guest fixture.
+const AUTHORITY_VALIDATION_PAUSE: Duration = Duration::from_millis(100);
+
+/// How long the test waits for the executor to dispose of the returned Store.
+const DISPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the test waits between two oplog reads while the producer publishes its first tool
+/// result.
+const PRODUCER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[test]
 #[tracing::instrument]
@@ -45,24 +88,61 @@ async fn malformed_raw_tool_return_does_not_resume_guest_tail(
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn raw_tool_return_records_http_admission_without_dispatch(
+async fn raw_tool_return_records_http_admission_without_dispatch_when_allowed(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    for denied in [false, true] {
-        raw_tool_return_boundary(
-            last_unique_id,
-            deps,
-            provider,
-            caller,
-            RawReturnBoundary::Http { denied },
-        )
-        .await?;
-    }
-    Ok(())
+    raw_tool_return_boundary(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        RawReturnBoundary::Http { denied: false },
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn raw_tool_return_records_http_admission_without_dispatch_when_denied(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    raw_tool_return_boundary(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        RawReturnBoundary::Http { denied: true },
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn raw_tool_return_preserves_a_held_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    raw_tool_return_boundary(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        RawReturnBoundary::HeldStart { shutdown: false },
+    )
+    .await
 }
 
 #[test]
@@ -75,23 +155,171 @@ async fn raw_tool_return_preserves_a_held_start_across_shutdown(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    for shutdown in [false, true] {
-        raw_tool_return_boundary(
-            last_unique_id,
-            deps,
-            provider,
-            caller,
-            RawReturnBoundary::HeldStart { shutdown },
-        )
-        .await?;
-    }
-    Ok(())
+    raw_tool_return_boundary(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        RawReturnBoundary::HeldStart { shutdown: true },
+    )
+    .await
 }
 
 enum RawReturnBoundary {
     Clock,
     Http { denied: bool },
     HeldStart { shutdown: bool },
+}
+
+impl RawReturnBoundary {
+    fn http(&self) -> bool {
+        matches!(self, RawReturnBoundary::Http { .. })
+    }
+
+    fn denied(&self) -> bool {
+        matches!(self, RawReturnBoundary::Http { denied: true })
+    }
+
+    fn held_start(&self) -> bool {
+        matches!(self, RawReturnBoundary::HeldStart { .. })
+    }
+
+    fn shutdown(&self) -> bool {
+        matches!(self, RawReturnBoundary::HeldStart { shutdown: true })
+    }
+
+    /// The commands of `return-boundary-probe` that the scenario runs, each on its own agent.
+    fn commands(&self) -> &'static [&'static str] {
+        if self.held_start() {
+            &["unpadded"]
+        } else if self.http() {
+            &["pending-http"]
+        } else {
+            &["valid", "malformed", "unpadded"]
+        }
+    }
+}
+
+/// An executor with the Rust provider's tools bound to the caller, at most 7 HTTP calls, no
+/// retries and no snapshots, and an HTTP server that counts the requests that reach it.
+struct RawReturnOwner {
+    context: TestContext,
+    executor: TestWorkerExecutor,
+    caller_component: ComponentDto,
+    /// The `return-boundary-probe` tool.
+    definition: Tool,
+    limits: Arc<AtomicResourceEntry>,
+    requests: Arc<AtomicUsize>,
+    /// The authority of the HTTP server, which the HTTP probe calls.
+    authority: String,
+    _server: LocalHttpServer,
+}
+
+impl RawReturnOwner {
+    /// When `denied`, the caller's agents may not connect to the network.
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        denied: bool,
+    ) -> anyhow::Result<Self> {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = requests.clone();
+        let server = LocalHttpServer::serve(Router::new().route(
+            "/checkpoint",
+            get(move || async move {
+                observed.fetch_add(1, Ordering::SeqCst);
+                "unexpected request"
+            }),
+        ))
+        .await?;
+        let authority = format!("127.0.0.1:{}", server.port());
+        let context = TestContext::new(last_unique_id);
+        let environment = Arc::new(TestEnvironmentStateService::default());
+        let limits = Arc::new(AtomicResourceEntry::new_with_all_limits(
+            u64::MAX,
+            usize::MAX,
+            usize::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            7,
+            u64::MAX,
+            AtomicResourceEntry::UNLIMITED_CONCURRENT_AGENTS,
+            AtomicResourceEntry::UNLIMITED_OPLOG_WRITES_PER_SECOND,
+        ));
+        let overrides = TestExecutorOverrides {
+            environment_state_service: Some(environment.clone()),
+            resource_limits: Some(Arc::new(SharedResourceLimits(limits.clone()))),
+            configure: Some(Arc::new(|config| {
+                // Observe one returned Store, not a later incomplete-reconstruction attempt.
+                config.retry.max_attempts = 0;
+                config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+            })),
+            ..Default::default()
+        };
+        let executor = start_with_overrides(deps, &context, overrides).await?;
+        let provider_component = executor
+            .component_dep(&context.default_environment_id, provider)
+            .store()
+            .await?;
+        let caller_component =
+            executor
+                .component_dep(&context.default_environment_id, caller)
+                .update_agent_provision_config(CALLER_AGENT_TYPE, |config| {
+                    if denied {
+                        config.initial_permissions.lower_bound.negative.push(
+                            parse_polymorphic_permission("network() @ * : connect : *").unwrap(),
+                        );
+                    }
+                })
+                .store()
+                .await?;
+        let metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+        let definition = metadata
+            .tools
+            .iter()
+            .find(|tool| {
+                tool.commands
+                    .nodes
+                    .first()
+                    .is_some_and(|root| root.name == "return-boundary-probe")
+            })
+            .expect("raw return probe is exported")
+            .clone();
+        environment.set_tool_deployment(
+            context.default_environment_id,
+            caller_component.id,
+            caller_component.revision,
+            Some(
+                rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
+                    .bound_to(CALLER_AGENT_TYPE)
+                    .build(),
+            ),
+        );
+        Ok(Self {
+            context,
+            executor,
+            caller_component,
+            definition,
+            limits,
+            requests,
+            authority,
+            _server: server,
+        })
+    }
+}
+
+/// One probe command on its own agent, after the tool invocation returned. The gate and the
+/// active agent stay held until the scenario of the command ends.
+struct ProbeRun {
+    command: &'static str,
+    agent: ParsedAgentKey,
+    worker: OwnedAgentId,
+    disposals: UnboundedReceiver<OplogIndex>,
+    _body_gate: Option<EntityReconstructionBodyGateHandle>,
+    _active_agent: Arc<ActiveAgent<TestWorkerCtx>>,
 }
 
 async fn raw_tool_return_boundary(
@@ -101,361 +329,320 @@ async fn raw_tool_return_boundary(
     caller: &PrecompiledComponent,
     boundary: RawReturnBoundary,
 ) -> anyhow::Result<()> {
-    let http = matches!(boundary, RawReturnBoundary::Http { .. });
-    let denied = matches!(boundary, RawReturnBoundary::Http { denied: true });
-    let shutdown = matches!(boundary, RawReturnBoundary::HeldStart { shutdown: true });
-    let requests = Arc::new(AtomicUsize::new(0));
-    let observed = requests.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let authority = listener.local_addr()?.to_string();
-    let app = Router::new().route(
-        "/checkpoint",
-        get(move || async move {
-            observed.fetch_add(1, Ordering::SeqCst);
-            "unexpected request"
-        }),
-    );
-    let mut server = tokio::task::JoinSet::new();
-    server.spawn(async move { axum::serve(listener, app).await });
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
-    let limits = Arc::new(AtomicResourceEntry::new_with_all_limits(
-        u64::MAX,
-        usize::MAX,
-        usize::MAX,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        7,
-        u64::MAX,
-        AtomicResourceEntry::UNLIMITED_CONCURRENT_AGENTS,
-        AtomicResourceEntry::UNLIMITED_OPLOG_WRITES_PER_SECOND,
-    ));
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment.clone()),
-        resource_limits: Some(Arc::new(SharedResourceLimits(limits.clone()))),
-        configure: Some(Arc::new(|config| {
-            // Observe one returned Store, not a later incomplete-reconstruction attempt.
-            config.retry.max_attempts = 0;
-            config.oplog.default_snapshotting =
-                golem_worker_executor::services::golem_config::SnapshotPolicy::Disabled;
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
+    let owner =
+        RawReturnOwner::start(last_unique_id, deps, provider, caller, boundary.denied()).await?;
+    for &command in boundary.commands() {
+        let run = invoke_probe(&owner, &boundary, command).await?;
+        if command == "unpadded" || boundary.http() {
+            return the_reconstruction_claims_the_original_start(owner, &boundary, run).await;
+        }
+        the_returned_store_is_disposed(&owner, run).await?;
+    }
+    Ok(())
+}
+
+/// Invokes `return-boundary-probe <command>` on a fresh agent and checks its result. For the
+/// HTTP probe, the test holds the entity body until a card revocation is queued and checks that
+/// the import is neither charged nor dispatched while the authority is held. For the held
+/// Start, the test holds the timer `Start` and checks that the tool parent has no `End`, then
+/// shuts the executor down when the scenario says so.
+async fn invoke_probe(
+    owner: &RawReturnOwner,
+    boundary: &RawReturnBoundary,
+    command: &'static str,
+) -> anyhow::Result<ProbeRun> {
+    let executor = &owner.executor;
+    let http = boundary.http();
+    let shutdown = boundary.shutdown();
+    let agent = agent_key!(CALLER_AGENT_TYPE, format!("raw-return-{command}"));
+    let worker = executor
+        .start_agent(&owner.caller_component.id, agent.clone())
         .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .update_agent_provision_config("ToolStreamingCaller", |config| {
-            if denied {
-                config.initial_permissions.lower_bound.negative.push(
-                    golem_common::model::card::parse_polymorphic_permission(
-                        "network() @ * : connect : *",
-                    )
-                    .unwrap(),
-                );
-            }
-        })
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let definition = metadata
-        .tools
-        .iter()
-        .find(|tool| {
-            tool.commands
-                .nodes
-                .first()
-                .is_some_and(|root| root.name == "return-boundary-probe")
-        })
-        .expect("raw return probe is exported")
-        .clone();
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment_state(
-            context.account_id,
-            provider_component.id,
-            provider_component.revision,
-            "golem-it:tool-streaming-rust-provider",
-            "ToolStreamingCaller",
-            metadata.tools,
-        )),
-    );
-    let commands: &[&str] = if matches!(boundary, RawReturnBoundary::HeldStart { .. }) {
-        &["unpadded"]
-    } else if http {
-        &["pending-http"]
+    let fingerprint = executor.get_worker_metadata(&worker).await?.fingerprint;
+    let disposals = executor.probe_entity_store_disposal(&worker.agent_id);
+    let path = vec![command.to_string()];
+    let index = owner
+        .definition
+        .command_index_by_path(&path)
+        .expect("probe command");
+    let schema = owner.definition.canonical_input_record_schema(index)?;
+    let mut body_gate = http.then(|| executor.gate_next_entity_body_start(&worker.agent_id));
+    let mut start_gate = if boundary.held_start() {
+        Some(
+            executor
+                .gate_after_next_append(&worker.agent_id, |entry| {
+                    matches!(entry, OplogEntry::Start { function_name, .. }
+                        if function_name.to_string().ends_with(WAIT_FOR_SUFFIX))
+                })
+                .await,
+        )
     } else {
-        &["valid", "malformed", "unpadded"]
+        None
     };
-    for &command in commands {
-        let agent = agent_key!("ToolStreamingCaller", format!("raw-return-{command}"));
-        let worker = executor
-            .start_agent(&caller_component.id, agent.clone())
-            .await?;
-        let fingerprint = executor.get_worker_metadata(&worker).await?.fingerprint;
-        let mut disposals = executor.probe_entity_store_disposal(&worker.agent_id);
-        let path = vec![command.to_string()];
-        let index = definition
-            .command_index_by_path(&path)
-            .expect("probe command");
-        let schema = definition.canonical_input_record_schema(index)?;
-        let mut body_gate = http.then(|| executor.gate_next_entity_body_start(&worker.agent_id));
-        let mut start_gate = if matches!(boundary, RawReturnBoundary::HeldStart { .. }) {
-            Some(executor.gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, golem_common::model::oplog::OplogEntry::Start { function_name, .. }
-                    if function_name.to_string().ends_with("monotonic-clock::wait-for"))
-            }).await)
-        } else {
-            None
-        };
-        let owner = executor
-            .active_agent(&worker)
-            .await
-            .expect("the probe owner is resident");
-        let held_authority = async {
-            if let Some(gate) = &mut body_gate {
-                gate.entered().await;
-                let mut append = executor
-                    .gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(
-                            entry,
-                            golem_common::model::oplog::OplogEntry::CardEventQueued { .. }
-                        )
-                    })
-                    .await;
-                let primary = owner.primary();
-                let revocation =
-                    primary.queue_card_revocation(golem_common::model::card::CardId::new());
-                let release = async {
-                    append.entered().await;
-                    gate.release();
-                    // Hold the real authority boundary while the raw export issues its import
-                    // and returns. This is a validation pause, not padding in the guest fixture.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    assert_eq!(limits.remaining_http_calls(), 7);
-                    assert_eq!(requests.load(Ordering::SeqCst), 0);
-                    drop(append);
-                };
-                let (revoked, ()) = tokio::join!(revocation, release);
-                revoked?;
+    let active_agent = executor
+        .active_agent(&worker)
+        .await
+        .expect("the probe owner is resident");
+    let held_authority = async {
+        if let Some(gate) = &mut body_gate {
+            gate.entered().await;
+            let mut append = executor
+                .gate_after_next_append(&worker.agent_id, |entry| {
+                    matches!(entry, OplogEntry::CardEventQueued { .. })
+                })
+                .await;
+            let primary = active_agent.primary();
+            let revocation = primary.queue_card_revocation(CardId::new());
+            let release = async {
+                append.entered().await;
+                gate.release();
+                tokio::time::sleep(AUTHORITY_VALIDATION_PAUSE).await;
+                assert_eq!(owner.limits.remaining_http_calls(), 7);
+                assert_eq!(owner.requests.load(Ordering::SeqCst), 0);
+                drop(append);
+            };
+            let (revoked, ()) = tokio::join!(revocation, release);
+            revoked?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let held_start = async {
+        if let Some(gate) = &mut start_gate {
+            gate.entered().await;
+            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let parent = entries
+                .starts_of(ENTITY_INVOKE_FN)
+                .first()
+                .map(|entry| entry.oplog_index)
+                .expect("the tool parent must precede its import");
+            assert!(
+                entries.call(parent).ends.is_empty(),
+                "a held Start receipt must prevent parent completion"
+            );
+            if shutdown {
+                gate.abort();
+                executor.shutdown_and_wait_for_invocation_loops().await?;
             }
-            Ok::<_, anyhow::Error>(())
-        };
-        let held_start = async {
-            if let Some(gate) = &mut start_gate {
-                gate.entered().await;
-                let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-                let parent = entries
-                    .iter()
-                    .find_map(|entry| {
-                        matches!(&entry.entry, PublicOplogEntry::Start(start)
-                        if start.function_name == "golem::entity::invoke")
-                        .then_some(entry.oplog_index)
-                    })
-                    .expect("the tool parent must precede its import");
-                assert!(
-                    !entries.iter().any(|entry| matches!(&entry.entry,
-                    PublicOplogEntry::End(end) if end.start_index == parent)),
-                    "a held Start receipt must prevent parent completion"
-                );
-                if shutdown {
-                    gate.abort();
-                    executor.shutdown_and_wait_for_invocation_loops().await?;
-                }
-            }
-            drop(start_gate.take());
-            Ok::<_, anyhow::Error>(())
-        };
-        let invocation = tokio::time::timeout(
-            Duration::from_secs(20),
-            executor.invoke_external_tool(
-                &worker.agent_id,
-                fingerprint,
-                IdempotencyKey::fresh(),
-                ToolName::try_from("return-boundary-probe").unwrap(),
-                path,
-                TypedSchemaValue::new(
-                    schema,
-                    SchemaValue::Record {
-                        fields: if http {
-                            vec![SchemaValue::String(authority.clone())]
-                        } else {
-                            vec![]
-                        },
+        }
+        drop(start_gate.take());
+        Ok::<_, anyhow::Error>(())
+    };
+    let invocation = within(
+        CALL_TIMEOUT,
+        format!("return-boundary-probe {command}"),
+        executor.invoke_external_tool(
+            &worker.agent_id,
+            fingerprint,
+            IdempotencyKey::fresh(),
+            ToolName::try_from("return-boundary-probe").unwrap(),
+            path,
+            TypedSchemaValue::new(
+                schema,
+                SchemaValue::Record {
+                    fields: if http {
+                        vec![SchemaValue::String(owner.authority.clone())]
+                    } else {
+                        vec![]
                     },
-                ),
-                InvocationContextStack::fresh(),
-                golem_worker_executor_test_utils::callers::account(context.account_id),
-                None,
+                },
             ),
-        );
-        let (result, (), ()) = tokio::try_join!(
-            async { Ok::<_, anyhow::Error>(invocation.await?) },
-            held_authority,
-            held_start
-        )?;
-        if shutdown {
-            assert!(
-                result.is_err(),
-                "shutdown must not publish a successful tool result"
-            );
-        } else if command != "malformed" {
-            let AgentInvocationResult::ExternalTool { result: Ok(result) } = result?.result else {
-                panic!("valid raw return must succeed");
-            };
-            assert_eq!(
-                result.result.unwrap().value(),
-                &SchemaValue::String("raw-return-control".into())
-            );
-        } else {
-            let error = result.expect_err("host decoding must reject the raw payload");
-            assert!(
-                format!("{error:?}").contains("tool guest returned an invalid result payload"),
-                "{error:?}"
-            );
-        }
-        if command == "unpadded" || http {
-            let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let function = if http {
-                "http::client::send"
-            } else {
-                "monotonic-clock::wait-for"
-            };
-            let starts = before
-                .iter()
-                .filter_map(|entry| {
-                    matches!(&entry.entry, PublicOplogEntry::Start(start)
-                    if start.function_name.ends_with(function))
-                    .then_some(entry.oplog_index)
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                starts.len(),
-                1,
-                "the import issued immediately before return must have a Start: {function}"
-            );
-            assert_eq!(
-                requests.load(Ordering::SeqCst),
-                0,
-                "admission must not dispatch the HTTP effect after return"
-            );
-            if http {
-                assert!(
-                    before.iter().any(|entry| matches!(&entry.entry,
-                    PublicOplogEntry::Start(start) if start.function_name.ends_with(function)
-                        && start.denial.is_some() == denied)),
-                    "the Start must retain the permission decision"
-                );
-                assert_eq!(
-                    limits.remaining_http_calls(),
-                    if denied { 7 } else { 6 },
-                    "only authorized admission charges an HTTP call"
-                );
-            }
-            assert!(!before.iter().any(|entry| matches!(&entry.entry,
-                PublicOplogEntry::Start(start) if start.function_name == "golem::api::create_promise")),
-                "the guest tail must not execute");
-            executor.shutdown_and_wait_for_invocation_loops().await?;
-            drop(executor);
-            let replacement = start_with_overrides(deps, &context, overrides).await?;
-            let replayed: String = replacement
-                .invoke_and_await_agent(&caller_component, &agent, "replay_probe", data_value!())
-                .await?
-                .into_typed()?;
-            assert_eq!(replayed, "replayed");
-            let replayed = replacement.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            let replayed_starts = replayed
-                .iter()
-                .filter_map(|entry| {
-                    matches!(&entry.entry, PublicOplogEntry::Start(start)
-                    if start.function_name.ends_with(function))
-                    .then_some(entry.oplog_index)
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                replayed_starts, starts,
-                "reconstruction must claim the original Start"
-            );
-            if !http {
-                assert!(
-                    !replayed.iter().any(|entry| match &entry.entry {
-                        PublicOplogEntry::End(end) => starts.contains(&end.start_index),
-                        PublicOplogEntry::Cancelled(cancelled) =>
-                            starts.contains(&cancelled.start_index),
-                        _ => false,
-                    }),
-                    "reconstruction must not manufacture a terminal for the pending timer"
-                );
-            }
-            assert!(
-                !replayed
-                    .iter()
-                    .any(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_))),
-                "completed reconstruction must preserve the unpadded import"
-            );
-            assert_eq!(
-                requests.load(Ordering::SeqCst),
-                0,
-                "completed replay must not dispatch the HTTP effect"
-            );
-            if http {
-                assert_eq!(
-                    limits.remaining_http_calls(),
-                    if denied { 7 } else { 6 },
-                    "replay must not charge admission twice"
-                );
-            }
-            return Ok(());
-        }
-        // Disposal drops the Store-bound timer and the only guest that could resume its tail.
-        let disposed = tokio::time::timeout(Duration::from_secs(5), disposals.recv()).await?;
-        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let entity_starts: Vec<_> = entries.iter().filter_map(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::entity::invoke")
-                .then_some(entry.oplog_index)
-        }).collect();
-        assert_eq!(entity_starts.len(), 1);
-        assert_eq!(
-            disposed,
-            Some(entity_starts[0]),
-            "the returned Store must be destroyed while the executor remains alive: {command}"
-        );
-        let timers: Vec<_> = entries.iter().filter_map(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name.ends_with("monotonic-clock::wait-for"))
-                .then_some(entry.oplog_index)
-        }).collect();
-        assert_eq!(
-            timers.len(),
-            1,
-            "the pending tail must have started: {command}"
-        );
+            InvocationContextStack::fresh(),
+            callers::account(owner.context.account_id),
+            None,
+        ),
+    );
+    let (result, (), ()) = tokio::try_join!(invocation, held_authority, held_start)?;
+    if shutdown {
         assert!(
-            !entries.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end.start_index == timers[0],
-                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == timers[0],
-                _ => false,
-            }),
-            "the returned timer must remain incomplete: {command}"
+            result.is_err(),
+            "shutdown must not publish a successful tool result"
         );
+    } else if command != "malformed" {
+        let AgentInvocationResult::ExternalTool { result: Ok(result) } = result?.result else {
+            panic!("valid raw return must succeed");
+        };
+        assert_eq!(
+            result.result.unwrap().value(),
+            &SchemaValue::String("raw-return-control".into())
+        );
+    } else {
+        let error = result.expect_err("host decoding must reject the raw payload");
+        // `sidecar.rs` builds this failure as a runtime error after the guest tasks exit, and
+        // as a guest trap, which reaches the caller as a failed invocation, at the root return.
         assert!(
-            !entries.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::Start(start) if start.function_name == "golem::api::create_promise")),
-            "the pending guest tail must not resume after raw return: {command}"
+            matches!(
+                &error,
+                WorkerExecutorError::Runtime { details }
+                    if details.contains(INVALID_RESULT_PAYLOAD)
+            ) || matches!(
+                &error,
+                WorkerExecutorError::InvocationFailed { error, .. }
+                    if format!("{error:?}").contains(INVALID_RESULT_PAYLOAD)
+            ),
+            "host decoding must reject the raw payload: {error:?}"
         );
     }
+    Ok(ProbeRun {
+        command,
+        agent,
+        worker,
+        disposals,
+        _body_gate: body_gate,
+        _active_agent: active_agent,
+    })
+}
+
+/// The import issued immediately before the return has one `Start` and no dispatched effect,
+/// and a reconstruction on a new executor claims that `Start` without a terminal, an error, a
+/// dispatch or a second admission charge.
+async fn the_reconstruction_claims_the_original_start(
+    mut owner: RawReturnOwner,
+    boundary: &RawReturnBoundary,
+    run: ProbeRun,
+) -> anyhow::Result<()> {
+    let http = boundary.http();
+    let denied = boundary.denied();
+    let before = owner
+        .executor
+        .get_oplog(&run.worker, OplogIndex::INITIAL)
+        .await?;
+    let function = if http {
+        HTTP_SEND_SUFFIX
+    } else {
+        WAIT_FOR_SUFFIX
+    };
+    let starts = before
+        .iter()
+        .filter_map(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+            if start.function_name.ends_with(function))
+            .then_some(entry.oplog_index)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        starts.len(),
+        1,
+        "the import issued immediately before return must have a Start: {function}"
+    );
+    assert_eq!(
+        owner.requests.load(Ordering::SeqCst),
+        0,
+        "admission must not dispatch the HTTP effect after return"
+    );
+    if http {
+        assert!(
+            before.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Start(start) if start.function_name.ends_with(function)
+                && start.denial.is_some() == denied)),
+            "the Start must retain the permission decision"
+        );
+        assert_eq!(
+            owner.limits.remaining_http_calls(),
+            if denied { 7 } else { 6 },
+            "only authorized admission charges an HTTP call"
+        );
+    }
+    assert!(
+        before.starts_of(CREATE_PROMISE_FN).is_empty(),
+        "the guest tail must not execute"
+    );
+
+    owner.executor = owner.executor.restart(Teardown::Shutdown).await?;
+    let replacement = &owner.executor;
+    let replayed = replay_probe(replacement, &owner.caller_component, &run.agent).await?;
+    assert_eq!(replayed, "replayed");
+    let replayed = replacement
+        .get_oplog(&run.worker, OplogIndex::INITIAL)
+        .await?;
+    let replayed_starts = replayed
+        .iter()
+        .filter_map(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+            if start.function_name.ends_with(function))
+            .then_some(entry.oplog_index)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replayed_starts, starts,
+        "reconstruction must claim the original Start"
+    );
+    if !http {
+        assert!(
+            starts
+                .iter()
+                .all(|start| replayed.call(*start).terminal_count() == 0),
+            "reconstruction must not manufacture a terminal for the pending timer"
+        );
+    }
+    assert_no_error_entries(
+        &replayed,
+        "the reconstructed history (completed reconstruction must preserve the unpadded import)",
+    );
+    assert_eq!(
+        owner.requests.load(Ordering::SeqCst),
+        0,
+        "completed replay must not dispatch the HTTP effect"
+    );
+    if http {
+        assert_eq!(
+            owner.limits.remaining_http_calls(),
+            if denied { 7 } else { 6 },
+            "replay must not charge admission twice"
+        );
+    }
+    Ok(())
+}
+
+/// Disposal drops the Store-bound timer and the only guest that could resume its tail: the
+/// returned Store is destroyed while the executor lives, its timer stays incomplete, and the
+/// guest tail does not resume.
+async fn the_returned_store_is_disposed(
+    owner: &RawReturnOwner,
+    mut run: ProbeRun,
+) -> anyhow::Result<()> {
+    let command = run.command;
+    let disposed = within(
+        DISPOSAL_TIMEOUT,
+        format!("the disposal of the returned Store: {command}"),
+        run.disposals.recv(),
+    )
+    .await?;
+    let entries = owner
+        .executor
+        .get_oplog(&run.worker, OplogIndex::INITIAL)
+        .await?;
+    let entity_starts: Vec<_> = entries
+        .starts_of(ENTITY_INVOKE_FN)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
+        .collect();
+    assert_eq!(entity_starts.len(), 1);
+    assert_eq!(
+        disposed,
+        Some(entity_starts[0]),
+        "the returned Store must be destroyed while the executor remains alive: {command}"
+    );
+    let timers: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name.ends_with(WAIT_FOR_SUFFIX))
+                .then_some(entry.oplog_index)
+        })
+        .collect();
+    assert_eq!(
+        timers.len(),
+        1,
+        "the pending tail must have started: {command}"
+    );
+    assert_eq!(
+        entries.call(timers[0]).terminal_count(),
+        0,
+        "the returned timer must remain incomplete: {command}"
+    );
+    assert!(
+        entries.starts_of(CREATE_PROMISE_FN).is_empty(),
+        "the pending guest tail must not resume after raw return: {command}"
+    );
     Ok(())
 }
 
@@ -493,53 +680,39 @@ async fn tool_return_stops_guest_tails_and_reconstructs_incomplete_imports(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment.clone()),
-        configure: Some(Arc::new(|config| {
-            config.oplog.default_snapshotting =
-                golem_worker_executor::services::golem_config::SnapshotPolicy::Disabled;
-            config.limits.tail_work_settle_timeout = Duration::from_millis(500);
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+    let mut fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+            config.limits.tail_work_settle_timeout = TAIL_WORK_SETTLE_TIMEOUT;
+        }),
     )
     .await?;
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment_state(
-            context.account_id,
-            provider_component.id,
-            provider_component.revision,
-            "golem-it:tool-streaming-rust-provider",
-            "ToolStreamingCaller",
-            metadata.tools,
-        )),
-    );
-    let agent = agent_key!("ToolStreamingCaller", "return-cutoff");
-    let worker = executor
-        .start_agent(&caller_component.id, agent.clone())
+    fixture.deploy(fixture.provider_deployment());
+    let agent = agent_key!(CALLER_AGENT_TYPE, "return-cutoff");
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
         .await?;
-    // The generated Rust wrapper finishes stdout before export publication,
-    // even when a spawned task retains a clone of the writer.
+
+    let timers = return_cutoffs_leave_their_timers_incomplete(&fixture, &agent, &worker).await?;
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    reconstruction_does_not_run_the_cutoff_tails(&fixture, &agent, &worker, timers).await
+}
+
+/// The tool returns while its guest tails still run: the generated Rust wrapper finishes stdout
+/// before export publication, even when a spawned task retains a clone of the writer, the
+/// file-writing suffix does not run, and both tails leave their timer import incomplete.
+/// Returns the `Start` indexes of the two timers.
+async fn return_cutoffs_leave_their_timers_incomplete(
+    fixture: &RustProviderFixture,
+    agent: &ParsedAgentKey,
+    worker: &OwnedAgentId,
+) -> anyhow::Result<Vec<OplogIndex>> {
+    let executor = &fixture.executor;
     for (mode, terminal) in [
         ("late", "finished"),
         ("infinite", "finished"),
@@ -550,11 +723,12 @@ async fn tool_return_stops_guest_tails_and_reconstructs_incomplete_imports(
             "failed:ByteStreamFailure::Failed(\"stream producer failed\")",
         ),
     ] {
-        let evidence: RedactionEvidence = tokio::time::timeout(
-            Duration::from_secs(20),
+        let evidence: RedactionEvidence = within(
+            CALL_TIMEOUT,
+            format!("the return-cutoff-{mode} stream case"),
             executor.invoke_and_await_agent(
-                &caller_component,
-                &agent,
+                &fixture.caller,
+                agent,
                 "redaction_stream_case",
                 data_value!(format!("return-cutoff-{mode}")),
             ),
@@ -567,8 +741,8 @@ async fn tool_return_stops_guest_tails_and_reconstructs_incomplete_imports(
     }
     let evidence: StreamEvidence = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent,
+            &fixture.caller,
+            agent,
             "collect_capable",
             data_value!("return-cutoff-file:/return-cutoff", vec![17_u8, 201, 0, 43]),
         )
@@ -577,8 +751,8 @@ async fn tool_return_stops_guest_tails_and_reconstructs_incomplete_imports(
     assert_evidence(&evidence, &[17, 201, 0, 43], 1, 4);
     let contents: String = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent,
+            &fixture.caller,
+            agent,
             "read_owner_file",
             data_value!("/return-cutoff"),
         )
@@ -587,17 +761,15 @@ async fn tool_return_stops_guest_tails_and_reconstructs_incomplete_imports(
     assert_eq!(contents, "before");
     assert!(
         executor
-            .get_file_contents(&worker, "/return-cutoff-late")
+            .get_file_contents(worker, "/return-cutoff-late")
             .await
             .is_err()
     );
-    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let entries = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
     let timers: Vec<_> = entries
         .iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name.ends_with("monotonic-clock::wait-for") =>
-            {
+            PublicOplogEntry::Start(start) if start.function_name.ends_with(WAIT_FOR_SUFFIX) => {
                 Some(entry.oplog_index)
             }
             _ => None,
@@ -609,26 +781,30 @@ async fn tool_return_stops_guest_tails_and_reconstructs_incomplete_imports(
         "both tails must enter a timer import before return"
     );
     for timer in &timers {
-        assert!(
-            !entries.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end.start_index == *timer,
-                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == *timer,
-                _ => false,
-            }),
+        assert_eq!(
+            entries.call(*timer).terminal_count(),
+            0,
             "a return cutoff must leave its ordinary timer incomplete"
         );
     }
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    let replayed: String = executor
-        .invoke_and_await_agent(&caller_component, &agent, "replay_probe", data_value!())
-        .await?
-        .into_typed()?;
+    Ok(timers)
+}
+
+/// After the restart, the agent replays without running the file-writing suffix, without a
+/// terminal for the cutoff timers, and without an `Error` entry.
+async fn reconstruction_does_not_run_the_cutoff_tails(
+    fixture: &RustProviderFixture,
+    agent: &ParsedAgentKey,
+    worker: &OwnedAgentId,
+    timers: Vec<OplogIndex>,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
+    let replayed = replay_probe(executor, &fixture.caller, agent).await?;
     assert_eq!(replayed, "replayed");
     let contents: String = executor
         .invoke_and_await_agent(
-            &caller_component,
-            &agent,
+            &fixture.caller,
+            agent,
             "read_owner_file",
             data_value!("/return-cutoff"),
         )
@@ -640,26 +816,19 @@ async fn tool_return_stops_guest_tails_and_reconstructs_incomplete_imports(
     );
     assert!(
         executor
-            .get_file_contents(&worker, "/return-cutoff-late")
+            .get_file_contents(worker, "/return-cutoff-late")
             .await
             .is_err()
     );
-    let replayed = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let replayed = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
     for timer in timers {
-        assert!(
-            !replayed.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end.start_index == timer,
-                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == timer,
-                _ => false,
-            }),
+        assert_eq!(
+            replayed.call(timer).terminal_count(),
+            0,
             "completed reconstruction must not repair or cancel a cutoff timer"
         );
     }
-    assert!(
-        !replayed
-            .iter()
-            .any(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
-    );
+    assert_no_error_entries(&replayed, "the reconstructed history");
     Ok(())
 }
 
@@ -673,59 +842,44 @@ async fn output_producer_can_await_tools_live_and_after_reconstruction(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        configure: Some(Arc::new(|config| {
-            config.oplog.default_snapshotting =
-                golem_worker_executor::services::golem_config::SnapshotPolicy::Disabled;
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+    let mut fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        }),
     )
     .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment_state(
-            context.account_id,
-            provider_component.id,
-            provider_component.revision,
-            "golem-it:tool-streaming-rust-provider",
-            "ToolStreamingCaller",
-            metadata.tools,
-        )),
-    );
-    let collector = agent_key!("ToolStreamingCaller", "output-tool-collector");
+    fixture.deploy(fixture.provider_deployment());
+
+    let targets = producers_await_tools_live(&fixture).await?;
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    reconstructed_producers_keep_their_tool_writes(&fixture, targets).await
+}
+
+/// A producer that awaits tools publishes every result in order. The capable producer crashes
+/// after its first tool completed its filesystem write, while a promise holds back the second
+/// tool, and its recovery neither duplicates nor reorders the writes. Returns each target agent
+/// and whether it is the capable one.
+async fn producers_await_tools_live(
+    fixture: &RustProviderFixture,
+) -> anyhow::Result<Vec<(ParsedAgentKey, bool)>> {
+    let executor = &fixture.executor;
+    let collector = agent_key!(CALLER_AGENT_TYPE, "output-tool-collector");
     let mut targets = Vec::new();
     for capable in [false, true] {
         let name = format!("output-tool-{capable}");
-        let agent = agent_key!("ToolStreamingCaller", name.clone());
+        let agent = agent_key!(CALLER_AGENT_TYPE, name.clone());
         let worker = executor
-            .start_agent(&caller_component.id, agent.clone())
+            .start_agent(&fixture.caller.id, agent.clone())
             .await?;
         let gate = if capable {
             Some(
                 executor
                     .invoke_and_await_agent(
-                        &caller_component,
+                        &fixture.caller,
                         &agent,
                         "native_veto_gate",
                         data_value!(),
@@ -738,27 +892,30 @@ async fn output_producer_can_await_tools_live_and_after_reconstruction(
         };
         let checkpoint = executor.oplog_max_index(&worker).await?;
         let collect = executor.invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &collector,
             "collect_tool_results",
             data_value!(name, capable, gate.clone()),
         );
         let crash = async {
             if let Some(gate) = gate {
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
+                // The first capable tool has completed its filesystem write; the promise
+                // prevents admission of the second tool.
+                let what = "the producer to publish its first tool result";
+                within(
+                    SETTLE_TIMEOUT,
+                    what,
+                    poll_until(SETTLE_TIMEOUT, PRODUCER_POLL_INTERVAL, what, || async {
                         let oplog = executor.get_oplog(&worker, checkpoint).await?;
                         let items = recorded_string_items(&oplog)?;
                         if items == ["before-tool", "first"] {
-                            // The first capable tool has completed its filesystem write;
-                            // the promise prevents admission of the second tool.
-                            return Ok::<_, anyhow::Error>(());
+                            Ok(Ok(()))
+                        } else {
+                            Ok(Err(format!("items: {items:?}")))
                         }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("producer did not publish its first tool result"))??;
+                    }),
+                )
+                .await??;
                 executor.simulated_crash(&worker).await?;
                 executor
                     .complete_promise(&executor.context.default_environment_id, &gate, Vec::new())
@@ -773,7 +930,7 @@ async fn output_producer_can_await_tools_live_and_after_reconstruction(
         if capable {
             let order: String = executor
                 .invoke_and_await_agent(
-                    &caller_component,
+                    &fixture.caller,
                     &agent,
                     "read_owner_file",
                     data_value!("/capable-order.log".to_string()),
@@ -787,18 +944,23 @@ async fn output_producer_can_await_tools_live_and_after_reconstruction(
         }
         targets.push((agent, capable));
     }
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    Ok(targets)
+}
+
+/// After the restart, each target replays, and the capable one keeps its tool writes once and in
+/// order.
+async fn reconstructed_producers_keep_their_tool_writes(
+    fixture: &RustProviderFixture,
+    targets: Vec<(ParsedAgentKey, bool)>,
+) -> anyhow::Result<()> {
+    let executor = &fixture.executor;
     for (agent, capable) in targets {
-        let result: String = executor
-            .invoke_and_await_agent(&caller_component, &agent, "replay_probe", data_value!())
-            .await?
-            .into_typed()?;
+        let result = replay_probe(executor, &fixture.caller, &agent).await?;
         assert_eq!(result, "replayed");
         if capable {
             let order: String = executor
                 .invoke_and_await_agent(
-                    &caller_component,
+                    &fixture.caller,
                     &agent,
                     "read_owner_file",
                     data_value!("/capable-order.log".to_string()),
@@ -825,8 +987,7 @@ async fn output_producer_trap_and_deadline_fail_the_invocation(
 ) -> anyhow::Result<()> {
     use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
     use golem_api_grpc::proto::golem::worker::{
-        AgentInvocationMode, InvocationRequest, InvocationStart, invocation_request,
-        invocation_response, invocation_session_completion,
+        InvocationRequest, invocation_request, invocation_response, invocation_session_completion,
     };
 
     let context = TestContext::new(last_unique_id);
@@ -857,31 +1018,19 @@ async fn output_producer_trap_and_deadline_fail_the_invocation(
             .into_typed::<PromiseId>()?;
         let metadata = executor.get_worker_metadata(&worker).await?;
         let checkpoint = executor.oplog_max_index(&worker).await?;
-        let (_, input) = data_value!(mode.to_string(), gate.clone()).into_parts();
         let key = IdempotencyKey::fresh();
+        let request_start = executor
+            .invocation(&component, "produce_terminal")
+            .on_agent(&worker)
+            .allow_streams()
+            .idempotency_key(&key)
+            .with_request_key()
+            .fresh_attempt()
+            .expect_fingerprint(metadata.fingerprint.0)
+            .input(data_value!(mode.to_string(), gate.clone()))?
+            .build()?;
         let request = InvocationRequest {
-            request: Some(invocation_request::Request::Start(InvocationStart {
-                allow_streams: true,
-                target: Some(crate::agent::id_target(&worker)),
-                method_name: Some("produce_terminal".to_string()),
-                input: Some(input.try_into().map_err(anyhow::Error::msg)?),
-                idempotency_key: Some(key.clone().into()),
-                auth_ctx: Some(executor.auth_ctx().into()),
-                environment_id: Some(component.environment_id.into()),
-                component_owner_account_id: Some(component.account_id.into()),
-                mode: AgentInvocationMode::Await as i32,
-                attempt_id: Some(uuid::Uuid::new_v4().into()),
-                expected_callee_fingerprint: Some(metadata.fingerprint.0.into()),
-                request_key: Some(
-                    golem_common::model::InvocationRequestKey::external(
-                        executor.auth_ctx().idempotency_scope(),
-                        Some(&key),
-                    )
-                    .into(),
-                ),
-                caller: Some(golem_worker_executor_test_utils::callers::anonymous().into()),
-                ..Default::default()
-            })),
+            request: Some(invocation_request::Request::Start(request_start)),
         };
         let mut state = InvocationSessionState::default();
         state
@@ -1011,54 +1160,27 @@ async fn yielding_guest_receives_tool_result_only_at_a_blocked_wait(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        configure: Some(Arc::new(|config| {
-            config.oplog.default_snapshotting =
-                golem_worker_executor::services::golem_config::SnapshotPolicy::Disabled;
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
+    let mut fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        }),
     )
     .await?;
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment_state(
-            context.account_id,
-            provider_component.id,
-            provider_component.revision,
-            "golem-it:tool-streaming-rust-provider",
-            "ToolStreamingCaller",
-            metadata.tools,
-        )),
-    );
-    let agent = agent_key!("ToolStreamingCaller", "yielding-tool-result");
-    let worker_id = executor
-        .start_agent(&caller_component.id, agent.clone())
+    fixture.deploy(fixture.provider_deployment());
+    let agent = agent_key!(CALLER_AGENT_TYPE, "yielding-tool-result");
+    let worker_id = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
         .await?;
 
-    let observed_while_yielding: bool = executor
+    let observed_while_yielding: bool = fixture
+        .executor
         .invoke_and_await_agent(
-            &caller_component,
+            &fixture.caller,
             &agent,
             "yielding_tool_result_observation",
             data_value!(100_000u32),
@@ -1069,17 +1191,16 @@ async fn yielding_guest_receives_tool_result_only_at_a_blocked_wait(
         !observed_while_yielding,
         "the tool result reached a guest that only yielded"
     );
-    let recorded = executor.stored_oplog(&worker_id.agent_id).await;
+    let recorded = fixture.executor.stored_oplog(&worker_id.agent_id).await;
 
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    let replayed: String = tokio::time::timeout(
-        Duration::from_secs(60),
-        executor.invoke_and_await_agent(&caller_component, &agent, "replay_probe", data_value!()),
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    let executor = &fixture.executor;
+    let replayed = within(
+        RESTART_CALL_TIMEOUT,
+        "the rebuild to replay the tool result",
+        replay_probe(executor, &fixture.caller, &agent),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the rebuild did not replay the tool result"))??
-    .into_typed()?;
+    .await??;
     assert_eq!(replayed, "replayed");
     let rebuilt = executor.stored_oplog(&worker_id.agent_id).await;
     assert_eq!(

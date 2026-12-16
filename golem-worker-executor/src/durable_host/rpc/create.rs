@@ -16,7 +16,7 @@
 
 use super::host::RemoteAgentType;
 use super::{
-    WasmRpcEntry, WasmRpcEntryPayload, WasmRpcTargetActivation, discard_owned_rpc_config,
+    InvocationEntry, WasmRpcEntry, WasmRpcTargetActivation, discard_owned_rpc_config,
     discard_owned_rpc_input, install_embedded_span, restore_embedded_span, rpc_span_finished,
 };
 use crate::durable_host::DurabilityHost;
@@ -30,7 +30,9 @@ use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::golem::agent::schema_value_tree_to_typed_constructor_parameters;
 use crate::preview2::golem::agent::common::AgentError as WitAgentError;
-use crate::preview2::golem::agent::host::{CreateOptions, Created, HostWasmRpcWithStore, RpcError};
+use crate::preview2::golem::agent::host::{
+    CreateOptions, Created, HostWasmRpcWithStore, InvocationResultWithMetadata, RpcError,
+};
 use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
 use crate::worker::target::{keyed_target, unkeyed_target};
@@ -44,12 +46,12 @@ use golem_common::model::card::{AgentResourcePattern, AgentVerb};
 use golem_common::model::invocation_context::{AttributeValue, SpanId};
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcCreate;
 use golem_common::model::oplog::payload::{
-    HostRequestGolemRpcCreateAgent, HostResponseGolemRpcCreated,
+    HostRequestGolemRpcCreateAgent, HostResponseGolemRpcCreated, RpcAgentTypeReference,
 };
 use golem_common::model::oplog::{AttributeMap, DurableFunctionType, SpanKind, SpanStarted};
 use golem_common::model::{AgentId, OwnedAgentId};
-use golem_common::schema::agent::RegisteredAgentTypeSchema;
 use golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue;
+use golem_schema::schema::wit::PermissionCardHandleRep;
 use golem_schema::schema::wit::decode_typed_rejecting_quota_with;
 use golem_schema::schema::wit::wire as core_wire;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -58,7 +60,7 @@ use wasmtime::component::{Accessor, HasSelf, Resource};
 
 /// Decodes guest-owned config overrides into the plain JSON that the creation request carries.
 /// Every value is drained, so no handle in a later value leaks when an earlier one is rejected.
-pub(super) fn decode_rpc_config<Ctx: WorkerCtx>(
+fn decode_rpc_config<Ctx: WorkerCtx>(
     config: Vec<TypedAgentConfigValue>,
     ctx: &mut DurableWorkerCtx<Ctx>,
 ) -> Result<Vec<AgentConfigEntryDto>, String> {
@@ -109,8 +111,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
         } = options;
         let span_started = accessor.with(|mut access| {
             let ctx = access.get();
-            ctx.check_read_only_allows("golem::rpc::wasm-rpc::create")
-                .map_err(wasmtime::Error::from)?;
+            ctx.check_rpc_admission("golem::rpc::wasm-rpc::create")?;
             Ok::<_, anyhow::Error>(SpanStarted {
                 span_id: SpanId::generate(),
                 trace_id: ctx
@@ -175,6 +176,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                 })?;
             accessor.with(|mut access| restore_embedded_span(access.get(), &recorded))?
         };
+        handle.close_span_on_cancellation(span.span_id().clone());
         let creation_index = accessor.with(|mut access| {
             (!access.get().state.snapshotting_mode).then(|| handle.start_index())
         });
@@ -224,8 +226,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                         accessor.getter(),
                         HostResponseGolemRpcCreated {
                             result: Err(error.clone().into()),
-                            type_id: registered.as_ref().map(|registered| registered.type_id),
-                            agent_type: registered.map(schema_of),
+                            agent_type: registered.as_ref().map(RpcAgentTypeReference::from),
                             target_environment_id,
                         },
                         finished,
@@ -235,15 +236,15 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                 return Ok(Err(error.into()));
             }
         };
-        let remote = remote_agent_type(accessor, creation.registered.clone()).await?;
+        let reference = RpcAgentTypeReference::from(&creation.registered);
+        let remote = remote_agent_type(accessor, reference.clone()).await?;
         handle
             .complete_access(
                 accessor,
                 accessor.getter(),
                 HostResponseGolemRpcCreated {
                     result: Ok((creation.agent_id, creation.fingerprint)),
-                    type_id: Some(creation.registered.type_id),
-                    agent_type: Some(schema_of(creation.registered)),
+                    agent_type: Some(reference),
                     target_environment_id,
                 },
             )
@@ -251,12 +252,11 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
         let client = accessor.with(|mut access| {
             let ctx = access.get();
             ctx.table().push(WasmRpcEntry {
-                payload: Box::new(WasmRpcEntryPayload {
-                    remote_agent_id: OwnedAgentId::new(target_environment_id, &creation.agent_id),
-                    ephemeral: None,
-                    span_id: span.span_id().clone(),
+                payload: Box::new(remote.client_payload(
+                    OwnedAgentId::new(target_environment_id, &creation.agent_id),
+                    span.span_id().clone(),
                     creation_index,
-                    target_activation: WasmRpcTargetActivation::Activated {
+                    WasmRpcTargetActivation::Activated {
                         demand: Box::new(crate::services::rpc::ReplayedDemand::new(
                             creation.fingerprint,
                         )),
@@ -264,11 +264,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                         env: creation.env,
                         config: creation.config,
                     },
-                    remote_agent_type: remote.agent_type,
-                    remote_component_id: remote.registered.implemented_by.component_id,
-                    remote_method_streams: remote.method_streams,
-                    remote_owner: remote.owner,
-                }),
+                )),
             })
         })?;
         Ok(Ok(Created {
@@ -277,18 +273,43 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
         }))
     }
 
+    async fn invoke_and_await(
+        accessor: &Accessor<U, Self>,
+        self_: Resource<WasmRpcEntry>,
+        method_name: String,
+        input: core_wire::SchemaValueTree,
+        scope_card: Option<Resource<PermissionCardHandleRep>>,
+    ) -> anyhow::Result<Result<InvocationResultWithMetadata, RpcError>> {
+        super::invoke_and_await::invoke_and_await(accessor, self_, method_name, input, scope_card)
+            .await
+    }
+
+    async fn trigger(
+        accessor: &Accessor<U, Self>,
+        self_: Resource<WasmRpcEntry>,
+        method_name: String,
+        input: core_wire::SchemaValueTree,
+    ) -> anyhow::Result<Result<Resource<InvocationEntry>, RpcError>> {
+        super::trigger::trigger(accessor, self_, method_name, input).await
+    }
+
+    async fn schedule(
+        accessor: &Accessor<U, Self>,
+        self_: Resource<WasmRpcEntry>,
+        scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
+        method_name: String,
+        input: core_wire::SchemaValueTree,
+    ) -> anyhow::Result<Result<Resource<InvocationEntry>, RpcError>> {
+        super::schedule::schedule(accessor, self_, scheduled_time, method_name, input).await
+    }
+
     async fn agent_id(
         accessor: &Accessor<U, Self>,
         self_: Resource<WasmRpcEntry>,
     ) -> anyhow::Result<Result<core_wire::AgentId, RpcError>> {
         accessor.with(|mut access| {
             let ctx = access.get();
-            let payload = ctx
-                .table()
-                .get(&self_)?
-                .payload
-                .downcast_ref::<WasmRpcEntryPayload>()
-                .ok_or_else(|| anyhow::anyhow!("invalid RPC resource payload"))?;
+            let payload = &ctx.table().get(&self_)?.payload;
             Ok(if payload.ephemeral.is_some() {
                 Err(RpcError::RemoteAgentError(WitAgentError::InvalidType(
                     format!(
@@ -304,27 +325,20 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
     }
 }
 
-fn schema_of(registered: RegisteredAgentType) -> RegisteredAgentTypeSchema {
-    RegisteredAgentTypeSchema {
-        agent_type: registered.agent_type,
-        implemented_by: registered.implemented_by,
-    }
-}
-
 async fn remote_agent_type<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    registered: RegisteredAgentType,
+    reference: RpcAgentTypeReference,
 ) -> anyhow::Result<RemoteAgentType> {
     let component_service = accessor.with(|mut access| access.get().component_service());
     let remote_component = component_service
         .get_metadata(
-            registered.implemented_by.component_id,
-            Some(registered.implemented_by.component_revision),
+            reference.implemented_by.component_id,
+            Some(reference.implemented_by.component_revision),
         )
         .await?;
     accessor.with(|mut access| {
-        RemoteAgentType::new(
-            registered,
+        RemoteAgentType::from_reference(
+            reference,
             &remote_component,
             access.get().owner_component_metadata(),
         )
@@ -346,7 +360,7 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
             return Ok(Err(InternalRpcError::from(error).into()));
         }
     };
-    let (Some(schema), Some(type_id)) = (response.agent_type, response.type_id) else {
+    let Some(reference) = response.agent_type else {
         return Err(WorkerExecutorError::unexpected_oplog_entry(
             start_index,
             "RPC create End with its agent type",
@@ -354,32 +368,19 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
         )
         .into());
     };
-    let remote = remote_agent_type(
-        accessor,
-        RegisteredAgentType {
-            type_id,
-            agent_type: schema.agent_type,
-            implemented_by: schema.implemented_by,
-        },
-    )
-    .await?;
+    let remote = remote_agent_type(accessor, reference).await?;
     let client = accessor.with(|mut access| {
         access.get().table().push(WasmRpcEntry {
-            payload: Box::new(WasmRpcEntryPayload {
-                remote_agent_id: OwnedAgentId::new(response.target_environment_id, &agent_id),
-                ephemeral: None,
-                span_id: span_id.clone(),
+            payload: Box::new(remote.client_payload(
+                OwnedAgentId::new(response.target_environment_id, &agent_id),
+                span_id.clone(),
                 creation_index,
-                target_activation: WasmRpcTargetActivation::ReplayPending {
+                WasmRpcTargetActivation::ReplayPending {
                     target_fingerprint: fingerprint,
                     env: vec![],
                     config: vec![],
                 },
-                remote_agent_type: remote.agent_type,
-                remote_component_id: remote.registered.implemented_by.component_id,
-                remote_method_streams: remote.method_streams,
-                remote_owner: remote.owner,
-            }),
+            )),
         })
     })?;
     Ok(Ok(Created {
@@ -555,7 +556,9 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
         )));
     }
     let interrupt = accessor.with(|mut access| access.get().create_interrupt_signal());
-    let rpc_caller = accessor.with(|mut access| access.get().outgoing_caller());
+    let rpc_caller = accessor
+        .with(|mut access| access.get().outgoing_caller())
+        .map_err(|error| handle.trap(error))?;
     let creation = rpc.create_and_initialize(
         target,
         true,

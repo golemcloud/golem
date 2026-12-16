@@ -9,8 +9,8 @@ import "golem/component/producers.proto";
 import "golem/component/linear_memory.proto";
 import "golem/common/empty.proto";
 import "golem/schema/agent.proto";
+import "golem/schema/schema.proto";
 import "golem/tool/tool.proto";
-import "golem/worker/agent_config.proto";
 
 message KnownExports {
   optional string agent_guest_interface = 1;
@@ -29,16 +29,20 @@ message ComponentMetadata {
   map<string, golem.component.AgentTypeProvisionConfig> agent_type_provision_configs = 9;
   map<string, ToolDeploymentMetadata> tools = 11;
   map<string, AgentMethodStreams> agent_method_streams = 12;
-  golem.schema.ComponentConfigSchema config_schema = 13;
   ComponentProvisionConfig component_provision_config = 14;
   map<string, ToolMiddlewareDeploymentMetadata> tool_middlewares = 15;
   map<string, uint32> agent_type_ids = 16;
   map<string, uint32> tool_type_ids = 17;
+  OplogProcessorConfigDeclaration oplog_processor_config = 18;
+}
+
+message OplogProcessorConfigDeclaration {
+  golem.schema.SchemaGraph schema = 1;
+  repeated golem.schema.AgentConfigDeclarationSchema fields = 2;
 }
 
 message ComponentProvisionConfig {
   map<string, string> env = 1;
-  repeated golem.worker.TypedAgentConfigEntry config = 2;
   repeated PluginInstallation plugins = 3;
   repeated InitialAgentFile files = 4;
   bytes initial_permissions = 5;

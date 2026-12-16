@@ -19,10 +19,24 @@ use crate::model::text_format::*;
 use golem_client::model::{
     Invocation, InvocationOutcome, InvocationPage, InvocationState, InvocationSummary,
 };
+use serde::ser::{SerializeStruct, Serializer};
 use serde_derive::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct InvocationGetView(pub Invocation);
+
+impl serde::Serialize for InvocationGetView {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serializer
+            .serialize_struct("Invocation", if self.0.caller.is_some() { 3 } else { 2 })?;
+        value.serialize_field("summary", &self.0.summary)?;
+        value.serialize_field("result", &self.0.result)?;
+        if let Some(caller) = &self.0.caller {
+            value.serialize_field("caller", caller)?;
+        }
+        value.end()
+    }
+}
 
 impl Masked for InvocationGetView {}
 
@@ -37,6 +51,12 @@ impl MessageWithFields for InvocationGetView {
 
     fn fields(&self) -> Vec<(String, String)> {
         let mut fields = summary_fields(&self.0.summary);
+        if let Some(caller) = &self.0.caller {
+            fields.push((
+                "Caller".to_string(),
+                crate::model::agent::oplog::render_caller_lines("", caller).join("\n"),
+            ));
+        }
         match &self.0.result {
             Some(InvocationOutcome::Method(method)) => fields.push((
                 "Result".to_string(),
@@ -78,7 +98,7 @@ impl StructuredOutput for InvocationGetView {
 /// used for several operations of an agent gives several invocations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvocationGetMatchesView {
-    pub invocations: Vec<Invocation>,
+    pub invocations: Vec<InvocationGetView>,
 }
 
 impl Masked for InvocationGetMatchesView {}
@@ -93,7 +113,7 @@ impl TextOutput for InvocationGetMatchesView {
             if index > 0 {
                 logln("");
             }
-            InvocationGetView(invocation.clone()).log();
+            invocation.log();
         }
     }
 }
@@ -182,5 +202,58 @@ fn pretty_json(value: &Option<serde_json::Value>) -> String {
     value
         .as_ref()
         .and_then(|value| serde_json::to_string_pretty(value).ok())
+        .unwrap_or_default()
+}
+
+/// The call tree below an invocation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvocationTraceView(pub crate::call_tree::CallTree);
+
+impl StructuredOutput for InvocationTraceView {
+    const KIND: &'static str = "invocation.trace";
+}
+
+impl TextOutput for InvocationTraceView {
+    fn log(&self) {
+        log_trace_node(&self.0.root, "");
+        if !self.0.complete {
+            logln("");
+            logln(format_warn(
+                "The trace reached --max-nodes; the nodes marked partial can have more calls",
+            ));
+        }
+    }
+}
+
+fn log_trace_node(node: &crate::call_tree::CallTreeNode, indent: &str) {
+    let mut line = indent.to_string();
+    if let Some(call) = node.call {
+        line.push_str(&format!("[{}] ", enum_text(&call)));
+    }
+    match &node.invocation_id {
+        Some(invocation_id) => line.push_str(&format_message_highlight(invocation_id)),
+        None => line.push_str(&format_id(&node.agent_id)),
+    }
+    if let Some(operation) = &node.operation {
+        line.push_str(&format!(" {operation}"));
+    }
+    if let Some(start_index) = node.start_index {
+        line.push_str(&format!(" @{start_index}"));
+    }
+    if node.state != crate::call_tree::CallTreeNodeState::Read {
+        line.push_str(&format!(" ({})", format_warn(&enum_text(&node.state))));
+    }
+    logln(line);
+    let indent = format!("{indent}  ");
+    for child in &node.children {
+        log_trace_node(child, &indent);
+    }
+}
+
+/// The serialized name of a unit enum value.
+fn enum_text(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_default()
 }

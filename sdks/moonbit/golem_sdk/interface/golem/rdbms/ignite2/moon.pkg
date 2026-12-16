@@ -1,4 +1,8 @@
-warnings = "-44"
+warnings = "-44-deprecated_syntax"
+
+import {
+  "golemcloud/golem_sdk/async-core",
+}
 
 supported_targets = "+wasm+wasm-gc"
 

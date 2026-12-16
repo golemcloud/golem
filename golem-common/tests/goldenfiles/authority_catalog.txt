@@ -4,7 +4,7 @@ network: connect prove-identity
 oplog: read
 secret: hold reveal view create update delete
 principal-secret: hold reveal update
-agent: create invoke exec view delete interrupt resume update-revision fork revert activate-processor deactivate-processor simulate-crash limit replay close-webhook
+agent: create invoke exec view delete resume update-revision fork revert activate-processor deactivate-processor simulate-crash limit replay close-webhook
 tool: invoke view limit interrupt resume close-webhook
 invocation: read cancel send
 promise: send
@@ -56,7 +56,6 @@ read-agent-oplog: oplog : read [none] @ agent
 read-tool-invocation-oplog: oplog : read [none] @ invocation (tool)
 list-agents: agent : view [none] @ environment ; rows view-agent
 delete-agent: agent : delete [none] @ agent
-interrupt-agent: agent : interrupt [none] @ agent
 resume-agent: agent : resume [none] @ agent
 update-agent-revision: agent : update-revision [none] @ agent
 fork-agent: agent : fork [none] @ agent
@@ -147,3 +146,6 @@ inspect-agent-config: agent : view [none] @ agent
 inspect-agent-env-vars: agent : view [none] @ agent
 inspect-tool-config: tool : view [none] @ tool
 inspect-tool-env-vars: tool : view [none] @ tool
+view-tool: tool : view [none] @ tool
+view-hosted-tool: agent : view [none] @ agent ; tool : view [none] @ tool ; linked by same-environment(0, 1)
+read-agent-output: invocation : read [none] @ agent

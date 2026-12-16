@@ -288,11 +288,15 @@ pub(super) async fn agent_invocation_result_to_public(
         AgentInvocationResult::LoadSnapshot { error } => Ok(
             PublicAgentInvocationResult::LoadSnapshot(FallibleResultParameters { error }),
         ),
-        AgentInvocationResult::SaveSnapshot { snapshot } => Ok(
-            PublicAgentInvocationResult::SaveSnapshot(SaveSnapshotResultParameters {
-                snapshot: raw_snapshot_to_public(snapshot),
-            }),
-        ),
+        AgentInvocationResult::SaveSnapshot { snapshot } => {
+            Ok(PublicAgentInvocationResult::SaveSnapshot(
+                SaveSnapshotResultParameters {
+                    snapshot: raw_snapshot_to_public(snapshot.map_err(|message| {
+                        format!("Cannot record a declined snapshot: {message}")
+                    })?),
+                },
+            ))
+        }
         AgentInvocationResult::ProcessOplogEntries { error } => {
             Ok(PublicAgentInvocationResult::ProcessOplogEntries(
                 ProcessOplogEntriesResultParameters { error },

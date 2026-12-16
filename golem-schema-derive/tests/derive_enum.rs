@@ -115,6 +115,48 @@ fn all_unit_enum_from_value_rejects_variant() {
     assert!(result.is_err());
 }
 
+#[derive(Debug, PartialEq, IntoSchema, FromSchema)]
+#[schema(kind = "variant")]
+enum ExplicitVariant {
+    Disabled,
+    Enabled,
+}
+
+#[derive(Debug, PartialEq, IntoSchema, FromSchema)]
+#[schema(kind = "enum")]
+enum ExplicitEnum {
+    Disabled,
+    Enabled,
+}
+
+#[test]
+fn explicit_sum_kind_preserves_schema_and_value_identity() {
+    let mut builder = SchemaBuilder::new();
+    let root = ExplicitVariant::register_in(&mut builder);
+    let graph = builder.into_graph(root);
+    assert!(matches!(graph.defs[0].body, SchemaType::Variant { .. }));
+    let value = SchemaValue::Variant(golem_common::schema::schema_value::VariantValuePayload {
+        case: 1,
+        payload: None,
+    });
+    assert_eq!(ExplicitVariant::Enabled.to_value(), value);
+    assert_eq!(
+        ExplicitVariant::from_value(&value).unwrap(),
+        ExplicitVariant::Enabled
+    );
+    assert!(ExplicitVariant::from_value(&SchemaValue::Enum { case: 1 }).is_err());
+
+    let mut builder = SchemaBuilder::new();
+    let root = ExplicitEnum::register_in(&mut builder);
+    let graph = builder.into_graph(root);
+    assert!(matches!(graph.defs[0].body, SchemaType::Enum { .. }));
+    assert_eq!(
+        ExplicitEnum::Enabled.to_value(),
+        SchemaValue::Enum { case: 1 }
+    );
+    assert!(ExplicitEnum::from_value(&value).is_err());
+}
+
 #[derive(IntoSchema)]
 enum MultiTuple {
     A(u32, String),

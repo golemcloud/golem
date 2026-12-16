@@ -219,6 +219,10 @@ pub fn create_linker<Ctx: WorkerCtx + Send + Sync>(
         &mut linker,
         get,
     )?;
+    crate::preview2::golem::secrets::disguise::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
+        &mut linker,
+        get,
+    )?;
 
     Ok(linker)
 }

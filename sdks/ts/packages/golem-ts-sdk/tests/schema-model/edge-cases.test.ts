@@ -36,7 +36,9 @@ import {
   SchemaEncodeError,
   classifyDiscriminatorPair,
   type SchemaGraph,
+  type SchemaType,
   type SchemaValue,
+  type TypeId,
   emptyMetadata,
   field,
   schemaGraphFromWit,
@@ -56,6 +58,10 @@ import {
 import { SECRET_INTERNAL } from '../../src/internal/schema-model/secretInternal';
 import { QUOTA_INTERNAL } from '../../src/internal/schema-model/quotaInternal';
 import { PERMISSION_CARD_INTERNAL } from '../../src/internal/schema-model/permissionCardInternal';
+import {
+  standardMultimodalType,
+  taskUpdateType,
+} from '../../src/internal/schema-model/multimodalShape';
 
 function roundtripValue(value: SchemaValue): void {
   expect(schemaValueFromWit(schemaValueToWit(value))).toEqual(value);
@@ -65,14 +71,54 @@ function roundtripGraph(graph: SchemaGraph): void {
   expect(schemaGraphFromWit(schemaGraphToWit(graph))).toEqual(graph);
 }
 
-describe('reserved A2A roles', () => {
-  it('preserves named wire tags but rejects every metadata position at acceptance', () => {
+describe('A2A shape roles', () => {
+  const codes = (root: SchemaType, defs = new Map()) =>
+    validateSchemaGraph({ defs, root }).map((error) => error.code);
+
+  it('accepts the standard multimodal value and the task update', () => {
+    expect(codes(standardMultimodalType())).toEqual([]);
+    expect(codes(taskUpdateType())).toEqual([]);
+    expect(codes(t.stream(taskUpdateType()))).toEqual([]);
+    const id = 'golem.TaskUpdate' as TypeId;
+    expect(codes(t.ref(id), new Map([[id, { name: undefined, body: taskUpdateType() }]]))).toEqual(
+      [],
+    );
+  });
+
+  it('rejects a type whose shape differs from its role', () => {
+    for (const role of [{ tag: 'standard-multimodal' }, { tag: 'task-update' }] as const) {
+      const metadata = { ...emptyMetadata(), role };
+      expect(codes({ ...t.json(), metadata })).toEqual(['role-shape-mismatch']);
+      const graph = {
+        root: t.string(),
+        defs: new Map([['unused', { name: undefined, body: { ...t.json(), metadata } }]]),
+      };
+      expect(validateSchemaGraph(graph).map((error) => error.code)).toEqual([
+        'role-shape-mismatch',
+      ]);
+    }
+    const renamedCase = standardMultimodalType();
+    const part = (renamedCase.body as Extract<SchemaType['body'], { tag: 'list' }>).element;
+    (part.body as Extract<SchemaType['body'], { tag: 'variant' }>).cases[2].name = 'json';
+    expect(validateSchemaGraph({ defs: new Map(), root: renamedCase })).toEqual([
+      expect.objectContaining({
+        code: 'role-shape-mismatch',
+        message: expect.stringContaining('[text, binary, data], found [text, binary, json]'),
+      }),
+    ]);
+    const unflaggedArtifact = taskUpdateType();
+    const artifact = (unflaggedArtifact.body as Extract<SchemaType['body'], { tag: 'variant' }>)
+      .cases[1].payload!;
+    (artifact.body as Extract<SchemaType['body'], { tag: 'record' }>).fields[3].name = 'final';
+    expect(codes(unflaggedArtifact)).toEqual(['role-shape-mismatch']);
+  });
+
+  it('rejects a shape role on a field, a case or a union branch', () => {
     for (const role of [{ tag: 'standard-multimodal' }, { tag: 'task-update' }] as const) {
       const metadata = { ...emptyMetadata(), role };
       const roots = [
-        { ...t.json(), metadata },
-        t.record([{ ...field('payload', t.json()), metadata }]),
-        t.variant([{ ...variantCase('payload', t.json()), metadata }]),
+        t.record([{ ...field('payload', standardMultimodalType()), metadata }]),
+        t.variant([{ ...variantCase('payload', standardMultimodalType()), metadata }]),
         schemaType({
           tag: 'union',
           branches: [
@@ -86,21 +132,10 @@ describe('reserved A2A roles', () => {
         }),
       ];
       for (const root of roots) {
-        const graph = { defs: new Map(), root };
-        roundtripGraph(graph);
-        expect(validateSchemaGraph(graph)).toContainEqual(
-          expect.objectContaining({ code: 'unsupported-role' }),
-        );
+        roundtripGraph({ defs: new Map(), root });
+        expect(codes(root)).toEqual(['misplaced-role']);
       }
-      const graph = {
-        root: t.string(),
-        defs: new Map([['unused', { name: undefined, body: { ...t.json(), metadata } }]]),
-      };
-      expect(validateSchemaGraph(graph)).toContainEqual(
-        expect.objectContaining({ code: 'unsupported-role' }),
-      );
     }
-    expect(validateSchemaGraph({ defs: new Map(), root: t.option(t.json()) })).toEqual([]);
     const root = {
       ...t.json(),
       metadata: { ...emptyMetadata(), role: { tag: 'other' as const, val: 'TaskUpdate' } },

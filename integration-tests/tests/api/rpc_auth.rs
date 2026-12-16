@@ -33,38 +33,25 @@
 //! executor). The test framework does not expose shard-pinning, so both paths cannot be
 //! guaranteed in a single run. The local-path auth logic is independently covered by
 //! unit tests in `golem-worker-executor/src/services/direct_invocation_auth.rs`.
-//!
-//! ## `RpcCallOutcome` variant layout (must match the Rust enum in test-components)
-//!
-//! ```text
-//! case_idx 0 => Ok
-//! case_idx 1 => Denied   { details: String }
-//! case_idx 2 => NotFound { details: String }
-//! case_idx 3 => ProtocolError { details: String }
-//! case_idx 4 => RemoteInternalError { details: String }
-//! ```
 
-use golem_client::api::RegistryServiceClient;
-use golem_common::model::permission_share::{
-    PermissionShareCreation, PermissionShareData, PermissionShareName,
-};
-use golem_common::schema::SchemaValue;
+use golem_client::model::ComponentDto;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{AgentResult, TestDsl, TestDslExtended};
+use integration_tests::registry::{env_path, share_permissions};
+use integration_tests::rpc::RpcCallOutcome;
+use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(EnvBasedTestDependencies);
-
-// The case index of `RpcCallOutcome::Ok`.
-const OK_CASE_IDX: u32 = 0;
 
 /// Store the `golem-it:agent-rpc-rust` component under `user`'s environment
 /// and return the component DTO.
 async fn store_rpc_component(
     user: &impl TestDsl,
-    env_id: &golem_common::model::environment::EnvironmentId,
-) -> anyhow::Result<golem_client::model::ComponentDto> {
+    env_id: &EnvironmentId,
+) -> anyhow::Result<ComponentDto> {
     user.component(env_id, "golem_it_agent_rpc_rust_release")
         .name("golem-it:agent-rpc-rust")
         .unique()
@@ -73,20 +60,9 @@ async fn store_rpc_component(
 }
 
 /// Assert that a result from `RpcAuthTester.try_call_counter` is `Ok`.
-fn assert_rpc_outcome_is_ok(result: AgentResult) {
-    let value = result.into_return_value().expect("Expected a return value");
-    match value {
-        SchemaValue::Variant(payload) => {
-            assert_eq!(
-                payload.case, OK_CASE_IDX,
-                "Expected RpcCallOutcome::Ok (case_idx={}), got case_idx={}",
-                OK_CASE_IDX, payload.case
-            );
-        }
-        other => {
-            panic!("Expected SchemaValue::Variant for RpcCallOutcome, got: {other:?}");
-        }
-    }
+fn assert_rpc_outcome_is_ok(result: AgentResult) -> anyhow::Result<()> {
+    assert_eq!(result.into_typed::<RpcCallOutcome>()?, RpcCallOutcome::Ok);
+    Ok(())
 }
 
 /// An authorized caller (granted `Deployer` role) invoking a worker in another account-owned
@@ -112,54 +88,21 @@ async fn authorized_cross_account_rpc_via_share_succeeds(
     let caller_component = store_rpc_component(&caller, &caller_env.id).await?;
 
     // Grant caller access to the owner's component and agents through permission shares.
-    owner
-        .registry_service_client()
-        .await
-        .create_permission_share(
-            &owner.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: caller.account_email.clone(),
-                name: PermissionShareName("rpc-auth-access".to_string()),
-                data: PermissionShareData {
-                    lower_positive: vec![
-                        format!(
-                            "environment({}/{}/{}) @ {} : view :",
-                            owner.account_email.as_str(),
-                            owner_env.application_name.0,
-                            owner_env.name.0,
-                            caller.account_email.as_str(),
-                        ),
-                        format!(
-                            "component({}/{}/{}/*) @ {} : view : *",
-                            owner.account_email.as_str(),
-                            owner_env.application_name.0,
-                            owner_env.name.0,
-                            caller.account_email.as_str(),
-                        ),
-                        format!(
-                            "agent({}/{}/{}/{}/*) @ {} : view : *",
-                            owner.account_email.as_str(),
-                            owner_env.application_name.0,
-                            owner_env.name.0,
-                            owner_component.component_name.0,
-                            caller.account_email.as_str(),
-                        ),
-                        format!(
-                            "agent({}/{}/{}/{}/*) @ {} : invoke : *",
-                            owner.account_email.as_str(),
-                            owner_env.application_name.0,
-                            owner_env.name.0,
-                            owner_component.component_name.0,
-                            caller.account_email.as_str(),
-                        ),
-                    ],
-                    lower_negative: Vec::new(),
-                    upper_positive: Vec::new(),
-                    upper_negative: Vec::new(),
-                },
-            },
-        )
-        .await?;
+    let owner_env_path = env_path(&owner, &owner_env);
+    let caller_email = caller.account_email.as_str();
+    let component_name = &owner_component.component_name.0;
+    share_permissions(
+        &owner,
+        &caller,
+        "rpc-auth-access",
+        vec![
+            format!("environment({owner_env_path}) @ {caller_email} : view :"),
+            format!("component({owner_env_path}/*) @ {caller_email} : view : *"),
+            format!("agent({owner_env_path}/{component_name}/*) @ {caller_email} : view : *"),
+            format!("agent({owner_env_path}/{component_name}/*) @ {caller_email} : invoke : *"),
+        ],
+    )
+    .await?;
 
     let env_owner_created_counter_name = "auth-test-allowed-counter-env-owner";
     let env_owner_created_counter_agent_id =
@@ -204,8 +147,8 @@ async fn authorized_cross_account_rpc_via_share_succeeds(
         )
         .await?;
 
-    assert_rpc_outcome_is_ok(env_owner_created_target_result);
-    assert_rpc_outcome_is_ok(shared_grantee_created_target_result);
+    assert_rpc_outcome_is_ok(env_owner_created_target_result)?;
+    assert_rpc_outcome_is_ok(shared_grantee_created_target_result)?;
 
     Ok(())
 }
@@ -242,7 +185,7 @@ async fn owner_calling_own_worker_via_rpc_succeeds(
         )
         .await?;
 
-    assert_rpc_outcome_is_ok(result);
+    assert_rpc_outcome_is_ok(result)?;
 
     Ok(())
 }

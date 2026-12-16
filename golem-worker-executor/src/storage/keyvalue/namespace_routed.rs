@@ -409,8 +409,11 @@ mod tests {
     use golem_common::model::AgentId;
     use test_r::test;
 
+    #[path = "retention/tests.rs"]
+    mod retention;
+
     #[test]
-    fn snapshot_rejections_use_persistent_storage_not_status_cache() {
+    fn agent_status_uses_cache_storage() {
         let storage = NamespaceRoutedKeyValueStorage::new(
             Arc::new(InMemoryKeyValueStorage::new()),
             Arc::new(InMemoryKeyValueStorage::new()),
@@ -419,14 +422,6 @@ mod tests {
             golem_common::model::environment::EnvironmentId(uuid::Uuid::from_u128(1)),
             &AgentId::from_parts(7, 1),
         );
-        assert!(Arc::ptr_eq(
-            storage.backend_for_namespace(
-                &KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots {
-                    owned_agent_id: agent_id.clone(),
-                }
-            ),
-            &storage.persistent,
-        ));
         assert!(Arc::ptr_eq(
             storage.backend_for_namespace(&KeyValueStorageNamespace::AgentStatus {
                 owned_agent_id: agent_id,

@@ -13,27 +13,29 @@
 // limitations under the License.
 
 use crate::Tracing;
+use anyhow::Context;
 use axum::Router;
 use axum::extract::{Path, Query};
 use axum::http::HeaderMap;
 use axum::routing::{delete, get};
-use golem_common::model::IdempotencyKey;
-use golem_common::model::oplog::{
-    AgentError, OplogEntry, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex,
-};
-use golem_common::schema::SchemaValue;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::{AgentError, OplogEntry, OplogIndex, PublicOplogEntryWithIndex};
+use golem_common::model::{IdempotencyKey, OwnedAgentId};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{LogOutputGuard, SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, start,
 };
 use pretty_assertions::{assert_eq, assert_ne};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
-use tracing::{Instrument, debug, instrument};
+use tracing::{debug, instrument};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -47,10 +49,21 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+const HTTP_SEND: &str = "http::client::send";
+
+/// The saga's three forward steps, then the compensations of all three in reverse order.
+const COMPENSATED_SAGA: [&str; 6] = ["=> 1", "=> 2", "=> 3", "<= 3", "<= 2", "<= 1"];
+/// [`COMPENSATED_SAGA`] up to the held compensation of step 2.
+const HELD_AT_SECOND_COMPENSATION: [&str; 5] = ["=> 1", "=> 2", "=> 3", "<= 3", "<= 2"];
+/// [`COMPENSATED_SAGA`], then the retried saga whose forward steps all succeed.
+const RETRIED_SAGA: [&str; 10] = [
+    "=> 1", "=> 2", "=> 3", "<= 3", "<= 2", "<= 1", "=> 1", "=> 2", "=> 3", "=> 4",
+];
+
 /// A peer that counts requests separately from keyed effects. The first selected
 /// compensation takes effect but loses its response when the owner is stopped.
 pub(crate) struct SagaPeer {
-    handle: JoinHandle<()>,
+    _http_server: LocalHttpServer,
     pub port: u16,
     pub attempts: Arc<Mutex<Vec<(String, String)>>>,
     pub effects: Arc<Mutex<Vec<(String, String)>>>,
@@ -134,13 +147,10 @@ impl SagaPeer {
                     },
                 ),
             );
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = tokio::spawn(
-            async move { axum::serve(listener, route).await.unwrap() }.in_current_span(),
-        );
+        let http_server = LocalHttpServer::serve(route).await.unwrap();
+        let port = http_server.port();
         Self {
-            handle,
+            _http_server: http_server,
             port,
             attempts,
             effects,
@@ -183,18 +193,11 @@ impl SagaPeer {
     }
 
     pub fn assert_checkpoint(oplog: &[PublicOplogEntryWithIndex], completed: usize) {
-        let sends = oplog
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry,
-            PublicOplogEntry::Start(start) if start.function_name == "http::client::send")
-            })
-            .collect::<Vec<_>>();
+        let sends = oplog.starts_of(HTTP_SEND);
         assert_eq!(sends.len(), completed + 1);
         for (index, send) in sends.iter().enumerate() {
             assert_eq!(
-                oplog.iter().any(|entry| matches!(&entry.entry,
-                PublicOplogEntry::End(end) if end.start_index == send.oplog_index)),
+                !oplog.call(send.oplog_index).ends.is_empty(),
                 index < completed,
                 "HTTP completion at crash checkpoint: {send:?}"
             );
@@ -205,7 +208,6 @@ impl SagaPeer {
 impl Drop for SagaPeer {
     fn drop(&mut self) {
         self.release.notify_waiters();
-        self.handle.abort();
     }
 }
 
@@ -218,13 +220,12 @@ async fn golem_rust_compensation_survives_executor_restart(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let peer = SagaPeer::start("<= 2").await;
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("GolemHostApi", "compensation-owner-loss");
     let worker_id = executor
         .start_agent_with(
@@ -238,28 +239,21 @@ async fn golem_rust_compensation_survives_executor_restart(
         )
         .await?;
     let key = IdempotencyKey::fresh();
-    let mut invocation = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &agent_id,
-                    &key,
-                    "fallible_transaction_test",
-                    data_value!(),
-                )
-                .await
-        })
-    };
-    tokio::select! {
-        _ = peer.held.notified() => {}
-        result = &mut invocation => panic!("saga finished before the compensation hold: {result:?}; attempts: {:?}", peer.attempts.lock().unwrap()),
-        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("saga did not reach the compensation hold within 30s; attempts: {:?}", peer.attempts.lock().unwrap()),
-    }
+    let mut invocation = executor.spawn_invoke_and_await_with_key(
+        &component,
+        &agent_id,
+        &key,
+        "fallible_transaction_test",
+        data_value!(),
+    );
+    within(SETTLE_TIMEOUT, "the saga to reach the compensation hold", async {
+        tokio::select! {
+            _ = peer.held.notified() => {}
+            result = &mut invocation => panic!("saga finished before the compensation hold: {result:?}; attempts: {:?}", peer.attempts.lock().unwrap()),
+        }
+    })
+    .await
+    .with_context(|| format!("attempts: {:?}", peer.attempts.lock().unwrap()))?;
     assert_eq!(
         peer.effects
             .lock()
@@ -267,7 +261,7 @@ async fn golem_rust_compensation_survives_executor_restart(
             .iter()
             .map(|(e, _)| e.clone())
             .collect::<Vec<_>>(),
-        ["=> 1", "=> 2", "=> 3", "<= 3", "<= 2"]
+        HELD_AT_SECOND_COMPENSATION
     );
     SagaPeer::assert_checkpoint(
         &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
@@ -301,102 +295,135 @@ async fn golem_rust_compensation_survives_executor_restart(
         matches!(errors.as_slice(), [AgentError::DeterministicTrap(_)]),
         "{errors:?}"
     );
-    peer.assert_recovered(&["=> 1", "=> 2", "=> 3", "<= 3", "<= 2", "<= 1"], "<= 2");
+    peer.assert_recovered(&COMPENSATED_SAGA, "<= 2");
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let sends = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry,
-        PublicOplogEntry::Start(start) if start.function_name == "http::client::send")
-        })
-        .collect::<Vec<_>>();
+    let sends = oplog.starts_of(HTTP_SEND);
     assert_eq!(
         sends.len(),
         6,
         "repair must reuse the interrupted HTTP Start"
     );
     for send in sends {
-        assert!(oplog.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::End(end) if end.start_index == send.oplog_index)));
+        assert!(!oplog.call(send.oplog_index).ends.is_empty());
     }
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
 }
 
-struct TestHttpServer {
-    handle: JoinHandle<()>,
+/// Answers `GET /step/{step}` with `true` while the step was called fewer times than
+/// `fail_per_step(step)`, otherwise `false`, and `DELETE /step/{step}` with `false`. With
+/// `log_steps`, records `=> {step}` and `<= {step}` events.
+struct StepServer {
+    http_server: LocalHttpServer,
     events: Arc<Mutex<Vec<String>>>,
-    port: u16,
 }
 
-impl TestHttpServer {
-    pub async fn start_custom(
+impl StepServer {
+    async fn start(
         fail_per_step: Arc<impl Fn(u64) -> u64 + Send + Sync + 'static>,
         log_steps: bool,
     ) -> Self {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let events_clone = events.clone();
-        let events_clone2 = events.clone();
+        let forward_events = events.clone();
+        let undo_events = events.clone();
 
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let call_count_per_step = Arc::new(Mutex::new(HashMap::<u64, u64>::new()));
+        let route = Router::new()
+            .route(
+                "/step/{step}",
+                get(move |step: Path<u64>| async move {
+                    let step = step.0;
+                    let mut steps = call_count_per_step.lock().unwrap();
+                    let step_count = steps.entry(step).and_modify(|e| *e += 1).or_insert(0);
 
-        let handle = tokio::spawn(
-            async move {
-                let call_count_per_step = Arc::new(Mutex::new(HashMap::<u64, u64>::new()));
-                let route = Router::new()
-                    .route(
-                        "/step/{step}",
-                        get(move |step: Path<u64>| async move {
-                            let step = step.0;
-                            let mut steps = call_count_per_step.lock().unwrap();
-                            let step_count = steps.entry(step).and_modify(|e| *e += 1).or_insert(0);
+                    debug!("step: {} occurrence {step_count}", step);
+                    if log_steps {
+                        forward_events.lock().unwrap().push(format!("=> {step}"));
+                    }
 
-                            debug!("step: {} occurrence {step_count}", step);
-                            if log_steps {
-                                events_clone.lock().unwrap().push(format!("=> {step}"));
-                            }
+                    match step_count {
+                        n if *n < fail_per_step(step) => "true",
+                        _ => "false",
+                    }
+                }),
+            )
+            .route(
+                "/step/{step}",
+                delete(move |step: Path<u64>| async move {
+                    let step = step.0;
+                    debug!("step: undo {step}");
+                    if log_steps {
+                        undo_events.lock().unwrap().push(format!("<= {step}"));
+                    }
+                    "false"
+                }),
+            );
 
-                            match step_count {
-                                n if *n < fail_per_step(step) => "true",
-                                _ => "false",
-                            }
-                        }),
-                    )
-                    .route(
-                        "/step/{step}",
-                        delete(move |step: Path<u64>| async move {
-                            let step = step.0;
-                            debug!("step: undo {step}");
-                            if log_steps {
-                                events_clone2.lock().unwrap().push(format!("<= {step}"));
-                            }
-                            "false"
-                        }),
-                    );
-
-                axum::serve(listener, route).await.unwrap();
-            }
-            .in_current_span(),
-        );
+        let http_server = LocalHttpServer::serve(route).await.unwrap();
         Self {
-            handle,
+            http_server,
             events,
-            port,
         }
     }
 
-    pub fn port(&self) -> u16 {
-        self.port
+    /// Step 3 returns `true` once; the other steps always return `false`.
+    async fn step_three_succeeds_once() -> Self {
+        Self::start(
+            Arc::new(|step| match step {
+                3 => 1,
+                _ => 0,
+            }),
+            true,
+        )
+        .await
     }
 
-    pub fn abort(&self) {
-        self.handle.abort()
+    fn env(&self) -> HashMap<String, String> {
+        self.http_server.env()
     }
 
-    pub fn get_events(&self) -> Vec<String> {
+    fn abort(self) {
+        drop(self.http_server)
+    }
+
+    fn events(&self) -> Vec<String> {
         self.events.lock().unwrap().clone()
     }
+}
+
+/// A `GolemHostApi` agent with its log output streamed.
+struct SagaFixture {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    log_output: LogOutputGuard,
+}
+
+async fn start_saga_agent(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+    name: &str,
+    env: HashMap<String, String>,
+) -> anyhow::Result<SagaFixture> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
+    let agent_id = agent_key!("GolemHostApi", name);
+    let worker_id = executor
+        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .await?;
+    let log_output = executor.log_output_scoped(&worker_id).await?;
+    Ok(SagaFixture {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        log_output,
+    })
 }
 
 // golem-rust library tests
@@ -409,21 +436,20 @@ async fn golem_rust_explicit_oplog_commit(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("GolemHostApi", "explicit-oplog-commit");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    let SagaFixture {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        log_output: _log_output,
+    } = start_saga_agent(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "explicit-oplog-commit",
+        HashMap::new(),
+    )
+    .await?;
 
     // Test environments use non-replicated indexed storage, so committing to 0 replicas must
     // succeed immediately.
@@ -446,33 +472,21 @@ async fn golem_rust_fallible_transaction(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let http_server = TestHttpServer::start_custom(
-        Arc::new(|step| match step {
-            3 => 1, // step 3 returns true once
-            _ => 0, // other steps always return false
-        }),
-        true,
+    let steps = StepServer::step_three_succeeds_once().await;
+    let SagaFixture {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        log_output: _log_output,
+    } = start_saga_agent(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "fallible-transaction",
+        steps.env(),
     )
-    .await;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let agent_id = agent_key!("GolemHostApi", "fallible-transaction");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
-
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    .await?;
 
     let result = executor
         .invoke_and_await_agent(
@@ -483,25 +497,15 @@ async fn golem_rust_fallible_transaction(
         )
         .await;
 
-    let events = http_server.get_events();
+    let events = steps.events();
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     drop(executor);
-    http_server.abort();
+    steps.abort();
 
     assert!(result.is_err());
-    assert_eq!(
-        events,
-        vec![
-            "=> 1".to_string(),
-            "=> 2".to_string(),
-            "=> 3".to_string(),
-            "<= 3".to_string(),
-            "<= 2".to_string(),
-            "<= 1".to_string()
-        ]
-    );
+    assert_eq!(events, COMPENSATED_SAGA);
 
     Ok(())
 }
@@ -515,69 +519,75 @@ async fn golem_rust_infallible_transaction(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let http_server = TestHttpServer::start_custom(
-        Arc::new(|step| match step {
-            3 => 1, // step 3 returns true once
-            _ => 0, // other steps always return false
-        }),
-        true,
+    let steps = StepServer::step_three_succeeds_once().await;
+    let SagaFixture {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        log_output: _log_output,
+    } = start_saga_agent(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "infallible-transaction",
+        steps.env(),
     )
-    .await;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), http_server.port().to_string());
-
-    let agent_id = agent_key!("GolemHostApi", "infallible-transaction");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
-
-    let mut _log_output_guards = Vec::new();
-    _log_output_guards.push(executor.log_output_scoped(&worker_id).await?);
+    .await?;
 
     let result = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u64>(
             &component,
             &agent_id,
             "infallible_transaction_test",
             data_value!(),
         )
-        .await?
-        .into_typed::<u64>()?;
+        .await?;
 
-    let events = http_server.get_events();
+    let events = steps.events();
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     drop(executor);
-    http_server.abort();
+    steps.abort();
 
     assert_eq!(result, 11);
-    assert_eq!(
-        events,
-        vec![
-            "=> 1".to_string(),
-            "=> 2".to_string(),
-            "=> 3".to_string(),
-            "<= 3".to_string(),
-            "<= 2".to_string(),
-            "<= 1".to_string(),
-            "=> 1".to_string(),
-            "=> 2".to_string(),
-            "=> 3".to_string(),
-            "=> 4".to_string(),
-        ]
-    );
+    assert_eq!(events, RETRIED_SAGA);
 
     Ok(())
+}
+
+/// The two idempotency keys that one `generate_idempotency_keys` call generates, with the
+/// invocation's own idempotency key when `key` is given.
+async fn generate_keys(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    key: Option<&IdempotencyKey>,
+) -> anyhow::Result<(String, String)> {
+    match key {
+        None => {
+            executor
+                .invoke_and_await_typed(
+                    component,
+                    agent_id,
+                    "generate_idempotency_keys",
+                    data_value!(),
+                )
+                .await
+        }
+        Some(key) => {
+            executor
+                .invoke_and_await_typed_with_key(
+                    component,
+                    agent_id,
+                    key,
+                    "generate_idempotency_keys",
+                    data_value!(),
+                )
+                .await
+        }
+    }
 }
 
 #[test]
@@ -589,111 +599,39 @@ async fn idempotency_keys_in_ephemeral_workers(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
 
     let agent_id = agent_key!("HostFunctionTests", "idempotency_keys_in_ephemeral_workers");
     let idempotency_key1 = IdempotencyKey::fresh();
     let idempotency_key2 = IdempotencyKey::fresh();
 
-    let result11 = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
+    let result11 = generate_keys(&executor, &component, &agent_id, None).await?;
+    let result21 = generate_keys(&executor, &component, &agent_id, Some(&idempotency_key1)).await?;
+    let result31 = generate_keys(&executor, &component, &agent_id, Some(&idempotency_key2)).await?;
+    let result12 = generate_keys(&executor, &component, &agent_id, None).await?;
+    let result22 = generate_keys(&executor, &component, &agent_id, Some(&idempotency_key1)).await?;
+    let result32 = generate_keys(&executor, &component, &agent_id, Some(&idempotency_key2)).await?;
 
-    let result21 = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &idempotency_key1,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    let result31 = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &idempotency_key2,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    let result12 = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    let result22 = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &idempotency_key1,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    let result32 = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &idempotency_key2,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    fn returned_keys_are_different(value: &SchemaValue) -> bool {
-        if let SchemaValue::Tuple { elements: items } = value {
-            if items.len() == 2 {
-                items[0] != items[1]
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+    for (first, second) in [
+        &result11, &result21, &result31, &result12, &result22, &result32,
+    ] {
+        assert_ne!(first, second, "one call generates two different keys");
     }
 
-    assert!(returned_keys_are_different(&result11));
-    assert!(returned_keys_are_different(&result21));
-    assert!(returned_keys_are_different(&result31));
-    assert!(returned_keys_are_different(&result12));
-    assert!(returned_keys_are_different(&result22));
-    assert!(returned_keys_are_different(&result32));
-
-    assert_ne!(result11, result12); // when not providing idempotency key it should return different keys
+    assert_ne!(
+        result11, result12,
+        "without an idempotency key each invocation generates new keys"
+    );
     assert_ne!(result11, result21);
     assert_ne!(result11, result31);
-    assert_eq!(result21, result22); // same idempotency key should lead to the same result
+    assert_eq!(
+        result21, result22,
+        "the same idempotency key generates the same keys"
+    );
     assert_eq!(result31, result32);
 
     Ok(())

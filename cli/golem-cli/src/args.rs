@@ -16,7 +16,10 @@ use crate::log::LogColorize;
 use crate::model::agent::AgentListCursor;
 use anyhow::anyhow;
 use golem_common::model::agent::AgentConfigEntryDto;
-use golem_common::model::agent_secret::AgentSecretPath;
+use golem_common::model::agent_secret::{
+    AgentSecretPath, SecretDestination, SecretDestinationParseError,
+};
+use golem_common::model::split_config_path;
 use jiff::Timestamp;
 
 pub fn parse_key_val(key_and_val: &str) -> anyhow::Result<(String, String)> {
@@ -46,7 +49,13 @@ pub fn parse_agent_config(s: &str) -> anyhow::Result<AgentConfigEntryDto> {
 }
 
 pub fn parse_secret_path(input: &str) -> anyhow::Result<AgentSecretPath> {
-    Ok(AgentSecretPath(parse_agent_config_path(input)?))
+    Ok(AgentSecretPath(parse_path(input, false)?))
+}
+
+pub fn parse_secret_destination(input: &str) -> Result<String, SecretDestinationParseError> {
+    input
+        .parse::<SecretDestination>()
+        .map(|destination| destination.to_string())
 }
 
 fn split_agent_config_path_and_value(input: &str) -> anyhow::Result<(&str, &str)> {
@@ -76,58 +85,43 @@ fn split_agent_config_path_and_value(input: &str) -> anyhow::Result<(&str, &str)
 }
 
 pub(crate) fn parse_agent_config_path(input: &str) -> anyhow::Result<Vec<String>> {
-    let mut keys = Vec::new();
-    let mut buf = String::new();
+    parse_path(input, true)
+}
 
-    let mut chars = input.chars().peekable();
+fn parse_path(input: &str, trim_segments: bool) -> anyhow::Result<Vec<String>> {
+    let mut normalized = String::new();
+    let mut chars = input.chars();
     let mut in_quotes = false;
-
+    let mut literal_dot = false;
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
-                // escape next char
                 let next = chars.next().ok_or_else(|| anyhow!("dangling escape"))?;
-                buf.push(next);
+                literal_dot |= next == '.';
+                normalized.push(next);
             }
-
-            '"' => {
-                in_quotes = !in_quotes;
+            '"' => in_quotes = !in_quotes,
+            '.' => {
+                literal_dot |= in_quotes;
+                normalized.push(c);
             }
-
-            '.' if !in_quotes => {
-                push_agent_config_path_segment(&mut keys, &mut buf)?;
-            }
-
-            _ => buf.push(c),
+            _ => normalized.push(c),
         }
     }
-
     if in_quotes {
-        return Err(anyhow!("unterminated quote"));
+        anyhow::bail!("unterminated quote");
     }
-
-    push_agent_config_path_segment(&mut keys, &mut buf)?;
-
-    Ok(keys)
-}
-
-fn push_agent_config_path_segment(keys: &mut Vec<String>, buf: &mut String) -> anyhow::Result<()> {
-    let segment = buf.trim();
-
-    if segment.is_empty() {
-        return Err(anyhow!("empty path segment"));
+    if literal_dot {
+        anyhow::bail!("path segments must not contain '.'; use separate segments instead");
     }
-
-    if segment.contains('.') {
-        return Err(anyhow!(
-            "path segments must not contain '.'; use separate segments instead"
-        ));
+    if trim_segments {
+        normalized = normalized
+            .split('.')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(".");
     }
-
-    keys.push(segment.to_string());
-    buf.clear();
-
-    Ok(())
+    split_config_path(&normalized)
 }
 
 pub fn parse_cursor(cursor: &str) -> anyhow::Result<AgentListCursor> {

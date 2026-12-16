@@ -67,6 +67,7 @@ fn a_payload_that_does_not_download_retries_an_assisted_attempt_only_when_its_st
             start_outcome::RawStartError::Load(result),
             &agent_id,
             false,
+            false,
         )
     };
     let unavailable = payload_download_failure(
@@ -192,6 +193,7 @@ fn an_out_of_memory_trap_during_the_load_of_an_application_snapshot_retries_the_
             Some(head),
             start_outcome::RawStartError::Load(&out_of_memory),
             &agent_id,
+            false,
             false,
         )
     };
@@ -892,6 +894,52 @@ fn component_file_node_reports_the_write_permission_of_a_file() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn component_file_node_gives_the_escaped_name() {
+    use crate::services::agent_filesystem as agent_fs;
+    use std::os::unix::ffi::OsStrExt;
+    let file = agent_fs::Attributes {
+        kind: agent_fs::ObjectKind::File,
+        link_count: 1,
+        size: 0,
+        accessed: None,
+        modified: None,
+        read_only: false,
+    };
+
+    let names = [
+        &b"dir/plain.txt"[..],
+        b"dir/two\nlines.log",
+        b"back\\slash",
+        b"a*b.log",
+        b"*",
+        b"bad\xff.log",
+        b"bad\xfe.log",
+    ]
+    .map(|path| {
+        component_file_node(
+            PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+            file.clone(),
+        )
+        .unwrap()
+        .name
+    });
+
+    assert_eq!(
+        names,
+        [
+            "plain.txt",
+            "two\\nlines.log",
+            "back\\\\slash",
+            "a\\*b.log",
+            "\\*",
+            "bad\\xff.log",
+            "bad\\xfe.log"
+        ]
+    );
+}
+
 #[test]
 fn entity_store_liveness_is_scoped_to_its_invocation_mode() {
     let primary = StoreReplayState::new(None);
@@ -931,6 +979,7 @@ async fn pending_replay_to_live_is_fail_closed_until_finished() {
         replay_target: OplogIndex::from_u64(42),
         finalization: LiveFinalization::IncompleteBody(continuation),
         linear_memory: memory.clone(),
+        ended: false,
     };
 
     assert_eq!(pending.replay_target(), OplogIndex::from_u64(42));
@@ -955,6 +1004,7 @@ async fn pending_replay_to_live_is_fail_closed_until_finished() {
         replay_target: OplogIndex::from_u64(43),
         finalization: LiveFinalization::IncompleteBody(continuation),
         linear_memory: dropped_memory.clone(),
+        ended: false,
     });
     assert!(!dropped_tail.load(Ordering::Acquire));
     assert!(!dropped_memory.usage_is_live());
@@ -969,6 +1019,7 @@ async fn completed_entity_settlement_keeps_the_store_non_live() {
         replay_target: OplogIndex::from_u64(42),
         finalization: LiveFinalization::CompletedEntityReplay,
         linear_memory: memory.clone(),
+        ended: false,
     };
 
     assert_eq!(pending.role(), ReplayToLiveRole::NonPrimary);

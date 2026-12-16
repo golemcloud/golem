@@ -24,7 +24,7 @@ struct InventoryAgent {
 }
 
 fn InventoryAgent::new(warehouse_id: String) -> InventoryAgent {
-  { warehouse_id }
+  { warehouse_id, }
 }
 
 /// Returns the number of units in stock for the given product SKU.

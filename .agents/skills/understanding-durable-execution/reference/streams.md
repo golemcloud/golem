@@ -5,8 +5,9 @@ Detailed mechanics behind the "Streaming invocations" section of `SKILL.md`. Pat
 
 
 A streaming RPC is an ordinary durable RPC whose method signature carries input or output streams
-(`remote_method_uses_streams` in `durable_host/rpc/mod.rs`). Live streams require
-invoke-and-await; a fire-and-forget streaming call is rejected with `RpcError::ProtocolError`.
+(`remote_method_uses_streams` in `durable_host/rpc/values.rs`). Live streams require
+invoke-and-await: `trigger` and `schedule` reject a streaming method with
+`RpcError::ProtocolError` before they open a durable call.
 
 ### Identity
 
@@ -22,6 +23,11 @@ the logical RPC origin. Stream identity is compared through owner-relative bindi
 from the invocation descriptor. A same-origin retry with a reissued caller-owned handle joins the
 first acceptance; it does not replace the accepted input binding, even when the attempt ID survived
 the cut. Foreign handles unrelated to the caller still require exact identity.
+
+For an external tool start, admission compares the environment overlay against the retained
+invocation request while holding the worker lifecycle lock. A start prepared before another start
+committed the session still gets an idempotency conflict if its overlay differs. Map order does not
+affect equality.
 
 Method Pending and Started payloads retain the original `AgentMethodInput`, not a replacement
 execution value. Request equality uses that input. HTTP routes decode with their deployed compiled
@@ -54,12 +60,12 @@ runs after preparation commits; recovery uses that topology evidence without rep
 request or input bindings. Resume serialization follows producer admission, session lock, then
 worker instance lock; the instance guard remains held through the resume commit.
 
-Cancelling an asynchronous streaming RPC also terminalizes its open caller-owned
-`AgentHostedInput` streams, including cancellation before target acceptance. The producer checks
+Dropping an unfinished awaited streaming RPC also terminalizes its open caller-owned
+`AgentHostedInput` streams, including a drop before target acceptance. The producer checks
 both handle ownership and the RPC session key; forwarded foreign inputs are not cancelled.
 An existing terminal is preserved. This lets input producer tasks settle even when the remote
-invocation was never accepted, so best-effort remote cancellation cannot leave local tail work
-waiting on an orphaned input (`durable_host/rpc/future.rs`).
+invocation was never accepted, so best-effort remote withdrawal cannot leave local tail work
+waiting on an orphaned input (`durable_host/rpc/invoke_and_await.rs`, `PendingWithdrawal`).
 
 An exact-prefix fork retains the remote invocation key and the original logical streaming origin.
 The original caller and fork therefore join one target invocation, keeping the first accepted
@@ -174,7 +180,8 @@ HTTP stream responses expose no fork headers; Golem's session manifest exposes p
 Tests: `exported_fork_initial_content_and_receipt_survive_lost_resume_response`, the custom-API
 fork tests, and the CLI `reference_client_export_protocol_compatibility` scenarios.
 
-The target is pinned by `streaming_target_fingerprint`: `AgentFingerprint`
+The target is pinned by the fingerprint the client recorded (`recorded_target_fingerprint`), or
+by the recorded preparation of an ephemeral target: `AgentFingerprint`
 (`golem-common/src/base_model/worker.rs`) is minted once at agent creation and stable across
 restarts, so a deleted-and-recreated agent with the same `AgentId` is a different producer.
 For an ephemeral target, the first live preparation after the caller's `Start` commit uses
@@ -189,31 +196,31 @@ cancellation authority checks as durable owners; attachment authorization never 
 
 ### Public session identity and expiry
 
-The custom HTTP API's public session ID is an opaque lookup key, not the invocation idempotency key.
-`StreamSessionIndexService` persists the independent `DurableStreamPublicBinding` projection:
-`Live` points to the concrete invocation key and its expiry policy/deadline, while `Retired` keeps
-the last key fenced after expiry. This unbounded mapping is not stored in the cached
-`AgentStatusRecord`. During projection rebuild, records inherited before the last ordinary
-non-revert `ForkCut` do not publish source public bindings. A concrete retained `Prepared` session
-keeps its invocation identity for continuation; a target-only export identity is replaced by
-`ExportForkInitialized`.
+The custom HTTP API's public session ID is the invocation's idempotency key, scoped to its route.
+The invocation ID is `InvocationRequestKey::RouteSession { scope: route scope, key: session ID }`
+finalized with the agent ID, the agent's fingerprint and the method, for durable and ephemeral
+agents alike (`Worker::public_stream_session_key`). No projection maps a session ID to its
+invocation: every request derives the ID again and reads `DurableStreamSessionStatus`, which holds
+the public session ID, the route scope, the expiry policy and deadline, and `expired`. Another
+route, another method, an agent fork and an agent deleted and re-created at the same ID each derive
+another invocation ID, so a source agent's inherited sessions are unreachable on a fork. A fork
+export target derives its key the same way, from the public session ID on the fork agent.
 
-Durable creation mints a fresh UUID invocation key. After `Expired` retires the old binding, an
-explicit PUT of the same public ID starts a new invocation and preserves no compatibility alias to
-the old key. Ephemeral sessions use the public ID as their invocation key and reject recreation,
-because an ephemeral invocation cannot resume or be started a second time.
+An expired session stays expired. Every request for it, a creating `PUT` included, answers as for
+an unknown session, and nothing starts a second invocation under the same derived key, apart from
+a revert that removes the original invocation.
 
-`ExpiryRefreshed` durably advances a sliding deadline; `Expired` retires exactly the expected live
-binding and triggers stream cancellation. Every scheduled
+`ExpiryRefreshed` durably advances a sliding deadline; `Expired` sets `expired` on exactly the
+status whose deadline it expected and triggers stream cancellation. Every scheduled
 `ScheduledAction::ExpireDurableStreamSession` carries the agent fingerprint, invocation key and
 expected deadline. Delivery is `Stale` if any fence changed, `Early` if the clock has not reached
 the expected deadline (and is rescheduled), `Applied` when it appends expiry, and `AlreadyApplied`
-for the matching retired binding. Lazy admission performs the same fenced transition, so scheduler
-delay does not let an expired binding admit work.
+when the status is already expired. Lazy admission performs the same fenced transition, so
+scheduler delay does not let an expired session admit work.
 
 To bound oplog and scheduler growth, a sliding touch is coalesced until it extends the current
 deadline by at least 10% of the TTL. A new origin GET and an accepted or duplicate external append
-are touches. HEAD, a repeated PUT of an already-live binding, continuation reads used by long-poll
+are touches. HEAD, a repeated PUT of an already-live session, continuation reads used by long-poll
 and SSE, and bytes produced by the agent are not touches. Consequently “idle” means no new touching
 request; bytes received on an already-open SSE connection do not keep the session alive.
 
@@ -473,6 +480,18 @@ does not distinguish close from drop. Session finalization closes unread inputs 
 before appending its `Finished` record. A stream failing locally does not fail sibling streams or the invocation
 (`tests/rpc.rs::stream_local_output_failure_does_not_fail_sibling_or_invocation`).
 
+Competing invocation finalizers can encounter a retired or poisoned producer after another
+finalizer committed the session's `Finished` record. The worker reads the locator from the persisted
+control projection, independently of status publication, and checks the matching session record
+without reopening the producer. A validated finish satisfies the
+existing finalization obligation; it does not clear producer poisoning or authorize execution
+again. Missing or invalid proof preserves the original failure. An observed shard fence always
+propagates, even when the finish is committed.
+
+An invocation failure drains its output pumps and input cancellations before sending
+`Finished(Failure)`. A failed drain aborts the attachment with the original typed worker error;
+it neither records a new session failure nor invents a stream terminal.
+
 The session's `Finished` stores `Result<(), SessionFailure>`, separate from each stream's terminal. `Invocation` carries no text and is valid only when `lookup_invocation_result` returns `Complete(Err(..))`; resume and joined observers read that authoritative failure. `Interrupted(kind)` retains the interrupt kind, including entity cancellation for a cancelled tool body. `Protocol(text)` retains the message because no invocation record holds it. Start-side failure observers check the invocation lookup before choosing `Invocation`, since admission or startup can fail without an invocation failure record. The first session terminal wins across reconstruction.
 
 `on_invocation_failure` commits the session terminal after the invocation's durable failure record and before publishing its completion. The loop and recovery pass session details only for invocations that use streams; the callback alone decides whether to finish, after ephemeral and monthly-limit trap conversions. A durable Suspend or Restart leaves the session open, including when it interrupts completion recovery. An ephemeral Suspend or Restart becomes an invocation failure; a user Interrupt retains its interrupt kind. A final Jump or ShardLost writes no session terminal. Retry teardown passes no session details. Completion events retain their existing errors, including the runtime error for an interrupt.
@@ -614,20 +633,18 @@ writing share one lifecycle admission, with the remote call outside the local wr
 holding the session lock. A peer result observed after local retirement is discarded; recovery
 retries from the committed intent.
 
+When changing stream shutdown, keep the write body and its commit callbacks under the oplog generation's `WorkerTasks` until the status folds finish. A transport may disconnect after `Finished`, and a cold resume has no invocation loop to drain the detach. Seal stream-write admission and drain it before closing metadata or stopping the actors. Do not wait for network delivery under this admission.
+
 ### Consuming and appending to external Durable Streams
 
 `durable_host/external_durable_stream/mod.rs` implements `durable-stream-reader` and
 `durable-stream-writer` resources in `golem:agent/durable-streams@2.0.0`. Their serialized,
-non-cancellable `ReadLocal` constructors journal immutable options and a pinned secret snapshot,
-without HTTP or plaintext. Replay validates the guest descriptor and restores the recorded
-descriptor/secret into the resource table. Resource identity is a role-separated content hash,
-including the secret ID, pinned revision, config key and category but excluding diagnostic
-`resolved_at`. It does not depend on a table slot or constructor oplog index: snapshot initializers
-recreate resources with durability suppressed. Drop only deletes the table entry.
+non-cancellable `ReadLocal` constructors authorize before selecting Current+Live authentication. The internal revision read may include plaintext, which selection discards. Constructors record immutable options and a stable secret identity with the selected revision or typed refusal, never plaintext. A refusal remains authenticated-but-refused, not anonymous. Infrastructure errors propagate without a fabricated selection. Completed constructor replay validates the guest descriptor and restores the recorded auth without another lookup. Resource identity is a role-separated hash of options, secret identity and selection outcome, including config key and category but excluding diagnostic `resolved_at`. Drop only deletes the table entry.
+
+Recovery snapshot loads recreate resources with deferred auth, without owner or revision lookups. `is_recovery_snapshot_load` includes both non-live recovery and the explicit recovery-load marker when the cursor is already live. Read/append during that load return typed `InvalidRequest` with no effect. Replaying a completed operation returns its result with zero secret fetch. Incomplete repair validates stable identity, options and operation inputs against the recorded request, then uses its recorded auth revision. Replayed suffix auth does not initialize the deferred resource: its first new live operation authorizes and selects Current before Start. Concurrent first calls retain one winning successful selection; a refusal does not initialize that selection. Manual-update snapshot loads are different: their constructors still authorize/select Current, and their operations run live. This preserves the existing authorization bypass, which applies only while durability is suppressed and the cursor is not live.
 
 The finite async `reader.read` (`ReadRemote`) and `writer.append` (`WriteRemote`) methods use
-cancellable `DurableCallSession`s with exact request-payload identity. Their compact requests
-contain the resource ID and operation-specific fields, not the immutable descriptor or auth.
+cancellable `DurableCallSession`s with exact request-payload identity. Their requests contain the resource ID, immutable options, selected auth and operation-specific fields. The operation-local descriptor makes repair independent of a native handle or constructor skipped by snapshot recovery.
 Resources hold no cursor or producer progress. There is no new session journal, background
 ingestion task, or top-level oplog entry. External reads are positional host inputs; forwarding
 their values into native agent streams uses the ordinary stream machinery above.
@@ -660,10 +677,9 @@ An acknowledgment ahead of the submitted sequence is a producer-diverged error f
 non-pipelined writers, not permission to renumber data.
 
 Both methods resolve replay before current authorization, secret lookup or network I/O.
-Constructors retain the borrowed secret's pinned identity/metadata independently of the secret
-handle's lifetime. The live path requires
+Constructors retain the borrowed secret's stable identity and their selected revision independently of the secret handle's lifetime. The live send path still requires
 network permission, secret Reveal permission and any entity `secret_keys_revealable` restriction;
-it fetches one pinned string secret and sends it as Bearer without exposing it to the SDK. HTTP
+it fetches the selected string revision in Historical mode and sends it as Bearer without exposing it to the SDK. This does not adopt the new resolver's Hold/destination policy. HTTP
 is restricted to literal loopback IPs and case-insensitive `localhost` names or dot-delimited
 subdomains, with at most one terminal DNS dot. A reusable local HTTP client bypasses proxies and
 resolves localhost names to IPv4/IPv6 loopback candidates without rewriting the URL authority.

@@ -301,7 +301,6 @@ pub(super) mod tests {
         default_execution_status, default_last_known_status, make_agent_metadata,
     };
     use futures::StreamExt;
-    use golem_common::model::regions::OplogRegion;
     use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 
     pub(crate) async fn service(
@@ -344,13 +343,7 @@ pub(super) mod tests {
                 &mut service.lock_lifecycle(&agent_id).await,
                 owned_agent_id,
                 AgentMode::Durable,
-                OplogEntry::jump(
-                    None,
-                    OplogRegion {
-                        start: OplogIndex::NONE,
-                        end: OplogIndex::NONE,
-                    },
-                ),
+                OplogEntry::grow_memory(1),
                 make_agent_metadata(agent_id, account_id, environment_id),
                 default_last_known_status(),
                 default_execution_status(AgentMode::Durable),

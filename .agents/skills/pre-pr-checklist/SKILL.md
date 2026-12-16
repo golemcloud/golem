@@ -105,7 +105,7 @@ These are hard requirements when their inputs change:
 | TS SDK runtime bundle/WIT inputs | Build `@golemcloud/golem-ts-sdk`, then run `npx pnpm run build-agent-template` in `sdks/ts/` |
 | Scala guest runtime WIT/input | Regenerate `agent_guest.wasm` using the Scala SDK workflow |
 | Skill catalog (`golem-skills/skills/**`) | `cargo make generate-docs-skills` |
-| Go SDK WIT bindings (after a WIT change) | `cargo make generate-sdk-go-bindings` |
+| Go SDK WIT bindings (after a WIT change) | `cargo make generate-sdk-go-bindings`; Git does not track the output, so there is nothing to commit |
 | CLI output schema summary | `cargo make update-cli-output-schema-summary` |
 
 Review generated diffs and commit them with their source changes. Do not replace an owning generator with a hand edit.

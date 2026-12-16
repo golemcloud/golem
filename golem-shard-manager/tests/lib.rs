@@ -15,6 +15,7 @@
 mod campaign_shutdown;
 mod etcd_backed;
 mod etcd_secured;
+mod fake_registry;
 mod shard_management;
 
 use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};

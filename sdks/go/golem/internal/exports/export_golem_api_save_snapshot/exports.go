@@ -17,13 +17,16 @@
 // the generated glue). See export_golem_agent_guest for the pattern.
 package export_golem_api_save_snapshot
 
-import host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_host"
+import (
+	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_host"
+	witTypes "go.bytecodealliance.org/pkg/wit/types"
+)
 
 var Exports struct {
-	Save func() host.Snapshot
+	Save func() witTypes.Result[host.Snapshot, string]
 }
 
-func Save() host.Snapshot {
+func Save() witTypes.Result[host.Snapshot, string] {
 	if Exports.Save == nil {
 		panic("golem: export save-snapshot was not registered — is the SDK imported?")
 	}

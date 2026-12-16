@@ -58,6 +58,7 @@ pub(all) struct AgentConfigDef {
   source : @common.AgentConfigSource
   path : Array[String]
   value_type : @model.SchemaGraph
+  default_value : @model.SchemaValue?
 }
 
 ///|
@@ -75,6 +76,7 @@ pub(all) struct AgentTypeDef {
   http_mount : @common.HttpMountDetails?
   snapshotting : @common.Snapshotting
   config : Array[AgentConfigDef]
+  a2a : @common.A2aDetails?
 }
 
 ///|
@@ -182,6 +184,7 @@ pub fn AgentTypeDef::to_agent_type(
       source: decl.source,
       path: decl.path,
       value_type: encoder.encode_type(decl.value_type.root),
+      default_value: decl.default_value.map(@model.schema_value_to_wit),
     })
   }
   let schema = encoder.finish()
@@ -204,5 +207,6 @@ pub fn AgentTypeDef::to_agent_type(
     http_mount: self.http_mount,
     snapshotting: self.snapshotting,
     config,
+    a2a: self.a2a,
   }
 }

@@ -29,6 +29,7 @@ import {
   type PolymorphicPermissionCard,
 } from '@golemcloud/golem-ts-sdk';
 import { getEnvironment } from 'wasi:cli/environment@0.3.0';
+import { PromiseIdSchema, TimerObservationSchema, TsOverlap } from './non-serial.js';
 
 const SCOPE_ENV = 'SCOPE_ENV';
 const ABSENT = '<absent>';
@@ -216,6 +217,10 @@ export const PermissionCaller = defineAgent({
     recipientMismatch: method({
       input: { calleeName: z.string() },
       returns: z.object({ error: z.string(), moved: z.boolean() }),
+    }),
+    lendToOverlapTimer: method({
+      input: { overlapName: z.string(), release: PromiseIdSchema, awaitTimer: z.boolean() },
+      returns: TimerObservationSchema,
     }),
   },
 });
@@ -421,6 +426,31 @@ export const PermissionCallerImpl = PermissionCaller.implement({
         error: result.isErr() ? result.unwrapErr().kind : 'installed',
         moved: card.isMoved(),
       };
+    },
+
+    // Lends a scope card to a `TsOverlap` timer. With `awaitTimer`, the invocation returns after
+    // its timer callback observed; otherwise it returns first, and the callback observes later.
+    // The scope card is valid only during this invocation, so it waits here until the callback
+    // has observed.
+    async lendToOverlapTimer({ overlapName, release, awaitTimer }) {
+      const template = templateCard();
+      const scope = permissions.deriveScope([template], { lowerPositive: [envGrant] }).unwrap();
+      const overlap = TsOverlap.client.upsert({ name: overlapName });
+      let result;
+      if (awaitTimer) {
+        result = await overlap.armAndAwaitTimer({ release }, { scopeCard: scope });
+      } else {
+        const armed = await overlap.armTimer({ release }, { scopeCard: scope });
+        let observations = await overlap.observations();
+        while (observations.length === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          observations = await overlap.observations();
+        }
+        result = { armed, observation: observations[0]! };
+      }
+      scope.release();
+      template.release();
+      return result;
     },
   },
 });

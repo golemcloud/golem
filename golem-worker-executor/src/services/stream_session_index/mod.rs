@@ -37,8 +37,7 @@ use golem_common::base_model::durable_stream::{
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, OplogPayload};
 use golem_common::model::{
-    AgentFingerprint, DurableStreamPublicBinding, DurableStreamSessionStatus, InvocationId,
-    OwnedAgentId,
+    AgentFingerprint, DurableStreamSessionStatus, InvocationId, OwnedAgentId,
 };
 use golem_common::serialization::{DecodeError, decode, serialize};
 use std::collections::{HashMap, HashSet};
@@ -48,7 +47,6 @@ use uuid::Uuid;
 
 pub(super) const METADATA_FIELD: &str = "coverage";
 const SESSION_FIELD_PREFIX: &str = "session:";
-const PUBLIC_BINDING_FIELD_PREFIX: &str = "public-binding:";
 pub(crate) const CONSUMER_JOURNAL_INDEX_PAGE_SIZE: u64 = 256;
 const RECOVERY_CATALOGUE_PAGE_SIZE: u64 = 256;
 
@@ -803,45 +801,6 @@ impl StreamSessionIndexService {
         .map_err(|err| format!("stream session index task failed: {err}"))?
     }
 
-    pub async fn lookup_public_binding(
-        &self,
-        id: &OwnedAgentId,
-        mode: AgentMode,
-        fingerprint: AgentFingerprint,
-        route_scope: &str,
-        public_session_id: &str,
-    ) -> Result<Option<DurableStreamPublicBinding>, SessionError> {
-        let oplog = self.oplog.upgrade().ok_or("oplog service is unavailable")?;
-        let horizon = oplog.get_last_index(id, mode).await?;
-        self.catch_up(id, mode, fingerprint, horizon).await?;
-        let lock = self.index_lock(id);
-        let _guard = lock.inner.lock().await;
-        let (_, metadata, binding) = self
-            .cached_snapshot(
-                id,
-                mode,
-                fingerprint,
-                "lookup",
-                "public_binding",
-                vec![
-                    METADATA_FIELD.into(),
-                    Self::public_binding_field(route_scope, public_session_id),
-                ]
-                .into(),
-                |values| {
-                    Ok(values[0]
-                        .as_deref()
-                        .map(decode::<DurableStreamPublicBinding>)
-                        .transpose()?)
-                },
-            )
-            .await?;
-        if metadata.covered_through < horizon {
-            return Err("stream session index coverage regressed after catch-up".into());
-        }
-        Ok(binding)
-    }
-
     pub async fn clear(
         &self,
         id: &OwnedAgentId,
@@ -870,12 +829,6 @@ impl StreamSessionIndexService {
 
     pub(super) fn field(key: &InvocationId) -> String {
         format!("{SESSION_FIELD_PREFIX}{key}")
-    }
-
-    pub(super) fn public_binding_field(route_scope: &str, public_session_id: &str) -> String {
-        let identity = serde_json::to_string(&(route_scope, public_session_id))
-            .expect("string tuple is serializable");
-        format!("{PUBLIC_BINDING_FIELD_PREFIX}{identity}")
     }
 
     fn index_lock(&self, id: &OwnedAgentId) -> IndexLock {
@@ -955,6 +908,9 @@ impl StreamSessionIndexService {
         let payload_error = |index, error| {
             UnreadableOplog::of_payload(&id.agent_id, "stream index payload", index, error)
         };
+        // The index covers the retained oplog: the entries before its start are gone. The
+        // `Create` entry is kept below the start, and names the producer.
+        let retention = oplog.retention(id, mode).await?;
         loop {
             let mut expected = self
                 .kv
@@ -1008,10 +964,12 @@ impl StreamSessionIndexService {
             if metadata.covered_through >= horizon {
                 return Ok(());
             }
-            let count = (horizon.as_u64() - metadata.covered_through.as_u64()).min(1024);
-            let mut entries = oplog
-                .read_exact(id, mode, metadata.covered_through.next(), count)
-                .await?;
+            // A horizon below the retained start leaves nothing to index.
+            let Some(chunk) = retention.chunk(metadata.covered_through.next(), horizon, 1024)
+            else {
+                return Ok(());
+            };
+            let mut entries = oplog.read_exact(id, mode, chunk.start, chunk.count).await?;
             if entries.is_empty() {
                 return Err(
                     format!("empty oplog range while indexing stream sessions for {id}").into(),
@@ -1019,12 +977,24 @@ impl StreamSessionIndexService {
             }
             let previously_discovered = metadata.lineage_discovered_through;
             if metadata.producer_fingerprint.is_none() {
-                metadata.producer_fingerprint = entries.values().find_map(|entry| match entry {
-                    OplogEntry::Create { parameters, .. } => {
-                        Some(AgentFingerprint(parameters.instance_id))
+                let create = match retention.create_read() {
+                    Some(create) => {
+                        oplog
+                            .read_exact(id, mode, create.start, create.count)
+                            .await?
                     }
-                    _ => None,
-                });
+                    None => Default::default(),
+                };
+                metadata.producer_fingerprint =
+                    create
+                        .values()
+                        .chain(entries.values())
+                        .find_map(|entry| match entry {
+                            OplogEntry::Create { parameters, .. } => {
+                                Some(AgentFingerprint(parameters.instance_id))
+                            }
+                            _ => None,
+                        });
             }
             if let Some(fingerprint) = metadata.producer_fingerprint
                 && metadata.lineage_discovered_through < horizon
@@ -1158,6 +1128,7 @@ impl StreamSessionIndexService {
                         id,
                         mode,
                         fingerprint,
+                        retention,
                         &entries,
                         &metadata.stream_fork_lineage,
                     )
@@ -1166,8 +1137,6 @@ impl StreamSessionIndexService {
                     ProducerMetadataProjection::default()
                 };
                 let mut updates = HashMap::<InvocationId, DurableStreamSessionStatus>::new();
-                let mut public_bindings =
-                    HashMap::<String, Option<DurableStreamPublicBinding>>::new();
                 let mut controls = HashMap::<StreamSessionKey, SessionControlMetadata>::new();
                 let mut journal_pages = HashMap::<String, Vec<OplogIndex>>::new();
                 let mut resume_offsets = HashMap::<String, OplogIndex>::new();
@@ -1307,45 +1276,6 @@ impl StreamSessionIndexService {
                     }
                     if metadata.stream_fork_lineage.resets_control(*idx, record) {
                         continue;
-                    }
-                    let inherited = metadata
-                        .stream_fork_lineage
-                        .cuts()
-                        .iter()
-                        .rev()
-                        .find(|(_, cut)| cut.revert.is_none())
-                        .is_some_and(|(marker, _)| idx < marker);
-                    let public_session_id = if inherited {
-                        None
-                    } else {
-                        match record {
-                            StreamSessionRecord::Attached(record) => {
-                                record.acceptance.route_scope.as_ref().map(|scope| Self::public_binding_field(scope, &record.acceptance.public_session_id))
-                            }
-                            StreamSessionRecord::ExportForkInitialized(record) => {
-                                Some(Self::public_binding_field(&record.route_scope, &record.public_session_id))
-                            }
-                            StreamSessionRecord::ExpiryRefreshed(record) => {
-                                Some(Self::public_binding_field(&record.route_scope, &record.public_session_id))
-                            }
-                            StreamSessionRecord::Expired(record) => {
-                                Some(Self::public_binding_field(&record.route_scope, &record.public_session_id))
-                            }
-                            _ => None,
-                        }
-                    };
-                    if let Some(public_session_id) = public_session_id {
-                        if !public_bindings.contains_key(&public_session_id) {
-                            let old = read_projection(
-                                self.kv.as_ref(), namespace.clone(), "read", "public_binding", &public_session_id,
-                            ).await?;
-                            public_bindings.insert(public_session_id.clone(), old);
-                        }
-                        let current = public_bindings
-                            .get(&public_session_id)
-                            .and_then(Option::as_ref);
-                        let binding = DurableStreamPublicBinding::fold(current, record);
-                        public_bindings.insert(public_session_id.clone(), binding);
                     }
                     if let StreamSessionRecord::ConsumerDeleting(record) = record {
                         consumer_deleting = Some(Some(record.clone()));
@@ -1507,14 +1437,6 @@ impl StreamSessionIndexService {
                     })
                     .map(|(key, value)| Ok((Self::field(&key), serialize(&value)?)))
                     .collect::<Result<_, SessionError>>()?;
-                for (public_session_id, binding) in public_bindings {
-                    if let Some(binding) = binding {
-                        fields.push((
-                            public_session_id,
-                            serialize(&binding)?,
-                        ));
-                    }
-                }
                 fields.extend(producer_fields.rows);
                 for (key, value) in controls {
                     fields.push((stream_control_index_field(&key)?, serialize(&value)?));

@@ -255,22 +255,78 @@ object WellFormednessSpec extends ZIOSpecDefault {
       case _                                                                             => false
     }
   override def spec = suite("WellFormednessSpec")(
-    test("reserved A2A roles are rejected on roots, fields, cases and union branches") {
-      val roles = List(Role.StandardMultimodal, Role.TaskUpdate)
-      val roots = roles.flatMap { role =>
+    test("shape roles are misplaced on fields, cases and union branches") {
+      val placements = List(Role.StandardMultimodal, Role.TaskUpdate).flatMap { role =>
         val metadata = MetadataEnvelope(role = Some(role))
         List(
-          t.json.copy(metadata = metadata),
           t.record(List(NamedFieldType("payload", t.json, metadata))),
           t.variant(List(VariantCaseType("payload", Some(t.json), metadata))),
           SchemaType(UnionType(List(UnionBranch("payload", t.string, DiscriminatorRule.Prefix(""), metadata))))
         )
       }
       assertTrue(
-        roots.forall(root => WellFormedness.validateGraph(graph(root)).isLeft),
+        placements.forall(root =>
+          WellFormedness.validateGraph(graph(root)).left.toOption.exists(_.exists(_.isInstanceOf[MisplacedRole]))
+        ),
         WellFormedness
           .validateGraph(graph(t.json.copy(metadata = MetadataEnvelope(role = Some(Role.Other("task-update"))))))
           .isRight
+      )
+    },
+    test("shape roles accept their shape, also behind a reference, and report the first difference") {
+      val multimodal                                                                     = StandardShapes.multimodalType
+      val taskUpdate                                                                     = StandardShapes.taskUpdateType
+      def errors(root: SchemaType, defs: ListMap[String, SchemaTypeDef] = ListMap.empty) =
+        WellFormedness.validateGraph(graph(root, defs)).left.toOption.toList.flatten.map(_.message)
+      val referenced  = ListMap("parts" -> SchemaTypeDef(multimodal))
+      val renamedCase =
+        multimodal.copy(body = ListType(StandardShapes.partType.copy(body = StandardShapes.partType.body match {
+          case VariantType(cases) => VariantType(cases.map(c => if (c.name == "data") c.copy(name = "json") else c))
+          case other              => other
+        })))
+      val missingFlag = taskUpdate.copy(body = taskUpdate.body match {
+        case VariantType(List(progress, artifact)) =>
+          VariantType(
+            List(
+              progress,
+              artifact.copy(payload =
+                artifact.payload.map(p =>
+                  p.copy(body = p.body match {
+                    case RecordType(fields) => RecordType(fields.filterNot(_.name == "last"))
+                    case other              => other
+                  })
+                )
+              )
+            )
+          )
+        case other => other
+      })
+      val unmarkedParts = taskUpdate.copy(body =
+        VariantType(
+          List(
+            VariantCaseType("progress", Some(multimodal.copy(metadata = MetadataEnvelope.empty))),
+            VariantCaseType("artifact", taskUpdate.body.asInstanceOf[VariantType].cases(1).payload)
+          )
+        )
+      )
+      assertTrue(
+        errors(multimodal).isEmpty,
+        errors(taskUpdate).isEmpty,
+        errors(
+          t.ref("parts").copy(metadata = MetadataEnvelope(role = Some(Role.StandardMultimodal))),
+          referenced
+        ).isEmpty,
+        errors(t.json.copy(metadata = MetadataEnvelope(role = Some(Role.TaskUpdate)))) ==
+          List("role 'task-update' does not have its shape: the root must be a variant, found json"),
+        errors(renamedCase) == List(
+          "role 'standard-multimodal' does not have its shape: the root must have the cases [text, binary, data], found [text, binary, json]"
+        ),
+        errors(missingFlag) == List(
+          "role 'task-update' does not have its shape: `artifact` must have the fields [id, parts, append, last], found [id, parts, append]"
+        ),
+        errors(unmarkedParts) == List(
+          "role 'task-update' does not have its shape: `progress` must have role standard-multimodal, found none"
+        )
       )
     },
     suite("discriminator_pair_classification_matches_portable_matrix")(

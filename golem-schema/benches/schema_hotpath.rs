@@ -275,8 +275,9 @@ fn bench_capability_traversal(c: &mut Criterion) {
         };
         elements.push(SchemaValue::Secret(SecretValuePayload {
             secret_id: uuid::Uuid::nil(),
+            environment_id: uuid::Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: None,
-            version: 0,
             resolved_at: jiff::Timestamp::UNIX_EPOCH,
             category: None,
         }));

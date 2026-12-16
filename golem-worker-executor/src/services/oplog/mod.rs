@@ -24,7 +24,7 @@ pub use crate::worker::tasks::WorkerTasks;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-pub use blob::BlobOplogArchiveService;
+pub use blob::{BlobOplogArchiveService, incarnation_directory};
 pub use compressed::{CompressedOplogArchive, CompressedOplogArchiveService, CompressedOplogChunk};
 use desert_rust::BinaryCodec;
 use futures::FutureExt;
@@ -45,9 +45,9 @@ use golem_common::model::oplog::{
     UpdateDescription,
 };
 use golem_common::model::{
-    AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult, AgentMetadata,
-    AgentStatusRecord, DurableStreamSessionStatus, InvocationRequestOperation, OwnedAgentId,
-    ScanCursor, ShardEpoch, StoredAgentInvocationPayload, Timestamp,
+    AgentFingerprint, AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult,
+    AgentMetadata, AgentStatusRecord, DurableStreamSessionStatus, InvocationRequestOperation,
+    OwnedAgentId, ScanCursor, ShardEpoch, StoredAgentInvocationPayload, Timestamp,
 };
 use golem_common::read_only_lock;
 use golem_common::retries::get_delay;
@@ -57,8 +57,8 @@ use serde::{Deserialize, Serialize};
 
 pub use ephemeral::EphemeralOplog;
 pub use multilayer::{
-    MultiLayerOplog, MultiLayerOplogService, OplogArchive, OplogArchiveError, OplogArchiveResult,
-    OplogArchiveService,
+    ArchiveIncarnations, MultiLayerOplog, MultiLayerOplogService, OplogArchive, OplogArchiveError,
+    OplogArchiveResult, OplogArchiveService,
 };
 pub use primary::PrimaryOplogService;
 #[cfg(test)]
@@ -87,6 +87,7 @@ mod primary;
 pub mod rate_limited;
 mod raw_session;
 mod reader;
+pub mod retention;
 
 mod epoch;
 mod extensions;
@@ -117,9 +118,7 @@ pub(crate) use scan::{
 #[cfg(test)]
 pub use ephemeral::tests::fixture as gated_ephemeral_fixture;
 
-pub use reader::{OplogReadError, UnreadableOplog};
-
-pub(crate) use reader::OplogReadSource;
+pub use reader::{OplogReadError, OplogReadSource, UnreadableOplog};
 
 #[cfg(test)]
 pub(crate) use reader::{checked_range_end, exact_from_source};
@@ -308,29 +307,37 @@ pub trait OplogService: Debug + Send + Sync {
         agent_mode: AgentMode,
     ) -> Result<OplogIndex, UnreadableOplog>;
 
-    /// The last index for archive maintenance: every storage failure is returned, not only an
-    /// unreadable archive.
+    /// The last index without panicking on a primary storage failure.
     async fn try_get_last_index(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> Result<OplogIndex, String> {
-        Ok(self
-            .get_last_index(owned_agent_id, agent_mode)
-            .await
-            .map_err(|error| error.to_string())?)
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.get_last_index(owned_agent_id, agent_mode).await
     }
+
+    /// The retention of the oplog of the agent: where its retained entries start; see
+    /// [`Oplog::retention`].
+    async fn retention(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> Result<retention::OplogRetention, UnreadableOplog>;
 
     /// Deletes the agent's oplog, in every layer. With `expected_epoch` - the epoch the caller's
     /// own handle asserts - only while that is still the epoch recorded for the oplog and this
     /// executor recorded it: otherwise nothing is deleted and the delete is refused with
     /// [`OplogError::Fenced`], as a write at that epoch would be. `None` is an ephemeral oplog,
     /// deleted unconditionally: nothing fences it or the archive layers behind it.
+    /// `fingerprint` is the incarnation being deleted: an archive layer that keeps incarnations
+    /// apart removes only its objects, so a delayed delete cannot remove the objects of the agent
+    /// created again.
     async fn delete(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError>;
 
@@ -502,6 +509,23 @@ impl OplogFence {
             },
             other => unreachable!("a fenceable storage write failed without a fence: {other}"),
         }
+    }
+}
+
+/// The archive write claim one archive transfer holds: fresh bytes for each acquisition, stored
+/// on the agent's claim key. A write guarded by it lands only while the key still holds these
+/// bytes, so a request of a transfer that outlived the agent's delete, or a takeover, writes
+/// nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveClaim(Arc<[u8]>);
+
+impl ArchiveClaim {
+    pub fn fresh() -> Self {
+        Self(Arc::from(uuid::Uuid::new_v4().as_bytes().as_slice()))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -794,8 +818,42 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// Returns the number of dropped entries.
     async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> u64;
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         Ok(self.drop_prefix(last_dropped_id).await)
+    }
+
+    /// Takes the archive write claim of this oplog for one archive transfer, replacing a claim
+    /// that a stopped transfer left. `None` when this oplog keeps no claim: it writes without an
+    /// epoch, or it is not a primary oplog.
+    async fn acquire_archive_claim(&self) -> Result<Option<ArchiveClaim>, OplogError> {
+        Ok(None)
+    }
+
+    /// Removes `claim` if this oplog's claim key still holds it. Best effort: the next transfer
+    /// takes over a claim left behind.
+    async fn release_archive_claim(&self, _claim: &ArchiveClaim) {}
+
+    /// Removes the rows of this oplog, whose entries all lie in its archive, as the last step of
+    /// a release of a fully archived agent: the oplog key with its epoch record and its archive
+    /// write claim, only while the record is still this oplog's epoch. The caller has checked
+    /// that the oplog holds no entries and drops the handle afterwards. The default refuses: only
+    /// a primary oplog that writes as the owner of an epoch keeps such rows.
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        Err(OplogError::Maintenance(
+            "this oplog keeps no rows to release".to_string(),
+        ))
+    }
+
+    /// `try_drop_prefix`, only while `claim`, which this oplog's `acquire_archive_claim` gave,
+    /// still holds. An oplog that gives no claim refuses: an unguarded trim would drop the guard.
+    async fn try_drop_prefix_claimed(
+        &self,
+        _last_dropped_id: OplogIndex,
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        Err(OplogError::Maintenance(
+            "this oplog keeps no archive write claim".to_string(),
+        ))
     }
 
     /// Commits buffered entries at the requested level and reports the committed entries.
@@ -1018,6 +1076,13 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// and checkpoint.
     fn fence(&self) -> Option<OplogFence> {
         self.inner().and_then(|inner| inner.fence())
+    }
+
+    /// The retention of this oplog: where its retained entries start. A read below the start
+    /// fails as expired, except an empty read and a read of the `Create` entry alone at index 1.
+    fn retention(&self) -> retention::OplogRetention {
+        self.inner()
+            .map_or(retention::OplogRetention::FULL, |inner| inner.retention())
     }
 
     /// Returns the inner oplog wrapped by this implementation, if any.

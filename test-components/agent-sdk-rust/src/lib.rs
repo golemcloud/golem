@@ -1,3 +1,4 @@
+mod a2a_handler;
 mod background_work;
 mod capabilities;
 mod config;
@@ -12,3 +13,4 @@ pub mod quota_rpc;
 mod readonly;
 mod rich_types;
 mod snapshot_load;
+mod snapshot_save;

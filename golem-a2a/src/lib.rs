@@ -21,6 +21,7 @@ pub use a2a_pb::protojson_conv::ProtoJsonPayloadError;
 
 pub mod http;
 pub mod jsonrpc;
+pub mod parts;
 pub mod stream;
 pub mod wire;
 

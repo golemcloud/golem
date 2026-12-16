@@ -511,8 +511,9 @@ mod schema_native_tests {
             vec![("secret", SchemaType::secret(Default::default()))],
             vec![SchemaValue::Secret(SecretValuePayload {
                 secret_id: Uuid::nil(),
+                environment_id: Uuid::nil().into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                 config_key: None,
-                version: 1,
                 resolved_at: JiffTimestamp::now(),
                 category: None,
             })],
@@ -533,7 +534,11 @@ mod schema_native_tests {
         let secret_id = Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap();
 
         let request = HostRequestSecretReveal {
-            secret_id,
+            identity: crate::base_model::oplog::secret::SecretStandInIdentity {
+                environment_id: crate::model::environment::EnvironmentId(Uuid::nil()),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+                secret_id,
+            },
             expected_type: SchemaGraph::anonymous(SchemaType::string()),
         }
         .into_typed_schema_value()
@@ -543,12 +548,11 @@ mod schema_native_tests {
 
         let response = HostResponseSecretRevealed {
             secret_id,
-            pinned_revision: 7,
             resolved_at: SerializableDateTime {
                 seconds: 1_700_000_000,
                 nanoseconds: 0,
             },
-            result: Ok(()),
+            result: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
             audit: SecretRevealAudit {
                 calling_agent: AgentId::from_parts(7, 1),
                 config_key: Some(vec!["db".to_string(), "password".to_string()]),

@@ -39,9 +39,10 @@ let release_release_build_path = "{{ appRootDir }}/_build/wasm/release/build/{{ 
 let dev_sdk_version = "0.5.1"
 
 ///|
+#derive(Debug)
 priv suberror ReleaseTransformError {
   ReleaseTransformError(String)
-} derive(Debug)
+}
 
 ///|
 fn release_fail(message : String) -> Unit raise ReleaseTransformError {

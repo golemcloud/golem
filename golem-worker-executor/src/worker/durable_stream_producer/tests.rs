@@ -22,6 +22,88 @@ fn unused_commit() -> DurableStreamCommit {
 
 #[test]
 #[test_r::timeout("10s")]
+async fn projection_drain_observes_poison_after_initial_load() {
+    let slot = Arc::new(DurableStreamProducerSlot::default());
+    let projection = slot.retain_projection().unwrap();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let mut started = Box::pin(slot.changed().notified());
+    started.as_mut().enable();
+    let loading = tokio::spawn({
+        let slot = slot.clone();
+        async move {
+            slot.get_or_load(unused_commit(), || async move {
+                released.await.unwrap();
+                load().await
+            })
+            .await
+        }
+    });
+    started.await;
+    slot.close_projection_admission();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    let mut drainage = Box::pin(slot.wait_for_projections(&cancelled));
+    assert!(futures::poll!(&mut drainage).is_pending());
+    release.send(()).unwrap();
+    let producer = loading.await.unwrap().unwrap();
+    producer.poison();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), drainage)
+            .await
+            .is_ok(),
+        "producer poison must end projection drainage even when loading finished after drainage began"
+    );
+    drop(projection);
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn admitted_projection_outlives_normal_stop_but_not_revocation() {
+    for ending in ["release", "escalation", "poison", "shutdown"] {
+        let slot = Arc::new(DurableStreamProducerSlot::default());
+        let producer = slot.get_or_load(unused_commit(), load).await.unwrap();
+        let projection = slot.retain_projection().unwrap();
+        let transferred = projection.clone();
+        slot.close_projection_admission();
+        assert!(matches!(
+            slot.retain_projection(),
+            Err(StreamStoreError::RecoveryRequired)
+        ));
+        assert!(!slot.try_retire_quiescent());
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let mut drainage = Box::pin(slot.wait_for_projections(&cancelled));
+        assert!(futures::poll!(&mut drainage).is_pending());
+        drop(projection);
+        assert!(futures::poll!(&mut drainage).is_pending());
+        producer.ensure_healthy().unwrap();
+        let shutdown = if ending == "shutdown" {
+            Some(slot.shutdown())
+        } else {
+            None
+        };
+        match ending {
+            "release" => drop(transferred),
+            "escalation" => cancelled.cancel(),
+            "poison" => producer.poison(),
+            "shutdown" => {}
+            _ => unreachable!(),
+        }
+        drainage.await;
+        if let Some(shutdown) = shutdown {
+            shutdown.await.unwrap();
+        }
+        if matches!(ending, "release" | "escalation") {
+            producer.ensure_healthy().unwrap();
+        } else {
+            assert!(matches!(
+                producer.ensure_healthy(),
+                Err(StreamStoreError::RecoveryRequired)
+            ));
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
 async fn first_load_and_retirement_wake_parked_recovery() {
     let slot = Arc::new(DurableStreamProducerSlot::default());
     let mut changed = Box::pin(slot.changed().notified());
@@ -102,6 +184,7 @@ async fn nested_lookup_does_not_wait_for_its_own_activity_to_drain() {
 async fn ephemeral_archive_waits_for_every_response_reader() {
     let slot = Arc::new(DurableStreamProducerSlot::default());
     let producer = slot.get_or_load(unused_commit(), load).await.unwrap();
+    let projection = slot.retain_projection().unwrap();
     let response = slot.retain_response().unwrap();
     let reader = response.clone();
     let mut archive = Box::pin(slot.wait_for_responses_and_fence());
@@ -118,6 +201,9 @@ async fn ephemeral_archive_waits_for_every_response_reader() {
     drop(reader);
     assert!(futures::poll!(archive.as_mut()).is_pending());
     drop(second_response);
+    assert!(futures::poll!(archive.as_mut()).is_pending());
+    producer.ensure_healthy().unwrap();
+    drop(projection);
     let archival = archive.await.unwrap();
     assert!(producer.ensure_healthy().is_err());
     assert!(slot.retain_response().is_err());
@@ -161,7 +247,10 @@ async fn explicit_retirement_does_not_wait_for_ephemeral_responses() {
         Ok(_) => panic!("explicit retirement admitted a response"),
     };
     assert_eq!(
-        crate::services::rpc::DurableStreamRemoteError::from_producer(error, |error| error),
+        crate::services::rpc::DurableStreamRemoteError::from_producer(
+            error,
+            WorkerExecutorError::runtime
+        ),
         crate::services::rpc::DurableStreamRemoteError::Unavailable,
     );
     assert!(producer.ensure_healthy().is_err());
@@ -586,4 +675,53 @@ async fn corrupt_recovery_stays_fenced_without_automatic_retries() {
         old.ensure_healthy(),
         Err(StreamStoreError::RecoveryRequired)
     );
+}
+
+/// A producer request that reads below the retained start, such as a routed attach or a routed
+/// source-unavailable overlay of a reader that a record below the start introduced, gives the
+/// caller the expired error with the start, not a runtime error. A store that awaits recovery
+/// stays unavailable. A transient or corrupt read gives a runtime error with the read error text.
+#[test]
+fn a_producer_request_keeps_only_the_expired_read_error_typed() {
+    use crate::durable_host::durable_stream::StreamStoreError;
+    use crate::services::oplog::retention::test_oplog::expired;
+    use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+    use crate::services::rpc::DurableStreamRemoteError;
+
+    let agent_id = identity().agent_id;
+    let producer_error =
+        |error| DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime);
+    assert_eq!(
+        producer_error(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &agent_id,
+            expired(4)
+        ))),
+        DurableStreamRemoteError::Other(WorkerExecutorError::oplog_expired(
+            agent_id,
+            OplogIndex::from_u64(4)
+        ))
+    );
+    assert_eq!(
+        producer_error(StreamStoreError::RecoveryRequired),
+        DurableStreamRemoteError::Unavailable
+    );
+    assert_eq!(
+        producer_error(StreamStoreError::InvalidHandle),
+        DurableStreamRemoteError::Other(WorkerExecutorError::runtime(
+            StreamStoreError::InvalidHandle.to_string()
+        ))
+    );
+    [
+        OplogReadError::source_unavailable(OplogReadSource::Primary, "storage unavailable"),
+        OplogReadError::corruption(OplogReadSource::Primary, "corrupt entry"),
+    ]
+    .into_iter()
+    .for_each(|error| {
+        let error = StreamStoreError::Unreadable(UnreadableOplog::new(&agent_id, error));
+        let expected = WorkerExecutorError::runtime(error.to_string());
+        assert_eq!(
+            producer_error(error),
+            DurableStreamRemoteError::Other(expected)
+        );
+    });
 }

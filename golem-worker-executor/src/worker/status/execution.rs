@@ -27,8 +27,7 @@ pub(super) fn calculate_latest_worker_status(
     terminal_failure_index: &mut Option<OplogIndex>,
 ) -> LatestWorkerStatus {
     for (idx, entry) in entries {
-        // Errors are counted in skipped regions too (but not in deleted ones), so retained
-        // retry state survives a Jump.
+        // Retained errors still count when replay skips their region.
         // This must happen before the skipped-region continue below.
         if !deleted_regions.is_in_deleted_region(*idx)
             && let OplogEntry::Error {
@@ -158,9 +157,6 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::Suspend { .. } => {
                 current_status = AgentStatus::Suspended;
             }
-            OplogEntry::Jump { .. } => {
-                current_status = AgentStatus::Running;
-            }
             OplogEntry::Interrupted { .. } => {
                 current_status = AgentStatus::Interrupted;
             }
@@ -197,6 +193,8 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::ActivatePlugin { .. } => {}
             OplogEntry::DeactivatePlugin { .. } => {}
             OplogEntry::Revert { .. } => {}
+            OplogEntry::SimulatedCrash { .. } => {}
+            OplogEntry::ResumeRequested { .. } => {}
             OplogEntry::CancelPendingInvocation { .. } => {}
             OplogEntry::BeginRemoteTransaction { .. } => {
                 current_status = AgentStatus::Running;
@@ -215,7 +213,11 @@ pub(super) fn calculate_latest_worker_status(
             }
             OplogEntry::Snapshot { .. } => {}
             OplogEntry::SnapshotConfirmed { .. } => {}
+            OplogEntry::PeriodicSnapshotRejections { .. } => {}
             OplogEntry::SpanClosed { .. } => {}
+            OplogEntry::SecretStandInCreated { .. } => {}
+            OplogEntry::RpcWaiterRegistered { .. } => {}
+            OplogEntry::RpcWaitersWoken { .. } => {}
             OplogEntry::OplogProcessorCheckpoint { .. } => {}
             OplogEntry::CardEventQueued { .. } => {}
             OplogEntry::CardInstalled { .. } => {}
@@ -248,6 +250,27 @@ pub(super) fn calculate_latest_worker_status(
                     last_error_kind = None;
                 }
             }
+        }
+
+        // A host call that waits out a recorded retry backoff keeps the agent `Retrying` until its
+        // own terminal: the calls that run beside it during the wait do not end it.
+        if status_before_entry == AgentStatus::Retrying
+            && current_status == AgentStatus::Running
+            && !current_retry_at.is_empty()
+            && matches!(
+                entry,
+                OplogEntry::Start { .. }
+                    | OplogEntry::End { .. }
+                    | OplogEntry::Cancelled { .. }
+                    | OplogEntry::Log { .. }
+                    | OplogEntry::BeginRemoteTransaction { .. }
+                    | OplogEntry::PreCommitRemoteTransaction { .. }
+                    | OplogEntry::PreRollbackRemoteTransaction { .. }
+                    | OplogEntry::CommittedRemoteTransaction { .. }
+                    | OplogEntry::RolledBackRemoteTransaction { .. }
+            )
+        {
+            current_status = AgentStatus::Retrying;
         }
 
         if unresolved_recovery

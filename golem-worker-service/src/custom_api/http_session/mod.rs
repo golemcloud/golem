@@ -78,7 +78,7 @@ pub enum HttpSessionEvent {
     Accepted(InvocationAccepted),
     Result(Box<golem_api_grpc::proto::golem::worker::InvocationSessionResult>),
     OutputItem(golem_api_grpc::proto::golem::worker::OutputStreamItem),
-    StreamEnd(StreamEnd),
+    StreamEnd(Box<StreamEnd>),
     Finished(golem_api_grpc::proto::golem::worker::InvocationSessionCompletion),
     Error(HttpSessionError),
 }

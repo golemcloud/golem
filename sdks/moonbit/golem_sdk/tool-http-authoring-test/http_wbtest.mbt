@@ -8,32 +8,32 @@ test "generated tool descriptors preserve HTTP declarations and graft override" 
     nodes[1].http
     is Some(
       @toolCommon.CommandHttp::Endpoint(
-        { http_method: @coreHttp.HttpMethod::Post, mode: None, .. }
-      )
+        { http_method: @coreHttp.HttpMethod::Post, mode: None, .. },
+      ),
     ),
   )
   assert_true(
     nodes[2].http
     is Some(
       @toolCommon.CommandHttp::Endpoint(
-        { http_method: @coreHttp.HttpMethod::Get, .. }
-      )
+        { http_method: @coreHttp.HttpMethod::Get, .. },
+      ),
     ),
   )
   assert_true(
     nodes[3].http
     is Some(
       @toolCommon.CommandHttp::Prefix(
-        { path_suffix: [@coreHttp.PathSegment::Literal("admin")], .. }
-      )
+        { path_suffix: [@coreHttp.PathSegment::Literal("admin")], .. },
+      ),
     ),
   )
   assert_true(
     nodes[4].http
     is Some(
       @toolCommon.CommandHttp::Endpoint(
-        { http_method: @coreHttp.HttpMethod::Delete, .. }
-      )
+        { http_method: @coreHttp.HttpMethod::Delete, .. },
+      ),
     ),
   )
   let child = __golem_tool_def_Administration().to_tool()
@@ -46,8 +46,8 @@ test "generated tool descriptors preserve HTTP declarations and graft override" 
     child.commands.nodes[0].http
     is Some(
       @toolCommon.CommandHttp::Prefix(
-        { path_suffix: [@coreHttp.PathSegment::Literal("own")], .. }
-      )
+        { path_suffix: [@coreHttp.PathSegment::Literal("own")], .. },
+      ),
     ),
   )
   assert_eq(retained.commands.nodes[1].http, child.commands.nodes[0].http)
@@ -97,7 +97,7 @@ test "generated tool descriptors preserve HTTP declarations and graft override" 
       {
         max_concurrent_readers_per_stream: Some(7),
         max_append_requests_per_second_per_stream: Some(11),
-      }
+      },
     ),
   )
 }

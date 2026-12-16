@@ -136,19 +136,36 @@ func (EnOrDe) Languages() []string { return []string{"en", "de"} }
 type SummarizeIn struct {
 	Doc   golem.UnstructuredText[EnOrDe]             // golem.AnyLanguage for any
 	Photo golem.UnstructuredBinary[golem.AnyMimeType] // or a marker with MimeTypes()
-	Media golem.Multimodal                            // text and binary items
+	Media golem.Multimodal                            // text, binary and data parts
 }
 
 doc := golem.UnstructuredText[EnOrDe]{Text: "hallo", Language: "de"}       // inline
 ref := golem.UnstructuredBinary[golem.AnyMimeType]{URL: "https://example.com/a.png"} // by URL
 media := golem.Multimodal{
-	golem.TextModality{Value: golem.UnstructuredText[golem.AnyLanguage]{Text: "hello", Language: "en"}},
-	golem.BinaryModality{Value: ref},
+	golem.TextPart{Text: "hello"},
+	golem.BinaryPart{URL: "https://example.com/a.png", PartAnnotations: golem.PartAnnotations{MediaType: "image/png"}},
+	golem.DataPart{Data: json.RawMessage(`{"pages":3}`)},
 }
 ```
 
 - A non-empty `URL` refers to the content; otherwise `Text` or `Data` carries it inline.
-- `golem.MultimodalOf[T]` is a list of your own modalities, where `T` is a variant registered with `golem.DefineVariant`.
+- `golem.Multimodal` is the standard multimodal value that MCP and A2A share. Each part has an optional `MediaType`, `Filename` and `Metadata`.
+- `golem.MultimodalOf[T]` is a list of your own modalities, where `T` is a variant registered with `golem.DefineVariant`. `golem.MultimodalOf[golem.Modality]` is a list of `golem.TextModality` and `golem.BinaryModality` items.
+
+### A2A Handler
+
+`Spec.A2A` names the method that handles A2A messages. The method takes one `golem.Multimodal` parameter and returns a `golem.Multimodal`, a stream of them, or a stream of `golem.TaskUpdate` (`golem.ProgressUpdate` or `golem.ArtifactUpdate`), optionally inside a `golem.Result`. A case named `rejected` in the result's error variant is the A2A rejection.
+
+```go
+var Desk = golem.DefineAgent[DeskID](golem.Spec{
+	Name: "Desk",
+	A2A: &golem.A2AHandler{
+		Handler: "on-message",
+		Accepts: []string{"text/plain"},
+		Skills:  []golem.A2ASkill{{ID: "order-help", Name: "Order help", Tags: []string{"orders"}}},
+	},
+})
+```
 
 ### Restricting Values
 

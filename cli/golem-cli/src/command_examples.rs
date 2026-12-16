@@ -272,7 +272,10 @@ pub const AGENT_DELETE: &str = "Examples:
   golem-cli agent delete 'CounterAgent(\"my-counter\")'
 
   # Address an agent in a non-default environment
-  golem-cli agent delete 'staging/CounterAgent(\"my-counter\")'";
+  golem-cli agent delete 'staging/CounterAgent(\"my-counter\")'
+
+  # Skip the interactive confirmation, for example in a script
+  golem-cli agent delete --yes 'CounterAgent(\"my-counter\")'";
 
 pub const AGENT_LIST: &str = "Examples:
   # List all (durable) agents in the current environment
@@ -317,6 +320,17 @@ pub const AGENT_STREAM: &str = "Examples:
   # In structured formats, each stream event is emitted as a separate document
   golem-cli --format json agent stream 'CounterAgent(\"my-counter\")'";
 
+pub const AGENT_LOG: &str = "Examples:
+  # Print the recorded stdout / stderr / log output of an agent, also of a failed one
+  golem-cli agent log 'CounterAgent(\"my-counter\")'
+
+  # In structured formats, each recorded entry is emitted as a separate document
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")'
+
+  # Read one page as one `agent.log-page` document; pass its `cursor` back for the next one
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")' --page
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")' --page --cursor '<cursor-of-previous-page>'";
+
 pub const AGENT_UPDATE: &str = "Examples:
   # Update one agent in automatic mode (default), to the current deployed revision
   golem-cli agent update 'Counter(\"my-counter\")'
@@ -330,13 +344,6 @@ pub const AGENT_UPDATE: &str = "Examples:
   # Do not wake suspended agents; update applies on next wake-up
   golem-cli agent update 'Counter(\"my-counter\")' --disable-wakeup";
 
-pub const AGENT_INTERRUPT: &str = "Examples:
-  # Interrupt a running agent
-  golem-cli agent interrupt 'CounterAgent(\"my-counter\")'
-
-  # Address an agent in a non-default environment
-  golem-cli agent interrupt 'staging/CounterAgent(\"my-counter\")'";
-
 pub const AGENT_RESUME: &str = "Examples:
   # Resume an interrupted agent
   golem-cli agent resume 'CounterAgent(\"my-counter\")'
@@ -345,12 +352,15 @@ pub const AGENT_RESUME: &str = "Examples:
   golem-cli agent resume 'staging/CounterAgent(\"my-counter\")'";
 
 pub const AGENT_SIMULATE_CRASH: &str = "Examples:
-  # Simulate a crash on an agent (it recovers automatically)
+  # Simulate a crash on an agent (a durable agent recovers automatically)
   golem-cli agent simulate-crash 'CounterAgent(\"my-counter\")'
+
+  # Skip the interactive confirmation, for example in a script
+  golem-cli agent simulate-crash --yes 'CounterAgent(\"my-counter\")'
 
   # Useful test loop: invoke, crash, invoke again, verify state survived
   golem-cli agent invoke   'Counter(\"c1\")' increment
-  golem-cli agent simulate-crash 'Counter(\"c1\")'
+  golem-cli agent simulate-crash --yes 'Counter(\"c1\")'
   golem-cli agent invoke   'Counter(\"c1\")' get_value";
 
 pub const AGENT_OPLOG: &str = "Examples:
@@ -425,12 +435,22 @@ pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel by invocation ID
   golem-cli invocation cancel '<component UUID>/CounterAgent(\"my-counter\").<UUID>'";
 
+pub const INVOCATION_TRACE: &str = "Examples:
+  # Show the call tree below an invocation
+  golem-cli invocation trace '<agent ID>.<UUID>'
+
+  # Read at most 20 invocations of the tree
+  golem-cli invocation trace '<agent ID>.<UUID>' --max-nodes 20";
+
 pub const AGENT_FILES: &str = "Examples:
   # List the agent's root filesystem
   golem-cli agent files 'CounterAgent(\"c1\")'
 
   # List a specific directory
   golem-cli agent files 'CounterAgent(\"c1\")' /data
+
+  # Load an unloaded agent and list its live directory instead of its newest snapshot
+  golem-cli agent files 'CounterAgent(\"c1\")' /data --latest
 
   # Machine-readable output
   golem-cli agent files 'CounterAgent(\"c1\")' --format json";
@@ -445,28 +465,28 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
   # Stream the raw file bytes to stdout
   golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output -
 
+  # Load an unloaded agent and read its live file instead of its newest snapshot
+  golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --latest
+
+  # Read the file a*b.log by the escaped name that a listing gives
+  golem-cli agent file-contents 'CounterAgent(\"c1\")' '/data/a\\*b.log'
+
   # Machine-readable metadata about the saved file
   golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
 
-pub const AGENT_ACTIVATE_PLUGIN: &str = "Examples:
-  # First list installed plugins for the agent's component (and their priorities):
+pub const AGENT_ACTIVATE_PROCESSOR: &str = "Examples:
+  # First list the processor installations of the agent's component:
   golem-cli component get my-component
 
-  # Activate by plugin name
-  golem-cli agent activate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
+  # Activate by installation name
+  golem-cli agent activate-processor --processor-name audit 'CounterAgent(\"c1\")'";
 
-  # If multiple installations of the same plugin exist, disambiguate by priority
-  golem-cli agent activate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
-
-pub const AGENT_DEACTIVATE_PLUGIN: &str = "Examples:
-  # First list installed plugins for the agent's component (and their priorities):
+pub const AGENT_DEACTIVATE_PROCESSOR: &str = "Examples:
+  # First list the processor installations of the agent's component:
   golem-cli component get my-component
 
-  # Deactivate by plugin name
-  golem-cli agent deactivate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
-
-  # If multiple installations of the same plugin exist, disambiguate by priority
-  golem-cli agent deactivate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
+  # Deactivate by installation name
+  golem-cli agent deactivate-processor --processor-name audit 'CounterAgent(\"c1\")'";
 
 // Agent type commands ------------------------------------------------------------------------------
 
@@ -521,13 +541,15 @@ pub const COMPONENT_REDEPLOY_AGENTS: &str = "Examples:
   golem-cli component redeploy-agents my-component";
 
 pub const COMPONENT_MANIFEST_TRACE: &str = "Examples:
-  # Show component manifest properties together with which manifest file/line
-  # each value originates from (useful for debugging multi-file manifests)
+  # Trace manifest properties and ordered config inputs without built components
   golem-cli component manifest-trace
   golem-cli component manifest-trace my-component
 
-  # Build the component first, so that the trace includes its agent types
-  golem-cli component manifest-trace my-component --build";
+  # Incrementally build and show agent types, validated config and code defaults
+  golem-cli component manifest-trace my-component --build
+
+  # Config payloads are masked by default. Only reveal them in a trusted terminal.
+  golem-cli component manifest-trace --build --show-secrets";
 
 // Environment commands -----------------------------------------------------------------------------
 
@@ -892,8 +914,14 @@ pub const SECRET_CREATE: &str = "Examples:
   # Create the secret without a value
   golem-cli secret create apiKey --type String --no-value
 
+  # Create a secret with allowed destinations
+  golem-cli secret create apiKey --type String --value 'sk-abc123' --destination https://api.example.com --destination 'https://*.example.org'
+
   # Create the secret, or update its value if it already exists
   golem-cli secret create apiKey --type String --value 'sk-abc123' --update-existing
+
+  # Also replace the existing destinations
+  golem-cli secret create apiKey --type String --value 'sk-abc123' --update-existing --destination https://api.example.com
 
   # Also replace an existing secret that has a different type (asks for confirmation)
   golem-cli secret create retries --type u32 --value 3 --update-existing --replace-on-type-change
@@ -903,10 +931,10 @@ pub const SECRET_CREATE: &str = "Examples:
   #   --type string   for TypeScript";
 
 pub const SECRET_GET: &str = "Examples:
-  # Get a secret by path
+  # Get secret metadata by path (values are never returned)
   golem-cli secret get apiKey
 
-  # Get a secret by ID
+  # Get secret metadata by ID
   golem-cli secret get --id sec-12345";
 
 pub const SECRET_UPDATE: &str = "Examples:
@@ -920,8 +948,17 @@ pub const SECRET_UPDATE: &str = "Examples:
   # Read the new value from STDIN
   printenv API_KEY | golem-cli secret update apiKey --value-stdin
 
+  # Replace destinations without reading or changing the value
+  golem-cli secret update apiKey --destination https://api.example.com --destination 'https://*.example.org'
+
+  # Update the value and destinations together
+  golem-cli secret update apiKey --value 'new-value' --destination https://api.example.com
+
   # Remove the value of a secret
-  golem-cli secret update apiKey --unset";
+  golem-cli secret update apiKey --unset
+
+  # Remove the value and replace destinations together
+  golem-cli secret update apiKey --unset --destination https://api.example.com";
 
 pub const SECRET_DELETE: &str = "Examples:
   # Delete a secret by path or by ID (asks for confirmation)

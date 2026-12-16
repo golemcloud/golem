@@ -12,21 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::InlineRetry;
+use super::count_oplog_errors_containing;
+use super::http_servers::{
+    decode_chunked_body, start_body_dropping_http_server,
+    start_body_retry_then_response_retry_http_server, start_early_response_after_headers_server,
+    start_failing_http_server, start_failing_http_server_any_method,
+    start_partial_response_http_server, start_request_body_len_echo_server,
+    start_request_trailer_echo_server, start_streamed_upload_recording_server,
+    start_write_zeroes_validation_server,
+};
 use crate::Tracing;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until};
 
 // P3-specific retry and streaming regression coverage retained from the
 // pre-split integration test module.
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{
-    IdempotencyKey, NamedRetryPolicy, Predicate, PredicateValue, RetryConfig, RetryPolicy,
+    IdempotencyKey, NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy,
 };
-use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
-    FailingBlobStoreService, FailingKeyValueService, FailingRpc, LastUniqueId,
-    PrecompiledComponent, TestContext, TestExecutorOverrides, WorkerExecutorTestDependencies,
-    start_with_overrides,
+    FailingRpc, LastUniqueId, PrecompiledComponent, RpcDecorator, TestContext,
+    TestExecutorOverrides, WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,599 +61,6 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
-
-/// Helper: count oplog Error entries whose error message contains the given substring.
-async fn count_oplog_errors_containing(
-    executor: &impl TestDsl,
-    worker_id: &golem_common::model::OwnedAgentId,
-    substring: &str,
-) -> anyhow::Result<usize> {
-    let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-    Ok(oplog
-        .iter()
-        .filter(|e| {
-            if let PublicOplogEntry::Error(params) = &e.entry {
-                params.error.contains(substring)
-            } else {
-                false
-            }
-        })
-        .count())
-}
-
-#[test]
-#[tracing::instrument]
-async fn keyvalue_get_retries_inline_on_transient_failure(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(1),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        wrap_key_value_service: Some(Arc::new(|inner| {
-            Arc::new(FailingKeyValueService::new(inner, 2))
-        })),
-        ..Default::default()
-    };
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "in-function-retry-get-1");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    // Seed the key-value store (set does not fail)
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "set",
-            data_value!(
-                format!("{}-in-function-retry-get-1-bucket", component.id),
-                "retry-key",
-                vec![1u8, 2u8, 3u8]
-            ),
-        )
-        .await?;
-
-    // Get should succeed after 2 in-function retries
-    let result = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get",
-            data_value!(
-                format!("{}-in-function-retry-get-1-bucket", component.id),
-                "retry-key"
-            ),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(1), SchemaValue::U8(2), SchemaValue::U8(3),]
-            }))
-        }
-    );
-
-    // Verify oplog contains 2 in-function retry error entries
-    let retry_count =
-        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?;
-    assert_eq!(
-        retry_count, 2,
-        "Expected 2 in-function retry error entries in oplog"
-    );
-
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
-async fn keyvalue_set_retries_inline_when_idempotent(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(1),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        wrap_key_value_service: Some(Arc::new(|inner| {
-            Arc::new(FailingKeyValueService::with_set_failures(inner, 2))
-        })),
-        ..Default::default()
-    };
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "in-function-retry-set-1");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    // set should succeed after 2 in-function retries.
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "set",
-            data_value!(
-                format!("{}-in-function-retry-set-1-bucket", component.id),
-                "retry-key",
-                vec![10u8, 20u8, 30u8]
-            ),
-        )
-        .await?;
-
-    // Verify the data was actually written by reading it back
-    let result = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get",
-            data_value!(
-                format!("{}-in-function-retry-set-1-bucket", component.id),
-                "retry-key"
-            ),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![
-                    SchemaValue::U8(10),
-                    SchemaValue::U8(20),
-                    SchemaValue::U8(30),
-                ]
-            }))
-        }
-    );
-
-    // Verify oplog contains 2 in-function retry error entries from the set call
-    let retry_count =
-        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?;
-    assert_eq!(
-        retry_count, 2,
-        "Expected 2 in-function retry error entries in oplog"
-    );
-
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
-async fn blobstore_get_data_retries_inline_on_transient_failure(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(1),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        wrap_blob_store_service: Some(Arc::new(|inner| {
-            Arc::new(FailingBlobStoreService::new(inner, 2))
-        })),
-        ..Default::default()
-    };
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("BlobStore", "in-function-retry-get-data-1");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    let container_name = format!("{}-in-function-retry-get-data-1-container", component.id);
-
-    // Create a container
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "create_container",
-            data_value!(container_name.clone()),
-        )
-        .await?;
-
-    // Write data to the container (write_data does not fail)
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "write_data",
-            data_value!(
-                container_name.clone(),
-                "test-object",
-                vec![10u8, 20u8, 30u8]
-            ),
-        )
-        .await?;
-
-    // Read data back — get_data will fail 2 times then succeed
-    let result = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get_data",
-            data_value!(container_name.clone(), "test-object"),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    assert_eq!(
-        result,
-        SchemaValue::List {
-            elements: vec![
-                SchemaValue::U8(10),
-                SchemaValue::U8(20),
-                SchemaValue::U8(30)
-            ]
-        }
-    );
-
-    // Verify oplog contains 2 in-function retry error entries
-    let retry_count =
-        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?;
-    assert_eq!(
-        retry_count, 2,
-        "Expected 2 in-function retry error entries in oplog"
-    );
-
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
-async fn in_function_retry_falls_back_to_trap_when_delay_exceeds_threshold(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(100),
-                max_delay: Duration::from_millis(100),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(1);
-        })),
-        wrap_key_value_service: Some(Arc::new(|inner| {
-            Arc::new(FailingKeyValueService::new(inner, 1))
-        })),
-        ..Default::default()
-    };
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "in-function-retry-trap-fallback-1");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    // Seed data
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "set",
-            data_value!(
-                format!("{}-in-function-retry-trap-fallback-1-bucket", component.id),
-                "retry-key",
-                vec![7u8, 8u8, 9u8]
-            ),
-        )
-        .await?;
-
-    // Get should eventually succeed via trap+replay (not inline retry)
-    let result = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get",
-            data_value!(
-                format!("{}-in-function-retry-trap-fallback-1-bucket", component.id),
-                "retry-key"
-            ),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(7), SchemaValue::U8(8), SchemaValue::U8(9),]
-            }))
-        }
-    );
-
-    // Verify NO in-function retry error entries in oplog
-    // (because the retry fell back to trap+replay, not inline retry)
-    let retry_count =
-        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?;
-    assert_eq!(
-        retry_count, 0,
-        "Expected 0 in-function retry error entries in oplog (should have fallen back to trap)"
-    );
-
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
-async fn in_function_retry_transitions_from_inline_to_trap_based(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    // Delay formula: get_delay(attempts) = min_delay * multiplier^(attempts.saturating_sub(1)),
-    // capped at max_delay.
-    //   get_delay(0) = 5ms, get_delay(1) = 5ms, get_delay(2) = 50ms
-    //
-    // Actual flow with decide_retry (total_attempts = retry_count + oplog_retry_count):
-    // - failure #1: total_attempts=0, delay=5ms → inline retry (retry_count becomes 1,
-    //   oplog gets 1 in-function retry error entry with retry_from=15)
-    // - failure #2: total_attempts=2 (retry_count=1 + oplog_retry_count=1), delay=50ms
-    //   → exceeds 20ms threshold → FallBackToTrap
-    // - after trap+replay: retry_count resets to 0 but current_retry_point stays at 15,
-    //   so oplog_retry_count_for(15) = 2. total_attempts=0+2=2, delay=50ms → still exceeds
-    //   threshold → FallBackToTrap again (budget is shared!)
-    // - after second trap+replay: same logic → FallBackToTrap once more (failure #3 consumed
-    //   by this trap cycle), then success
-    //
-    // Result: 1 "in-function retry" oplog error entry (only the first retry was inline).
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 10,
-                min_delay: Duration::from_millis(5),
-                max_delay: Duration::from_millis(500),
-                multiplier: 10.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(20);
-        })),
-        wrap_key_value_service: Some(Arc::new(|inner| {
-            Arc::new(FailingKeyValueService::new(inner, 3))
-        })),
-        ..Default::default()
-    };
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("KeyValue", "in-function-retry-mixed-1");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    // Seed data
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "set",
-            data_value!(
-                format!("{}-in-function-retry-mixed-1-bucket", component.id),
-                "retry-key",
-                vec![4u8, 5u8, 6u8]
-            ),
-        )
-        .await?;
-
-    // get fails 3 times: 2 inline retries then trap+replay recovery
-    let result = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "get",
-            data_value!(
-                format!("{}-in-function-retry-mixed-1-bucket", component.id),
-                "retry-key"
-            ),
-        )
-        .await?
-        .into_return_value()
-        .expect("Expected a return value");
-
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(4), SchemaValue::U8(5), SchemaValue::U8(6),]
-            }))
-        }
-    );
-
-    // Verify oplog has exactly 1 in-function retry error entry (the first inline retry).
-    // The subsequent retries all exceeded the delay threshold so they went through trap+replay,
-    // proving that the retry budget is shared: after replay, the oplog_retry_count from
-    // previous attempts is still consulted via the stable current_retry_point.
-    let retry_count =
-        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?;
-    assert_eq!(
-        retry_count, 1,
-        "Expected 1 in-function retry error entry (only the first retry was inline; \
-         subsequent retries shared the budget and exceeded the delay threshold)"
-    );
-
-    Ok(())
-}
-
-/// Starts a raw TCP server that drops the first `fail_count` connections (producing
-/// ConnectionTerminated errors), then serves a valid HTTP 200 response on subsequent
-/// connections.
-///
-/// When key capture is enabled, the server reads failed requests before closing.
-/// On the success path the server reads the full HTTP request before responding.
-/// This avoids a race in hyper's HTTP/1 client dispatcher where a response that
-/// arrives before `send_request` registers the callback is rejected with
-/// `Canceled(UnexpectedMessage)`, causing spurious extra retries on busy CI
-/// machines.
-///
-/// Returns `(port, connection_counter)`.
-async fn start_failing_http_server(
-    fail_count: usize,
-    idempotency_keys: Option<Arc<Mutex<Vec<Option<String>>>>>,
-) -> (u16, Arc<AtomicUsize>) {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                let n = counter_clone.fetch_add(1, Ordering::SeqCst);
-                if n < fail_count && idempotency_keys.is_none() {
-                    // Immediately close the connection — produces ConnectionTerminated
-                    drop(stream);
-                } else {
-                    // Read the full HTTP request before responding to avoid a
-                    // hyper dispatcher race (see doc comment above).
-                    let mut data = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match stream.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => data.extend_from_slice(&buf[..n]),
-                            Err(_) => break,
-                        }
-                        let data_str = String::from_utf8_lossy(&data);
-                        if let Some(header_end) = data_str.find("\r\n\r\n") {
-                            let headers = &data_str[..header_end];
-                            if let Some(cl_line) = headers
-                                .lines()
-                                .find(|l| l.to_lowercase().starts_with("content-length:"))
-                            {
-                                let cl: usize = cl_line
-                                    .split(':')
-                                    .nth(1)
-                                    .unwrap()
-                                    .trim()
-                                    .parse()
-                                    .unwrap_or(0);
-                                let body_start = header_end + 4;
-                                if data.len() >= body_start + cl {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-
-                    if let Some(keys) = &idempotency_keys {
-                        assert!(data.starts_with(b"POST "));
-                        let key = String::from_utf8_lossy(&data)
-                            .split("\r\n\r\n")
-                            .next()
-                            .unwrap()
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("idempotency-key")
-                                    .then(|| value.trim().to_string())
-                            });
-                        keys.lock().unwrap().push(key);
-                    }
-                    if n < fail_count {
-                        drop(stream);
-                        continue;
-                    }
-
-                    let body = "response is test-header test-body";
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body,
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                }
-            }
-        }
-        .in_current_span(),
-    );
-
-    (port, counter)
-}
 
 async fn start_status_code_retry_http_server(
     fail_count: usize,
@@ -801,19 +217,7 @@ async fn http_zone1_inline_retry_on_transient_connection_failure(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -886,19 +290,14 @@ async fn http_zone1_waits_out_backoff_above_threshold(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(100),
-                max_delay: Duration::from_millis(100),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry {
+        max_attempts: 5,
+        min_delay: Duration::from_millis(100),
+        max_delay: Duration::from_millis(100),
+        multiplier: 1.0,
+        max_in_function_delay: Duration::from_millis(1),
+    }
+    .overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -962,19 +361,14 @@ async fn http_long_backoff_survives_restart_and_waits_only_until_its_deadline(
     let context = TestContext::new(last_unique_id);
 
     let backoff = Duration::from_secs(6);
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(move |config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: backoff,
-                max_delay: backoff,
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry {
+        max_attempts: 5,
+        min_delay: backoff,
+        max_delay: backoff,
+        multiplier: 1.0,
+        max_in_function_delay: Duration::from_millis(1),
+    }
+    .overrides();
 
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
 
@@ -998,19 +392,22 @@ async fn http_long_backoff_survives_restart_and_waits_only_until_its_deadline(
         .await?;
 
     // The send failed once and now waits out its backoff in-function, with the deadline recorded.
-    let retry_at = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    let retry_at = poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        "the recorded retry deadline",
+        || async {
             let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            if let Some(retry_at) = oplog.iter().find_map(|e| match &e.entry {
-                PublicOplogEntry::Error(params) => params.retry_at,
-                _ => None,
-            }) {
-                return anyhow::Ok(retry_at);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
+            Ok(oplog
+                .iter()
+                .find_map(|e| match &e.entry {
+                    PublicOplogEntry::Error(params) => params.retry_at,
+                    _ => None,
+                })
+                .ok_or_else(|| "no Error entry with a retry deadline".to_string()))
+        },
+    )
+    .await?;
     assert_eq!(connection_counter.load(Ordering::SeqCst), 1);
 
     // A real restart in the middle of the wait.
@@ -1072,73 +469,6 @@ async fn http_long_backoff_survives_restart_and_waits_only_until_its_deadline(
 
 #[test]
 #[tracing::instrument]
-async fn async_rpc_inline_retry_on_transient_remote_error(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        wrap_rpc: Some(Arc::new(|inner| Arc::new(FailingRpc::new(inner, 2)))),
-        ..Default::default()
-    };
-
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_rpc_rust)
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("RpcCaller", "in-function-retry-rpc-1");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    // test1 creates 3 RpcCounter agents and calls inc_by/get_value via RPC.
-    // The first 2 invoke_and_await calls will fail with RemoteInternalError
-    // (transient), then succeed via inline retry.
-    let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "test1", data_value!())
-        .await?;
-
-    let result_value = result
-        .into_return_value()
-        .expect("Expected a single return value");
-
-    // test1 returns [(name3, 3), (name2, 3), (name1, 3)] — counter values
-    // The exact values depend on how many RPC calls succeed. The important
-    // thing is the call completed successfully despite transient failures.
-    assert!(
-        matches!(result_value, SchemaValue::List { ref elements } if !elements.is_empty()),
-        "Expected a non-empty list result from test1, got: {result_value:?}"
-    );
-
-    // Verify oplog contains in-function retry error entries
-    let retry_count =
-        count_oplog_errors_containing(&executor, &worker_id, "in-function retry").await?;
-    assert!(
-        retry_count > 0,
-        "Expected at least 1 in-function retry error entry in oplog, got {retry_count}"
-    );
-
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
 #[timeout("2m")]
 async fn async_rpc_waits_out_backoff_above_threshold(
     last_unique_id: &LastUniqueId,
@@ -1166,7 +496,7 @@ async fn async_rpc_waits_out_backoff_above_threshold(
                 inner: Box::new(RetryPolicy::Periodic(Duration::from_secs(2))),
             },
         }]),
-        wrap_rpc: Some(Arc::new(|inner| Arc::new(FailingRpc::new(inner, 1)))),
+        wrap_rpc: Some(Arc::new(FailingRpc::new(1)).wrap_rpc()),
         ..Default::default()
     };
 
@@ -1187,28 +517,11 @@ async fn async_rpc_waits_out_backoff_above_threshold(
     let result = executor
         .invoke_and_await_agent(&component, &agent_id, "test1", data_value!())
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
+        .into_typed::<Vec<(String, u64)>>()?;
 
     // Every target counter saw each increment exactly once.
-    let SchemaValue::List { elements } = result else {
-        panic!("Expected a list result, got {result:?}");
-    };
-    let values = elements
-        .iter()
-        .map(|element| match element {
-            SchemaValue::Tuple { elements } => elements[1].clone(),
-            other => panic!("Expected a tuple, got {other:?}"),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        values,
-        vec![
-            SchemaValue::U64(3),
-            SchemaValue::U64(3),
-            SchemaValue::U64(3)
-        ]
-    );
+    let values = result.iter().map(|(_, value)| *value).collect::<Vec<_>>();
+    assert_eq!(values, vec![3, 3, 3]);
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let retries = oplog
@@ -1246,18 +559,18 @@ async fn async_rpc_long_backoff_suspends_the_idle_agent_and_wakes_at_its_deadlin
     let backoff = Duration::from_secs(5);
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(move |config| {
-            config.retry = RetryConfig {
+            InlineRetry {
                 max_attempts: 5,
                 min_delay: backoff,
                 max_delay: backoff,
                 multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(1);
+                max_in_function_delay: Duration::from_millis(1),
+            }
+            .configure(config);
             config.suspend.suspend_after = Duration::from_secs(1);
             config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
         })),
-        wrap_rpc: Some(Arc::new(|inner| Arc::new(FailingRpc::new(inner, 1)))),
+        wrap_rpc: Some(Arc::new(FailingRpc::new(1)).wrap_rpc()),
         ..Default::default()
     };
 
@@ -1276,17 +589,10 @@ async fn async_rpc_long_backoff_suspends_the_idle_agent_and_wakes_at_its_deadlin
     let result = executor
         .invoke_and_await_agent(&component, &agent_id, "test1", data_value!())
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
-    let SchemaValue::List { elements } = result else {
-        panic!("Expected a list result, got {result:?}");
-    };
+        .into_typed::<Vec<(String, u64)>>()?;
     assert!(
-        elements.iter().all(|element| matches!(
-            element,
-            SchemaValue::Tuple { elements } if elements[1] == SchemaValue::U64(3)
-        )),
-        "every target counter saw each increment exactly once: {elements:?}"
+        result.iter().all(|(_, value)| *value == 3),
+        "every target counter saw each increment exactly once: {result:?}"
     );
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -1329,481 +635,6 @@ async fn async_rpc_long_backoff_suspends_the_idle_agent_and_wakes_at_its_deadlin
     Ok(())
 }
 
-/// Starts a raw TCP server for large-body POST tests. On the first `fail_count`
-/// connections, accepts the connection, reads HTTP headers (allowing the client
-/// to start sending the body), then drops the connection mid-stream. On subsequent
-/// connections, reads the full body and responds with HTTP 200 echoing the body size.
-/// Returns `(port, connection_counter)`.
-async fn start_body_dropping_http_server(fail_count: usize) -> (u16, Arc<AtomicUsize>) {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                let n = counter_clone.fetch_add(1, Ordering::SeqCst);
-                if n < fail_count {
-                    // Read a small amount (HTTP headers) then drop,
-                    // forcing the client's body write to fail.
-                    let mut buf = [0u8; 512];
-                    let _ = stream.read(&mut buf).await;
-                    drop(stream);
-                } else {
-                    // Read the full request (headers + body), then respond
-                    let mut data = Vec::new();
-                    let mut buf = [0u8; 8192];
-                    loop {
-                        match stream.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => data.extend_from_slice(&buf[..n]),
-                            Err(_) => break,
-                        }
-                        // Check if we've received the end of the HTTP body.
-                        // For simplicity, look for Content-Length and verify.
-                        let data_str = String::from_utf8_lossy(&data);
-                        if let Some(header_end) = data_str.find("\r\n\r\n") {
-                            let headers = &data_str[..header_end];
-                            if let Some(cl_line) = headers
-                                .lines()
-                                .find(|l| l.to_lowercase().starts_with("content-length:"))
-                            {
-                                let cl: usize = cl_line
-                                    .split(':')
-                                    .nth(1)
-                                    .unwrap()
-                                    .trim()
-                                    .parse()
-                                    .unwrap_or(0);
-                                let body_start = header_end + 4;
-                                if data.len() >= body_start + cl {
-                                    break;
-                                }
-                            } else if headers
-                                .lines()
-                                .any(|l| l.to_lowercase().contains("transfer-encoding: chunked"))
-                            {
-                                // Chunked request bodies end with a final zero-size chunk and a
-                                // blank line. Accept optional trailers by checking for terminal
-                                // "\r\n\r\n" in the body section.
-                                let body_data = &data_str[header_end + 4..];
-                                if body_data.ends_with("\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    let body = format!("received {} bytes", data.len());
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body,
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                }
-            }
-        }
-        .in_current_span(),
-    );
-
-    (port, counter)
-}
-
-async fn read_http_request_body_len(stream: &mut tokio::net::TcpStream) -> usize {
-    let mut data = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match stream.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-
-        let data_str = String::from_utf8_lossy(&data);
-        if let Some(header_end) = data_str.find("\r\n\r\n") {
-            let headers = &data_str[..header_end];
-            let body_start = header_end + 4;
-            if let Some(cl_line) = headers
-                .lines()
-                .find(|line| line.to_lowercase().starts_with("content-length:"))
-            {
-                let content_length = cl_line
-                    .split(':')
-                    .nth(1)
-                    .unwrap()
-                    .trim()
-                    .parse::<usize>()
-                    .unwrap_or(0);
-                if data.len() >= body_start + content_length {
-                    return content_length;
-                }
-            } else if headers
-                .lines()
-                .any(|line| line.to_lowercase().contains("transfer-encoding: chunked"))
-            {
-                let body_data = &data[body_start..];
-                if body_data.ends_with(b"\r\n\r\n") {
-                    return decoded_chunked_body_len(body_data);
-                }
-            }
-        }
-    }
-
-    let data_str = String::from_utf8_lossy(&data);
-    data_str
-        .find("\r\n\r\n")
-        .map(|header_end| data.len().saturating_sub(header_end + 4))
-        .unwrap_or(0)
-}
-
-fn decoded_chunked_body_len(mut body: &[u8]) -> usize {
-    let mut result = 0;
-    loop {
-        let Some(line_end) = body.windows(2).position(|window| window == b"\r\n") else {
-            return result;
-        };
-        let size_line = String::from_utf8_lossy(&body[..line_end]);
-        let size_hex = size_line.split(';').next().unwrap_or("0").trim();
-        let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return result;
-        }
-        if body.len() < size + 2 {
-            return result;
-        }
-        result += size;
-        body = &body[size + 2..];
-    }
-}
-
-async fn start_request_trailer_echo_server() -> u16 {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-
-                let request = read_raw_http_request(&mut stream).await;
-                let trailer_present = request
-                    .windows(b"x-test-trailer: trailer-value".len())
-                    .any(|window| window.eq_ignore_ascii_case(b"x-test-trailer: trailer-value"));
-                let body = if trailer_present {
-                    "trailer-present"
-                } else {
-                    "trailer-missing"
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body,
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        }
-        .in_current_span(),
-    );
-
-    port
-}
-
-async fn start_request_body_len_echo_server() -> u16 {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-
-                let body_len = read_http_request_body_len(&mut stream).await;
-                let body = format!("received {body_len} body bytes");
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body,
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        }
-        .in_current_span(),
-    );
-
-    port
-}
-
-async fn start_early_response_after_headers_server() -> u16 {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-
-                let mut data = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    match stream.read(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => data.extend_from_slice(&buf[..n]),
-                        Err(_) => break,
-                    }
-                    if data.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-
-                let body = "early-response";
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body,
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        }
-        .in_current_span(),
-    );
-
-    port
-}
-
-async fn read_raw_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match stream.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-
-        let data_str = String::from_utf8_lossy(&data);
-        if let Some(header_end) = data_str.find("\r\n\r\n") {
-            let headers = &data_str[..header_end];
-            let body_start = header_end + 4;
-            if let Some(cl_line) = headers
-                .lines()
-                .find(|line| line.to_lowercase().starts_with("content-length:"))
-            {
-                let content_length = cl_line
-                    .split(':')
-                    .nth(1)
-                    .unwrap()
-                    .trim()
-                    .parse::<usize>()
-                    .unwrap_or(0);
-                if data.len() >= body_start + content_length {
-                    break;
-                }
-            } else if headers
-                .lines()
-                .any(|line| line.to_lowercase().contains("transfer-encoding: chunked"))
-            {
-                let body_data = &data[body_start..];
-                if body_data.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-    data
-}
-
-/// Drives two different inline retry phases for a streaming POST body:
-///
-/// 1. The first connection is closed after one 64KiB chunk has been received,
-///    so the next body write fails and output-stream inline retry rebuilds the
-///    request.
-/// 2. The second connection receives the full rebuilt body and then closes
-///    before sending any response, so `FutureIncomingResponse::get()` performs
-///    awaiting-response inline retry.
-/// 3. The third connection must receive the full body again. Before the fix,
-///    the awaiting-response retry reconstructed only chunks after the previous
-///    retry error and resent a suffix of the body.
-async fn start_body_retry_then_response_retry_http_server() -> (u16, Arc<Mutex<Vec<usize>>>) {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let body_lengths = Arc::new(Mutex::new(Vec::new()));
-    let body_lengths_clone = body_lengths.clone();
-
-    spawn(
-        async move {
-            let mut attempt = 0usize;
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                attempt += 1;
-
-                match attempt {
-                    1 => {
-                        let mut data = Vec::new();
-                        let mut buf = [0u8; 8192];
-                        let mut body_start = None;
-                        while data.len().saturating_sub(body_start.unwrap_or(data.len()))
-                            < 64 * 1024
-                        {
-                            match stream.read(&mut buf).await {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    data.extend_from_slice(&buf[..n]);
-                                    if body_start.is_none()
-                                        && let Some(header_end) =
-                                            String::from_utf8_lossy(&data).find("\r\n\r\n")
-                                    {
-                                        body_start = Some(header_end + 4);
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        body_lengths_clone.lock().unwrap().push(
-                            body_start
-                                .map(|start| data.len().saturating_sub(start))
-                                .unwrap_or(0),
-                        );
-                        drop(stream);
-                    }
-                    2 => {
-                        let body_len = read_http_request_body_len(&mut stream).await;
-                        body_lengths_clone.lock().unwrap().push(body_len);
-                        drop(stream);
-                    }
-                    _ => {
-                        let body_len = read_http_request_body_len(&mut stream).await;
-                        body_lengths_clone.lock().unwrap().push(body_len);
-                        let body = format!("received {body_len} body bytes");
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body,
-                        );
-                        let _ = stream.write_all(response.as_bytes()).await;
-                        let _ = stream.shutdown().await;
-                    }
-                }
-            }
-        }
-        .in_current_span(),
-    );
-
-    (port, body_lengths)
-}
-
-/// Starts a raw TCP server that responds to both GET and POST requests.
-/// The first `fail_count` connections are dropped immediately.
-/// Subsequent connections get a valid HTTP 200 response.
-/// Returns `(port, connection_counter)`.
-async fn start_failing_http_server_any_method(fail_count: usize) -> (u16, Arc<AtomicUsize>) {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                let n = counter_clone.fetch_add(1, Ordering::SeqCst);
-                if n < fail_count {
-                    drop(stream);
-                } else {
-                    // Read the full request
-                    let mut data = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match stream.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => data.extend_from_slice(&buf[..n]),
-                            Err(_) => break,
-                        }
-                        let data_str = String::from_utf8_lossy(&data);
-                        if let Some(header_end) = data_str.find("\r\n\r\n") {
-                            let headers = &data_str[..header_end];
-                            // For GET requests (no body), we can respond immediately
-                            if headers.starts_with("GET ") {
-                                break;
-                            }
-                            // For POST, check Content-Length or Transfer-Encoding
-                            if let Some(cl_line) = headers
-                                .lines()
-                                .find(|l| l.to_lowercase().starts_with("content-length:"))
-                            {
-                                let cl: usize = cl_line
-                                    .split(':')
-                                    .nth(1)
-                                    .unwrap()
-                                    .trim()
-                                    .parse()
-                                    .unwrap_or(0);
-                                let body_start = header_end + 4;
-                                if data.len() >= body_start + cl {
-                                    break;
-                                }
-                            } else if headers
-                                .lines()
-                                .any(|l| l.to_lowercase().contains("transfer-encoding: chunked"))
-                            {
-                                // Chunked encoding: a chunked message always ends
-                                // with "0\r\n" (final chunk) + optional trailers
-                                // + "\r\n" (blank line). So the body is complete
-                                // when it ends with "\r\n\r\n" (either "0\r\n\r\n"
-                                // for no trailers, or "trailer: val\r\n\r\n").
-                                let body_data = &data_str[header_end + 4..];
-                                if body_data.ends_with("\r\n\r\n") {
-                                    break;
-                                }
-                            } else {
-                                // No Content-Length or chunked encoding, assume no body
-                                break;
-                            }
-                        }
-                    }
-                    let body = "response ok";
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body,
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                }
-            }
-        }
-        .in_current_span(),
-    );
-
-    (port, counter)
-}
-
 #[test]
 #[tracing::instrument]
 async fn http_output_stream_inline_retry_on_body_write_failure(
@@ -1814,19 +645,7 @@ async fn http_output_stream_inline_retry_on_body_write_failure(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -1889,19 +708,7 @@ async fn http_awaiting_response_retry_resends_full_body_after_output_stream_retr
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
     let (port, body_lengths) = start_body_retry_then_response_retry_http_server().await;
@@ -1969,19 +776,7 @@ async fn http_get_retried_inline(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -2030,303 +825,6 @@ async fn http_get_retried_inline(
     Ok(())
 }
 
-/// Starts a TCP server that sends partial responses, then supports Range-based resume.
-/// First `fail_count` connections: sends `initial_status` headers + `prefix_len` bytes then drops.
-/// Subsequent connections: if `resume_supports_range` is true and a Range header is present,
-/// responds 206 with remaining bytes; otherwise responds with `resume_status` and the full body.
-/// The body is `body_size` bytes of sequential values (i % 256).
-/// Returns `(port, connection_counter)`.
-async fn start_partial_response_http_server(
-    fail_count: usize,
-    prefix_len: usize,
-    body_size: usize,
-    initial_status: u16,
-    resume_status: u16,
-    resume_supports_range: bool,
-) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-    let range_counter = Arc::new(AtomicUsize::new(0));
-    let range_counter_clone = range_counter.clone();
-
-    // Generate the full body (deterministic pattern)
-    let full_body: Vec<u8> = (0..body_size).map(|i| (i % 256) as u8).collect();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                let n = counter_clone.fetch_add(1, Ordering::SeqCst);
-                let full_body = full_body.clone();
-
-                if n < fail_count {
-                    // Read request headers first to make failure timing deterministic.
-                    let mut req_buf = [0u8; 4096];
-                    let mut req_header_data = Vec::new();
-                    loop {
-                        match stream.read(&mut req_buf).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                req_header_data.extend_from_slice(&req_buf[..n]);
-                                if req_header_data.windows(4).any(|w| w == b"\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-
-                    // Send headers + partial body, then drop
-                    let initial_reason = match initial_status {
-                        200 => "OK",
-                        201 => "Created",
-                        _ => panic!("unsupported initial status: {initial_status}"),
-                    };
-                    let headers = format!(
-                        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        initial_status,
-                        initial_reason,
-                        body_size,
-                    );
-                    let _ = stream.write_all(headers.as_bytes()).await;
-                    let _ = stream.write_all(&full_body[..prefix_len]).await;
-                    let _ = stream.flush().await;
-                    // Wait for the client to receive the partial data before dropping
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    drop(stream);
-                } else {
-                    // Read request headers to check for Range
-                    let mut buf = [0u8; 4096];
-                    let mut header_data = Vec::new();
-                    loop {
-                        match stream.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                header_data.extend_from_slice(&buf[..n]);
-                                if header_data.windows(4).any(|w| w == b"\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let header_str = String::from_utf8_lossy(&header_data);
-
-                    // Parse Range header
-                    let range_start = header_str.lines().find_map(|line| {
-                        if line.to_lowercase().starts_with("range:") {
-                            // Parse "Range: bytes=N-"
-                            let val = line.split(':').nth(1)?.trim();
-                            let rest = val.strip_prefix("bytes=")?;
-                            let dash_pos = rest.find('-')?;
-                            rest[..dash_pos].parse::<usize>().ok()
-                        } else {
-                            None
-                        }
-                    });
-
-                    if range_start.is_some() {
-                        range_counter_clone.fetch_add(1, Ordering::SeqCst);
-                    }
-
-                    if resume_supports_range && let Some(start) = range_start {
-                        if start <= body_size {
-                            // 206 Partial Content
-                            let remaining = &full_body[start..];
-                            let content_range =
-                                format!("bytes {}-{}/{}", start, body_size - 1, body_size);
-                            let response = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                content_range,
-                                remaining.len(),
-                            );
-                            let _ = stream.write_all(response.as_bytes()).await;
-                            let _ = stream.write_all(remaining).await;
-                        } else {
-                            // Invalid range
-                            let response = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                            let _ = stream.write_all(response.as_bytes()).await;
-                        }
-                    } else {
-                        // Full body response (for response-body resumption
-                        // matching-status skip path)
-                        let resume_reason = match resume_status {
-                            200 => "OK",
-                            201 => "Created",
-                            _ => panic!("unsupported resume status: {resume_status}"),
-                        };
-                        let response = format!(
-                            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            resume_status,
-                            resume_reason,
-                            body_size,
-                        );
-                        let _ = stream.write_all(response.as_bytes()).await;
-                        let _ = stream.write_all(&full_body).await;
-                    }
-                    let _ = stream.shutdown().await;
-                }
-            }
-        }
-        .in_current_span(),
-    );
-
-    (port, counter, range_counter)
-}
-
-/// Decodes an HTTP chunked transfer-encoded body into raw bytes.
-fn decode_chunked_body(data: &[u8]) -> Vec<u8> {
-    let mut result = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        // Find the end of the chunk size line
-        let crlf = data[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .map(|p| pos + p);
-        let crlf = match crlf {
-            Some(p) => p,
-            None => break,
-        };
-        let size_str = String::from_utf8_lossy(&data[pos..crlf]);
-        let chunk_size = match usize::from_str_radix(size_str.trim(), 16) {
-            Ok(s) => s,
-            Err(_) => break,
-        };
-        if chunk_size == 0 {
-            break; // Terminal chunk
-        }
-        let chunk_start = crlf + 2;
-        let chunk_end = chunk_start + chunk_size;
-        if chunk_end > data.len() {
-            // Incomplete chunk — take what we have
-            result.extend_from_slice(&data[chunk_start..]);
-            break;
-        }
-        result.extend_from_slice(&data[chunk_start..chunk_end]);
-        pos = chunk_end + 2; // Skip trailing \r\n after chunk data
-    }
-    result
-}
-
-/// Starts a TCP server for testing write_zeroes body reconstruction.
-/// First `fail_count` connections: reads some data then drops (simulates body write failure).
-/// Subsequent connections: reads full request body and responds with a validation summary.
-/// Returns `(port, connection_counter)`.
-async fn start_write_zeroes_validation_server(fail_count: usize) -> (u16, Arc<AtomicUsize>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                let n = counter_clone.fetch_add(1, Ordering::SeqCst);
-
-                if n < fail_count {
-                    // Read a small amount then drop
-                    let mut buf = [0u8; 512];
-                    let _ = stream.read(&mut buf).await;
-                    drop(stream);
-                } else {
-                    // Read the full request, handling both content-length and
-                    // chunked transfer encoding (used by streaming bodies).
-                    let mut data = Vec::new();
-                    let mut buf = [0u8; 8192];
-                    loop {
-                        match stream.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => data.extend_from_slice(&buf[..n]),
-                            Err(_) => break,
-                        }
-                        let data_str = String::from_utf8_lossy(&data);
-                        if let Some(header_end) = data_str.find("\r\n\r\n") {
-                            let headers = &data_str[..header_end];
-                            if let Some(cl_line) = headers
-                                .lines()
-                                .find(|l| l.to_lowercase().starts_with("content-length:"))
-                            {
-                                let cl: usize = cl_line
-                                    .split(':')
-                                    .nth(1)
-                                    .unwrap()
-                                    .trim()
-                                    .parse()
-                                    .unwrap_or(0);
-                                let body_start = header_end + 4;
-                                if data.len() >= body_start + cl {
-                                    break;
-                                }
-                            }
-                            // Check for chunked transfer encoding terminator
-                            if headers
-                                .lines()
-                                .any(|l| l.to_lowercase().contains("transfer-encoding: chunked"))
-                            {
-                                // Chunked encoding ends with "0\r\n\r\n"
-                                if data.ends_with(b"0\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    // Extract body — decode chunked encoding if needed
-                    let header_end_pos = String::from_utf8_lossy(&data)
-                        .find("\r\n\r\n")
-                        .map(|p| p + 4)
-                        .unwrap_or(data.len());
-                    let headers_str = String::from_utf8_lossy(&data[..header_end_pos]);
-                    let is_chunked = headers_str
-                        .to_lowercase()
-                        .contains("transfer-encoding: chunked");
-                    let raw_body = &data[header_end_pos..];
-                    let request_body: Vec<u8> = if is_chunked {
-                        decode_chunked_body(raw_body)
-                    } else {
-                        raw_body.to_vec()
-                    };
-                    let request_body = &request_body[..];
-
-                    // Validate: "HEAD" + 1024 zeroes + 1024 * 0xAB
-                    let expected_len = 4 + 1024 + 1024;
-                    let valid = request_body.len() == expected_len
-                        && &request_body[..4] == b"HEAD"
-                        && request_body[4..4 + 1024].iter().all(|&b| b == 0)
-                        && request_body[4 + 1024..].iter().all(|&b| b == 0xAB);
-
-                    let body = if valid {
-                        format!("body-ok len={}", request_body.len())
-                    } else {
-                        format!("body-bad len={}", request_body.len())
-                    };
-
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body,
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                }
-            }
-        }
-        .in_current_span(),
-    );
-
-    (port, counter)
-}
-
 #[test]
 #[tracing::instrument]
 async fn http_resuming_response_body_inline_retry_on_body_read_failure(
@@ -2337,19 +835,7 @@ async fn http_resuming_response_body_inline_retry_on_body_read_failure(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -2424,19 +910,7 @@ async fn http_resuming_response_body_inline_retry_accepts_matching_non_partial_s
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -2505,19 +979,7 @@ async fn http_write_zeroes_body_reconstruction(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -2749,19 +1211,7 @@ async fn http_no_resume_when_request_had_range_header(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -2860,74 +1310,6 @@ fn streamed_upload_expected_body(chunk_count: usize, chunk_len: usize) -> Vec<u8
     body
 }
 
-/// Starts a raw TCP server for streamed-upload retry tests. On the first
-/// `fail_count` connections it reads a small amount (the headers, possibly
-/// with some body bytes) then drops the connection mid-upload. On subsequent
-/// connections it reads the full request (content-length or chunked-encoded,
-/// accepting optional trailers after the terminal chunk), records the raw
-/// request bytes, and responds 200 echoing the decoded body size.
-/// Returns `(port, connection_counter, recorded_raw_requests)`; only the
-/// fully-read (non-dropped) requests are recorded.
-async fn start_streamed_upload_recording_server(
-    fail_count: usize,
-) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<Vec<u8>>>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-    let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-    let recorded_clone = recorded.clone();
-
-    spawn(
-        async move {
-            loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                let n = counter_clone.fetch_add(1, Ordering::SeqCst);
-                if n < fail_count {
-                    // Read a small amount then drop, failing the upload mid-stream.
-                    let mut buf = [0u8; 512];
-                    let _ = stream.read(&mut buf).await;
-                    drop(stream);
-                } else {
-                    let data = read_raw_http_request(&mut stream).await;
-
-                    let header_end_pos = String::from_utf8_lossy(&data)
-                        .find("\r\n\r\n")
-                        .map(|p| p + 4)
-                        .unwrap_or(data.len());
-                    let headers_str = String::from_utf8_lossy(&data[..header_end_pos]);
-                    let is_chunked = headers_str
-                        .to_lowercase()
-                        .contains("transfer-encoding: chunked");
-                    let raw_body = &data[header_end_pos..];
-                    let request_body: Vec<u8> = if is_chunked {
-                        decode_chunked_body(raw_body)
-                    } else {
-                        raw_body.to_vec()
-                    };
-
-                    recorded_clone.lock().unwrap().push(data);
-
-                    let body = format!("received {} bytes", request_body.len());
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body,
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                }
-            }
-        }
-        .in_current_span(),
-    );
-
-    (port, counter, recorded)
-}
-
 /// Decodes the body of a recorded raw HTTP request (chunked-aware).
 fn recorded_request_decoded_body(raw: &[u8]) -> Vec<u8> {
     let header_end_pos = String::from_utf8_lossy(raw)
@@ -2973,19 +1355,7 @@ async fn http_streamed_upload_inline_retry(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -3063,14 +1433,7 @@ async fn http_large_streamed_upload_inline_retry(
 
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
+            InlineRetry::FAST.configure(config);
             // Force recorded request-body frames out of the inline oplog
             // representation so the resend proves oplog-payload (blob storage)
             // backed, bounded-memory replay.
@@ -3164,19 +1527,7 @@ async fn http_retry_resends_trailers(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 

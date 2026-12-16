@@ -65,6 +65,32 @@ pub struct AgentFileContentsResult {
     pub path: String,
     pub output_path: PathBuf,
     pub bytes: usize,
+    pub source: AgentFileSource,
+}
+
+/// Where a read found the file of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AgentFileSource {
+    /// The live files of the agent.
+    Live,
+    /// The filesystem snapshot whose record is at this oplog index.
+    Snapshot { oplog_index: u64 },
+}
+
+impl From<golem_common::model::filesystem::FileReadSource> for AgentFileSource {
+    fn from(value: golem_common::model::filesystem::FileReadSource) -> Self {
+        match value {
+            golem_common::model::filesystem::FileReadSource::Live => Self::Live,
+            golem_common::model::filesystem::FileReadSource::Snapshot { index } => Self::Snapshot {
+                oplog_index: index.as_u64(),
+            },
+        }
+    }
 }
 
 impl NoTextOutput for AgentFileContentsResult {}
@@ -72,20 +98,6 @@ impl TextOutput for AgentFileContentsResult {}
 
 impl StructuredOutput for AgentFileContentsResult {
     const KIND: &'static str = "agent.file-contents";
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentInterruptResult {
-    pub interrupted: bool,
-    pub agent_id: AgentId,
-}
-
-impl NoTextOutput for AgentInterruptResult {}
-impl TextOutput for AgentInterruptResult {}
-
-impl StructuredOutput for AgentInterruptResult {
-    const KIND: &'static str = "agent.interrupt";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,16 +249,16 @@ pub struct AgentDeletionMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentPluginToggleResult {
+pub struct AgentProcessorToggleResult {
     pub activated: bool,
     pub agent_id: AgentId,
-    pub plugin: String,
+    pub processor: String,
     pub priority: i32,
 }
 
-impl NoTextOutput for AgentPluginToggleResult {}
-impl TextOutput for AgentPluginToggleResult {}
+impl NoTextOutput for AgentProcessorToggleResult {}
+impl TextOutput for AgentProcessorToggleResult {}
 
-impl StructuredOutput for AgentPluginToggleResult {
-    const KIND: &'static str = "agent.plugin-toggle";
+impl StructuredOutput for AgentProcessorToggleResult {
+    const KIND: &'static str = "agent.processor-toggle";
 }

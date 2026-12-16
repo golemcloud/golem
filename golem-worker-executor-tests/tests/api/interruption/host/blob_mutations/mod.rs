@@ -3,6 +3,7 @@ use crate::blob_mutation_storage::MutationStorage;
 use anyhow::{Context as _, ensure};
 use golem_common::model::InterruptKind;
 use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::blob_store::DefaultBlobStoreService;
 use golem_worker_executor::services::resource_limits::ResourceLimitsDisabled;
 use golem_worker_executor_test_utils::start_with_resource_limits_and_overrides;
@@ -121,8 +122,7 @@ async fn completion_before_stop(
     }));
     storage.pending.notified().await;
     ensure!(storage.effects.load(Ordering::SeqCst) == 1);
-    executor.commit_oplog(&id.agent_id).await?;
-    let before = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+    let before = executor.committed_oplog(&id).await?;
     let boundary = if copy {
         "::copy_object"
     } else {
@@ -138,10 +138,7 @@ async fn completion_before_stop(
             _ => None,
         })
         .context("entered blob mutation Start")?;
-    let end_count = |entries: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
-        entries.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start)).count()
-    };
-    ensure!(end_count(&before) == 0);
+    ensure!(before.call(start).ends.is_empty());
     ensure!(count_agent_invocation_pair_since(&before, OplogIndex::INITIAL) == (4, 3));
     ensure!(!invocation.is_finished());
     let signal = worker
@@ -165,10 +162,10 @@ async fn completion_before_stop(
     let stopped_entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     ensure!(count_agent_invocation_pair_since(&stopped_entries, OplogIndex::INITIAL) == (4, 3));
     ensure!(
-        end_count(&stopped_entries) == 1,
+        stopped_entries.call(start).ends.len() == 1,
         "the entered mutation lost its mandatory End: {stopped_entries:#?}"
     );
-    ensure!(!stopped_entries.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(call) if call.start_index == start)));
+    ensure!(stopped_entries.call(start).cancellations.is_empty());
     ensure!(
         storage.completed.load(Ordering::SeqCst) == 1
             && storage.dropped.load(Ordering::SeqCst) == 0
@@ -206,7 +203,7 @@ async fn completion_before_stop(
         storage.effects.load(Ordering::SeqCst) == 2,
         "completed replay repeated the backend effect"
     );
-    ensure!(end_count(&recovered) == 1);
+    ensure!(recovered.call(start).ends.len() == 1);
     ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (4, 4));
     Ok(())
 }

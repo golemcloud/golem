@@ -26,14 +26,15 @@ use crate::oplog_export::model::{
     TypeDescriptionNode,
 };
 use golem_common::model::AgentId;
+use golem_common::model::oplog::payload::RpcAgentTypeReference;
 use golem_common::model::oplog::types::{
     FileSystemError, PermissionCardDeriveError, PermissionCardRevokeError, SecretRevealError,
-    SerializableDnsError, SerializableHostFailureKind, SerializableHttpErrorCode,
-    SerializableHttpMethod, SerializableInvokeResult, SerializableP3FileSystemError,
-    SerializableP3HttpClientSendResult, SerializableP3IpNameLookupError,
-    SerializableP3SocketErrorCode, SerializablePermissionError, SerializableRdbmsError,
-    SerializableResponseHeaders, SerializableRpcError, SerializableSocketError,
-    SerializableTcpStreamError, SerializableToolRpcError, SerializableWebsocketError,
+    SerializableDnsError, SerializableHttpErrorCode, SerializableHttpMethod,
+    SerializableP3FileSystemError, SerializableP3HttpClientSendResult,
+    SerializableP3IpNameLookupError, SerializableP3SocketErrorCode, SerializablePermissionError,
+    SerializableRdbmsError, SerializableResponseHeaders, SerializableRpcError,
+    SerializableSocketError, SerializableTcpStreamError, SerializableToolRpcError,
+    SerializableWebsocketError,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, NamedFieldType, RegisteredAgentTypeSchema, ResultSpec,
@@ -69,7 +70,7 @@ pub(super) struct KnownIds {
     pub schema_graph: TypeId,
     pub schema_type: TypeId,
     pub registered_agent_type: TypeId,
-    pub invoke_result: TypeId,
+    pub rpc_agent_type_reference: TypeId,
     pub http_method: TypeId,
     pub response_headers: TypeId,
     pub error_types: HashSet<TypeId>,
@@ -82,7 +83,7 @@ pub(super) static KNOWN_IDS: LazyLock<KnownIds> = LazyLock::new(|| KnownIds {
     schema_graph: <SchemaGraph as IntoSchema>::type_id(),
     schema_type: <SchemaType as IntoSchema>::type_id(),
     registered_agent_type: <RegisteredAgentTypeSchema as IntoSchema>::type_id(),
-    invoke_result: <SerializableInvokeResult as IntoSchema>::type_id(),
+    rpc_agent_type_reference: <RpcAgentTypeReference as IntoSchema>::type_id(),
     http_method: <SerializableHttpMethod as IntoSchema>::type_id(),
     response_headers: <SerializableResponseHeaders as IntoSchema>::type_id(),
     error_types: HashSet::from([
@@ -103,7 +104,6 @@ pub(super) static KNOWN_IDS: LazyLock<KnownIds> = LazyLock::new(|| KnownIds {
         <SerializablePermissionError as IntoSchema>::type_id(),
         <SerializableToolRpcError as IntoSchema>::type_id(),
         <SerializableP3HttpClientSendResult as IntoSchema>::type_id(),
-        <SerializableHostFailureKind as IntoSchema>::type_id(),
         <golem_common::model::agent::AgentError as IntoSchema>::type_id(),
     ]),
 });
@@ -128,8 +128,12 @@ impl<'r, 'a> Walker<'r, 'a> {
         }
     }
 
-    fn token(&self, domain: &str, bytes: &[u8]) -> ReportToken {
-        self.ctx.token(domain, bytes)
+    /// The token of a value, or `None` in raw mode, which does not encode the value.
+    fn token(&self, domain: &str, bytes: impl FnOnce() -> Vec<u8>) -> Option<ReportToken> {
+        if self.ctx.is_raw() {
+            return None;
+        }
+        self.ctx.token(domain, &bytes())
     }
 
     // ---------------------------------------------------------------------------------------
@@ -209,8 +213,23 @@ impl<'r, 'a> Walker<'r, 'a> {
                     Err(_) => self.schemaless(value, Region::Customer),
                 };
             }
-            if has_id(&ids.invoke_result) {
-                return self.invoke_result(graph, resolved.body, value, resolved.type_name);
+            if has_id(&ids.rpc_agent_type_reference) {
+                return match RpcAgentTypeReference::from_value(value) {
+                    Ok(reference) => record(
+                        None,
+                        vec![
+                            ReportField {
+                                name: Some("agentTypeName".into()),
+                                value: text(reference.agent_type_name.0),
+                            },
+                            ReportField {
+                                name: Some("componentRevision".into()),
+                                value: number(reference.implemented_by.component_revision.get()),
+                            },
+                        ],
+                    ),
+                    Err(_) => self.schemaless(value, Region::Customer),
+                };
             }
             if has_id(&ids.http_method) {
                 return self.http_method(graph, resolved.body, value, resolved.type_name);
@@ -464,42 +483,6 @@ impl<'r, 'a> Walker<'r, 'a> {
         }
     }
 
-    /// `SerializableInvokeResult`: the case is kept; `failed` and `failedClassified.message`
-    /// are error text; `completed` keeps its branch, its `ok` value is an RPC value position.
-    fn invoke_result(
-        &mut self,
-        graph: &SchemaGraph,
-        ty: &SchemaType,
-        value: &SchemaValue,
-        type_name: Option<String>,
-    ) -> ReportNode {
-        let (SchemaType::Variant { cases, .. }, SchemaValue::Variant(payload)) = (ty, value) else {
-            return self.schemaless(value, Region::Customer);
-        };
-        let Some(case) = cases.get(payload.case as usize) else {
-            return self.schemaless(value, Region::Customer);
-        };
-        let rendered = match (&case.payload, payload.payload.as_deref()) {
-            (Some(case_ty), Some(case_value)) => Some(match normalized(&case.name).as_str() {
-                "completed" => self.kept_result(graph, case_ty, case_value, |walker, _, _, ok| {
-                    walker.rpc_value("response.result.completed.ok", ok)
-                }),
-                "failed" | "failedclassified" => {
-                    self.typed(graph, case_ty, case_value, Region::Error)
-                }
-                _ => self.typed(graph, case_ty, case_value, Region::Trusted),
-            }),
-            _ => None,
-        };
-        kept_case(
-            CaseKind::Variant,
-            type_name,
-            &case.name,
-            Some(payload.case),
-            rendered,
-        )
-    }
-
     /// `SerializableHttpMethod`: the case is kept; the text of `Other` is a `str` token.
     fn http_method(
         &mut self,
@@ -669,7 +652,11 @@ impl<'r, 'a> Walker<'r, 'a> {
                 if let ReportNode::Case(case) = &mut node
                     && shape
                 {
-                    case.tag_token = Some(self.token("str", &encode_str(&union.tag)));
+                    if self.ctx.is_raw() {
+                        case.case = Some(union.tag.clone());
+                    } else {
+                        case.tag_token = self.token("str", || encode_str(&union.tag));
+                    }
                 }
                 node
             }
@@ -688,7 +675,7 @@ impl<'r, 'a> Walker<'r, 'a> {
             ReportNode::Scalar(ScalarNode {
                 scalar_kind: kind,
                 value: scalars.then_some(shown),
-                token: walker.token(&format!("{prefix}:{name}"), &encode(value)),
+                token: walker.token(&format!("{prefix}:{name}"), || encode(value)),
             })
         };
         match value {
@@ -724,15 +711,20 @@ impl<'r, 'a> Walker<'r, 'a> {
             SchemaValue::Uuid(uuid) => self.str_leaf(&uuid.hyphenated().to_string(), region),
             SchemaValue::Binary(binary) => ReportNode::Bytes(BytesNode {
                 length: self.ctx.keep().shape.then_some(binary.bytes.len() as u64),
-                token: self.token("bytes", &encode(value)),
+                elements: self.ctx.is_raw().then(|| binary.bytes.clone()),
+                token: self.token("bytes", || encode(value)),
             }),
             SchemaValue::Quantity(quantity) => ReportNode::Quantity(QuantityNode {
                 mantissa: scalars.then_some(quantity.mantissa),
                 scale: scalars.then_some(quantity.scale),
-                unit: (scalars && declared_unit).then(|| quantity.unit.clone()),
-                unit_token: (scalars && !declared_unit)
-                    .then(|| self.token("str", &encode_str(&quantity.unit))),
-                token: self.token(&format!("{prefix}:quantity"), &encode(value)),
+                unit: (scalars && (declared_unit || self.ctx.is_raw()))
+                    .then(|| quantity.unit.clone()),
+                unit_token: if scalars && !declared_unit {
+                    self.token("str", || encode_str(&quantity.unit))
+                } else {
+                    None
+                },
+                token: self.token(&format!("{prefix}:quantity"), || encode(value)),
             }),
             SchemaValue::Secret(_) => redacted(RedactionReason::Secret),
             SchemaValue::QuotaToken(_) => redacted(RedactionReason::QuotaToken),
@@ -766,16 +758,16 @@ impl<'r, 'a> Walker<'r, 'a> {
     }
 
     /// A string leaf: a `str` token, or the text itself for error text with
-    /// `--keep-error-text`.
+    /// `--keep-error-text` and in raw mode.
     pub fn str_leaf(&self, text: &str, region: Region) -> ReportNode {
-        if region == Region::Error && self.ctx.keep().error_text {
+        if self.ctx.is_raw() || (region == Region::Error && self.ctx.keep().error_text) {
             ReportNode::Str(StrNode {
                 token: None,
                 value: Some(text.to_string()),
             })
         } else {
             ReportNode::Str(StrNode {
-                token: Some(self.token("str", &encode_str(text))),
+                token: self.token("str", || encode_str(text)),
                 value: None,
             })
         }
@@ -818,7 +810,7 @@ impl<'r, 'a> Walker<'r, 'a> {
                     },
                 ),
             (SchemaType::List { element, .. }, SchemaValue::List { elements }) => {
-                let token = self.token("list", &encode(value));
+                let token = self.token("list", || encode(value));
                 let shown = (!elements.is_empty()).then(|| {
                     elements
                         .iter()
@@ -843,8 +835,9 @@ impl<'r, 'a> Walker<'r, 'a> {
         mut render: impl FnMut(&mut Self, &SchemaValue) -> ReportNode,
     ) -> ReportNode {
         let shape = self.ctx.keep().shape;
-        let token = self.token("list", &encode(value));
-        let shown = (shape && !byte_list && !elements.is_empty())
+        let token = self.token("list", || encode(value));
+        // A token report never shows the bytes of a byte list; a raw report shows every element.
+        let shown = (shape && (!byte_list || self.ctx.is_raw()) && !elements.is_empty())
             .then(|| elements.iter().map(|value| render(self, value)).collect());
         ReportNode::List(ListNode {
             length: shape.then_some(elements.len() as u64),
@@ -860,7 +853,7 @@ impl<'r, 'a> Walker<'r, 'a> {
         mut render: impl FnMut(&mut Self, &SchemaValue, &SchemaValue) -> (ReportNode, ReportNode),
     ) -> ReportNode {
         let shape = self.ctx.keep().shape;
-        let token = self.token("map", &encode(value));
+        let token = self.token("map", || encode(value));
         let shown = shape.then(|| {
             let mut sorted: Vec<_> = entries
                 .iter()
@@ -914,7 +907,7 @@ impl<'r, 'a> Walker<'r, 'a> {
                 case_index: None,
                 payload: None,
                 tag_token: None,
-                token: Some(self.token("subtree", &encode(value))),
+                token: self.token("subtree", || encode(value)),
             })
         }
     }

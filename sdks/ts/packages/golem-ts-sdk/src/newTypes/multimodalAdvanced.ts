@@ -14,6 +14,7 @@
 
 import { UnstructuredText } from './textInput';
 import { UnstructuredBinary } from './binaryInput';
+import type { JsonValue } from '../schema/ref';
 
 /**
  * Multimodal type represents a value that holds multiple types of inputs.
@@ -47,13 +48,82 @@ import { UnstructuredBinary } from './binaryInput';
  */
 export type MultimodalAdvanced<T> = T[];
 
-export type Multimodal = MultimodalAdvanced<BasicModality>;
+/** Optional fields every standard part carries. */
+export interface PartAnnotations {
+  mediaType?: string;
+  filename?: string;
+  metadata?: Record<string, JsonValue>;
+}
+
+/** The content of a binary part: inline bytes or a URL reference. */
+export type BinaryPartContent = { tag: 'inline'; val: Uint8Array } | { tag: 'url'; val: string };
+
+/** One part of the standard multimodal value. */
+export type StandardPart =
+  | ({ tag: 'text'; text: string } & PartAnnotations)
+  | ({ tag: 'binary'; content: BinaryPartContent } & PartAnnotations)
+  | ({ tag: 'data'; data: JsonValue } & PartAnnotations);
+
+/**
+ * The standard multimodal value: text, binary and JSON data parts. It is the
+ * value that A2A, MCP and the other Golem protocols share, and the only input
+ * an A2A handler accepts. Declare it with `s.multimodal()`.
+ *
+ * ```ts
+ * const reply: Multimodal = [Multimodal.text('done'), Multimodal.data({ pages: 3 })];
+ * ```
+ */
+export type Multimodal = StandardPart[];
+
+export const Multimodal = {
+  text: (text: string, annotations?: PartAnnotations): StandardPart => ({
+    tag: 'text',
+    text,
+    ...annotations,
+  }),
+  binary: (bytes: Uint8Array, mediaType: string, annotations?: PartAnnotations): StandardPart => ({
+    tag: 'binary',
+    content: { tag: 'inline', val: bytes },
+    mediaType,
+    ...annotations,
+  }),
+  url: (url: string, annotations?: PartAnnotations): StandardPart => ({
+    tag: 'binary',
+    content: { tag: 'url', val: url },
+    ...annotations,
+  }),
+  data: (data: JsonValue, annotations?: PartAnnotations): StandardPart => ({
+    tag: 'data',
+    data,
+    ...annotations,
+  }),
+};
+
+/** A part of a {@link Multimodal} value. */
+export type BasicModality = StandardPart;
+
+/** A progress or artifact update that an A2A handler streams. Declare it with `s.taskUpdate()`. */
+export type TaskUpdate =
+  | { tag: 'progress'; parts: Multimodal }
+  | { tag: 'artifact'; id: string; parts: Multimodal; append: boolean; last: boolean };
+
+export const TaskUpdate = {
+  progress: (parts: Multimodal): TaskUpdate => ({ tag: 'progress', parts }),
+  /** An artifact update; `append` and `last` default to `false`. */
+  artifact: (
+    id: string,
+    parts: Multimodal,
+    options?: { append?: boolean; last?: boolean },
+  ): TaskUpdate => ({
+    tag: 'artifact',
+    id,
+    parts,
+    append: options?.append ?? false,
+    last: options?.last ?? false,
+  }),
+};
 
 export type MultimodalCustom<T> = MultimodalAdvanced<CustomModality<T>>;
-
-export type BasicModality =
-  | { tag: 'text'; val: UnstructuredText }
-  | { tag: 'binary'; val: UnstructuredBinary };
 
 export type CustomModality<T> =
   | { tag: 'text'; val: UnstructuredText }

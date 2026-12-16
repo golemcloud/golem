@@ -114,7 +114,9 @@ def main():
     (output / "moon.work").write_text(f'members = [{json.dumps(str(sdk))}, "./fixtures"]\n')
     (project / "moon.mod").write_text(f'name = "golemcloud/minimal_export_fixtures"\npreferred_target = "{target}"\nimport {{ "golemcloud/golem_sdk@0.5.1" }}\n')
     expected_exports = re.findall(r'"[^":\n]+:([^"\n]+)"', (sdk / "gen/moon.pkg").read_text())
-    expected_exports = sorted({s for s in expected_exports if "#" in s or s == "cabi_realloc"})
+    expected_exports = sorted({s for s in expected_exports
+                               if ("#" in s or s == "cabi_realloc")
+                               and "golem:api/oplog-processor@" not in s})
     summaries = {}
     for name, agents, tools_present in [("empty", False, False), ("tool", False, True), ("agent", True, False), ("mixed", True, True)]:
         package = project / name
@@ -139,7 +141,7 @@ def main():
         run("wasm-tools", "strip", "--all", wasm, "-o", stripped, cwd=output)
         embedded = output / f"{name}.embedded.wasm"
         component = output / f"{name}.component.wasm"
-        run("wasm-tools", "component", "embed", sdk / "wit", stripped, "--encoding", "utf16", "-o", embedded, cwd=output)
+        run("wasm-tools", "component", "embed", sdk / "wit", stripped, "--world", "agent-guest", "--encoding", "utf16", "-o", embedded, cwd=output)
         run("wasm-tools", "component", "new", embedded, "-o", component, cwd=output)
         run("wasm-tools", "validate", "--features", "all", component, cwd=output)
         abi = json.loads(run("node", Path(__file__).with_name("measure-minimal-exports.mjs"), wasm, json.dumps(expected_exports), str(int(agents)), str(int(tools_present)), cwd=output))

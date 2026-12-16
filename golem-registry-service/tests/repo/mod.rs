@@ -19,12 +19,15 @@ use golem_common::model::card::{
     CardId, CardManagedBy, CardManagedByAccountRoot, CardManagedByEnvironmentDefault,
 };
 use golem_common::model::environment::EnvironmentId;
+use golem_registry_service::config::OAuth2Config;
+use golem_registry_service::model::login::ExternalLogin;
 use golem_registry_service::repo::account::{AccountRepo, DbAccountRepo};
 use golem_registry_service::repo::account_resource_override::AccountResourceOverrideRepo;
 use golem_registry_service::repo::account_tree::AccountTreeRepo;
 use golem_registry_service::repo::account_usage::AccountUsageRepo;
 use golem_registry_service::repo::agent_secret::AgentSecretRepo;
 use golem_registry_service::repo::application::ApplicationRepo;
+use golem_registry_service::repo::audit_staging::{AuditStagingRepo, DbAuditStagingRepo};
 use golem_registry_service::repo::component::ComponentRepo;
 use golem_registry_service::repo::deployment::DeploymentRepo;
 use golem_registry_service::repo::environment::EnvironmentRepo;
@@ -46,6 +49,10 @@ use golem_registry_service::repo::model::environment::{
 };
 use golem_registry_service::repo::model::new_repo_uuid;
 use golem_registry_service::repo::model::plan::PlanRecord;
+use golem_registry_service::repo::oauth2_token::{DbOAuth2TokenRepo, OAuth2TokenRepo};
+use golem_registry_service::repo::oauth2_webflow_state::{
+    DbOAuth2WebflowStateRepo, OAuth2WebflowStateRepo,
+};
 use golem_registry_service::repo::plan::{DbPlanRepo, PlanRepo};
 use golem_registry_service::repo::plan_storage::PlanStorageRepo;
 use golem_registry_service::repo::plugin::PluginRepo;
@@ -53,18 +60,30 @@ use golem_registry_service::repo::registry_change::{
     ChangeEventId, DbRegistryChangeRepo, NewRegistryChangeEvent, RegistryChangeRepo,
 };
 use golem_registry_service::repo::retry_policy::RetryPolicyRepo;
+use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
 use golem_registry_service::repo::tool_middleware_release::ToolMiddlewareReleaseRepo;
 use golem_registry_service::repo::tool_release::ToolReleaseRepo;
 use golem_registry_service::services::account::AccountService;
 use golem_registry_service::services::account_usage::AccountUsageService;
+use golem_registry_service::services::audit_sink::RegistryAuditSink;
+use golem_registry_service::services::decision::Decisions;
+use golem_registry_service::services::oauth2::OAuth2Service;
+use golem_registry_service::services::oauth2_github_client::{
+    OAuth2GithubClient, OAuth2GithubClientError,
+};
 use golem_registry_service::services::plan::PlanService;
 use golem_registry_service::services::registry_change_notifier::RegistryChangeNotifier;
+use golem_registry_service::services::token::TokenService;
 use golem_service_base::db::Pool;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
+use golem_service_base::model::auth::audit::{
+    AuditRecord, AuditSink, AuditSinkError, DecisionAudit,
+};
 use golem_service_base::storage::blob::BlobStorage;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use test_r::{inherit_test_dep, sequential_suite};
 use uuid::Uuid;
 
@@ -76,6 +95,7 @@ pub mod plan_storage;
 pub mod postgres;
 pub mod resource_usage_reload;
 pub mod sqlite;
+mod volumes;
 
 inherit_test_dep!(Tracing);
 
@@ -91,6 +111,7 @@ pub struct Deps {
     pub agent_secret_repo: Box<dyn AgentSecretRepo>,
     pub retry_policy_repo: Box<dyn RetryPolicyRepo>,
     pub installation_repo: Box<dyn InstallationRepo>,
+    pub audit_staging_repo: Box<dyn AuditStagingRepo>,
     pub application_repo: Box<dyn ApplicationRepo>,
     pub environment_repo: Arc<dyn EnvironmentRepo>,
     pub blob_storage: Arc<dyn BlobStorage>,
@@ -254,7 +275,65 @@ impl Deps {
         }
     }
 
+    /// An OAuth2 service whose GitHub client returns `login` for every access token.
+    pub fn oauth2_service(&self, login: ExternalLogin) -> OAuth2Service {
+        match &self.test_db {
+            TestDb::Postgres(pool) => self.oauth2_service_for_pool(pool.clone(), login),
+            TestDb::Sqlite(pool) => self.oauth2_service_for_pool(pool.clone(), login),
+        }
+    }
+
+    fn oauth2_service_for_pool<DBP>(&self, pool: DBP, login: ExternalLogin) -> OAuth2Service
+    where
+        DBP: Pool + Clone + 'static,
+        DbAccountRepo<DBP>: AccountRepo + 'static,
+        DbPlanRepo<DBP>: PlanRepo + 'static,
+        DbTokenRepo<DBP>: TokenRepo + 'static,
+        DbOAuth2TokenRepo<DBP>: OAuth2TokenRepo + 'static,
+        DbOAuth2WebflowStateRepo<DBP>: OAuth2WebflowStateRepo + 'static,
+        DbAuditStagingRepo<DBP>: AuditStagingRepo + 'static,
+    {
+        let account_service = self.account_service_for_pool(pool.clone());
+        let token_service = Arc::new(TokenService::new(
+            Arc::new(DbTokenRepo::new(pool.clone())),
+            account_service.clone(),
+            self.test_registry_change_notifier(),
+            test_decisions(pool.clone()),
+        ));
+        OAuth2Service::new(
+            Arc::new(FixedLoginGithubClient { login }),
+            account_service,
+            token_service,
+            Arc::new(DbOAuth2TokenRepo::new(pool.clone())),
+            Arc::new(DbOAuth2WebflowStateRepo::new(pool)),
+            &OAuth2Config {
+                webflow_state_expiry: std::time::Duration::from_secs(600),
+                cli_redirect: url::Url::parse("https://golem.cloud").unwrap(),
+                allowed_redirect_domains: Vec::new(),
+            },
+        )
+        .unwrap()
+    }
+
     fn account_service_for_pool<DBP>(&self, pool: DBP) -> Arc<AccountService>
+    where
+        DBP: Pool + Clone + 'static,
+        DbAccountRepo<DBP>: AccountRepo + 'static,
+        DbPlanRepo<DBP>: PlanRepo + 'static,
+        DbAuditStagingRepo<DBP>: AuditStagingRepo + 'static,
+    {
+        self.account_service_for(pool.clone(), test_decisions(pool))
+    }
+
+    /// The account service, with `decisions` as its decision step.
+    pub fn account_service_with_decisions(&self, decisions: Decisions) -> Arc<AccountService> {
+        match &self.test_db {
+            TestDb::Postgres(pool) => self.account_service_for(pool.clone(), decisions),
+            TestDb::Sqlite(pool) => self.account_service_for(pool.clone(), decisions),
+        }
+    }
+
+    fn account_service_for<DBP>(&self, pool: DBP, decisions: Decisions) -> Arc<AccountService>
     where
         DBP: Pool + Clone + 'static,
         DbAccountRepo<DBP>: AccountRepo + 'static,
@@ -265,9 +344,7 @@ impl Deps {
             Arc::new(PlanService::new(Arc::new(DbPlanRepo::new(pool)))),
             golem_common::model::plan::PlanId(self.test_plan_id()),
             self.test_registry_change_notifier(),
-            golem_registry_service::services::decision::Decisions::new(
-                "https://golem.test".parse().unwrap(),
-            ),
+            decisions,
         ))
     }
 
@@ -365,6 +442,72 @@ impl Deps {
     }
 }
 
+/// The registry's decision step, with its audit records stored in the test database.
+pub fn test_decisions<DBP>(pool: DBP) -> Decisions
+where
+    DBP: Pool + 'static,
+    DbAuditStagingRepo<DBP>: AuditStagingRepo + 'static,
+{
+    Decisions::new(
+        "https://golem.test".parse().unwrap(),
+        DecisionAudit::new(
+            Arc::new(RegistryAuditSink::new(Arc::new(DbAuditStagingRepo::new(
+                pool,
+            )))),
+            Duration::from_secs(5),
+        ),
+    )
+}
+
+/// The registry's decision step, with an audit sink that cannot store any record.
+pub fn failing_decisions() -> Decisions {
+    Decisions::new(
+        "https://golem.test".parse().unwrap(),
+        DecisionAudit::new(Arc::new(FailingAuditSink), Duration::from_secs(5)),
+    )
+}
+
+struct FailingAuditSink;
+
+/// The registry's decision step, with an audit sink that keeps its records in memory, so that a
+/// test counts the records of one request.
+pub fn recording_decisions() -> (Decisions, Arc<RecordingAuditSink>) {
+    let sink = Arc::new(RecordingAuditSink::default());
+    let decisions = Decisions::new(
+        "https://golem.test".parse().unwrap(),
+        DecisionAudit::new(sink.clone(), Duration::from_secs(5)),
+    );
+    (decisions, sink)
+}
+
+#[derive(Default)]
+pub struct RecordingAuditSink {
+    records: std::sync::Mutex<Vec<AuditRecord>>,
+}
+
+impl RecordingAuditSink {
+    pub fn records(&self) -> Vec<AuditRecord> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditSink for RecordingAuditSink {
+    async fn record(&self, record: AuditRecord) -> Result<(), AuditSinkError> {
+        self.records.lock().unwrap().push(record);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditSink for FailingAuditSink {
+    async fn record(&self, _record: AuditRecord) -> Result<(), AuditSinkError> {
+        Err(AuditSinkError::Unavailable(
+            "the test sink stores nothing".to_string(),
+        ))
+    }
+}
+
 pub fn test_environment_default_card_record(environment_id: Uuid) -> CardRecord {
     CardRecord::creation(
         CardId::new(),
@@ -411,5 +554,34 @@ fn environment_ext(
         current_deployment_deployment_revision: scoped.current_deployment_deployment_revision,
         current_deployment_deployment_version: scoped.current_deployment_deployment_version,
         current_deployment_deployment_hash: scoped.current_deployment_deployment_hash,
+    }
+}
+
+struct FixedLoginGithubClient {
+    login: ExternalLogin,
+}
+
+#[async_trait::async_trait]
+impl OAuth2GithubClient for FixedLoginGithubClient {
+    async fn get_authorize_url(
+        &self,
+        _state: &golem_common::model::login::OAuth2WebflowStateId,
+    ) -> String {
+        String::new()
+    }
+
+    async fn exchange_code_for_token(
+        &self,
+        _code: &str,
+        _state: &golem_common::model::login::OAuth2WebflowStateId,
+    ) -> Result<String, OAuth2GithubClientError> {
+        Ok(String::new())
+    }
+
+    async fn get_external_login(
+        &self,
+        _access_token: &str,
+    ) -> Result<ExternalLogin, OAuth2GithubClientError> {
+        Ok(self.login.clone())
     }
 }

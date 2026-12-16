@@ -77,14 +77,15 @@ export async function unwrapSchemaValueStream(
           const result = await outcome
           if (result.tag === "err") {
             const failure = result.val
-            throw new StreamError(
-              failure.tag === "failed"
-                ? {
-                    tag: "failed",
-                    val: typedSchemaValueFromWit(failure.val),
-                  }
-                : failure,
-            )
+            throw new StreamError({
+              failure:
+                failure.tag === "failed"
+                  ? {
+                      tag: "failed",
+                      val: typedSchemaValueFromWit(failure.val),
+                    }
+                  : failure,
+            })
           }
           return { done: true, value: undefined }
         },

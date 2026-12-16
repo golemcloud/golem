@@ -19,16 +19,14 @@
 //! work in this module is establishing *why* that is the honest answer rather
 //! than the answer of an experiment that was never wired up.
 //!
-//! ## Skew is invisible to anything that judges its own timestamps
+//! ## Quota leases and scheduled actions
 //!
-//! A clock that is uniformly wrong is undetectable from inside. Every
-//! comparison a skewed pod makes between two of its own readings gives the
-//! right answer, because the error cancels. Only a comparison between *its*
-//! clock and *someone else's* can go wrong, so those comparisons are the entire
-//! surface a skew can attack, and there are exactly two of them on this
-//! platform.
+//! The executor sets a quota lease deadline from the grant duration and the
+//! local monotonic send time of the successful request. It uses that deadline
+//! for expiry and periodic renewal eligibility. Wall time can still affect
+//! waiter credit. The shard manager uses its own wall clock to reclaim grants.
 //!
-//! **The scheduler is not one of them.** An executor claims scheduled actions
+//! An executor claims scheduled actions
 //! `WHERE shard_id = ANY(...) AND available_at_ms <= now`, and shard sets are
 //! disjoint, so two executors can never contend for one action however far
 //! apart their clocks are. There is no lease to lose and no double fire to
@@ -36,40 +34,14 @@
 //! is aimed at the quota lease and not at the recurring schedules the ticket
 //! originally named.
 //!
-//! **The quota lease is.** The shard-manager mints `expires_at` on its own
-//! clock and the executor judges it on the executor's, in two places
-//! (`quota.rs`): whether to renew, and whether the lease is already dead. That
-//! asymmetry is the fault surface, and the platform already ships a fence for
-//! it — `LeaseEpoch` exists so "an executor must reject operations from a stale
-//! epoch". S19 asks whether the fence holds when the two clocks disagree.
-//!
-//! ## Why thirty seconds, and why backwards
-//!
-//! Not a round number picked for the ticket. On golem-dev the lease runs for
-//! `60s` and the executor renews once fewer than `20s` remain, so a renewal
-//! normally lands 40 seconds into a 60-second lease with 20 seconds of headroom.
-//! A skew smaller than that headroom keeps every renewal inside the valid window
-//! and the fault is inert. Thirty seconds overshoots it by ten, so the skewed
-//! executor renews **ten seconds after its own lease has, by the granting
-//! authority's clock, already expired** — and does so on every cycle, for the
-//! whole window.
-//!
-//! Backwards, because forwards does nothing. A clock that runs fast makes the
-//! executor renew *early*: more RPCs, no disagreement.
+//! The 30-second backward step does not shift the executor's quota lease
+//! renewal threshold. It can delay scheduled actions on that executor.
 //!
 //! ## Why the control group also needs quota agents
 //!
-//! The shard-manager's expiry is lazy. `reclaim_expired` runs only inside
-//! `acquire_lease` and `renew_lease`, and `renew_lease` refreshes the caller's
-//! own `expires_at` *before* it housekeeps. So a skewed executor renewing late
-//! rescues its own lease and nothing ever notices. The stale lease is only
-//! reclaimed if some *other* pod touches the same resource inside that
-//! ten-second window.
-//!
-//! This is why S19 departs from the ticket's "pin recurring agents to the
-//! skewed executor": the quota population has to span both executors. The
-//! skewed one holds the stale lease; the healthy one is what makes the
-//! disagreement real.
+//! S19 uses quota agents in both placement groups for the clock probes and
+//! quota latency cells. The control group contains agents outside the selected
+//! executor.
 //!
 //! ## What can actually be measured, and by whom
 //!

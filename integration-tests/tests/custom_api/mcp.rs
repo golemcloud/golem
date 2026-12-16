@@ -12,17 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::custom_api::http_test_context::{DomainEnvironment, per_database_test_context};
 use golem_client::api::RegistryServiceClient;
 use golem_common::base_model::agent::AgentTypeName;
-use golem_common::base_model::domain_registration::{Domain, DomainRegistrationCreation};
+use golem_common::base_model::domain_registration::Domain;
 use golem_common::base_model::mcp_deployment::{McpDeploymentAgentOptions, McpDeploymentCreation};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{EnvironmentOptions, TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use http::HeaderValue;
+use http::header::HOST;
 use integration_tests::mcp_client::McpClient;
+use rmcp::model::{
+    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion, Tool,
+};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Formatter};
-use test_r::{define_matrix_dimension, tag, test_dep};
+use test_r::{define_matrix_dimension, tag};
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(EnvBasedTestDependencies);
@@ -63,33 +73,132 @@ impl McpTestContext {
     fn mcp_host(&self) -> &'static str {
         "127.0.0.1"
     }
+
+    /// Calls the tool `name` and checks that the call did not fail.
+    async fn successful_tool_call(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
+        let client = self.connect_mcp_client().await?;
+        let result = client.call_tool(name, arguments).await?;
+        assert_eq!(
+            result["isError"],
+            json!(false),
+            "Tool {name} returned an error: {result:?}"
+        );
+        Ok(result)
+    }
+
+    /// Reads the resource at `uri` and checks that it has `expected_count` contents.
+    async fn resource_contents(
+        &self,
+        uri: &str,
+        expected_count: usize,
+    ) -> anyhow::Result<Vec<Value>> {
+        let client = self.connect_mcp_client().await?;
+        let result = client.read_resource(uri).await?;
+        let contents = result["contents"].as_array().unwrap().clone();
+        assert_eq!(
+            contents.len(),
+            expected_count,
+            "Unexpected content count for {uri}: {contents:?}"
+        );
+        Ok(contents)
+    }
+
+    /// Gets the prompt `name`, checks that it is one user message, and returns its text.
+    async fn user_prompt_text(&self, name: &str) -> anyhow::Result<String> {
+        let client = self.connect_mcp_client().await?;
+        let result = client.get_prompt(name).await?;
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "Prompt {name} messages: {messages:?}");
+        assert_eq!(
+            messages[0]["role"].as_str(),
+            Some("user"),
+            "Prompt {name} messages: {messages:?}"
+        );
+        Ok(messages[0]["content"]["text"].as_str().unwrap().to_string())
+    }
+}
+
+/// The agent types that the MCP deployment exposes.
+const MCP_AGENTS: [&str; 4] = [
+    "WeatherAgent",
+    "WeatherAgentSingleton",
+    "StaticResource",
+    "DynamicResource",
+];
+
+/// Base64 of the `[1, 2, 3]` image bytes that the guest returns.
+const SAMPLE_PNG_BASE64: &str = "AQID";
+
+/// The string values of `item[key]` for the items that have one, sorted.
+fn sorted_names(items: &[Value], key: &str) -> Vec<String> {
+    let mut names: Vec<String> = items
+        .iter()
+        .filter_map(|item| item[key].as_str().map(String::from))
+        .collect();
+    names.sort();
+    names
+}
+
+fn assert_listed(names: &[String], expected: &[&str], what: &str) {
+    let missing: Vec<&str> = expected
+        .iter()
+        .copied()
+        .filter(|name| !names.iter().any(|listed| listed == name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Expected {what} {missing:?} in {names:?}"
+    );
+}
+
+fn assert_not_listed(names: &[String], rejected: &[&str], what: &str) {
+    let unexpected: Vec<&str> = rejected
+        .iter()
+        .copied()
+        .filter(|name| names.iter().any(|listed| listed == name))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "Unexpected {what} {unexpected:?} in {names:?}"
+    );
+}
+
+/// Checks that `content` is JSON text that parses to `expected`.
+fn assert_json_text(content: &Value, expected: Value) {
+    assert_eq!(
+        content["mimeType"].as_str(),
+        Some("application/json"),
+        "{content:?}"
+    );
+    let text = content["text"].as_str().unwrap();
+    let json_value: Value = serde_json::from_str(text)
+        .unwrap_or_else(|error| panic!("Content text {text:?} is not JSON: {error}"));
+    assert_eq!(json_value, expected);
+}
+
+/// Checks that `content` is the sample PNG with its base64 data in `field`.
+fn assert_sample_png(content: &Value, field: &str) {
+    assert_eq!(content["mimeType"], "image/png", "{content:?}");
+    assert_eq!(content[field], SAMPLE_PNG_BASE64, "{content:?}");
+}
+
+fn assert_unknown_location(value: &Value) {
+    assert_eq!(value["lat"], json!(0.0));
+    assert_eq!(value["long"], json!(0.0));
+    assert_eq!(value["country"], "Unknown");
+    assert_eq!(value["population"], "0");
 }
 
 async fn build_test_context(deps: &EnvBasedTestDependencies) -> McpTestContext {
-    let user = deps.user().await.unwrap().with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user
-        .app_and_env_custom(&EnvironmentOptions {
-            security_overrides: true,
-            version_check: false,
-            compatibility_check: false,
-        })
-        .await
-        .unwrap();
+    let DomainEnvironment {
+        user,
+        environment,
+        domain,
+        client,
+        ..
+    } = DomainEnvironment::create(deps).await.unwrap();
 
-    let domain = Domain(format!("{}.golem.cloud", env.id));
-
-    client
-        .create_domain_registration(
-            &env.id.0,
-            &DomainRegistrationCreation {
-                domain: domain.clone(),
-            },
-        )
-        .await
-        .unwrap();
-
-    user.component(&env.id, "golem_it_mcp_release")
+    user.component(&environment.id, "golem_it_mcp_release")
         .name("golem-it:mcp")
         .store()
         .await
@@ -98,32 +207,20 @@ async fn build_test_context(deps: &EnvBasedTestDependencies) -> McpTestContext {
     let mcp_deployment_creation = McpDeploymentCreation {
         domain: domain.clone(),
         tools: BTreeMap::new(),
-        agents: BTreeMap::from_iter(vec![
+        agents: BTreeMap::from_iter(MCP_AGENTS.map(|agent| {
             (
-                AgentTypeName("WeatherAgent".to_string()),
+                AgentTypeName(agent.to_string()),
                 McpDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("WeatherAgentSingleton".to_string()),
-                McpDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("StaticResource".to_string()),
-                McpDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("DynamicResource".to_string()),
-                McpDeploymentAgentOptions::default(),
-            ),
-        ]),
+            )
+        })),
     };
 
     client
-        .create_mcp_deployment(&env.id.0, &mcp_deployment_creation)
+        .create_mcp_deployment(&environment.id.0, &mcp_deployment_creation)
         .await
         .unwrap();
 
-    user.deploy_environment(env.id).await.unwrap();
+    user.deploy_environment(environment.id).await.unwrap();
 
     McpTestContext {
         domain,
@@ -132,24 +229,7 @@ async fn build_test_context(deps: &EnvBasedTestDependencies) -> McpTestContext {
     }
 }
 
-#[test_dep(scope = PerWorker)]
-async fn test_context(deps: &EnvBasedTestDependencies) -> McpTestContext {
-    build_test_context(deps).await
-}
-
-#[test_dep(scope = PerWorker, tagged_as = "postgres")]
-async fn test_context_postgres(
-    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
-) -> McpTestContext {
-    build_test_context(deps).await
-}
-
-#[test_dep(scope = PerWorker, tagged_as = "sqlite")]
-async fn test_context_sqlite(
-    #[tagged_as("sqlite")] deps: &EnvBasedTestDependencies,
-) -> McpTestContext {
-    build_test_context(deps).await
-}
+per_database_test_context!(McpTestContext, build_test_context);
 
 define_matrix_dimension!(db: McpTestContext -> "postgres", "sqlite");
 
@@ -180,45 +260,49 @@ async fn list_tools(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()>
     let client = ctx.connect_mcp_client().await?;
     let tools = client.list_tools().await?;
 
-    let tool_names: Vec<String> = tools
-        .iter()
-        .filter_map(|t| t["name"].as_str().map(String::from))
-        .collect();
+    let tool_names = sorted_names(&tools, "name");
 
     // WeatherAgent tools (with constructor param "name")
-    assert!(
-        tool_names.contains(&"WeatherAgent-get_weather_report_for_city".to_string()),
-        "Expected WeatherAgent-get_weather_report_for_city in {:?}",
-        tool_names
+    assert_listed(
+        &tool_names,
+        &[
+            "WeatherAgent-get_weather_report_for_city",
+            "WeatherAgent-get_weather_report_for_city_with_images",
+            "WeatherAgent-get_weather_report_for_city_text",
+            "WeatherAgent-get_snow_fall_image_for_city",
+            "WeatherAgent-get_lat_long_for_city",
+        ],
+        "WeatherAgent tools",
     );
-    assert!(
-        tool_names.contains(&"WeatherAgent-get_weather_report_for_city_with_images".to_string())
-    );
-    assert!(tool_names.contains(&"WeatherAgent-get_weather_report_for_city_text".to_string()));
-    assert!(tool_names.contains(&"WeatherAgent-get_snow_fall_image_for_city".to_string()));
-    assert!(tool_names.contains(&"WeatherAgent-get_lat_long_for_city".to_string()));
-    assert!(
-        !tool_names.contains(&"WeatherAgent-stream_weather_report_for_city".to_string()),
-        "Streaming methods must not be exported as tools: {:?}",
-        tool_names
+    assert_not_listed(
+        &tool_names,
+        &["WeatherAgent-stream_weather_report_for_city"],
+        "streaming methods exported as tools",
     );
 
     // WeatherAgentSingleton tools (no constructor params)
-    assert!(tool_names.contains(&"WeatherAgentSingleton-get_weather_report_for_city".to_string()));
-    assert!(
-        tool_names
-            .contains(&"WeatherAgentSingleton-get_weather_report_for_city_with_images".to_string())
+    assert_listed(
+        &tool_names,
+        &[
+            "WeatherAgentSingleton-get_weather_report_for_city",
+            "WeatherAgentSingleton-get_weather_report_for_city_with_images",
+            "WeatherAgentSingleton-get_weather_report_for_city_text",
+            "WeatherAgentSingleton-get_snow_fall_image_for_city",
+            "WeatherAgentSingleton-get_lat_long_for_city",
+        ],
+        "WeatherAgentSingleton tools",
     );
-    assert!(
-        tool_names.contains(&"WeatherAgentSingleton-get_weather_report_for_city_text".to_string())
-    );
-    assert!(tool_names.contains(&"WeatherAgentSingleton-get_snow_fall_image_for_city".to_string()));
-    assert!(tool_names.contains(&"WeatherAgentSingleton-get_lat_long_for_city".to_string()));
 
     // StaticResource and DynamicResource methods are read-only and have no input params,
     // so they are exposed as resources, not tools.
-    assert!(!tool_names.iter().any(|n| n.starts_with("StaticResource")));
-    assert!(!tool_names.iter().any(|n| n.starts_with("DynamicResource")));
+    assert!(
+        !tool_names.iter().any(|n| n.starts_with("StaticResource")),
+        "StaticResource methods must not be tools: {tool_names:?}"
+    );
+    assert!(
+        !tool_names.iter().any(|n| n.starts_with("DynamicResource")),
+        "DynamicResource methods must not be tools: {tool_names:?}"
+    );
 
     Ok(())
 }
@@ -228,21 +312,13 @@ async fn list_tools(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()>
 async fn mcp_deployment_is_served_on_the_custom_request_port(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let tool_names = |tools: Vec<Value>| -> Vec<String> {
-        let mut names: Vec<String> = tools
-            .iter()
-            .filter_map(|t| t["name"].as_str().map(String::from))
-            .collect();
-        names.sort();
-        names
-    };
-
-    let on_mcp_port = tool_names(ctx.connect_mcp_client().await?.list_tools().await?);
-    let on_custom_request_port = tool_names(
-        ctx.connect_mcp_client_on(ctx.custom_request_port)
+    let on_mcp_port = sorted_names(&ctx.connect_mcp_client().await?.list_tools().await?, "name");
+    let on_custom_request_port = sorted_names(
+        &ctx.connect_mcp_client_on(ctx.custom_request_port)
             .await?
             .list_tools()
             .await?,
+        "name",
     );
     assert!(!on_mcp_port.is_empty());
     assert_eq!(on_custom_request_port, on_mcp_port);
@@ -328,21 +404,11 @@ async fn any_port_serves_any_request(
 async fn rmcp_client(
     ctx: &McpTestContext,
     port: u16,
-    revision: rmcp::model::ProtocolVersion,
-) -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig>> {
-    use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
-    use rmcp::transport::StreamableHttpClientTransport;
-    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-    use rmcp::{ClientLifecycleMode, ClientServiceExt, ServiceExt};
-
+    revision: ProtocolVersion,
+) -> anyhow::Result<RunningService<RoleClient, ClientConfig>> {
     let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(ctx.mcp_url(port)).custom_headers(
-            [(
-                http::header::HOST,
-                http::HeaderValue::from_str(&ctx.domain.0)?,
-            )]
-            .into(),
-        ),
+        StreamableHttpClientTransportConfig::with_uri(ctx.mcp_url(port))
+            .custom_headers([(HOST, HeaderValue::from_str(&ctx.domain.0)?)].into()),
     );
     let config = ClientConfig::new(
         ClientCapabilities::default(),
@@ -371,15 +437,13 @@ async fn rmcp_client(
 async fn a_2026_client_and_a_2025_client_list_and_call_the_same_tools(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    use rmcp::model::{CallToolRequestParams, ProtocolVersion};
-
     let modern = rmcp_client(ctx, ctx.mcp_port, ProtocolVersion::V_2026_07_28).await?;
     let legacy = rmcp_client(ctx, ctx.custom_request_port, ProtocolVersion::V_2025_06_18).await?;
-    let names = |tools: Vec<rmcp::model::Tool>| {
+    let names = |tools: Vec<Tool>| {
         tools
             .into_iter()
             .map(|tool| tool.name.into_owned())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
     };
     let modern_tools = names(modern.list_all_tools().await?);
     let legacy_tools = names(legacy.list_all_tools().await?);
@@ -473,16 +537,13 @@ async fn session_methods_and_unserved_revisions_create_nothing(
 async fn call_tool_weather_agent_string(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .call_tool(
+    let result = ctx
+        .successful_tool_call(
             "WeatherAgent-get_weather_report_for_city",
             json!({ "name": "test-agent", "city": "Sydney" }),
         )
         .await?;
 
-    assert_eq!(result["isError"], json!(false));
     assert_eq!(
         result["structuredContent"]["value"],
         json!("Agent test-agent: This is a weather report for Sydney")
@@ -496,16 +557,12 @@ async fn call_tool_weather_agent_string(
 async fn call_tool_weather_agent_multimodal(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .call_tool(
+    let result = ctx
+        .successful_tool_call(
             "WeatherAgent-get_weather_report_for_city_with_images",
             json!({ "name": "test-agent", "city": "Sydney" }),
         )
         .await?;
-
-    assert_eq!(result["isError"], json!(false));
 
     let multimodal_array = &result["content"].as_array().unwrap();
 
@@ -520,10 +577,7 @@ async fn call_tool_weather_agent_multimodal(
             .contains("snow fall in Sydney")
     );
 
-    let image_content = &multimodal_array[1];
-
-    assert_eq!(image_content["data"].as_str().unwrap(), "AQID");
-    assert_eq!(image_content["mimeType"].as_str().unwrap(), "image/png");
+    assert_sample_png(&multimodal_array[1], "data");
 
     Ok(())
 }
@@ -533,16 +587,12 @@ async fn call_tool_weather_agent_multimodal(
 async fn call_tool_weather_agent_unstructured_text(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .call_tool(
+    let result = ctx
+        .successful_tool_call(
             "WeatherAgent-get_weather_report_for_city_text",
             json!({ "name": "test-agent", "city": "Sydney" }),
         )
         .await?;
-
-    assert_eq!(result["isError"], json!(false));
 
     let unstructured_text = &result["content"].as_array().unwrap();
 
@@ -561,22 +611,14 @@ async fn call_tool_weather_agent_unstructured_text(
 async fn call_tool_weather_agent_unstructured_binary(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .call_tool(
+    let result = ctx
+        .successful_tool_call(
             "WeatherAgent-get_snow_fall_image_for_city",
             json!({ "name": "test-agent", "city": "Sydney" }),
         )
         .await?;
 
-    assert_eq!(result["isError"], json!(false));
-
-    let contents = &result["content"];
-
-    // Binary data is base64 encoded: vec![1, 2, 3] -> "AQID"
-    assert_eq!(contents[0]["data"], "AQID");
-    assert_eq!(contents[0]["mimeType"], "image/png");
+    assert_sample_png(&result["content"][0], "data");
 
     Ok(())
 }
@@ -586,22 +628,14 @@ async fn call_tool_weather_agent_unstructured_binary(
 async fn call_tool_weather_agent_component_model(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .call_tool(
+    let result = ctx
+        .successful_tool_call(
             "WeatherAgent-get_lat_long_for_city",
             json!({ "name": "test-agent", "city": "Sydney" }),
         )
         .await?;
 
-    assert_eq!(result["isError"], json!(false));
-    let structured = &result["structuredContent"]["value"];
-
-    assert_eq!(structured["lat"], json!(0.0));
-    assert_eq!(structured["long"], json!(0.0));
-    assert_eq!(structured["country"], "Unknown");
-    assert_eq!(structured["population"], "0");
+    assert_unknown_location(&result["structuredContent"]["value"]);
 
     Ok(())
 }
@@ -609,16 +643,13 @@ async fn call_tool_weather_agent_component_model(
 #[test]
 #[tracing::instrument]
 async fn call_tool_singleton_string(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .call_tool(
+    let result = ctx
+        .successful_tool_call(
             "WeatherAgentSingleton-get_weather_report_for_city",
             json!({ "city": "Darwin" }),
         )
         .await?;
 
-    assert_eq!(result["isError"], json!(false));
     assert_eq!(
         result["structuredContent"]["value"],
         json!("This is a weather report for Darwin.")
@@ -632,23 +663,14 @@ async fn call_tool_singleton_string(#[dimension(db)] ctx: &McpTestContext) -> an
 async fn call_tool_singleton_component_model(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .call_tool(
+    let result = ctx
+        .successful_tool_call(
             "WeatherAgentSingleton-get_lat_long_for_city",
             json!({ "city": "Darwin" }),
         )
         .await?;
 
-    assert_eq!(result["isError"], json!(false));
-
-    let location = &result["structuredContent"]["value"];
-
-    assert_eq!(location["lat"], json!(0.0));
-    assert_eq!(location["long"], json!(0.0));
-    assert_eq!(location["country"], "Unknown");
-    assert_eq!(location["population"], "0");
+    assert_unknown_location(&result["structuredContent"]["value"]);
 
     Ok(())
 }
@@ -659,35 +681,29 @@ async fn list_resources(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result
     let client = ctx.connect_mcp_client().await?;
     let resources = client.list_resources().await?;
 
-    let resource_uris: Vec<String> = resources
-        .iter()
-        .filter_map(|r| r["uri"].as_str().map(String::from))
-        .collect();
+    let resource_uris = sorted_names(&resources, "uri");
 
-    assert!(
-        resource_uris.contains(&"golem://StaticResource/get_static_weather_report".to_string()),
-        "Expected static weather report resource in {:?}",
-        resource_uris
+    assert_listed(
+        &resource_uris,
+        &[
+            "golem://StaticResource/get_static_weather_report",
+            "golem://StaticResource/get_static_weather_report_with_images",
+            "golem://StaticResource/get_static_weather_report_text",
+            "golem://StaticResource/get_static_now_fall_image",
+        ],
+        "static weather report resources",
     );
-    assert!(
-        resource_uris
-            .contains(&"golem://StaticResource/get_static_weather_report_with_images".to_string())
-    );
-    assert!(
-        resource_uris
-            .contains(&"golem://StaticResource/get_static_weather_report_text".to_string())
-    );
-    assert!(
-        resource_uris.contains(&"golem://StaticResource/get_static_now_fall_image".to_string())
-    );
-    assert!(
-        !resource_uris.contains(&"golem://WeatherAgent/stream_weather_report_for_city".to_string())
+    assert_not_listed(
+        &resource_uris,
+        &["golem://WeatherAgent/stream_weather_report_for_city"],
+        "streaming method resources",
     );
 
     assert!(
         !resource_uris
             .iter()
-            .any(|u| u.starts_with("golem://DynamicResource"))
+            .any(|u| u.starts_with("golem://DynamicResource")),
+        "DynamicResource methods must be templates, not resources: {resource_uris:?}"
     );
 
     Ok(())
@@ -699,30 +715,22 @@ async fn list_resource_templates(#[dimension(db)] ctx: &McpTestContext) -> anyho
     let client = ctx.connect_mcp_client().await?;
     let templates = client.list_resource_templates().await?;
 
-    let template_uris: Vec<String> = templates
-        .iter()
-        .filter_map(|t| t["uriTemplate"].as_str().map(String::from))
-        .collect();
+    let template_uris = sorted_names(&templates, "uriTemplate");
 
-    assert!(
-        template_uris.contains(&"golem://DynamicResource/get_weather_report/{name}".to_string()),
-        "Expected dynamic weather report template in {:?}",
-        template_uris
+    assert_listed(
+        &template_uris,
+        &[
+            "golem://DynamicResource/get_weather_report/{name}",
+            "golem://DynamicResource/get_weather_report_with_images/{name}",
+            "golem://DynamicResource/get_weather_report_text/{name}",
+            "golem://DynamicResource/get_snow_fall_image/{name}",
+        ],
+        "dynamic weather report templates",
     );
-    assert!(
-        template_uris
-            .contains(&"golem://DynamicResource/get_weather_report_with_images/{name}".to_string())
-    );
-    assert!(
-        template_uris
-            .contains(&"golem://DynamicResource/get_weather_report_text/{name}".to_string())
-    );
-    assert!(
-        template_uris.contains(&"golem://DynamicResource/get_snow_fall_image/{name}".to_string())
-    );
-    assert!(
-        !template_uris
-            .contains(&"golem://WeatherAgent/stream_weather_report_for_city/{name}".to_string())
+    assert_not_listed(
+        &template_uris,
+        &["golem://WeatherAgent/stream_weather_report_for_city/{name}"],
+        "streaming method templates",
     );
 
     Ok(())
@@ -731,21 +739,13 @@ async fn list_resource_templates(#[dimension(db)] ctx: &McpTestContext) -> anyho
 #[test]
 #[tracing::instrument]
 async fn read_static_resource_string(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .read_resource("golem://StaticResource/get_static_weather_report")
+    let contents = ctx
+        .resource_contents("golem://StaticResource/get_static_weather_report", 1)
         .await?;
 
-    let contents = result["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 1);
-
-    assert_eq!(contents[0]["mimeType"].as_str(), Some("application/json"));
-    let text = contents[0]["text"].as_str().unwrap();
-    let json_value: Value = serde_json::from_str(text)?;
-    assert_eq!(
-        json_value,
-        json!("Sydney: Sunny, Darwin: Rainy, Hobart: Cloudy")
+    assert_json_text(
+        &contents[0],
+        json!("Sydney: Sunny, Darwin: Rainy, Hobart: Cloudy"),
     );
 
     Ok(())
@@ -756,14 +756,9 @@ async fn read_static_resource_string(#[dimension(db)] ctx: &McpTestContext) -> a
 async fn read_static_resource_unstructured_text(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .read_resource("golem://StaticResource/get_static_weather_report_text")
+    let contents = ctx
+        .resource_contents("golem://StaticResource/get_static_weather_report_text", 1)
         .await?;
-
-    let contents = result["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 1);
 
     let text = contents[0]["text"].as_str().unwrap();
     assert!(
@@ -779,19 +774,11 @@ async fn read_static_resource_unstructured_text(
 #[test]
 #[tracing::instrument]
 async fn read_static_resource_binary(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .read_resource("golem://StaticResource/get_static_now_fall_image")
+    let contents = ctx
+        .resource_contents("golem://StaticResource/get_static_now_fall_image", 1)
         .await?;
 
-    let contents = result["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 1);
-
-    assert_eq!(contents[0]["mimeType"].as_str(), Some("image/png"));
-
-    // vec![1, 2, 3] encoded as base64 = "AQID"
-    assert_eq!(contents[0]["blob"].as_str(), Some("AQID"));
+    assert_sample_png(&contents[0], "blob");
 
     Ok(())
 }
@@ -801,14 +788,12 @@ async fn read_static_resource_binary(#[dimension(db)] ctx: &McpTestContext) -> a
 async fn read_static_resource_multimodal(
     #[dimension(db)] ctx: &McpTestContext,
 ) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .read_resource("golem://StaticResource/get_static_weather_report_with_images")
+    let contents = ctx
+        .resource_contents(
+            "golem://StaticResource/get_static_weather_report_with_images",
+            2,
+        )
         .await?;
-
-    let contents = result["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 2);
 
     let text = contents[0]["text"].as_str().unwrap();
     assert!(
@@ -818,8 +803,7 @@ async fn read_static_resource_multimodal(
         text
     );
 
-    assert_eq!(contents[1]["mimeType"].as_str(), Some("image/png"));
-    assert_eq!(contents[1]["blob"].as_str(), Some("AQID"));
+    assert_sample_png(&contents[1], "blob");
 
     Ok(())
 }
@@ -827,21 +811,13 @@ async fn read_static_resource_multimodal(
 #[test]
 #[tracing::instrument]
 async fn read_dynamic_resource_string(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .read_resource("golem://DynamicResource/get_weather_report/test-city")
+    let contents = ctx
+        .resource_contents("golem://DynamicResource/get_weather_report/test-city", 1)
         .await?;
 
-    let contents = result["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 1);
-
-    assert_eq!(contents[0]["mimeType"].as_str(), Some("application/json"));
-    let text = contents[0]["text"].as_str().unwrap();
-    let json_value: Value = serde_json::from_str(text)?;
-    assert_eq!(
-        json_value,
-        json!("This is a dynamic weather report for test-city.")
+    assert_json_text(
+        &contents[0],
+        json!("This is a dynamic weather report for test-city."),
     );
 
     Ok(())
@@ -850,17 +826,11 @@ async fn read_dynamic_resource_string(#[dimension(db)] ctx: &McpTestContext) -> 
 #[test]
 #[tracing::instrument]
 async fn read_dynamic_resource_binary(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .read_resource("golem://DynamicResource/get_snow_fall_image/test-city")
+    let contents = ctx
+        .resource_contents("golem://DynamicResource/get_snow_fall_image/test-city", 1)
         .await?;
 
-    let contents = result["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 1);
-
-    assert_eq!(contents[0]["mimeType"].as_str(), Some("image/png"));
-    assert_eq!(contents[0]["blob"].as_str(), Some("AQID"));
+    assert_sample_png(&contents[0], "blob");
 
     Ok(())
 }
@@ -871,26 +841,17 @@ async fn list_prompts(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<(
     let client = ctx.connect_mcp_client().await?;
     let prompts = client.list_prompts().await?;
 
-    let prompt_names: Vec<String> = prompts
-        .iter()
-        .filter_map(|p| p["name"].as_str().map(String::from))
-        .collect();
+    let prompt_names = sorted_names(&prompts, "name");
 
-    assert!(
-        prompt_names.contains(&"WeatherAgent".to_string()),
-        "Expected WeatherAgent prompt in {:?}",
-        prompt_names
+    assert_listed(
+        &prompt_names,
+        &["WeatherAgent", "WeatherAgent-get_weather_report_for_city"],
+        "WeatherAgent prompts",
     );
-
-    assert!(
-        prompt_names.contains(&"WeatherAgent-get_weather_report_for_city".to_string()),
-        "Expected WeatherAgent-get_weather_report_for_city prompt in {:?}",
-        prompt_names
-    );
-    assert!(
-        !prompt_names.contains(&"WeatherAgent-stream_weather_report_for_city".to_string()),
-        "Streaming method prompts must not be exported: {:?}",
-        prompt_names
+    assert_not_listed(
+        &prompt_names,
+        &["WeatherAgent-stream_weather_report_for_city"],
+        "streaming method prompts",
     );
 
     Ok(())
@@ -899,15 +860,7 @@ async fn list_prompts(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<(
 #[test]
 #[tracing::instrument]
 async fn get_prompt_agent_level(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client.get_prompt("WeatherAgent").await?;
-
-    let messages = result["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["role"].as_str(), Some("user"));
-
-    let text = messages[0]["content"]["text"].as_str().unwrap();
+    let text = ctx.user_prompt_text("WeatherAgent").await?;
     assert_eq!(
         text,
         "You are a weather agent. Help the user get weather information for cities."
@@ -919,17 +872,9 @@ async fn get_prompt_agent_level(#[dimension(db)] ctx: &McpTestContext) -> anyhow
 #[test]
 #[tracing::instrument]
 async fn get_prompt_method(#[dimension(db)] ctx: &McpTestContext) -> anyhow::Result<()> {
-    let client = ctx.connect_mcp_client().await?;
-
-    let result = client
-        .get_prompt("WeatherAgent-get_weather_report_for_city")
+    let text = ctx
+        .user_prompt_text("WeatherAgent-get_weather_report_for_city")
         .await?;
-
-    let messages = result["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["role"].as_str(), Some("user"));
-
-    let text = messages[0]["content"]["text"].as_str().unwrap();
     let expected = "Get a weather report for a specific city\n\n\
                     Expected JSON input properties: name, city\n\n\
                     output hint: JSON";

@@ -93,7 +93,10 @@ fn metadata_strategy() -> impl Strategy<Value = MetadataEnvelope> {
             |(doc, aliases, examples, deprecated, role)| MetadataEnvelope {
                 doc,
                 aliases,
-                examples,
+                examples: examples
+                    .iter()
+                    .map(|text| serde_json::to_string(text).unwrap())
+                    .collect(),
                 deprecated,
                 role,
             },
@@ -440,15 +443,15 @@ fn secret_value_strategy() -> BoxedStrategy<SchemaValue> {
     (
         any::<u128>(),
         option::of(vec(ident_strategy(), 0..3)),
-        any::<u64>(),
         datetime_strategy(),
         option::of(ident_strategy()),
     )
-        .prop_map(|(id, config_key, version, resolved_at, category)| {
+        .prop_map(|(id, config_key, resolved_at, category)| {
             SchemaValue::Secret(SecretValuePayload {
                 secret_id: uuid::Uuid::from_u128(id),
+                environment_id: uuid::Uuid::from_u128(id.rotate_left(17)).into(),
+                owner: crate::schema::schema_value::SecretOwner::Environment,
                 config_key,
-                version,
                 resolved_at,
                 category,
             })

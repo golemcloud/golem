@@ -28,6 +28,8 @@ service RegistryService {
   // auth api
   rpc AuthenticateToken (AuthenticateTokenRequest) returns (AuthenticateTokenResponse);
   rpc AuthorizeEnvironment (AuthorizeEnvironmentRequest) returns (AuthorizeEnvironmentResponse);
+  // Stores the audit record of one authorization decision in the registry's staging table.
+  rpc RecordAudit (RecordAuditRequest) returns (RecordAuditResponse);
 
   // installation api
   rpc GetGolemIssuer (GetGolemIssuerRequest) returns (GetGolemIssuerResponse);
@@ -60,6 +62,8 @@ service RegistryService {
   rpc ResolveAgentTypeName (ResolveAgentTypeNameRequest) returns (ResolveAgentTypeNameResponse);
   // Resolves a retained tool name, including tools that are no longer deployed.
   rpc ResolveToolTypeId (ResolveToolTypeIdRequest) returns (ResolveToolTypeIdResponse);
+  // Fresh standalone invocation only. Discovery and retained-ID lookup never allocate.
+  rpc AllocateImportedToolTypeId (AllocateImportedToolTypeIdRequest) returns (AllocateImportedToolTypeIdResponse);
   // Resolves an agent type of the environment's current deployment by name.
   rpc GetDeployedAgentType (GetDeployedAgentTypeRequest) returns (GetDeployedAgentTypeResponse);
 
@@ -67,6 +71,8 @@ service RegistryService {
   rpc GetActiveRoutesForDomain (GetActiveRoutesForDomainRequest) returns (GetActiveRoutesForDomainResponse);
   rpc GetActiveMcpForDomain (GetActiveMcpForDomainRequest) returns (GetActiveMcpForDomainResponse);
   rpc GetCurrentEnvironmentState (GetCurrentEnvironmentStateRequest) returns (GetCurrentEnvironmentStateResponse);
+  // Internal metadata for subsequent resource authorization, without an environment View grant.
+  rpc GetEnvironmentOwner (GetEnvironmentOwnerRequest) returns (GetEnvironmentOwnerResponse);
   rpc GetAgentSecretRevision (GetAgentSecretRevisionRequest) returns (GetAgentSecretRevisionResponse);
 
   // quotas api
@@ -109,6 +115,18 @@ message AuthenticateTokenResponse {
 
 message AuthenticateTokenSuccessResponse {
     golem.auth.AuthCtx auth_ctx = 1;
+}
+
+message RecordAuditRequest {
+  // The record in its JSON form; a record whose event is already stored is kept as it is.
+  string record = 1;
+}
+
+message RecordAuditResponse {
+  oneof result {
+    golem.common.Empty success = 1;
+    RegistryServiceError error = 2;
+  }
 }
 
 message GetGolemIssuerRequest {
@@ -487,6 +505,27 @@ message ResolveToolTypeIdRequest {
   string tool_name = 2;
 }
 
+message AllocateImportedToolTypeIdRequest {
+  golem.common.EnvironmentId environment_id = 1;
+  golem.component.ComponentId component_id = 2;
+  uint64 component_revision = 3;
+  string tool_name = 4;
+  repeated string command_path = 5;
+  golem.common.UUID unique = 6;
+  optional string method_name = 7;
+  golem.auth.AuthCtx auth_ctx = 8;
+}
+
+message AllocateImportedToolTypeIdResponse {
+  oneof result {
+    // A retained ID, or a permitted allocation committed by this call.
+    uint32 allowed_type_id = 1;
+    // The exact denied candidate; no row is inserted or reserved for it.
+    uint32 denied_type_id = 2;
+    RegistryServiceError error = 3;
+  }
+}
+
 message ResolveToolTypeIdResponse {
   oneof result {
     ResolveToolTypeIdSuccessResponse success = 1;
@@ -585,6 +624,23 @@ message GetCurrentEnvironmentStateResponse {
 
 message GetCurrentEnvironmentStateSuccessResponse {
   EnvironmentState environment_state = 1;
+}
+
+message GetEnvironmentOwnerRequest {
+  golem.common.EnvironmentId environment_id = 1;
+}
+
+message GetEnvironmentOwnerResponse {
+  oneof result {
+    GetEnvironmentOwnerSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message GetEnvironmentOwnerSuccessResponse {
+  string account = 1;
+  string application = 2;
+  string environment = 3;
 }
 
 message GetAgentSecretRevisionRequest {

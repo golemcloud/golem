@@ -154,10 +154,11 @@ pub fn merge_graph_defs(
 
 ///|
 /// An agent-level merged graph: a shared def registry plus the roots it backs.
+#derive(Debug, Eq)
 pub(all) struct MergedAgentGraph {
   defs : Array[SchemaTypeDef]
   roots : Array[SchemaType]
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend MergedAgentGraph with Debug::{to_repr}

@@ -1,6 +1,10 @@
 use super::*;
+use golem_test_framework::dsl::GATE_TIMEOUT;
 use pretty_assertions::assert_eq;
 use test_r::test;
+
+/// The usage batch interval of these tests: the batches run on their own.
+const BATCH_INTERVAL: Duration = Duration::from_millis(10);
 
 async fn resource_metering_configuration_controls_startup_and_invocation(
     last_unique_id: &LastUniqueId,
@@ -8,38 +12,17 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
     agent_counters: &PrecompiledComponent,
     metering: ResourceUsageMeteringConfig,
 ) -> anyhow::Result<()> {
-    let available_policy = MonthlyResourcePolicy {
-        period: AccountUsagePeriod::current(),
-        mode: MonthlyUsageMode::HardLimit,
-        available_fuel: u64::MAX,
-        available_memory_gb_seconds: u64::MAX,
-        available_memory_byte_nanoseconds_remainder: 0,
-        available_durable_storage_byte_seconds: u64::MAX,
-        available_durable_storage_byte_nanoseconds_remainder: 0,
-        available_ephemeral_storage_byte_seconds: u64::MAX,
-        available_ephemeral_storage_byte_nanoseconds_remainder: 0,
-    };
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(available_policy.clone()));
-    let shutdown = CancellationToken::new();
-    let resource_limits: Arc<dyn ResourceLimits> = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_millis(10),
-        Duration::ZERO,
-        metering,
-        shutdown.clone(),
-    );
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        resource_limits,
-        Arc::new(move |config| config.resource_usage_metering = metering),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
+    let available_policy = available_quota_policy();
+    // The resource only labels the harness; `metering` selects the metered dimensions.
+    let quota = QuotaSetup::metering(Resource::Compute, metering)
+        .policy(available_policy.clone())
+        .batch_interval(BATCH_INTERVAL)
+        .start(deps, last_unique_id)
         .await?;
+    let QuotaHarness {
+        registry, executor, ..
+    } = &quota;
+    let component = quota.store(agent_counters).await?;
     let mut dimensions = Vec::new();
     if metering.compute {
         dimensions.push(IntegrationExhaustion::Compute);
@@ -100,11 +83,7 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
         let owned_agent_id = loaded_worker_id.clone();
         if must_be_resident {
             executor
-                .wait_for_status(
-                    &loaded_worker_id,
-                    AgentStatus::Idle,
-                    Duration::from_secs(10),
-                )
+                .wait_for_status(&loaded_worker_id, AgentStatus::Idle, GATE_TIMEOUT)
                 .await?;
             assert!(
                 executor.worker_is_loaded(&owned_agent_id).await,
@@ -131,11 +110,15 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
         let delayed_policy =
             must_be_resident.then(|| registry.delay_next_policy(exhausted_policy.clone()));
         if let Some((started, _)) = &delayed_policy {
-            tokio::time::timeout(Duration::from_secs(10), started.acquire())
-                .await
-                .expect("the exhausted policy refresh must begin")
-                .unwrap()
-                .forget();
+            within(
+                GATE_TIMEOUT,
+                "the exhausted policy refresh",
+                started.acquire(),
+            )
+            .await
+            .expect("the exhausted policy refresh must begin")
+            .unwrap()
+            .forget();
         }
 
         if let Some((_, release)) = delayed_policy {
@@ -143,16 +126,12 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
         } else {
             registry.set_policy(exhausted_policy);
         }
-        wait_for_policy_rejection(&executor, &component, exhausted).await?;
+        wait_for_policy_rejection(executor, &component, exhausted).await?;
         assert_eq!(registry.monthly_usage_mode_revision(), 0);
 
         if must_be_resident {
             executor
-                .wait_for_status(
-                    &loaded_worker_id,
-                    AgentStatus::Idle,
-                    Duration::from_secs(10),
-                )
+                .wait_for_status(&loaded_worker_id, AgentStatus::Idle, GATE_TIMEOUT)
                 .await?;
             assert!(
                 executor.worker_is_loaded(&owned_agent_id).await,
@@ -189,11 +168,7 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
                 )
                 .await?;
             executor
-                .wait_for_status(
-                    &loaded_worker_id,
-                    AgentStatus::Suspended,
-                    Duration::from_secs(10),
-                )
+                .wait_for_status(&loaded_worker_id, AgentStatus::Suspended, GATE_TIMEOUT)
                 .await?;
             let blocked_oplog = executor
                 .get_oplog(&loaded_worker_id, OplogIndex::INITIAL)
@@ -205,10 +180,10 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
             );
 
             registry.set_policy(available_policy.clone());
-            wait_for_policy_admission(&executor, &component, exhausted).await?;
+            wait_for_policy_admission(executor, &component, exhausted).await?;
             executor.resume(&loaded_worker_id, false).await?;
             wait_for_invocation_pair(
-                &executor,
+                executor,
                 &loaded_worker_id.agent_id,
                 before_blocked_invocation,
             )
@@ -237,7 +212,7 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
             "the ephemeral target must not start guest work while storage is exhausted"
         );
         registry.set_policy(available_policy.clone());
-        wait_for_policy_admission(&executor, &component, exhausted).await?;
+        wait_for_policy_admission(executor, &component, exhausted).await?;
         assert_eq!(registry.monthly_usage_mode_revision(), 0);
         // An ephemeral agent takes one invocation, so the recovered invocation runs on a fresh
         // instance of the type.
@@ -247,7 +222,7 @@ async fn resource_metering_configuration_controls_startup_and_invocation(
         assert_eq!(recovered.into_typed::<u32>()?, 1);
     }
 
-    shutdown.cancel();
+    quota.shutdown();
 
     Ok(())
 }
@@ -317,7 +292,7 @@ async fn all_disabled_account_metering_preserves_per_agent_memory_limit(
     let shutdown = CancellationToken::new();
     let resource_limits: Arc<dyn ResourceLimits> = ResourceLimitsGrpc::new(
         registry.clone(),
-        Duration::from_millis(10),
+        BATCH_INTERVAL,
         Duration::ZERO,
         metering,
         shutdown.clone(),

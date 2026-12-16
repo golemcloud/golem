@@ -40,7 +40,6 @@ fn precedes(epoch: LeaseEpoch, next: LeaseEpoch) -> bool {
 pub(super) struct AcquireLeaseResult {
     pub epoch: LeaseEpoch,
     pub allocated_amount: u64,
-    pub expires_at: Timestamp,
     pub expired: Vec<Pod>,
     pub total_available_amount: u64,
 }
@@ -48,7 +47,6 @@ pub(super) struct AcquireLeaseResult {
 pub(super) struct RenewLeaseResult {
     pub new_epoch: LeaseEpoch,
     pub allocated_amount: u64,
-    pub expires_at: Timestamp,
     pub expired: Vec<Pod>,
     pub total_available_amount: u64,
 }
@@ -370,7 +368,6 @@ impl QuotaState {
         Ok(AcquireLeaseResult {
             epoch,
             allocated_amount,
-            expires_at,
             expired,
             total_available_amount,
         })
@@ -433,7 +430,6 @@ impl QuotaState {
         Ok(RenewLeaseResult {
             new_epoch,
             allocated_amount,
-            expires_at,
             expired,
             total_available_amount,
         })

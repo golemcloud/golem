@@ -264,10 +264,28 @@ impl InteractiveHandler {
         )
     }
 
-    pub fn confirm_interrupt_ephemeral_agent(&self) -> anyhow::Result<bool> {
+    pub fn confirm_delete_agent(&self, agent: &str) -> anyhow::Result<bool> {
         self.confirm(
             false,
-            "The target agent is ephemeral. Interrupting it will stop the current invocation and it cannot be resumed. Continue?",
+            formatdoc! { "
+                Delete agent {}?
+
+                This permanently deletes the agent with its oplog and files. For a keyed agent, a later invocation by its key creates a new agent with fresh state.",
+                agent.log_color_highlight(),
+            },
+            None,
+        )
+    }
+
+    pub fn confirm_simulate_crash(&self, agent: &str) -> anyhow::Result<bool> {
+        self.confirm(
+            false,
+            formatdoc! { "
+                Simulate a crash of agent {}?
+
+                Its running instance stops. A durable agent then recovers from its oplog, and an external call that was in progress can be sent again. An ephemeral agent that is running cannot resume.",
+                agent.log_color_highlight(),
+            },
             None,
         )
     }

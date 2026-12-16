@@ -147,3 +147,24 @@ async fn can_extract_tool_metadata_from_component_bytes() -> anyhow::Result<()> 
     assert!(!metadata.tools.is_empty());
     Ok(())
 }
+
+#[test]
+async fn metadata_extraction_links_the_shared_secret_resource() -> anyhow::Result<()> {
+    for interface in ["types", "reveal", "disguise"] {
+        let component = format!(
+            r#"(component
+                (import "golem:core/types@2.0.0" (instance $core
+                    (export "secret" (type (sub resource)))
+                ))
+                (alias export $core "secret" (type $secret))
+                (import "golem:secrets/{interface}@0.1.0" (instance
+                    (export "secret" (type (eq $secret)))
+                ))
+            )"#
+        );
+        let metadata =
+            extract_component_metadata_from_bytes(component.as_bytes(), false, false).await?;
+        assert!(metadata.agent_types.is_empty());
+    }
+    Ok(())
+}

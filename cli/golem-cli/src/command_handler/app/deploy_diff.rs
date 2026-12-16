@@ -14,6 +14,7 @@
 
 use crate::model::component::{
     ComponentDeployProperties, RemoteToolDeploymentPlan, RemoteToolMiddlewareDeploymentPlan,
+    processor_staging_order,
 };
 use crate::model::deploy::{
     DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode, EnvironmentSetupPlan,
@@ -60,6 +61,7 @@ pub struct DeployableManifest {
 pub struct DeployQuickDiff {
     pub environment: ResolvedEnvironmentIdentity,
     pub deployable_manifest: DeployableManifest,
+    pub file_sizes: BTreeMap<ComponentName, BTreeMap<String, u64>>,
     pub diffable_local_deployment: diff::Deployment,
     pub local_deployment_hash: diff::Hash,
     pub tool_publication_plan: ToolPublicationPlan,
@@ -97,6 +99,7 @@ pub enum DeployDiffKind {
 pub struct DeployDiff {
     pub environment: ResolvedEnvironmentIdentity,
     pub deployable_manifest: DeployableManifest,
+    pub file_sizes: BTreeMap<ComponentName, BTreeMap<String, u64>>,
     pub diffable_local_deployment: diff::Deployment,
     pub local_deployment_hash: diff::Hash,
     #[allow(unused)] // NOTE: for debug logs
@@ -247,6 +250,11 @@ impl DeployDiff {
                 .map(|setup| setup.display.to_yaml_report())
                 .transpose()?,
         })
+    }
+
+    /// The order in which to stage the components of the manifest; see [`processor_staging_order`].
+    pub fn staging_order(&self) -> anyhow::Result<Vec<&ComponentName>> {
+        processor_staging_order(&self.deployable_manifest.components)
     }
 
     pub fn deployable_manifest_component(

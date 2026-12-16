@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceGetAccountCountReportError,
-    RegistryServiceGetAccountSummariesReportError,
-};
+use golem_client::api::RegistryServiceClient;
+use golem_common::model::api::error_code;
 use golem_common::model::auth::AccountRole;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_test_framework::dsl::TestDslExtended;
+use integration_tests::api_error::assert_api_error;
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(EnvBasedTestDependencies);
@@ -26,26 +26,16 @@ inherit_test_dep!(EnvBasedTestDependencies);
 #[tracing::instrument]
 async fn normal_user_cannot_see_reports(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     {
         let result = client.get_account_summaries_report().await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountSummariesReportError::Error403(_)
-            ))
-        ));
+        assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
     }
 
     {
         let result = client.get_account_count_report().await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetAccountCountReportError::Error403(_)
-            ))
-        ));
+        assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
     }
 
     Ok(())
@@ -55,7 +45,7 @@ async fn normal_user_cannot_see_reports(deps: &EnvBasedTestDependencies) -> anyh
 #[tracing::instrument]
 async fn marketing_admin_can_see_reports(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     let user = deps.user_with_roles(&[AccountRole::MarketingAdmin]).await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     {
         let result = client.get_account_summaries_report().await?;

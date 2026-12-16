@@ -86,6 +86,11 @@ fn classify_worker_proxy_error(err: &WorkerProxyError) -> HostFailureKind {
         | WorkerProxyError::LimitExceeded(_)
         | WorkerProxyError::NotFound(_)
         | WorkerProxyError::AlreadyExists(_) => HostFailureKind::Permanent,
+        // The worker service forwards the refusal of a never-live target inside the internal
+        // error; retrying it cannot succeed.
+        WorkerProxyError::InternalError(WorkerExecutorError::AgentNeverLive { .. }) => {
+            HostFailureKind::Permanent
+        }
         WorkerProxyError::InternalError(_) => HostFailureKind::Transient,
     }
 }
@@ -110,6 +115,8 @@ fn classify_worker_executor_error(err: &WorkerExecutorError) -> HostFailureKind 
         | WorkerExecutorError::AgentAlreadyExists { .. }
         | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
         | WorkerExecutorError::AgentNotFound { .. }
+        | WorkerExecutorError::AgentNeverLive { .. }
+        | WorkerExecutorError::NeverLiveEffectRefused { .. }
         | WorkerExecutorError::PromiseNotFound { .. }
         | WorkerExecutorError::PromiseDropped { .. }
         | WorkerExecutorError::PromiseAlreadyCompleted { .. }
@@ -475,6 +482,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             }
 
             let retry_properties = RetryContext::golem_api("update-agent");
+            // The requester is the caller of every call that this code makes: the original
+            // caller of the chain, and this code as the immediate one.
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .state
@@ -484,9 +494,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         target_revision,
                         mode,
                         false,
-                        // The requester is the caller of every call that this code makes:
-                        // the original caller of the chain, and this code as the immediate one.
-                        self.outgoing_caller(),
+                        caller.clone(),
                         handle.agent_auth_ctx(),
                     )
                     .await;
@@ -708,7 +716,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
             let owned_source_agent_id = OwnedAgentId::new(environment_id, &source_agent_id);
             let retry_properties = RetryContext::golem_api("fork-agent");
-            let caller = self.outgoing_caller();
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .state
@@ -864,6 +872,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
             let retry_properties = RetryContext::golem_api("revert-agent");
             let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id, &agent_id);
+            // The requester is the caller of every call that this code makes: the original
+            // caller of the chain, and this code as the immediate one.
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .worker_proxy()
@@ -871,6 +882,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         &owned_agent_id,
                         target.clone(),
                         resolved_revert.clone(),
+                        caller.clone(),
                         handle.agent_auth_ctx(),
                     )
                     .await;
@@ -1033,10 +1045,11 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                 .await?;
 
             let created_by = self.created_by();
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let fork_request = CreateRequest::new(
                 CreateRequestKind::Fork,
                 None,
-                self.outgoing_caller(),
+                caller,
                 &self.clone_as_inherited_stack(&self.state.invocation_state().current_span_id),
             );
             let fork_result = loop {
@@ -1106,3 +1119,33 @@ mod promises;
 pub use agents::GetAgentsEntry;
 pub use oplog::{GetOplogEntry, SearchOplogEntry};
 pub use promises::GetPromiseResultEntry;
+
+#[cfg(test)]
+mod tests {
+    use super::classify_worker_proxy_error;
+    use crate::durable_host::durability::HostFailureKind;
+    use crate::services::worker_proxy::WorkerProxyError;
+    use golem_common::model::AgentId;
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use test_r::test;
+
+    /// A never-live refusal that the worker service wraps as an internal error fails the host
+    /// call at once; other internal errors stay transient.
+    #[test]
+    fn a_wrapped_never_live_refusal_is_permanent() {
+        assert!(matches!(
+            classify_worker_proxy_error(&WorkerProxyError::InternalError(
+                WorkerExecutorError::AgentNeverLive {
+                    agent_id: AgentId::from_parts(7, 1),
+                }
+            )),
+            HostFailureKind::Permanent
+        ));
+        assert!(matches!(
+            classify_worker_proxy_error(&WorkerProxyError::InternalError(
+                WorkerExecutorError::unknown("transport")
+            )),
+            HostFailureKind::Transient
+        ));
+    }
+}

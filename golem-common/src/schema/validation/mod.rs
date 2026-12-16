@@ -14,6 +14,7 @@
 
 //! Validation utilities for the in-memory schema model.
 
+pub mod a2a_handler;
 pub mod placement;
 
 pub use golem_schema::schema::validation::{subtyping, value, well_formedness};

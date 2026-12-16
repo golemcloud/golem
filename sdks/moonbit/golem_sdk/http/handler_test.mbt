@@ -161,10 +161,10 @@ test "OpenAPI JSON canonical ordering preserves opaque examples and arrays" {
 test "OpenAPI JSON byte and depth limits are inclusive" {
   let text = "a".repeat(1048568)
   assert_eq(
-    @utf8.encode(@http.openapi_json({ "x": text.to_json() })).length(),
+    @utf8.encode(@http.openapi_json({ "x": ToJson::to_json(text) })).length(),
     1048576,
   )
-  try @http.openapi_json({ "x": (text + "é").to_json() }) catch {
+  try @http.openapi_json({ "x": ToJson::to_json(text + "é") }) catch {
     @http.OpenApiJsonError("provider-size") => ()
     _ => fail("wrong byte-limit error")
   } noraise {

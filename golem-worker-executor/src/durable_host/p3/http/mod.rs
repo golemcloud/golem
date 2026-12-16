@@ -13,9 +13,12 @@
 // limitations under the License.
 
 mod host_types;
+pub mod native;
+mod owned;
 mod rebuild;
 mod replay;
 mod request_body;
+mod request_write;
 mod response_body;
 mod send;
 mod serialization;
@@ -24,6 +27,7 @@ pub(super) mod test_support;
 
 #[allow(unused_imports)]
 use host_types::*;
+use owned::*;
 #[allow(unused_imports)]
 use rebuild::*;
 use replay::*;

@@ -17,7 +17,8 @@ use golem_common::model::agent::{AgentConfigEntryDto, TypedAgentConfigEntry};
 use golem_common::schema::graph::{SchemaGraph, TypedSchemaValue};
 use golem_common::schema::{SchemaType, SchemaValue};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaskingConfig {
@@ -99,6 +100,49 @@ where
         .collect()
 }
 
+pub fn mask_plugin_installation_parameters(
+    config: MaskingConfig,
+    parameters: &mut BTreeMap<String, String>,
+    mask: impl Fn(&str) -> String,
+) {
+    if config.show_secrets {
+        return;
+    }
+
+    for (key, value) in parameters {
+        if is_sensitive_key(key) {
+            *value = mask(value);
+        } else if let Ok(mut structured @ (Value::Object(_) | Value::Array(_))) =
+            serde_json::from_str(value)
+        {
+            // The wire map carries JSON as strings. Preserve that shape in the output.
+            map_json_leaf_values(&mut structured, &|leaf| mask(&leaf.to_string()));
+            *value = structured.to_string();
+        }
+    }
+}
+
+pub(crate) fn mask_json_leaf_values(value: &mut Value) {
+    map_json_leaf_values(value, &|_| mask_secret());
+}
+
+fn map_json_leaf_values(value: &mut Value, mask: &impl Fn(&Value) -> String) {
+    match value {
+        Value::Null => {}
+        Value::Array(values) => {
+            for value in values {
+                map_json_leaf_values(value, mask);
+            }
+        }
+        Value::Object(object) => {
+            for value in object.values_mut() {
+                map_json_leaf_values(value, mask);
+            }
+        }
+        _ => *value = Value::String(mask(value)),
+    }
+}
+
 pub fn mask_agent_config_entries<'a>(
     config: MaskingConfig,
     values: impl IntoIterator<Item = &'a AgentConfigEntryDto>,
@@ -139,6 +183,21 @@ fn should_mask_config_path(
     secret_paths: &BTreeSet<String>,
 ) -> bool {
     !config.show_secrets && secret_paths.contains(&path.join("."))
+}
+
+pub fn mask_config_bindings(
+    config: MaskingConfig,
+    bindings: &mut [golem_common::model::component_metadata::ConfigBinding],
+    secret_paths: &BTreeSet<String>,
+) {
+    use golem_common::model::component_metadata::ConfigBindingSource;
+    for binding in bindings {
+        if should_mask_config_path(config, &binding.path, secret_paths) {
+            match &mut binding.value_source {
+                ConfigBindingSource::Static(value) => *value = masked_typed_secret_value(),
+            }
+        }
+    }
 }
 
 fn masked_typed_secret_value() -> TypedSchemaValue {

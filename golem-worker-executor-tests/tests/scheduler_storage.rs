@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::persistent_storage::fresh_postgres_database;
 use golem_common::config::{DbPostgresConfig, DbSqliteConfig};
 use golem_common::model::account::AccountId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{
-    AgentId, OwnedAgentId, PromiseId, ScheduleId, ScheduledAction, ShardAssignment, ShardId,
+    AgentFingerprint, AgentId, InvocationId, OwnedAgentId, PromiseId, ScheduleId, ScheduledAction,
+    ShardAssignment, ShardId,
 };
-use golem_common::serialization::serialize;
+use golem_common::serialization::{deserialize, serialize};
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
@@ -28,17 +30,25 @@ use golem_worker_executor::storage::scheduler::SchedulerStorage;
 use golem_worker_executor::storage::scheduler::memory::InMemorySchedulerStorage;
 use golem_worker_executor::storage::scheduler::postgres::PostgresSchedulerStorage;
 use golem_worker_executor::storage::scheduler::sqlite::SqliteSchedulerStorage;
+use jiff::{SignedDuration, Timestamp};
+use sqlx::postgres::PgPoolOptions;
+use std::io::Write;
 use std::time::Duration;
 use test_r::{test, timeout};
 use url::Url;
 use uuid::Uuid;
 
+/// The lease a claim takes when the test does not observe its expiry.
+const CLAIM_TTL: Duration = Duration::from_secs(30);
+const STALE_RENEWAL: Duration = Duration::from_secs(90);
+
+/// The shard every schedule of these tests is inserted into.
+fn shard() -> ShardId {
+    ShardId::new(0)
+}
+
 #[test]
 fn scheduled_action_fingerprints_roundtrip() {
-    use golem_common::model::AgentFingerprint;
-    use golem_common::serialization::deserialize;
-    use std::io::Write;
-
     let account_id = AccountId(Uuid::from_u128(1));
     let environment_id = EnvironmentId(Uuid::from_u128(2));
     let agent_id = AgentId::from_parts(7, 3);
@@ -93,9 +103,6 @@ fn scheduled_action_fingerprints_roundtrip() {
 
 #[test]
 fn scheduled_invocation_wake_roundtrips_without_payload() {
-    use golem_common::model::{AgentFingerprint, InvocationId};
-    use golem_common::serialization::deserialize;
-
     let owned_agent_id = crate::fresh_owned_agent_id();
     let fingerprint = AgentFingerprint::new();
     let key = InvocationId(Uuid::new_v4());
@@ -126,31 +133,8 @@ fn scheduled_invocation_wake_roundtrips_without_payload() {
 #[test]
 async fn postgres_scheduler_storage_preserves_serialized_payload_and_idempotency() {
     let postgres = DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await;
-    let db_name = format!("scheduler_{}", Uuid::new_v4().simple());
-    let admin_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&postgres.public_connection_string())
-        .await
-        .expect("Cannot create postgres admin pool");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\";"))
-        .execute(&admin_pool)
-        .await
-        .expect("Cannot create postgres test database");
-
     let config = SchedulerStoragePostgresConfig {
-        postgres: DbPostgresConfig {
-            host: "localhost".to_string(),
-            database: db_name,
-            username: "postgres".to_string(),
-            password: "postgres".to_string(),
-            port: Url::parse(&postgres.public_connection_string())
-                .expect("Invalid postgres connection string")
-                .port()
-                .expect("Postgres connection string missing port"),
-            max_connections: 10,
-            schema: None,
-            acquire_timeout: None,
-        },
+        postgres: fresh_postgres_database(&postgres, "scheduler").await,
     };
     let storage = PostgresSchedulerStorage::configured(&config)
         .await
@@ -158,20 +142,20 @@ async fn postgres_scheduler_storage_preserves_serialized_payload_and_idempotency
 
     let agent_id = crate::fresh_owned_agent_id().agent_id;
     let environment_id = EnvironmentId::new();
-    let idempotency_key = golem_common::model::InvocationId(Uuid::new_v4());
+    let idempotency_key = InvocationId(Uuid::new_v4());
     let action = ScheduledAction::WakeInvocation {
-        target_worker_fingerprint: golem_common::model::AgentFingerprint::new(),
+        target_worker_fingerprint: AgentFingerprint::new(),
         owned_agent_id: OwnedAgentId::new(environment_id, &agent_id),
         idempotency_key,
     };
     let conflicting_action = ScheduledAction::Resume {
         agent_created_by: AccountId::new(),
-        target_worker_fingerprint: golem_common::model::AgentFingerprint::new(),
+        target_worker_fingerprint: AgentFingerprint::new(),
         owned_agent_id: OwnedAgentId::new(environment_id, &agent_id),
     };
     let schedule_id = ScheduleId::fresh();
-    let shard_id = ShardId::new(0);
-    let due_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
+    let shard_id = shard();
+    let due_at = Timestamp::now() - SignedDuration::from_secs(1);
 
     storage
         .insert(schedule_id, due_at, shard_id, &serialize(&action).unwrap())
@@ -180,7 +164,7 @@ async fn postgres_scheduler_storage_preserves_serialized_payload_and_idempotency
     storage
         .insert(
             schedule_id,
-            due_at + jiff::SignedDuration::from_mins(1),
+            due_at + SignedDuration::from_mins(1),
             ShardId::new(1),
             &serialize(&conflicting_action).unwrap(),
         )
@@ -189,27 +173,28 @@ async fn postgres_scheduler_storage_preserves_serialized_payload_and_idempotency
 
     let assignment = ShardAssignment::unexpiring(2, [shard_id]);
     let claimed = storage
-        .claim_due(
-            jiff::Timestamp::now(),
-            &assignment,
-            10,
-            Duration::from_secs(30),
-        )
+        .claim_due(Timestamp::now(), &assignment, 10, CLAIM_TTL)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].schedule_id, schedule_id);
-    assert_eq!(claimed[0].due_at.as_millisecond(), due_at.as_millisecond());
-    assert_eq!(claimed[0].action, action);
+    assert_eq!(
+        (
+            claimed[0].schedule_id,
+            claimed[0].due_at.as_millisecond(),
+            &claimed[0].action
+        ),
+        (schedule_id, due_at.as_millisecond(), &action),
+        "the first insert wins and its payload survives serialization"
+    );
     assert!(
         storage
-            .ack(&schedule_id, claimed[0].lease_owner, jiff::Timestamp::now())
+            .ack(&schedule_id, claimed[0].lease_owner, Timestamp::now())
             .await
             .unwrap()
     );
     assert_eq!(
         storage
-            .count_due(jiff::Timestamp::now(), &assignment)
+            .count_due(Timestamp::now(), &assignment)
             .await
             .unwrap(),
         0
@@ -219,20 +204,18 @@ async fn postgres_scheduler_storage_preserves_serialized_payload_and_idempotency
 fn lease_action() -> ScheduledAction {
     ScheduledAction::WakeInvocation {
         owned_agent_id: OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(11, 5)),
-        idempotency_key: golem_common::model::InvocationId(Uuid::new_v4()),
-        target_worker_fingerprint: golem_common::model::AgentFingerprint::new(),
+        idempotency_key: InvocationId(Uuid::new_v4()),
+        target_worker_fingerprint: AgentFingerprint::new(),
     }
 }
 
 async fn assert_replaced_action_invalidates_old_lease(
     holder: &(dyn SchedulerStorage + Send + Sync),
     contender: &(dyn SchedulerStorage + Send + Sync),
-    now: jiff::Timestamp,
+    now: Timestamp,
     assignment: &ShardAssignment,
     action: &ScheduledAction,
 ) {
-    const CLAIM_TTL: Duration = Duration::from_secs(30);
-    const STALE_RENEWAL: Duration = Duration::from_secs(90);
     let id = ScheduleId::fresh();
     let original = serialize(action).unwrap();
     let replacement = serialize(&lease_action()).unwrap();
@@ -240,10 +223,7 @@ async fn assert_replaced_action_invalidates_old_lease(
 
     // Compare-and-replace → only the exact stored incarnation can be replaced.
     assert_eq!(holder.get_action(&id).await.unwrap(), None);
-    holder
-        .insert(id, now, ShardId::new(0), &original)
-        .await
-        .unwrap();
+    holder.insert(id, now, shard(), &original).await.unwrap();
     assert_eq!(
         contender.get_action(&id).await.unwrap(),
         Some(original.clone())
@@ -273,7 +253,7 @@ async fn assert_replaced_action_invalidates_old_lease(
             .reschedule(
                 &id,
                 claim.lease_owner,
-                now + jiff::SignedDuration::from_hours(9 * 24),
+                now + SignedDuration::from_hours(9 * 24),
                 now
             )
             .await
@@ -319,13 +299,13 @@ async fn assert_scheduler_lease_contracts(
 ) {
     let action = lease_action();
     let schedule_id = ScheduleId::fresh();
-    let now = jiff::Timestamp::from_millisecond(1_700_000_000_000).unwrap();
-    let assignment = ShardAssignment::unexpiring(1, [ShardId::new(0)]);
+    let now = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
+    let assignment = ShardAssignment::unexpiring(1, [shard()]);
     holder
         .insert(
             schedule_id,
-            now - jiff::SignedDuration::from_secs(2),
-            ShardId::new(0),
+            now - SignedDuration::from_secs(2),
+            shard(),
             &serialize(&action).unwrap(),
         )
         .await
@@ -335,7 +315,7 @@ async fn assert_scheduler_lease_contracts(
     // and wall-clock time; no sleep or backend-private state change is needed.
     let claimed = holder
         .claim_due(
-            now - jiff::SignedDuration::from_secs(1),
+            now - SignedDuration::from_secs(1),
             &assignment,
             1,
             Duration::from_millis(100),
@@ -343,8 +323,10 @@ async fn assert_scheduler_lease_contracts(
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].schedule_id, schedule_id);
-    assert_eq!(claimed[0].action, action);
+    assert_eq!(
+        (claimed[0].schedule_id, &claimed[0].action),
+        (schedule_id, &action)
+    );
     assert_eq!(contender.count_due(now, &assignment).await.unwrap(), 1);
 
     assert!(
@@ -355,14 +337,20 @@ async fn assert_scheduler_lease_contracts(
         "an expired lease must not authorize ack, even before another executor reclaims it"
     );
     let reclaimed = contender
-        .claim_due(now, &assignment, 1, Duration::from_secs(30))
+        .claim_due(now, &assignment, 1, CLAIM_TTL)
         .await
         .unwrap();
     assert_eq!(reclaimed.len(), 1);
-    assert_eq!(reclaimed[0].schedule_id, schedule_id);
-    assert_eq!(reclaimed[0].action, action);
+    assert_eq!(
+        (
+            reclaimed[0].schedule_id,
+            &reclaimed[0].action,
+            reclaimed[0].attempt_count
+        ),
+        (schedule_id, &action, 2),
+        "the contender reclaims the expired schedule as its second attempt"
+    );
     assert_ne!(reclaimed[0].lease_owner, claimed[0].lease_owner);
-    assert_eq!(reclaimed[0].attempt_count, 2);
     assert!(
         contender
             .ack(&schedule_id, reclaimed[0].lease_owner, now)
@@ -379,14 +367,14 @@ async fn assert_scheduler_lease_contracts(
     // Compare on both sides of the millisecond boundary, including timestamps
     // whose nanoseconds would otherwise make the backends disagree.
     for ack_at in [
-        expiry - jiff::SignedDuration::from_nanos(1),
+        expiry - SignedDuration::from_nanos(1),
         expiry,
-        expiry + jiff::SignedDuration::from_nanos(1),
-        expiry + jiff::SignedDuration::from_millis(1),
+        expiry + SignedDuration::from_nanos(1),
+        expiry + SignedDuration::from_millis(1),
     ] {
         let id = ScheduleId::fresh();
         holder
-            .insert(id, now, ShardId::new(0), &serialize(&action).unwrap())
+            .insert(id, now, shard(), &serialize(&action).unwrap())
             .await
             .unwrap();
         let first = holder.claim_due(now, &assignment, 1, ttl).await.unwrap();
@@ -394,12 +382,7 @@ async fn assert_scheduler_lease_contracts(
         assert_eq!(first[0].schedule_id, id);
         assert!(
             contender
-                .claim_due(
-                    expiry - jiff::SignedDuration::from_nanos(1),
-                    &assignment,
-                    1,
-                    ttl
-                )
+                .claim_due(expiry - SignedDuration::from_nanos(1), &assignment, 1, ttl)
                 .await
                 .unwrap()
                 .is_empty()
@@ -466,16 +449,16 @@ async fn assert_scheduler_lease_contracts(
 
     let id = ScheduleId::fresh();
     holder
-        .insert(id, now, ShardId::new(0), &serialize(&action).unwrap())
+        .insert(id, now, shard(), &serialize(&action).unwrap())
         .await
         .unwrap();
     let first = holder.claim_due(now, &assignment, 1, ttl).await.unwrap();
     assert_eq!(first.len(), 1);
-    let renew_at = now + jiff::SignedDuration::from_secs(1);
+    let renew_at = now + SignedDuration::from_secs(1);
     for invalid_until in [
-        renew_at - jiff::SignedDuration::from_millis(1),
+        renew_at - SignedDuration::from_millis(1),
         renew_at,
-        renew_at + jiff::SignedDuration::from_nanos(1),
+        renew_at + SignedDuration::from_nanos(1),
     ] {
         assert!(
             !holder
@@ -484,7 +467,7 @@ async fn assert_scheduler_lease_contracts(
                 .unwrap()
         );
     }
-    let extended = now + jiff::SignedDuration::from_secs(37);
+    let extended = now + SignedDuration::from_secs(37);
     assert!(
         holder
             .extend_lease(&id, first[0].lease_owner, extended, renew_at)
@@ -507,7 +490,7 @@ async fn assert_scheduler_lease_contracts(
     assert!(
         contender
             .claim_due(
-                extended - jiff::SignedDuration::from_nanos(1),
+                extended - SignedDuration::from_nanos(1),
                 &assignment,
                 1,
                 ttl
@@ -546,7 +529,7 @@ async fn assert_scheduler_lease_contracts(
 
     let id = ScheduleId::fresh();
     holder
-        .insert(id, now, ShardId::new(0), &serialize(&action).unwrap())
+        .insert(id, now, shard(), &serialize(&action).unwrap())
         .await
         .unwrap();
     let (left, right) = tokio::join!(
@@ -622,7 +605,7 @@ impl LeaseBackend {
                 LeaseConnection::Sqlite(storage, pool)
             }
             Self::Postgres(config) => {
-                let pool = sqlx::postgres::PgPoolOptions::new()
+                let pool = PgPoolOptions::new()
                     .max_connections(1)
                     .connect_with(config.postgres.connect_options())
                     .await
@@ -664,15 +647,15 @@ async fn assert_persistent_scheduler_lease_contracts(backend: LeaseBackend) {
     let contender = backend.open().await;
     assert_scheduler_lease_contracts(holder.storage(), contender.storage()).await;
 
-    let now = jiff::Timestamp::from_millisecond(1_700_000_000_000).unwrap();
-    let assignment = ShardAssignment::unexpiring(1, [ShardId::new(0)]);
+    let now = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
+    let assignment = ShardAssignment::unexpiring(1, [shard()]);
     let action = lease_action();
     let mut leases = Vec::new();
     for extend in [false, true] {
         let id = ScheduleId::fresh();
         holder
             .storage()
-            .insert(id, now, ShardId::new(0), &serialize(&action).unwrap())
+            .insert(id, now, shard(), &serialize(&action).unwrap())
             .await
             .unwrap();
         let claim = holder
@@ -682,7 +665,7 @@ async fn assert_persistent_scheduler_lease_contracts(backend: LeaseBackend) {
             .unwrap();
         assert_eq!(claim.len(), 1);
         assert_eq!(claim[0].schedule_id, id);
-        let until = now + jiff::SignedDuration::from_secs(if extend { 41 } else { 10 });
+        let until = now + SignedDuration::from_secs(if extend { 41 } else { 10 });
         if extend {
             assert!(
                 holder
@@ -710,7 +693,7 @@ async fn assert_persistent_scheduler_lease_contracts(backend: LeaseBackend) {
         reopened
             .storage()
             .claim_due(
-                now + jiff::SignedDuration::from_secs(9),
+                now + SignedDuration::from_secs(9),
                 &assignment,
                 2,
                 Duration::from_secs(10)
@@ -720,7 +703,7 @@ async fn assert_persistent_scheduler_lease_contracts(backend: LeaseBackend) {
             .is_empty()
     );
     for (id, owner, until) in leases {
-        let before_expiry = until - jiff::SignedDuration::from_nanos(1);
+        let before_expiry = until - SignedDuration::from_nanos(1);
         assert!(
             reopened
                 .storage()
@@ -740,12 +723,7 @@ async fn assert_persistent_scheduler_lease_contracts(backend: LeaseBackend) {
         assert!(
             !reopened
                 .storage()
-                .extend_lease(
-                    &id,
-                    owner,
-                    until + jiff::SignedDuration::from_secs(60),
-                    until
-                )
+                .extend_lease(&id, owner, until + SignedDuration::from_secs(60), until)
                 .await
                 .unwrap()
         );

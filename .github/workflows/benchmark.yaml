@@ -9,9 +9,14 @@ on:
         description: Publish the merged schema-2 run (requires the schema-2 reader)
         type: boolean
         default: false
+      full_matrix:
+        description: Run every SDK instead of the nightly UTC rotation
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 env:
   WASM_RQUICKJS_VERSION: "0.5.7"
@@ -23,7 +28,8 @@ jobs:
     runs-on: blacksmith-32vcpu-ubuntu-2204
     timeout-minutes: 360
     outputs:
-      timestamp: ${{ steps.bundle.outputs.timestamp }}
+      timestamp: ${{ steps.selection.outputs.timestamp }}
+      sdk-date: ${{ steps.selection.outputs.sdk-date }}
       attempt: ${{ github.run_attempt }}
       bundle: benchmark-bundle-attempt${{ github.run_attempt }}
     steps:
@@ -31,6 +37,16 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      - name: Freeze publication timestamp and original SDK selection
+        id: selection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          created="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+          # A complete rerun gets a new timestamp; publishing the same artifact keeps it.
+          date -u +"timestamp=%Y-%m-%dT%H:%M:%S.%NZ" >> "$GITHUB_OUTPUT"
+          date -u -d "$created" +"sdk-date=%Y-%m-%d" >> "$GITHUB_OUTPUT"
       - name: Check benchmark publisher access
         if: github.event_name == 'schedule' || inputs.publish
         timeout-minutes: 3
@@ -73,6 +89,9 @@ jobs:
           wasi-sdk-path: ${{ env.WASI_SDK_PATH }}
           wasm-rquickjs-version: ${{ env.WASM_RQUICKJS_VERSION }}
           install-cargo-component: 'true'
+      - uses: ./.github/actions/setup-sdk-toolchains
+      - name: Install wasm-tools
+        run: cargo binstall --force --locked wasm-tools@1.248.0
       - name: Build release executables
         run: cargo make --profile ci build-release
       - name: Build benchmark test components
@@ -96,7 +115,6 @@ jobs:
             cp "$artifact" "$bundle/$artifact"
           done < <(jq -r '.[].path' builtin-artifacts.json)
           tar -czf "$RUNNER_TEMP/benchmark-bundle.tar.gz" -C "$bundle" .
-          echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v6
         with:
           name: benchmark-bundle-attempt${{ github.run_attempt }}
@@ -136,15 +154,19 @@ jobs:
           PARTITION: ${{ matrix.partition }}
           LOGICAL_TIMESTAMP: ${{ needs.build-benchmarks.outputs.timestamp }}
           BUILD_ATTEMPT: ${{ needs.build-benchmarks.outputs.attempt }}
+          SDK_DATE: ${{ needs.build-benchmarks.outputs.sdk-date }}
+          FULL_MATRIX: ${{ inputs.full_matrix || false }}
         run: |
           # Re-running only measurements would mix logical attempts.
           if [[ "$GITHUB_RUN_ATTEMPT" != "$BUILD_ATTEMPT" ]]; then
             echo 'Measurement retries require Re-run all jobs.' >&2
             exit 1
           fi
+          sdk_args=(--sdk-date "$SDK_DATE")
+          if [[ "$FULL_MATRIX" == true ]]; then sdk_args+=(--full-matrix); fi
           target/benchmarks/benchmarks \
             --primary-only --retain-selected-zero-counts \
-            suite --partition "$PARTITION" \
+            suite --partition "$PARTITION" "${sdk_args[@]}" \
             --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --timestamp "$LOGICAL_TIMESTAMP" \
             --save-to-json "$RUNNER_TEMP/partial-$PARTITION.json" \
@@ -174,6 +196,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
@@ -191,8 +214,13 @@ jobs:
       - name: Merge and validate every expected partition
         id: merge
         continue-on-error: true
+        env:
+          SDK_DATE: ${{ needs.build-benchmarks.outputs.sdk-date }}
+          FULL_MATRIX: ${{ inputs.full_matrix || false }}
         run: |
-          target/benchmarks/benchmarks suite \
+          sdk_args=(--sdk-date "$SDK_DATE")
+          if [[ "$FULL_MATRIX" == true ]]; then sdk_args+=(--full-matrix); fi
+          target/benchmarks/benchmarks suite "${sdk_args[@]}" \
             --merge-partial "$RUNNER_TEMP/partials/partial-startup.json" \
             --merge-partial "$RUNNER_TEMP/partials/partial-durability-echo.json" \
             --merge-partial "$RUNNER_TEMP/partials/partial-bulk.json" \

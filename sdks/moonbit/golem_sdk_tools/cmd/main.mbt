@@ -129,7 +129,7 @@ fn main {
   let args = @env.args()
   if args.length() < 2 {
     println(
-      "Usage: golem_sdk_tools <command> <args>\nCommands:\n  reexports <sdk-path> <target-dir>\n  agents <project-root> --component-dir <component-dir>",
+      "Usage: golem_sdk_tools <command> <args>\nCommands:\n  reexports <sdk-path> <target-dir> [--oplog-processor]\n  agents <project-root> --component-dir <component-dir>",
     )
     @sys.exit(1)
     return
@@ -146,7 +146,7 @@ fn main {
         return
       }
     }
-    run_reexports(options.sdk_path, options.target_dir) catch {
+    run_reexports(options.sdk_path, options.target_dir, options.oplog_processor) catch {
       e => {
         println("Error: \{@lib.error_message(e)}")
         @sys.exit(1)
@@ -447,6 +447,11 @@ fn run_agents(project_root : String, component_dir : String) -> Unit raise {
       )
       required_pkg_imports.push(("golemcloud/golem_sdk/schema", "@schema"))
       required_pkg_imports.push(("golemcloud/golem_sdk/schema_model", "@model"))
+      if derive_output.contains("@types.") {
+        required_pkg_imports.push(
+          ("golemcloud/golem_sdk/interface/golem/core/types", "@types"),
+        )
+      }
       if multimodal_enums.length() > 0 {
         required_pkg_imports.push(
           ("golemcloud/golem_sdk/multimodal", "@multimodal"),
@@ -603,11 +608,24 @@ fn has_multimodal_agent(agents : Array[@lib.AgentInfo]) -> Bool {
 }
 
 ///|
-fn run_reexports(sdk_path : String, target_dir : String) -> Unit raise {
+fn run_reexports(
+  sdk_path : String,
+  target_dir : String,
+  oplog_processor : Bool,
+) -> Unit raise {
   let target_pkg_path = "\{target_dir}/moon.pkg"
   let target_pkg_content = @fs.read_file_to_string(target_pkg_path)
   let gen_package = "gen"
   let gen_dir = "\{sdk_path}/\{gen_package}"
+  let gen_pkg_content = @fs.read_file_to_string("\{gen_dir}/moon.pkg")
+  let selected_exports = @lib.parse_pkg_exports(gen_pkg_content).filter(entry => {
+    entry.has_suffix(":cabi_realloc") ||
+    entry.contains("golem:api/oplog-processor@") == oplog_processor
+  })
+  let exports = @lib.transform_exports(selected_exports)
+  let export_names = Set::from_array(
+    selected_exports.map(entry => entry.split(":").next().unwrap().to_owned()),
+  )
   let entries = @fs.read_dir(gen_dir)
   entries.sort_by((left, right) => left.compare(right))
   let fns : Array[@lib.FnSignature] = []
@@ -618,40 +636,42 @@ fn run_reexports(sdk_path : String, target_dir : String) -> Unit raise {
       let content = @fs.read_file_to_string("\{gen_dir}/\{entry}")
       let file_fns = @lib.parse_mbt_source(content)
       for fn_ in file_fns {
-        fns.push(fn_)
+        if export_names.contains(fn_.gen_name) {
+          fns.push(fn_)
+        }
       }
     }
   }
-  let files = @lib.scan_package({ rel_path: "", dir: target_dir, }).files
-  let has_agents = !@lib.parse_agents(files).is_empty()
-  let has_tools = !@lib.parse_tools(files).is_empty()
-  let has_middlewares = @lib.has_middleware_annotations(files) &&
-    !@lib.parse_tool_middlewares(files).is_empty()
-  let impls = @lib.generate_component_reexports(
-    fns, has_agents, has_tools, has_middlewares,
-  )
+  let impls = if oplog_processor {
+    @lib.generate_reexports(fns, "gen")
+  } else {
+    let files = @lib.scan_package({ rel_path: "", dir: target_dir, }).files
+    let has_agents = !@lib.parse_agents(files).is_empty()
+    let has_tools = !@lib.parse_tools(files).is_empty()
+    let has_middlewares = @lib.has_middleware_annotations(files) &&
+      !@lib.parse_tool_middlewares(files).is_empty()
+    @lib.generate_component_reexports(
+      fns, has_agents, has_tools, has_middlewares,
+    )
+  }
   let formatted = @formatter.impls_to_string(impls)
   let output = generated_file_banner + "\n\n" + formatted
   let output_path = "\{target_dir}/golem_reexports.mbt"
   if write_generated_file(output_path, output) {
     println("Generated \{output_path} with \{fns.length()} functions")
   }
-  // Update target moon.pkg with the generated package's link section.
-  let gen_pkg_path = if @fs.path_exists("\{gen_dir}/moon.pkg") {
-    "\{gen_dir}/moon.pkg"
-  } else {
-    "\{gen_dir}/moon.pkg.json"
-  }
-  let gen_pkg_content = @fs.read_file_to_string(gen_pkg_path)
-  let exports = @lib.transform_exports(@lib.parse_pkg_exports(gen_pkg_content))
   let with_gen_import = @lib.ensure_pkg_import(
     target_pkg_content,
     "golemcloud/golem_sdk/\{gen_package}",
     "@gen",
   )
-  let with_minimal_import = @lib.ensure_pkg_import(
-    with_gen_import, "golemcloud/golem_sdk/minimal-exports", "@minimalExports",
-  )
+  let with_minimal_import = if oplog_processor {
+    with_gen_import
+  } else {
+    @lib.ensure_pkg_import(
+      with_gen_import, "golemcloud/golem_sdk/minimal-exports", "@minimalExports",
+    )
+  }
   let updated = @lib.update_pkg_link(with_minimal_import, exports)
   if updated != target_pkg_content {
     @fs.write_string_to_file(target_pkg_path, updated)

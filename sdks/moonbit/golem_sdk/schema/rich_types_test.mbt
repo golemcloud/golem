@@ -91,8 +91,9 @@ test "native JSON schema and wire roundtrip every top-level kind" {
 }
 
 ///|
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-struct TestBytesUnit {} derive(Debug, Eq)
+struct TestBytesUnit {}
 
 ///|
 impl QuantityUnit for TestBytesUnit with fn type_id() {
@@ -110,8 +111,9 @@ impl QuantityUnit for TestBytesUnit with fn allowed_suffixes() {
 }
 
 ///|
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-struct DigestText {} derive(Debug, Eq)
+struct DigestText {}
 
 ///|
 impl TextSpec for DigestText with fn type_id() {

@@ -22,6 +22,8 @@ mod residency;
 mod runtime;
 mod startup;
 mod streaming;
+#[cfg(test)]
+pub(crate) use streaming::sessions::fold_stream_session_suffix;
 
 use acquisition::ConstructionError;
 #[cfg(test)]
@@ -59,13 +61,14 @@ mod durable_stream_producer;
 mod external_reads;
 mod resident_queue;
 pub use durable_stream_producer::EphemeralResponseLease;
+pub use durable_stream_producer::SessionProjectionLease;
+pub use streaming::QueuedResume;
 pub mod durable_stream_slots;
 pub use durable_stream_slots::{
     AppendStreamSlotOutcome, AppendStreamSlotPayload, AppendToStreamSlotRequest,
     AppendToStreamSlotResult, CreateStreamSessionResult, ExportStreamControlRequest,
-    ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotResult,
-    StreamSessionCreationIntent, StreamSlotItem, StreamSlotItemContent, StreamSlotProducer,
-    StreamSlotReadAdmission,
+    ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotResult, StreamSlotItem,
+    StreamSlotItemContent, StreamSlotProducer, StreamSlotReadAdmission,
 };
 pub mod entity_invocation;
 pub mod entity_slot;
@@ -183,6 +186,7 @@ use futures::{
     future::{BoxFuture, Shared},
 };
 use golem_common::base_model::agent::CachePolicy;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::durable_stream::{
     AttachedStreamSegmentRequest, AttemptId, DURABLE_STREAM_FORMAT_VERSION, LocalStreamReaderId,
     PersistedStreamInvocationDescriptor, ResumeAttemptDescriptor, SessionStreamRole,
@@ -193,7 +197,6 @@ use golem_common::base_model::durable_stream::{
     StreamSessionMappingRecord, StreamSessionPreparedRecord, StreamSessionRecord,
     StreamSessionResumeAttemptRecord,
 };
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::base_model::oplog::QueuedCardEvent;
 use golem_common::cache::PendingOrFinal;
 use golem_common::model::AgentStatus;
@@ -253,7 +256,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, info, span, warn};
 use uuid::Uuid;
 use wasmtime::Store;
-use wasmtime::component::Instance;
 
 pub const PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT: &str =
     "permission card transfer payload conflict";
@@ -262,7 +264,6 @@ pub const PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH: &str = "install-recipient-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WorkerCreationMode {
     ComponentAgent,
-    EphemeralExternalTool,
     OplogProcessor,
     StandaloneTool,
 }
@@ -404,7 +405,6 @@ impl WorkerCreationMode {
     fn owner_kind(self) -> OwnerKind {
         match self {
             Self::ComponentAgent => OwnerKind::ComponentAgent,
-            Self::EphemeralExternalTool => OwnerKind::EphemeralExternalTool,
             Self::OplogProcessor => OwnerKind::OplogProcessor,
             Self::StandaloneTool => OwnerKind::StandaloneTool,
         }
@@ -789,12 +789,14 @@ pub(crate) enum RetirementReason {
 /// under the worker lifecycle lock records the reason there; the stop starts once
 /// `interrupt_and_retire` runs.
 ///
-/// The interrupt is recorded once (the first wins), but the shard can be lost after that: an API
+/// The interrupt is recorded once (the first wins), but the shard can be lost after that: an
 /// interrupt or an environment unload may already be retiring the agent when its shard moves, and
 /// its waiters must still be sent to the new owner. So the lost shard is not part of this record:
 /// it is the watch of the worker, set once and later than the rest when it has to be.
 pub(super) struct OwnerRetirement {
     kind: InterruptKind,
+    execution_stopped: tokio::sync::watch::Sender<Option<Result<(), WorkerExecutorError>>>,
+    projection_drain_cancelled: CancellationToken,
     stop: tokio::sync::OnceCell<
         futures::future::Shared<
             futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>,
@@ -829,7 +831,6 @@ struct DurableStreamAttachmentReconciler {
 
 struct WorkerDurableStreamConsumerJournal<Ctx: WorkerCtx> {
     state_actor: Arc<state_actor::WorkerStateActor<Ctx>>,
-    status: Arc<arc_swap::ArcSwap<AgentStatusRecord>>,
     worker_service: Arc<dyn WorkerService>,
     owner: OwnedAgentId,
     mode: AgentMode,
@@ -954,6 +955,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.initial_worker_metadata.clone()
     }
 
+    /// Whether this agent is a never-live sandbox fork. The mark comes from its `Create` entry
+    /// and never changes.
+    pub(crate) fn never_live(&self) -> bool {
+        self.initial_worker_metadata.last_known_status.never_live
+    }
+
     /// This agent as a principal, under the Golem issuer.
     pub(crate) fn self_principal(
         &self,
@@ -968,6 +975,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {
         &self.owned_agent_id
+    }
+
+    /// The public ID of this owner's invocation `id`, which `golem invocation` accepts: the tool
+    /// owns the invocation of a standalone tool owner, and the agent owns every other one.
+    pub(crate) fn public_invocation_id(
+        &self,
+        id: InvocationId,
+    ) -> Result<golem_common::model::OwnedInvocationId, WorkerExecutorError> {
+        let metadata = &self.initial_worker_metadata;
+        let owner = if metadata.owner_kind == golem_common::model::agent::OwnerKind::StandaloneTool
+        {
+            golem_common::model::InvocationOwner::Tool(
+                metadata
+                    .standalone_tool
+                    .as_ref()
+                    .ok_or_else(|| {
+                        WorkerExecutorError::runtime(
+                            "standalone owner is missing its Create identity",
+                        )
+                    })?
+                    .tool_name
+                    .clone(),
+            )
+        } else {
+            golem_common::model::InvocationOwner::Agent(self.owned_agent_id.agent_id)
+        };
+        Ok(golem_common::model::OwnedInvocationId::new(owner, id))
     }
 
     pub fn runtime_append_tasks(&self) -> Arc<tasks::RuntimeAppendTasks> {
@@ -1166,8 +1200,7 @@ struct RunningAgent<Runtime, Adapter: SandboxFilesystemAdapter = SandboxFilesyst
 }
 
 struct RunningAgentRuntime<Ctx: WorkerCtx> {
-    instance: Instance,
-    store: ObservedPrimaryStore<async_lock::Mutex<instance::PrimaryStore<Ctx>>>,
+    store: ObservedPrimaryStore<async_lock::Mutex<instance::PrimaryRuntime<Ctx>>>,
 }
 
 pub(crate) struct ObservedPrimaryStore<T> {

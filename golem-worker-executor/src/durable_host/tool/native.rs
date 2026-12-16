@@ -12,30 +12,71 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::ToolAccess;
 use super::attachment::{AttachmentStreamProducer, AttachmentStreamRead};
 use super::{
-    Accessor, Arc, AttachmentController, ByteStreamFailure, DurabilityHost, DurableInputEndpoint,
-    DurableStreamHandle, DurableWorkerCtx, EntityBodyFinalization, EntityBodyOutcome,
-    EntityCallMode, EntityInvocationKeyContext, FromSchema, Future, GuestCallSettlementError,
-    HasNativeToolCatalog, HasSelf, HasWorker, HostResponseEntityInvocation, InterruptKind,
-    IntoTypedSchemaValue, LiveStreamEndpoint, NativeToolInvocation, NativeToolKey, NativeToolTask,
-    Resource, RetainedEntityStore, RetainedNativeContext, SchemaGraph, SchemaType,
-    SchemaValueStream, SerializableEntityBodyExecution, SerializableToolOperationTerminal,
-    SerializableToolRpcError, SessionError, SessionStreamRole, StreamSession, ToolBodyStdin,
-    ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolInvocationAttempt, ToolInvocationInput,
-    ToolInvocationOutput, ToolOutputWriterEntry, ToolSidecarInvocation, Weak, WorkerCtx,
-    WorkerCtxExecutable, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
-    cleanup_failed_tool_dispatch, close_stdin, create_native_underlying_stdin,
-    create_output_attachment, dispatch_tool_attempt, durability, encode_tool_operation_terminal,
-    encode_tool_terminal, first_output_limit_error, mcp, native_output_handles, operation,
-    reject_output, spawn_tool_execution, tool_rpc_for_current_owner, validate_native_tool_output,
+    Arc, AttachmentController, ByteStreamFailure, DurabilityHost, DurableInputEndpoint,
+    DurableStreamHandle, EntityBodyFinalization, EntityBodyOutcome, EntityCallMode,
+    EntityInvocationKeyContext, FromSchema, Future, GuestCallSettlementError, HasNativeToolCatalog,
+    HasWorker, HostResponseEntityInvocation, InterruptKind, IntoTypedSchemaValue,
+    LiveStreamEndpoint, NativeToolInvocation, NativeToolKey, NativeToolTask, Resource,
+    RetainedEntityStore, RetainedNativeContext, SchemaGraph, SchemaType, SchemaValueStream,
+    SerializableEntityBodyExecution, SerializableToolOperationTerminal, SerializableToolRpcError,
+    SessionError, SessionStreamRole, StreamSession, ToolBodyStdin, ToolCallDispatch, ToolCallStdin,
+    ToolCallTarget, ToolInvocationAttempt, ToolInvocationInput, ToolInvocationOutput,
+    ToolOutputWriterEntry, ToolSidecarInvocation, Weak, WorkerCtx, WorkerCtxExecutable,
+    WorkerExecutorError, admit_tool_response_secret_holds, anyhow, cleanup_failed_tool_dispatch,
+    close_stdin, create_output_attachment, dispatch_tool_attempt, durability,
+    encode_tool_operation_terminal, encode_tool_terminal, first_output_limit_error, mcp,
+    native_output_handles, operation, reject_output, spawn_tool_execution,
+    tool_rpc_for_current_owner, validate_native_tool_output,
 };
 use crate::durable_host::stream_bus::{LiveStreamPublishError, LiveStreamPublisher};
 use crate::durable_host::stream_transport::{
     FrontendInterrupt, SourceLifecycle, accounted_relay_stream_pair,
 };
 use crate::worker::suspension::RuntimeSource;
+use crate::workerctx::EntityCallIdentity;
 use golem_schema::schema::SchemaValue;
+
+/// Runs an accepted external tool invocation against the actual primary context. The caller
+/// retains the context and its reconstruction task owner and drives their lifecycle.
+pub async fn invoke_external_tool_host<Ctx: WorkerCtx>(
+    context: &crate::durable_host::concurrent::SharedDurableContext<Ctx>,
+    tasks: &crate::worker::tasks::NativeReconstructionSpawner,
+    activation: Arc<super::ToolActivationSnapshot>,
+    tool_name: super::ToolName,
+    command_path: Vec<String>,
+    input: super::ModelTypedSchemaValue,
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+    caller: golem_common::model::caller::Caller,
+    env_overlay: golem_common::model::entity::EnvOverlay,
+) -> anyhow::Result<super::ToolInvokeResponse> {
+    let (result, received) = super::oneshot::channel();
+    let task = NativeToolTask {
+        activation,
+        tool_name,
+        command_path,
+        input,
+        stdin,
+        stdout,
+        stderr,
+        caller,
+        env_overlay,
+        result,
+    };
+    let access = super::access::NativeToolAccess::new(context.clone(), tasks.clone());
+    let captured = context.with_ctx(|ctx| ctx.attribution.capture());
+    captured
+        .run(task.run(&access))
+        .await
+        .map_err(anyhow::Error::from)?;
+    received
+        .await
+        .map_err(|_| anyhow!("native tool task ended without a result"))
+}
 
 struct NativeOutputRelay {
     source: AttachmentStreamProducer,
@@ -222,7 +263,12 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
     };
     if let Err(error) = registration
         .attach_linear_memory(ctx.durable_ctx().linear_memory_tracker())
-        .and_then(|_| ctx.set_entity_invocation_scope(Some(scope.clone())))
+        .and_then(|_| {
+            ctx.set_entity_invocation_scope(Some((
+                scope.clone(),
+                EntityCallIdentity::new(invocation.caller.clone()),
+            )))
+        })
         .and_then(|_| {
             ctx.durable_ctx_mut()
                 .set_entity_tool_operation(operation.clone())
@@ -241,8 +287,6 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         drain.close_and_drain().await;
         return (Err(error), None);
     }
-    ctx.durable_ctx_mut()
-        .set_invocation_caller(Some(invocation.caller.clone()));
     let tasks = match crate::worker::tasks::NativeReconstructionTasks::new(&worker.tasks) {
         Ok(tasks) => tasks,
         Err(error) => {
@@ -527,7 +571,7 @@ pub(super) fn native_output_runtime_teardown_probe(
 impl NativeToolTask {
     pub(super) async fn run<Ctx: WorkerCtx>(
         self,
-        accessor: &Accessor<Ctx, HasSelf<DurableWorkerCtx<Ctx>>>,
+        accessor: &impl ToolAccess<Ctx>,
     ) -> wasmtime::Result<()> {
         let Self {
             activation,
@@ -538,9 +582,10 @@ impl NativeToolTask {
             stdout: has_stdout,
             stderr: has_stderr,
             caller,
+            env_overlay,
             result,
         } = self;
-        let (worker, key) = accessor.with(|mut access| {
+        let (worker, key) = accessor.with_tool(|mut access| {
             let ctx = access.get();
             (
                 ctx.public_state.worker(),
@@ -601,7 +646,7 @@ impl NativeToolTask {
             };
             let (output, consumer) =
                 create_output_attachment(accessor, false).map_err(wasmtime::Error::from_anyhow)?;
-            let (endpoint, relay) = accessor.with(|mut access| -> wasmtime::Result<_> {
+            let (endpoint, relay) = accessor.with_tool(|mut access| -> wasmtime::Result<_> {
                 let capacity = access.get().live_stream_event_capacity();
                 let runtime_teardown = native_output_runtime_teardown_probe(
                     access.get().stream_runtime_teardown_probe(),
@@ -635,7 +680,7 @@ impl NativeToolTask {
         let (stdout, stdout_drain) = create_output(stdout_handle)?;
         let (stderr, stderr_drain) = create_output(stderr_handle)?;
         let (target, parent, attempt_ordinal, key_context) = accessor
-            .with(|mut access| {
+            .with_tool(|mut access| {
                 let ctx = access.get();
                 let rpc = tool_rpc_for_current_owner(ctx, tool_name)?;
                 let parent = ctx.owner_invocation_id()?;
@@ -676,6 +721,7 @@ impl NativeToolTask {
                 EntityCallMode::Synchronous,
                 Some(activation),
                 caller,
+                Some(env_overlay),
             )
             .await
             .map_err(|error| {
@@ -698,12 +744,11 @@ impl NativeToolTask {
                     );
                     accepted.stdin = match accepted.stdin.take() {
                         Some(ToolCallStdin::Durable(endpoint)) if native_body => {
-                            let attachment = create_native_underlying_stdin(accessor, *endpoint)
-                                .map_err(|error| {
-                                    cleanup_failed_tool_dispatch(
-                                        accessor, None, stdout_rep, stderr_rep, error,
-                                    )
-                                })?;
+                            let attachment = accessor.native_stdin(*endpoint).map_err(|error| {
+                                cleanup_failed_tool_dispatch(
+                                    accessor, None, stdout_rep, stderr_rep, error,
+                                )
+                            })?;
                             Some(ToolCallStdin::Attachment(attachment))
                         }
                         stdin => stdin,

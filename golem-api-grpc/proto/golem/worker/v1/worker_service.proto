@@ -29,7 +29,7 @@ import "golem/worker/worker_id.proto";
 import "golem/worker/raw_oplog.proto";
 import "golem/worker/scope_card.proto";
 import "golem/worker/worker_metadata.proto";
-import "golem/worker/scheduled_invocation_cancellation.proto";
+import "golem/workerexecutor/v1/worker_executor.proto";
 import "google/protobuf/timestamp.proto";
 
 service WorkerService {
@@ -47,6 +47,8 @@ service WorkerService {
   // agent-session WebSocket and its PublicInvocationRequest envelope.
   rpc InvokeAgentSession (stream golem.worker.InvocationRequest) returns (stream golem.worker.InvocationResponse);
   rpc CancelInvocation (CancelInvocationRequest) returns (CancelInvocationResponse);
+  // Internal host-authored control; the target enforces starter-or-management authorization.
+  rpc InvocationHandle (golem.workerexecutor.v1.InvocationHandleRequest) returns (golem.workerexecutor.v1.InvocationHandleResponse);
   rpc ControlDurableStreamAttachment (DurableStreamAttachmentControlRequest) returns (DurableStreamAttachmentControlResponse);
   rpc ReadDurableStreamSegment (DurableStreamSegmentReadRequest) returns (DurableStreamSegmentReadResponse);
   rpc ProcessOplogEntries (ProcessOplogEntriesRequest) returns (ProcessOplogEntriesResponse);
@@ -127,6 +129,14 @@ message ResumeWorkerRequest {
   optional bool force = 2;
   golem.auth.AuthCtx auth_ctx = 3;
   golem.common.EnvironmentId environment_id = 4;
+  // Only this incarnation is resumed; another one is left alone.
+  optional golem.common.UUID expected_fingerprint = 5;
+  // A wake of an RPC waiter: the executor resumes the agent only when it is suspended or on its
+  // way to a suspension, and leaves it alone in any other state. It never creates an agent.
+  bool wake = 6;
+  // Who requested the resume. Required unless `wake` is set: a request without it is refused.
+  // A wake records no requester.
+  golem.component.Caller caller = 7;
 }
 
 message ResumeWorkerResponse {
@@ -164,6 +174,8 @@ message RevertWorkerRequest {
   golem.auth.AuthCtx auth_ctx = 3;
   optional golem.common.ResolvedRevert resolved_revert = 4;
   golem.common.EnvironmentId environment_id = 5;
+  // Who requested the revert. Required: a request without it is refused.
+  golem.component.Caller caller = 6;
 }
 
 message RevertWorkerResponse {
@@ -201,6 +213,9 @@ message InvokeAgentRequest {
   // agent: a key target, or an ID target with `constructor`.
   optional golem.component.ComponentId component_id = 17;
   golem.component.Caller caller = 18;
+  // Set by a call that returns an invocation handle: a new key is admitted with its own durable
+  // record even when the read-only cache holds a matching result, so its ID can be looked up.
+  bool requires_own_record = 19;
 }
 
 enum InvocationFreshnessDisposition {
@@ -237,8 +252,11 @@ message CancelInvocationRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.UUID idempotency_key = 2;
   golem.auth.AuthCtx auth_ctx = 3;
-  optional golem.worker.ScheduledInvocationCancellation scheduled = 4;
+  reserved 4;
+  reserved "scheduled";
   golem.common.EnvironmentId environment_id = 5;
+  // Who requested the cancel. Required: a request without it is refused.
+  golem.component.Caller caller = 6;
 }
 
 message CancelInvocationResponse {
@@ -288,7 +306,7 @@ message ProcessOplogEntriesRequest {
   uint64 component_revision = 3;
   golem.common.UUID idempotency_key = 4;
   golem.common.AccountId account_id = 5;
-  map<string, string> config = 6;
+  repeated golem.worker.TypedAgentConfigEntry config = 6;
   golem.worker.AgentMetadata metadata = 7;
   uint64 first_entry_index = 8;
   repeated golem.worker.RawOplogEntry entries = 9;

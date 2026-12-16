@@ -16,6 +16,7 @@
 
 use crate::schema::agent::{FieldSource, InputSchema, OutputSchema};
 use crate::schema::{MetadataEnvelope, NamedFieldType, SchemaGraph, SchemaType};
+use golem_schema::schema::render::RenderError;
 use golem_schema::schema::render::json_schema::{
     JsonSchemaConfig, to_external_input_json_schema, to_external_output_json_schema,
 };
@@ -26,7 +27,7 @@ pub fn input_schema_to_json_schema(
     graph: &SchemaGraph,
     input: &InputSchema,
     config: JsonSchemaConfig,
-) -> Value {
+) -> Result<Value, RenderError> {
     let InputSchema::Parameters(fields) = input;
     let record_fields = fields
         .iter()
@@ -49,13 +50,11 @@ pub fn output_schema_to_json_schema(
     graph: &SchemaGraph,
     output: &OutputSchema,
     config: JsonSchemaConfig,
-) -> Option<Value> {
+) -> Result<Option<Value>, RenderError> {
     match output {
-        OutputSchema::Unit => None,
-        OutputSchema::Single(ty) => Some(to_external_output_json_schema(
-            graph,
-            ty,
-            config.include_draft_marker,
-        )),
+        OutputSchema::Unit => Ok(None),
+        OutputSchema::Single(ty) => {
+            to_external_output_json_schema(graph, ty, config.include_draft_marker).map(Some)
+        }
     }
 }

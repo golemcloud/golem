@@ -20,8 +20,9 @@ use golem_common::model::{
 };
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::within;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    FailingKeyValueService, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::HashMap;
@@ -35,6 +36,10 @@ use tracing::Instrument;
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(Tracing);
+inherit_test_dep!(
+    #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
 inherit_test_dep!(
     #[tagged_as("http_tests")]
     PrecompiledComponent
@@ -277,32 +282,39 @@ fn delayed_recovery_retry_overrides() -> TestExecutorOverrides {
 async fn interrupt_worker_during_delayed_recovery_retry(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, delayed_recovery_retry_overrides()).await?;
-    let port = start_always_failing_http_server().await;
+    // A direct key-value call cannot wait on a durable in-function timer. Its transient
+    // failure therefore sends the invocation loop into the delayed restart.
+    let overrides = TestExecutorOverrides {
+        wrap_key_value_service: Some(Arc::new(|inner| {
+            Arc::new(FailingKeyValueService::new(inner, 1))
+        })),
+        ..delayed_recovery_retry_overrides()
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
 
     let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
+        .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
-
-    let agent_id = agent_key!("HttpClient");
+    let agent_id = agent_key!("KeyValue", "interrupt-delayed-retry");
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent(&component.id, agent_id.clone())
         .await?;
 
     let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_id_clone = agent_id.clone();
     let invocation = tokio::spawn(
         async move {
             executor_clone
-                .invoke_and_await_agent(&component_clone, &agent_id_clone, "run", data_value!())
+                .invoke_and_await_agent(
+                    &component,
+                    &agent_id,
+                    "get",
+                    data_value!("retry-bucket", "retry-key"),
+                )
                 .await
         }
         .in_current_span(),
@@ -312,13 +324,28 @@ async fn interrupt_worker_during_delayed_recovery_retry(
         .wait_for_status(&worker_id, AgentStatus::Retrying, Duration::from_secs(20))
         .await?;
 
-    tokio::time::timeout(Duration::from_secs(5), executor.interrupt(&worker_id)).await??;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(
+        oplog.iter().any(
+            |entry| matches!(&entry.entry, PublicOplogEntry::Error(error)
+        if error.kind == OplogErrorKind::Invocation && error.retrying_start_index.is_none()
+            && error.retry_at.is_none() && error.retry_policy_state.is_some())
+        ),
+        "the interrupt must target a trap-based restart, not an in-function retry"
+    );
+
+    within(
+        Duration::from_secs(5),
+        "the interrupt",
+        executor.interrupt(&worker_id),
+    )
+    .await??;
 
     executor
         .wait_for_status(&worker_id, AgentStatus::Interrupted, Duration::from_secs(5))
         .await?;
 
-    let result = tokio::time::timeout(Duration::from_secs(5), invocation).await??;
+    let result = within(Duration::from_secs(5), "the invocation", invocation).await??;
     assert!(result.is_err());
     assert!(
         result
@@ -479,12 +506,17 @@ async fn delete_worker_during_delayed_recovery_retry(
         .wait_for_status(&worker_id, AgentStatus::Retrying, Duration::from_secs(20))
         .await?;
 
-    tokio::time::timeout(Duration::from_secs(5), executor.delete_worker(&worker_id)).await??;
+    within(
+        Duration::from_secs(5),
+        "the delete",
+        executor.delete_worker(&worker_id),
+    )
+    .await??;
 
     let metadata = executor.get_worker_metadata(&worker_id).await;
     assert!(metadata.is_err());
 
-    let _ = tokio::time::timeout(Duration::from_secs(5), invocation).await??;
+    let _ = within(Duration::from_secs(5), "the invocation", invocation).await??;
 
     Ok(())
 }

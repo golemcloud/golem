@@ -67,6 +67,15 @@ pub trait QuotaApi {
         commit_amount: u64,
     ) -> ReserveCommitResult;
 
+    /// Reserve and fully commit each amount with one token. Return zero for a
+    /// refused reservation.
+    fn try_reserve_and_commit_sequence(
+        &self,
+        resource_name: String,
+        expected_use: u64,
+        amounts: Vec<u64>,
+    ) -> Vec<u64>;
+
     /// Acquire a token, reserve `amount`, then drop the reservation without
     /// committing (implicit commit of 0).  Returns the reserved amount.
     fn reserve_and_drop(&self, resource_name: String, expected_use: u64, amount: u64) -> u64;
@@ -151,6 +160,25 @@ impl QuotaApi for QuotaApiImpl {
             reserved: amount,
             committed: commit_amount,
         }
+    }
+
+    fn try_reserve_and_commit_sequence(
+        &self,
+        resource_name: String,
+        expected_use: u64,
+        amounts: Vec<u64>,
+    ) -> Vec<u64> {
+        let token = QuotaToken::new(&resource_name, expected_use);
+        amounts
+            .into_iter()
+            .map(|amount| match token.reserve(amount) {
+                Ok(reservation) => {
+                    reservation.commit(amount);
+                    amount
+                }
+                Err(_) => 0,
+            })
+            .collect()
     }
 
     fn reserve_and_drop(&self, resource_name: String, expected_use: u64, amount: u64) -> u64 {

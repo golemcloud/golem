@@ -1,4 +1,4 @@
-warnings = "-44-1"
+warnings = "-44-1-deprecated_syntax"
 
 import {
   "golemcloud/golem_sdk/async-core",

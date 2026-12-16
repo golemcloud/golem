@@ -9,6 +9,17 @@ use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(Tracing);
 
+async fn planned_upload_sizes(ctx: &TestContext) -> serde_json::Value {
+    let output = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(output.success_or_dump());
+    output
+        .stdout_json::<serde_json::Value>()
+        .into_iter()
+        .find(|document| document["$type"] == "deploy.plan")
+        .expect("expected deploy.plan")["uploadSizes"]
+        .clone()
+}
+
 #[test]
 async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracing: &Tracing) {
     let mut ctx = TestContext::new();
@@ -130,6 +141,8 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
             environments:
               local:
                 server: local
+                tools:
+                  defaults: []
 
             components:
               test-app-directory-source-ifs:ts-main:
@@ -151,10 +164,23 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
 
     ctx.start_server().await;
 
+    let sizes = planned_upload_sizes(&ctx).await;
+    let wasm_bytes = sizes["components"]["test-app-directory-source-ifs:ts-main"]["wasmBytes"]
+        .as_u64()
+        .unwrap();
+    assert!(wasm_bytes > 0);
+    assert_eq!(
+        sizes["components"]["test-app-directory-source-ifs:ts-main"]["fileBytes"],
+        20
+    );
+    assert_eq!(sizes["totalBytes"], wasm_bytes + 20);
+
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());
     assert!(outputs.stdout_contains("/component-workspace/nested.txt:"));
     assert!(outputs.stdout_contains("/workspace/.keep:"));
+    assert!(outputs.stdout_contains(format!("Wasm {wasm_bytes} bytes, Files 20 bytes")));
+    assert!(outputs.stdout_contains(format!("Total: {} bytes", wasm_bytes + 20)));
 
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
@@ -166,6 +192,8 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
             environments:
               local:
                 server: local
+                tools:
+                  defaults: []
 
             components:
               test-app-directory-source-ifs:ts-main:
@@ -225,6 +253,8 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
             environments:
               local:
                 server: local
+                tools:
+                  defaults: []
 
             components:
               test-app-directory-source-ifs:ts-main:
@@ -287,6 +317,12 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
     )
     .unwrap();
 
+    let sizes = planned_upload_sizes(&ctx).await;
+    assert_eq!(
+        sizes["components"]["test-app-directory-source-ifs:ts-main"],
+        serde_json::json!({"wasmBytes": 0, "fileBytes": 20})
+    );
+    assert_eq!(sizes["totalBytes"], 20);
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());
 
@@ -344,6 +380,9 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
     )
     .unwrap();
 
+    let sizes = planned_upload_sizes(&ctx).await;
+    assert_eq!(sizes["components"], serde_json::json!({}));
+    assert_eq!(sizes["totalBytes"], 0);
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());
 
@@ -382,6 +421,8 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
             environments:
               local:
                 server: local
+                tools:
+                  defaults: []
 
             components:
               test-app-directory-source-ifs:ts-main:
@@ -402,6 +443,9 @@ async fn directory_source_ifs_deploys_and_updates_for_ts_agent_workspace(_tracin
     )
     .unwrap();
 
+    let sizes = planned_upload_sizes(&ctx).await;
+    assert_eq!(sizes["components"], serde_json::json!({}));
+    assert_eq!(sizes["totalBytes"], 0);
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());
 

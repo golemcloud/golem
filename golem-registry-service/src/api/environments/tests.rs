@@ -385,9 +385,9 @@ mod stored_invalid_binding_name {
         ComponentCreation {
             package_metadata: None,
             component_name: ComponentName("probe-tools".into()),
-            config_schema: Default::default(),
             component_provision_config: Default::default(),
             agent_types: Vec::new(),
+            oplog_processor_config: None,
             agent_type_provision_configs: BTreeMap::new(),
             tools: Vec::new(),
             tool_deployment_configs: BTreeMap::new(),
@@ -588,9 +588,9 @@ mod stored_invalid_binding_name {
                 ComponentUpdate {
                     package_metadata: None,
                     current_revision: component.revision,
-                    config_schema: None,
                     component_provision_config: None,
                     agent_types: None,
+                    oplog_processor_config: None,
                     agent_type_provision_config_updates: None,
                     tools: None,
                     tool_deployment_config_updates: Some(BTreeMap::from([(

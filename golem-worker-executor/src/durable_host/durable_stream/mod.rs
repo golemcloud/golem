@@ -370,6 +370,8 @@ pub struct StreamHandleReadResult {
     pub head_offset: Option<StreamOffset>,
     pub closed: bool,
     pub cancelled: bool,
+    /// The recorded terminal once the stream is closed.
+    pub terminal: Option<StreamTerminal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -484,6 +486,7 @@ pub enum SessionError {
     /// The oplog of the agent does not read. It keeps its type, so the agent fails with it.
     Unreadable(UnreadableOplog),
     IncompleteOutput(StreamId),
+    RecoveryRequired,
     Failed(String),
 }
 
@@ -506,7 +509,7 @@ impl SessionError {
         match self {
             Self::Fenced(fence) => WorkerExecutorError::from(OplogError::Fenced(fence)),
             Self::Unreadable(unreadable) => WorkerExecutorError::from(unreadable),
-            error @ Self::IncompleteOutput(_) => {
+            error @ (Self::IncompleteOutput(_) | Self::RecoveryRequired) => {
                 WorkerExecutorError::recovery_required(error.to_string())
             }
             Self::Failed(text) => otherwise(text),
@@ -522,7 +525,7 @@ impl SessionError {
             Self::Unreadable(unreadable) => {
                 anyhow::Error::from(WorkerExecutorError::from(unreadable))
             }
-            error @ Self::IncompleteOutput(_) => {
+            error @ (Self::IncompleteOutput(_) | Self::RecoveryRequired) => {
                 anyhow::Error::from(WorkerExecutorError::recovery_required(error.to_string()))
             }
             Self::Failed(text) => anyhow::Error::msg(text),
@@ -548,6 +551,7 @@ impl From<SessionError> for StreamStoreError {
             SessionError::Fenced(fence) => Self::Fenced(fence),
             SessionError::Unreadable(unreadable) => Self::Unreadable(unreadable),
             error @ SessionError::IncompleteOutput(_) => Self::Oplog(error.to_string()),
+            SessionError::RecoveryRequired => Self::RecoveryRequired,
             SessionError::Failed(text) => Self::Oplog(text),
         }
     }
@@ -558,6 +562,7 @@ impl From<StreamStoreError> for SessionError {
         match error {
             StreamStoreError::Fenced(fence) => Self::Fenced(fence),
             StreamStoreError::Unreadable(unreadable) => Self::Unreadable(unreadable),
+            StreamStoreError::RecoveryRequired => Self::RecoveryRequired,
             error => Self::Failed(error.to_string()),
         }
     }
@@ -613,6 +618,7 @@ impl std::fmt::Display for SessionError {
                 formatter,
                 "schema output {stream_id} stopped before its terminal became durable"
             ),
+            Self::RecoveryRequired => formatter.write_str("durable stream recovery required"),
             Self::Failed(text) => formatter.write_str(text),
         }
     }
@@ -669,7 +675,7 @@ impl From<DurableLiveStreamBusError> for StreamStoreError {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ProducerStreamIndex {
     fork_lineage: StreamForkLineage,
     applied_fork_cuts: BTreeMap<OplogIndex, Arc<HashSet<StreamId>>>,
@@ -707,6 +713,9 @@ struct ProducerStreamIndex {
     open_streams: usize,
     deleting: bool,
     consumer_deleting: bool,
+    /// The producer and the retention of the oplog that the index folds. A record at or after
+    /// the retained start can reference a registration below it, which the fold does not see.
+    retained: (AgentId, crate::services::oplog::retention::OplogRetention),
 }
 
 #[derive(Clone, Default, desert_rust::BinaryCodec)]
@@ -1002,12 +1011,12 @@ impl DurableStreamStore {
             StreamForkLineage::load_at_horizon(oplog, &owner, producer_fingerprint, current_index)
                 .await
                 .map_err(StreamStoreError::from)?;
-        let mut index = ProducerStreamIndex::default();
+        let retention = oplog.retention();
+        let mut index = ProducerStreamIndex::retained_by(*producer, retention);
         let mut pending_nested_registrations = Vec::new();
         let mut covered = OplogIndex::NONE;
-        while covered < current_index {
-            let count = (current_index.as_u64() - covered.as_u64()).min(1024);
-            let entries = oplog.read_exact(covered.next(), count).await?;
+        while let Some(chunk) = retention.chunk(covered.next(), current_index, 1024) {
+            let entries = oplog.read_exact(chunk.start, chunk.count).await?;
             for (oplog_index, entry) in entries {
                 covered = oplog_index;
                 if lineage.deleted_regions().is_in_deleted_region(oplog_index) {

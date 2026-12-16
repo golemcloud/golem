@@ -205,6 +205,7 @@ fn emit_agent_type_def(
     "      snapshotting: \{snapshotting_str(agent.snapshotting)},\n",
   )
   buf.write_string("      config: \{config_entries_str(agent)},\n")
+  buf.write_string("      a2a: \{a2a_str(agent.a2a)},\n")
   buf.write_string(
     "      schema: { type_nodes: schema_encoder.nodes, defs: schema_encoder.defs, root: schema_root },\n",
   )
@@ -354,6 +355,9 @@ fn emit_load_snapshot(buf : StringBuilder, agent : AgentInfo) -> Unit {
 /// `@agents.register_agent({...})` block.
 fn emit_register(buf : StringBuilder, agent : AgentInfo) -> Unit {
   let var_name = lower_first(agent.name) + "_type_def"
+  if agent.config_type is Some(_) {
+    buf.write_string("  try {\n")
+  }
   emit_agent_type_def(buf, agent, var_name)
   buf.write_string("    @agents.register_agent({\n")
   buf.write_string("      name: \"\{escape_string_lit(agent.name)}\",\n")
@@ -361,6 +365,11 @@ fn emit_register(buf : StringBuilder, agent : AgentInfo) -> Unit {
   emit_construct(buf, agent)
   emit_load_snapshot(buf, agent)
   buf.write_string("    })\n")
+  if agent.config_type is Some(_) {
+    buf.write_string(
+      "  } catch { error => @agents.register_declaration_error(\"\{escape_string_lit(agent.name)}\", error) }\n",
+    )
+  }
 }
 
 ///|
@@ -483,4 +492,21 @@ pub fn generate_agent_registration(
     emit_snapshottable(buf, a)
   }
   parse_generated_impls(buf.to_string(), "agents")
+}
+
+///|
+fn string_array_lit(values : Array[String]) -> String {
+  "[" + values.map(v => "\"\{escape_string_lit(v)}\"").join(", ") + "]"
+}
+
+///|
+/// The `@common.A2aDetails?` literal of an agent's A2A handler declaration.
+fn a2a_str(a2a : A2aInfo?) -> String {
+  guard a2a is Some(a2a) else { return "None" }
+  let skills = a2a.skills
+    .map(skill => {
+      "{ id: \"\{escape_string_lit(skill.id)}\", name: \"\{escape_string_lit(skill.name)}\", description: \{opt_string_lit(skill.description)}, tags: \{string_array_lit(skill.tags)}, examples: \{string_array_lit(skill.examples)} }"
+    })
+    .join(", ")
+  "Some({ handler: \"\{escape_string_lit(a2a.handler)}\", accepts: \{string_array_lit(a2a.accepts)}, produces: \{string_array_lit(a2a.produces)}, skills: [\{skills}] })"
 }
