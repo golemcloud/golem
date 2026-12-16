@@ -515,8 +515,8 @@ impl MoonBitToolBridgeGenerator {
             // no `Eq`, so an error that carries one cannot derive it.
             let mut comparable = true;
             for payload in body.errors.iter().filter_map(|case| case.payload.as_ref()) {
-                if contains_stream_in_graph(&self.tool.schema, payload)
-                    || find_host_managed_type(&self.tool.schema, payload)?.is_some()
+                if contains_stream_in_graph(&self.plan.tool.schema, payload)
+                    || find_host_managed_type(&self.plan.tool.schema, payload)?.is_some()
                 {
                     comparable = false;
                 }
