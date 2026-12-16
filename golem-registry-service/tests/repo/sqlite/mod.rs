@@ -811,6 +811,28 @@ async fn test_registry_change_cleanup(deps: &Deps) {
 }
 
 #[test]
+async fn test_registry_change_rollback_leaves_no_gap(deps: &Deps) {
+    crate::repo::common::test_registry_change_rollback_leaves_no_gap(deps).await;
+}
+
+#[test]
+async fn test_registry_change_concurrent_writers_take_consecutive_numbers(deps: &Deps) {
+    crate::repo::common::test_registry_change_concurrent_writers_take_consecutive_numbers(deps)
+        .await;
+}
+
+#[test]
+async fn test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps: &Deps) {
+    crate::repo::common::test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps)
+        .await;
+}
+
+#[test]
+async fn test_registry_change_card_events_round_trip(deps: &Deps) {
+    crate::repo::common::test_registry_change_card_events_round_trip(deps).await;
+}
+
+#[test]
 async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
     crate::repo::common::test_registry_change_replay_and_broadcast(deps).await;
 }

@@ -214,12 +214,10 @@ impl PostgresRegistryChangeNotifier {
 /// to the latest id without broadcasting only when the outbox no longer holds any event after
 /// the cursor.
 ///
-/// Event writers take the shared transaction advisory lock before they insert, so events commit
-/// in event id order. A transaction that allocates an event id and then rolls back still leaves
-/// a gap in the sequence, which this check cannot tell apart from a lost event. The resync is
-/// therefore conservative: it can clear a cache that was still valid, trading reloads for
-/// recovery without a retention high-watermark. A loss that this check does not detect is
-/// bounded by the cache's maximum age.
+/// Event writers take the next event id from the journal state row in their transaction, so
+/// events commit in event id order and a rollback leaves no gap. A gap therefore means that
+/// retention cleanup removed events the cursor had not seen. A loss that this check does not
+/// detect is bounded by the cache's maximum age.
 ///
 /// After a lost connection (`reconnected`), an outbox with no event after the cursor cannot
 /// show that nothing was missed: retention cleanup may have removed the events of the outage,
@@ -409,10 +407,9 @@ enum ReplayError {
     RepoError(String),
 }
 
-/// Maps a journal event to its invalidation stream event. `AccountChanged` currently has no
-/// invalidation stream payload: it invalidates only caches inside the registry, so it maps to
-/// `None`. This is the present boundary, not a rule against propagating account lifecycle
-/// changes to other services.
+/// Maps a journal event to its invalidation stream event. `AccountChanged` and the card model
+/// events currently have no invalidation stream payload, so they map to `None`. This is the
+/// present boundary, not a rule against propagating them to other services.
 fn to_registry_invalidation_event(
     event: &RegistryChangeEvent,
 ) -> Option<RegistryInvalidationEvent> {
@@ -538,7 +535,14 @@ fn to_registry_invalidation_event(
                 card_ids: card_ids.iter().copied().map(Into::into).collect(),
             }),
         ),
-        RegistryChangeEvent::AccountChanged { .. } => return None,
+        RegistryChangeEvent::AccountChanged { .. }
+        | RegistryChangeEvent::WalletCardInstalled { .. }
+        | RegistryChangeEvent::WalletCardUninstalled { .. }
+        | RegistryChangeEvent::CardTombstoned { .. }
+        | RegistryChangeEvent::CardTokenRevoked { .. }
+        | RegistryChangeEvent::AccountTokenRevoked { .. }
+        | RegistryChangeEvent::CardLimitChanged { .. }
+        | RegistryChangeEvent::CardDeclarationsChanged { .. } => return None,
     };
     Some(RegistryInvalidationEvent {
         event_id: event_id.0 as u64,
@@ -949,6 +953,14 @@ mod tests {
             }
             let events = self.events.lock().unwrap();
             Ok(events.last().map(|e| e.event_id()))
+        }
+
+        async fn get_watermark(
+            &self,
+        ) -> golem_service_base::repo::RepoResult<
+            crate::repo::registry_change::RegistryChangeWatermark,
+        > {
+            unimplemented!("the notifier does not read the watermark")
         }
 
         async fn cleanup_old_events(

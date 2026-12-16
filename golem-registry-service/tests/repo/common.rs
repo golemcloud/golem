@@ -155,7 +155,8 @@ use golem_registry_service::repo::permission_share::DbPermissionShareRepo;
 use golem_registry_service::repo::plan::{DbPlanRepo, PlanRepo};
 use golem_registry_service::repo::plugin::DbPluginRepo;
 use golem_registry_service::repo::registry_change::{
-    ChangeEventId, NewRegistryChangeEvent, RegistryChangeEvent, RequiresNotificationSignal,
+    ChangeEventId, DbRegistryChangeRepo, NewRegistryChangeEvent, RegistryChangeEvent,
+    RequiresNotificationSignal,
 };
 use golem_registry_service::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepoError,
@@ -17301,6 +17302,240 @@ pub async fn test_registry_change_cleanup(deps: &Deps) {
     assert!(
         events.iter().any(|e| e.event_id() == id),
         "our event should still exist after cleanup with large retention"
+    );
+}
+
+pub async fn test_registry_change_rollback_leaves_no_gap(deps: &Deps) {
+    let first = deps
+        .record_registry_change_event(NewRegistryChangeEvent::account_changed(new_repo_uuid()))
+        .await;
+
+    let event = NewRegistryChangeEvent::account_changed(new_repo_uuid());
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            let mut tx = pool
+                .with_rw("test", "registry_change_rollback")
+                .begin()
+                .await
+                .unwrap();
+            DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(&mut tx, &event)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+        }
+        TestDb::Sqlite(pool) => {
+            let mut tx = pool
+                .with_rw("test", "registry_change_rollback")
+                .begin()
+                .await
+                .unwrap();
+            DbRegistryChangeRepo::<SqlitePool>::create_change_event_in_tx(&mut tx, &event)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+        }
+    }
+
+    let next = deps
+        .record_registry_change_event(NewRegistryChangeEvent::account_changed(new_repo_uuid()))
+        .await;
+
+    assert_eq!(next, ChangeEventId(first.0 + 1));
+    assert_eq!(
+        deps.registry_change_repo
+            .get_watermark()
+            .await
+            .unwrap()
+            .committed,
+        next
+    );
+}
+
+pub async fn test_registry_change_concurrent_writers_take_consecutive_numbers(deps: &Deps) {
+    let baseline = deps
+        .registry_change_repo
+        .get_watermark()
+        .await
+        .unwrap()
+        .committed;
+
+    let mut ids = join_all((0..16).map(|_| {
+        deps.record_registry_change_event(NewRegistryChangeEvent::account_changed(new_repo_uuid()))
+    }))
+    .await;
+    ids.sort();
+
+    let expected: Vec<_> = (1..=16).map(|n| ChangeEventId(baseline.0 + n)).collect();
+    assert_eq!(ids, expected);
+    let stored: Vec<_> = deps
+        .registry_change_repo
+        .get_events_since(baseline)
+        .await
+        .unwrap()
+        .iter()
+        .map(|event| event.event_id())
+        .collect();
+    assert_eq!(stored, expected);
+}
+
+pub async fn test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps: &Deps) {
+    let removal = deps
+        .record_registry_change_event(NewRegistryChangeEvent::account_tokens_invalidated(
+            new_repo_uuid(),
+        ))
+        .await;
+    let committed = deps
+        .record_registry_change_event(NewRegistryChangeEvent::deployment_changed(
+            new_repo_uuid(),
+            1,
+            1,
+        ))
+        .await;
+    assert!(committed > removal);
+    let backdate = "UPDATE registry_change_events SET changed_at = '2000-01-01T00:00:00.000Z'";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            pool.with_rw("test", "backdate_registry_changes")
+                .execute(sqlx::query(backdate))
+                .await
+                .unwrap();
+        }
+        TestDb::Sqlite(pool) => {
+            pool.with_rw("test", "backdate_registry_changes")
+                .execute(sqlx::query(backdate))
+                .await
+                .unwrap();
+        }
+    }
+
+    assert!(
+        deps.registry_change_repo
+            .cleanup_old_events(3600)
+            .await
+            .unwrap()
+            > 0
+    );
+
+    assert!(
+        deps.registry_change_repo
+            .get_events_since(ChangeEventId(0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let watermark = deps.registry_change_repo.get_watermark().await.unwrap();
+    assert_eq!(watermark.committed, committed);
+    assert_eq!(watermark.pending_fence, removal);
+
+    let next = deps
+        .record_registry_change_event(NewRegistryChangeEvent::deployment_changed(
+            new_repo_uuid(),
+            2,
+            2,
+        ))
+        .await;
+    assert_eq!(next, ChangeEventId(committed.0 + 1));
+    assert_eq!(
+        deps.registry_change_repo
+            .get_watermark()
+            .await
+            .unwrap()
+            .pending_fence,
+        removal
+    );
+}
+
+pub async fn test_registry_change_card_events_round_trip(deps: &Deps) {
+    let holder = Pair::new("https://login.acme.example", "subject \"with\" quotes");
+    let (agent_id, fingerprint) = agent_v2();
+    let stored = v2::CardId::Stored(Uuid::new_v4());
+    let initial = v2::CardId::Initial {
+        holder: holder.clone(),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(7),
+    };
+    let account_id = AccountId(Uuid::new_v4());
+    let token_id = golem_common::model::auth::TokenId(Uuid::new_v4());
+    let card_token_id = golem_common::base_model::authority::CardTokenId(Uuid::new_v4());
+    let limit_target = v2::LimitTarget::Tool {
+        environment_id: EnvironmentId(Uuid::new_v4()),
+        tool_name: ToolName::try_from("search").unwrap(),
+    };
+
+    let events = vec![
+        NewRegistryChangeEvent::wallet_card_installed(holder.clone(), stored.clone()),
+        NewRegistryChangeEvent::wallet_card_uninstalled(holder.clone(), stored.clone()),
+        NewRegistryChangeEvent::card_tombstoned(stored.clone()),
+        NewRegistryChangeEvent::card_tombstoned(initial.clone()),
+        NewRegistryChangeEvent::card_tombstoned(narrowing.clone()),
+        NewRegistryChangeEvent::card_token_revoked(card_token_id),
+        NewRegistryChangeEvent::account_token_revoked(account_id, token_id),
+        NewRegistryChangeEvent::card_limit_changed(limit_target.clone()),
+        NewRegistryChangeEvent::card_declarations_changed(),
+    ];
+    let mut ids = Vec::new();
+    for event in events {
+        ids.push(deps.record_registry_change_event(event).await);
+    }
+
+    let read = deps
+        .registry_change_repo
+        .get_events_since(ChangeEventId(ids[0].0 - 1))
+        .await
+        .unwrap();
+    let expected = vec![
+        RegistryChangeEvent::WalletCardInstalled {
+            event_id: ids[0],
+            holder: holder.clone(),
+            card_id: stored.clone(),
+        },
+        RegistryChangeEvent::WalletCardUninstalled {
+            event_id: ids[1],
+            holder,
+            card_id: stored.clone(),
+        },
+        RegistryChangeEvent::CardTombstoned {
+            event_id: ids[2],
+            card_id: stored,
+        },
+        RegistryChangeEvent::CardTombstoned {
+            event_id: ids[3],
+            card_id: initial,
+        },
+        RegistryChangeEvent::CardTombstoned {
+            event_id: ids[4],
+            card_id: narrowing,
+        },
+        RegistryChangeEvent::CardTokenRevoked {
+            event_id: ids[5],
+            token_id: card_token_id,
+        },
+        RegistryChangeEvent::AccountTokenRevoked {
+            event_id: ids[6],
+            account_id,
+            token_id,
+        },
+        RegistryChangeEvent::CardLimitChanged {
+            event_id: ids[7],
+            target: limit_target,
+        },
+        RegistryChangeEvent::CardDeclarationsChanged { event_id: ids[8] },
+    ];
+    assert_eq!(read, expected);
+    assert_eq!(
+        deps.registry_change_repo
+            .get_watermark()
+            .await
+            .unwrap()
+            .pending_fence,
+        ids[8]
     );
 }
 

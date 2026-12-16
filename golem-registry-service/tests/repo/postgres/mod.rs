@@ -1408,6 +1408,32 @@ async fn test_registry_change_cleanup(#[dimension(postgres_variant)] deps: &Deps
 }
 
 #[test]
+async fn test_registry_change_rollback_leaves_no_gap(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_registry_change_rollback_leaves_no_gap(deps).await;
+}
+
+#[test]
+async fn test_registry_change_concurrent_writers_take_consecutive_numbers(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_registry_change_concurrent_writers_take_consecutive_numbers(deps)
+        .await;
+}
+
+#[test]
+async fn test_registry_change_cleanup_keeps_committed_and_removal_numbers(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps)
+        .await;
+}
+
+#[test]
+async fn test_registry_change_card_events_round_trip(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_registry_change_card_events_round_trip(deps).await;
+}
+
+#[test]
 async fn test_registry_change_replay_and_broadcast(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_registry_change_replay_and_broadcast(deps).await;
 }
