@@ -1818,6 +1818,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .await?;
                         return Ok(SendOutcome::AlreadyAccepted);
                     }
+                    // A never-live agent accepts no new work.
+                    if self.never_live() {
+                        return Err(WorkerExecutorError::AgentNeverLive {
+                            agent_id: self.owned_agent_id.agent_id,
+                        });
+                    }
                     let delivery = match &entry {
                         Some(entry) => entry,
                         None => {
@@ -1843,6 +1849,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
             }
             OwnerSend::PromiseValue { number, value } => {
+                // A never-live agent accepts no new work.
+                if self.never_live() {
+                    return Err(WorkerExecutorError::AgentNeverLive {
+                        agent_id: self.owned_agent_id.agent_id,
+                    });
+                }
                 let target = SendTarget::Promise { number };
                 let status = self.try_get_repaired_status().await?;
                 if let Some(outcome) = send_decision(&status, &target) {
