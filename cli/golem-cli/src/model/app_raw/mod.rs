@@ -160,6 +160,30 @@ pub struct Application {
     pub tool_middleware_releases: IndexMap<EnvironmentName, IndexMap<String, PublishTool>>,
 }
 
+/// Sections whose named entries have separate declaration sources during loading.
+pub(crate) const NAMED_DECLARATION_SECTIONS: &[&str] = &[
+    "components",
+    "agents",
+    "componentTemplates",
+    "environments",
+    "customCommands",
+    "secretDefaults",
+    "config",
+    "retryPolicyDefaults",
+    "resourceDefaults",
+    "tools",
+    "toolReleases",
+    "toolMiddlewareReleases",
+    "packages",
+];
+
+/// Groups with independently sourced entries; `None` applies to every group.
+pub(crate) const NESTED_DECLARATION_GROUPS: &[(&str, Option<&str>)] = &[
+    ("config", None),
+    ("tools", Some("middleware")),
+    ("mcp", Some("imports")),
+];
+
 pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 
 #[derive(Clone, Debug, Default, Serialize)]

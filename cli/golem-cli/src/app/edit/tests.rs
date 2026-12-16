@@ -1204,6 +1204,271 @@ fn golem_yaml_merge_deduplicates_multiline_sequence_entries_after_reindentation(
 }
 
 #[test]
+fn golem_yaml_merge_sequences_preserve_values_comments_and_style() {
+    let expected: serde_yaml::Value =
+        serde_yaml::from_str("items: [{name: first, count: 1}, '1', 1, {nested: [a, b]}]\n")
+            .unwrap();
+    for base in [
+        "items:\n  - {name: first, count: 1}\n  - '1' # keep\n",
+        "items: [{name: first, count: 1}, '1'] # keep\n",
+        "items: [{name: first, count: 1}, '1', # keep\n]\n",
+        "items: [{name: first, count: 1}, '1' # keep\n]\n",
+    ] {
+        for update in [
+            "items:\n  - count: 1\n    name: first\n  - 1\n  - nested: [a, b]\n  - {nested: [a, b]}\n",
+            "items: [{count: 1, name: first}, 1, {nested: [a, b]}, {nested: [a, b]}]\n",
+        ] {
+            let merged = golem_yaml::merge_documents(base, update).unwrap();
+            let actual: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+            assert_eq!(actual, expected, "{base}\n{update}\n{merged}");
+            assert!(merged.contains("# keep"));
+            if base.starts_with("items:\n") {
+                assert!(merged.contains("- '1' # keep\n"));
+            }
+            assert!(merged.starts_with(if base.starts_with("items: [") {
+                "items: ["
+            } else {
+                "items:\n"
+            }));
+            assert_eq!(
+                golem_yaml::merge_documents(&merged, update).unwrap(),
+                merged
+            );
+            assert_eq!(
+                golem_yaml::merge_documents(base, "items: []\n").unwrap(),
+                base
+            );
+        }
+    }
+    for base in ["items: [] # keep\n", "box: {items: []} # keep\n"] {
+        let update = if base.starts_with("box") {
+            "box:\n  items:\n    - [first, second]\n    - []\n"
+        } else {
+            "items:\n  - [first, second]\n  - []\n"
+        };
+        let merged = golem_yaml::merge_documents(base, update).unwrap();
+        let actual: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+        let expected: serde_yaml::Value = serde_yaml::from_str(update).unwrap();
+        assert_eq!(actual, expected);
+        assert!(merged.contains("# keep"));
+        assert_eq!(
+            golem_yaml::merge_documents(&merged, update).unwrap(),
+            merged
+        );
+    }
+    let base = "defaults: &first {name: first}\nitems: [*first] # keep alias\n";
+    let update = "items: [{name: first}, {name: second}]\n";
+    let merged = golem_yaml::merge_documents(base, update).unwrap();
+    let value: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+    assert_eq!(value["items"].as_sequence().unwrap().len(), 2);
+    assert_eq!(value["items"][0]["name"], "first");
+    assert_eq!(value["items"][1]["name"], "second");
+    assert!(merged.contains("*first"));
+    assert!(merged.contains("# keep alias"));
+
+    for base in ["items: []\n", "items:\n  - existing\n"] {
+        let update = "items: [{1: a}, .inf, -.inf, .nan, !kind [value], \"\\u007f\\u0085\\u2028\\u2029\\ufffe\\uffff\", \"new\\n\\n\"]\n";
+        let merged = golem_yaml::merge_documents(base, update).unwrap();
+        let actual: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+        let mut expected: serde_yaml::Value = serde_yaml::from_str(base).unwrap();
+        let additions: serde_yaml::Value = serde_yaml::from_str(update).unwrap();
+        expected["items"]
+            .as_sequence_mut()
+            .unwrap()
+            .extend(additions["items"].as_sequence().unwrap().iter().cloned());
+        assert_eq!(actual, expected);
+        assert_eq!(
+            golem_yaml::merge_documents(&merged, update).unwrap(),
+            merged
+        );
+    }
+}
+
+#[test]
+fn golem_yaml_merge_resolves_aliases_after_deduplication() {
+    let base = "items:\n  - {name: first}\n";
+    let update = "items:\n  - &first {name: first}\n  - {ref: *first}\n";
+    let merged = golem_yaml::merge_documents(base, update).unwrap();
+    let expected: serde_yaml::Value = serde_yaml::from_str(update).unwrap();
+    assert_eq!(
+        serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap(),
+        expected
+    );
+    assert_eq!(
+        golem_yaml::merge_documents(&merged, update).unwrap(),
+        merged
+    );
+    for (base, update, expected) in [
+        (
+            "items:\n  - first\nref: old\n",
+            "items:\n  - &x first\nref: *x\n",
+            "items: [first]\nref: first\n",
+        ),
+        (
+            "items:\n  - first\n",
+            "items:\n  - &x {n: 1}\nother: *x\n",
+            "items: [first, {n: 1}]\nother: {n: 1}\n",
+        ),
+        (
+            "items: old\nref: old\n",
+            "items: &x [a]\nref: *x\n",
+            "items: [a]\nref: [a]\n",
+        ),
+        (
+            "defaults: &x original\nitems:\n  - first\nref: *x\n",
+            "items:\n  - &x second\n",
+            "defaults: original\nitems: [first, second]\nref: original\n",
+        ),
+        (
+            "defaults: &x 1\nref: *x\n",
+            "defaults: 2\n",
+            "defaults: 2\nref: 2\n",
+        ),
+    ] {
+        let merged = golem_yaml::merge_documents(base, update).unwrap();
+        assert_eq!(
+            serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap(),
+            serde_yaml::from_str::<serde_yaml::Value>(expected).unwrap()
+        );
+        assert_eq!(
+            golem_yaml::merge_documents(&merged, update).unwrap(),
+            merged
+        );
+    }
+}
+
+#[test]
+fn golem_yaml_merge_sequences_under_parsed_mapping_keys() {
+    for key in ["'it''s'", "\"line\\nbreak\"", "1", "true", "null", "1.5"] {
+        let base = format!("items:\n  {key}: [a]\n");
+        let update = format!("items:\n  {key}: [b]\n");
+        let expected: serde_yaml::Value =
+            serde_yaml::from_str(&format!("items:\n  {key}: [a, b]\n")).unwrap();
+        let merged = golem_yaml::merge_documents(&base, &update).unwrap();
+        assert_eq!(
+            serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap(),
+            expected
+        );
+        assert_eq!(
+            golem_yaml::merge_documents(&merged, &update).unwrap(),
+            merged
+        );
+    }
+}
+
+#[test]
+fn golem_yaml_edits_preserve_alias_keys_and_decode_escaped_keys() {
+    let base = "key: &k items\n*k : [a]\nother: 1\n";
+    let merged = golem_yaml::merge_documents(base, "other: 2\n").unwrap();
+    assert_eq!(
+        serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap()["other"],
+        2
+    );
+    assert!(merged.contains("*k : [a]"));
+    let edited = golem_yaml::set_scalar(base, &["other"], "3").unwrap();
+    assert_eq!(
+        serde_yaml::from_str::<serde_yaml::Value>(&edited).unwrap()["other"],
+        3
+    );
+    assert!(edited.contains("*k : [a]"));
+    let merged = golem_yaml::merge_documents(base, "items: [b]\n").unwrap();
+    assert_eq!(
+        serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap()["items"],
+        serde_yaml::from_str::<serde_yaml::Value>("[a, b]").unwrap()
+    );
+    let edited = golem_yaml::set_scalar("nested:\n  'it''s': old\n", &["it's"], "new").unwrap();
+    assert_eq!(
+        serde_yaml::from_str::<serde_yaml::Value>(&edited).unwrap()["nested"]["it's"],
+        "new"
+    );
+}
+
+#[test]
+fn golem_yaml_merge_flow_mappings_preserves_yaml_values() {
+    for base in ["box: {}\n", "box: {1: old}\n", "box: {1: []}\n"] {
+        let update = "box: {1: [!kind value, .inf], null: {true: [a, b]}}\n";
+        let expected: serde_yaml::Value = serde_yaml::from_str(update).unwrap();
+        let merged = golem_yaml::merge_documents(base, update).unwrap();
+        assert_eq!(
+            serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap(),
+            expected
+        );
+        assert_eq!(
+            golem_yaml::merge_documents(&merged, update).unwrap(),
+            merged
+        );
+    }
+    for (base, update, expected) in [
+        ("box: {a, b: 1}\n", "box: {a: 5}\n", "box: {a: 5, b: 1}\n"),
+        (
+            "box: {a, b: 1}\n",
+            "box: {b: 2}\n",
+            "box: {a: null, b: 2}\n",
+        ),
+        (
+            "box: {b: 1}\n",
+            "box: {a, b: 2}\n",
+            "box: {a: null, b: 2}\n",
+        ),
+        (
+            "box:\n  b: 1\n",
+            "box: {a, b: 2}\n",
+            "box: {a: null, b: 2}\n",
+        ),
+        (
+            "? \"a\n  b\"\n:\nother: 1\n",
+            "\"a b\": 5\n",
+            "\"a b\": 5\nother: 1\n",
+        ),
+        ("? a\nother: 1\n", "a: 5\n", "a: 5\nother: 1\n"),
+    ] {
+        let merged = golem_yaml::merge_documents(base, update)
+            .unwrap_or_else(|error| panic!("{error:#}\nBase:\n{base}\nUpdate:\n{update}"));
+        assert_eq!(
+            serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap(),
+            serde_yaml::from_str::<serde_yaml::Value>(expected).unwrap()
+        );
+        assert_eq!(
+            golem_yaml::merge_documents(&merged, update).unwrap(),
+            merged
+        );
+    }
+}
+
+#[test]
+fn golem_yaml_merge_replaces_scalars_with_collections() {
+    for base in ["value: old\n", "value: null\n", "value: &existing old\n"] {
+        for update in ["value:\n  - a\n  - b\n", "value:\n  A: 1\n  B: 2\n"] {
+            let merged = golem_yaml::merge_documents(base, update).unwrap();
+            assert_eq!(
+                serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap(),
+                serde_yaml::from_str::<serde_yaml::Value>(update).unwrap()
+            );
+            assert_eq!(
+                golem_yaml::merge_documents(&merged, update).unwrap(),
+                merged
+            );
+        }
+    }
+}
+
+#[test]
+fn golem_yaml_merge_rejects_removing_an_externally_referenced_anchor() {
+    for base in [
+        "a: &outer\n  b: &inner 1\nc: *inner\n",
+        "earlier: &inner 0\na: &outer\n  b: &inner 1\nc: *inner\n",
+    ] {
+        assert!(golem_yaml::merge_documents(base, "a: 2\n").is_err());
+    }
+    let base = "a: &outer\n  b: &inner 1\nc: *inner\n";
+    let merged = golem_yaml::merge_documents(base, "c: 2\n").unwrap();
+    assert_eq!(
+        serde_yaml::from_str::<serde_yaml::Value>(&merged).unwrap(),
+        serde_yaml::from_str::<serde_yaml::Value>("a: {b: 1}\nc: 2\n").unwrap()
+    );
+}
+
+#[test]
 fn golem_yaml_merge_documents() {
     let base = r#"app:
   name: demo
@@ -2232,6 +2497,8 @@ fn arb_yaml_merge_case()
         any::<bool>(),
         prop_oneof![Just(1usize), Just(2usize)],
         prop_oneof![Just(1usize), Just(2usize)],
+        any::<bool>(),
+        any::<bool>(),
     )
         .prop_map(
             |(
@@ -2245,6 +2512,8 @@ fn arb_yaml_merge_case()
                 include_base_only,
                 base_indent_scale,
                 update_indent_scale,
+                base_flow,
+                update_flow,
             )| {
                 let mut base = serde_yaml::Mapping::new();
                 let mut base_shared = serde_yaml::Mapping::new();
@@ -2319,15 +2588,23 @@ fn arb_yaml_merge_case()
                     }
                 }
 
+                let render = |mut mapping: serde_yaml::Mapping, flow: bool, indent_scale| {
+                    let items = flow.then(|| mapping.remove("items").unwrap());
+                    let mut yaml = scale_yaml_indentation(
+                        &serde_yaml::to_string(&mapping).unwrap(),
+                        indent_scale,
+                    );
+                    if let Some(items) = items {
+                        yaml.push_str(&format!(
+                            "items: {}\n",
+                            serde_json::to_string(&items).unwrap()
+                        ));
+                    }
+                    yaml
+                };
                 (
-                    scale_yaml_indentation(
-                        &serde_yaml::to_string(&serde_yaml::Value::Mapping(base)).unwrap(),
-                        base_indent_scale,
-                    ),
-                    scale_yaml_indentation(
-                        &serde_yaml::to_string(&serde_yaml::Value::Mapping(update)).unwrap(),
-                        update_indent_scale,
-                    ),
+                    render(base, base_flow, base_indent_scale),
+                    render(update, update_flow, update_indent_scale),
                     update_override,
                     update_notes,
                     list_union,

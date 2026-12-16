@@ -1109,17 +1109,11 @@ impl Application {
         entries: &serde_yaml::Value,
     ) -> anyhow::Result<Vec<String>> {
         let mut path = vec![section.to_string()];
-        if matches!(
-            section,
-            "app"
-                | "manifestVersion"
-                | "version"
-                | "bridge"
-                | "localServer"
-                | "clean"
-                | "includes"
-                | "package"
-        ) {
+        if !app_raw::NAMED_DECLARATION_SECTIONS.contains(&section)
+            && !app_raw::NESTED_DECLARATION_GROUPS
+                .iter()
+                .any(|(candidate, _)| *candidate == section)
+        {
             return Ok(path);
         }
         let Some((name, value)) = entries.as_mapping().and_then(|map| map.iter().next()) else {
@@ -1127,11 +1121,10 @@ impl Application {
         };
         let name = name.as_str().context("Expected a declaration name")?;
         path.push(name.to_string());
-        if section == "config"
-            || (section == "tools" && name == "middleware")
-            || matches!(section, "httpApi" | "mcp")
+        if app_raw::NESTED_DECLARATION_GROUPS.contains(&(section, None))
+            || app_raw::NESTED_DECLARATION_GROUPS.contains(&(section, Some(name)))
         {
-            let (key, value) = value
+            let (key, _) = value
                 .as_mapping()
                 .and_then(|map| map.iter().next())
                 .context("Expected a declaration group")?;
@@ -1140,18 +1133,6 @@ impl Application {
                     .context("Expected a declaration group name")?
                     .to_string(),
             );
-            if matches!(section, "httpApi" | "mcp") && name == "deployments" {
-                let deployment = value
-                    .as_sequence()
-                    .and_then(|entries| entries.first())
-                    .context("Expected a deployment")?;
-                let (key, domain) = ["domain", "subdomain"]
-                    .into_iter()
-                    .find_map(|key| deployment[key].as_str().map(|domain| (key, domain)))
-                    .context("Expected a deployment domain or subdomain")?;
-                path.push(key.to_string());
-                path.push(domain.to_string());
-            }
         }
         Ok(path)
     }
@@ -5314,25 +5295,6 @@ mod app_builder {
                 .or_insert_with(|| source.to_path_buf());
         }
 
-        fn add_deployment_source(
-            &mut self,
-            section: &str,
-            environment: &EnvironmentName,
-            domain: Option<&app_raw::DeploymentDomain>,
-            subdomain: Option<&app_raw::DeploymentSubdomain>,
-            source: &Path,
-        ) {
-            let identity = domain
-                .map(|domain| ("domain", domain.as_str()))
-                .or_else(|| subdomain.map(|subdomain| ("subdomain", subdomain.as_str())));
-            if let Some((kind, name)) = identity {
-                self.add_declaration_source(
-                    &[section, "deployments", &environment.0, kind, name],
-                    source,
-                );
-            }
-        }
-
         fn add_raw_app(
             &mut self,
             validation: &mut ValidationBuilder,
@@ -5358,13 +5320,8 @@ mod app_builder {
                             self.add_declaration_source(&key.manifest_path(), &app.source);
                         }
                     }
-                    for (section, present) in [
-                        ("package", app.application.package.is_some()),
-                        ("clean", !app.application.clean.is_empty()),
-                    ] {
-                        if present {
-                            self.add_declaration_source(&[section], &app.source);
-                        }
+                    if app.application.package.is_some() {
+                        self.add_declaration_source(&["package"], &app.source);
                     }
                     for name in app.application.packages.keys() {
                         self.add_declaration_source(&["packages", name], &app.source);
@@ -5535,8 +5492,6 @@ mod app_builder {
                     if let Some(http_api) = app.application.http_api {
                         for (environment, deployments) in http_api.deployments {
                             for api_deployment in deployments {
-                                self.add_deployment_source("httpApi", &environment,
-                                    api_deployment.domain.as_ref(), api_deployment.subdomain.as_ref(), &app.source);
                                 let Some(domain) = resolve_http_api_domain(
                                     validation,
                                     &api_deployment,
@@ -5615,8 +5570,6 @@ mod app_builder {
                         }
                         for (environment, deployments) in mcp.deployments {
                             for mcp_deployment in deployments {
-                                self.add_deployment_source("mcp", &environment,
-                                    mcp_deployment.domain.as_ref(), mcp_deployment.subdomain.as_ref(), &app.source);
                                 let Some(domain) = resolve_mcp_domain(
                                     validation,
                                     &mcp_deployment,

@@ -309,7 +309,7 @@ pub(in crate::app) type EmptyTaskUpToDateCheck =
     TaskUpToDateCheck<EmptyIter, EmptyIter, PathBuf, PathBuf, EmptyFn, EmptyFn>;
 
 impl EmptyTaskUpToDateCheck {
-    pub fn empty(ctx: &ApplicationContext) -> Self {
+    pub fn new(ctx: &ApplicationContext) -> Self {
         Self {
             marker_dir: ctx.application().task_result_marker_dir(),
             skip_check: false,
@@ -318,10 +318,6 @@ impl EmptyTaskUpToDateCheck {
             targets: std::iter::empty::<PathBuf>,
         }
     }
-}
-
-pub fn new_task_up_to_date_check(ctx: &ApplicationContext) -> EmptyTaskUpToDateCheck {
-    EmptyTaskUpToDateCheck::empty(ctx)
 }
 
 #[cfg(test)]

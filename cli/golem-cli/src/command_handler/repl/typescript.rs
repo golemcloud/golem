@@ -14,7 +14,7 @@
 
 use crate::app::build::extract_component_metadata::extract_and_store_agent_types;
 use crate::app::build::task_result_marker::GenerateBridgeReplMarkerHash;
-use crate::app::build::up_to_date_check::new_task_up_to_date_check;
+use crate::app::build::up_to_date_check::TaskUpToDateCheck;
 use crate::app::context::BuildContext;
 use crate::bridge_gen::{BridgeMode, bridge_client_directory_name};
 use crate::command_handler::Handlers;
@@ -151,7 +151,7 @@ impl TypeScriptRepl {
             &args.repl_root_dir,
         )?)?;
 
-        new_task_up_to_date_check(app_ctx)
+        TaskUpToDateCheck::new(app_ctx)
             .with_task_result_marker(GenerateBridgeReplMarkerHash {
                 language: GuestLanguage::TypeScript,
                 agent_type_names: repl_metadata.agents.keys().sorted().as_slice(),

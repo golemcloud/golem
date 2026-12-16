@@ -38,6 +38,7 @@ pub struct TemplatePlan {
 }
 
 /// Routes generated declarations separately from source-code files.
+/// Merged deployment contributions go to the root; loading combines them with included contributions.
 pub fn plan_manifest_updates(
     application: Option<&Application>,
     root_manifest: &Path,
@@ -62,21 +63,7 @@ pub fn plan_manifest_updates(
     let documents = edit::golem_yaml::split_documents(
         manifest,
         &[],
-        &[
-            "components",
-            "agents",
-            "componentTemplates",
-            "environments",
-            "customCommands",
-            "secretDefaults",
-            "config",
-            "retryPolicyDefaults",
-            "resourceDefaults",
-            "tools",
-            "toolReleases",
-            "toolMiddlewareReleases",
-            "packages",
-        ],
+        crate::model::app_raw::NAMED_DECLARATION_SECTIONS,
     )?;
     let mut updates = Vec::new();
     for document in documents
@@ -162,60 +149,38 @@ fn split_nested_declarations(document: String) -> anyhow::Result<Vec<String>> {
     let Some((section, entries)) = value.as_mapping().and_then(|map| map.iter().next()) else {
         return Ok(vec![document]);
     };
-    if (section.as_str() == Some("tools") && entries["middleware"].is_mapping())
-        || section.as_str() == Some("config")
-    {
-        let mut documents = Vec::new();
-        for (group, entries) in entries
-            .as_mapping()
-            .context("Expected declaration groups")?
-        {
-            for (name, declaration) in entries
-                .as_mapping()
-                .context("Expected named declarations")?
-            {
-                let section = section.as_str().context("Expected a section name")?;
-                let group = group.as_str().context("Expected a declaration group")?;
-                let name = name.as_str().context("Expected a declaration name")?;
-                let declaration = serde_json::json!({section: {group: {name: declaration}}});
-                documents.push(serde_yaml::to_string(&declaration)?);
-            }
-        }
-        return Ok(documents);
-    }
-    if !matches!(section.as_str(), Some("httpApi" | "mcp")) {
+    let section = section.as_str().context("Expected a section name")?;
+    let grouped = crate::model::app_raw::NESTED_DECLARATION_GROUPS
+        .iter()
+        .find(|(candidate, _)| *candidate == section);
+    let Some((_, selected_group)) = grouped else {
+        return Ok(vec![document]);
+    };
+    if section == "tools" && !entries["middleware"].is_mapping() {
         return Ok(vec![document]);
     }
     let mut result = Vec::new();
-    for (kind, environments) in entries.as_mapping().context("Expected API declarations")? {
-        for (environment, entries) in environments
+    for (group, entries) in entries
+        .as_mapping()
+        .context("Expected declaration groups")?
+    {
+        let group = group.as_str().context("Expected a declaration group")?;
+        if selected_group.is_some_and(|selected| selected != group) {
+            result.push(serde_yaml::to_string(&BTreeMap::from([(
+                section,
+                BTreeMap::from([(group, entries)]),
+            )]))?);
+            continue;
+        }
+        for (name, declaration) in entries
             .as_mapping()
-            .context("Expected API environments")?
+            .context("Expected named declarations")?
         {
-            let declarations = if kind.as_str() == Some("deployments") {
-                entries
-                    .as_sequence()
-                    .context("Expected deployments")?
-                    .iter()
-                    .map(|entry| YamlValue::Sequence(vec![entry.clone()]))
-                    .collect()
-            } else {
-                vec![entries.clone()]
-            };
-            for declaration in declarations {
-                result.push(serde_yaml::to_string(&YamlValue::Mapping(
-                    serde_yaml::Mapping::from_iter([(
-                        section.clone(),
-                        YamlValue::Mapping(serde_yaml::Mapping::from_iter([(
-                            kind.clone(),
-                            YamlValue::Mapping(serde_yaml::Mapping::from_iter([(
-                                environment.clone(),
-                                declaration,
-                            )])),
-                        )])),
-                    )]),
-                ))?);
-            }
+            let name = name.as_str().context("Expected a declaration name")?;
+            result.push(serde_yaml::to_string(&BTreeMap::from([(
+                section,
+                BTreeMap::from([(group, BTreeMap::from([(name, declaration)]))]),
+            )]))?);
         }
     }
     Ok(result)
@@ -958,7 +923,7 @@ mod tests {
             ),
             (
                 "api/exposure.yaml",
-                "httpApi:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Existing: {}}\nmcp:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Existing: {}}\n",
+                "httpApi:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Existing: {}}\nmcp:\n  imports:\n    local: []\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Existing: {}}\n",
             ),
             (
                 "other/exposure.yaml",
@@ -1011,6 +976,8 @@ mod tests {
                 "settings/defaults.yaml",
             ),
             ("config:\n  local: {added: 3}\n", "application.yaml"),
+            ("mcp:\n  imports:\n    local: []\n", "api/exposure.yaml"),
+            ("mcp:\n  deployments: {}\n", "application.yaml"),
             (
                 "retryPolicyDefaults:\n  local: {}\n",
                 "settings/defaults.yaml",
@@ -1026,19 +993,19 @@ mod tests {
             ),
             (
                 "httpApi:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Added: {}}\n",
-                "api/exposure.yaml",
+                "application.yaml",
             ),
             (
                 "mcp:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Added: {}}\n",
-                "api/exposure.yaml",
+                "application.yaml",
             ),
             (
                 "httpApi:\n  deployments:\n    local:\n      - domain: other.example\n        agents: {Added: {}}\n",
-                "other/exposure.yaml",
+                "application.yaml",
             ),
             (
                 "mcp:\n  deployments:\n    local:\n      - domain: other-mcp.example\n        agents: {Added: {}}\n",
-                "other/exposure.yaml",
+                "application.yaml",
             ),
             (
                 "httpApi:\n  deployments:\n    local:\n      - subdomain: added\n        agents: {Added: {}}\n",
@@ -1059,6 +1026,20 @@ mod tests {
                 assert!(updates[0].value.contains("# template hint"));
             }
         }
+        let updates = super::plan_manifest_updates(
+            Some(&application), &root_manifest, Some(&component), root,
+            "mcp:\n  imports:\n    local: []\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Added: {}}\n",
+        ).unwrap();
+        assert_eq!(updates.len(), 2);
+        for update in updates {
+            let value: serde_yaml::Value = serde_yaml::from_str(&update.value).unwrap();
+            if value["mcp"]["imports"].is_mapping() {
+                assert_eq!(update.source, root.join("api/exposure.yaml"));
+            } else {
+                assert_eq!(update.source, root_manifest);
+                assert!(value["mcp"]["deployments"]["local"][0]["agents"]["Added"].is_mapping());
+            }
+        }
         assert!(std::fs::read_dir(root).unwrap().next().is_none());
     }
 
@@ -1073,7 +1054,7 @@ mod tests {
         let sources = [
             (
                 "application.yaml",
-                "# root comment\nmanifestVersion: 2.0.0\napp: source-aware\nenvironments:\n  local: {server: local}\nconfig:\n  local: {first: 1}\n",
+                "# root comment\nmanifestVersion: 2.0.0\napp: source-aware\nenvironments:\n  local: {server: local}\nconfig:\n  local: {first: 1}\nclean: [root-output]\nhttpApi:\n  deployments:\n    local:\n      - subdomain: source-aware\n        agents: {Root: {}}\nmcp:\n  deployments:\n    local:\n    - subdomain: source-aware\n      agents: {Root: {}}\n",
             ),
             (
                 "declarations/component.yaml",
@@ -1081,11 +1062,15 @@ mod tests {
             ),
             (
                 "settings/agents.yaml",
-                "# agent comment\nagents:\n  Existing: {config: {unchanged: true}}\nversion: {env: APP_VERSION}\nlocalServer: {dataDir: server-data}\nbridge: {}\nconfig:\n  local: {second: 2}\nretryPolicyDefaults:\n  local: {}\nresourceDefaults:\n  local: {}\n",
+                "# agent comment\nagents:\n  Existing: {config: {unchanged: true}}\n  Other: {}\n  Root: {}\nversion: {env: APP_VERSION}\nlocalServer: {dataDir: server-data}\nbridge: {}\nconfig:\n  local: {second: 2}\nretryPolicyDefaults:\n  local: {}\nresourceDefaults:\n  local: {}\nclean: [settings-output]\n",
             ),
             (
                 "api/exposure.yaml",
-                "# deployment comment\nhttpApi:\n  deployments:\n    local:\n      - subdomain: source-aware\n        agents: {Existing: {}}\n",
+                "# deployment comment\nhttpApi:\n  deployments:\n    local:\n      - subdomain: source-aware\n        agents: {Existing: {}}\nmcp:\n  deployments:\n    local:\n      - subdomain: source-aware\n        agents: {Existing: {}}\n",
+            ),
+            (
+                "api/extra.yaml",
+                "httpApi:\n  deployments:\n    local:\n      - subdomain: source-aware\n        agents: {Other: {}}\nmcp:\n  deployments:\n    local:\n      - subdomain: source-aware\n        agents: {Other: {}}\n",
             ),
         ];
         let mut raw = sources
@@ -1131,7 +1116,7 @@ mod tests {
         .into_product();
         assert!(errors.is_empty(), "{errors:?}");
         let application = application.unwrap();
-        let generated = "components:\n  app:main: {dir: code}\n  app:new: {dir: new-code}\nagents:\n  Existing: {config: {sourcePath: literal}}\n  Added: {}\nhttpApi:\n  deployments:\n    local:\n      - subdomain: source-aware\n        agents: {Added: {}}\nsecretDefaults:\n  local: {new: value}\nconfig:\n  local: {first: 3, second: 4, added: 5}\n";
+        let generated = "components:\n  app:main: {dir: code}\n  app:new: {dir: new-code, componentWasm: new.wasm}\nagents:\n  Existing: {config: {sourcePath: literal}}\n  Added: {}\nhttpApi:\n  deployments:\n    local: [{subdomain: source-aware, agents: {Added: {}}}]\nmcp:\n  deployments:\n    local:\n      - subdomain: source-aware\n        agents:\n          Existing: {}\n      - subdomain: source-aware\n        agents: {Added: {}}\nclean: [generated-output]\nsecretDefaults:\n  local: {new: value}\nconfig:\n  local: {first: 3, second: 4, added: 5}\n";
         let root_manifest = root.join("application.yaml");
         let component = ComponentName("app:main".into());
         let generated = format!(
@@ -1185,7 +1170,27 @@ mod tests {
         assert!(root_value["components"]["app:main"].is_null());
         assert_eq!(root_value["components"]["app:new"]["dir"], "new-code");
         assert!(root_value["agents"].is_null());
-        assert!(root_value["httpApi"].is_null());
+        assert_eq!(
+            (
+                root_value["clean"][0].as_str(),
+                root_value["clean"][1].as_str(),
+                root_value["mcp"]["deployments"]["local"]
+                    .as_sequence()
+                    .unwrap()
+                    .len(),
+            ),
+            (Some("root-output"), Some("generated-output"), 3)
+        );
+        let root_deployments = root_value["httpApi"]["deployments"]["local"]
+            .as_sequence()
+            .unwrap();
+        for name in ["Root", "Added"] {
+            assert!(
+                root_deployments
+                    .iter()
+                    .any(|entry| entry["agents"][name].is_mapping())
+            );
+        }
         for section in ["version", "localServer", "bridge"] {
             assert!(root_value[section].is_null());
         }
@@ -1228,16 +1233,64 @@ mod tests {
                 .any(|entry| entry["agents"]["Existing"].is_mapping())
         );
         assert!(
-            deployments
+            !deployments
                 .iter()
                 .any(|entry| entry["agents"]["Added"].is_mapping())
         );
-        for (path, contents) in sources {
+        for (path, contents) in &sources {
             assert!(
                 std::fs::read_to_string(root.join(path))
                     .unwrap()
                     .contains(contents.lines().next().unwrap())
             );
+            if path.starts_with("api/") {
+                assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), *contents);
+            }
+        }
+        let raw = sources
+            .iter()
+            .map(|(path, _)| ApplicationWithSource::from_yaml_file(&root.join(path)).unwrap())
+            .collect::<Vec<_>>();
+        let preload = Application::preload_from_raw_apps(&raw)
+            .into_product()
+            .0
+            .unwrap();
+        let (reloaded, _, errors) = Application::from_raw_apps(
+            root.to_path_buf(),
+            preload.application_name,
+            preload.environments,
+            preload.local_server,
+            ComponentPresetSelector {
+                environment: "local".parse().unwrap(),
+                presets: vec![],
+            },
+            raw,
+        )
+        .into_product();
+        assert!(errors.is_empty(), "{errors:?}");
+        let reloaded = reloaded.unwrap();
+        let environment = "local".parse().unwrap();
+        let http = reloaded
+            .http_api_deployments(&environment)
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        let mcp = reloaded
+            .mcp_deployments(&environment)
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        for name in ["Root", "Existing", "Other", "Added"] {
+            let name = name.parse().unwrap();
+            assert!(http.value.agents.contains_key(&name));
+            assert!(mcp.value.agents.contains_key(&name));
+        }
+        let clean = reloaded.common_clean();
+        assert_eq!(clean.len(), 3);
+        for path in ["root-output", "settings-output", "generated-output"] {
+            assert!(clean.iter().any(|entry| entry.value == path));
         }
         assert!(!root.join("golem.yaml").exists());
         for name in ["app:foreign", "app:installed"] {

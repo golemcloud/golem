@@ -1381,7 +1381,14 @@ async fn app_new_adds_template_to_component_of_included_manifest(_tracing: &Trac
     );
     let root = fs::read_to_string(&manifest_path).unwrap();
     assert!(root.contains("# root comment"));
-    assert!(!root.contains("httpApi"));
+    let root: serde_yaml::Value = serde_yaml::from_str(&root).unwrap();
+    assert!(
+        root["httpApi"]["deployments"]["local"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["agents"]["TaskAgent"].is_mapping())
+    );
     let api = fs::read_to_string(ctx.cwd_path_join("api/exposure.yaml")).unwrap();
     assert!(api.contains("# deployment comment"));
     let api: serde_yaml::Value = serde_yaml::from_str(&api).unwrap();
@@ -1389,7 +1396,7 @@ async fn app_new_adds_template_to_component_of_included_manifest(_tracing: &Trac
         .as_sequence()
         .unwrap();
     assert!(
-        deployments
+        !deployments
             .iter()
             .any(|entry| entry["agents"]["TaskAgent"].is_mapping())
     );
