@@ -2508,7 +2508,7 @@ fn notified_waiters_keep_priority_after_excess_usage() {
 #[test]
 fn invalidated_notification_reports_non_rate_and_lost_demand() {
     runtime_with_paused_time().block_on(async {
-        for lost in [false, true] {
+        for (lost, redispatch) in [(false, false), (false, true), (true, false), (true, true)] {
             let rid = test_resource_definition_id();
             let refill_at = Instant::now() + Duration::from_secs(1);
             let mock = Arc::new(
@@ -2548,6 +2548,9 @@ fn invalidated_notification_reports_non_rate_and_lost_demand() {
             {
                 let mut slot = entry.inner.lock().await;
                 svc.notify_demand(&key, &mut slot).await;
+                if redispatch {
+                    svc.process_waiters(&mut slot, &key);
+                }
             }
             assert!(futures::poll!(&mut reserve).is_pending());
             tokio::task::yield_now().await;
@@ -2563,6 +2566,7 @@ fn invalidated_notification_reports_non_rate_and_lost_demand() {
         }
     });
 }
+
 #[test]
 fn estimated_wait_already_satisfied() {
     use golem_common::model::quota::ResourceRateLimit;
@@ -2836,6 +2840,85 @@ async fn renewal_refused_by_a_deposed_shard_manager_keeps_the_lease() {
         mock.acquire_calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "the lease was re-acquired instead of kept"
+    );
+}
+
+#[test]
+fn refill_recovery_survives_rate_to_capacity_replacement() {
+    runtime_with_paused_time().block_on(async {
+        let rid = test_resource_definition_id();
+        let started = Instant::now();
+        let replaced = StdMutex::new(false);
+        let mock = Arc::new(
+            MockShardManager::new()
+                .with_acquire(Ok(ten_per_second_lease(rid, 1, 0, 20)))
+                .with_renew_fn(move |_, epoch, _| {
+                    let elapsed = Instant::now() - started;
+                    if elapsed < Duration::from_secs(2) {
+                        let amount = if elapsed < Duration::from_secs(1) {
+                            0
+                        } else {
+                            10
+                        };
+                        Ok(ten_per_second_lease(rid, epoch + 1, amount, 20))
+                    } else {
+                        let amount = if std::mem::replace(&mut *replaced.lock().unwrap(), true) {
+                            20
+                        } else {
+                            0
+                        };
+                        Ok(capacity_lease_with_total(rid, epoch + 1, amount, 20))
+                    }
+                }),
+        );
+        let svc = GrpcQuotaService::new_inner(
+            mock,
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::from_secs(20),
+            Duration::from_secs(5),
+        );
+        let mut first_interest = svc
+            .acquire(test_env_id(), test_resource_name(), 100, 1000, None)
+            .await;
+        let mut later_interest = first_interest.clone();
+        later_interest.last_credit_value = -1000;
+        let mut first = Box::pin(svc.try_reserve(&mut first_interest, 10));
+        let mut later = Box::pin(svc.try_reserve(&mut later_interest, 10));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut later).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_matches!(
+            futures::poll!(&mut first),
+            std::task::Poll::Ready(ReserveResult::Ok(_))
+        );
+        assert_matches!(
+            futures::poll!(&mut later),
+            std::task::Poll::Ready(ReserveResult::Ok(_))
+        );
+        assert_eq!(Instant::now() - started, Duration::from_secs(2));
+    });
+}
+
+#[test]
+async fn unlimited_reservation_accepts_saturated_saved_credit() {
+    let svc = make_service(MockShardManager::new().with_acquire(Ok(unlimited_lease())));
+    let past = Utc::now() - ChronoDuration::milliseconds(1000);
+    let mut interest = svc
+        .acquire(
+            test_env_id(),
+            test_resource_name(),
+            u64::MAX,
+            i64::MAX,
+            Some(past),
+        )
+        .await;
+    assert_matches!(
+        svc.try_reserve(&mut interest, 1).await,
+        ReserveResult::Ok(Reservation::Unlimited)
     );
 }
 
