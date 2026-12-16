@@ -1180,6 +1180,30 @@ fn golem_yaml_preserves_formatting() {
 }
 
 #[test]
+fn golem_yaml_merge_deduplicates_multiline_sequence_entries_after_reindentation() {
+    let base = "# Keep deployment settings\nhttpApi:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Existing: {}}\n";
+    let update = "httpApi:\n  deployments:\n    local:\n    - subdomain: example\n      agents:\n        Added: {}\n";
+    let merged = golem_yaml::merge_documents(base, update).unwrap();
+    assert_eq!(
+        golem_yaml::merge_documents(&merged, update).unwrap(),
+        merged
+    );
+    let trailing_whitespace = update.replace("Added: {}", "Added: {}  ");
+    assert_eq!(
+        golem_yaml::merge_documents(&merged, &trailing_whitespace).unwrap(),
+        merged
+    );
+    assert!(merged.contains("# Keep deployment settings"));
+    let value: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+    let deployments = value["httpApi"]["deployments"]["local"]
+        .as_sequence()
+        .unwrap();
+    assert_eq!(deployments.len(), 2);
+    assert!(deployments[0]["agents"]["Existing"].is_mapping());
+    assert!(deployments[1]["agents"]["Added"].is_mapping());
+}
+
+#[test]
 fn golem_yaml_merge_documents() {
     let base = r#"app:
   name: demo

@@ -860,23 +860,9 @@ fn reindent_block(source: &str, start: usize, end: usize, new_indent: usize) -> 
 }
 
 fn normalize_block_text(source: &str, start: usize, end: usize) -> String {
-    let text = &source[start..end];
-    let lines: Vec<&str> = text.lines().collect();
-    let min_indent = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
-        .min()
-        .unwrap_or(0);
-    lines
-        .iter()
-        .map(|l| {
-            if l.len() >= min_indent {
-                l[min_indent..].trim_end()
-            } else {
-                l.trim()
-            }
-        })
+    reindent_block(source, start, end, 0)
+        .lines()
+        .map(str::trim_end)
         .collect::<Vec<_>>()
         .join("\n")
         .trim()

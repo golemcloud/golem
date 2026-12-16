@@ -18,7 +18,6 @@ use crate::fs;
 use crate::log::LogColorize;
 use crate::model::app::{Application, WithSource};
 use anyhow::{Context, bail};
-use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::ComponentName;
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
@@ -60,17 +59,6 @@ pub fn plan_manifest_updates(
             "Cannot update component {component}: its source is not editable in the selected application. Add templates in the package's source application instead."
         );
     }
-    let user_sources = application
-        .all_sources()
-        .iter()
-        .filter(|source| application.is_editable_manifest(source))
-        .map(|source| {
-            Ok(WithSource::new(
-                source.clone(),
-                serde_yaml::from_str::<YamlValue>(&fs::read_to_string(source)?)?,
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
     let documents = edit::golem_yaml::split_documents(
         manifest,
         &[],
@@ -108,77 +96,10 @@ pub fn plan_manifest_updates(
             .as_mapping()
             .and_then(|map| map.keys().next())
             .and_then(YamlValue::as_str);
-        let recorded_source = match (section, name) {
-            ("components", Some(name))
-                if application.contains_component(&ComponentName(name.into())) =>
-            {
-                Some(
-                    application
-                        .component(&ComponentName(name.into()))
-                        .source()
-                        .to_path_buf(),
-                )
-            }
-            ("agents", Some(name)) => application
-                .user_agent_declaration_source(&AgentTypeName(name.into()))
-                .map(Path::to_path_buf),
-            _ => None,
-        };
-        let source = recorded_source.or_else(|| {
-            user_sources
-                .iter()
-                .find(|source| {
-                    let existing = &source.value[section];
-                    if section == "manifestVersion" {
-                        source.source == root_manifest
-                    } else if matches!(section, "version" | "bridge" | "localServer") {
-                        !existing.is_null()
-                    } else if (section == "tools" && name == Some("middleware"))
-                        || section == "config"
-                    {
-                        entries.as_mapping().is_some_and(|groups| {
-                            groups.iter().any(|(group, entries)| {
-                                entries.as_mapping().is_some_and(|entries| {
-                                    entries.keys().any(|name| !existing[group][name].is_null())
-                                })
-                            })
-                        })
-                    } else if matches!(section, "httpApi" | "mcp") {
-                        if let Some(imports) = entries["imports"].as_mapping() {
-                            return imports
-                                .keys()
-                                .any(|environment| !existing["imports"][environment].is_null());
-                        }
-                        entries["deployments"]
-                            .as_mapping()
-                            .is_some_and(|deployments| {
-                                deployments.iter().any(|(environment, deployments)| {
-                                    let Some(wanted) = deployments
-                                        .as_sequence()
-                                        .and_then(|entries| entries.first())
-                                    else {
-                                        return false;
-                                    };
-                                    existing["deployments"][environment]
-                                        .as_sequence()
-                                        .is_some_and(|entries| {
-                                            entries.iter().any(|entry| {
-                                                ["domain", "subdomain"].iter().any(|key| {
-                                                    !wanted[*key].is_null()
-                                                        && entry[*key] == wanted[*key]
-                                                })
-                                            })
-                                        })
-                                })
-                            })
-                    } else {
-                        name.map_or(!existing.is_null(), |name| !existing[name].is_null())
-                    }
-                })
-                .map(|source| source.source.clone())
-        });
+        let path = manifest_declaration_path(section, entries)?;
+        let source = application.manifest_declaration_source(&path);
         let destination = match source {
-            Some(source) => source,
+            Some(source) => source.to_path_buf(),
             None if section == "agents" => {
                 let component =
                     target_component.context("An agent template needs an assigned component")?;
@@ -199,21 +120,23 @@ pub fn plan_manifest_updates(
         let mut document = document;
         let destination_dir = fs::parent_or_err(&destination)?;
         if !fs::path_eq_normalized(generated_from, destination_dir) {
-            let mut value: YamlValue = serde_yaml::from_str(&document)?;
-            let mut changed = false;
             if section == "components"
                 && let Some(name) = name
             {
-                value[section][name]["dir"] = YamlValue::String(rebase_manifest_path(
+                let dir = rebase_manifest_path(
                     entries[name]["dir"].as_str().unwrap_or("."),
                     generated_from,
                     destination_dir,
-                )?);
-                changed = true;
+                )?;
+                document = edit::golem_yaml::merge_documents(
+                    &document,
+                    &serde_yaml::to_string(
+                        &serde_json::json!({"components": {name: {"dir": dir}}}),
+                    )?,
+                )?;
             }
-            changed |=
-                rebase_declaration_paths(&mut value, section, generated_from, destination_dir)?;
-            if changed {
+            let mut value: YamlValue = serde_yaml::from_str(&document)?;
+            if rebase_declaration_paths(&mut value, section, generated_from, destination_dir)? {
                 document = serde_yaml::to_string(&value)?;
             }
         }
@@ -233,6 +156,55 @@ pub fn plan_manifest_updates(
         }
     }
     Ok(updates)
+}
+
+fn manifest_declaration_path(section: &str, entries: &YamlValue) -> anyhow::Result<Vec<String>> {
+    let mut path = vec![section.to_string()];
+    if matches!(
+        section,
+        "app"
+            | "manifestVersion"
+            | "version"
+            | "bridge"
+            | "localServer"
+            | "clean"
+            | "includes"
+            | "package"
+    ) {
+        return Ok(path);
+    }
+    let Some((name, value)) = entries.as_mapping().and_then(|map| map.iter().next()) else {
+        return Ok(path);
+    };
+    let name = name.as_str().context("Expected a declaration name")?;
+    path.push(name.to_string());
+    if section == "config"
+        || (section == "tools" && name == "middleware")
+        || matches!(section, "httpApi" | "mcp")
+    {
+        let (key, value) = value
+            .as_mapping()
+            .and_then(|map| map.iter().next())
+            .context("Expected a declaration group")?;
+        path.push(
+            key.as_str()
+                .context("Expected a declaration group name")?
+                .to_string(),
+        );
+        if matches!(section, "httpApi" | "mcp") && name == "deployments" {
+            let deployment = value
+                .as_sequence()
+                .and_then(|entries| entries.first())
+                .context("Expected a deployment")?;
+            let (key, domain) = ["domain", "subdomain"]
+                .into_iter()
+                .find_map(|key| deployment[key].as_str().map(|domain| (key, domain)))
+                .context("Expected a deployment domain or subdomain")?;
+            path.push(key.to_string());
+            path.push(domain.to_string());
+        }
+    }
+    Ok(path)
 }
 
 fn split_nested_declarations(document: String) -> anyhow::Result<Vec<String>> {
@@ -1014,6 +986,133 @@ mod tests {
     }
 
     #[test]
+    fn template_plan_uses_loaded_declaration_sources() {
+        use crate::model::app::{Application, ComponentPresetSelector};
+        use crate::model::app_raw::ApplicationWithSource;
+        use golem_common::model::component::ComponentName;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let sources = [
+            (
+                "application.yaml",
+                "app: source-aware\nenvironments:\n  local: {server: local}\n",
+            ),
+            (
+                "components/main.yaml",
+                "components:\n  app:main: {dir: ../code, componentWasm: main.wasm}\n",
+            ),
+            (
+                "settings/defaults.yaml",
+                "componentTemplates:\n  custom: {}\ncustomCommands:\n  test: [{command: echo old}]\nconfig:\n  local: {existing: 1}\nretryPolicyDefaults:\n  local: {}\nversion: {env: APP_VERSION}\nlocalServer: {dataDir: data}\nbridge: {}\n",
+            ),
+            (
+                "api/exposure.yaml",
+                "httpApi:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Existing: {}}\nmcp:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Existing: {}}\n",
+            ),
+            (
+                "other/exposure.yaml",
+                "httpApi:\n  deployments:\n    local:\n      - domain: other.example\n        agents: {Other: {}}\nmcp:\n  deployments:\n    local:\n      - domain: other-mcp.example\n        agents: {Other: {}}\n",
+            ),
+        ];
+        let raw = sources
+            .into_iter()
+            .map(|(source, contents)| {
+                ApplicationWithSource::from_yaml_string(root.join(source), contents).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let preload = Application::preload_from_raw_apps(&raw)
+            .into_product()
+            .0
+            .unwrap();
+        let (application, _, errors) = Application::from_raw_apps(
+            root.to_path_buf(),
+            preload.application_name,
+            preload.environments,
+            preload.local_server,
+            ComponentPresetSelector {
+                environment: "local".parse().unwrap(),
+                presets: vec![],
+            },
+            raw,
+        )
+        .into_product();
+        assert!(errors.is_empty(), "{errors:?}");
+        let application = application.unwrap();
+        let root_manifest = root.join("application.yaml");
+        let component = ComponentName("app:main".into());
+        for (declaration, destination) in [
+            (
+                "components:\n  app:main:\n    dir: code\n    # template hint\n    env: {SOURCE: generated}\n",
+                "components/main.yaml",
+            ),
+            ("components:\n  app:new: {dir: new}\n", "application.yaml"),
+            ("agents:\n  Added: {}\n", "components/main.yaml"),
+            (
+                "componentTemplates:\n  custom: {env: {NEW: value}}\n",
+                "settings/defaults.yaml",
+            ),
+            (
+                "customCommands:\n  test: [{command: echo new}]\n",
+                "settings/defaults.yaml",
+            ),
+            (
+                "config:\n  local: {existing: 2}\n",
+                "settings/defaults.yaml",
+            ),
+            ("config:\n  local: {added: 3}\n", "application.yaml"),
+            (
+                "retryPolicyDefaults:\n  local: {}\n",
+                "settings/defaults.yaml",
+            ),
+            ("version: {env: NEW_VERSION}\n", "settings/defaults.yaml"),
+            (
+                "localServer: {portsFile: ports.json}\n",
+                "settings/defaults.yaml",
+            ),
+            (
+                "bridge: {ts: {external: {outputDir: clients}}}\n",
+                "settings/defaults.yaml",
+            ),
+            (
+                "httpApi:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Added: {}}\n",
+                "api/exposure.yaml",
+            ),
+            (
+                "mcp:\n  deployments:\n    local:\n      - subdomain: example\n        agents: {Added: {}}\n",
+                "api/exposure.yaml",
+            ),
+            (
+                "httpApi:\n  deployments:\n    local:\n      - domain: other.example\n        agents: {Added: {}}\n",
+                "other/exposure.yaml",
+            ),
+            (
+                "mcp:\n  deployments:\n    local:\n      - domain: other-mcp.example\n        agents: {Added: {}}\n",
+                "other/exposure.yaml",
+            ),
+            (
+                "httpApi:\n  deployments:\n    local:\n      - subdomain: added\n        agents: {Added: {}}\n",
+                "application.yaml",
+            ),
+        ] {
+            let updates = super::plan_manifest_updates(
+                Some(&application),
+                &root_manifest,
+                Some(&component),
+                root,
+                declaration,
+            )
+            .unwrap();
+            assert_eq!(updates.len(), 1, "{declaration}");
+            assert_eq!(updates[0].source, root.join(destination), "{declaration}");
+            if declaration.contains("# template hint") {
+                assert!(updates[0].value.contains("# template hint"));
+            }
+        }
+        assert!(std::fs::read_dir(root).unwrap().next().is_none());
+    }
+
+    #[test]
     fn template_plan_routes_each_declaration_to_its_manifest_source() {
         use crate::model::app::{Application, ComponentPresetSelector};
         use crate::model::app_raw::ApplicationWithSource;
@@ -1088,7 +1187,7 @@ mod tests {
         let generated = format!(
             "manifestVersion: 2.0.0\napp: source-aware\nversion: {{git: {{tagPattern: 'v*', hashFallback: true}}}}\nlocalServer: {{portsFile: ports.json}}\nbridge: {{ts: {{external: {{outputDir: clients}}}}}}\n{generated}retryPolicyDefaults:\n  local:\n    new: {{priority: 1, predicate: true, policy: never}}\nresourceDefaults:\n  local:\n    new: {{limit: {{type: Capacity, value: 10}}, enforcementAction: reject, unit: item, units: items}}\n"
         );
-        for _ in 0..2 {
+        for application_index in 0..2 {
             let mut builder = TemplatePlanBuilder::new();
             for update in super::plan_manifest_updates(
                 Some(&application),
@@ -1114,6 +1213,15 @@ mod tests {
                     | super::SafeTemplatePlanStep::Merge { new, .. } => new,
                     super::SafeTemplatePlanStep::SkipSame { current } => current,
                 };
+                if application_index == 1 {
+                    let current = std::fs::read_to_string(path).unwrap();
+                    assert_eq!(
+                        serde_yaml::from_str::<serde_yaml::Value>(contents).unwrap(),
+                        serde_yaml::from_str::<serde_yaml::Value>(&current).unwrap(),
+                        "{}",
+                        path.display()
+                    );
+                }
                 write(path, contents);
             }
         }

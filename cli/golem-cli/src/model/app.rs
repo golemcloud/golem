@@ -889,6 +889,7 @@ pub struct Application {
     environment_sources: BTreeMap<EnvironmentName, PathBuf>,
     component_preset_selector: ComponentPresetSelector,
     all_sources: BTreeSet<PathBuf>,
+    declaration_sources: BTreeMap<Vec<String>, PathBuf>,
     components: BTreeMap<ComponentName, WithSource<(ComponentProperties, ResolvedComponentLayers)>>,
     agents: BTreeMap<AgentTypeName, WithSource<app_raw::Agent>>,
     pub(crate) package_agent_defaults: BTreeMap<AgentTypeName, WithSource<PackageAgentDefaults>>,
@@ -1094,6 +1095,10 @@ impl Application {
         &self.all_sources
     }
 
+    pub(crate) fn manifest_declaration_source(&self, path: &[String]) -> Option<&Path> {
+        self.declaration_sources.get(path).map(PathBuf::as_path)
+    }
+
     pub fn component_count(&self) -> usize {
         self.components.len()
     }
@@ -1143,10 +1148,6 @@ impl Application {
                     .get(name)
                     .map(|agent| agent.source.as_path())
             })
-    }
-
-    pub(crate) fn user_agent_declaration_source(&self, name: &AgentTypeName) -> Option<&Path> {
-        self.agents.get(name).map(|agent| agent.source.as_path())
     }
 
     pub fn tool_declarations(&self) -> &BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>> {
@@ -4616,6 +4617,29 @@ mod app_builder {
     }
 
     impl UniqueSourceCheckedEntityKey {
+        fn manifest_path(&self) -> Vec<&str> {
+            match self {
+                Self::App => vec!["app"],
+                Self::Include => vec!["includes"],
+                Self::CustomCommand(name) => vec!["customCommands", name],
+                Self::Template(name) => vec!["componentTemplates", name],
+                Self::Component(name) => vec!["components", name.as_str()],
+                Self::Agent(name) => vec!["agents", &name.0],
+                Self::Tool(name) => vec!["tools", name.as_str()],
+                Self::ToolMiddleware(name) => vec!["tools", "middleware", name.as_str()],
+                Self::Environment(name) => vec!["environments", &name.0],
+                Self::ToolReleases(name) => vec!["toolReleases", &name.0],
+                Self::ToolMiddlewareReleases(name) => vec!["toolMiddlewareReleases", &name.0],
+                Self::SecretDefaults(name) => vec!["secretDefaults", &name.0],
+                Self::RetryPolicyDefaults(name) => vec!["retryPolicyDefaults", &name.0],
+                Self::ResourceDefaults(name) => vec!["resourceDefaults", &name.0],
+                Self::McpImports(name) => vec!["mcp", "imports", &name.0],
+                Self::Bridge => vec!["bridge"],
+                Self::LocalServer => vec!["localServer"],
+                Self::Version => vec!["version"],
+            }
+        }
+
         fn entity_kind(&self) -> &'static str {
             let property = "Property";
             match self {
@@ -4992,6 +5016,7 @@ mod app_builder {
 
         all_sources: BTreeSet<PathBuf>,
         environment_sources: BTreeMap<EnvironmentName, PathBuf>,
+        declaration_sources: BTreeMap<Vec<String>, PathBuf>,
         entity_sources: HashMap<UniqueSourceCheckedEntityKey, Vec<PathBuf>>,
     }
 
@@ -5071,6 +5096,7 @@ mod app_builder {
                 component_preset_selector: component_presets,
                 application_name,
                 all_sources: builder.all_sources,
+                declaration_sources: builder.declaration_sources,
                 components: builder.components,
                 agents: builder.agents,
                 package_agent_defaults: BTreeMap::new(),
@@ -5211,10 +5237,36 @@ mod app_builder {
         }
 
         fn add_entity_source(&mut self, key: UniqueSourceCheckedEntityKey, source: &Path) -> bool {
+            self.add_declaration_source(&key.manifest_path(), source);
             let sources = self.entity_sources.entry(key).or_default();
             let is_first = sources.is_empty();
             sources.push(source.to_path_buf());
             is_first
+        }
+
+        fn add_declaration_source(&mut self, path: &[&str], source: &Path) {
+            self.declaration_sources
+                .entry(path.iter().map(|part| (*part).to_string()).collect())
+                .or_insert_with(|| source.to_path_buf());
+        }
+
+        fn add_deployment_source(
+            &mut self,
+            section: &str,
+            environment: &EnvironmentName,
+            domain: Option<&app_raw::DeploymentDomain>,
+            subdomain: Option<&app_raw::DeploymentSubdomain>,
+            source: &Path,
+        ) {
+            let identity = domain
+                .map(|domain| ("domain", domain.as_str()))
+                .or_else(|| subdomain.map(|subdomain| ("subdomain", subdomain.as_str())));
+            if let Some((kind, name)) = identity {
+                self.add_declaration_source(
+                    &[section, "deployments", &environment.0, kind, name],
+                    source,
+                );
+            }
         }
 
         fn add_raw_app(
@@ -5233,7 +5285,22 @@ mod app_builder {
                         self.development_roots.insert(app.source.clone(), root);
                     }
 
+                    for (section, present) in [
+                        ("app", app.application.app.is_some()),
+                        ("package", app.application.package.is_some()),
+                        ("localServer", app.application.local_server.is_some()),
+                        ("version", app.application.version.is_some()),
+                        ("clean", !app.application.clean.is_empty()),
+                    ] {
+                        if present {
+                            self.add_declaration_source(&[section], &app.source);
+                        }
+                    }
+                    for name in app.application.packages.keys() {
+                        self.add_declaration_source(&["packages", name], &app.source);
+                    }
                     for environment_name in app.application.environments.keys() {
+                        self.add_declaration_source(&["environments", environment_name], &app.source);
                         if let Ok(environment_name) = environment_name.parse::<EnvironmentName>() {
                             self.environment_sources
                                 .entry(environment_name)
@@ -5395,6 +5462,8 @@ mod app_builder {
                     if let Some(http_api) = app.application.http_api {
                         for (environment, deployments) in http_api.deployments {
                             for api_deployment in deployments {
+                                self.add_deployment_source("httpApi", &environment,
+                                    api_deployment.domain.as_ref(), api_deployment.subdomain.as_ref(), &app.source);
                                 let Some(domain) = resolve_http_api_domain(
                                     validation,
                                     &api_deployment,
@@ -5473,6 +5542,8 @@ mod app_builder {
                         }
                         for (environment, deployments) in mcp.deployments {
                             for mcp_deployment in deployments {
+                                self.add_deployment_source("mcp", &environment,
+                                    mcp_deployment.domain.as_ref(), mcp_deployment.subdomain.as_ref(), &app.source);
                                 let Some(domain) = resolve_mcp_domain(
                                     validation,
                                     &mcp_deployment,
@@ -5550,6 +5621,9 @@ mod app_builder {
                     }
 
                     for (environment, catalog) in app.application.config {
+                        for name in catalog.entries().keys() {
+                            self.add_declaration_source(&["config", &environment.0, name], &app.source);
+                        }
                         let origin = ConfigOrigin {
                             file: app.source.clone(),
                             path: vec!["config".into(), environment.0.clone()],
@@ -5628,7 +5702,7 @@ mod app_builder {
 
                     if let Some(bridge) = app.application.bridge
                         && self
-                            .add_entity_source(UniqueSourceCheckedEntityKey::Bridge, app_source_dir)
+                            .add_entity_source(UniqueSourceCheckedEntityKey::Bridge, &app.source)
                         {
                             self.bridge_sdks = WithSource::new(
                                 app_source_dir.to_path_buf(),
