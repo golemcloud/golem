@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::gen_bridge::{build_owner_components, component_tool_dependency_components};
-use super::plan::{BuildEffect, BuildPlanLimits, BuildStage};
+use super::{BuildEffect, BuildPlanLimits, BuildStage};
+use crate::app::build::gen_bridge::{build_owner_components, component_tool_dependency_components};
 use crate::app::context::{BuildContext, ResolvedEnvironmentTools};
 use crate::model::app::{ComponentDependency, EnvironmentToolBridgeRequests, SubjectSource};
 use crate::model::cascade::property::Property;
@@ -98,7 +98,7 @@ impl BuildPreparations {
             .ok_or_else(|| anyhow::anyhow!("Unchecked build preparation {id:?}"))
     }
 
-    pub(super) fn inspect<'a>(
+    pub(super) fn plan<'a>(
         ctx: &BuildContext<'_>,
         stages: impl Iterator<Item = &'a BuildStage>,
     ) -> anyhow::Result<Self> {
@@ -578,7 +578,7 @@ mcp:
             })
             .collect::<Vec<_>>();
         (
-            BuildPreparations::inspect(
+            BuildPreparations::plan(
                 &BuildContext::new(
                     &ctx,
                     &BuildConfig::default(),
@@ -711,7 +711,7 @@ mcp:
             BTreeSet::from([BuildPreparationId::EnvironmentTools])
         );
         let fixed_edges = plan.edge_count();
-        let bounded = super::super::plan::BuildPlan::new(
+        let bounded = super::super::BuildPlan::new(
             vec![],
             BuildPlanLimits {
                 edges: fixed_edges + 2,

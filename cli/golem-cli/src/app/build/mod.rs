@@ -14,6 +14,7 @@
 
 use self::check::check_build_tool_requirements;
 use self::extract_component_metadata::extract_and_store_component_metadata;
+use self::plan::preparation;
 use crate::app::build::componentize::build_component;
 use crate::app::build::gen_bridge::{
     BridgeGenerationPlan, build_owner_components, component_tool_dependency_components,
@@ -50,7 +51,6 @@ pub mod gen_bridge;
 pub mod go_inputs;
 pub mod go_toolchain;
 pub mod plan;
-pub mod preparation;
 pub mod sizes;
 pub mod task_result_marker;
 pub mod up_to_date_check;

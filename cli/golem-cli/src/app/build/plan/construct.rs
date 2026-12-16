@@ -167,7 +167,7 @@ pub(in crate::app::build) fn plan_build(
     let preparations = if ctx.should_run_step(AppBuildStep::GenBridge)
         || ctx.should_run_step(AppBuildStep::Check)
     {
-        build::preparation::BuildPreparations::inspect(ctx, stages.iter())?
+        super::preparation::BuildPreparations::plan(ctx, stages.iter())?
     } else {
         Default::default()
     };

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod construct;
+pub mod preparation;
 
 pub(super) use construct::plan_build;
 
@@ -308,7 +309,7 @@ pub struct BuildPlan {
     selection_rules: Vec<BuildSelectionRule>,
     bridges: BTreeMap<super::BridgeRequestId, BuildAction>,
     output_claims: Vec<super::OutputDirClaim>,
-    preparations: super::preparation::BuildPreparations,
+    preparations: preparation::BuildPreparations,
     limits: BuildPlanLimits,
 }
 
@@ -340,7 +341,7 @@ impl BuildPlan {
             selection_rules: Vec::new(),
             bridges: BTreeMap::new(),
             output_claims: Vec::new(),
-            preparations: super::preparation::BuildPreparations::default(),
+            preparations: preparation::BuildPreparations::default(),
             requirements: indexed
                 .values()
                 .flat_map(|stage| &stage.actions)
@@ -423,7 +424,7 @@ impl BuildPlan {
 
     pub(super) fn with_preparations(
         mut self,
-        preparations: super::preparation::BuildPreparations,
+        preparations: preparation::BuildPreparations,
     ) -> anyhow::Result<Self> {
         self.preparations = preparations;
         self.validate(0, 0)?;
@@ -448,7 +449,7 @@ impl BuildPlan {
         }
     }
 
-    pub fn preparations(&self) -> &super::preparation::BuildPreparations {
+    pub fn preparations(&self) -> &preparation::BuildPreparations {
         &self.preparations
     }
 

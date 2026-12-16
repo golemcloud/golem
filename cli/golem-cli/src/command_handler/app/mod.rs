@@ -4124,10 +4124,10 @@ impl AppCommandHandler {
         &self,
         checked_plan: &crate::app::build::plan::BuildPlan,
         execution: &mut crate::app::build::BuildExecution,
-        inputs: &BTreeSet<crate::app::build::preparation::BuildPreparationId>,
+        inputs: &BTreeSet<crate::app::build::plan::preparation::BuildPreparationId>,
         environment: &mut Option<ResolvedEnvironmentIdentity>,
     ) -> anyhow::Result<()> {
-        use crate::app::build::preparation::{BuildPreparationId, BuildPreparationOperation};
+        use crate::app::build::plan::preparation::{BuildPreparationId, BuildPreparationOperation};
         let inventory = checked_plan.preparations();
         inventory.validate_selection(inputs, checked_plan.preparation_limits())?;
         let mut tools = BTreeSet::new();
