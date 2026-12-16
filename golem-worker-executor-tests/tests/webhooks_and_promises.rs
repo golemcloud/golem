@@ -28,27 +28,31 @@ use golem_common::model::agent::{PromiseState, WebhookState};
 use golem_common::model::caller::Caller;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::oplog::{OplogEntry, OplogPayload};
+use golem_common::model::oplog::{OplogEntry, OplogIndex, OplogPayload};
 use golem_common::model::webhook::{WebhookHeader, WebhookKind, WebhookOptions, WebhookRequest};
 use golem_common::model::{
-    AgentFingerprint, AgentInvocation, AgentStatus, AgentStatusRecord, InvocationId, OwnedAgentId,
-    StoredAgentInvocationPayload,
+    AgentFingerprint, AgentId, AgentInvocation, AgentStatus, AgentStatusRecord, IdempotencyKey,
+    InvocationId, OwnedAgentId, StoredAgentInvocationPayload,
 };
-use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::TestDsl;
+use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
+use golem_test_framework::dsl::{TestDsl, poll_until, within};
 use golem_worker_executor::services::golem_config::OplogConfig;
-use golem_worker_executor::worker::{OwnerSend, SendOutcome};
+use golem_worker_executor::worker::{OwnerSend, SendOutcome, SendRefusal};
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, agent_oplog_length, callers, start_with_overrides,
-    take_agent_oplog_over_at_epoch,
+    BlobStorageDecorator, BlobStorageInner, LastUniqueId, PrecompiledComponent, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, WrappedBlobStorage,
+    agent_oplog_length, callers, start_with_overrides, take_agent_oplog_over_at_epoch,
 };
 use pretty_assertions::assert_eq;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::Notify;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -752,5 +756,518 @@ async fn a_delivery_sent_again_is_stored_once_and_a_changed_request_is_a_conflic
         1,
         "the webhook holds one delivery"
     );
+    Ok(())
+}
+
+/// The external oplog payloads in blob storage, by agent. It can pause the next upload of one
+/// agent's payload after the upload stored it.
+#[derive(Debug, Default)]
+struct PayloadBlobs {
+    uploads: Mutex<Vec<(AgentId, PathBuf)>>,
+    stored: Mutex<HashSet<(AgentId, PathBuf)>>,
+    pause_next_upload: Mutex<Option<AgentId>>,
+    upload_paused: Notify,
+    release_upload: Notify,
+}
+
+impl PayloadBlobs {
+    fn uploads(&self, agent_id: &AgentId) -> Vec<PathBuf> {
+        self.uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(agent, _)| agent == agent_id)
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
+    fn stored(&self, agent_id: &AgentId) -> HashSet<PathBuf> {
+        self.stored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(agent, _)| agent == agent_id)
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
+    fn payload_of(namespace: &BlobStorageNamespace, path: &Path) -> Option<(AgentId, PathBuf)> {
+        match namespace {
+            BlobStorageNamespace::OplogPayload { agent_id, .. } => {
+                Some((*agent_id, path.to_path_buf()))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStorageDecorator for PayloadBlobs {
+    async fn put_raw_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        let payload = Self::payload_of(&namespace, path.as_ref());
+        inner
+            .put_raw_at(target_label, op_label, namespace, path, data)
+            .await?;
+        if let Some((agent_id, path)) = payload {
+            self.uploads.lock().unwrap().push((agent_id, path.clone()));
+            self.stored.lock().unwrap().insert((agent_id, path));
+            let pause = {
+                let mut paused_agent = self.pause_next_upload.lock().unwrap();
+                let pause = *paused_agent == Some(agent_id);
+                if pause {
+                    *paused_agent = None;
+                }
+                pause
+            };
+            if pause {
+                self.upload_paused.notify_one();
+                self.release_upload.notified().await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_at(
+        &self,
+        inner: &WrappedBlobStorage,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<()> {
+        let payload = Self::payload_of(&namespace, path.as_ref());
+        inner
+            .delete_at(target_label, op_label, namespace, path)
+            .await?;
+        if let Some(payload) = payload {
+            self.stored.lock().unwrap().remove(&payload);
+        }
+        Ok(())
+    }
+}
+
+/// Keeps every oplog payload of more than one byte in blob storage, and tracks it in `blobs`.
+fn external_payloads(blobs: &Arc<PayloadBlobs>) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.oplog.max_payload_size = 1;
+        })),
+        wrap_blob_storage: Some(blobs.clone().wrap_blob_storage()),
+        ..Default::default()
+    }
+}
+
+fn webhook_closed() -> SendOutcome {
+    SendOutcome::Refused(SendRefusal::WebhookNotOpen(WebhookState::Closed))
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_delivery_to_a_closed_webhook_uploads_nothing_and_appends_nothing(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let blobs = Arc::new(PayloadBlobs::default());
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "closed-webhook-owner",
+        external_payloads(&blobs),
+    )
+    .await?;
+    owner
+        .executor
+        .add_and_commit_oplog_entry(&owner.id.agent_id, OplogEntry::webhook_closed(WEBHOOK))
+        .await?;
+    let uploads = blobs.uploads(&owner.id.agent_id);
+    let length = agent_oplog_length(deps, &context, &owner.id).await?;
+
+    assert_eq!(
+        owner
+            .send(delivery(InvocationId(uuid::Uuid::new_v4())))
+            .await?,
+        webhook_closed()
+    );
+
+    assert_eq!(
+        blobs.uploads(&owner.id.agent_id),
+        uploads,
+        "the refused delivery uploaded no request"
+    );
+    assert_eq!(agent_oplog_length(deps, &context, &owner.id).await?, length);
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_delivery_that_loses_to_a_close_during_its_upload_deletes_its_request(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let blobs = Arc::new(PayloadBlobs::default());
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "closed-during-upload-owner",
+        external_payloads(&blobs),
+    )
+    .await?;
+    let uploads = blobs.uploads(&owner.id.agent_id).len();
+    let stored = blobs.stored(&owner.id.agent_id);
+    let length = agent_oplog_length(deps, &context, &owner.id).await?;
+    let invocation_id = InvocationId(uuid::Uuid::new_v4());
+
+    *blobs.pause_next_upload.lock().unwrap() = Some(owner.id.agent_id);
+    let (sent, closed) = tokio::join!(owner.send(delivery(invocation_id)), async {
+        within(
+            WAIT,
+            "the upload of the request",
+            blobs.upload_paused.notified(),
+        )
+        .await?;
+        owner
+            .executor
+            .add_and_commit_oplog_entry(&owner.id.agent_id, OplogEntry::webhook_closed(WEBHOOK))
+            .await?;
+        blobs.release_upload.notify_one();
+        anyhow::Ok(())
+    });
+    closed?;
+
+    assert_eq!(sent?, webhook_closed());
+    assert_eq!(
+        blobs.uploads(&owner.id.agent_id).len(),
+        uploads + 1,
+        "the delivery uploaded its request once"
+    );
+    assert_eq!(
+        blobs.stored(&owner.id.agent_id),
+        stored,
+        "the refused delivery deleted its request"
+    );
+    assert_eq!(
+        agent_oplog_length(deps, &context, &owner.id).await?,
+        length + 1,
+        "only the close is appended"
+    );
+    assert_eq!(owner.stored_request(invocation_id).await, None);
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_answers_a_known_delivery_and_refuses_fresh_sends(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "never-live-source",
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    owner.fail().await?;
+    let known = InvocationId(uuid::Uuid::new_v4());
+    assert_eq!(owner.send(delivery(known)).await?, SendOutcome::Accepted);
+    let cut = owner
+        .executor
+        .get_oplog(&owner.id, OplogIndex::INITIAL)
+        .await?
+        .last()
+        .map(|entry| entry.oplog_index)
+        .expect("the oplog of the source is not empty");
+    let fork = owner
+        .executor
+        .fork_worker_never_live(&owner.id, cut)
+        .await?;
+    let fingerprint = owner.executor.agent_fingerprint(&fork.agent_id).await?;
+    let send = |send| {
+        owner
+            .executor
+            .send_to_owner(&fork.agent_id, fingerprint, send)
+    };
+    let length = agent_oplog_length(deps, &context, &fork).await?;
+
+    assert_eq!(
+        send(delivery(known)).await?,
+        SendOutcome::AlreadyAccepted,
+        "the fork answers the delivery that its source stored"
+    );
+    for fresh in [
+        delivery(InvocationId(uuid::Uuid::new_v4())),
+        promise_value(5),
+    ] {
+        let refusal = send(fresh)
+            .await
+            .expect_err("a never-live fork must not accept a fresh send");
+        assert!(
+            matches!(&refusal, WorkerExecutorError::AgentNeverLive { agent_id } if *agent_id == fork.agent_id),
+            "unexpected refusal: {refusal:#}"
+        );
+    }
+
+    assert_eq!(agent_oplog_length(deps, &context, &fork).await?, length);
+    let status = owner.executor.attached_agent_status(&fork.agent_id).await?;
+    assert_eq!(status.webhooks[&WEBHOOK].state, WebhookState::Open);
+    assert_eq!(status.promises[&PROMISE].state, PromiseState::Open);
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_promise_send_that_meets_the_deletion_of_its_owner_is_refused_or_accepted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_worker_executor::services::HasOplog;
+    use golem_worker_executor::services::oplog::OplogOps;
+
+    let context = TestContext::new(last_unique_id);
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "deleted-during-send-owner",
+        external_payloads(&Arc::new(PayloadBlobs::default())),
+    )
+    .await?;
+    let worker = owner
+        .executor
+        .active_agent(&owner.id)
+        .await
+        .expect("the owner is loaded")
+        .primary();
+    let OplogPayload::External {
+        payload_id,
+        md5_hash,
+        ..
+    } = HasOplog::oplog(worker.as_ref())
+        .upload_payload(&SchemaGraph::anonymous(SchemaType::u64()))
+        .await
+        .map_err(anyhow::Error::msg)?
+    else {
+        panic!("the schema of the promise is not an external payload");
+    };
+    drop(worker);
+    // Without the cached schema, the send downloads it.
+    let promise = PROMISE + 1;
+    owner
+        .executor
+        .add_and_commit_oplog_entry(
+            &owner.id.agent_id,
+            OplogEntry::promise_created(
+                promise,
+                OplogPayload::External {
+                    payload_id: payload_id.clone(),
+                    md5_hash,
+                    cached: None,
+                },
+                InvocationId(uuid::Uuid::new_v4()),
+                None,
+            ),
+        )
+        .await?;
+    let (schema_read, release) = owner
+        .executor
+        .gate_next_oplog_payload_read(&owner.id.agent_id, payload_id);
+
+    let (sent, deleted) = tokio::join!(
+        owner.send(OwnerSend::PromiseValue {
+            number: promise,
+            value: SchemaValue::U64(7),
+        }),
+        async {
+            within(WAIT, "the schema read of the send", schema_read).await??;
+            owner.executor.delete_worker(&owner.id).await?;
+            drop(release);
+            anyhow::Ok(())
+        }
+    );
+    deleted?;
+
+    match sent {
+        Ok(SendOutcome::Accepted) | Err(_) => {}
+        Ok(outcome) => panic!("unexpected answer to the send: {outcome:?}"),
+    }
+    owner
+        .executor
+        .start_agent(&owner.component.id, owner.agent.clone())
+        .await?;
+    Ok(())
+}
+
+/// Whether the stored oplog of the owner holds a `Suspend` entry after `index`.
+async fn suspended_after(owner: &Owner, index: OplogIndex) -> bool {
+    owner
+        .executor
+        .stored_oplog(&owner.id.agent_id)
+        .await
+        .iter()
+        .zip(1..)
+        .any(|(entry, position)| {
+            matches!(entry, OplogEntry::Suspend { .. }) && OplogIndex::from_u64(position) > index
+        })
+}
+
+/// The owner suspends while it awaits a guest promise. Its promise value is committed without the
+/// start that a send requests, as after a crash between the commit and the start.
+#[test]
+#[timeout("4m")]
+async fn recovery_starts_a_suspended_owner_whose_promise_value_lost_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "suspended-owner",
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    let awaited = owner
+        .executor
+        .invoke_and_await_agent(
+            &owner.component,
+            &owner.agent,
+            "create_promise",
+            data_value!(),
+        )
+        .await?
+        .into_return_value()
+        .expect("create_promise returns an id");
+    owner
+        .executor
+        .invoke_agent_with_key(
+            &owner.component,
+            &owner.agent,
+            &IdempotencyKey::fresh(),
+            "await_promise",
+            crate::raw_params(vec![awaited]),
+        )
+        .await?;
+    owner
+        .executor
+        .wait_for_status(&owner.id, AgentStatus::Suspended, WAIT)
+        .await?;
+    poll_until(
+        WAIT,
+        Duration::from_millis(25),
+        "the suspended owner to unload",
+        || async {
+            Ok(if owner.executor.worker_is_loaded(&owner.id).await {
+                Err("loaded".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    assert_eq!(owner.status().await?.status, AgentStatus::Suspended);
+    let value_index = owner
+        .executor
+        .add_and_commit_oplog_entry(
+            &owner.id.agent_id,
+            OplogEntry::promise_completed(
+                PROMISE,
+                OplogPayload::Inline(Box::new(TypedSchemaValue::new(
+                    SchemaGraph::anonymous(SchemaType::u64()),
+                    SchemaValue::U64(17),
+                ))),
+            ),
+        )
+        .await?;
+    assert_eq!(
+        owner.status().await?.promises[&PROMISE].state,
+        PromiseState::Sent(value_index)
+    );
+
+    let owner = owner.restart(deps, &context).await?;
+
+    poll_until(
+        WAIT,
+        Duration::from_millis(100),
+        "the recovery to run the owner again",
+        || async {
+            Ok(if suspended_after(&owner, value_index).await {
+                Ok(())
+            } else {
+                Err("no Suspend after the promise value".to_string())
+            })
+        },
+    )
+    .await?;
+    assert_eq!(
+        owner.stored_promise_values().await,
+        vec![SchemaValue::U64(17)]
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_promise_value_sent_again_keeps_the_first_value_and_requests_the_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "promise-sent-again-owner",
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    assert_eq!(owner.send(promise_value(17)).await?, SendOutcome::Accepted);
+    let owner = owner.restart(deps, &context).await?;
+    assert!(
+        !owner.executor.worker_is_cached(&owner.id).await,
+        "the owner sleeps"
+    );
+    let (woken, release) = owner
+        .executor
+        .gate_next_prepared_instance(&owner.id.agent_id);
+
+    assert_eq!(
+        owner.send(promise_value(99)).await?,
+        SendOutcome::Refused(SendRefusal::PromiseAlreadySent)
+    );
+
+    within(WAIT, "the start of the owner", woken).await??;
+    assert_eq!(
+        owner.stored_promise_values().await,
+        vec![SchemaValue::U64(17)],
+        "the first value stays"
+    );
+    drop(release);
     Ok(())
 }
