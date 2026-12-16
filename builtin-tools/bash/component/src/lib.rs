@@ -164,13 +164,14 @@ fn closed(
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("{error:?}"))
 }
 
-/// Copies the call's `stdin` into the session's input, waiting while the input is full, so the
-/// host holds what the shell has not read yet. Its clean end ends the input; a failure hangs it
-/// up, as a terminal that goes away. The stream gives a failure only after the items in front of
-/// it. While the shell has no room for a chunk, the next item is read and held, so a failure
-/// right behind that chunk hangs up the input without waiting for room. Any further item waits
-/// in the stream until the shell reads: a failure behind it stays unseen while the command that
-/// runs does not read `stdin`.
+/// Copies the call's `stdin` into the session's input as it arrives, so a control item that
+/// comes later acts after these bytes, and waits while the input is full, so the host holds what
+/// the shell has not read yet. Its clean end ends the input; a failure hangs it up, as a terminal
+/// that goes away. The stream gives a failure only after the items in front of it. While the
+/// shell has no room, the next item is read and queued at once, so a failure right behind a chunk
+/// hangs up the input without waiting for room. Any further item waits in the stream until the
+/// shell reads: a failure behind it stays unseen while the command that runs does not read
+/// `stdin`.
 #[cfg(any(target_arch = "wasm32", test))]
 async fn pump<E: std::fmt::Debug>(
     stdin: impl futures::Stream<Item = Result<Vec<u8>, E>>,
@@ -179,13 +180,8 @@ async fn pump<E: std::fmt::Debug>(
     use futures::StreamExt as _;
     use futures::future::Either;
     let mut stdin = std::pin::pin!(stdin);
-    let mut held = None;
     loop {
-        let chunk = match held.take() {
-            Some(item) => item,
-            None => stdin.next().await,
-        };
-        let chunk = match chunk {
+        let chunk = match stdin.next().await {
             Some(Ok(chunk)) => chunk,
             Some(Err(failure)) => {
                 log::warn!("session stdin failed: {failure:?}");
@@ -193,14 +189,16 @@ async fn pump<E: std::fmt::Debug>(
             }
             None => return input.end(),
         };
-        let send = std::pin::pin!(input.send(&chunk));
-        if let Either::Right((item, send)) = futures::future::select(send, stdin.next()).await {
-            if let Some(Err(failure)) = &item {
-                log::warn!("session stdin failed: {failure:?}");
-                return input.hang_up();
+        let room = std::pin::pin!(input.send(&chunk));
+        if let Either::Right((item, _)) = futures::future::select(room, stdin.next()).await {
+            match item {
+                Some(Ok(chunk)) => input.send(&chunk).await,
+                Some(Err(failure)) => {
+                    log::warn!("session stdin failed: {failure:?}");
+                    return input.hang_up();
+                }
+                None => return input.end(),
             }
-            held = Some(item);
-            send.await;
         }
     }
 }

@@ -1,10 +1,12 @@
 //! The control items of a session or a `run` call: what Ctrl+C and Ctrl+D send, and the hang-up
-//! of an idle session. They arrive apart from the input, so an item never ends the input stream.
+//! of an idle session. They arrive apart from the input, so an item never ends the input stream,
+//! and each acts after the input bytes that the shell received before it.
 
 /// One control item (see [`super::Session::set_control`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlItem {
-    /// Ctrl+C: INT to the foreground command, and nothing at the prompt.
+    /// Ctrl+C: drops the queued input, and sends INT to the foreground command; at the prompt it
+    /// sends no signal.
     Cancel,
     /// Ctrl+D on an empty line: the end of the foreground command's input, or at the prompt
     /// the end of the shell.
@@ -13,11 +15,11 @@ pub enum ControlItem {
     HangUp,
 }
 
-/// Acts on `items` as they arrive, for as long as the shell runs. The foreground command runs as
-/// process `$$` of `table`, so `cancel` sends INT to it and everything it started; at the prompt
-/// no such process runs, and `cancel` reaches nothing. A cancel that reaches a command also drops
-/// the input queued behind it, as a terminal flushes its input on Ctrl+C. `end-of-input` takes
-/// its place in `input` after the bytes that came before it.
+/// Acts on `items` as they arrive, for as long as the shell runs. `cancel` drops the input queued
+/// before it, as a terminal flushes its input on Ctrl+C, so a line typed ahead never runs. The
+/// foreground command runs as process `$$` of `table`, so `cancel` also sends INT to it and
+/// everything it started; at the prompt no such process runs, and `cancel` sends no signal.
+/// `end-of-input` takes its place in `input` after the bytes that came before it.
 #[cfg(target_arch = "wasm32")]
 pub(super) async fn follow(
     mut items: futures::stream::LocalBoxStream<'static, ControlItem>,
@@ -29,11 +31,10 @@ pub(super) async fn follow(
     while let Some(item) = items.next().await {
         match item {
             ControlItem::Cancel => {
-                if process::signal_process_group(&table, table.shell_pid(), signals::INT)
-                    && let Some(input) = &input
-                {
+                if let Some(input) = &input {
                     input.discard();
                 }
+                process::signal_process_group(&table, table.shell_pid(), signals::INT);
             }
             ControlItem::EndOfInput => {
                 if let Some(input) = &input {
@@ -71,6 +72,9 @@ mod tests {
 
     /// How long a step waits: long enough for the shell to take its turns.
     const TURN: Duration = Duration::from_millis(100);
+
+    /// How long a session may run: a control item that stops nothing fails its test, not hangs it.
+    const LIMIT: Duration = Duration::from_secs(20);
 
     #[derive(Default)]
     struct Collected {
@@ -129,12 +133,14 @@ mod tests {
             };
             let identity = AgentIdentity::from_env(|_| None);
             let mut output = Collected::default();
-            let shell = session.interact(input, &identity, &mut output);
-            let code = match futures::future::select(std::pin::pin!(shell), std::pin::pin!(caller))
-                .await
-            {
-                futures::future::Either::Left((code, _)) => code,
-                futures::future::Either::Right(((), _)) => unreachable!(),
+            let code = {
+                let shell = std::pin::pin!(session.interact(input, &identity, &mut output));
+                let caller = std::pin::pin!(caller);
+                match tokio::time::timeout(LIMIT, futures::future::select(shell, caller)).await {
+                    Ok(futures::future::Either::Left((code, _))) => code,
+                    Ok(futures::future::Either::Right(((), _))) => unreachable!(),
+                    Err(_) => panic!("the session did not end within {LIMIT:?}"),
+                }
             };
             Outcome {
                 code,
@@ -168,12 +174,16 @@ mod tests {
         );
     }
 
-    /// Ctrl+C at the prompt reaches no command and changes nothing.
+    /// Ctrl+C at the prompt sends no signal, so `$?` keeps its value. It drops the input queued
+    /// before it: the line typed ahead never runs, and the Ctrl+D behind that line does not end
+    /// the shell. What comes after the cancel runs.
     #[test]
-    fn a_cancel_at_the_prompt_does_nothing() {
+    fn a_cancel_at_the_prompt_drops_the_queued_input_and_sends_no_signal() {
         let run = session(vec![
             Input("false\n"),
             Wait,
+            Input("echo typed ahead\n"),
+            Control(ControlItem::EndOfInput),
             Control(ControlItem::Cancel),
             Wait,
             Input("echo $?\n"),
@@ -182,6 +192,23 @@ mod tests {
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
             (0, "$ $ 1\n$ ", "exit\n")
+        );
+    }
+
+    /// Ctrl+C while `cat` waits for input stops it: the prompt returns, and `$?` is 130.
+    #[test]
+    fn a_cancel_stops_a_command_that_waits_for_input() {
+        let run = session(vec![
+            Input("cat\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo $?\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ 130\n$ ", "\nexit\n")
         );
     }
 
@@ -258,8 +285,8 @@ mod tests {
         assert!(dropped.load(Ordering::SeqCst), "the tool's call runs on");
     }
 
-    /// Ctrl+C drops the input queued behind the command it stops, as a terminal flushes its
-    /// input; what comes after the cancel runs.
+    /// Ctrl+C drops the input queued before it, behind the command it stops, as a terminal
+    /// flushes its input; what comes after the cancel runs.
     #[test]
     fn a_cancel_drops_the_input_queued_behind_the_command() {
         let run = session(vec![

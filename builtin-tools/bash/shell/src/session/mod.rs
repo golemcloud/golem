@@ -375,8 +375,9 @@ impl Session {
     /// Acts on the caller's control items while the shell runs, as a terminal acts on Ctrl+C and
     /// Ctrl+D. `cancel` sends INT to the foreground command and everything it started, as Ctrl+C
     /// does: a script or a command without an INT trap ends with status 130, and one with a trap
-    /// runs it and goes on. An interactive session then reads its next command, and drops the
-    /// input that was queued behind the cancelled one. At the prompt `cancel` does nothing.
+    /// runs it and goes on. In an interactive session `cancel` first drops the input queued
+    /// before it, and the session then reads its next command. At the prompt `cancel` sends no
+    /// signal and drops the input queued before it.
     /// `end-of-input` ends the foreground command's input once; at the prompt it ends the
     /// session (see [`Session::interact`]). Without control items nothing but the time limit
     /// stops a script.

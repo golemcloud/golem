@@ -213,10 +213,12 @@ The shell sees the failure only after the data that the caller sent before it. W
 of that data waits, a command that does not read `stdin` keeps the failure unseen until the command
 ends.
 
-Control items (see [Contract](#contract)) act on the whole session. A `cancel` sends INT to the
-command that runs, and only to it, and drops the input queued behind the command. Unless a `trap`
-catches or ignores INT, the command stops, the shell keeps its state, and the prompt returns. At
-the prompt a `cancel` does nothing.
+Control items (see [Contract](#contract)) act on the whole session, each after the `stdin` bytes
+that the shell received before it. A `cancel` drops the input queued before it and keeps the input
+after it, as a terminal flushes its input on Ctrl+C. It sends INT to the command that runs, and
+only to it. Unless a `trap` catches or ignores INT, the command stops, the shell keeps its state,
+and the prompt returns. At the prompt a `cancel` sends no signal and drops the input queued before
+it.
 `end-of-input` ends the input of the command that runs, once; the next command reads `stdin` as
 before. An `end-of-input` that no command of the line reads is dropped when the line ends. At
 the prompt `end-of-input` ends the shell as the end of `stdin` does.

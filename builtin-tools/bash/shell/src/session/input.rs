@@ -2,7 +2,9 @@
 //! session's line reader and by the foreground command, as a terminal's input is shared by bash
 //! and the program it runs. An end of input (Ctrl+D) takes its place among the bytes, as a
 //! terminal queues it. An end of input that arrives while a line runs belongs to that line: the
-//! line's command reads it, or it is dropped when the line ends.
+//! line's command reads it, or it is dropped when the line ends. Bytes join the queue as soon as
+//! the shell receives them, so an end of input or a discard acts after every byte received
+//! before it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +13,7 @@ use std::task::{Context, Poll, Waker};
 
 use brush_core::openfiles::{OpenFile, Stream};
 
-/// The most bytes [`SessionInput::send`] queues that the shell has not read.
+/// While the shell has more bytes than this to read, [`SessionInput::send`] waits.
 const CAPACITY: usize = 64 << 10;
 
 /// The number of the next [`SessionInput`] handle.
@@ -112,31 +114,28 @@ impl SessionInput {
         }
     }
 
-    /// Adds bytes the caller sent once the input has room for them: it queues at most 64 KiB
-    /// that the shell has not read, so a caller that sends faster than the shell reads waits.
-    /// Bytes sent after the input ended are dropped.
-    pub async fn send(&self, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
-            let taken = std::future::poll_fn(|cx| {
-                let (poll, waiting) = self.with(|shared| {
-                    if shared.ended {
-                        return (Poll::Ready(bytes.len()), Vec::new());
-                    }
-                    let room = CAPACITY.saturating_sub(shared.buffer.len());
-                    if room == 0 {
-                        shared.wait(self.handle, cx.waker());
-                        return (Poll::Pending, Vec::new());
-                    }
-                    let count = room.min(bytes.len());
-                    shared.buffer.extend(&bytes[..count]);
-                    (Poll::Ready(count), std::mem::take(&mut shared.waiting))
-                });
-                Self::wake(waiting);
-                poll
+    /// Adds bytes the caller sent at once, before any later end of input or discard, and returns
+    /// a future that waits while more than 64 KiB is queued that the shell has not read, so a
+    /// caller that sends faster than the shell reads waits. Bytes sent after the input ended are
+    /// dropped.
+    pub fn send<'a>(&'a self, bytes: &[u8]) -> impl Future<Output = ()> + use<'a> {
+        let waiting = self.with(|shared| {
+            if shared.ended || bytes.is_empty() {
+                return Vec::new();
+            }
+            shared.buffer.extend(bytes);
+            std::mem::take(&mut shared.waiting)
+        });
+        Self::wake(waiting);
+        std::future::poll_fn(move |cx| {
+            self.with(|shared| {
+                if shared.ended || shared.buffer.len() <= CAPACITY {
+                    return Poll::Ready(());
+                }
+                shared.wait(self.handle, cx.waker());
+                Poll::Pending
             })
-            .await;
-            bytes = &bytes[taken..];
-        }
+        })
     }
 
     /// Adds bytes at once, however many the shell has not read yet: for a caller that has the
@@ -219,7 +218,8 @@ impl SessionInput {
         Self::wake(waiting);
     }
 
-    /// Drops everything sent and not read yet, ends of input included.
+    /// Drops everything sent and not read yet, ends of input included, as a terminal flushes its
+    /// input on Ctrl+C. What is sent later is kept.
     pub fn discard(&self) {
         let waiting = self.with(|shared| {
             shared.buffer.clear();
