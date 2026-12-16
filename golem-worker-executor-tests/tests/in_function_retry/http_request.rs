@@ -13,21 +13,33 @@
 // limitations under the License.
 
 use crate::Tracing;
-use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
+use anyhow::Context as _;
+use golem_common::model::oplog::payload::types::SerializableP3HttpRequestBodyFrame;
+use golem_common::model::oplog::payload::{HostRequest, HostRequestP3HttpClientRequestBodyFrame};
+use golem_common::model::oplog::{
+    OplogErrorKind, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+};
 use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
 use golem_common::model::{NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy};
+use golem_common::serialization::deserialize;
 use golem_common::{agent_id, data_value};
+use golem_service_base::storage::blob::{
+    BlobMetadata, BlobMissingError, BlobRangeStream, BlobStorage, BlobStorageBackend,
+    BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent,
+};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::Instrument;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -189,32 +201,91 @@ async fn transport_body_filter_distinguishes_missing_from_nonmatching(
 
 #[test]
 #[timeout("2m")]
+#[tracing::instrument]
 async fn transport_retry_body_drain_observes_interrupt(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    stop_open_transport_retry_body(last_unique_id, deps, http_tests, false).await
+    stop_open_transport_retry_body(last_unique_id, deps, http_tests, DrainStop::Interrupt).await
 }
 
 #[test]
 #[timeout("2m")]
+#[tracing::instrument]
 async fn transport_retry_body_drain_observes_guest_cancellation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    stop_open_transport_retry_body(last_unique_id, deps, http_tests, true).await
+    stop_open_transport_retry_body(
+        last_unique_id,
+        deps,
+        http_tests,
+        DrainStop::GuestCancellation,
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn transport_retry_body_drain_preserves_recording_failure(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stop_open_transport_retry_body(
+        last_unique_id,
+        deps,
+        http_tests,
+        DrainStop::RecordingFailure,
+    )
+    .await
+}
+
+enum DrainStop {
+    Interrupt,
+    GuestCancellation,
+    RecordingFailure,
+    StatusRecordingFailure,
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn status_retry_body_drain_preserves_recording_failure(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stop_open_transport_retry_body(
+        last_unique_id,
+        deps,
+        http_tests,
+        DrainStop::StatusRecordingFailure,
+    )
+    .await
 }
 
 async fn stop_open_transport_retry_body(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     http_tests: &PrecompiledComponent,
-    guest_cancel: bool,
+    stop: DrainStop,
 ) -> anyhow::Result<()> {
+    let guest_cancel = matches!(stop, DrainStop::GuestCancellation);
+    let status_failure = matches!(stop, DrainStop::StatusRecordingFailure);
+    let recording_failure = matches!(
+        stop,
+        DrainStop::RecordingFailure | DrainStop::StatusRecordingFailure
+    );
+    let upload = Arc::new(DrainUploadFailure::default());
+    let _release_upload = upload.release.clone().drop_guard();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -231,6 +302,9 @@ async fn stop_open_transport_retry_body(
                 anyhow::ensure!(read != 0, "upload closed before its first chunk");
                 request.extend_from_slice(&buffer[..read]);
             }
+            if status_failure {
+                stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            }
             drop(stream);
             let _ = failed.send(());
             while let Ok((stream, _)) = listener.accept().await {
@@ -239,16 +313,41 @@ async fn stop_open_transport_retry_body(
             }
             Ok::<(), anyhow::Error>(())
         }
+        .in_current_span()
     }));
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(
         deps,
         &context,
         TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                if recording_failure {
+                    config.oplog.max_payload_size = 0;
+                    config.retry.min_delay = Duration::from_secs(60);
+                    config.retry.max_delay = Duration::from_secs(60);
+                }
+            })),
+            wrap_blob_storage: if recording_failure {
+                Some(Arc::new({
+                    let upload = upload.clone();
+                    move |inner| {
+                        Arc::new(DrainFailureStorage {
+                            inner,
+                            upload: upload.clone(),
+                        })
+                    }
+                }))
+            } else {
+                None
+            },
             retry_policies: Some(vec![NamedRetryPolicy {
                 name: "open-upload".into(),
                 priority: 20,
-                predicate: Predicate::True,
+                predicate: if status_failure {
+                    Predicate::PropExists("status-code".into())
+                } else {
+                    Predicate::True
+                },
                 policy: RetryPolicy::CountBox {
                     max_retries: 1,
                     inner: Box::new(RetryPolicy::Immediate),
@@ -297,18 +396,46 @@ async fn stop_open_transport_retry_body(
             }
         });
         tokio::select! {
-            result = retry => result??,
+            result = retry => result.context("waiting for the inline retry decision")??,
             result = &mut invocation => panic!("upload drain completed before interruption: {result:?}"),
         }
-        tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&worker)).await??;
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), &mut invocation)
-                .await?
-                .is_err()
-        );
-        executor
-            .wait_for_status(&worker, AgentStatus::Interrupted, Duration::from_secs(10))
-            .await?;
+        if recording_failure {
+            tokio::time::timeout(Duration::from_secs(10), upload.entered.notified())
+                .await
+                .context("waiting for the body-frame upload")?;
+            upload.release.cancel();
+            let recovery = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if count_oplog_errors_containing(&executor, &worker, DRAIN_UPLOAD_FAILURE)
+                        .await?
+                        == 1
+                    {
+                        break Ok::<(), anyhow::Error>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            });
+            tokio::select! {
+                result = recovery => result.context("waiting for the recording recovery error")??,
+                result = &mut invocation => panic!("recording failure reached the guest as a transport result: {result:?}"),
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut invocation)
+                    .await
+                    .is_err(),
+                "recording recovery must not return a transport result to the guest"
+            );
+        } else {
+            tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&worker)).await??;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), &mut invocation)
+                    .await?
+                    .is_err()
+            );
+            executor
+                .wait_for_status(&worker, AgentStatus::Interrupted, Duration::from_secs(10))
+                .await?;
+        }
     }
     assert_eq!(
         attempts.load(Ordering::SeqCst),
@@ -330,8 +457,12 @@ async fn stop_open_transport_retry_body(
             .iter()
             .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
             .count(),
-        1
+        if recording_failure { 2 } else { 1 }
     );
+    if recording_failure {
+        assert!(entries.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Error(error) if error.kind == OplogErrorKind::Recovery)));
+    }
     assert_eq!(
         count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
         1
@@ -341,11 +472,182 @@ async fn stop_open_transport_retry_body(
         PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == send_start)),
         guest_cancel
     );
+    assert!(!entries.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::End(end) if end.start_index == send_start)));
     assert!(!entries.iter().any(|entry| matches!(
         &entry.entry,
         PublicOplogEntry::Restart(_) | PublicOplogEntry::Suspend(_)
     )));
     Ok(())
+}
+
+const DRAIN_UPLOAD_FAILURE: &str = "injected request-body recording outage";
+
+#[derive(Debug, Default)]
+struct DrainUploadFailure {
+    injected: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio_util::sync::CancellationToken,
+}
+
+#[derive(Debug)]
+struct DrainFailureStorage {
+    inner: Arc<dyn BlobStorage>,
+    upload: Arc<DrainUploadFailure>,
+}
+
+#[async_trait::async_trait]
+impl BlobStorageBackend for DrainFailureStorage {
+    async fn get_raw_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        self.inner.get_raw(target, op, ns, path).await
+    }
+
+    async fn get_range_stream_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        offset: u64,
+        length: u64,
+    ) -> anyhow::Result<Option<BlobRangeStream>> {
+        self.inner
+            .get_range_stream(target, op, ns, path, offset, length)
+            .await
+    }
+
+    async fn get_metadata_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Option<BlobMetadata>> {
+        self.inner.get_metadata(target, op, ns, path).await
+    }
+
+    async fn put_raw_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        if matches!(&ns, BlobStorageNamespace::OplogPayload { .. })
+            && matches!(
+                deserialize::<HostRequest>(data),
+                Ok(HostRequest::P3HttpClientRequestBodyFrame(HostRequestP3HttpClientRequestBodyFrame {
+                    frame: SerializableP3HttpRequestBodyFrame::Data { bytes, .. }
+                })) if bytes == b"hello"
+            )
+            && !self.upload.injected.swap(true, Ordering::SeqCst)
+        {
+            self.upload.entered.notify_one();
+            self.upload.release.cancelled().await;
+            anyhow::bail!(DRAIN_UPLOAD_FAILURE);
+        }
+        self.inner.put_raw(target, op, ns, path, data).await
+    }
+
+    async fn put_raw_if_absent_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        data: &[u8],
+    ) -> anyhow::Result<PutIfAbsent> {
+        self.inner
+            .put_raw_if_absent(target, op, ns, path, data)
+            .await
+    }
+
+    async fn delete_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<()> {
+        self.inner.delete(target, op, ns, path).await
+    }
+
+    async fn create_dir_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<()> {
+        self.inner.create_dir(target, op, ns, path).await
+    }
+
+    async fn list_dir_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        self.inner.list_dir(target, op, ns, path).await
+    }
+
+    async fn list_blobs_below_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Box<[ListedBlob]>> {
+        self.inner.list_blobs_below(target, op, ns, path).await
+    }
+
+    async fn delete_dir_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<Option<u64>> {
+        self.inner.delete_dir(target, op, ns, path).await
+    }
+
+    async fn exists_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        ns: BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<ExistsResult> {
+        self.inner.exists(target, op, ns, path).await
+    }
+
+    async fn copy_between_at(
+        &self,
+        target: &'static str,
+        op: &'static str,
+        from_ns: BlobStorageNamespace,
+        from: &NormalizedBlobPath<'_>,
+        to_ns: BlobStorageNamespace,
+        to: &NormalizedBlobPath<'_>,
+    ) -> anyhow::Result<bool> {
+        match self
+            .inner
+            .copy_between(target, op, from_ns, from, to_ns, to)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(error) if error.is::<BlobMissingError>() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 async fn check_transport_retry_policy(
