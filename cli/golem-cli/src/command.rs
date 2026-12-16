@@ -2083,7 +2083,8 @@ pub mod worker {
         /// function, request and result are the same; their indexes, timestamps and IDs do not
         /// count. A page reads one oplog page of each agent, and, aligned by call, at most one
         /// more to find the end of an open call, and up to 32 single entries again for the
-        /// request body of an open HTTP `send`, so a page with a cursor can have no pairs while
+        /// request body of an open HTTP `send`, each after one more read by its index when the
+        /// page has no cursor there, so a page with a cursor can have no pairs while
         /// the common part goes on or a call stays open. The first page also reads the `Create`
         /// entry of each agent. A page reads the start of an item by its index when it has no
         /// cursor there, and the server scans the oplog for its component revision within one
@@ -2985,7 +2986,8 @@ pub mod invocation {
         /// each oplog entry is an item. Two items are the same when their kind, host function,
         /// request and result are the same. A page reads one oplog page of each invocation's
         /// agent, and, aligned by call, at most one more to find the end of an open call, and up
-        /// to 32 single entries again for the request body of an open HTTP `send`, so a page
+        /// to 32 single entries again for the request body of an open HTTP `send`, each after one
+        /// more read by its index when the page has no cursor there, so a page
         /// with a cursor can have no pairs while the common part goes on or a call stays open.
         /// Until it finds the first entry of an invocation, a page also searches the oplog of its
         /// agent for the invocation ID: at most twice on the first page, and once on a later page.

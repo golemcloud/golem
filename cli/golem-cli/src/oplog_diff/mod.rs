@@ -67,14 +67,20 @@
 //! so each page reads a bounded number of oplog pages of each operand. It also reads again, one
 //! entry each, the data frames of the request body of an open send that wait for the bytes
 //! before them, at most 16, and the data frames that hold its bytes after the last full block of
-//! SHA-256, at most 16, for each operand. Until the diff finds the
+//! SHA-256, at most 16, for each operand. Before it reads again a frame that it has no cursor
+//! for, it reads the frame once by its index, so that the scan for its component revision gives
+//! a cursor. Until the diff finds the
 //! first entry of an invocation, a page also searches the oplog of its agent for the invocation
 //! ID: at most twice on the first page, and once on a later page. The diff of an invocation also
 //! reads, one by one, the owners of a call that are not on its oplog page, up the chain to the
 //! start of the invocation, as the timeline does. These reads are not bounded by the page size:
-//! they grow with the depth of the chain. The cursor holds where the next item of each
-//! operand starts, as an oplog cursor with the component revision there, so that the size of the
-//! next page does not matter and the worker does not scan the oplog before the item again, and
+//! they grow with the depth of the chain. A page reads the start of an item by its index too,
+//! when it has no cursor there. The worker scans the oplog for the component revision of each
+//! entry that a page reads by its index, within one scan budget for each operand on each page;
+//! when the budget ends, the page stops, and the cursor keeps where the scan goes on and what the
+//! page found about the owners of the items that the next page reads again. The cursor holds
+//! where the next item of each operand starts, as an oplog cursor with the component revision
+//! there when the page found it, so that the size of the next page does not matter, and
 //! the alignment, so that a cursor goes on only with the alignment that made it. It holds the
 //! fingerprint of the agent of each operand, from the `Create` entry that the first page reads,
 //! and every read of a page expects that incarnation, so a cursor fails as not found after an
@@ -85,7 +91,7 @@
 //! trailers and the terminal frame, and where the data frames lie that hold the bytes after the
 //! last full block and that wait for the bytes before them. It holds no byte of the body. The
 //! next page reads the `Start` of the call and those frames again, one entry each, and no entry
-//! between them. Each page reads both operands, so a page needs
+//! between them, apart from the reads by index that find the component revisions of the frames. Each page reads both operands, so a page needs
 //! `oplog : read` on both.
 
 use crate::timeline::{
@@ -1801,7 +1807,8 @@ async fn resolve_start(
 /// page of at most `count` entries of each operand, with at most one more oplog page of each to
 /// read the ends of their calls, at most 32 single entries of each to read again the frames of a
 /// request body that hold its bytes after the last full block of SHA-256 or that wait for the
-/// bytes before them, and the searches of [`seek`] until it finds
+/// bytes before them, each after one more read by its index when the page has no cursor there,
+/// the reads by index of the owners and of an item start, and the searches of [`seek`] until it finds
 /// the first entry of an invocation. It reads both operands on every page. The first page also
 /// reads the `Create` entry of each agent, whose fingerprint every later read expects.
 pub async fn read_diff_page(
