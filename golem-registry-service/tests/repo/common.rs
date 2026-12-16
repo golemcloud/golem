@@ -18965,17 +18965,10 @@ fn sha256_of(value: &str) -> [u8; 32] {
     Sha256::digest(value.as_bytes()).into()
 }
 
-type CardTokenRow = (
-    Vec<u8>,
-    Vec<u8>,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+type CardTokenRow = (Vec<u8>, Vec<u8>, String, Option<String>, Option<Vec<u8>>);
 
 async fn card_token_row(deps: &Deps, id: CardTokenId) -> CardTokenRow {
-    let query = "SELECT value_hash, source_networks, card_id, maker_issuer, maker_subject, session FROM card_tokens WHERE token_id = $1";
+    let query = "SELECT value_hash, source_networks, card_id, maker, session FROM card_tokens WHERE token_id = $1";
     match &deps.test_db {
         TestDb::Postgres(pool) => pool
             .with_ro("test", "card_token_row")
@@ -19171,13 +19164,13 @@ pub async fn test_card_token_hash_only_and_metadata_listing(deps: &Deps) {
     let first = service
         .create(
             &card,
-            Some(person_pair()),
+            Some(Pair::new("https://login.acme.example", "a\0b")),
             CardTokenOptions {
                 expires_at: Some(
                     GolemTimestamp::from_str("2999-01-01T00:00:00.123456789Z").unwrap(),
                 ),
                 source_networks: vec!["10.0.0.0/8".parse().unwrap()],
-                session: Some(SessionRef("session-1".to_string())),
+                session: Some(SessionRef("s\0t".to_string())),
             },
         )
         .await
@@ -19195,15 +19188,14 @@ pub async fn test_card_token_hash_only_and_metadata_listing(deps: &Deps) {
     for created in [&first, &second, &other] {
         let value = created.value.value();
         let random_part = &value.as_bytes()["golem_ct_".len()..][..43];
-        let (hash, networks, card_id, issuer, subject, session) =
+        let (hash, networks, card_id, maker, session) =
             card_token_row(deps, created.metadata.id).await;
         assert_eq!(hash, sha256_of(value).to_vec());
         for column in [
             networks,
             card_id.into_bytes(),
-            issuer.unwrap_or_default().into_bytes(),
-            subject.unwrap_or_default().into_bytes(),
-            session.unwrap_or_default().into_bytes(),
+            maker.unwrap_or_default().into_bytes(),
+            session.unwrap_or_default(),
         ] {
             assert!(
                 !column.windows(random_part.len()).any(|w| w == random_part),

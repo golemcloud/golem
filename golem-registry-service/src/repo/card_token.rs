@@ -108,11 +108,10 @@ pub struct CardTokenMetadata {
 struct MetadataRow {
     token_id: Uuid,
     card_id: String,
-    maker_issuer: Option<String>,
-    maker_subject: Option<String>,
+    maker: Option<String>,
     expires_at: Option<SqlDateTime>,
     source_networks: Blob<Vec<SourceNetwork>>,
-    session: Option<String>,
+    session: Option<Blob<SessionRef>>,
     revoked_at: Option<SqlDateTime>,
 }
 
@@ -135,23 +134,24 @@ impl TryFrom<MetadataRow> for CardTokenMetadata {
                 row.token_id
             ))
         })?;
-        let maker = match (row.maker_issuer, row.maker_subject) {
-            (Some(issuer), Some(subject)) => Some(Pair::new(issuer, subject)),
-            (None, None) => None,
-            _ => {
-                return Err(RepoError::InternalError(anyhow::anyhow!(
-                    "card token {} has half a maker",
-                    row.token_id
-                )));
-            }
-        };
+        let maker = row
+            .maker
+            .map(|maker| {
+                maker.parse::<Pair>().map_err(|error| {
+                    RepoError::InternalError(anyhow::anyhow!(
+                        "card token {} has an invalid maker: {error}",
+                        row.token_id
+                    ))
+                })
+            })
+            .transpose()?;
         Ok(Self {
             id: CardTokenId(row.token_id),
             card,
             maker,
             expires_at: row.expires_at.map(timestamp),
             source_networks: row.source_networks.into_value(),
-            session: row.session.map(SessionRef),
+            session: row.session.map(Blob::into_value),
             revoked_at: row.revoked_at.map(timestamp),
         })
     }
@@ -311,20 +311,19 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
             .execute(
                 sqlx::query(indoc! { r#"
                     INSERT INTO card_tokens (
-                        token_id, value_hash, card_key, card_id, maker_issuer, maker_subject,
-                        expires_at, source_networks, session, revoked_at, lent_child
+                        token_id, value_hash, card_key, card_id, maker, expires_at,
+                        source_networks, session, revoked_at, lent_child
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 "#})
                 .bind(token.id.0)
                 .bind(token.value_hash.as_slice())
                 .bind(card_key)
                 .bind(card_id)
-                .bind(token.maker.as_ref().map(|maker| maker.issuer.as_str()))
-                .bind(token.maker.as_ref().map(|maker| maker.subject.as_str()))
+                .bind(token.maker.as_ref().map(Pair::to_string))
                 .bind(expires_at)
                 .bind(Blob::new(token.source_networks.clone()))
-                .bind(token.session.as_ref().map(|session| session.0.as_str()))
+                .bind(token.session.clone().map(Blob::new))
                 .bind(revoked_at)
                 .bind(record.lent_child.clone().map(Blob::new)),
             )
@@ -338,8 +337,8 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
             .with_ro("get")
             .fetch_optional_as(
                 sqlx::query_as(indoc! { r#"
-                    SELECT token_id, value_hash, card_id, maker_issuer, maker_subject, expires_at,
-                           source_networks, session, revoked_at, lent_child
+                    SELECT token_id, value_hash, card_id, maker, expires_at, source_networks,
+                           session, revoked_at, lent_child
                     FROM card_tokens
                     WHERE token_id = $1
                 "#})
@@ -357,8 +356,8 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
             .with_ro("get_by_value_hash")
             .fetch_optional_as(
                 sqlx::query_as(indoc! { r#"
-                    SELECT token_id, value_hash, card_id, maker_issuer, maker_subject, expires_at,
-                           source_networks, session, revoked_at, lent_child
+                    SELECT token_id, value_hash, card_id, maker, expires_at, source_networks,
+                           session, revoked_at, lent_child
                     FROM card_tokens
                     WHERE value_hash = $1
                 "#})
@@ -374,8 +373,8 @@ impl CardTokenRepo for DbCardTokenRepo<PostgresPool> {
             .with_ro("list_by_card")
             .fetch_all_as(
                 sqlx::query_as(indoc! { r#"
-                    SELECT token_id, card_id, maker_issuer, maker_subject, expires_at,
-                           source_networks, session, revoked_at
+                    SELECT token_id, card_id, maker, expires_at, source_networks, session,
+                           revoked_at
                     FROM card_tokens
                     WHERE card_key = $1 AND card_id = $2
                     ORDER BY token_id

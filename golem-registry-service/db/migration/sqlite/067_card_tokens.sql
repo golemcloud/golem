@@ -3,25 +3,23 @@
 -- stored record. A card ID has no size limit, so the index holds card_key, the SHA-256 of the card
 -- ID text, and every read also compares card_id. A revocation sets revoked_at and deletes nothing.
 -- The registry holds no record of a lent child, so its token keeps the complete child card in
--- lent_child. No other token has a copy.
+-- lent_child. No other token has a copy. The maker is the canonical text of its pair, and the
+-- session is encoded, so both keep every character, U+0000 included.
 CREATE TABLE card_tokens
 (
     token_id        UUID      NOT NULL,
     value_hash      BYTEA     NOT NULL,
     card_key        BYTEA     NOT NULL,
     card_id         TEXT      NOT NULL,
-    maker_issuer    TEXT,
-    maker_subject   TEXT,
+    maker           TEXT,
     expires_at      TIMESTAMP,
     source_networks BYTEA     NOT NULL,
-    session         TEXT,
+    session         BYTEA,
     revoked_at      TIMESTAMP,
     lent_child      BYTEA,
 
     CONSTRAINT card_tokens_pk
-        PRIMARY KEY (token_id),
-    CONSTRAINT card_tokens_maker_ck
-        CHECK ((maker_issuer IS NULL) = (maker_subject IS NULL))
+        PRIMARY KEY (token_id)
 );
 
 CREATE UNIQUE INDEX card_tokens_value_hash_uk ON card_tokens (value_hash);
