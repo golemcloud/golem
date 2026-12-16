@@ -266,6 +266,15 @@ const SERVER_STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SERVER_STARTUP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SERVER_STARTUP_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
+fn unauthenticated_server_url(base_url: &Url) -> anyhow::Result<Url> {
+    // Reqwest turns URL user info into Basic auth, even with Security::Empty.
+    let mut url = base_url.clone();
+    url.set_username("")
+        .and_then(|()| url.set_password(None))
+        .map_err(|()| anyhow::anyhow!("Invalid server URL"))?;
+    Ok(url)
+}
+
 /// Waits while the server at `base_url` reports that it is still starting.
 ///
 /// Returns as soon as the server answers in any other way, including when it cannot be reached;
@@ -289,10 +298,10 @@ async fn wait_for_server_startup_with(
     timeout: Duration,
     poll_interval: Duration,
 ) -> anyhow::Result<()> {
-    let mut healthcheck_url = base_url.clone();
+    let mut healthcheck_url = unauthenticated_server_url(base_url)?;
     healthcheck_url
         .path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("Invalid server URL: {base_url}"))?
+        .map_err(|_| anyhow::anyhow!("Invalid server URL"))?
         .pop_if_empty()
         .push("healthcheck");
 
@@ -455,16 +464,10 @@ impl GolemClients {
             &MiddlewareConfig::without_retry(),
         )?;
 
-        // Reqwest turns URL user info into Basic auth, even with Security::Empty.
-        let mut unauthenticated_url = config.registry_url.clone();
-        unauthenticated_url
-            .set_username("")
-            .and_then(|()| unauthenticated_url.set_password(None))
-            .map_err(|()| anyhow::anyhow!("Invalid registry URL"))?;
         let server_id = HealthCheckClientLive {
             context: ClientContext {
                 client: service_http_client.clone(),
-                base_url: unauthenticated_url,
+                base_url: unauthenticated_server_url(&config.registry_url)?,
                 security_token: Security::Empty,
             },
         }
