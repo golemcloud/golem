@@ -12,7 +12,7 @@ export const meta = {
 export const hero = {
   eyebrow: "Careers",
   title: "Building Golem in the open.",
-  lead: "We're a small, globally distributed team building the durable agent runtime. We're not hiring right now — here's how we work, and the honest best path onto our radar when we are.",
+  lead: "We're a small, globally distributed team building a cloud for apps written by people and AI. We're not hiring right now — here's how we work, and the honest best path onto our radar when we are.",
 };
 
 export interface CareersSection {

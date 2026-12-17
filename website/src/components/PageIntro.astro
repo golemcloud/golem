@@ -18,25 +18,8 @@ const { eyebrow, heading, lead, headingId } = Astro.props;
 <style>
   .page-intro {
     max-width: 760px;
-    padding-top: 3.5rem;
-    margin-bottom: 2rem;
-  }
-  .eyebrow {
-    display: block;
-    color: var(--accent);
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    margin-bottom: 0.8rem;
-  }
-  h1 {
-    font-size: clamp(2.25rem, 5vw, 3.5rem);
-    font-weight: 600;
-    letter-spacing: -0.035em;
-    line-height: 1.1;
-    margin-bottom: 1rem;
-    text-wrap: balance;
+    padding-top: clamp(3rem, 6vw, 5rem);
+    margin-bottom: 3rem;
   }
   .lede {
     max-width: 620px;

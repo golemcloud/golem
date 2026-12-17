@@ -1,7 +1,5 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
-import Nav from "../components/Nav.astro";
-import Footer from "../components/Footer.astro";
 import PageIntro from "../components/PageIntro.astro";
 import {
   meta,
@@ -17,8 +15,7 @@ import {
 ---
 
 <BaseLayout title={meta.title} description={meta.description}>
-  <Nav />
-  <main>
+  <main id="main" class="frame interior">
     <section class="pricing-intro" aria-labelledby="pricing-title">
       <div class="container">
         <PageIntro {...hero} headingId="pricing-title" />
@@ -201,21 +198,11 @@ import {
       </div>
     </section>
   </main>
-  <Footer />
 </BaseLayout>
 
 <style>
   .pricing-intro {
     padding: 0 0 3.5rem;
-  }
-  .eyebrow {
-    display: block;
-    color: var(--accent);
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    margin-bottom: 0.8rem;
   }
   .offer-grid {
     display: grid;
@@ -227,14 +214,12 @@ import {
     flex-direction: column;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: 7px;
     padding: 1.75rem;
     min-width: 0;
   }
   .offer-card-featured {
-    border-color: var(--accent-border);
-    background:
-      linear-gradient(140deg, rgba(245, 176, 62, 0.045), transparent 60%), var(--bg-elevated);
+    border-top: 3px solid var(--orange);
   }
   .offer-topline {
     display: flex;
@@ -251,7 +236,7 @@ import {
   }
   .status {
     border: 1px solid var(--border-strong);
-    border-radius: 999px;
+    border-radius: 4px;
     color: var(--text-secondary);
     padding: 0.2rem 0.6rem;
     font-size: 0.7rem;
@@ -264,8 +249,9 @@ import {
     background: var(--accent-dim);
   }
   .offer-price {
-    font-size: clamp(2rem, 3.5vw, 2.8rem);
-    font-weight: 600;
+    font:
+      italic clamp(2.4rem, 4vw, 3.5rem) Georgia,
+      serif;
     letter-spacing: -0.035em;
     line-height: 1.15;
   }
@@ -296,8 +282,7 @@ import {
     left: 0;
     width: 5px;
     height: 5px;
-    background: var(--accent);
-    border-radius: 50%;
+    background: var(--orange);
   }
   .offer-note {
     color: var(--text-secondary);
@@ -524,7 +509,7 @@ import {
     border-radius: 3px;
   }
   .closing {
-    background: radial-gradient(ellipse at 25% 100%, var(--accent-dim), transparent 60%);
+    background: var(--bg-card);
     padding-bottom: 4.5rem;
   }
   .closing p {

@@ -10,13 +10,13 @@
   flex: 1;
   position: relative;
   padding: 1rem;
-  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
-  border-radius: 0.65rem;
-  background: color-mix(in srgb, currentColor 3%, transparent);
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  background: var(--surface);
 }
 .path li:last-child {
-  background: rgb(255 112 42 / 9%);
-  border-color: #ef7435;
+  background: var(--tint);
+  border-color: var(--orange);
 }
 .path span {
   display: block;

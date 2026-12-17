@@ -1,8 +1,8 @@
 ---
 import { Image } from "astro:assets";
-import { footerSections, footerTagline, footerCopyright, footerSocials } from "../data/footer";
-import { site } from "../data/site";
-import brandLogo from "../assets/logo/golem-horizontal-white.png";
+import { footerSections, footerCopyright, footerSocials } from "../data/footer";
+import { start } from "../data/next";
+import brandLogo from "../assets/logo/golem-horizontal-black.svg";
 
 const socialIcons: Record<string, string> = {
   github: `<path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.55 0-.27-.01-.99-.02-1.95-3.2.69-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.67 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.18 1.17a11.05 11.05 0 0 1 5.78 0c2.2-1.48 3.17-1.17 3.17-1.17.63 1.58.23 2.75.11 3.04.74.8 1.18 1.82 1.18 3.07 0 4.4-2.69 5.38-5.25 5.66.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.67.8.55A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />`,
@@ -12,131 +12,88 @@ const socialIcons: Record<string, string> = {
 };
 ---
 
-<footer class="site-footer">
-  <div class="container">
-    <div class="footer-grid">
-      <div class="footer-brand">
-        <a href="/" class="brand" aria-label={`${site.brand.name} home`}>
-          <Image src={brandLogo} alt={site.brand.name} class="brand-logo" widths={[120, 240]} sizes="120px" />
-        </a>
-        <p class="footer-tagline muted">{footerTagline}</p>
-        <p class="footer-copyright faint">{footerCopyright}</p>
-      </div>
-      {
-        footerSections.map((s) => (
-          <div class="footer-col">
-            <div class="footer-col-title muted">{s.title}</div>
-            <ul>
-              {s.links.map((l) => (
-                <li>
-                  <a href={l.href}>{l.label}</a>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))
-      }
-    </div>
-    <div class="footer-social">
-      {
-        footerSocials.map((s) => (
-          <a href={s.href} class="social-icon" aria-label={s.label} target="_blank" rel="noopener">
-            <svg
-              viewBox="0 0 24 24"
-              fill="currentColor"
-              aria-hidden="true"
-              set:html={socialIcons[s.icon]}
-            />
-          </a>
-        ))
-      }
-    </div>
+<footer class="frame site-footer">
+  <div class="bar">
+    <a class="brand" href="/"><Image src={brandLogo} width={104} alt="Golem" /></a>
+    {start.paths.map(([name, url]) => <a href={url}>{name} ↗</a>)}
   </div>
+  {
+    Astro.url.pathname !== "/" && (
+      <div class="directory">
+        <div class="footer-grid">
+          {footerSections.map((section) => (
+            <div>
+              <div class="mono">{section.title}</div>
+              {section.links.map((link) => (
+                <a href={link.href}>{link.label}</a>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div class="socials">
+          <span>{footerCopyright}</span>
+          {footerSocials.map((item) => (
+            <a href={item.href} aria-label={item.label}>
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                aria-hidden="true"
+                set:html={socialIcons[item.icon]}
+              />
+            </a>
+          ))}
+        </div>
+      </div>
+    )
+  }
 </footer>
 
 <style>
-  .site-footer {
-    border-top: 1px solid var(--border);
-    padding: 3.5rem 0 3rem;
-    background: rgba(0, 0, 0, 0.2);
+  .directory {
+    padding: 0 calc(var(--edge) * 0.7);
+    color: var(--muted);
+    font-size: 14px;
   }
-  .footer-grid {
+  .footer-grid,
+  .socials {
     display: grid;
-    grid-template-columns: 1fr;
-    gap: 2rem;
+    grid-template-columns: repeat(4, 1fr);
+    padding-block: 2rem;
+    gap: 1.5rem;
+    border-top: 1px solid var(--rule);
   }
-  @media (min-width: 720px) {
-    .footer-grid {
-      grid-template-columns: 1.4fr repeat(4, 1fr);
-      gap: 3rem;
-    }
-  }
-  .footer-brand {
-    display: flex;
-    flex-direction: column;
-  }
-  .footer-brand .brand {
-    display: inline-flex;
-    align-items: center;
-    margin-bottom: 1rem;
-  }
-  .footer-copyright {
-    font-size: 0.85rem;
-    line-height: 1.55;
-    margin-top: auto;
-    padding-top: 0.5rem;
-    max-width: 280px;
-  }
-  .brand-logo {
-    height: 28px;
-    width: auto;
-    display: block;
-  }
-  .footer-tagline {
-    font-size: 0.85rem;
-    line-height: 1.55;
-    margin-bottom: 0.5rem;
-    max-width: 280px;
-  }
-  .footer-col-title {
-    font-size: 0.78rem;
-    letter-spacing: 0.1em;
+  .mono {
+    color: var(--ink);
+    font-size: 12px;
+    letter-spacing: 0.07em;
     text-transform: uppercase;
-    margin-bottom: 0.85rem;
+    margin-bottom: 12px;
   }
-  .footer-col ul {
-    list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-  }
-  .footer-col a {
-    color: var(--text-secondary);
-    font-size: 0.88rem;
-  }
-  .footer-col a:hover {
-    color: var(--text);
-  }
-  .footer-social {
-    display: flex;
-    gap: 0.85rem;
-    margin-top: 2.5rem;
-    padding-top: 1.5rem;
-    border-top: 1px solid var(--border);
-    justify-content: flex-end;
-  }
-  .social-icon {
-    color: var(--text-muted);
-    transition: color 150ms;
-    display: inline-flex;
-    align-items: center;
-  }
-  .social-icon:hover {
-    color: var(--text);
-  }
-  .social-icon svg {
-    width: 18px;
-    height: 18px;
+  .directory a {
     display: block;
+    color: inherit;
+    padding-block: 4px;
+  }
+  .directory a:hover {
+    color: var(--ember);
+  }
+  .socials {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
+  }
+  .socials span {
+    margin-right: auto;
+  }
+  @media (max-width: 640px) {
+    .footer-grid {
+      grid-template-columns: repeat(2, 1fr);
+    }
+    .socials span {
+      width: 100%;
+    }
   }
 </style>

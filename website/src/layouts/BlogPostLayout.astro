@@ -1,7 +1,5 @@
 ---
 import BaseLayout from "./BaseLayout.astro";
-import Nav from "../components/Nav.astro";
-import Footer from "../components/Footer.astro";
 
 interface Props {
   title: string;
@@ -24,24 +22,15 @@ const formattedDate = date
 ---
 
 <BaseLayout title={`${title} — Golem`} description={description ?? title} {image}>
-  <Nav />
-  <main class="post-main">
-    <div class="container post-container">
+  <main id="main" class="frame interior editorial">
+    <div class="container reading">
       <header class="post-header">
         <p class="post-meta mono">
           {formattedDate && <span>{formattedDate}</span>}
-          {
-            author && (
-              <>
-                <>
-                  <span class="dot">·</span>
-                  <span>{author}</span>
-                </>
-              </>
-            )
-          }
+          {formattedDate && author && <span class="dot">·</span>}
+          {author && <span>{author}</span>}
         </p>
-        <h1 class="post-title">{title}</h1>
+        <h1>{title}</h1>
         {
           tags.length > 0 && (
             <div class="post-tags">
@@ -65,40 +54,19 @@ const formattedDate = date
       </footer>
     </div>
   </main>
-  <Footer />
 </BaseLayout>
 
 <style>
-  .post-main {
-    padding: clamp(3rem, 6vw, 5rem) 0 clamp(4rem, 7vw, 6rem);
-  }
-  .post-container {
-    max-width: 760px;
-  }
   .post-header {
     margin-bottom: 2.5rem;
     border-bottom: 1px solid var(--border);
     padding-bottom: 1.5rem;
   }
   .post-meta {
-    font-size: 0.78rem;
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    display: flex;
-    gap: 0.5rem;
-    margin: 0 0 0.85rem;
+    flex-wrap: wrap;
   }
   .dot {
     opacity: 0.6;
-  }
-  .post-title {
-    font-size: clamp(1.85rem, 3.5vw, 2.5rem);
-    font-weight: 600;
-    letter-spacing: -0.022em;
-    line-height: 1.18;
-    color: var(--text);
-    margin: 0 0 1.1rem;
   }
   .post-tags {
     display: flex;
@@ -146,7 +114,8 @@ const formattedDate = date
   }
   .post-body :global(a) {
     color: var(--accent);
-    text-decoration: none;
+    text-underline-offset: 0.17em;
+    text-decoration: underline;
   }
   .post-body :global(a:hover) {
     color: var(--accent-hover);
@@ -191,6 +160,11 @@ const formattedDate = date
     padding: 0;
     border-radius: 0;
     font-size: inherit;
+    color: #faf9f3;
+  }
+  .post-body :global(iframe),
+  .post-body :global(video) {
+    max-width: 100%;
   }
   .post-body :global(img) {
     max-width: 100%;

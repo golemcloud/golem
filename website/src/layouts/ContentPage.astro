@@ -1,7 +1,5 @@
 ---
 import BaseLayout from "./BaseLayout.astro";
-import Nav from "../components/Nav.astro";
-import Footer from "../components/Footer.astro";
 
 interface Props {
   title: string;
@@ -14,12 +12,11 @@ const { title, description, eyebrow, lead } = Astro.props;
 ---
 
 <BaseLayout title={`${title} — Golem`} description={description}>
-  <Nav />
-  <main class="content-main">
-    <div class="container content-container">
+  <main id="main" class="frame interior editorial">
+    <div class="container reading">
       <header class="content-header">
         {eyebrow && <span class="eyebrow">{eyebrow}</span>}
-        <h1 class="content-title">{title}</h1>
+        <h1>{title}</h1>
         {lead && <p class="content-lead">{lead}</p>}
       </header>
       <article class="content-body">
@@ -27,30 +24,17 @@ const { title, description, eyebrow, lead } = Astro.props;
       </article>
     </div>
   </main>
-  <Footer />
 </BaseLayout>
 
 <style>
-  .content-main {
-    padding: clamp(3rem, 6vw, 5rem) 0 clamp(4rem, 7vw, 6rem);
-  }
-  .content-container {
-    max-width: 760px;
-  }
   .content-header {
+    border-bottom: 1px solid var(--rule);
+    padding-bottom: 2rem;
     margin-bottom: 2.5rem;
   }
-  .content-title {
-    font-size: clamp(2rem, 4vw, 2.8rem);
-    font-weight: 600;
-    letter-spacing: -0.025em;
-    line-height: 1.15;
-    color: var(--text);
-    margin: 0.5rem 0 1rem;
-  }
   .content-lead {
-    font-size: 1.1rem;
-    line-height: 1.6;
+    font-size: clamp(18px, 1.47vw, 21px);
+    line-height: 1.5;
     color: var(--text-secondary);
     margin: 0;
     max-width: 640px;

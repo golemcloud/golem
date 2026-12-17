@@ -69,3 +69,297 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+/* Same palette as the application homepage. Nextra sets the canvas in Head. */
+:root {
+  --font-sans: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --ink: #211f19;
+  --muted: #595851;
+  --rule: #dcdad1;
+  --orange: #ff6428;
+  --ember: #ba3e0d;
+  --surface: #fffefa;
+  --focus: #247ab0;
+  --nextra-navbar-height: 72px;
+}
+:root.dark {
+  --ink: #faf9f3;
+  --muted: #c2c1b9;
+  --rule: #46443f;
+  --ember: #fcaf81;
+  --surface: #2c2b27;
+  --focus: #80caff;
+}
+body {
+  --paper: rgb(var(--nextra-bg));
+  --tint: color-mix(in srgb, var(--orange) 10%, var(--paper));
+  color: var(--ink);
+  background: var(--paper);
+  letter-spacing: -0.012em;
+}
+body :focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+body .nextra-border,
+.nextra-navbar-blur {
+  border-color: var(--rule);
+}
+.nextra-navbar .nextra-navbar-blur,
+.nextra-mobile-nav,
+.nextra-sidebar-footer {
+  background: var(--paper);
+}
+.golem-logo {
+  display: block;
+  width: 124px;
+  height: auto;
+}
+.golem-icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  object-fit: cover;
+  object-position: left;
+}
+.dark .golem-logo {
+  filter: invert(1);
+}
+.nextra-search input,
+.version-selector > button,
+.version-selector ul {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+}
+.version-selector > button {
+  min-height: 36px;
+  white-space: nowrap;
+}
+.version-status {
+  background: var(--tint);
+  color: var(--ember);
+  padding: 3px 5px;
+  font:
+    10px/1.3 ui-monospace,
+    monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.version-banner {
+  color: var(--ink);
+  background: var(--tint);
+  border-color: var(--rule);
+  border-left: 3px solid var(--orange);
+}
+.version-banner a {
+  flex-shrink: 0;
+}
+.version-selector button:hover,
+.version-selector [aria-selected="true"],
+:is(.nextra-sidebar, .nextra-mobile-nav) li.active > a {
+  color: var(--ember);
+  background: var(--tint);
+}
+:is(.nextra-sidebar, .nextra-mobile-nav) li.active > a {
+  box-shadow: inset 3px 0 var(--orange);
+}
+.nextra-sidebar {
+  border-inline-end: 1px solid var(--rule);
+}
+.nextra-toc {
+  border-inline-start: 1px solid var(--rule);
+}
+:is(.nextra-sidebar, .nextra-mobile-nav) li > :is(a, button),
+.nextra-toc a:not(:hover),
+.learn-footer {
+  color: var(--muted);
+}
+:is(.nextra-sidebar, .nextra-mobile-nav) li > :is(a, button):hover,
+.nextra-toc a:hover,
+.learn-footer a:hover {
+  color: var(--ember);
+}
+
+article {
+  color: var(--ink);
+  line-height: 1.65;
+}
+.nextra-breadcrumb,
+.learn-label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font:
+    500 11px/1.55 ui-monospace,
+    monospace;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-block: 1.6rem 1rem;
+}
+.nextra-breadcrumb::before,
+.learn-label::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  flex: none;
+  background: var(--orange);
+}
+/* Leave room between the title and Nextra's floating copy controls. */
+.nextra-breadcrumb + .nextra-border {
+  margin-inline-start: 1rem;
+}
+.nextra-breadcrumb span {
+  color: var(--ink);
+}
+main :is(h1, h2, h3, h4) {
+  color: var(--ink);
+  font-weight: 500;
+  line-height: 1.13;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+main h1 {
+  font-size: clamp(2.15rem, 3.5vw, 3.25rem);
+  letter-spacing: -0.055em;
+}
+main h2 {
+  letter-spacing: -0.045em;
+  border-color: var(--rule);
+  padding-bottom: 0.45rem;
+}
+main h3 {
+  letter-spacing: -0.03em;
+}
+main h1 + p {
+  font-size: 1.09rem;
+  color: var(--muted);
+}
+main a:not(.nextra-card, .subheading-anchor),
+main [role="tab"][aria-selected="true"] {
+  color: var(--ember);
+  text-underline-offset: 0.17em;
+}
+main .nextra-card {
+  background: var(--surface);
+  border-color: var(--rule);
+  border-radius: 7px;
+  box-shadow: none;
+}
+main .nextra-card > span {
+  color: var(--ink);
+  font-weight: 500;
+}
+main .nextra-card svg {
+  color: var(--ember);
+}
+main .nextra-card:hover {
+  border-color: var(--orange);
+  background: var(--tint);
+}
+main :is(code, pre, kbd) {
+  letter-spacing: normal;
+}
+main pre {
+  overflow-x: auto;
+  background: var(--surface);
+  --tw-ring-color: var(--rule);
+}
+main pre[data-theme="default"] {
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  padding: 1rem;
+}
+main .nextra-callout {
+  background: var(--surface);
+  border-color: var(--rule);
+  border-inline-start: 3px solid currentColor;
+}
+main .nextra-callout > :last-child {
+  color: var(--ink);
+}
+main :is(th, td),
+main [role="tablist"] {
+  border-color: var(--rule);
+}
+main table tr:nth-child(even),
+main th {
+  background: var(--surface);
+}
+main :not(pre) > code.nextra-code {
+  overflow-wrap: anywhere;
+}
+
+.learn-footer,
+.learn-footer nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1.25rem;
+}
+.learn-footer {
+  border-top: 1px solid var(--rule);
+  width: min(100%, var(--nextra-content-width));
+  margin-inline: auto;
+  padding: 1.75rem 1.5rem;
+  font-size: 14px;
+}
+.learn-footer .golem-logo {
+  width: 104px;
+}
+.learn-footer span {
+  margin-right: auto;
+}
+.learn-missing {
+  width: min(95%, 820px);
+  margin: auto;
+  border-inline: 1px solid var(--rule);
+  padding: 6vw;
+  min-height: 100vh;
+}
+.learn-missing p {
+  margin-block: 1.5rem;
+}
+@media (max-width: 767px) {
+  :root {
+    --nextra-navbar-height: 66px;
+  }
+  .nextra-navbar nav {
+    gap: 12px;
+    padding-inline: 16px;
+  }
+  .nextra-navbar .golem-logo {
+    width: 108px;
+  }
+  .nextra-navbar nav > a {
+    display: none;
+  }
+  .learn-footer {
+    gap: 1rem;
+  }
+  .learn-footer nav {
+    width: 100%;
+  }
+  main h1 {
+    clear: both;
+    padding-top: 0.75rem;
+  }
+  .nextra-breadcrumb {
+    margin-block: 0.75rem;
+  }
+  .nextra-breadcrumb:has(> span:only-child) {
+    max-width: calc(100% - 9.5rem);
+    float: inline-start;
+    margin-block: 0.4rem 0.75rem;
+  }
+  .nextra-breadcrumb > span:only-child {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+@media print {
+  .learn-footer {
+    display: none;
+  }
+}

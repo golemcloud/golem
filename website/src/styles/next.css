@@ -1,155 +1,19 @@
-body:has(.next) {
-  background: #faf9f4;
-}
 .next {
-  --ink: #211f19;
-  --muted: #595851;
-  --rule: #dcdad1;
-  --orange: #ff6428;
-  --ember: #ba3e0d;
-  --paper: #faf9f4;
-  --edge: clamp(22px, 5vw, 76px);
-  --text: var(--ink);
-  --text-secondary: var(--muted);
   --accent: var(--ink);
   --accent-hover: var(--ember);
-  color: var(--ink);
-  font:
-    16px/1.55 "Helvetica Neue",
-    Helvetica,
-    Arial,
-    sans-serif;
-  letter-spacing: -0.012em;
-}
-.next :focus-visible {
-  outline: 3px solid #247ab0;
-  outline-offset: 4px;
 }
 .next section {
   padding: 0;
   scroll-margin-top: 18px;
 }
-.next .frame {
-  margin: auto;
-  width: min(1320px, 95%);
-  border-inline: 1px solid var(--rule);
-  position: relative;
-}
-.next .frame + .frame,
-.next footer,
-.next header,
 .next .proof {
   border-block: 1px solid var(--rule);
 }
-.next .frame + .frame {
-  border-bottom: 0;
-}
-.next .frame:before,
-.next .frame:after {
-  position: absolute;
-  content: "";
-  background:
-    linear-gradient(#817f76 0 0) center/100% 1px no-repeat,
-    linear-gradient(#817f76 0 0) center/1px 100% no-repeat;
-  top: -6px;
-  left: -6px;
-  width: 11px;
-  height: 11px;
-  z-index: 1;
-  pointer-events: none;
-}
-.next .frame:after {
-  left: auto;
-  right: -6px;
-}
-.next .skip {
-  position: absolute;
-  left: -100vw;
-  z-index: 9;
-}
-.next .skip:focus {
-  left: 8px;
-  background: white;
-  padding: 8px;
-}
-.next .bar {
-  display: flex;
-  align-items: center;
-  padding: 0 calc(var(--edge) * 0.7);
-  height: 80px;
-  gap: 30px;
-  font-weight: 500;
-  font-size: 15px;
-}
-.next .brand {
-  margin-right: auto;
-}
-.next .brand img {
-  display: block;
-}
-.next nav,
-.next .buttons,
-.next .button,
-.next .source,
 .next .window-top,
 .next .event,
 .next .quote figcaption {
   display: flex;
   align-items: center;
-}
-.next nav {
-  gap: 32px;
-  margin-right: auto;
-}
-.next .button {
-  display: inline-flex;
-  justify-content: center;
-  gap: 24px;
-  height: 52px;
-  padding: 0 23px;
-  background: var(--ink);
-  color: white;
-  font-weight: 550;
-  font-size: 16px;
-  border-radius: 7px;
-  transition:
-    background 0.18s,
-    color 0.18s;
-}
-.next .small {
-  height: 42px;
-  font-size: 14px;
-  gap: 14px;
-  padding: 0 17px;
-}
-.next .button span,
-.next .steps button span:last-child {
-  font: 22px/1 Arial;
-}
-.next .button.orange {
-  background: var(--orange);
-  color: #1f140f;
-}
-.next .outline {
-  background: none;
-  border: 1px solid #bcbab1;
-  color: var(--ink);
-}
-.next .button:hover {
-  background: #3d3934;
-  color: white;
-}
-.next .orange:hover {
-  background: #f45316;
-  color: #100a06;
-}
-.next .buttons {
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-top: 34px;
-}
-.next #menu {
-  display: none;
 }
 .next .hero {
   display: grid;
@@ -567,6 +431,7 @@ body:has(.next) {
   padding: clamp(22px, 3vw, 42px);
 }
 .next #instruction {
+  overflow-wrap: anywhere;
   margin: 20px 0;
 }
 .next #status {
@@ -577,10 +442,6 @@ body:has(.next) {
   text-transform: none;
 }
 @media (max-width: 1050px) {
-  .next .bar,
-  .next nav {
-    gap: 18px;
-  }
   .next .hero {
     grid-template-columns: 51% 49%;
   }
@@ -597,43 +458,13 @@ body:has(.next) {
   .next .legend {
     grid-template-columns: auto;
   }
-  .next .bar {
-    height: 70px;
-  }
+
   .next .button {
     gap: 12px;
     padding: 0 16px;
   }
 }
 @media (max-width: 860px) {
-  .next #menu {
-    order: 1;
-    display: grid;
-    width: 42px;
-    height: 42px;
-    place-content: center;
-    gap: 6px;
-  }
-  .next #menu i {
-    height: 1.5px;
-    width: 23px;
-    background: var(--ink);
-  }
-  .next .source,
-  .next nav {
-    display: none;
-  }
-  .next .bar:has(#menu[aria-expanded="true"]) nav {
-    display: grid;
-    position: absolute;
-    top: 100%;
-    left: 0;
-    right: 0;
-    padding: 24px;
-    background: var(--paper);
-    border: 1px solid var(--rule);
-    z-index: 5;
-  }
   .next .hero .button {
     font-size: 14px;
   }
@@ -673,24 +504,6 @@ body:has(.next) {
   }
 }
 @media (max-width: 720px) {
-  .next .frame {
-    width: calc(100% - 24px);
-  }
-  .next .bar {
-    padding: 0 14px;
-    gap: 8px;
-    height: 66px;
-  }
-  .next .brand img {
-    width: clamp(96px, 29vw, 122px);
-    height: auto;
-  }
-  .next .bar .small {
-    font-size: 13px;
-    padding: 0 11px;
-    gap: 6px;
-    height: 38px;
-  }
   .next .hero {
     grid-template-columns: 1fr;
     padding: 48px var(--edge) 24px;
@@ -745,16 +558,6 @@ body:has(.next) {
     border-top: 1px solid var(--rule);
     border-left: none;
   }
-  .next footer.bar {
-    height: auto;
-    flex-wrap: wrap;
-    padding: 24px;
-    gap: 16px;
-    font-size: 14px;
-  }
-  .next footer .brand {
-    flex-basis: 100%;
-  }
   .next .steps button {
     min-height: 48px;
   }
@@ -803,10 +606,6 @@ body:has(.next) {
     font-size: 13px;
     padding: 0 8px;
     gap: 4px;
-  }
-  .next .bar {
-    padding: 0 8px;
-    gap: 5px;
   }
   .next h1 {
     font-size: 37px;

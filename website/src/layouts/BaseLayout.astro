@@ -1,5 +1,7 @@
 ---
 import "../styles/global.css";
+import Nav from "../components/Nav.astro";
+import Footer from "../components/Footer.astro";
 import Analytics from "../components/Analytics.astro";
 import { site } from "../data/site";
 
@@ -49,6 +51,8 @@ const ogImage = new URL(image ?? "/og-image.jpg", Astro.site).href;
     {!preview && <Analytics />}
   </head>
   <body data-pagefind-ignore={preview || undefined}>
+    <Nav />
     <slot />
+    <Footer />
   </body>
 </html>

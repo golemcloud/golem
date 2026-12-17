@@ -9,8 +9,8 @@ export const meta = {
 
 export const hero = {
   eyebrow: "Use cases",
-  heading: "Build agents for work that matters",
-  lead: "Put agents to work inside your product—for software development, research, customer support, and more.",
+  heading: "Agents at work in your app",
+  lead: "Give an assistant a job, limit what it can access and let it pick up where it left off after an interruption.",
   navigationLabel: "What are you building?",
   exploreLabel: "Explore use case",
 };
@@ -190,5 +190,3 @@ export const experiment = {
     },
   ],
 };
-
-export const accessibility = { skip: "Skip to content" };

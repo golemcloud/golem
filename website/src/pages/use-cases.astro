@@ -1,26 +1,13 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
-import Nav from "../components/Nav.astro";
-import Footer from "../components/Footer.astro";
 import PageIntro from "../components/PageIntro.astro";
-import {
-  meta,
-  hero,
-  featuredCase,
-  jobs,
-  tools,
-  fit,
-  experiment,
-  accessibility,
-} from "../data/use-cases";
+import { meta, hero, featuredCase, jobs, tools, fit, experiment } from "../data/use-cases";
 
 const navigation = [featuredCase, ...jobs];
 ---
 
 <BaseLayout title={meta.title} description={meta.description}>
-  <a class="skip-link" href="#main-content">{accessibility.skip}</a>
-  <Nav />
-  <main class="use-cases-page" id="main-content" tabindex="-1">
+  <main id="main" class="frame interior use-cases-page" tabindex="-1">
     <section class="hero" aria-labelledby="page-title">
       <div class="container">
         <PageIntro {...hero} headingId="page-title" />
@@ -161,31 +148,9 @@ const navigation = [featuredCase, ...jobs];
       </div>
     </section>
   </main>
-  <Footer />
 </BaseLayout>
 
 <style>
-  .skip-link {
-    position: fixed;
-    z-index: 100;
-    top: 0.5rem;
-    left: 1rem;
-    padding: 0.75rem 1rem;
-    background: var(--accent);
-    color: var(--bg);
-    border-radius: 6px;
-    transform: translateY(-200%);
-  }
-  .skip-link:focus {
-    transform: translateY(0);
-  }
-  .use-cases-page :global(a:focus-visible),
-  [tabindex="-1"]:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 5px;
-    border-radius: 3px;
-    transition: none;
-  }
   [id] {
     scroll-margin-top: 5.5rem;
   }
@@ -213,23 +178,31 @@ const navigation = [featuredCase, ...jobs];
     list-style: none;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1.25rem;
+    gap: 1px;
+    background: var(--rule);
+    border: 1px solid var(--rule);
+    counter-reset: cases;
   }
   .case-card {
     display: flex;
     flex-direction: column;
     height: 100%;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 1.75rem;
+    background: var(--paper);
+    padding: clamp(1.35rem, 3vw, 2.5rem);
     color: var(--text);
   }
+  .case-card::before {
+    counter-increment: cases;
+    content: counter(cases, decimal-leading-zero);
+    font: 12px var(--font-mono);
+    color: var(--ember);
+    margin-bottom: 1rem;
+  }
   .case-card:hover {
-    border-color: var(--accent-border);
+    background: var(--bg-card);
   }
   .case-card h2 {
-    font-size: 1.15rem;
+    font-size: clamp(1.4rem, 2vw, 1.9rem);
     margin-bottom: 0.75rem;
     text-wrap: initial;
   }

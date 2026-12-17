@@ -44,8 +44,6 @@ export const footerSections: FooterSection[] = [
   },
 ];
 
-export const footerTagline =
-  "Agents, tools, and artifacts — on one durable runtime. Reliability and trust by construction.";
 export const footerCopyright = "© 2026 Golem Cloud, Inc. All rights reserved.";
 
 export interface SocialLink {

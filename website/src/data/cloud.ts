@@ -14,7 +14,7 @@ export const meta = {
 export const hero = {
   eyebrow: "Pricing",
   heading: "Golem Cloud pricing",
-  lead: "Run your agents and tools on infrastructure we manage. Start with the free Developer Preview.",
+  lead: "Run your apps on infrastructure we manage. Start with the free Developer Preview.",
 };
 export const offers = [
   {
@@ -25,7 +25,7 @@ export const offers = [
     priceNote: "during Developer Preview",
     description: "For evaluating Golem, trying integrations, and building prototypes.",
     features: [
-      "Managed execution for your agents and tools",
+      "Managed execution for your apps and agents",
       "Deploy with the Golem CLI",
       "Community help on Discord",
     ],

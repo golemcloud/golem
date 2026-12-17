@@ -2,6 +2,8 @@
 
 Static [Astro](https://astro.build) site for `golem.cloud`.
 
+Use the [website brand kit](brandkit.md) for new pages and the [design audit](brand-audit.md) for the visual checks across marketing and Learn.
+
 ## Local development
 
 Requires Node ≥ 22.12.0.
