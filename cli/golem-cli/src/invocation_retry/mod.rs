@@ -152,7 +152,7 @@ enum RetryRequest {
     HostedTool {
         tool_name: String,
         command_path: Vec<String>,
-        input: TypedSchemaValue,
+        input: Box<TypedSchemaValue>,
     },
 }
 
@@ -281,7 +281,7 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                     &incarnation,
                     tool_name,
                     command_path,
-                    input,
+                    *input,
                     root.env_overlay
                         .map(|overlay| overlay.into_iter().collect()),
                     idempotency_key,
@@ -656,7 +656,7 @@ fn retry_request(recorded: &PublicAgentInvocation) -> Result<RetryRequest, Unret
             Ok(RetryRequest::HostedTool {
                 tool_name: params.tool_name.clone(),
                 command_path: params.command_path.clone(),
-                input: params.input.clone(),
+                input: Box::new(params.input.clone()),
             })
         }
         _ => Err(Unretryable::Request(
