@@ -162,6 +162,76 @@ async fn transport_retry_short_circuits_nonmatching_and(
 
 #[test]
 #[tracing::instrument]
+async fn transport_zero_count_budget_does_not_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for max_retries in [0, 1] {
+        check_transport_retry_policy(
+            last_unique_id,
+            deps,
+            http_tests,
+            max_retries != 0,
+            NamedRetryPolicy {
+                name: "zero-budget".into(),
+                priority: 20,
+                predicate: Predicate::True,
+                policy: RetryPolicy::CountBox {
+                    max_retries,
+                    inner: Box::new(RetryPolicy::FilteredOn {
+                        predicate: Predicate::PropEq {
+                            property: "status-code".into(),
+                            value: PredicateValue::Integer(503),
+                        },
+                        inner: Box::new(RetryPolicy::Immediate),
+                    }),
+                },
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn transport_zero_time_budget_does_not_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for limit in [Duration::ZERO, Duration::from_nanos(1)] {
+        check_transport_retry_policy(
+            last_unique_id,
+            deps,
+            http_tests,
+            !limit.is_zero(),
+            NamedRetryPolicy {
+                name: "zero-budget".into(),
+                priority: 20,
+                predicate: Predicate::True,
+                policy: RetryPolicy::TimeBox {
+                    limit,
+                    inner: Box::new(RetryPolicy::FilteredOn {
+                        predicate: Predicate::PropEq {
+                            property: "status-code".into(),
+                            value: PredicateValue::Integer(503),
+                        },
+                        inner: Box::new(RetryPolicy::Immediate),
+                    }),
+                },
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
 async fn transport_body_filter_distinguishes_missing_from_nonmatching(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -706,7 +776,7 @@ async fn check_transport_retry_policy(
     } else {
         assert!(
             result.is_err(),
-            "a false body filter must give up, not select the fallback"
+            "the selected policy must give up, not select the fallback"
         );
         assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
