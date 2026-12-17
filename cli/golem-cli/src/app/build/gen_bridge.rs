@@ -651,7 +651,7 @@ fn collect_remote_tool_manifest_targets_for_entry(
         }
         let grant = ctx
             .release_grant_by_name(name)
-            .with_context(|| format!("Remote tool '{name}' has no resolved build preparation"))?;
+            .with_context(|| format!("Remote tool '{name}' has no resolved bridge dependency"))?;
         targets.push(BridgeSdkTarget {
             source: BridgeSdkTargetSource::RemoteRelease {
                 release_id: grant.release.id,
@@ -1021,7 +1021,7 @@ pub(super) fn resolve_dependency_guest_bridge_inputs(
             unreachable!()
         };
         let grant = ctx.release_grant_by_name(tool_name).with_context(|| {
-            format!("Remote tool '{tool_name}' has no resolved build preparation")
+            format!("Remote tool '{tool_name}' has no resolved bridge dependency")
         })?;
         for target_language in dependency_guest_bridge_target_languages(
             ctx,
@@ -1383,7 +1383,7 @@ pub(crate) fn validate_dependency_tool_bridge_presentations(
                 crate::model::app::SubjectSource::RemoteRelease,
                 ctx.release_grant_by_name(&tool_name)
                     .with_context(|| {
-                        format!("Remote tool '{tool_name}' has no resolved build preparation")
+                        format!("Remote tool '{tool_name}' has no resolved bridge dependency")
                     })?
                     .release
                     .definition

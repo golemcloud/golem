@@ -4124,12 +4124,14 @@ impl AppCommandHandler {
         &self,
         checked_plan: &crate::app::build::plan::BuildPlan,
         execution: &mut crate::app::build::BuildExecution,
-        inputs: &BTreeSet<crate::app::build::plan::preparation::BuildPreparationId>,
+        inputs: &BTreeSet<crate::app::build::plan::bridge_dependencies::BridgeDependencyId>,
         environment: &mut Option<ResolvedEnvironmentIdentity>,
     ) -> anyhow::Result<()> {
-        use crate::app::build::plan::preparation::{BuildPreparationId, BuildPreparationOperation};
-        let inventory = checked_plan.preparations();
-        inventory.validate_selection(inputs, checked_plan.preparation_limits())?;
+        use crate::app::build::plan::bridge_dependencies::{
+            BridgeDependencyId, BridgeDependencyOperation,
+        };
+        let inventory = checked_plan.bridge_dependencies();
+        inventory.validate_selection(inputs, checked_plan.bridge_dependency_limits())?;
         let mut tools = BTreeSet::new();
         let mut middlewares = BTreeSet::new();
         {
@@ -4137,13 +4139,13 @@ impl AppCommandHandler {
             let app = app_ctx.some_or_err()?.application();
             anyhow::ensure!(
                 inventory.environment() == Some(app.environment_name()),
-                "Build preparation environment changed"
+                "Bridge dependency environment changed"
             );
             for id in inputs {
                 match (id, inventory.operation(id)?) {
                     (
-                        BuildPreparationId::Tool(name),
-                        BuildPreparationOperation::ToolRelease(reference),
+                        BridgeDependencyId::Tool(name),
+                        BridgeDependencyOperation::ToolRelease(reference),
                     ) => {
                         let actual = app
                             .remote_release_reference(name)
@@ -4152,13 +4154,13 @@ impl AppCommandHandler {
                             .map_err(anyhow::Error::msg)?;
                         anyhow::ensure!(
                             actual.as_ref() == Some(reference),
-                            "Build preparation tool reference changed for '{name}'"
+                            "Bridge dependency tool reference changed for '{name}'"
                         );
                         tools.insert(name.clone());
                     }
                     (
-                        BuildPreparationId::Middleware(name),
-                        BuildPreparationOperation::MiddlewareRelease(reference),
+                        BridgeDependencyId::Middleware(name),
+                        BridgeDependencyOperation::MiddlewareRelease(reference),
                     ) => {
                         let actual = app
                             .remote_tool_middleware_release_references()
@@ -4168,15 +4170,15 @@ impl AppCommandHandler {
                             .map_err(anyhow::Error::msg)?;
                         anyhow::ensure!(
                             actual.as_ref() == Some(reference),
-                            "Build preparation middleware reference changed for '{name}'"
+                            "Bridge dependency middleware reference changed for '{name}'"
                         );
                         middlewares.insert(name.clone());
                     }
                     (
-                        BuildPreparationId::EnvironmentTools,
-                        BuildPreparationOperation::EnvironmentTools { .. },
+                        BridgeDependencyId::EnvironmentTools,
+                        BridgeDependencyOperation::EnvironmentTools { .. },
                     ) => {}
-                    _ => bail!("Invalid build preparation identity {id:?}"),
+                    _ => bail!("Invalid bridge dependency identity {id:?}"),
                 }
             }
         }
@@ -4191,15 +4193,16 @@ impl AppCommandHandler {
         let environment = environment.as_ref().expect("resolved build environment");
         // Resolver output can select middleware entries. Validate that output before
         // any grant upsert, then let the fixed inventory select its consumers.
-        if inputs.contains(&BuildPreparationId::EnvironmentTools) {
+        if inputs.contains(&BridgeDependencyId::EnvironmentTools) {
             let result = self
                 .resolve_build_environment_tools(
                     &inventory.environment_requests().expect("checked resolver"),
                     environment,
                 )
                 .await?;
-            inventory.validate_environment_result(&result, checked_plan.preparation_limits())?;
-            execution.complete_environment_preparation(result);
+            inventory
+                .validate_environment_result(&result, checked_plan.bridge_dependency_limits())?;
+            execution.complete_environment_bridge_dependencies(result);
             return Ok(());
         }
         let tool_plan = if !tools.is_empty() {
@@ -4243,16 +4246,16 @@ impl AppCommandHandler {
                     .await?;
             }
             for name in tools {
-                let id = BuildPreparationId::Tool(name);
-                let BuildPreparationOperation::ToolRelease(reference) = inventory.operation(&id)?
+                let id = BridgeDependencyId::Tool(name);
+                let BridgeDependencyOperation::ToolRelease(reference) = inventory.operation(&id)?
                 else {
                     unreachable!()
                 };
                 let grant = plan
                     .resolved_grants
                     .get(reference)
-                    .context("Tool preparation returned no grant")?;
-                execution.complete_tool_preparation(reference.clone(), grant.clone());
+                    .context("Tool bridge dependency resolution returned no grant")?;
+                execution.complete_tool_bridge_dependency(reference.clone(), grant.clone());
             }
         }
         if let Some(mut plan) = middleware_plan {
@@ -4268,8 +4271,8 @@ impl AppCommandHandler {
                     .await?;
             }
             for name in middlewares {
-                let id = BuildPreparationId::Middleware(name);
-                let BuildPreparationOperation::MiddlewareRelease(reference) =
+                let id = BridgeDependencyId::Middleware(name);
+                let BridgeDependencyOperation::MiddlewareRelease(reference) =
                     inventory.operation(&id)?
                 else {
                     unreachable!()
@@ -4277,8 +4280,8 @@ impl AppCommandHandler {
                 let grant = plan
                     .resolved
                     .get(reference)
-                    .context("Middleware preparation returned no grant")?;
-                execution.complete_middleware_preparation(reference.clone(), grant.clone());
+                    .context("Middleware bridge dependency resolution returned no grant")?;
+                execution.complete_middleware_bridge_dependency(reference.clone(), grant.clone());
             }
         }
         Ok(())

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod bridge_dependencies;
 mod construct;
-pub mod preparation;
 
 pub(super) use construct::plan_build;
 
@@ -309,7 +309,7 @@ pub struct BuildPlan {
     selection_rules: Vec<BuildSelectionRule>,
     bridges: BTreeMap<super::BridgeRequestId, BuildAction>,
     output_claims: Vec<super::OutputDirClaim>,
-    preparations: preparation::BuildPreparations,
+    bridge_dependencies: bridge_dependencies::BridgeDependencyPlan,
     limits: BuildPlanLimits,
 }
 
@@ -341,7 +341,7 @@ impl BuildPlan {
             selection_rules: Vec::new(),
             bridges: BTreeMap::new(),
             output_claims: Vec::new(),
-            preparations: preparation::BuildPreparations::default(),
+            bridge_dependencies: bridge_dependencies::BridgeDependencyPlan::default(),
             requirements: indexed
                 .values()
                 .flat_map(|stage| &stage.actions)
@@ -422,17 +422,17 @@ impl BuildPlan {
         self.required_middleware_components(&BTreeMap::new())
     }
 
-    pub(super) fn with_preparations(
+    pub(super) fn with_bridge_dependencies(
         mut self,
-        preparations: preparation::BuildPreparations,
+        bridge_dependencies: bridge_dependencies::BridgeDependencyPlan,
     ) -> anyhow::Result<Self> {
-        self.preparations = preparations;
+        self.bridge_dependencies = bridge_dependencies;
         self.validate(0, 0)?;
         Ok(self)
     }
 
-    pub fn preparation_limits(&self) -> BuildPlanLimits {
-        let fixed_edges = self.preparations.edge_count()
+    pub fn bridge_dependency_limits(&self) -> BuildPlanLimits {
+        let fixed_edges = self.bridge_dependencies.edge_count()
             + self
                 .selection_rules
                 .iter()
@@ -449,8 +449,8 @@ impl BuildPlan {
         }
     }
 
-    pub fn preparations(&self) -> &preparation::BuildPreparations {
-        &self.preparations
+    pub fn bridge_dependencies(&self) -> &bridge_dependencies::BridgeDependencyPlan {
+        &self.bridge_dependencies
     }
 
     pub(super) fn bridges(&self) -> &BTreeMap<super::BridgeRequestId, BuildAction> {
@@ -552,14 +552,14 @@ impl BuildPlan {
     }
 
     /// Each generated bridge target consumes an action and a metadata edge in
-    /// addition to the fixed inventory and resolved preparation results.
+    /// addition to the fixed inventory and resolved bridge dependency results.
     pub fn validate_bridge_expansion(
         &self,
         targets: usize,
-        preparation_edges: usize,
+        bridge_dependency_edges: usize,
     ) -> anyhow::Result<()> {
         let edges = targets
-            .checked_add(preparation_edges)
+            .checked_add(bridge_dependency_edges)
             .ok_or_else(|| anyhow::anyhow!("Build plan edge limit exceeded"))?;
         self.validate(targets, edges)
     }
@@ -571,14 +571,14 @@ impl BuildPlan {
         );
         let mut actions = additional_actions
             .checked_add(self.bridges.len())
-            .and_then(|actions| actions.checked_add(self.preparations.action_count()))
+            .and_then(|actions| actions.checked_add(self.bridge_dependencies.action_count()))
             .ok_or_else(|| anyhow::anyhow!("Build plan action limit exceeded"))?;
         ensure!(
             actions <= self.limits.actions,
             "Build plan action limit exceeded"
         );
         let mut edges = additional_edges
-            .checked_add(self.preparations.edge_count())
+            .checked_add(self.bridge_dependencies.edge_count())
             .and_then(|edges| {
                 edges.checked_add(
                     self.selection_rules
@@ -982,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn bridge_expansion_shares_limits_with_fixed_actions_and_preparation_results() {
+    fn bridge_expansion_shares_limits_with_fixed_actions_and_bridge_dependency_results() {
         let mut stages = vec![stage("consumer", &["provider"]), stage("provider", &[])];
         stages[1].actions.push(BuildAction {
             inputs: Vec::new(),

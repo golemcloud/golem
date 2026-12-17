@@ -14,7 +14,7 @@
 
 use self::check::check_build_tool_requirements;
 use self::extract_component_metadata::extract_and_store_component_metadata;
-use self::plan::preparation;
+use self::plan::bridge_dependencies;
 use crate::app::build::componentize::build_component;
 use crate::app::build::gen_bridge::{
     BridgeGenerationPlan, build_owner_components, component_tool_dependency_components,
@@ -132,28 +132,31 @@ impl BuildExecution {
         self.environment_tools.as_ref()
     }
 
-    fn preparation_is_available(&self, operation: &preparation::BuildPreparationOperation) -> bool {
+    fn bridge_dependency_is_available(
+        &self,
+        operation: &bridge_dependencies::BridgeDependencyOperation,
+    ) -> bool {
         match operation {
-            preparation::BuildPreparationOperation::ToolRelease(reference) => {
+            bridge_dependencies::BridgeDependencyOperation::ToolRelease(reference) => {
                 self.resolved_tool_grants.get(reference).is_some()
             }
-            preparation::BuildPreparationOperation::MiddlewareRelease(reference) => {
+            bridge_dependencies::BridgeDependencyOperation::MiddlewareRelease(reference) => {
                 self.resolved_middleware_grants.get(reference).is_some()
             }
-            preparation::BuildPreparationOperation::EnvironmentTools { .. } => {
+            bridge_dependencies::BridgeDependencyOperation::EnvironmentTools { .. } => {
                 self.environment_tools.is_some()
             }
         }
     }
 
-    pub(crate) fn complete_environment_preparation(
+    pub(crate) fn complete_environment_bridge_dependencies(
         &mut self,
         result: crate::app::context::ResolvedEnvironmentTools,
     ) {
         self.environment_tools = Some(result);
     }
 
-    pub(crate) fn complete_tool_preparation(
+    pub(crate) fn complete_tool_bridge_dependency(
         &mut self,
         reference: golem_common::model::tool_release::ToolReleaseReference,
         grant: golem_common::model::environment_tool_grant::EnvironmentToolGrantWithDetails,
@@ -161,7 +164,7 @@ impl BuildExecution {
         self.resolved_tool_grants.insert(reference, grant);
     }
 
-    pub(crate) fn complete_middleware_preparation(
+    pub(crate) fn complete_middleware_bridge_dependency(
         &mut self,
         reference: golem_common::model::tool_middleware_release::ToolMiddlewareReleaseReference,
         grant: golem_common::model::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantWithDetails,
@@ -172,7 +175,7 @@ impl BuildExecution {
 
 pub enum BuildAdvance {
     Complete,
-    ResolveBridgeDependencies(BTreeSet<preparation::BuildPreparationId>),
+    ResolveBridgeDependencies(BTreeSet<bridge_dependencies::BridgeDependencyId>),
 }
 
 fn check_middleware_artifacts(
@@ -205,24 +208,24 @@ fn check_middleware_artifacts(
     Ok(())
 }
 
-fn pending_preparations(
+fn pending_bridge_dependencies(
     ctx: &BuildContext<'_>,
     checked_plan: &plan::BuildPlan,
     extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
-) -> anyhow::Result<BTreeSet<preparation::BuildPreparationId>> {
+) -> anyhow::Result<BTreeSet<bridge_dependencies::BridgeDependencyId>> {
     if !ctx.should_run_step(AppBuildStep::GenBridge) {
         return Ok(BTreeSet::new());
     }
-    let selected = checked_plan.preparations().selected(
+    let selected = checked_plan.bridge_dependencies().selected(
         &checked_plan.selected_components(extracted),
         extracted,
         ctx.execution().environment_tools(),
-        checked_plan.preparation_limits(),
+        checked_plan.bridge_dependency_limits(),
     )?;
     let mut pending = BTreeSet::new();
     for id in selected {
-        let operation = checked_plan.preparations().operation(&id)?;
-        if !ctx.execution().preparation_is_available(operation) {
+        let operation = checked_plan.bridge_dependencies().operation(&id)?;
+        if !ctx.execution().bridge_dependency_is_available(operation) {
             pending.insert(id);
         }
     }
@@ -238,11 +241,11 @@ pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Resul
     requirements.check_selected_stage_cycles(&BTreeMap::new())?;
     check_middleware_artifacts(ctx, requirements.initial_middleware_components())?;
     let selected = requirements.selected_components(&BTreeMap::new());
-    requirements.preparations().selected(
+    requirements.bridge_dependencies().selected(
         &selected,
         &BTreeMap::new(),
         None,
-        requirements.preparation_limits(),
+        requirements.bridge_dependency_limits(),
     )?;
     let mut checked_tools = if ctx.should_run_step(AppBuildStep::Check) {
         check_build_tool_requirements(
@@ -288,7 +291,7 @@ pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Resul
     tracing::debug!(
         selected = ?requirements.explicit_components(),
         requirements = ?requirements.requirements(),
-        preparations = ?requirements.preparations(),
+        bridge_dependencies = ?requirements.bridge_dependencies(),
         selection_rules = ?requirements.selection_rules(),
         "Checked host build plan"
     );
@@ -455,7 +458,7 @@ fn target_dependency(target: &BridgeSdkTarget) -> ComponentDependency {
 
 enum BuildWork<'a> {
     Complete,
-    ResolveBridgeDependencies(BTreeSet<preparation::BuildPreparationId>),
+    ResolveBridgeDependencies(BTreeSet<bridge_dependencies::BridgeDependencyId>),
     ExtractMetadata(ComponentName),
     GenerateDependencyBridges(Vec<BridgeSdkTarget>),
     ExecuteComponentStage {
@@ -560,7 +563,7 @@ fn next_build_work<'a>(
             }
         }
     }
-    let inputs = pending_preparations(ctx, checked_plan, extracted)?;
+    let inputs = pending_bridge_dependencies(ctx, checked_plan, extracted)?;
     if !inputs.is_empty() {
         return Ok(BuildWork::ResolveBridgeDependencies(inputs));
     }
@@ -673,7 +676,7 @@ fn validate_and_filter_new_bridge_targets(
     validated_targets: &mut Vec<(BridgeRequestId, BridgeSdkTarget)>,
     checked_plan: &plan::BuildPlan,
     generated_target_keys: &mut BTreeSet<BridgeSdkTargetKey>,
-    preparation_edges: usize,
+    bridge_dependency_edges: usize,
 ) -> anyhow::Result<Vec<BridgeSdkTarget>> {
     let mut new_targets = Vec::new();
     let mut new_target_keys = BTreeSet::new();
@@ -689,7 +692,7 @@ fn validate_and_filter_new_bridge_targets(
 
     checked_plan.validate_bridge_expansion(
         validated_targets.len().saturating_add(new_targets.len()),
-        preparation_edges,
+        bridge_dependency_edges,
     )?;
     let mut tagged_targets = validated_targets.clone();
     tagged_targets.extend(

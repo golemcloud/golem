@@ -164,17 +164,17 @@ pub(in crate::app::build) fn plan_build(
     } else {
         Vec::new()
     };
-    let preparations = if ctx.should_run_step(AppBuildStep::GenBridge)
+    let bridge_dependencies = if ctx.should_run_step(AppBuildStep::GenBridge)
         || ctx.should_run_step(AppBuildStep::Check)
     {
-        super::preparation::BuildPreparations::plan(ctx, stages.iter())?
+        super::bridge_dependencies::BridgeDependencyPlan::plan(ctx, stages.iter())?
     } else {
         Default::default()
     };
     BuildPlan::new(stages, BuildPlanLimits::default())?
         .with_selection(selected, rules)?
         .with_bridges(bridges, claims)?
-        .with_preparations(preparations)
+        .with_bridge_dependencies(bridge_dependencies)
 }
 
 fn plan_stages<'a>(

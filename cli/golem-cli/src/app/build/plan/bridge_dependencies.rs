@@ -30,14 +30,14 @@ use golem_common::model::tool_release::ToolReleaseReference;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum BuildPreparationId {
+pub enum BridgeDependencyId {
     Tool(ToolName),
     Middleware(ToolMiddlewareName),
     EnvironmentTools,
 }
 
 #[derive(Clone, Debug)]
-pub enum BuildPreparationOperation {
+pub enum BridgeDependencyOperation {
     ToolRelease(ToolReleaseReference),
     MiddlewareRelease(ToolMiddlewareReleaseReference),
     EnvironmentTools {
@@ -48,8 +48,8 @@ pub enum BuildPreparationOperation {
 }
 
 #[derive(Clone, Debug)]
-pub struct BuildPreparation {
-    pub operation: BuildPreparationOperation,
+pub struct BridgeDependencyAction {
+    pub operation: BridgeDependencyOperation,
     pub effects: BTreeSet<BuildEffect>,
 }
 
@@ -70,16 +70,16 @@ struct MiddlewareInput {
 /// Fixed resolver operations and their selection inputs. Metadata selects entries;
 /// it cannot add release references, imports, or resolver operations.
 #[derive(Clone, Debug, Default)]
-pub struct BuildPreparations {
+pub struct BridgeDependencyPlan {
     environment: Option<EnvironmentName>,
-    entries: BTreeMap<BuildPreparationId, BuildPreparation>,
+    entries: BTreeMap<BridgeDependencyId, BridgeDependencyAction>,
     dependencies: BTreeMap<ComponentName, BTreeSet<ComponentDependency>>,
     manifest_tools: BTreeSet<String>,
     manifest_components: BTreeSet<ComponentName>,
     middleware_inputs: Vec<MiddlewareInput>,
 }
 
-impl BuildPreparations {
+impl BridgeDependencyPlan {
     pub(crate) fn environment(&self) -> Option<&EnvironmentName> {
         self.environment.as_ref()
     }
@@ -90,12 +90,12 @@ impl BuildPreparations {
 
     pub(crate) fn operation(
         &self,
-        id: &BuildPreparationId,
-    ) -> anyhow::Result<&BuildPreparationOperation> {
+        id: &BridgeDependencyId,
+    ) -> anyhow::Result<&BridgeDependencyOperation> {
         self.entries
             .get(id)
             .map(|entry| &entry.operation)
-            .ok_or_else(|| anyhow::anyhow!("Unchecked build preparation {id:?}"))
+            .ok_or_else(|| anyhow::anyhow!("Unchecked bridge dependency {id:?}"))
     }
 
     pub(super) fn plan<'a>(
@@ -133,9 +133,9 @@ impl BuildPreparations {
             BTreeSet::from([BuildEffect::RemoteRead, BuildEffect::ConditionalGrantUpsert]);
         for (name, reference) in app.remote_release_references() {
             plan.entries.insert(
-                BuildPreparationId::Tool(name.clone()),
-                BuildPreparation {
-                    operation: BuildPreparationOperation::ToolRelease(
+                BridgeDependencyId::Tool(name.clone()),
+                BridgeDependencyAction {
+                    operation: BridgeDependencyOperation::ToolRelease(
                         reference
                             .to_release_reference()
                             .map_err(anyhow::Error::msg)?,
@@ -146,9 +146,9 @@ impl BuildPreparations {
         }
         for (name, reference) in app.remote_tool_middleware_release_references() {
             plan.entries.insert(
-                BuildPreparationId::Middleware(name.clone()),
-                BuildPreparation {
-                    operation: BuildPreparationOperation::MiddlewareRelease(
+                BridgeDependencyId::Middleware(name.clone()),
+                BridgeDependencyAction {
+                    operation: BridgeDependencyOperation::MiddlewareRelease(
                         reference
                             .to_release_reference()
                             .map_err(anyhow::Error::msg)?,
@@ -163,9 +163,9 @@ impl BuildPreparations {
         );
         if scope.wildcard || !scope.names.is_empty() {
             plan.entries.insert(
-                BuildPreparationId::EnvironmentTools,
-                BuildPreparation {
-                    operation: BuildPreparationOperation::EnvironmentTools {
+                BridgeDependencyId::EnvironmentTools,
+                BridgeDependencyAction {
+                    operation: BridgeDependencyOperation::EnvironmentTools {
                         names: scope.names,
                         wildcard: scope.wildcard,
                         mcp_imports: app
@@ -241,7 +241,7 @@ impl BuildPreparations {
             .map(|installation| installation.name)
             .filter(|name| {
                 self.entries
-                    .contains_key(&BuildPreparationId::Middleware(name.clone()))
+                    .contains_key(&BridgeDependencyId::Middleware(name.clone()))
             })
             .collect();
         self.middleware_inputs.push(MiddlewareInput {
@@ -255,10 +255,10 @@ impl BuildPreparations {
     pub fn environment_requests(&self) -> Option<EnvironmentToolBridgeRequests> {
         match &self
             .entries
-            .get(&BuildPreparationId::EnvironmentTools)?
+            .get(&BridgeDependencyId::EnvironmentTools)?
             .operation
         {
-            BuildPreparationOperation::EnvironmentTools {
+            BridgeDependencyOperation::EnvironmentTools {
                 names, wildcard, ..
             } => Some(EnvironmentToolBridgeRequests {
                 names: names.clone(),
@@ -274,7 +274,7 @@ impl BuildPreparations {
         metadata: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
         environment: Option<&ResolvedEnvironmentTools>,
         limits: BuildPlanLimits,
-    ) -> anyhow::Result<BTreeSet<BuildPreparationId>> {
+    ) -> anyhow::Result<BTreeSet<BridgeDependencyId>> {
         if self.environment.is_none() {
             return Ok(BTreeSet::new());
         }
@@ -282,19 +282,18 @@ impl BuildPreparations {
         let mut tools = BTreeSet::new();
         let mut environment_names = BTreeSet::new();
         for component in components {
-            let dependencies = self
-                .dependencies
-                .get(component)
-                .ok_or_else(|| anyhow::anyhow!("Unchecked preparation consumer '{component}'"))?;
+            let dependencies = self.dependencies.get(component).ok_or_else(|| {
+                anyhow::anyhow!("Unchecked bridge dependency consumer '{component}'")
+            })?;
             for dependency in dependencies {
                 if let ComponentDependency::Tool { source, tool_name } = dependency {
                     tools.insert(tool_name.to_string());
                     match source {
                         SubjectSource::RemoteRelease => {
-                            selected.insert(BuildPreparationId::Tool(tool_name.clone()));
+                            selected.insert(BridgeDependencyId::Tool(tool_name.clone()));
                         }
                         SubjectSource::EnvironmentTool => {
-                            selected.insert(BuildPreparationId::EnvironmentTools);
+                            selected.insert(BridgeDependencyId::EnvironmentTools);
                             environment_names.insert(tool_name.clone());
                         }
                         SubjectSource::Local { .. } => {}
@@ -304,7 +303,7 @@ impl BuildPreparations {
         }
         for matcher in &self.manifest_tools {
             for id in self.entries.keys() {
-                if let BuildPreparationId::Tool(name) = id
+                if let BridgeDependencyId::Tool(name) = id
                     && (matcher == "*" || matcher == name.as_str())
                 {
                     selected.insert(id.clone());
@@ -325,7 +324,7 @@ impl BuildPreparations {
             if let Some(scope) = self.environment_requests()
                 && (matcher == "*" || scope.names.contains(matcher))
             {
-                selected.insert(BuildPreparationId::EnvironmentTools);
+                selected.insert(BridgeDependencyId::EnvironmentTools);
                 if matcher != "*" {
                     tools.insert(matcher.clone());
                     environment_names
@@ -333,7 +332,7 @@ impl BuildPreparations {
                 }
             }
         }
-        if selected.contains(&BuildPreparationId::EnvironmentTools)
+        if selected.contains(&BridgeDependencyId::EnvironmentTools)
             && let Some(environment) = environment
         {
             self.validate_environment_result(environment, limits)?;
@@ -357,7 +356,7 @@ impl BuildPreparations {
         }
         ensure!(
             tools.len() <= limits.edges,
-            "Build preparation result limit exceeded"
+            "Bridge dependency result limit exceeded"
         );
         for input in &self.middleware_inputs {
             if !tools.contains(&input.tool) {
@@ -387,7 +386,7 @@ impl BuildPreparations {
                         .middleware
                         .iter()
                         .cloned()
-                        .map(BuildPreparationId::Middleware),
+                        .map(BridgeDependencyId::Middleware),
                 );
             }
         }
@@ -397,17 +396,17 @@ impl BuildPreparations {
 
     pub fn validate_selection(
         &self,
-        selected: &BTreeSet<BuildPreparationId>,
+        selected: &BTreeSet<BridgeDependencyId>,
         limits: BuildPlanLimits,
     ) -> anyhow::Result<()> {
         ensure!(
             selected.len() <= limits.actions,
-            "Build preparation action limit exceeded"
+            "Bridge dependency action limit exceeded"
         );
         for id in selected {
             ensure!(
                 self.entries.contains_key(id),
-                "Unchecked build preparation {id:?}"
+                "Unchecked bridge dependency {id:?}"
             );
         }
         Ok(())
@@ -418,16 +417,16 @@ impl BuildPreparations {
         result: &ResolvedEnvironmentTools,
         limits: BuildPlanLimits,
     ) -> anyhow::Result<()> {
-        let Some(BuildPreparation {
-            operation: BuildPreparationOperation::EnvironmentTools { mcp_imports, .. },
+        let Some(BridgeDependencyAction {
+            operation: BridgeDependencyOperation::EnvironmentTools { mcp_imports, .. },
             ..
-        }) = self.entries.get(&BuildPreparationId::EnvironmentTools)
+        }) = self.entries.get(&BridgeDependencyId::EnvironmentTools)
         else {
             anyhow::bail!("Unchecked environment tool resolver");
         };
         ensure!(
             result.result_count() <= limits.edges,
-            "Build preparation result limit exceeded"
+            "Bridge dependency result limit exceeded"
         );
         for (index, name, upstream) in result
             .mcp_tools
@@ -480,7 +479,7 @@ impl BuildPreparations {
                 .entries
                 .values()
                 .map(|entry| match &entry.operation {
-                    BuildPreparationOperation::EnvironmentTools { mcp_imports, .. } => {
+                    BridgeDependencyOperation::EnvironmentTools { mcp_imports, .. } => {
                         mcp_imports.len()
                     }
                     _ => 0,
@@ -499,14 +498,14 @@ mod tests {
     use crate::model::app_raw;
     use test_r::test;
 
-    fn inventory() -> (BuildPreparations, tempfile::TempDir) {
+    fn inventory() -> (BridgeDependencyPlan, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let manifest = directory.path().join("golem.yaml");
         std::fs::write(
             &manifest,
             r#"
 manifestVersion: 2.0.0
-app: preparation-inputs
+app: bridge-dependency-inputs
 environments:
   local:
     server: local
@@ -578,7 +577,7 @@ mcp:
             })
             .collect::<Vec<_>>();
         (
-            BuildPreparations::plan(
+            BridgeDependencyPlan::plan(
                 &BuildContext::new(
                     &ctx,
                     &BuildConfig::default(),
@@ -592,18 +591,18 @@ mcp:
     }
 
     #[test]
-    fn preparation_inputs_select_fixed_releases_and_late_environment_scope() {
+    fn bridge_dependency_inputs_select_fixed_releases_and_late_environment_scope() {
         let (plan, _directory) = inventory();
         let limits = BuildPlanLimits::default();
         let early = ComponentName("app:early".into());
-        let remote = BuildPreparationId::Tool("search".try_into().unwrap());
-        let audit = BuildPreparationId::Middleware("audit".try_into().unwrap());
-        let owner_audit = BuildPreparationId::Middleware("owner-audit".try_into().unwrap());
+        let remote = BridgeDependencyId::Tool("search".try_into().unwrap());
+        let audit = BridgeDependencyId::Middleware("audit".try_into().unwrap());
+        let owner_audit = BridgeDependencyId::Middleware("owner-audit".try_into().unwrap());
         assert_eq!(plan.action_count(), 4);
         assert_eq!(plan.environment().unwrap().0, "local");
         assert!(matches!(
             plan.operation(&remote).unwrap(),
-            BuildPreparationOperation::ToolRelease(_)
+            BridgeDependencyOperation::ToolRelease(_)
         ));
         assert_eq!(
             plan.selected(
@@ -640,7 +639,7 @@ mcp:
                 remote.clone(),
                 audit,
                 owner_audit,
-                BuildPreparationId::EnvironmentTools
+                BridgeDependencyId::EnvironmentTools
             ])
         );
         let requests = plan.environment_requests().unwrap();
@@ -655,7 +654,7 @@ mcp:
                 .contains(&BuildEffect::ConditionalGrantUpsert)
         );
         assert_eq!(
-            plan.entries[&BuildPreparationId::EnvironmentTools].effects,
+            plan.entries[&BridgeDependencyId::EnvironmentTools].effects,
             BTreeSet::from([BuildEffect::RemoteRead, BuildEffect::ResolveMcpImports])
         );
         let definition = |name: &str| golem_common::schema::tool::Tool {
@@ -708,7 +707,7 @@ mcp:
         assert_eq!(
             plan.selected(&late, &metadata, Some(&result), limits)
                 .unwrap(),
-            BTreeSet::from([BuildPreparationId::EnvironmentTools])
+            BTreeSet::from([BridgeDependencyId::EnvironmentTools])
         );
         let fixed_edges = plan.edge_count();
         let bounded = super::super::BuildPlan::new(
@@ -719,15 +718,15 @@ mcp:
             },
         )
         .unwrap()
-        .with_preparations(plan.clone())
+        .with_bridge_dependencies(plan.clone())
         .unwrap();
-        plan.validate_environment_result(&result, bounded.preparation_limits())
+        plan.validate_environment_result(&result, bounded.bridge_dependency_limits())
             .unwrap();
         assert!(
             plan.validate_environment_result(
                 &result,
                 BuildPlanLimits {
-                    edges: bounded.preparation_limits().edges - 1,
+                    edges: bounded.bridge_dependency_limits().edges - 1,
                     ..limits
                 }
             )
@@ -751,9 +750,9 @@ mcp:
     }
 
     #[test]
-    fn preparation_refuses_unknown_inputs_and_checks_both_sides_of_bounds() {
+    fn bridge_dependencies_refuse_unknown_inputs_and_check_both_sides_of_bounds() {
         let (plan, _directory) = inventory();
-        let remote = BuildPreparationId::Tool("search".try_into().unwrap());
+        let remote = BridgeDependencyId::Tool("search".try_into().unwrap());
         let selected = BTreeSet::from([remote]);
         let mut limits = BuildPlanLimits {
             components: 2,
@@ -770,18 +769,18 @@ mcp:
         );
         assert!(
             plan.validate_selection(
-                &BTreeSet::from([BuildPreparationId::Tool("undeclared".try_into().unwrap())]),
+                &BTreeSet::from([BridgeDependencyId::Tool("undeclared".try_into().unwrap())]),
                 BuildPlanLimits::default()
             )
             .unwrap_err()
             .to_string()
-            .contains("Unchecked build preparation")
+            .contains("Unchecked bridge dependency")
         );
         assert!(
-            plan.operation(&BuildPreparationId::Tool("undeclared".try_into().unwrap()))
+            plan.operation(&BridgeDependencyId::Tool("undeclared".try_into().unwrap()))
                 .unwrap_err()
                 .to_string()
-                .contains("Unchecked build preparation")
+                .contains("Unchecked bridge dependency")
         );
         assert!(
             plan.selected(
@@ -792,7 +791,7 @@ mcp:
             )
             .unwrap_err()
             .to_string()
-            .contains("Unchecked preparation consumer")
+            .contains("Unchecked bridge dependency consumer")
         );
         let mut result = ResolvedEnvironmentTools {
             environment_id: golem_common::model::environment::EnvironmentId::new(),

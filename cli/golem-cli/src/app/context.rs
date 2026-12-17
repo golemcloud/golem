@@ -183,7 +183,7 @@ impl<'a> BuildContext<'a> {
             .resolved_middleware_grants()
             .get(&reference)
             .map(|grant| grant.release.definition.clone())
-            .ok_or_else(|| anyhow!("Tool middleware '{name}' has no resolved build preparation"))
+            .ok_or_else(|| anyhow!("Tool middleware '{name}' has no resolved bridge dependency"))
     }
 
     pub fn mcp_tools(&self) -> &[golem_client::model::McpResolvedTool] {
@@ -213,7 +213,7 @@ impl<'a> BuildContext<'a> {
         self.execution
             .environment_tools()
             .ok_or_else(|| {
-                anyhow!("Environment tool dependency '{name}' has no resolved build preparation")
+                anyhow!("Environment tool dependency '{name}' has no resolved bridge dependency")
             })?
             .tool(name)
     }
