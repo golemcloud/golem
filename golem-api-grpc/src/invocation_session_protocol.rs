@@ -4910,6 +4910,7 @@ mod tests {
                 stdout: true,
                 stderr: false,
                 fresh_owner: true,
+                refuse_provisioned_files: false,
                 expected_deployment_revision: None,
                 env_overlay: Default::default(),
             }),
