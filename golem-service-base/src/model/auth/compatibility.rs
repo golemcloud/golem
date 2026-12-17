@@ -72,18 +72,36 @@ impl<'a> CompatibilityAuthorizer<'a> {
 
     /// The error that today's code gives for a request that `decide` denies: the error of the
     /// first check that the caller's card surface refuses, or a check that does not belong to its
-    /// part. Call sites return it, so that a denial keeps today's response.
+    /// part. For a part with alternative check lists that no list allows, it is the error of the
+    /// list that passes the most checks before its refusal, and a tie goes to the later list: a
+    /// caller that passes a share's view by its owner but not its change gets the change's
+    /// refusal, as today. Call sites return it, so that a denial keeps today's response.
     pub fn todays_error(&self, request: &AuthorizationRequest) -> AuthorizationError {
+        let refusal = |verb, check: &PermissionTarget| {
+            if !check_belongs_to_part(verb, check) {
+                Err(AuthorizationError::PermissionNotAllowed(Box::new(
+                    check.clone(),
+                )))
+            } else {
+                self.auth.authorize_permission(check)
+            }
+        };
         for (part, checks) in request.operation.parts().iter().zip(&self.checks) {
-            let PartChecks::Checks(checks) = checks else {
-                continue;
-            };
-            for check in checks {
-                if !check_belongs_to_part(part.verb, check) {
-                    return AuthorizationError::PermissionNotAllowed(Box::new(check.clone()));
+            match checks {
+                PartChecks::Checks(checks) => {
+                    for check in checks {
+                        if let Err(error) = refusal(part.verb, check) {
+                            return error;
+                        }
+                    }
                 }
-                if let Err(error) = self.auth.authorize_permission(check) {
-                    return error;
+                PartChecks::NotCheckedToday => {}
+                PartChecks::AnyChecks(alternatives) => {
+                    if let Err(Some(error)) =
+                        any_alternative(alternatives, |check| refusal(part.verb, check))
+                    {
+                        return error;
+                    }
                 }
             }
         }
@@ -155,6 +173,42 @@ impl Authorizer for CompatibilityAuthorizer<'_> {
             ..Scope::default()
         }
     }
+}
+
+/// Today's answer for a part with alternative check lists, each list checked in order with
+/// `check`: allowed by the first list whose checks all pass. When no list passes, the error is
+/// the error of the list that passes the most checks before its refusal, and a tie goes to the
+/// later list. `Err(None)` means that no list has a check.
+pub fn any_alternative(
+    alternatives: &[Vec<PermissionTarget>],
+    check: impl Fn(&PermissionTarget) -> Result<(), AuthorizationError>,
+) -> Result<(), Option<AuthorizationError>> {
+    let mut refused: Option<(usize, AuthorizationError)> = None;
+    for alternative in alternatives
+        .iter()
+        .filter(|alternative| !alternative.is_empty())
+    {
+        let mut passed = 0;
+        let mut error = None;
+        for target in alternative {
+            match check(target) {
+                Ok(()) => passed += 1,
+                Err(refusal) => {
+                    error = Some(refusal);
+                    break;
+                }
+            }
+        }
+        match error {
+            None => return Ok(()),
+            Some(error) => {
+                if refused.as_ref().is_none_or(|(most, _)| passed >= *most) {
+                    refused = Some((passed, error));
+                }
+            }
+        }
+    }
+    Err(refused.map(|(_, error)| error))
 }
 
 /// Decides `request` from the card checks that the call site makes today, one list for each part.

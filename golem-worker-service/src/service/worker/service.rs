@@ -17025,7 +17025,7 @@ mod tests {
             .iter()
             .filter_map(|checks| match checks {
                 PartChecks::Checks(checks) => Some(checks),
-                PartChecks::NotCheckedToday => None,
+                PartChecks::NotCheckedToday | PartChecks::AnyChecks(_) => None,
             })
             .flatten()
             .filter(|check| {
