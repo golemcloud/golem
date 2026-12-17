@@ -40,6 +40,7 @@ use crate::repo::environment_tool_middleware_grant::{
 };
 use crate::repo::http_api_deployment::{DbHttpApiDeploymentRepo, HttpApiDeploymentRepo};
 use crate::repo::installation::{DbInstallationRepo, InstallationRepo};
+use crate::repo::limit::{DbLimitRepo, LimitRepo};
 use crate::repo::mcp_deployment::{DbMcpDeploymentRepo, McpDeploymentRepo};
 use crate::repo::mcp_oauth::{DbMcpOAuthGrantRepo, McpOAuthGrantRepo};
 use crate::repo::oauth2_token::{DbOAuth2TokenRepo, OAuth2TokenRepo};
@@ -82,6 +83,7 @@ use crate::services::environment_state::EnvironmentStateService;
 use crate::services::environment_tool_grant::EnvironmentToolGrantService;
 use crate::services::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantService;
 use crate::services::http_api_deployment::HttpApiDeploymentService;
+use crate::services::limit::LimitService;
 use crate::services::mcp_deployment::McpDeploymentService;
 use crate::services::mcp_import::McpImportResolver;
 use crate::services::mcp_oauth::McpOAuthService;
@@ -133,6 +135,7 @@ pub struct Services {
     pub card_service: Arc<CardService>,
     pub card_store_service: Arc<CardStoreService>,
     pub card_token_service: Arc<CardTokenService>,
+    pub limit_service: Arc<LimitService>,
     pub component_compilation_service: Arc<dyn ComponentCompilationService>,
     pub component_resolver_service: Arc<ComponentResolverService>,
     pub component_service: Arc<ComponentService>,
@@ -180,6 +183,7 @@ struct Repos {
     card_repo: Arc<dyn CardRepo>,
     card_store_repo: Arc<dyn CardStoreRepo>,
     card_token_repo: Arc<dyn CardTokenRepo>,
+    limit_repo: Arc<dyn LimitRepo>,
     component_repo: Arc<dyn ComponentRepo>,
     registry_change_repo: Arc<dyn RegistryChangeRepo>,
     deployment_repo: Arc<dyn DeploymentRepo>,
@@ -417,6 +421,10 @@ impl Services {
 
         let card_store_service = Arc::new(CardStoreService::new(
             repos.card_store_repo.clone(),
+            golem_issuer.clone(),
+        ));
+        let limit_service = Arc::new(LimitService::new(
+            repos.limit_repo.clone(),
             golem_issuer.clone(),
         ));
 
@@ -705,6 +713,7 @@ impl Services {
             card_service,
             card_store_service,
             card_token_service,
+            limit_service,
             component_compilation_service,
             component_resolver_service,
             component_service,
@@ -795,6 +804,7 @@ async fn make_repos(
             let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
             let card_store_repo = Arc::new(DbCardStoreRepo::logged(db_pool.clone()));
             let card_token_repo = Arc::new(DbCardTokenRepo::logged(db_pool.clone()));
+            let limit_repo = Arc::new(DbLimitRepo::logged(db_pool.clone()));
             let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
             let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
             let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
@@ -812,6 +822,7 @@ async fn make_repos(
                 card_repo: card_repo.clone(),
                 card_store_repo,
                 card_token_repo,
+                limit_repo,
                 component_repo,
                 registry_change_repo,
                 deployment_repo,
@@ -883,6 +894,7 @@ async fn make_repos(
             let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
             let card_store_repo = Arc::new(DbCardStoreRepo::logged(db_pool.clone()));
             let card_token_repo = Arc::new(DbCardTokenRepo::logged(db_pool.clone()));
+            let limit_repo = Arc::new(DbLimitRepo::logged(db_pool.clone()));
             let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
             let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
             let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
@@ -900,6 +912,7 @@ async fn make_repos(
                 card_repo: card_repo.clone(),
                 card_store_repo,
                 card_token_repo,
+                limit_repo,
                 component_repo,
                 registry_change_repo,
                 deployment_repo,

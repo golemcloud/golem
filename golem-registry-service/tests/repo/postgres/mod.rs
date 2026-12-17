@@ -504,6 +504,42 @@ async fn test_card_store_writes_no_row_per_agent(#[dimension(postgres_variant)] 
 }
 
 #[test]
+async fn test_limit_store_roundtrip_and_target_isolation(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_limit_store_roundtrip_and_target_isolation(deps).await;
+}
+
+#[test]
+async fn test_limit_changes_require_owner_scope(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_limit_changes_require_owner_scope(deps).await;
+}
+
+#[test]
+async fn test_limit_changes_refuse_self_and_enclosing_targets(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_limit_changes_refuse_self_and_enclosing_targets(deps).await;
+}
+
+#[test]
+async fn test_limit_survives_redeployment(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_limit_survives_redeployment(deps).await;
+}
+
+#[test]
+async fn test_limit_store_refuses_agent_rows(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_limit_store_refuses_agent_rows(deps).await;
+}
+
+#[test]
+async fn test_limit_store_accepts_the_longest_deployable_names(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_limit_store_accepts_the_longest_deployable_names(deps).await;
+}
+
+#[test]
 async fn test_card_token_hash_only_and_metadata_listing(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
