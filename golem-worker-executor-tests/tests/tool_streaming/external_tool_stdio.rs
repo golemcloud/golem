@@ -165,6 +165,7 @@ async fn start_external_tool_command(
                     stderr: false,
                     fresh_owner: false,
                     expected_deployment_revision: None,
+                    refuse_provisioned_files: false,
                     env_overlay: Default::default(),
                 }),
                 request_key: Some(

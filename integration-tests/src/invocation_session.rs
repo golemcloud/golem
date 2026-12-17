@@ -462,6 +462,7 @@ impl ReattachingSession {
             stderr: false,
             fresh_owner: false,
             expected_deployment_revision: None,
+            refuse_provisioned_files: false,
             env_overlay: Default::default(),
         };
         let start = InvocationStartBuilder::for_tool(component, tool, AuthCtx::System)

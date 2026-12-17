@@ -332,6 +332,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 false,
                 false,
                 None,
+                false,
                 invocation_context,
                 caller,
                 scope_card,
@@ -350,6 +351,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         stdout: bool,
         stderr: bool,
         expected_deployment_revision: Option<DeploymentRevision>,
+        refuse_provisioned_files: bool,
         invocation_context: InvocationContextStack,
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
@@ -471,6 +473,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 expected_deployment_revision,
                 activation.registered_tool.deployment_revision,
             )?;
+            require_no_provisioned_files(refuse_provisioned_files, &activation, &tool_name)?;
             require_canonical_command_path(&activation, &tool_name, &command_path)?;
             if let Some(scope_card) = &scope_card {
                 crate::services::card::validate_scope_card(
@@ -2002,6 +2005,29 @@ pub(crate) fn require_expected_tool_deployment_revision(
             Err(WorkerExecutorError::DeploymentRevisionMismatch { expected, actual })
         }
         _ => Ok(()),
+    }
+}
+
+/// Refuses, when the caller asks for it, a tool that provisions files itself or through a
+/// middleware in its chain. A nested tool call that the invocation makes is admitted with its own
+/// activation, so only the files of this chain count.
+pub(crate) fn require_no_provisioned_files(
+    refuse: bool,
+    activation: &golem_common::model::tool::ToolActivationSnapshot,
+    tool_name: &ToolName,
+) -> Result<(), WorkerExecutorError> {
+    let provisions_files = !activation.registered_tool.provision.files.is_empty()
+        || activation
+            .middleware_chain
+            .iter()
+            .flat_map(|chain| &chain.occurrences)
+            .any(|occurrence| !occurrence.provision.files.is_empty());
+    if refuse && provisions_files {
+        Err(WorkerExecutorError::ToolProvisionsFiles {
+            tool_name: tool_name.to_string(),
+        })
+    } else {
+        Ok(())
     }
 }
 

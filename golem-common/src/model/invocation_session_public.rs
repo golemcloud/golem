@@ -103,6 +103,9 @@ pub enum PublicErrorCode {
     /// A tool start expected another deployment revision than the one that admission selected
     /// the tool from. Nothing was accepted.
     DeploymentRevisionMismatch,
+    /// A tool start refused provisioned files, and the tool that admission selected, or a
+    /// middleware in its chain, provisions files. Nothing was accepted.
+    ToolProvisionsFiles,
     InternalError,
 }
 
@@ -137,6 +140,7 @@ impl PublicErrorCode {
             Self::PreviousInvocationFailed => "previous-invocation-failed",
             Self::RoutingMiss => "routing-miss",
             Self::DeploymentRevisionMismatch => "deployment-revision-mismatch",
+            Self::ToolProvisionsFiles => "tool-provisions-files",
             Self::InternalError => "internal-error",
         }
     }
@@ -194,6 +198,7 @@ const ALL_ERROR_CODES: &[PublicErrorCode] = &[
     PublicErrorCode::PreviousInvocationFailed,
     PublicErrorCode::RoutingMiss,
     PublicErrorCode::DeploymentRevisionMismatch,
+    PublicErrorCode::ToolProvisionsFiles,
     PublicErrorCode::InternalError,
 ];
 
@@ -472,6 +477,14 @@ pub enum PublicClientMessage {
             skip_serializing_if = "Option::is_none"
         )]
         expected_deployment_revision: Option<DeploymentRevision>,
+        /// Rejects the start with `tool-provisions-files` when the tool, or a middleware in its
+        /// chain, provisions files.
+        #[serde(
+            rename = "refuseProvisionedFiles",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        refuse_provisioned_files: bool,
         version: u8,
     },
     #[serde(rename = "resumeAttach")]
@@ -985,6 +998,12 @@ pub fn decode_client_text(bytes: &[u8]) -> Result<PublicClientMessage, PublicPro
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|_| invalid_client_message())?,
+            refuse_provisioned_files: fields
+                .remove("refuseProvisionedFiles")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid_client_message())?
+                .unwrap_or_default(),
             version: take_client_field(&mut fields, "version")?,
         },
         "resumeAttach" => PublicClientMessage::ResumeAttach {
@@ -2435,6 +2454,7 @@ mod tests {
             stderr: true,
             env_overlay: std::collections::BTreeMap::new(),
             expected_deployment_revision: None,
+            refuse_provisioned_files: false,
             version: 1,
         };
         let encoded = encode_text(&message).unwrap();
@@ -2466,14 +2486,17 @@ mod tests {
         let mut pinned = message.clone();
         let PublicClientMessage::ToolStart {
             expected_deployment_revision,
+            refuse_provisioned_files,
             ..
         } = &mut pinned
         else {
             unreachable!()
         };
         *expected_deployment_revision = Some(DeploymentRevision::new(7).unwrap());
+        *refuse_provisioned_files = true;
         let encoded = encode_text(&pinned).unwrap();
         assert!(encoded.contains("\"expectedDeploymentRevision\":7"));
+        assert!(encoded.contains("\"refuseProvisionedFiles\":true"));
         assert_eq!(decode_client_text(encoded.as_bytes()).unwrap(), pinned);
         for invalid in ["", "A=B"] {
             assert_eq!(

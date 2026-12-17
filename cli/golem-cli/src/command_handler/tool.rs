@@ -422,6 +422,7 @@ impl ToolCommandHandler {
                     stderr: args.stderr,
                     env_overlay: Default::default(),
                     expected_deployment_revision: None,
+                    refuse_provisioned_files: false,
                     version: INVOCATION_SESSION_VERSION,
                 }),
                 session_token: None,
@@ -646,6 +647,7 @@ impl ToolCommandHandler {
                     schedule_at,
                     expected_fingerprint: None,
                     expected_deployment_revision: None,
+                    refuse_provisioned_files: None,
                     env_overlay: Default::default(),
                 },
             )

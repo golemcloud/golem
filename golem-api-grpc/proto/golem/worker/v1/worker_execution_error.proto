@@ -50,6 +50,7 @@ message WorkerExecutionError {
     AgentNeverLive agent_never_live = 38;
     NeverLiveEffectRefused never_live_effect_refused = 39;
     DeploymentRevisionMismatch deployment_revision_mismatch = 40;
+    ToolProvisionsFiles tool_provisions_files = 41;
   }
 }
 
@@ -58,6 +59,12 @@ message WorkerExecutionError {
 message DeploymentRevisionMismatch {
   uint64 expected = 1;
   uint64 actual = 2;
+}
+
+// A tool invocation refused provisioned files, and the tool that admission selected, or a
+// middleware in its chain, provisions files. Nothing was accepted.
+message ToolProvisionsFiles {
+  string tool_name = 1;
 }
 
 message NotAnAgent {
