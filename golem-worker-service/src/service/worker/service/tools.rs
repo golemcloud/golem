@@ -738,13 +738,15 @@ impl WorkerService {
         })?;
         let activation = match activation {
             Some(activation) => activation,
+            // The caller is not authorized yet, so this lookup does not compare the expected
+            // revision: its mismatch would show the current deployment revision.
             None => {
                 self.resolve_tool_activation(
                     &state,
                     &identity,
                     &ToolBindingOwner::Declaration,
                     &name,
-                    expected_deployment_revision,
+                    None,
                     auth,
                 )
                 .await?

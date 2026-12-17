@@ -9147,6 +9147,46 @@ async fn authorized_hosted_tool_invocation_does_not_require_guest_reachability()
     assert!(!tool.fresh_owner);
 }
 
+/// A caller that is not authorized for the tool learns nothing from a stale deployment pin:
+/// the error is the one of the same request without the pin, also for a command that the
+/// current deployment does not have.
+#[test]
+async fn a_stale_deployment_pin_discloses_nothing_before_authorization() {
+    let harness = RestHarness::new(AgentMode::Durable);
+    let denied = auth_ctx_with_permissions(vec![]);
+    for command in ["current", "absent"] {
+        let mut errors = Vec::new();
+        for pin in [None, Some(DeploymentRevision::new(999).unwrap())] {
+            let mut request = harness.tool_request();
+            request.command_path = vec![command.to_string()];
+            request.expected_deployment_revision = pin;
+            errors.push(
+                harness
+                    .worker_service
+                    .invoke_tool_rest(
+                        harness.environment_id,
+                        request,
+                        Some(RestHarness::tool_key()),
+                        denied.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            );
+        }
+        assert_eq!(errors[0], errors[1], "command {command}");
+    }
+    assert!(
+        harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 async fn native_tool_fresh_owner_uses_tool_identity_and_native_wire_shape() {
     let harness = RestHarness::new(AgentMode::Durable);
