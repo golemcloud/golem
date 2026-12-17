@@ -6,7 +6,7 @@
 use super::McpOAuthError;
 use crate::services::account_usage::AccountUsageService;
 use crate::services::decision::{Decisions, environment_target_of, refused_check};
-use crate::services::deployment::environment_check;
+use crate::services::deployment::{authorize_environment_permission, environment_check};
 use crate::services::domain_registration::environment_owner;
 use crate::services::security_scheme::security_scheme_check;
 use golem_common::model::account::AccountId;
@@ -21,6 +21,7 @@ use golem_service_base::model::auth::AuthCtx;
 use http::Uri;
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct McpHttpPolicy {
     runtime_auth: Option<AuthCtx>,
     owner: AccountId,
@@ -64,13 +65,16 @@ impl McpHttpPolicy {
         })
     }
 
-    pub async fn inspection(
+    pub fn inspection(
         auth: &AuthCtx,
         environment: &Environment,
         usage: Arc<AccountUsageService>,
-        decisions: &Decisions,
     ) -> Result<Self, McpOAuthError> {
-        decide_inspection(auth, environment, decisions).await?;
+        for verb in [EnvironmentVerb::View, EnvironmentVerb::ViewDeployment] {
+            authorize_environment_permission(auth, environment, verb)
+                .map_err(|_| McpOAuthError::ImportNotFound)?;
+        }
+        authorize_environment_permission(auth, environment, EnvironmentVerb::ViewTools)?;
         Ok(Self {
             runtime_auth: None,
             owner: environment.owner_account_id,
@@ -142,7 +146,7 @@ pub(super) async fn decide_operator(
 
 /// Decides inspecting an MCP import of the current deployment of `environment`: today's view,
 /// deployment view and tool view checks, the first two hidden as "import not found".
-async fn decide_inspection(
+pub(super) async fn decide_inspection(
     auth: &AuthCtx,
     environment: &Environment,
     decisions: &Decisions,

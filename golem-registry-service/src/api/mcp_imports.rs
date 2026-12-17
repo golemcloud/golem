@@ -95,6 +95,9 @@ impl McpImportsApi {
         auth: AuthCtx,
         refresh: bool,
     ) -> ApiResult<Json<McpImportTools>> {
+        self.resolver
+            .decide_inspection(environment_id, &auth)
+            .await?;
         let observation = self
             .resolver
             .inspect(

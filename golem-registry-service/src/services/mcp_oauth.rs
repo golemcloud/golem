@@ -103,18 +103,17 @@ pub(crate) enum McpImportAuth {
 }
 
 impl McpImportAuth {
-    async fn policy(
+    fn policy(
         &self,
         environment: &Environment,
         usage: Arc<AccountUsageService>,
-        decisions: &Decisions,
     ) -> Result<http_policy::McpHttpPolicy, McpOAuthError> {
         match self {
             Self::Runtime(auth) => {
                 http_policy::McpHttpPolicy::runtime(auth.clone(), environment, usage)
             }
             Self::Operator(auth) => {
-                http_policy::McpHttpPolicy::inspection(auth, environment, usage, decisions).await
+                http_policy::McpHttpPolicy::inspection(auth, environment, usage)
             }
         }
     }
@@ -182,14 +181,28 @@ impl McpOAuthService {
             .await
     }
 
+    /// Decides an operator's inspection of the MCP imports of `environment_id` for a REST
+    /// request: one decision with its audit record. The inspection's own policy then makes
+    /// today's checks again without a record, as for the worker service and the periodic
+    /// refresh.
+    pub(crate) async fn decide_inspection(
+        &self,
+        environment_id: EnvironmentId,
+        auth: &AuthCtx,
+    ) -> Result<(), McpOAuthError> {
+        let environment = self.environment(environment_id).await?;
+        http_policy::decide_inspection(auth, &environment, &self.decisions).await
+    }
+
+    /// The context of one declared import of a preview, under the preview's `policy`, which
+    /// [`Self::preview_policy`] decided once for the whole preview.
     pub(crate) async fn preview_context(
         &self,
         environment_id: EnvironmentId,
         deployment: McpImportDeployment,
-        auth: &AuthCtx,
+        policy: http_policy::McpHttpPolicy,
         transport_limits: golem_mcp_import::transport::Limits,
     ) -> Result<McpRuntimeContext, McpOAuthError> {
-        let policy = self.preview_policy(environment_id, auth).await?;
         let (import, inline) = deployment
             .into_parts(environment_id)
             .map_err(TransportError::InvalidInput)?;
@@ -212,9 +225,7 @@ impl McpOAuthService {
         transport_limits: golem_mcp_import::transport::Limits,
     ) -> Result<McpRuntimeContext, McpOAuthError> {
         let environment = self.environment(source.environment_id).await?;
-        let policy = auth
-            .policy(&environment, self.usage.clone(), &self.decisions)
-            .await?;
+        let policy = auth.policy(&environment, self.usage.clone())?;
         self.context(&source.into(), policy, None, transport_limits)
             .await
     }
@@ -657,9 +668,7 @@ impl McpOAuthService {
         used_generation: Option<uuid::Uuid>,
     ) -> Result<(), McpOAuthError> {
         let environment = self.environment(source.environment_id).await?;
-        let policy = auth
-            .policy(&environment, self.usage.clone(), &self.decisions)
-            .await?;
+        let policy = auth.policy(&environment, self.usage.clone())?;
         let resolved = self.resolve_import(source, environment).await?;
         let uri = resolved
             .import

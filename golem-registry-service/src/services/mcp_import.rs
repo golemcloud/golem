@@ -227,9 +227,10 @@ impl McpImportResolver {
         auth: AuthCtx,
     ) -> Result<McpImportPreview, McpImportResolverError> {
         let deadline = tokio::time::Instant::now() + self.inner.config.operation_timeout;
-        tokio::time::timeout_at(deadline, self.oauth.preview_policy(environment_id, &auth))
-            .await
-            .map_err(|_| McpImportResolverError::Timeout)??;
+        let policy =
+            tokio::time::timeout_at(deadline, self.oauth.preview_policy(environment_id, &auth))
+                .await
+                .map_err(|_| McpImportResolverError::Timeout)??;
         if imports.len() > 128
             || native_names.len() > self.inner.config.projection.max_tools
             || serde_json::to_vec(&(&imports, &native_names))
@@ -261,7 +262,12 @@ impl McpImportResolver {
                     .map_err(|_| McpImportResolverError::Fetch("resolver stopped".into()))?;
                 let mut context = self
                     .oauth
-                    .preview_context(environment_id, import, &auth, self.inner.config.transport)
+                    .preview_context(
+                        environment_id,
+                        import,
+                        policy.clone(),
+                        self.inner.config.transport,
+                    )
                     .await
                     .map_err(McpImportResolverError::from)?;
                 let listing = context
@@ -375,6 +381,23 @@ impl McpImportResolver {
         )
         .await
         .map(|(_, observation)| observation)
+    }
+
+    /// Decides an operator's inspection of the imports of `environment_id` for a REST request,
+    /// before [`Self::inspect`]: one decision with its audit record. The inspection for the
+    /// worker service and the periodic refresh make today's checks without a record.
+    pub async fn decide_inspection(
+        &self,
+        environment_id: EnvironmentId,
+        auth: &AuthCtx,
+    ) -> Result<(), McpImportResolverError> {
+        tokio::time::timeout(
+            self.inner.config.operation_timeout,
+            self.oauth.decide_inspection(environment_id, auth),
+        )
+        .await
+        .map_err(|_| McpImportResolverError::Timeout)??;
+        Ok(())
     }
 
     pub async fn inspect(

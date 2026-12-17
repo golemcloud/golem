@@ -413,6 +413,27 @@ impl Fixture {
             .unwrap()
     }
 
+    /// The operations of the audit records that the registry wrote since the last call, sorted.
+    async fn take_audit_operations(&self) -> Vec<String> {
+        let rows = self
+            .pool
+            .with_ro("mcp-resolver-test", "audit")
+            .fetch_all(sqlx::query("SELECT operation FROM audit_staging"))
+            .await
+            .unwrap();
+        self.pool
+            .with_rw("mcp-resolver-test", "audit")
+            .execute(sqlx::query("DELETE FROM audit_staging"))
+            .await
+            .unwrap();
+        let mut operations: Vec<String> = rows
+            .iter()
+            .map(|row| row.try_get("operation").unwrap())
+            .collect();
+        operations.sort();
+        operations
+    }
+
     fn resolver(&self, config: McpImportResolverConfig) -> McpImportResolver {
         McpImportResolver::new(self.services.mcp_oauth_service.clone(), config).unwrap()
     }
@@ -451,6 +472,37 @@ impl Fixture {
 
 fn tool(name: &str) -> Value {
     json!({"name":name, "inputSchema":{"type":"object", "properties":{}, "additionalProperties":false}})
+}
+
+/// A caller of another account that holds `verbs` on the fixture's environment.
+fn environment_operator(verbs: &[EnvironmentVerb]) -> AuthCtx {
+    let email = AccountEmail::new("collaborator@test.invalid");
+    let recipient = RecipientPattern::Account {
+        account: email.clone(),
+    };
+    let owner = RegistryServiceConfig::default().initial_accounts["root"]
+        .email
+        .clone();
+    let grants: Vec<_> = verbs
+        .iter()
+        .map(|verb| {
+            PermissionPattern::Environment(ClassPermissionPattern {
+                verb: Some(*verb),
+                owner: EnvironmentOwnerPattern::Environment {
+                    account: owner.clone(),
+                    application: ApplicationName("imports".into()),
+                    environment: EnvironmentName("test".into()),
+                },
+                recipient: recipient.clone(),
+                resource: EnvironmentResourcePattern::Any,
+            })
+        })
+        .collect();
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email,
+        EffectiveSurface::from_grants(&grants, &[], &[], &[], &recipient).unwrap(),
+    )
 }
 
 fn declaration(url: &str) -> McpImportDeployment {
@@ -1204,6 +1256,96 @@ async fn operator_inspection_requires_both_permissions_and_bills_environment_own
         Err(McpImportResolverError::OAuth(error)) if matches!(error.as_ref(), McpOAuthError::AccountUsage(AccountUsageError::LimitExceeded(_)))
     ));
     assert_eq!(upstream.count(), 1, "quota is checked before dispatch");
+}
+
+/// An operator's inspection through the REST API is one decision with one audit record. The same
+/// inspection for the worker service, and the periodic refresh of the view that it caches, make
+/// today's checks without a record.
+#[test]
+#[timeout("30s")]
+async fn only_the_rest_inspection_of_an_import_writes_an_audit_record() {
+    use poem::test::TestClient;
+
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let resolver = Arc::new(fixture.resolver(McpImportResolverConfig {
+        refresh_interval: Duration::from_secs(1),
+        cache_ttl: Duration::from_secs(60),
+        ..Default::default()
+    }));
+    let mut tasks = JoinSet::new();
+    McpImportResolver::start_background_tasks(&resolver, &mut tasks);
+    let operator = environment_operator(&[
+        EnvironmentVerb::View,
+        EnvironmentVerb::ViewDeployment,
+        EnvironmentVerb::ViewTools,
+    ]);
+    fixture.take_audit_operations().await;
+
+    upstream.reply(200, json!({"tools":[tool("first")]}));
+    resolver
+        .inspect(fixture.source.clone(), operator, false)
+        .await
+        .unwrap();
+    upstream.reply(200, json!({"tools":[tool("refreshed")]}));
+    wait_for_requests(&upstream, 2).await;
+    tasks.shutdown().await;
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+
+    let api = TestClient::new(crate::api::make_open_api_service(&fixture.services));
+    let bearer = format!(
+        "Bearer {}",
+        RegistryServiceConfig::default().initial_accounts["root"]
+            .token
+            .as_ref()
+            .unwrap()
+            .secret()
+    );
+    upstream.reply(200, json!({"tools":[tool("first")]}));
+    api.get(format!(
+        "/v1/envs/{}/deployments/1/mcp-imports/0/tools",
+        fixture.source.environment_id
+    ))
+    .header("Authorization", &bearer)
+    .send()
+    .await
+    .assert_status_is_ok();
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["inspect-mcp-import"]
+    );
+}
+
+/// A preview is one decision with one audit record, however many imports it reads.
+#[test]
+#[timeout("30s")]
+async fn a_preview_of_two_imports_writes_one_audit_record() {
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let resolver = fixture.resolver(Default::default());
+    let deployer = environment_operator(&[
+        EnvironmentVerb::View,
+        EnvironmentVerb::Deploy,
+        EnvironmentVerb::ViewTools,
+    ]);
+    fixture.take_audit_operations().await;
+
+    upstream.reply(200, json!({"tools":[tool("first")]}));
+    upstream.reply(200, json!({"tools":[tool("second")]}));
+    resolver
+        .preview(
+            fixture.source.environment_id,
+            vec![declaration(&upstream.url), declaration(&upstream.url)],
+            vec![],
+            deployer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(upstream.count(), 2);
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["preview-mcp-import"]
+    );
 }
 
 #[test]
