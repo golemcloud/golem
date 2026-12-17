@@ -22,6 +22,7 @@ use crate::repo::account_resource_override::{
     OverridePolicyViolation, SetAccountResourceOverrideError,
 };
 use crate::repo::model::account_resource_override::AccountResourceOverrideDimension;
+use crate::services::decision::refused_check;
 use golem_common::model::account::{Account, AccountId};
 use golem_common::model::account_usage::{
     AdminResourceGrantChange, AdminResourceGrantDimension, MemoryLimit, SetAdminResourceGrant,
@@ -397,7 +398,9 @@ impl AccountResourceOverrideService {
     }
 
     /// Decides clearing an override, as [`Self::authorize_owner`] does. A clear also reads the
-    /// account's plan, so its one decision also makes today's plan check. Returns the account.
+    /// account's plan, so its one decision also makes today's plan check. Today's code checks the
+    /// owner before the plan, so a caller that is not the owner and may not view the plan gets
+    /// "owners only". Returns the account.
     async fn authorize_clear(
         &self,
         account_id: AccountId,
@@ -409,18 +412,25 @@ impl AccountResourceOverrideService {
             .get_unchecked(account_id)
             .await
             .map_err(map_account_error(account_id))?;
-        self.account_service
+        let view_plan = account_permission_target(&account.email, AccountVerb::ViewPlan);
+        let decided = self
+            .account_service
             .decide_on_account(
                 auth,
                 operation,
                 &account,
                 vec![
                     account_usage_permission_target(&account.email, AccountUsageVerb::Update),
-                    account_permission_target(&account.email, AccountVerb::ViewPlan),
+                    view_plan.clone(),
                 ],
             )
-            .await
-            .map_err(map_account_error(account_id))?;
+            .await;
+        if let Err(AccountError::Unauthorized(error)) = &decided
+            && refused_check(error) == Some(&view_plan)
+        {
+            ensure_account_owner(account_id, auth)?;
+        }
+        decided.map_err(map_account_error(account_id))?;
         ensure_account_owner(account_id, auth)?;
         Ok(account)
     }
@@ -511,7 +521,7 @@ mod tests {
     use golem_common::model::plan::PlanId;
     use golem_service_base::model::auth::UserAuthCtx;
     use std::collections::BTreeSet;
-    use test_r::test;
+    use test_r::{test, timeout};
 
     #[test]
     fn only_the_account_owner_can_mutate_per_agent_limits() {
@@ -580,6 +590,88 @@ mod tests {
         assert!(matches!(
             ensure_admin(&impersonation),
             Err(AccountResourceOverrideError::AdminOnly)
+        ));
+    }
+
+    /// Today's code checks the owner of the account before it reads the plan. A caller that is
+    /// not the owner gets "owners only", whether or not it may view the plan; the owner without
+    /// the plan's view gets the plan check's 403.
+    #[test]
+    #[timeout("120s")]
+    async fn a_clear_checks_the_owner_before_the_plan() {
+        use crate::bootstrap::Services;
+        use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
+        use golem_common::config::{DbConfig, DbSqliteConfig};
+        use golem_common::model::card::parse_permission;
+        use golem_common::model::card::recipient::RecipientPattern;
+        use golem_service_base::config::BlobStorageConfig;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = RegistryServiceConfig {
+            db: DbConfig::Sqlite(DbSqliteConfig {
+                database: directory
+                    .path()
+                    .join("registry.db")
+                    .to_string_lossy()
+                    .into(),
+                max_connections: 4,
+                foreign_keys: true,
+            }),
+            login: LoginConfig::Disabled(golem_schema::Empty {}),
+            blob_storage: BlobStorageConfig::default_in_memory(),
+            component_compilation: ComponentCompilationConfig::Disabled(golem_schema::Empty {}),
+            ..Default::default()
+        };
+        let root = config.initial_accounts["root"].clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        let services = Services::new_without_component_builtins(&config, &mut tasks)
+            .await
+            .unwrap();
+        let email = AccountEmail::new("caller@test.invalid");
+        let caller = |account_id: AccountId, grants: &[&str]| {
+            let grants = grants
+                .iter()
+                .map(|grant| parse_permission(grant).unwrap())
+                .collect::<Vec<_>>();
+            let holder = RecipientPattern::Account {
+                account: email.clone(),
+            };
+            AuthCtx::User(UserAuthCtx {
+                account_id,
+                account_email: email.clone(),
+                account_plan_id: PlanId::new(),
+                account_roles: BTreeSet::new(),
+                effective_surface: EffectiveSurface::from_grants(&grants, &[], &[], &[], &holder)
+                    .unwrap(),
+                delegation_surface: None,
+                authenticated_by: None,
+            })
+        };
+        let view = "account(initial@user) @ caller@test.invalid : view :";
+        let update = "account.usage(initial@user) @ caller@test.invalid : update :";
+        let view_plan = "account(initial@user) @ caller@test.invalid : view-plan :";
+        let view_plan_check = account_permission_target(&root.email, AccountVerb::ViewPlan);
+        let clear = async |auth: AuthCtx| {
+            services
+                .account_resource_override_service
+                .clear_max_disk_space_per_worker(root.id, &auth)
+                .await
+        };
+
+        for grants in [vec![view, update], vec![view, update, view_plan]] {
+            assert!(
+                matches!(
+                    clear(caller(AccountId::new(), &grants)).await,
+                    Err(AccountResourceOverrideError::OwnerOnly)
+                ),
+                "{grants:?}"
+            );
+        }
+        assert!(matches!(
+            clear(caller(root.id, &[view, update])).await,
+            Err(AccountResourceOverrideError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(check)
+            )) if *check == view_plan_check
         ));
     }
 
