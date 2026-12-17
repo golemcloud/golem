@@ -55,8 +55,8 @@ use golem_common::model::application::ApplicationId;
 use golem_common::model::auth::TokenId;
 use golem_common::model::authority::{
     AuthorizationRequest, CardTokenId, CatalogOperation, Decision, Denial, DesignatedKind,
-    Destination, GrantorCard, InvocationOwner, InvocationTarget, Operation, OperationPart, Owner,
-    PromiseOwner, Resource, Scope, Target, TargetKind,
+    Destination, EnvironmentTarget, GrantorCard, InvocationOwner, InvocationTarget, Operation,
+    OperationPart, Owner, PromiseOwner, Resource, Scope, Target, TargetKind,
 };
 use golem_common::model::caller::{AccountAuthentication, Caller, Principal, TokenProvenance};
 use golem_common::model::card::CardId;
@@ -388,6 +388,85 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         PublishPackage | ReadPackage | DePublishPackage | RestorePackage | DeprecatePackage
         | AttachPackageCard => true,
         InstallCard | RevokeCard | InspectCard | ListCardTokens => true,
+        // Registry management.
+        ViewAccount
+        | DeleteAccount
+        | SetAccountPlan
+        | ViewAccountPlan
+        | ViewAccountUsage
+        | UpdateAccountUsage
+        | ViewStorageOverride
+        | SetStorageOverride
+        | ClearStorageOverride
+        | ViewMemoryOverride
+        | SetMemoryOverride
+        | ClearMemoryOverride
+        | ViewApplication
+        | UpdateApplication
+        | DeleteApplication
+        | ListApplications
+        | ViewEnvironment
+        | UpdateEnvironment
+        | DeleteEnvironment
+        | ListEnvironments
+        | ListVisibleEnvironments
+        | RollbackEnvironment
+        | ListEnvironmentDeployments
+        | ViewEnvironmentDeployment
+        | ViewEnvironmentDeploymentPlan
+        | ViewDeploymentSummary
+        | ViewDeployedAgentType
+        | ListDeployedAgentTypes
+        | ViewDeployedTool
+        | ListDeployedTools
+        | ListDeployedToolMiddlewares
+        | ViewAgentType
+        | ViewComponent
+        | ViewComponentRevision
+        | CreateComponent
+        | UpdateComponent
+        | DeleteComponent
+        | ListComponents
+        | UploadInitialAgentFile
+        | ViewHostRegistration
+        | DeleteHostRegistration
+        | ListHostRegistrations
+        | ViewHttpApiDeployment
+        | ViewHttpApiDeploymentRevision
+        | ListHttpApiDeployments
+        | CreateHttpApiDeployment
+        | UpdateHttpApiDeployment
+        | DeleteHttpApiDeployment
+        | ViewMcpDeployment
+        | ViewMcpDeploymentRevision
+        | ListMcpDeployments
+        | CreateMcpDeployment
+        | UpdateMcpDeployment
+        | DeleteMcpDeployment
+        | ViewPermissionShare
+        | CreatePermissionShare
+        | UpdatePermissionShare
+        | DeletePermissionShare
+        | ListPermissionShares
+        | ViewResourceDefinition
+        | ViewResourceDefinitionRevision
+        | ListResourceDefinitions
+        | CreateResourceDefinition
+        | UpdateResourceDefinition
+        | DeleteResourceDefinition
+        | ViewRetryPolicy
+        | ListRetryPolicies
+        | CreateRetryPolicy
+        | UpdateRetryPolicy
+        | DeleteRetryPolicy
+        | ViewSecurityScheme
+        | ListSecuritySchemes
+        | CreateSecurityScheme
+        | UpdateSecurityScheme
+        | DeleteSecurityScheme
+        | ManageMcpOauth
+        | InspectMcpImport
+        | PreviewMcpImport => true,
     }
 }
 
@@ -719,6 +798,9 @@ pub enum AuditResource {
     },
     /// Any one method of the agent, as a methodless upsert asks for.
     AnyOneMethod,
+    Revision {
+        revision: u64,
+    },
 }
 
 impl From<&Resource> for AuditResource {
@@ -763,6 +845,9 @@ impl From<&Resource> for AuditResource {
                 token_id: *token_id,
             },
             Resource::AnyOneMethod => AuditResource::AnyOneMethod,
+            Resource::Revision(revision) => AuditResource::Revision {
+                revision: *revision,
+            },
         }
     }
 }
@@ -814,6 +899,16 @@ impl AuditTarget {
         };
         AuditTarget::new(TargetKind::Invocation, invocation.invocation_id.to_string())
             .owned_by(owner)
+    }
+
+    /// `target`, placed in `environment`.
+    fn in_environment(environment: &EnvironmentTarget, target: AuditTarget) -> Self {
+        Self {
+            account_id: Some(environment.account_id),
+            application_id: Some(environment.application_id),
+            environment_id: Some(environment.environment_id),
+            ..target
+        }
     }
 
     fn of_owner(owner: &Owner) -> Self {
@@ -871,15 +966,21 @@ impl From<&Target> for AuditTarget {
                     application.application_id.to_string(),
                 )
             },
-            Target::Environment(environment) => Self {
-                account_id: Some(environment.account_id),
-                application_id: Some(environment.application_id),
-                environment_id: Some(environment.environment_id),
-                ..AuditTarget::new(
+            Target::Environment(environment) => Self::in_environment(
+                environment,
+                AuditTarget::new(
                     TargetKind::Environment,
                     environment.environment_id.to_string(),
-                )
-            },
+                ),
+            ),
+            Target::Component(component) => Self::in_environment(
+                &component.environment,
+                AuditTarget::new(TargetKind::Component, component.component_name.to_string()),
+            ),
+            Target::AgentType(agent_type) => Self::in_environment(
+                &agent_type.environment,
+                AuditTarget::new(TargetKind::AgentType, agent_type.agent_type.to_string()),
+            ),
         }
     }
 }
@@ -898,5 +999,7 @@ fn target_kind_label(kind: TargetKind) -> &'static str {
         TargetKind::Account => "account",
         TargetKind::Application => "application",
         TargetKind::Environment => "environment",
+        TargetKind::Component => "component",
+        TargetKind::AgentType => "agent-type",
     }
 }

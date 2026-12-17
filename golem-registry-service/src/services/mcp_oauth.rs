@@ -17,7 +17,7 @@ use crate::repo::model::security_scheme::SecuritySchemeRepoError;
 use crate::repo::security_scheme::SecuritySchemeRepo;
 use crate::services::account_usage::AccountUsageService;
 use crate::services::account_usage::error::AccountUsageError;
-use crate::services::security_scheme::authorize_security_scheme_permission;
+use crate::services::decision::Decisions;
 use golem_common::model::account::AccountId;
 use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::mcp_import::{
@@ -103,17 +103,18 @@ pub(crate) enum McpImportAuth {
 }
 
 impl McpImportAuth {
-    fn policy(
+    async fn policy(
         &self,
         environment: &Environment,
         usage: Arc<AccountUsageService>,
+        decisions: &Decisions,
     ) -> Result<http_policy::McpHttpPolicy, McpOAuthError> {
         match self {
             Self::Runtime(auth) => {
                 http_policy::McpHttpPolicy::runtime(auth.clone(), environment, usage)
             }
             Self::Operator(auth) => {
-                http_policy::McpHttpPolicy::inspection(auth, environment, usage)
+                http_policy::McpHttpPolicy::inspection(auth, environment, usage, decisions).await
             }
         }
     }
@@ -134,6 +135,7 @@ pub struct McpOAuthService {
     grants: Arc<dyn McpOAuthGrantRepo>,
     limits: oauth::Limits,
     usage: Arc<AccountUsageService>,
+    decisions: Decisions,
     #[cfg(test)]
     trusted_certificate: std::sync::RwLock<Option<reqwest::Certificate>>,
 }
@@ -159,15 +161,13 @@ impl ResolvedImport {
         ))
     }
 
-    fn authorize_operator(&self, auth: &AuthCtx) -> Result<(), McpOAuthError> {
+    async fn authorize_operator(
+        &self,
+        auth: &AuthCtx,
+        decisions: &Decisions,
+    ) -> Result<(), McpOAuthError> {
         let (scheme, _) = self.oauth()?;
-        authorize_security_scheme_permission(
-            auth,
-            &self.environment,
-            Some(&scheme.name),
-            golem_common::model::card::EnvironmentSecuritySchemeVerb::Update,
-        )?;
-        Ok(())
+        http_policy::decide_operator(auth, &self.environment, &scheme.name, decisions).await
     }
 }
 
@@ -178,7 +178,8 @@ impl McpOAuthService {
         auth: &AuthCtx,
     ) -> Result<http_policy::McpHttpPolicy, McpOAuthError> {
         let environment = self.environment(environment_id).await?;
-        http_policy::McpHttpPolicy::preview(auth, &environment, self.usage.clone())
+        http_policy::McpHttpPolicy::preview(auth, &environment, self.usage.clone(), &self.decisions)
+            .await
     }
 
     pub(crate) async fn preview_context(
@@ -211,7 +212,9 @@ impl McpOAuthService {
         transport_limits: golem_mcp_import::transport::Limits,
     ) -> Result<McpRuntimeContext, McpOAuthError> {
         let environment = self.environment(source.environment_id).await?;
-        let policy = auth.policy(&environment, self.usage.clone())?;
+        let policy = auth
+            .policy(&environment, self.usage.clone(), &self.decisions)
+            .await?;
         self.context(&source.into(), policy, None, transport_limits)
             .await
     }
@@ -294,6 +297,7 @@ impl McpOAuthService {
         grants: Arc<dyn McpOAuthGrantRepo>,
         limits: oauth::Limits,
         usage: Arc<AccountUsageService>,
+        decisions: Decisions,
     ) -> Self {
         Self {
             environments,
@@ -302,6 +306,7 @@ impl McpOAuthService {
             grants,
             limits,
             usage,
+            decisions,
             #[cfg(test)]
             trusted_certificate: std::sync::RwLock::new(None),
         }
@@ -335,7 +340,9 @@ impl McpOAuthService {
             &resolved.environment,
             &scheme.name,
             self.usage.clone(),
-        )?;
+            &self.decisions,
+        )
+        .await?;
         Ok(self.sender(policy)?)
     }
 
@@ -366,7 +373,7 @@ impl McpOAuthService {
         auth: &AuthCtx,
     ) -> Result<(SecuritySchemeName, McpOAuthGrantStatus), McpOAuthError> {
         let resolved = self.resolve_target(&target.into()).await?;
-        resolved.authorize_operator(auth)?;
+        resolved.authorize_operator(auth, &self.decisions).await?;
         let (scheme, key) = resolved.oauth()?;
         let status = self
             .grants
@@ -458,7 +465,7 @@ impl McpOAuthService {
     ) -> Result<Url, McpOAuthError> {
         let target = target.into();
         let resolved = self.resolve_target(&target).await?;
-        resolved.authorize_operator(auth)?;
+        resolved.authorize_operator(auth, &self.decisions).await?;
         let (scheme, key) = resolved.oauth()?;
         let issuer = scheme
             .provider_type
@@ -499,7 +506,7 @@ impl McpOAuthService {
         let request = client.authorize(&scopes)?;
         // Discovery can take time; do not bind consent to a retired scheme.
         let current = self.resolve_target(&target).await?;
-        current.authorize_operator(auth)?;
+        current.authorize_operator(auth, &self.decisions).await?;
         if current.oauth()?.1 != key {
             return Err(McpOAuthError::ContextChanged);
         }
@@ -550,7 +557,7 @@ impl McpOAuthService {
                 return Err(McpOAuthError::InvalidCallback);
             }
             let resolved = self.resolve_target(&session.target).await?;
-            resolved.authorize_operator(auth)?;
+            resolved.authorize_operator(auth, &self.decisions).await?;
             let (scheme, key) = resolved.oauth()?;
             if key != claim.key {
                 return Err(McpOAuthError::ContextChanged);
@@ -579,7 +586,7 @@ impl McpOAuthService {
                 .await?;
             let tokens = tokens(token, issued_at, session.clone(), None)?;
             let current = self.resolve_target(&session.target).await?;
-            current.authorize_operator(auth)?;
+            current.authorize_operator(auth, &self.decisions).await?;
             if current.oauth()?.1 != key {
                 return Err(McpOAuthError::ContextChanged);
             }
@@ -608,7 +615,7 @@ impl McpOAuthService {
         auth: &AuthCtx,
     ) -> Result<SecuritySchemeName, McpOAuthError> {
         let resolved = self.resolve_target(&target.into()).await?;
-        resolved.authorize_operator(auth)?;
+        resolved.authorize_operator(auth, &self.decisions).await?;
         let (scheme, key) = resolved.oauth()?;
         self.grants.revoke(&key).await?;
         Ok(scheme.name.clone())
@@ -650,7 +657,9 @@ impl McpOAuthService {
         used_generation: Option<uuid::Uuid>,
     ) -> Result<(), McpOAuthError> {
         let environment = self.environment(source.environment_id).await?;
-        let policy = auth.policy(&environment, self.usage.clone())?;
+        let policy = auth
+            .policy(&environment, self.usage.clone(), &self.decisions)
+            .await?;
         let resolved = self.resolve_import(source, environment).await?;
         let uri = resolved
             .import

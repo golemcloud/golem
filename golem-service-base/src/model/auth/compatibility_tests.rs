@@ -316,6 +316,148 @@ async fn todays_error_names_a_check_that_does_not_belong_to_its_part() {
     );
 }
 
+/// `account.permission-share(<owner>) : <verb> : team-access`, as today's share calls check it.
+fn share_check(
+    owner: &str,
+    verb: golem_common::model::card::AccountPermissionShareVerb,
+) -> PermissionTarget {
+    PermissionTarget::AccountPermissionShare(ClassPermissionTarget {
+        verb: Some(verb),
+        owner: golem_common::model::card::owner::AccountOwnerPattern::Account {
+            account: golem_common::model::account::AccountEmail::new(owner.to_string()),
+        },
+        resource: golem_common::model::card::AccountPermissionShareResourcePattern::Name(
+            golem_common::model::permission_share::PermissionShareName("team-access".to_string()),
+        ),
+    })
+}
+
+fn share_view(owner: &str) -> PermissionTarget {
+    share_check(
+        owner,
+        golem_common::model::card::AccountPermissionShareVerb::View,
+    )
+}
+
+fn view_share() -> AuthorizationRequest {
+    share_request(CatalogOperation::ViewPermissionShare)
+}
+
+fn share_request(operation: CatalogOperation) -> AuthorizationRequest {
+    AuthorizationRequest::new(
+        caller(),
+        Operation::single(
+            operation,
+            Resource::Name("team-access".to_string()),
+            Target::Account(golem_common::model::authority::AccountTarget {
+                account_id: AccountId(Uuid::from_u128(1)),
+            }),
+        )
+        .unwrap(),
+    )
+}
+
+/// A share is visible to its owner or to its recipient: one decision, with today's two
+/// alternatives in order. A caller that may see it as neither gets the error of the recipient's
+/// check, which today's code tries last.
+#[test]
+async fn a_part_with_alternatives_is_allowed_by_either_and_refused_with_the_last_error() {
+    let owner_view = "account.permission-share(owner) @ acme : view : team-access";
+    let recipient_view = "account.permission-share(recipient) @ acme : view : team-access";
+    let checks = || {
+        vec![PartChecks::AnyChecks(vec![
+            vec![share_view("owner")],
+            vec![share_view("recipient")],
+        ])]
+    };
+    for (grants, allowed) in [
+        (vec![], false),
+        (vec![owner_view], true),
+        (vec![recipient_view], true),
+        (vec![owner_view, recipient_view], true),
+    ] {
+        let auth = user(&grants);
+        let authorizer = CompatibilityAuthorizer::new(&auth, checks());
+        let decision = authorizer.decide(&view_share()).await;
+        assert_eq!(
+            matches!(decision, Decision::Allow(_)),
+            allowed,
+            "{grants:?}"
+        );
+        if !allowed {
+            assert_eq!(
+                format!("{:?}", authorizer.todays_error(&view_share())),
+                format!(
+                    "{:?}",
+                    auth.authorize_permission(&share_view("recipient"))
+                        .unwrap_err()
+                )
+            );
+        }
+    }
+
+    // No alternative, or an empty one, allows nobody.
+    let auth = user(&[owner_view, recipient_view]);
+    for checks in [
+        vec![PartChecks::AnyChecks(Vec::new())],
+        vec![PartChecks::AnyChecks(vec![Vec::new()])],
+    ] {
+        let authorizer = CompatibilityAuthorizer::new(&auth, checks);
+        assert!(matches!(
+            authorizer.decide(&view_share()).await,
+            Decision::Deny(_)
+        ));
+    }
+}
+
+/// A share's update is one part: its view by its owner or by its recipient, then its update by
+/// its owner. A caller that may see the share but not update it gets the update's refusal,
+/// whichever view it passes, as today; a caller that may see it as neither gets the refusal of
+/// the recipient's view, which today's code tries last.
+#[test]
+async fn a_refused_part_with_alternatives_answers_with_the_list_that_passed_the_most_checks() {
+    use golem_common::model::card::AccountPermissionShareVerb::Update;
+
+    let owner_view = "account.permission-share(owner) @ acme : view : team-access";
+    let recipient_view = "account.permission-share(recipient) @ acme : view : team-access";
+    let update = "account.permission-share(owner) @ acme : update : team-access";
+    let checks = || {
+        vec![PartChecks::AnyChecks(vec![
+            vec![share_view("owner"), share_check("owner", Update)],
+            vec![share_view("recipient"), share_check("owner", Update)],
+        ])]
+    };
+    let request = || share_request(CatalogOperation::UpdatePermissionShare);
+    for (grants, refused) in [
+        (vec![], Some(share_view("recipient"))),
+        (vec![update], Some(share_view("recipient"))),
+        (vec![owner_view], Some(share_check("owner", Update))),
+        (vec![recipient_view], Some(share_check("owner", Update))),
+        (
+            vec![owner_view, recipient_view],
+            Some(share_check("owner", Update)),
+        ),
+        (vec![owner_view, update], None),
+        (vec![recipient_view, update], None),
+    ] {
+        let auth = user(&grants);
+        let authorizer = CompatibilityAuthorizer::new(&auth, checks());
+        let decision = authorizer.decide(&request()).await;
+        assert_eq!(
+            matches!(decision, Decision::Allow(_)),
+            refused.is_none(),
+            "{grants:?}"
+        );
+        if let Some(refused) = refused {
+            assert_eq!(
+                format!("{:?}", authorizer.todays_error(&request())),
+                format!("{:?}", auth.authorize_permission(&refused).unwrap_err()),
+                "{grants:?}"
+            );
+        }
+    }
+}
+
 /// Keeps every audit record that it stores.
 #[derive(Default)]
 struct KeepingSink(std::sync::Mutex<Vec<audit::AuditRecord>>);

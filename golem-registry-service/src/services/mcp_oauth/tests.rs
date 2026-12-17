@@ -138,6 +138,7 @@ impl Fixture {
                     false,
                     crate::services::account_usage::BLOB_STORAGE_RECONCILIATION_INTERVAL,
                 )),
+                crate::services::decision::test_decisions(),
             ),
             pool,
             source: McpImportSource {

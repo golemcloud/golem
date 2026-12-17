@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{ComponentError, environment_from_component_record};
+use super::{ComponentError, component_check, environment_from_component_record};
 use crate::metrics::storage::record_component_uploaded;
 use crate::repo::component::ComponentRepo;
 use crate::repo::model::card::CardRecord;
@@ -21,9 +21,11 @@ use crate::services::account_usage::AccountUsageService;
 use crate::services::component::utils::{ComponentFilesArchiveReader, map_archive_stream_error};
 use crate::services::component_compilation::ComponentCompilationService;
 use crate::services::component_object_store::ComponentObjectStore;
-use crate::services::deployment::authorize_environment_permission;
+use crate::services::decision::{Decisions, component_target, hide_refusal};
+use crate::services::deployment::environment_check;
 use crate::services::environment::EnvironmentError;
 use crate::services::environment::EnvironmentService;
+use crate::services::environment::environment_view_check;
 use crate::services::environment_plugin_grant::{
     EnvironmentPluginGrantError, EnvironmentPluginGrantService,
 };
@@ -41,11 +43,11 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigSource;
 use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::agent::{AgentFileContentHash, AgentTypeName, InitialAgentFileUpload};
-use golem_common::model::card::owner::ComponentOwnerPattern;
+use golem_common::model::authority::{CatalogOperation, Operation, Resource};
 use golem_common::model::card::{
-    CardManagedBy, CardManagedByAgentInitial, CardManagedByComponentInitial, ClassPermissionTarget,
-    ComponentResourcePattern, ComponentVerb, DelegationSurface, EnvironmentVerb, PermissionTarget,
-    PolymorphicCard, permission_card_envelope,
+    CardManagedBy, CardManagedByAgentInitial, CardManagedByComponentInitial,
+    ComponentResourcePattern, ComponentVerb, DelegationSurface, EnvironmentVerb, PolymorphicCard,
+    permission_card_envelope,
 };
 use golem_common::model::component::{
     AgentFilePath, ArchiveFilePath, ComponentCreation, ComponentId, ComponentName,
@@ -73,7 +75,7 @@ use golem_common::schema::tool::ToolMiddleware;
 use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use golem_common::schema::validation::{is_equivalent_cross_graph, validate_value};
 use golem_schema::schema::render::from_untrusted_json_value;
-use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
+use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::component::Component;
 use golem_service_base::replayable_stream::{ContentHash, ReplayableStream};
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
@@ -119,6 +121,7 @@ pub struct ComponentWriteService {
     component_file_upload_limiter: ComponentFileUploadLimiter,
     max_uncompressed_file_size: u64,
     max_uncompressed_archive_size: u64,
+    decisions: Decisions,
 }
 
 impl ComponentWriteService {
@@ -134,6 +137,7 @@ impl ComponentWriteService {
         max_concurrent_component_files: NonZeroUsize,
         max_uncompressed_file_size: u64,
         max_uncompressed_archive_size: u64,
+        decisions: Decisions,
     ) -> Self {
         Self {
             component_repo,
@@ -149,7 +153,66 @@ impl ComponentWriteService {
             ),
             max_uncompressed_file_size,
             max_uncompressed_archive_size,
+            decisions,
         }
+    }
+
+    /// The environment `environment_id`, without an access check, as the parent of a component
+    /// write: a missing environment is "parent environment not found".
+    async fn parent_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Environment, ComponentError> {
+        self.environment_service
+            .get_unchecked(environment_id)
+            .await
+            .map_err(|err| match err {
+                EnvironmentError::EnvironmentNotFound(environment_id) => {
+                    ComponentError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })
+    }
+
+    /// Decides `operation` on the existing component `component_name` of `environment`: today's
+    /// view check of the component, whose refusal is "component not found", then today's check
+    /// of `verb`, whose refusal keeps its error.
+    async fn decide_on_component(
+        &self,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        environment: &Environment,
+        component_name: &ComponentName,
+        verb: ComponentVerb,
+        not_found: impl FnOnce() -> ComponentError,
+    ) -> Result<(), ComponentError> {
+        let view = component_check(
+            environment,
+            component_name,
+            ComponentVerb::View,
+            ComponentResourcePattern::Any,
+        );
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(
+                    operation,
+                    Resource::None,
+                    component_target(environment, component_name),
+                ),
+                vec![
+                    view.clone(),
+                    component_check(
+                        environment,
+                        component_name,
+                        verb,
+                        ComponentResourcePattern::Any,
+                    ),
+                ],
+            )
+            .await
+            .map_err(|error| hide_refusal(error, &view, not_found))?;
+        Ok(())
     }
 
     pub async fn upload_initial_agent_file(
@@ -158,21 +221,13 @@ impl ComponentWriteService {
         data: Arc<NamedTempFile>,
         auth: &AuthCtx,
     ) -> Result<InitialAgentFileUpload, ComponentError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    ComponentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
+        let environment = self.parent_environment(environment_id).await?;
 
         let size = data.length().await?;
         let stream = data.map_item(|item| item.map(|bytes| bytes.to_vec()));
         store_initial_agent_file_stream(
             self.initial_agent_files_service.as_ref(),
+            &self.decisions,
             &environment,
             stream,
             size,
@@ -245,23 +300,14 @@ impl ComponentWriteService {
 
         let wasm: Arc<[u8]> = Arc::from(wasm);
 
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    ComponentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_component_permission(
+        let environment = self.parent_environment(environment_id).await?;
+        decide_component_creation(
+            &self.decisions,
             auth,
             &environment,
             &component_creation.component_name,
-            ComponentVerb::Create,
-        )?;
+        )
+        .await?;
 
         validate_package_metadata(
             &component_creation.component_name,
@@ -536,9 +582,15 @@ impl ComponentWriteService {
 
         let component_name = ComponentName(component_record.component.name.clone());
 
-        authorize_component_permission(auth, &environment, &component_name, ComponentVerb::View)
-            .map_err(|_| ComponentError::ComponentNotFound(component_id))?;
-        authorize_component_permission(auth, &environment, &component_name, ComponentVerb::Update)?;
+        self.decide_on_component(
+            auth,
+            CatalogOperation::UpdateComponent,
+            &environment,
+            &component_name,
+            ComponentVerb::Update,
+            || ComponentError::ComponentNotFound(component_id),
+        )
+        .await?;
 
         let ComponentUpdate {
             current_revision,
@@ -971,9 +1023,15 @@ impl ComponentWriteService {
         let environment = environment_from_component_record(&component_record)?;
 
         let component_name = ComponentName(component_record.component.name.clone());
-        authorize_component_permission(auth, &environment, &component_name, ComponentVerb::View)
-            .map_err(|_| ComponentError::ComponentNotFound(component_id))?;
-        authorize_component_permission(auth, &environment, &component_name, ComponentVerb::Delete)?;
+        self.decide_on_component(
+            auth,
+            CatalogOperation::DeleteComponent,
+            &environment,
+            &component_name,
+            ComponentVerb::Delete,
+            || ComponentError::ComponentNotFound(component_id),
+        )
+        .await?;
 
         let component = component_record.try_into_model()?;
 
@@ -1109,8 +1167,29 @@ impl ComponentWriteService {
 
         let mut processors = HashMap::new();
         for component_name in component_names {
-            authorize_component_permission(auth, environment, &component_name, ComponentVerb::View)
-                .map_err(|_| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
+            // An oplog processor that the caller may not view is "not found", as today.
+            let view = component_check(
+                environment,
+                &component_name,
+                ComponentVerb::View,
+                ComponentResourcePattern::Any,
+            );
+            self.decisions
+                .decide(
+                    auth,
+                    Operation::single(
+                        CatalogOperation::ViewComponent,
+                        Resource::None,
+                        component_target(environment, &component_name),
+                    ),
+                    view.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    hide_refusal(error, &view, || {
+                        ComponentError::ComponentByNameNotFound(component_name.clone())
+                    })
+                })?;
             let record = self
                 .component_repo
                 .get_staged_by_name(environment.id.0, &component_name.0)
@@ -2532,24 +2611,6 @@ fn validate_component_metadata_invariants(
     Ok(())
 }
 
-fn authorize_component_permission(
-    auth: &AuthCtx,
-    environment: &Environment,
-    component_name: &ComponentName,
-    verb: ComponentVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&PermissionTarget::Component(ClassPermissionTarget {
-        verb: Some(verb),
-        owner: ComponentOwnerPattern::Component {
-            account: environment.owner_account_email.clone(),
-            application: environment.application_name.clone(),
-            environment: environment.name.clone(),
-            component: component_name.clone(),
-        },
-        resource: ComponentResourcePattern::Any,
-    }))
-}
-
 fn validate_agent_config_declarations(agent_type: &AgentTypeSchema) -> Result<(), ComponentError> {
     for declaration in &agent_type.config {
         validate_agent_config_path(&agent_type.type_name, &declaration.path)?;
@@ -2575,6 +2636,7 @@ fn validate_agent_config_path(
 #[cfg(test)]
 async fn store_initial_agent_file(
     initial_agent_files_service: &InitialAgentFilesService,
+    decisions: &Decisions,
     environment: &Environment,
     data: Vec<u8>,
     auth: &AuthCtx,
@@ -2583,18 +2645,75 @@ async fn store_initial_agent_file(
     let stream = data
         .map_item(|item| item.map_err(anyhow::Error::from))
         .map_error(anyhow::Error::from);
-    store_initial_agent_file_stream(initial_agent_files_service, environment, stream, size, auth)
-        .await
+    store_initial_agent_file_stream(
+        initial_agent_files_service,
+        decisions,
+        environment,
+        stream,
+        size,
+        auth,
+    )
+    .await
 }
 
+/// Decides creating the component `component_name` in `environment`, in one decision on the
+/// component: today's view check of the environment, whose refusal is "parent environment not
+/// found", then today's create check of the component, whose refusal keeps its error.
+async fn decide_component_creation(
+    decisions: &Decisions,
+    auth: &AuthCtx,
+    environment: &Environment,
+    component_name: &ComponentName,
+) -> Result<(), ComponentError> {
+    let view = environment_view_check(environment);
+    decisions
+        .decide_checks(
+            auth,
+            Operation::single(
+                CatalogOperation::CreateComponent,
+                Resource::None,
+                component_target(environment, component_name),
+            ),
+            vec![
+                view.clone(),
+                component_check(
+                    environment,
+                    component_name,
+                    ComponentVerb::Create,
+                    ComponentResourcePattern::Any,
+                ),
+            ],
+        )
+        .await
+        .map_err(|error| {
+            hide_refusal(error, &view, || {
+                ComponentError::ParentEnvironmentNotFound(environment.id)
+            })
+        })?;
+    Ok(())
+}
+
+/// Stores an initial agent file for a later deployment of `environment`. Its one decision makes
+/// today's checks: the environment's view, whose refusal is "parent environment not found", then
+/// the environment's deploy.
 async fn store_initial_agent_file_stream(
     initial_agent_files_service: &InitialAgentFilesService,
+    decisions: &Decisions,
     environment: &Environment,
     stream: impl ReplayableStream<Item = Result<Vec<u8>, anyhow::Error>, Error = anyhow::Error>,
     size: u64,
     auth: &AuthCtx,
 ) -> Result<InitialAgentFileUpload, ComponentError> {
-    authorize_environment_permission(auth, environment, EnvironmentVerb::Deploy)?;
+    decisions
+        .decide_in_environment(
+            auth,
+            CatalogOperation::UploadInitialAgentFile,
+            Resource::None,
+            environment,
+            vec![environment_check(environment, EnvironmentVerb::Deploy)],
+            || ComponentError::ParentEnvironmentNotFound(environment.id),
+        )
+        .await?;
 
     let content_hash = initial_agent_files_service
         .put_if_not_exists(environment.id, stream)
@@ -2610,7 +2729,10 @@ mod initial_agent_file_tests {
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::application::{ApplicationId, ApplicationName};
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
-    use golem_common::model::card::{EffectiveSurface, EnvironmentResourcePattern, GrantSurface};
+    use golem_common::model::card::{
+        ClassPermissionTarget, EffectiveSurface, EnvironmentResourcePattern, GrantSurface,
+        PermissionTarget,
+    };
     use golem_common::model::diff::Hash;
     use golem_common::model::environment::{EnvironmentName, EnvironmentRevision};
     use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
@@ -2634,22 +2756,27 @@ mod initial_agent_file_tests {
         }
     }
 
-    fn auth_for(environment: &Environment, verb: EnvironmentVerb) -> AuthCtx {
+    fn auth_for(environment: &Environment, verbs: &[EnvironmentVerb]) -> AuthCtx {
         AuthCtx::agent_with_effective_surface(
             environment.owner_account_id,
             environment.owner_account_email.clone(),
             EffectiveSurface {
                 source_card_ids: Vec::new(),
                 lower: vec![GrantSurface {
-                    positive: vec![PermissionTarget::Environment(ClassPermissionTarget {
-                        verb: Some(verb),
-                        owner: EnvironmentOwnerPattern::Environment {
-                            account: environment.owner_account_email.clone(),
-                            application: environment.application_name.clone(),
-                            environment: environment.name.clone(),
-                        },
-                        resource: EnvironmentResourcePattern::Any,
-                    })],
+                    positive: verbs
+                        .iter()
+                        .map(|verb| {
+                            PermissionTarget::Environment(ClassPermissionTarget {
+                                verb: Some(*verb),
+                                owner: EnvironmentOwnerPattern::Environment {
+                                    account: environment.owner_account_email.clone(),
+                                    application: environment.application_name.clone(),
+                                    environment: environment.name.clone(),
+                                },
+                                resource: EnvironmentResourcePattern::Any,
+                            })
+                        })
+                        .collect(),
                     negative: Vec::new(),
                 }],
                 upper: Vec::new(),
@@ -2658,38 +2785,42 @@ mod initial_agent_file_tests {
     }
 
     #[test]
-    async fn upload_requires_deploy_permission_and_stores_by_environment() {
+    async fn upload_requires_view_and_deploy_permission_and_stores_by_environment() {
         let files = InitialAgentFilesService::new(Arc::new(InMemoryBlobStorage::new()));
+        let decisions = crate::services::decision::test_decisions();
         let allowed = environment(EnvironmentId::new(), "allowed");
         let other = environment(EnvironmentId::new(), "other");
         let content = b"remote tool bridge".to_vec();
+        let upload = |environment: &Environment, auth: AuthCtx| {
+            let files = &files;
+            let decisions = &decisions;
+            let environment = environment.clone();
+            let content = content.clone();
+            async move { store_initial_agent_file(files, decisions, &environment, content, &auth).await }
+        };
 
-        assert!(
-            store_initial_agent_file(
-                &files,
-                &allowed,
-                content.clone(),
-                &auth_for(&allowed, EnvironmentVerb::View),
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            store_initial_agent_file(
-                &files,
+        // Without the environment's view, the environment is not found, as today's read of it
+        // answers; with the view but without deploy, the upload is refused.
+        assert!(matches!(
+            upload(&allowed, auth_for(&allowed, &[EnvironmentVerb::Deploy])).await,
+            Err(ComponentError::ParentEnvironmentNotFound(id)) if id == allowed.id
+        ));
+        assert!(matches!(
+            upload(&allowed, auth_for(&allowed, &[EnvironmentVerb::View])).await,
+            Err(ComponentError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            upload(
                 &other,
-                content.clone(),
-                &auth_for(&allowed, EnvironmentVerb::Deploy),
+                auth_for(&allowed, &[EnvironmentVerb::View, EnvironmentVerb::Deploy])
             )
-            .await
-            .is_err()
-        );
+            .await,
+            Err(ComponentError::ParentEnvironmentNotFound(id)) if id == other.id
+        ));
 
-        let uploaded = store_initial_agent_file(
-            &files,
+        let uploaded = upload(
             &allowed,
-            content.clone(),
-            &auth_for(&allowed, EnvironmentVerb::Deploy),
+            auth_for(&allowed, &[EnvironmentVerb::View, EnvironmentVerb::Deploy]),
         )
         .await
         .unwrap();
@@ -2715,6 +2846,108 @@ mod initial_agent_file_tests {
             .await
             .unwrap();
         assert_eq!(stored.concat(), content);
+    }
+}
+
+#[cfg(test)]
+mod component_creation_tests {
+    use super::*;
+    use golem_common::model::account::{AccountEmail, AccountId};
+    use golem_common::model::application::{ApplicationId, ApplicationName};
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::card::{EffectiveSurface, parse_permission};
+    use golem_common::model::environment::{EnvironmentName, EnvironmentRevision};
+    use golem_service_base::model::auth::audit::{
+        AuditRecord, AuditSink, AuditSinkError, DecisionAudit,
+    };
+    use std::sync::Mutex;
+    use test_r::test;
+
+    /// Keeps every record it accepts.
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<AuditRecord>>);
+
+    #[async_trait::async_trait]
+    impl AuditSink for RecordingSink {
+        async fn record(&self, record: AuditRecord) -> Result<(), AuditSinkError> {
+            self.0.lock().unwrap().push(record);
+            Ok(())
+        }
+    }
+
+    /// A component creation is one decision on the new component, with today's answers: a caller
+    /// without the environment's view finds no environment, a caller without the create check
+    /// gets a 403, and an allowed creation writes one record that names the component.
+    #[test]
+    async fn a_component_creation_is_decided_on_the_component() {
+        let environment = Environment {
+            id: EnvironmentId::new(),
+            revision: EnvironmentRevision::INITIAL,
+            application_id: ApplicationId::new(),
+            application_name: ApplicationName::try_from("shop").unwrap(),
+            name: EnvironmentName::try_from("dev").unwrap(),
+            diff_model_version: 0,
+            compatibility_check: false,
+            tool_compatibility_mode: Default::default(),
+            version_check: false,
+            security_overrides: false,
+            owner_account_id: AccountId::new(),
+            owner_account_email: AccountEmail::new("acme"),
+            current_deployment: None,
+        };
+        let component_name = ComponentName("cart".to_string());
+        let sink = Arc::new(RecordingSink::default());
+        let decisions = Decisions::new(
+            "https://golem.test".parse().unwrap(),
+            DecisionAudit::new(sink.clone(), std::time::Duration::from_secs(5)),
+        );
+        let view = "environment(acme/shop/dev) @ acme : view :";
+        let create = "component(acme/shop/dev/cart) @ acme : create :";
+        let auth = |grants: &[&str]| {
+            let grants = grants
+                .iter()
+                .map(|grant| parse_permission(grant).unwrap())
+                .collect::<Vec<_>>();
+            let surface = EffectiveSurface::from_grants(
+                &grants,
+                &[],
+                &[],
+                &[],
+                &RecipientPattern::parse("acme").unwrap(),
+            )
+            .unwrap();
+            AuthCtx::agent_with_effective_surface(
+                environment.owner_account_id,
+                environment.owner_account_email.clone(),
+                surface,
+            )
+        };
+
+        assert!(matches!(
+            decide_component_creation(&decisions, &auth(&[create]), &environment, &component_name)
+                .await,
+            Err(ComponentError::ParentEnvironmentNotFound(id)) if id == environment.id
+        ));
+        assert!(matches!(
+            decide_component_creation(&decisions, &auth(&[view]), &environment, &component_name)
+                .await,
+            Err(ComponentError::Unauthorized(_))
+        ));
+
+        sink.0.lock().unwrap().clear();
+        decide_component_creation(
+            &decisions,
+            &auth(&[view, create]),
+            &environment,
+            &component_name,
+        )
+        .await
+        .unwrap();
+        let records = sink.0.lock().unwrap().clone();
+        assert_eq!(records.len(), 1, "an allowed creation writes one record");
+        assert_eq!(records[0].operation, "create-component");
+        assert_eq!(records[0].parts[0].target.kind, "component");
+        assert_eq!(records[0].parts[0].target.id, "cart");
     }
 }
 

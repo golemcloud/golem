@@ -593,6 +593,55 @@ fn an_allow_names_the_card_whose_grant_allowed() {
     );
 }
 
+/// An allowed alternative names only its own cards: a card that allows a later alternative did
+/// not cover the part.
+#[test]
+fn an_alternative_names_only_the_cards_that_allowed_it() {
+    let owner = card_with(&["account.permission-share(owner) @ acme : view : team-access"]);
+    let recipient = card_with(&["account.permission-share(recipient) @ acme : view : team-access"]);
+    let surface =
+        EffectiveSurface::from_cards(&[recipient.clone(), owner.clone()], &holder()).unwrap();
+    let view = |account: &str| {
+        grant(&format!(
+            "account.permission-share({account}) @ acme : view : team-access"
+        ))
+        .to_target()
+    };
+    let operation = Operation::single(
+        CatalogOperation::ViewPermissionShare,
+        Resource::Name("team-access".to_string()),
+        Target::Account(v2::AccountTarget {
+            account_id: crate::base_model::account::AccountId(Uuid::from_u128(1)),
+        }),
+    )
+    .unwrap();
+    let decision = |alternatives: Vec<Vec<PermissionTarget>>| {
+        decide_with_checks(&surface, &operation, &[PartChecks::AnyChecks(alternatives)])
+    };
+    let only = |card: &Card| {
+        Decision::Allow(Grantors {
+            cards: vec![GrantorCard {
+                card_id: card.card_id,
+                ancestors: Vec::new(),
+                presented_by: None,
+            }],
+        })
+    };
+    assert_eq!(
+        decision(vec![vec![view("owner")], vec![view("recipient")]]),
+        only(&owner)
+    );
+    assert_eq!(
+        decision(vec![vec![view("nobody")], vec![view("recipient")]]),
+        only(&recipient)
+    );
+    assert!(!is_allowed(&decision(vec![vec![view("nobody")]])));
+    // A check of another part is no alternative.
+    assert!(!is_allowed(&decision(vec![vec![check(
+        "agent", "view", ""
+    )]])));
+}
+
 #[test]
 fn a_simulated_crash_is_answered_by_todays_simulate_crash() {
     let simulate_crash = v2::Verb::Agent(v2::AgentVerb::SimulateCrash);

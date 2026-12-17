@@ -12,21 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::account::{AccountError, AccountService};
+use super::account::{AccountError, AccountService, account_permission_target};
 use super::account_usage::error::AccountUsageError;
-use super::account_usage::{authorize_account_usage_permission, map_account_error};
+use super::account_usage::{
+    account_usage_permission_target, decide_on_account_usage, map_account_error,
+};
 use crate::repo::account_resource_override::{
     AccountResourceOverrideRepo, AdminResourceGrantRepoError, OverridePolicy,
     OverridePolicyViolation, SetAccountResourceOverrideError,
 };
 use crate::repo::model::account_resource_override::AccountResourceOverrideDimension;
-use golem_common::model::account::AccountId;
+use golem_common::model::account::{Account, AccountId};
 use golem_common::model::account_usage::{
     AdminResourceGrantChange, AdminResourceGrantDimension, MemoryLimit, SetAdminResourceGrant,
     StorageLimit,
 };
 use golem_common::model::auth::AccountRole;
-use golem_common::model::card::AccountUsageVerb;
+use golem_common::model::authority::CatalogOperation;
+use golem_common::model::card::{AccountUsageVerb, AccountVerb};
 use golem_common::{SafeDisplay, error_forwarding};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::repo::{RepoError, SqlDateTime};
@@ -117,7 +120,8 @@ impl AccountResourceOverrideService {
         value: u64,
         auth: &AuthCtx,
     ) -> Result<StorageLimit, AccountResourceOverrideError> {
-        self.authorize_owner(account_id, auth).await?;
+        self.authorize_owner(account_id, auth, CatalogOperation::SetStorageOverride)
+            .await?;
         self.set_user_override(
             account_id,
             AccountResourceOverrideDimension::MaxDiskSpacePerWorker,
@@ -133,7 +137,7 @@ impl AccountResourceOverrideService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<StorageLimit, AccountResourceOverrideError> {
-        self.authorize(account_id, auth, AccountUsageVerb::View)
+        self.authorize(account_id, auth, CatalogOperation::ViewStorageOverride)
             .await?;
         self.resolved_storage_limit(account_id).await
     }
@@ -143,11 +147,10 @@ impl AccountResourceOverrideService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<StorageLimit, AccountResourceOverrideError> {
-        self.authorize_owner(account_id, auth).await?;
-        let plan = self
-            .account_service
-            .get_plan_record(account_id, auth)
+        let account = self
+            .authorize_clear(account_id, auth, CatalogOperation::ClearStorageOverride)
             .await?;
+        let plan = self.account_service.plan_record_of(&account).await?;
         if !plan.max_disk_space_per_worker_enabled {
             return Err(AccountResourceOverrideError::FeatureDisabled(
                 "Maximum storage per agent",
@@ -173,7 +176,8 @@ impl AccountResourceOverrideService {
         value: u64,
         auth: &AuthCtx,
     ) -> Result<MemoryLimit, AccountResourceOverrideError> {
-        self.authorize_owner(account_id, auth).await?;
+        self.authorize_owner(account_id, auth, CatalogOperation::SetMemoryOverride)
+            .await?;
         self.set_user_override(
             account_id,
             AccountResourceOverrideDimension::MaxMemoryPerWorker,
@@ -189,7 +193,7 @@ impl AccountResourceOverrideService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<MemoryLimit, AccountResourceOverrideError> {
-        self.authorize(account_id, auth, AccountUsageVerb::View)
+        self.authorize(account_id, auth, CatalogOperation::ViewMemoryOverride)
             .await?;
         self.resolved_memory_limit(account_id).await
     }
@@ -199,8 +203,10 @@ impl AccountResourceOverrideService {
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<MemoryLimit, AccountResourceOverrideError> {
-        self.authorize_owner(account_id, auth).await?;
-        let plan = self.account_service.get_plan(account_id, auth).await?;
+        let account = self
+            .authorize_clear(account_id, auth, CatalogOperation::ClearMemoryOverride)
+            .await?;
+        let plan = self.account_service.plan_of(&account).await?;
         if !plan.max_memory_per_agent_user_configurable {
             return Err(AccountResourceOverrideError::NotUserConfigurable(
                 "Maximum memory per agent",
@@ -352,30 +358,71 @@ impl AccountResourceOverrideService {
             .map_err(|error| map_admin_grant_error(account_id, error))
     }
 
+    /// Decides reading an override: today's view check of the account, whose refusal is
+    /// "account not found", then today's usage view check.
     async fn authorize(
         &self,
         account_id: AccountId,
         auth: &AuthCtx,
-        verb: AccountUsageVerb,
+        operation: CatalogOperation,
     ) -> Result<(), AccountResourceOverrideError> {
-        let account = self
-            .account_service
-            .get(account_id, auth)
-            .await
-            .map_err(map_account_error(account_id))
-            .map_err(AccountResourceOverrideError::from)?;
-        authorize_account_usage_permission(auth, &account.email, verb)?;
+        decide_on_account_usage(
+            &self.account_service,
+            account_id,
+            auth,
+            operation,
+            AccountUsageVerb::View,
+        )
+        .await?;
         Ok(())
     }
 
+    /// Decides setting an override, as [`Self::authorize`] does with today's usage update check.
+    /// Only the account's owner may set it.
     async fn authorize_owner(
         &self,
         account_id: AccountId,
         auth: &AuthCtx,
+        operation: CatalogOperation,
     ) -> Result<(), AccountResourceOverrideError> {
-        self.authorize(account_id, auth, AccountUsageVerb::Update)
-            .await?;
+        decide_on_account_usage(
+            &self.account_service,
+            account_id,
+            auth,
+            operation,
+            AccountUsageVerb::Update,
+        )
+        .await?;
         ensure_account_owner(account_id, auth)
+    }
+
+    /// Decides clearing an override, as [`Self::authorize_owner`] does. A clear also reads the
+    /// account's plan, so its one decision also makes today's plan check. Returns the account.
+    async fn authorize_clear(
+        &self,
+        account_id: AccountId,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+    ) -> Result<Account, AccountResourceOverrideError> {
+        let account = self
+            .account_service
+            .get_unchecked(account_id)
+            .await
+            .map_err(map_account_error(account_id))?;
+        self.account_service
+            .decide_on_account(
+                auth,
+                operation,
+                &account,
+                vec![
+                    account_usage_permission_target(&account.email, AccountUsageVerb::Update),
+                    account_permission_target(&account.email, AccountVerb::ViewPlan),
+                ],
+            )
+            .await
+            .map_err(map_account_error(account_id))?;
+        ensure_account_owner(account_id, auth)?;
+        Ok(account)
     }
 }
 

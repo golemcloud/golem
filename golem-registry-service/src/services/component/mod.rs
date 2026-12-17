@@ -23,11 +23,15 @@ use super::deployment::DeploymentService;
 use super::environment::EnvironmentService;
 use crate::repo::component::ComponentRepo;
 use crate::repo::model::component::{ComponentAuthExtRevisionRecord, ComponentExactRevisionRecord};
+use crate::services::decision::{
+    Decisions, component_target, environment_target_of, hide_refusal, refused_check,
+};
 use crate::services::deployment::DeploymentError;
-use crate::services::environment::EnvironmentError;
+use crate::services::environment::{EnvironmentError, environment_view_check};
 use futures::stream::BoxStream;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationId, ApplicationName};
+use golem_common::model::authority::{CatalogOperation, Operation, OperationShapeError, Resource};
 use golem_common::model::card::owner::ComponentOwnerPattern;
 use golem_common::model::card::{
     CardId, ClassPermissionTarget, ComponentResourcePattern, ComponentVerb, PermissionTarget,
@@ -40,7 +44,6 @@ use golem_common::model::diff::DIFF_MODEL_VERSION;
 use golem_common::model::environment::{Environment, EnvironmentId, EnvironmentName};
 use golem_common::model::type_id::{TypeId, TypeIdKind};
 use golem_service_base::model::auth::AuthCtx;
-use golem_service_base::model::auth::AuthorizationError;
 use golem_service_base::model::component::Component;
 use std::sync::Arc;
 use tracing::info;
@@ -50,6 +53,7 @@ pub struct ComponentService {
     object_store: Arc<ComponentObjectStore>,
     environment_service: Arc<EnvironmentService>,
     deployment_service: Arc<DeploymentService>,
+    decisions: Decisions,
 }
 
 impl ComponentService {
@@ -58,13 +62,108 @@ impl ComponentService {
         object_store: Arc<ComponentObjectStore>,
         environment_service: Arc<EnvironmentService>,
         deployment_service: Arc<DeploymentService>,
+        decisions: Decisions,
     ) -> Self {
         Self {
             component_repo,
             object_store,
             environment_service,
             deployment_service,
+            decisions,
         }
+    }
+
+    /// Decides `operation` with `resource` on the component `component_name` of `environment`,
+    /// from today's view check of the component with `resource_pattern`, whose refusal is
+    /// `not_found`.
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_component_view(
+        &self,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        resource: Resource,
+        environment: &Environment,
+        component_name: &ComponentName,
+        resource_pattern: ComponentResourcePattern,
+        not_found: impl FnOnce() -> ComponentError,
+    ) -> Result<(), ComponentError> {
+        let view = component_check(
+            environment,
+            component_name,
+            ComponentVerb::View,
+            resource_pattern,
+        );
+        self.decisions
+            .decide(
+                auth,
+                Operation::single(
+                    operation,
+                    resource,
+                    component_target(environment, component_name),
+                ),
+                view.clone(),
+            )
+            .await
+            .map_err(|error| hide_refusal(error, &view, not_found))?;
+        Ok(())
+    }
+
+    /// The environment `environment_id`, without an access check, as the parent of a component
+    /// read: a missing environment is "parent environment not found".
+    async fn parent_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Environment, ComponentError> {
+        self.environment_service
+            .get_unchecked(environment_id)
+            .await
+            .map_err(|err| match err {
+                EnvironmentError::EnvironmentNotFound(environment_id) => {
+                    ComponentError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })
+    }
+
+    /// Decides reading the component `component_name` by its name in the environment
+    /// `environment_id`: today's view check of the environment, whose refusal is "parent
+    /// environment not found", then today's view check of the component, whose refusal is
+    /// "component not found". Returns the environment.
+    async fn decide_component_by_name(
+        &self,
+        environment_id: EnvironmentId,
+        component_name: &ComponentName,
+        auth: &AuthCtx,
+    ) -> Result<Environment, ComponentError> {
+        let environment = self.parent_environment(environment_id).await?;
+        let environment_view = environment_view_check(&environment);
+        let view = component_check(
+            &environment,
+            component_name,
+            ComponentVerb::View,
+            ComponentResourcePattern::Any,
+        );
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewComponent,
+                    Resource::None,
+                    component_target(&environment, component_name),
+                ),
+                vec![environment_view.clone(), view.clone()],
+            )
+            .await
+            .map_err(|error| {
+                if refused_check(&error) == Some(&environment_view) {
+                    ComponentError::ParentEnvironmentNotFound(environment_id)
+                } else {
+                    hide_refusal(error, &view, || {
+                        ComponentError::ComponentByNameNotFound(component_name.clone())
+                    })
+                }
+            })?;
+        Ok(environment)
     }
 
     pub async fn get_staged_component(
@@ -82,14 +181,16 @@ impl ComponentService {
 
         let environment = environment_from_component_record(&record)?;
 
-        authorize_component_permission(
+        self.decide_component_view(
             auth,
+            CatalogOperation::ViewComponent,
+            Resource::None,
             &environment,
             &ComponentName(record.component.name.clone()),
-            ComponentVerb::View,
             ComponentResourcePattern::Any,
+            || ComponentError::ComponentNotFound(component_id),
         )
-        .map_err(|_| ComponentError::ComponentNotFound(component_id))?;
+        .await?;
 
         Ok(record.try_into_model()?)
     }
@@ -112,14 +213,16 @@ impl ComponentService {
 
         let environment = environment_from_component_record(&record)?;
 
-        authorize_component_permission(
+        self.decide_component_view(
             auth,
+            CatalogOperation::ViewComponent,
+            Resource::None,
             &environment,
             &ComponentName(record.component.name.clone()),
-            ComponentVerb::View,
             ComponentResourcePattern::Any,
+            || ComponentError::ComponentNotFound(component_id),
         )
-        .map_err(|_| ComponentError::ComponentNotFound(component_id))?;
+        .await?;
 
         let mut component = record.try_into_model()?;
         let type_ids = self
@@ -151,14 +254,16 @@ impl ComponentService {
             return Err(ComponentError::ComponentNotFound(component_id));
         };
 
-        authorize_component_permission(
+        self.decide_component_view(
             auth,
+            CatalogOperation::ViewComponent,
+            Resource::None,
             &environment,
             &component_name,
-            ComponentVerb::View,
             ComponentResourcePattern::Any,
+            || ComponentError::ComponentNotFound(component_id),
         )
-        .map_err(|_| ComponentError::ComponentNotFound(component_id))?;
+        .await?;
 
         let mut components = records
             .into_iter()
@@ -241,16 +346,18 @@ impl ComponentService {
 
         let environment = environment_from_component_record(&record.record)?;
 
-        authorize_component_permission(
+        self.decide_component_view(
             auth,
+            CatalogOperation::ViewComponentRevision,
+            Resource::Revision(revision.get()),
             &environment,
             &ComponentName(record.record.component.name.clone()),
-            ComponentVerb::View,
             ComponentResourcePattern::Revision {
                 revision: revision.into(),
             },
+            || ComponentError::ComponentNotFound(component_id),
         )
-        .map_err(|_| ComponentError::ComponentNotFound(component_id))?;
+        .await?;
 
         Ok(record)
     }
@@ -283,15 +390,15 @@ impl ComponentService {
         environment_id: EnvironmentId,
         auth: &AuthCtx,
     ) -> Result<Vec<Component>, ComponentError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
+        let environment = self.parent_environment(environment_id).await?;
+        let view = environment_view_check(&environment);
+        self.decisions
+            .decide(auth, list_components(&environment), view.clone())
             .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
                     ComponentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
+                })
             })?;
 
         self.list_staged_components_for_environment(&environment, auth)
@@ -321,19 +428,36 @@ impl ComponentService {
             })
             .collect::<Result<_, _>>()?;
 
-        Ok(result
-            .into_iter()
-            .filter(|component: &Component| {
-                authorize_component_permission(
-                    auth,
-                    environment,
-                    &component.component_name,
-                    ComponentVerb::View,
-                    ComponentResourcePattern::Any,
-                )
-                .is_ok()
-            })
-            .collect())
+        self.visible_components(environment, result, auth).await
+    }
+
+    /// The components of a listing in `environment` that the caller may view. Each one that the
+    /// listing hands out gets its own view decision; one that the caller may not view is left
+    /// out without a record or a metric.
+    async fn visible_components(
+        &self,
+        environment: &Environment,
+        components: Vec<Component>,
+        auth: &AuthCtx,
+    ) -> Result<Vec<Component>, ComponentError> {
+        let listing = list_components(environment);
+        let rows = self.decisions.rows();
+        let mut visible = Vec::with_capacity(components.len());
+        for component in components {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row(component_target(environment, &component.component_name))
+            });
+            let view = component_check(
+                environment,
+                &component.component_name,
+                ComponentVerb::View,
+                ComponentResourcePattern::Any,
+            );
+            if rows.decide_row(auth, row, view).await? {
+                visible.push(component);
+            }
+        }
+        Ok(visible)
     }
 
     pub async fn get_staged_component_by_name(
@@ -349,24 +473,8 @@ impl ComponentService {
         );
 
         let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    ComponentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_component_permission(
-            auth,
-            &environment,
-            component_name,
-            ComponentVerb::View,
-            ComponentResourcePattern::Any,
-        )
-        .map_err(|_| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
+            .decide_component_by_name(environment_id, component_name, auth)
+            .await?;
 
         let record = self
             .component_repo
@@ -398,24 +506,8 @@ impl ComponentService {
         );
 
         let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    ComponentError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_component_permission(
-            auth,
-            &environment,
-            component_name,
-            ComponentVerb::View,
-            ComponentResourcePattern::Any,
-        )
-        .map_err(|_| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
+            .decide_component_by_name(environment_id, component_name, auth)
+            .await?;
 
         let record = self
             .component_repo
@@ -450,17 +542,15 @@ impl ComponentService {
 
         let (_, environment) = self
             .deployment_service
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
+            .decide_on_deployment(
+                environment_id,
+                deployment_revision,
+                auth,
+                list_components,
+                |_| vec![],
+            )
             .await
-            .map_err(|err| match err {
-                DeploymentError::ParentEnvironmentNotFound(environment_id) => {
-                    ComponentError::ParentEnvironmentNotFound(environment_id)
-                }
-                DeploymentError::DeploymentNotFound(deployment_revision) => {
-                    ComponentError::DeploymentRevisionNotFound(deployment_revision)
-                }
-                other => other.into(),
-            })?;
+            .map_err(deployment_error)?;
 
         let result: Vec<Component> = self
             .component_repo
@@ -478,19 +568,7 @@ impl ComponentService {
             })
             .collect::<Result<_, _>>()?;
 
-        Ok(result
-            .into_iter()
-            .filter(|component: &Component| {
-                authorize_component_permission(
-                    auth,
-                    &environment,
-                    &component.component_name,
-                    ComponentVerb::View,
-                    ComponentResourcePattern::Any,
-                )
-                .is_ok()
-            })
-            .collect())
+        self.visible_components(&environment, result, auth).await
     }
 
     pub async fn get_deployment_component_by_name(
@@ -509,26 +587,35 @@ impl ComponentService {
 
         let (_, environment) = self
             .deployment_service
-            .get_deployment_and_environment(environment_id, deployment_revision, auth)
+            .decide_on_deployment(
+                environment_id,
+                deployment_revision,
+                auth,
+                |environment| {
+                    Operation::single(
+                        CatalogOperation::ViewComponent,
+                        Resource::None,
+                        component_target(environment, component_name),
+                    )
+                },
+                |environment| {
+                    vec![component_check(
+                        environment,
+                        component_name,
+                        ComponentVerb::View,
+                        ComponentResourcePattern::Any,
+                    )]
+                },
+            )
             .await
             .map_err(|err| match err {
-                DeploymentError::ParentEnvironmentNotFound(environment_id) => {
-                    ComponentError::ParentEnvironmentNotFound(environment_id)
+                // The deployment's own checks are hidden already, so a refusal here is the
+                // component's view.
+                DeploymentError::Unauthorized(error) if refused_check(&error).is_some() => {
+                    ComponentError::ComponentByNameNotFound(component_name.clone())
                 }
-                DeploymentError::DeploymentNotFound(deployment_revision) => {
-                    ComponentError::DeploymentRevisionNotFound(deployment_revision)
-                }
-                other => other.into(),
+                other => deployment_error(other),
             })?;
-
-        authorize_component_permission(
-            auth,
-            &environment,
-            component_name,
-            ComponentVerb::View,
-            ComponentResourcePattern::Any,
-        )
-        .map_err(|_| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
 
         let record = self
             .component_repo
@@ -615,14 +702,14 @@ fn with_environment_type_ids(
     metadata.with_type_ids(agent_type_ids, tool_type_ids)
 }
 
-fn authorize_component_permission(
-    auth: &AuthCtx,
+/// Today's check of `verb` on the component `component_name` of `environment`.
+pub(crate) fn component_check(
     environment: &Environment,
     component_name: &ComponentName,
     verb: ComponentVerb,
     resource: ComponentResourcePattern,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&PermissionTarget::Component(ClassPermissionTarget {
+) -> PermissionTarget {
+    PermissionTarget::Component(ClassPermissionTarget {
         verb: Some(verb),
         owner: ComponentOwnerPattern::Component {
             account: environment.owner_account_email.clone(),
@@ -631,7 +718,30 @@ fn authorize_component_permission(
             component: component_name.clone(),
         },
         resource,
-    }))
+    })
+}
+
+/// The decision's operation for listing the components of `environment`.
+fn list_components(environment: &Environment) -> Result<Operation, OperationShapeError> {
+    Operation::single(
+        CatalogOperation::ListComponents,
+        Resource::None,
+        environment_target_of(environment),
+    )
+}
+
+/// The error of a deployment read as the component's.
+fn deployment_error(error: DeploymentError) -> ComponentError {
+    match error {
+        DeploymentError::ParentEnvironmentNotFound(environment_id) => {
+            ComponentError::ParentEnvironmentNotFound(environment_id)
+        }
+        DeploymentError::DeploymentNotFound(deployment_revision) => {
+            ComponentError::DeploymentRevisionNotFound(deployment_revision)
+        }
+        DeploymentError::Unauthorized(error) => ComponentError::Unauthorized(error),
+        other => other.into(),
+    }
 }
 
 pub(super) fn environment_from_component_record(

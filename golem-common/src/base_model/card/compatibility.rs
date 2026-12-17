@@ -18,10 +18,13 @@
 
 use super::owner::AgentOwnerPattern;
 use super::{
-    AccountTokenVerb, AccountVerb, AgentResourcePattern, AgentVerb, ApplicationVerb,
-    CardAlgebraError, CardId, CardVerb, ClassPermissionTarget, EffectiveSurface,
-    EnvironmentAgentSecretVerb, EnvironmentDomainRegistrationVerb, EnvironmentVerb, FilesystemVerb,
-    OplogVerb, PermissionTarget, SystemVerb, ToolVerb,
+    AccountPermissionShareVerb, AccountTokenVerb, AccountUsageVerb, AccountVerb,
+    AgentResourcePattern, AgentVerb, ApplicationVerb, CardAlgebraError, CardId, CardVerb,
+    ClassPermissionTarget, ComponentVerb, EffectiveSurface, EnvironmentAgentSecretVerb,
+    EnvironmentDomainRegistrationVerb, EnvironmentHttpApiDeploymentVerb,
+    EnvironmentMcpDeploymentVerb, EnvironmentResourceDefinitionVerb, EnvironmentRetryPolicyVerb,
+    EnvironmentSecuritySchemeVerb, EnvironmentVerb, FilesystemVerb, OplogVerb, PermissionTarget,
+    SystemVerb, ToolVerb,
 };
 use crate::base_model::authority::{
     self as decision, Decision, Denial, GrantorCard, Grantors, Operation, OperationPart, Verb,
@@ -34,6 +37,11 @@ pub enum PartChecks {
     Checks(Vec<PermissionTarget>),
     /// The entry point checks nothing for the part today, as for the tool part of a hosted exec.
     NotCheckedToday,
+    /// Today's alternative check lists for the part, tried in order: the part is allowed by the
+    /// first list whose checks all allow it, as a permission share is visible to its owner or to
+    /// its recipient. Only that list's cards support the part. No list, or an empty list,
+    /// denies.
+    AnyChecks(Vec<Vec<PermissionTarget>>),
 }
 
 impl From<Vec<PermissionTarget>> for PartChecks {
@@ -65,10 +73,14 @@ pub fn decide_with_checks(
 
     let mut cards: Vec<CardId> = Vec::new();
     for (part, part_checks) in parts.iter().zip(checks) {
-        let PartChecks::Checks(part_checks) = part_checks else {
-            continue;
+        let allowing = match part_checks {
+            PartChecks::Checks(part_checks) => allowing_cards(surface, part.verb, part_checks),
+            PartChecks::NotCheckedToday => continue,
+            PartChecks::AnyChecks(alternatives) => {
+                first_allowing_alternative(surface, part.verb, alternatives)
+            }
         };
-        match allowing_cards(surface, part.verb, part_checks) {
+        match allowing {
             Ok(Some(allowing)) => {
                 for card in allowing {
                     if !cards.contains(&card) {
@@ -107,6 +119,9 @@ pub fn exec_check(owner: AgentOwnerPattern) -> PermissionTarget {
 pub fn check_belongs_to_part(verb: Verb, check: &PermissionTarget) -> bool {
     use PermissionTarget as Check;
 
+    if is_management(verb) && (is_scope_view_gate(check) || management_check(verb, check)) {
+        return true;
+    }
     match (verb, check) {
         (Verb::Agent(decision::AgentVerb::Exec), Check::Agent(check)) => {
             check.verb == Some(AgentVerb::Invoke) && check.resource == AgentResourcePattern::Any
@@ -192,6 +207,190 @@ pub fn check_belongs_to_part(verb: Verb, check: &PermissionTarget) -> bool {
     }
 }
 
+/// Whether a part with `verb` manages the registry's resources: an account, its usage, shares
+/// and plans, an application, an environment and what it deploys, a component, a resource
+/// definition, a secret, or a card.
+fn is_management(verb: Verb) -> bool {
+    use decision::SecretVerb as Secret;
+    match verb {
+        Verb::Account(_)
+        | Verb::AccountUsage(_)
+        | Verb::AccountPermissionShare(_)
+        | Verb::Application(_)
+        | Verb::Environment(_)
+        | Verb::EnvironmentDomainRegistration(_)
+        | Verb::Component(_)
+        | Verb::Card(_) => true,
+        Verb::Quota(verb) => verb != decision::QuotaVerb::Reserve,
+        Verb::Secret(verb) => !matches!(verb, Secret::Hold | Secret::Reveal),
+        _ => false,
+    }
+}
+
+/// Today's view check of the account, application, environment or deployment that holds the
+/// target of a management part. Today's code checks it first, when it reads that parent, and the
+/// part's decision checks it in the same place.
+fn is_scope_view_gate(check: &PermissionTarget) -> bool {
+    use PermissionTarget as Check;
+    match check {
+        Check::Account(check) => check.verb == Some(AccountVerb::View),
+        Check::Application(check) => check.verb == Some(ApplicationVerb::View),
+        Check::Environment(check) => matches!(
+            check.verb,
+            Some(EnvironmentVerb::View | EnvironmentVerb::ViewDeployment)
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `check` is today's check of a management part with `verb`, apart from the view checks
+/// of its scopes. A mutation also accepts the view check of its own resource, which today's
+/// code makes first, so that a caller that may not see the resource finds nothing.
+fn management_check(verb: Verb, check: &PermissionTarget) -> bool {
+    use PermissionTarget as Check;
+    use decision::EnvironmentVerb as Env;
+
+    match (verb, check) {
+        (Verb::Account(part), Check::Account(check)) => match part {
+            decision::AccountVerb::View => check.verb == Some(AccountVerb::View),
+            decision::AccountVerb::Update => check.verb == Some(AccountVerb::Update),
+            decision::AccountVerb::Delete => check.verb == Some(AccountVerb::Delete),
+            decision::AccountVerb::SetPlan => check.verb == Some(AccountVerb::SetPlan),
+            decision::AccountVerb::ViewPlan => check.verb == Some(AccountVerb::ViewPlan),
+            _ => false,
+        },
+        (Verb::AccountUsage(part), Check::AccountUsage(check)) => match part {
+            decision::AccountUsageVerb::View => check.verb == Some(AccountUsageVerb::View),
+            decision::AccountUsageVerb::Update => check.verb == Some(AccountUsageVerb::Update),
+        },
+        // Clearing a resource override reads the account's plan, behind today's plan check.
+        (Verb::AccountUsage(decision::AccountUsageVerb::Update), Check::Account(check)) => {
+            check.verb == Some(AccountVerb::ViewPlan)
+        }
+        (Verb::AccountPermissionShare(part), Check::AccountPermissionShare(check)) => {
+            check.verb == Some(AccountPermissionShareVerb::View)
+                || check.verb
+                    == Some(match part {
+                        decision::AccountPermissionShareVerb::View => {
+                            AccountPermissionShareVerb::View
+                        }
+                        decision::AccountPermissionShareVerb::Create => {
+                            AccountPermissionShareVerb::Create
+                        }
+                        decision::AccountPermissionShareVerb::Update => {
+                            AccountPermissionShareVerb::Update
+                        }
+                        decision::AccountPermissionShareVerb::Delete => {
+                            AccountPermissionShareVerb::Delete
+                        }
+                    })
+        }
+        (Verb::Application(part), Check::Application(check)) => match part {
+            decision::ApplicationVerb::Update => check.verb == Some(ApplicationVerb::Update),
+            decision::ApplicationVerb::Delete => check.verb == Some(ApplicationVerb::Delete),
+            _ => false,
+        },
+        (Verb::Environment(part), Check::Environment(check)) => match part {
+            Env::Update => check.verb == Some(EnvironmentVerb::Update),
+            Env::Delete => check.verb == Some(EnvironmentVerb::Delete),
+            // Rollback is checked today as a deploy.
+            Env::Rollback => check.verb == Some(EnvironmentVerb::Deploy),
+            Env::ViewDeploymentPlan => check.verb == Some(EnvironmentVerb::ViewDeploymentPlan),
+            Env::ViewAgentTypes => check.verb == Some(EnvironmentVerb::ViewAgentTypes),
+            Env::ViewTools => check.verb == Some(EnvironmentVerb::ViewTools),
+            _ => false,
+        },
+        // The deployed resource classes of today merge into the environment: their reads are
+        // `view-deployment`, and their changes `deploy`.
+        (Verb::Environment(Env::ViewDeployment), check) => matches!(
+            check,
+            Check::EnvironmentHttpApiDeployment(ClassPermissionTarget {
+                verb: Some(EnvironmentHttpApiDeploymentVerb::View),
+                ..
+            }) | Check::EnvironmentMcpDeployment(ClassPermissionTarget {
+                verb: Some(EnvironmentMcpDeploymentVerb::View),
+                ..
+            }) | Check::EnvironmentRetryPolicy(ClassPermissionTarget {
+                verb: Some(EnvironmentRetryPolicyVerb::View),
+                ..
+            }) | Check::EnvironmentSecurityScheme(ClassPermissionTarget {
+                verb: Some(EnvironmentSecuritySchemeVerb::View),
+                ..
+            })
+        ),
+        (Verb::Environment(Env::Deploy), check) => match check {
+            Check::EnvironmentHttpApiDeployment(check) => !matches!(
+                check.verb,
+                None | Some(EnvironmentHttpApiDeploymentVerb::Restore)
+            ),
+            Check::EnvironmentMcpDeployment(check) => !matches!(
+                check.verb,
+                None | Some(EnvironmentMcpDeploymentVerb::Restore)
+            ),
+            Check::EnvironmentRetryPolicy(check) => {
+                !matches!(check.verb, None | Some(EnvironmentRetryPolicyVerb::Restore))
+            }
+            Check::EnvironmentSecurityScheme(check) => !matches!(
+                check.verb,
+                None | Some(EnvironmentSecuritySchemeVerb::Restore)
+            ),
+            // A deployment on a domain reads the domain's registration, behind today's view
+            // check of the registration.
+            Check::EnvironmentDomainRegistration(check) => {
+                check.verb == Some(EnvironmentDomainRegistrationVerb::View)
+            }
+            _ => false,
+        },
+        (
+            Verb::EnvironmentDomainRegistration(part),
+            Check::EnvironmentDomainRegistration(check),
+        ) => {
+            check.verb == Some(EnvironmentDomainRegistrationVerb::View)
+                || check.verb
+                    == Some(match part {
+                        decision::EnvironmentDomainRegistrationVerb::View => {
+                            EnvironmentDomainRegistrationVerb::View
+                        }
+                        decision::EnvironmentDomainRegistrationVerb::Create => {
+                            EnvironmentDomainRegistrationVerb::Create
+                        }
+                        decision::EnvironmentDomainRegistrationVerb::Delete => {
+                            EnvironmentDomainRegistrationVerb::Delete
+                        }
+                    })
+        }
+        (Verb::Component(part), Check::Component(check)) => {
+            check.verb == Some(ComponentVerb::View)
+                || check.verb
+                    == Some(match part {
+                        decision::ComponentVerb::View => ComponentVerb::View,
+                        decision::ComponentVerb::Create => ComponentVerb::Create,
+                        decision::ComponentVerb::Update => ComponentVerb::Update,
+                        decision::ComponentVerb::Delete => ComponentVerb::Delete,
+                    })
+        }
+        // Today's resource definitions merge into `quota`.
+        (Verb::Quota(part), Check::EnvironmentResourceDefinition(check)) => {
+            check.verb == Some(EnvironmentResourceDefinitionVerb::View)
+                || check.verb
+                    == match part {
+                        decision::QuotaVerb::View => Some(EnvironmentResourceDefinitionVerb::View),
+                        decision::QuotaVerb::Create => {
+                            Some(EnvironmentResourceDefinitionVerb::Create)
+                        }
+                        decision::QuotaVerb::Update => {
+                            Some(EnvironmentResourceDefinitionVerb::Update)
+                        }
+                        decision::QuotaVerb::Delete => {
+                            Some(EnvironmentResourceDefinitionVerb::Delete)
+                        }
+                        _ => None,
+                    }
+        }
+        _ => false,
+    }
+}
+
 /// Today's agent verb for an agent part.
 fn agent_verb(verb: decision::AgentVerb) -> Option<AgentVerb> {
     use decision::AgentVerb as Part;
@@ -228,6 +427,22 @@ fn secret_verb(verb: decision::SecretVerb) -> Option<EnvironmentAgentSecretVerb>
 /// Listings use it for each row and for each agent type, which have no operation of their own.
 pub fn checks_allow(surface: &EffectiveSurface, verb: Verb, checks: &[PermissionTarget]) -> bool {
     matches!(allowing_cards(surface, verb, checks), Ok(Some(_)))
+}
+
+/// The cards of the first of `alternatives` that allows a part with `verb`, or `None` when no
+/// alternative allows it. An alternative whose evaluation fails does not allow the part, and the
+/// next one is tried, as today's code tries it.
+fn first_allowing_alternative(
+    surface: &EffectiveSurface,
+    verb: Verb,
+    alternatives: &[Vec<PermissionTarget>],
+) -> Result<Option<Vec<CardId>>, CardAlgebraError> {
+    for alternative in alternatives {
+        if let Ok(Some(cards)) = allowing_cards(surface, verb, alternative) {
+            return Ok(Some(cards));
+        }
+    }
+    Ok(None)
 }
 
 /// The cards that allow every check of a part with `verb`, or `None` when the part has no check,

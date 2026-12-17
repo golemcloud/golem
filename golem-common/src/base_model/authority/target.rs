@@ -16,6 +16,7 @@ use super::DesignatedKind;
 use crate::base_model::account::AccountId;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::application::ApplicationId;
+use crate::base_model::component::ComponentName;
 use crate::base_model::durable_stream::StreamId;
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
@@ -44,6 +45,8 @@ pub enum Target {
     Account(AccountTarget),
     Application(ApplicationTarget),
     Environment(EnvironmentTarget),
+    Component(ComponentTarget),
+    AgentType(AgentTypeTarget),
 }
 
 /// The kind of a [`Target`], without its value.
@@ -61,6 +64,8 @@ pub enum TargetKind {
     Account,
     Application,
     Environment,
+    Component,
+    AgentType,
 }
 
 impl Target {
@@ -78,6 +83,8 @@ impl Target {
             Target::Account(_) => TargetKind::Account,
             Target::Application(_) => TargetKind::Application,
             Target::Environment(_) => TargetKind::Environment,
+            Target::Component(_) => TargetKind::Component,
+            Target::AgentType(_) => TargetKind::AgentType,
         }
     }
 
@@ -95,7 +102,9 @@ impl Target {
             | Target::Tool(_)
             | Target::Account(_)
             | Target::Application(_)
-            | Target::Environment(_) => None,
+            | Target::Environment(_)
+            | Target::Component(_)
+            | Target::AgentType(_) => None,
         }
     }
 }
@@ -156,7 +165,9 @@ impl TargetKind {
             | TargetKind::Package
             | TargetKind::Account
             | TargetKind::Application
-            | TargetKind::Environment => None,
+            | TargetKind::Environment
+            | TargetKind::Component
+            | TargetKind::AgentType => None,
         }
     }
 }
@@ -295,4 +306,25 @@ pub struct EnvironmentTarget {
     pub account_id: AccountId,
     pub application_id: ApplicationId,
     pub environment_id: EnvironmentId,
+}
+
+/// A component of an environment, by name. A part on one revision of the component names the
+/// revision as its resource.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentTarget {
+    pub environment: EnvironmentTarget,
+    pub component_name: ComponentName,
+}
+
+/// Every agent of one agent type in an environment, for a type-wide part that names no agent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTypeTarget {
+    pub environment: EnvironmentTarget,
+    pub agent_type: AgentTypeName,
 }
