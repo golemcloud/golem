@@ -685,3 +685,46 @@ fn an_invocation_read_is_answered_by_todays_agent_view() {
     assert!(check_belongs_to_part(read, &check("agent", "view", "*")));
     assert!(!check_belongs_to_part(read, &check("agent", "invoke", "*")));
 }
+
+/// Today's view check of an environment shows that the caller may see the environment, not that
+/// it may change it. A management part that is not the view of a scope, and not a listing, is
+/// refused when its checks are only such view checks, even when the caller holds every
+/// environment verb. The environment's own view, and a listing in the environment, are allowed
+/// by them.
+#[test]
+fn scope_view_checks_alone_allow_only_a_scope_view_or_a_listing() {
+    let surface = surface(&["environment(acme/shop/prod) @ acme : * : *"], &[], &[]);
+    let environment_check =
+        |verb: &str| grant(&format!("environment(acme/shop/prod) @ acme : {verb} : *")).to_target();
+    let view = environment_check("view");
+    let target = Target::Environment(v2::EnvironmentTarget {
+        account_id: crate::base_model::account::AccountId(Uuid::from_u128(1)),
+        application_id: crate::base_model::application::ApplicationId(Uuid::from_u128(2)),
+        environment_id: EnvironmentId(Uuid::from_u128(0xe1)),
+    });
+    let decide = |name: CatalogOperation, checks: Vec<PermissionTarget>| {
+        decide_with_checks(
+            &surface,
+            &Operation::single(name, Resource::None, target.clone()).unwrap(),
+            &[checks.into()],
+        )
+    };
+
+    assert!(surface.authorize(&environment_check("delete")).unwrap());
+    assert!(!is_allowed(&decide(
+        CatalogOperation::DeleteEnvironment,
+        vec![view.clone()]
+    )));
+    assert!(is_allowed(&decide(
+        CatalogOperation::DeleteEnvironment,
+        vec![view.clone(), environment_check("delete")]
+    )));
+    assert!(is_allowed(&decide(
+        CatalogOperation::ViewEnvironment,
+        vec![view.clone()]
+    )));
+    assert!(is_allowed(&decide(
+        CatalogOperation::ListComponents,
+        vec![view]
+    )));
+}

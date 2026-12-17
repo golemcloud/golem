@@ -54,7 +54,10 @@ impl From<Vec<PermissionTarget>> for PartChecks {
 /// makes today for part `i` of the operation.
 ///
 /// A part is allowed when it has checks, each of its checks belongs to the part
-/// (`check_belongs_to_part`) and `surface` allows it. A part that today's code does not check
+/// (`check_belongs_to_part`) and `surface` allows it. A management part of an operation that is
+/// not a listing also needs a check besides today's view checks of its scopes, unless the part is
+/// the view of a scope itself: those checks show that the caller may see where the part acts,
+/// not that it may do the part. A part that today's code does not check
 /// (`PartChecks::NotCheckedToday`) is allowed. The operation is allowed when every part is
 /// allowed; otherwise the denial is the denial of the first part that fails, in the operation's
 /// order. An error inside the evaluation, an empty check list, or a check list that does not
@@ -71,13 +74,16 @@ pub fn decide_with_checks(
         }));
     }
 
+    let listing = operation.name().row_operation().is_some();
     let mut cards: Vec<CardId> = Vec::new();
     for (part, part_checks) in parts.iter().zip(checks) {
         let allowing = match part_checks {
-            PartChecks::Checks(part_checks) => allowing_cards(surface, part.verb, part_checks),
+            PartChecks::Checks(part_checks) => {
+                allowing_part_cards(surface, part.verb, part_checks, listing)
+            }
             PartChecks::NotCheckedToday => continue,
             PartChecks::AnyChecks(alternatives) => {
-                first_allowing_alternative(surface, part.verb, alternatives)
+                first_allowing_alternative(surface, part.verb, alternatives, listing)
             }
         };
         match allowing {
@@ -225,6 +231,19 @@ fn is_management(verb: Verb) -> bool {
         Verb::Secret(verb) => !matches!(verb, Secret::Hold | Secret::Reveal),
         _ => false,
     }
+}
+
+/// Whether a management part with `verb` is the view of an account, an application, an
+/// environment or its deployments, whose own check is the view check of that scope.
+fn is_scope_view(verb: Verb) -> bool {
+    matches!(
+        verb,
+        Verb::Account(decision::AccountVerb::View)
+            | Verb::Application(decision::ApplicationVerb::View)
+            | Verb::Environment(
+                decision::EnvironmentVerb::View | decision::EnvironmentVerb::ViewDeployment
+            )
+    )
 }
 
 /// Today's view check of the account, application, environment or deployment that holds the
@@ -436,13 +455,34 @@ fn first_allowing_alternative(
     surface: &EffectiveSurface,
     verb: Verb,
     alternatives: &[Vec<PermissionTarget>],
+    listing: bool,
 ) -> Result<Option<Vec<CardId>>, CardAlgebraError> {
     for alternative in alternatives {
-        if let Ok(Some(cards)) = allowing_cards(surface, verb, alternative) {
+        if let Ok(Some(cards)) = allowing_part_cards(surface, verb, alternative, listing) {
             return Ok(Some(cards));
         }
     }
     Ok(None)
+}
+
+/// The cards that allow a part with `verb` of an operation, as [`allowing_cards`] finds them,
+/// or `None` when the part is a management part of an operation that is not a listing, and
+/// `checks` are only today's view checks of its scopes, unless the part is the view of a scope
+/// itself.
+fn allowing_part_cards(
+    surface: &EffectiveSurface,
+    verb: Verb,
+    checks: &[PermissionTarget],
+    listing: bool,
+) -> Result<Option<Vec<CardId>>, CardAlgebraError> {
+    if is_management(verb)
+        && !listing
+        && !is_scope_view(verb)
+        && checks.iter().all(is_scope_view_gate)
+    {
+        return Ok(None);
+    }
+    allowing_cards(surface, verb, checks)
 }
 
 /// The cards that allow every check of a part with `verb`, or `None` when the part has no check,

@@ -105,8 +105,8 @@ impl<'a> CompatibilityAuthorizer<'a> {
                 }
             }
         }
-        // Reached only when a part's check list is empty or the checks do not match the parts,
-        // which no call site does.
+        // Reached only when a part's check list is empty, a management part has only the view
+        // checks of its scopes, or the checks do not match the parts, which no call site does.
         AuthorizationError::SystemOnlyActionNotAllowed(request.operation.name().to_string())
     }
 
