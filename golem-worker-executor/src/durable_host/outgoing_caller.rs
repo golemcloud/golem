@@ -16,6 +16,7 @@
 //! creates, schedules and forks, and the tools it calls.
 
 use super::InvocationKey;
+use super::durability::{ClassifiedHostError, HostFailureKind};
 use super::execution_state::Invocations;
 use golem_common::model::caller::{Caller, Principal, ToolPrincipal};
 use std::collections::HashMap;
@@ -46,6 +47,21 @@ impl InvocationCallers {
 /// An open invocation that has no caller: the executor never installed one.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::durable_host) struct MissingCaller(pub InvocationKey);
+
+impl MissingCaller {
+    /// The error that the code of such an invocation gets when it reads its caller: a permanent
+    /// host failure, so that the invocation fails instead of acting with a caller that nobody
+    /// installed.
+    pub(in crate::durable_host) fn into_host_error(self) -> anyhow::Error {
+        anyhow::Error::new(ClassifiedHostError {
+            kind: HostFailureKind::Permanent,
+            message: format!(
+                "the open invocation {:?} has no caller: the executor installed none",
+                self.0
+            ),
+        })
+    }
+}
 
 /// The caller of the code that runs now (5.2 Rules 9 and 12; 1.2 Rules 8 and 18), from the
 /// invocation that the code is attributed to (`attributed`), or, for code that no guest task or

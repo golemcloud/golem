@@ -820,6 +820,7 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                         (component_name): {
                             "wasmChanged": false,
                             "packageMetadataChanged": true,
+                            "oplogProcessorConfigChanged": false,
                             "componentConfigChanged": false,
                         }
                     },

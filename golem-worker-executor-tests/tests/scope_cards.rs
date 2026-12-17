@@ -4941,6 +4941,55 @@ async fn every_protected_p2_and_p3_filesystem_import_enforces_permissions(
 }
 
 #[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn a_filesystem_grant_names_a_guest_file_by_its_escaped_path(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    // `/a\nb` is the escaped path of the file `a`, a newline, `b`, not of the file `a\nb`.
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .unique()
+        .without_default_host_permissions("FileSystem")
+        .grant("FileSystem", [filesystem_permission("write", "/a\\nb")])
+        .store()
+        .await?;
+    let agent_id = agent_key!("FileSystem", "escaped-grant");
+    start_card_agent(&executor, &authority, &component, &agent_id).await?;
+
+    for preview in ["probe_p2", "probe_p3"] {
+        for (path, permitted) in [("a\nb", true), ("a\\nb", false), ("a\nb", true)] {
+            let result = executor
+                .invoke_and_await_typed::<Result<(), String>>(
+                    &component,
+                    &agent_id,
+                    preview,
+                    data_value!("open-create", path, ""),
+                )
+                .await?;
+            if permitted {
+                assert_eq!(result, Ok(()), "{preview} must create {path:?}");
+            } else {
+                assert_guest_error(
+                    &result,
+                    is_not_permitted,
+                    &format!("{preview} must refuse {path:?}, which the grant does not name"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[timeout("4m")]
 #[tracing::instrument]
 async fn denied_filesystem_imports_are_recorded_and_replayed_after_restart(

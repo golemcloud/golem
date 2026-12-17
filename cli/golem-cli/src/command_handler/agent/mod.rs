@@ -41,8 +41,8 @@ use crate::log::{
     log_failed_to, log_warn, log_warn_action, logln, message_for_output, try_print_bytes,
 };
 use crate::model::agent::action_result::{
-    AgentDeleteView, AgentFileContentsResult, AgentFileSource, AgentInterruptResult,
-    AgentProcessorToggleResult, AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
+    AgentDeleteView, AgentFileContentsResult, AgentFileSource, AgentProcessorToggleResult,
+    AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
 };
 use crate::model::agent::files::{AgentFilesView, FileNodeView};
 use crate::model::agent::oplog::{AgentOplogEntryView, AgentOplogPageView};
@@ -62,6 +62,7 @@ use crate::model::help::{
 };
 use crate::model::invoke_result_view::InvokeResultView;
 use crate::model::text_format::{log_fuzzy_match, log_text_view};
+use crate::oplog_export::graph::{DEFAULT_MAX_AGENTS, FollowOptions};
 use anyhow::{anyhow, bail};
 use colored::Colorize;
 use golem_client::model::AgentFilesSourceKind;
@@ -263,7 +264,6 @@ impl AgentCommandHandler {
                         self.cmd_log(agent_id).await
                     }
                 }
-                AgentSubcommand::Interrupt { agent_id } => self.cmd_interrupt(agent_id).await,
                 AgentSubcommand::Update {
                     agent_id,
                     mode,
@@ -957,8 +957,17 @@ impl AgentCommandHandler {
             format!("for agent {}", format_agent_id_match(&agent_id_match)),
         );
 
-        self.interrupt_agent(&agent_id_match, &agent_id, true)
-            .await?;
+        self.ctx
+            .golem_clients()
+            .await?
+            .worker
+            .simulate_crash(
+                &agent_id_match.environment.environment_id.0,
+                &agent_id.0,
+                None,
+            )
+            .await
+            .map_service_error()?;
 
         log_action(
             "Simulated crash",
@@ -986,17 +995,17 @@ impl AgentCommandHandler {
         export: OplogExportArgs,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
-        let lookup_error = |error| {
-            if export.obfuscate {
-                oplog_export::read_failed(error)
+        // `--follow-rpc` without `--obfuscate` gives the raw graph export.
+        let export_path = export.obfuscate || export.follow_rpc.is_some();
+        let lookup_error = |error: anyhow::Error| {
+            if export_path {
+                oplog_export::read_failed(error).into()
             } else {
                 error
             }
         };
         let (agent_id_match, component, agent_id) = {
-            let _log_output = export
-                .obfuscate
-                .then(|| LogOutput::new(LogOutputTarget::TracingDebug));
+            let _log_output = export_path.then(|| LogOutput::new(LogOutputTarget::TracingDebug));
             let agent_id_match = self
                 .match_agent_id(agent_id.agent_id)
                 .await
@@ -1009,8 +1018,22 @@ impl AgentCommandHandler {
         };
 
         let batch_size = self.ctx.http_batch_size();
-        if export.obfuscate {
+        if export_path {
             let options = oplog_export::export_options(&export, from, query, batch_size);
+            if let Some(depth) = export.follow_rpc {
+                return oplog_export::cmd_oplog_graph_export(
+                    self.ctx.clone(),
+                    agent_id_match.environment.environment_id,
+                    agent_id,
+                    options,
+                    FollowOptions {
+                        depth,
+                        max_agents: export.max_agents.unwrap_or(DEFAULT_MAX_AGENTS),
+                    },
+                    export.obfuscate,
+                )
+                .await;
+            }
             if viewer.serve {
                 return oplog_serve::serve_oplog_export_viewer(
                     self.ctx.clone(),
@@ -2100,47 +2123,6 @@ impl AgentCommandHandler {
         Ok(AgentsMetadataResponseView { agents, cursor })
     }
 
-    async fn cmd_interrupt(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
-        self.ctx.silence_app_context_init().await;
-        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
-        let (component, agent_id) = self.component_by_agent_id_match(&agent_id_match).await?;
-
-        if component
-            .metadata
-            .agent_types
-            .iter()
-            .map(|agent_type| &agent_type.declaration)
-            .find(|agent_type| agent_type.type_name == agent_id_match.agent_type_name)
-            .is_some_and(|agent_type| agent_type.mode == AgentMode::Ephemeral)
-            && !self
-                .ctx
-                .interactive_handler()
-                .confirm_interrupt_ephemeral_agent()?
-        {
-            bail!(NonSuccessfulExit);
-        }
-
-        log_action(
-            "Interrupting",
-            format!("agent {}", format_agent_id_match(&agent_id_match)),
-        );
-
-        self.interrupt_agent(&agent_id_match, &agent_id, false)
-            .await?;
-
-        log_action(
-            "Interrupted",
-            format!("agent {}", format_agent_id_match(&agent_id_match)),
-        );
-
-        self.ctx.log_handler().log_output(AgentInterruptResult {
-            interrupted: true,
-            agent_id,
-        })?;
-
-        Ok(())
-    }
-
     async fn cmd_resume(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
@@ -2466,6 +2448,11 @@ impl AgentCommandHandler {
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
 
+        let output_path = match output {
+            Some(ref output) => output.clone(),
+            None => default_file_output_name(&path)?,
+        };
+
         log_action(
             "Downloading file",
             format!(
@@ -2512,15 +2499,6 @@ impl AgentCommandHandler {
             format!("from the {}", source.to_string().log_color_highlight()),
         );
         let source = AgentFileSource::from(source);
-
-        let output_path = if let Some(ref output) = output {
-            output.clone()
-        } else {
-            std::path::Path::new(&path)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| "output.bin".to_string())
-        };
 
         if stream_to_stdout {
             try_print_bytes(&file_contents)?;
@@ -3517,6 +3495,20 @@ fn component_agent_types(
         .collect()
 }
 
+/// The local name that `agent file-contents` saves the file at the escaped `path` under when no
+/// `--output` is given: the escaped text after the last `/`, on every OS, or `output.bin` when
+/// `path` has no file name. A name that holds a path separator of the local OS, such as a
+/// backslash on Windows, cannot be one local file of that name, so it needs `--output`.
+fn default_file_output_name(path: &str) -> anyhow::Result<String> {
+    match path.rsplit('/').next().unwrap_or_default() {
+        "" | "." | ".." => Ok("output.bin".to_string()),
+        name if name.contains(std::path::is_separator) => Err(anyhow!(
+            "The file name {name} holds a path separator of this system, so it cannot be a local file name; choose the local file with --output"
+        )),
+        name => Ok(name.to_string()),
+    }
+}
+
 /// Reads an ID address: a bare agent UUID, or `Type[<uuid>]`. Any other text is a key.
 fn parse_agent_id_address(text: &str) -> Option<(Option<String>, AgentId)> {
     if let Ok(uuid) = Uuid::parse_str(text) {
@@ -3620,29 +3612,6 @@ impl AgentCommandHandler {
         error.context(format!(
             "The previous invocation failed and the agent cannot accept new invocations.\n\nTo discard the failed invocation and restore the preceding agent state, run:\n\n  {command}\n\nThis permanently removes the failed invocation and any later recorded agent state.\nExternal side effects already performed by that invocation may not be undone.\n\nThe error of the server"
         ))
-    }
-
-    async fn interrupt_agent(
-        &self,
-        agent_id_match: &AgentIdMatch,
-        agent_id: &AgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
-        let clients = self.ctx.golem_clients().await?;
-
-        clients
-            .worker
-            .interrupt_worker(
-                &agent_id_match.environment.environment_id.0,
-                &agent_id.0,
-                Some(recover_immediately),
-                None,
-            )
-            .await
-            .map(|_| ())
-            .map_service_error()?;
-
-        Ok(())
     }
 
     async fn match_agent_id_in_environment(
@@ -4491,8 +4460,8 @@ fn validate_ordinary_agent_type(agent_type: &AgentTypeSchema) -> anyhow::Result<
 mod tests {
     use super::{
         AgentListCursor, AgentListMode, AgentUpdateMode, PageScanGrant, PageScanRequest,
-        ScanCursor, apply_list_mode_filter, is_selected_update_attempt, parse_agent_id_address,
-        parse_agent_key, parse_method_argument_schema_value,
+        ScanCursor, apply_list_mode_filter, default_file_output_name, is_selected_update_attempt,
+        parse_agent_id_address, parse_agent_key, parse_method_argument_schema_value,
         parse_method_parameters_with_error_table, pending_update_progress, read_page,
         redeploy_parameters, render_revert_command, split_agent_id, validate_ordinary_agent_type,
     };
@@ -4567,6 +4536,34 @@ mod tests {
             };
             cursor = Some(AgentListCursor::decode(&next).unwrap());
             assert!(pages.len() < 100, "the pages do not end");
+        }
+    }
+
+    #[test]
+    fn a_file_download_saves_under_the_escaped_text_after_the_last_slash() {
+        assert_eq!(
+            default_file_output_name("/data/state.json").unwrap(),
+            "state.json"
+        );
+        for path in ["/", "", "/logs/.", "/logs/.."] {
+            assert_eq!(
+                default_file_output_name(path).unwrap(),
+                "output.bin",
+                "{path}"
+            );
+        }
+        // A backslash is file name text on Linux and macOS, but a path separator on Windows,
+        // where `..\\x` would name a file outside the current directory.
+        for (path, name) in [
+            ("/logs/a\\*b.log", "a\\*b.log"),
+            ("/logs/two\\nlines.log", "two\\nlines.log"),
+            ("/logs/..\\\\x", "..\\\\x"),
+        ] {
+            if cfg!(windows) {
+                assert!(default_file_output_name(path).is_err(), "{path}");
+            } else {
+                assert_eq!(default_file_output_name(path).unwrap(), name);
+            }
         }
     }
 

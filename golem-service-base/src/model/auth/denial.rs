@@ -33,7 +33,7 @@ pub const FORBIDDEN_MESSAGE: &str = "Access denied";
 
 /// The text of every self-target refusal. It names no ID: the caller is the target.
 pub const SELF_TARGET_MESSAGE: &str =
-    "An agent cannot delete, revert, interrupt or crash itself through a management surface";
+    "An agent cannot delete, revert or crash itself through a management surface";
 
 /// The text of a denied 1.6 permission. For a host resource it is [`FORBIDDEN_MESSAGE`] with the
 /// class and the verb, for example "Access denied: network connect": the agent sent both in its

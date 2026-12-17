@@ -9367,7 +9367,7 @@ async fn guest_authored_input_cancellation_targets_the_current_attachment_epoch(
 
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -11898,7 +11898,7 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
 
     for _ in 0..2050 {
         consumer_oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -13863,7 +13863,7 @@ async fn session_control_metadata_pages_history_and_reads_only_raw_suffix_after_
     );
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -13937,7 +13937,7 @@ async fn session_mapping_recovery_pages_once_and_shares_coverage_with_clones() {
         );
         for _ in 0..2050 {
             oplog
-                .add(OplogEntry::interrupted(None))
+                .add(OplogEntry::interrupted())
                 .await
                 .expect("oplog write");
         }
@@ -13976,7 +13976,7 @@ async fn session_mapping_recovery_pages_once_and_shares_coverage_with_clones() {
         streams.clone().recover_session_mappings().await.unwrap();
         assert!(oplog.take_read_ranges().is_empty());
         let next = oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
         streams.recover_session_mappings().await.unwrap();

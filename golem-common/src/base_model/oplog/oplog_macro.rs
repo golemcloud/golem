@@ -288,6 +288,13 @@ macro_rules! host_payload_pairs {
             }
         }
 
+        /// The fully qualified name of every host function, in declaration order.
+        pub const HOST_FUNCTION_NAMES: &[&str] = &[
+            $(
+                concat!($iface, "::", $func)
+            ),*
+        ];
+
         #[derive(Debug, Clone, PartialEq, desert_rust::BinaryCodec)]
         pub enum HostFunctionName {
             Custom(String),

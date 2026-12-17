@@ -55,7 +55,7 @@ agents:
 | `version` | With `name` | Plugin version string |
 | `account` | No | Account that owns the plugin (omit for built-in plugins) |
 | `component` | Instead of `name` and `version` | Name of a component of the application that implements the oplog processor interface, such as one that an installed package unpacked. The installation pins that component's revision, and `golem deploy` refreshes the pin when the component changes. |
-| `parameters` | No | Key-value map of plugin-specific configuration |
+| `parameters` | Depends on the processor schema | Typed installation config. Supply YAML literals of the declared types or a `{ $config: <name> }` reference to static data in the environment's config catalog. |
 
 ### Template Substitution in Plugin Parameters
 
@@ -118,7 +118,7 @@ Use presets and environments to vary plugin parameters across deployment targets
 Use the environment selector `app-env:production`. A plain `production` custom preset can become
 the default custom preset when it is the only one, applying the production endpoint in every environment.
 
-CLI output masking depends on the **parameter name**, not its value or the environment variable used to populate it. The OTLP plugin's `headers` parameter is not a sensitive-looking name, so credentials inside it are **not masked** in output such as `component get`, `component manifest-trace`, and deployment diffs. Environment substitution does not change this. Keep the plugin-defined name `headers`; renaming it to trigger masking breaks plugin configuration. Treat these outputs as sensitive and do not copy credential-bearing output into logs or shared transcripts.
+The CLI masks values inside records and lists in `component get`, `component manifest-trace`, and deployment diffs. For scalar parameters, masking depends on the **parameter name**. The OTLP plugin's `headers` parameter is a string with a non-sensitive name, so these outputs can show credentials inside it. Environment substitution does not change this. Keep the plugin-defined name `headers`; renaming it breaks plugin configuration. Do not copy credential-bearing output into logs or shared transcripts.
 
 ```yaml
 components:

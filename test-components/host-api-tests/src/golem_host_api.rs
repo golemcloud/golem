@@ -1317,6 +1317,7 @@ impl GolemHostApi for GolemHostApiImpl {
                 method_name: None,
                 consumed_fuel: 0,
                 component_revision: metadata.component_revision,
+                awaits_settlement: false,
             },
         );
         oplog::enrich_oplog_entries(

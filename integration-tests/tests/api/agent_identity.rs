@@ -1257,12 +1257,8 @@ async fn management_statuses(
             ),
         ),
         (
-            "interrupt_worker",
-            status(
-                &client
-                    .interrupt_worker(&environment, &agent, None, None)
-                    .await,
-            ),
+            "simulate_crash",
+            status(&client.simulate_crash(&environment, &agent, None).await),
         ),
         (
             "resume_worker",

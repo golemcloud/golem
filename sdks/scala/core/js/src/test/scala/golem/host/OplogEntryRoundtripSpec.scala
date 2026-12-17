@@ -146,10 +146,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
     test("Interrupted from dynamic") {
       val raw    = wrapEntry("interrupted", js.Dynamic.literal(timestamp = ts()))
       val parsed = OplogEntry.fromJs(raw)
-      assertTrue(
-        parsed.isInstanceOf[OplogEntry.Interrupted],
-        parsed.asInstanceOf[OplogEntry.Interrupted].params.requester.isEmpty
-      )
+      assertTrue(parsed.isInstanceOf[OplogEntry.Interrupted])
     },
     test("Exited from dynamic") {
       val raw    = wrapEntry("exited", js.Dynamic.literal(timestamp = ts()))
@@ -849,14 +846,13 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         )
       )
       val requesters = List(
-        withRequester("interrupted").asInstanceOf[OplogEntry.Interrupted].params.requester,
         withRequester("resumed").asInstanceOf[OplogEntry.Resumed].params.requester,
         cancel.asInstanceOf[OplogEntry.CancelPendingInvocation].params.requester,
         Some(withRequester("simulated-crash").asInstanceOf[OplogEntry.SimulatedCrash].params.requester),
         Some(withRequester("resume-requested").asInstanceOf[OplogEntry.ResumeRequested].params.requester)
       )
       assertTrue(
-        requesters == List.fill(5)(Some(expectedCaller)),
+        requesters == List.fill(4)(Some(expectedCaller)),
         cancel.asInstanceOf[OplogEntry.CancelPendingInvocation].params.invocationId == invocationUuid
       )
     },

@@ -21,7 +21,7 @@ use golem_client::model::AgentSecretCreation;
 use golem_client::model::DeploymentCreation;
 use golem_common::base_model::api::error_code;
 use golem_common::model::Timestamp;
-use golem_common::model::account::AccountEmail;
+use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
 use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
 use golem_common::model::card::recipient::RecipientPattern;
@@ -38,6 +38,9 @@ use golem_common::model::deployment::{
 use golem_common::model::diff::Hash;
 use golem_common::model::domain_registration::{Domain, DomainRegistrationCreation};
 use golem_common::model::environment::{Environment, EnvironmentCurrentDeploymentView};
+use golem_common::model::environment_plugin_grant::{
+    EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails,
+};
 use golem_common::model::environment_tool_grant::{
     EnvironmentToolGrantCreation, EnvironmentToolGrantDeletion, EnvironmentToolGrantWithDetails,
 };
@@ -91,7 +94,7 @@ use golem_test_framework::dsl::{
 };
 use golem_test_framework::oplog::OplogView;
 use integration_tests::agents::lookup_keyed_agent;
-use integration_tests::registry::ManualDeployEnv;
+use integration_tests::registry::{ManualDeployEnv, env_path, grpc_registry, share_permissions};
 use integration_tests::secrets::{external, read_secret_value};
 use pretty_assertions::{assert_eq, assert_matches, assert_ne};
 use serde_json::json;
@@ -1168,6 +1171,7 @@ impl Publisher {
                         .map_err(anyhow::Error::msg)?,
                     component_provision_config: Default::default(),
                     agent_types: Vec::new(),
+                    oplog_processor_config: None,
                     agent_type_provision_configs: BTreeMap::new(),
                     tools: vec![cross_account_tool("1.2.0")],
                     tool_middlewares: Vec::new(),
@@ -1621,6 +1625,170 @@ async fn check_restore_reactivates_grants(
     Ok(())
 }
 
+struct RemoteToolProcessorFixture {
+    tool: EnvironmentToolGrantWithDetails,
+    grant: EnvironmentPluginGrantWithDetails,
+}
+
+impl RemoteToolProcessorFixture {
+    async fn new(client: &RegistryServiceClientLive, env: &Environment) -> anyhow::Result<Self> {
+        let tool = client
+            .create_environment_tool_grant(
+                &env.id.0,
+                &EnvironmentToolGrantCreation {
+                    release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
+                        account: AccountEmail::new("builtin-tool-owner@golem.cloud"),
+                        name: "read-file".try_into().unwrap(),
+                        version: "0.4.2".into(),
+                    }),
+                    automatic: false,
+                },
+            )
+            .await?;
+        let grant = client
+            .list_environment_environment_plugin_grants(&env.id.0)
+            .await?
+            .values
+            .into_iter()
+            .find(|grant| grant.plugin.name == "golem-otlp-exporter")
+            .expect("built-in OTLP processor grant");
+        Ok(Self { tool, grant })
+    }
+
+    fn request(&self, installer: AccountId, endpoint: &str) -> RemoteToolDeployment {
+        let PluginSpecDto::OplogProcessor(processor) = &self.grant.plugin.spec;
+        let mut request = filesystem_tool_request(&self.tool);
+        request.agent_bindings.clear();
+        request.provision.plugins = vec![InstalledPlugin {
+            installation_id: PluginInstallationId::new(),
+            installation_name: "audit".into(),
+            environment_plugin_grant_id: Some(self.grant.id),
+            priority: PluginPriority(0),
+            parameters: BTreeMap::from([("endpoint".into(), json!(endpoint).to_string())]),
+            plugin_registration_id: Some(self.grant.plugin.id),
+            plugin_name: self.grant.plugin.name.clone(),
+            plugin_version: self.grant.plugin.version.clone(),
+            oplog_processor_component_id: Some(processor.component_id),
+            oplog_processor_component_revision: Some(processor.component_revision),
+            installed_by: installer,
+        }];
+        request
+    }
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn remote_tool_processor_installation_accepts_named_grant_view(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = ManualDeployEnv::new(deps).await?;
+    let deployer = deps.user().await?;
+    let denied_deployer = deps.user().await?;
+    let fixture = RemoteToolProcessorFixture::new(&owner.client, &owner.env).await?;
+    let environment = env_path(&owner.user, &owner.env);
+    for (user, grant_name) in [
+        (&deployer, fixture.grant.plugin.name.as_str()),
+        (&denied_deployer, "unrelated-processor"),
+    ] {
+        let grantee = user.account_email.as_str();
+        share_permissions(
+            &owner.user,
+            user,
+            &format!("remote-tool-{grant_name}"),
+            vec![
+                format!("environment({environment}) @ {grantee} : view :"),
+                format!("environment({environment}) @ {grantee} : view-deployment-plan :"),
+                format!("environment({environment}) @ {grantee} : deploy :"),
+                format!("environment.tool-grant({environment}) @ {grantee} : view : *"),
+                format!(
+                    "environment.plugin-grant({environment}) @ {grantee} : view : {grant_name}"
+                ),
+            ],
+        )
+        .await?;
+    }
+    let env_id = owner.env.id;
+    let client = deployer.registry_service_client().await;
+    let allowed_grants = client
+        .list_environment_environment_plugin_grants(&env_id.0)
+        .await?
+        .values;
+    assert_eq!(
+        allowed_grants
+            .iter()
+            .map(|grant| grant.id)
+            .collect::<Vec<_>>(),
+        vec![fixture.grant.id],
+    );
+
+    let endpoint = "https://collector.example/audit";
+    let denied_client = denied_deployer.registry_service_client().await;
+    let plan = denied_client
+        .get_environment_deployment_plan(&env_id.0)
+        .await?;
+    let mut errors = Vec::new();
+    for (version, grant_id) in [
+        ("hidden", fixture.grant.id),
+        ("missing", EnvironmentPluginGrantId::new()),
+    ] {
+        let mut request = fixture.request(denied_deployer.account_id, endpoint);
+        request.provision.plugins[0].environment_plugin_grant_id = Some(grant_id);
+        let denied = denied_client
+            .deploy_environment(
+                &env_id.0,
+                &DeploymentBuilder::from_plan(&plan, version)
+                    .remote_tool(&fixture.tool, request)
+                    .build()?,
+            )
+            .await;
+        let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
+            denied
+        else {
+            panic!("expected deployment validation error for {version} grant, got {denied:?}");
+        };
+        assert_eq!(body.code, error_code::deployment_validation::FAILED);
+        errors.push(
+            body.errors
+                .join("\n")
+                .replace(&grant_id.to_string(), "<grant>"),
+        );
+    }
+    assert_eq!(
+        errors[0], errors[1],
+        "the grant's existence must stay hidden"
+    );
+
+    let plan = client.get_environment_deployment_plan(&env_id.0).await?;
+    let request = fixture.request(deployer.account_id, endpoint);
+    let deployed = client
+        .deploy_environment(
+            &env_id.0,
+            &DeploymentBuilder::from_plan(&plan, "allowed")
+                .remote_tool(&fixture.tool, request.clone())
+                .build()?,
+        )
+        .await?;
+    let state = grpc_registry(deps)
+        .get_tool_deployment_state_at_revision(env_id, deployed.revision)
+        .await?
+        .expect("deployed tool state");
+    let [installed] = state.registered_tools[&request.name]
+        .registration
+        .provision
+        .plugins
+        .as_slice()
+    else {
+        panic!("expected one processor installation");
+    };
+    assert_eq!(
+        installed.environment_plugin_grant_id,
+        Some(fixture.grant.id)
+    );
+    assert_eq!(installed.installed_by, deployer.account_id);
+    Ok(())
+}
+
 #[test]
 #[timeout("3m")]
 #[tracing::instrument]
@@ -1659,29 +1827,8 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
             },
         )
         .await?;
-    let tool = client
-        .create_environment_tool_grant(
-            &env.id.0,
-            &EnvironmentToolGrantCreation {
-                release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
-                    account: AccountEmail::new("builtin-tool-owner@golem.cloud"),
-                    name: "read-file".try_into().unwrap(),
-                    version: "0.4.2".into(),
-                }),
-                automatic: false,
-            },
-        )
-        .await?;
-    let grant = client
-        .list_environment_environment_plugin_grants(&env.id.0)
-        .await?
-        .values
-        .into_iter()
-        .find(|grant| grant.plugin.name == "golem-otlp-exporter")
-        .expect("built-in OTLP processor grant");
-    let PluginSpecDto::OplogProcessor(processor) = grant.plugin.spec;
-    let mut request = filesystem_tool_request(&tool);
-    request.agent_bindings.clear();
+    let fixture = RemoteToolProcessorFixture::new(&client, &env).await?;
+    let tool = &fixture.tool;
     let mut initial = None;
     let registry = deps.registry_service();
     let grpc = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
@@ -1696,29 +1843,85 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         (&redeployer_client, redeployer.account_id, "second"),
         (&redeployer_client, redeployer.account_id, "after-rollback"),
     ] {
-        let request_id = PluginInstallationId::new();
-        let parameters = BTreeMap::from([("service-name".into(), version.into())]);
-        request.provision.plugins = vec![InstalledPlugin {
-            installation_id: request_id,
-            installation_name: "audit".into(),
-            environment_plugin_grant_id: Some(grant.id),
-            priority: PluginPriority(0),
-            parameters: parameters.clone(),
-            plugin_registration_id: Some(grant.plugin.id),
-            plugin_name: grant.plugin.name.clone(),
-            plugin_version: grant.plugin.version.clone(),
-            oplog_processor_component_id: Some(processor.component_id),
-            oplog_processor_component_revision: Some(processor.component_revision),
-            installed_by: deployer,
-        }];
+        let request = fixture.request(deployer, &format!("https://collector.example/{version}"));
+        let request_id = request.provision.plugins[0].installation_id;
+        let parameters = &request.provision.plugins[0].parameters;
         let plan = deployer_client
             .get_environment_deployment_plan(&env.id.0)
             .await?;
+        if version == "first" {
+            let denied = redeployer_client
+                .deploy_environment(
+                    &env.id.0,
+                    &DeploymentBuilder::from_plan(&plan, "unauthorized-installation")
+                        .remote_tool(tool, request.clone())
+                        .build()?,
+                )
+                .await;
+            assert_matches!(
+                denied,
+                Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body)))
+                    if body.code == error_code::deployment_validation::FAILED
+            );
+        }
+        if version != "after-rollback" {
+            let mut invalid = request.clone();
+            invalid.provision.plugins[0]
+                .parameters
+                .insert("endpoint".into(), "12".into());
+            let rejected = deployer_client
+                .deploy_environment(
+                    &env.id.0,
+                    &DeploymentBuilder::from_plan(&plan, "invalid")
+                        .remote_tool(tool, invalid)
+                        .build()?,
+                )
+                .await;
+            let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(
+                body,
+            ))) = rejected
+            else {
+                panic!("expected invalid processor config to fail deployment, got {rejected:?}");
+            };
+            assert_eq!(body.code, error_code::deployment_validation::FAILED);
+            assert!(
+                body.errors
+                    .iter()
+                    .any(|error| error.contains("declared config type")),
+                "{body:?}"
+            );
+        }
+        if version == "second" {
+            let mut forged = request.clone();
+            forged.provision.plugins[0]
+                .plugin_version
+                .push_str("-forged");
+            let rejected = deployer_client
+                .deploy_environment(
+                    &env.id.0,
+                    &DeploymentBuilder::from_plan(&plan, "forged-processor-pin")
+                        .remote_tool(tool, forged)
+                        .build()?,
+                )
+                .await;
+            let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(
+                body,
+            ))) = rejected
+            else {
+                panic!("expected a changed processor pin to fail deployment, got {rejected:?}");
+            };
+            assert!(
+                body.errors
+                    .iter()
+                    .any(|error| error.contains("Invalid processor installations")),
+                "{body:?}"
+            );
+        }
         let deployment = deployer_client
             .deploy_environment(
                 &env.id.0,
                 &DeploymentBuilder::from_plan(&plan, version)
-                    .remote_tool(&tool, request.clone())
+                    .remote_tool(tool, request.clone())
                     .build()?,
             )
             .await?;
@@ -1736,7 +1939,7 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         };
         assert_ne!(installed.installation_id, request_id);
         assert_eq!(installed.installed_by, owner.account_id);
-        assert_eq!(installed.parameters, parameters);
+        assert_eq!(&installed.parameters, parameters);
         if let Some((initial_id, initial_revision)) = initial {
             assert_eq!(installed.installation_id, initial_id);
             if version == "second" {

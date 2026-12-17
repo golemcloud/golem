@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::base_model::path::{CanonicalFilePath, unescape_file_path};
 use crate::model::oplog::OplogIndex;
 use golem_api_grpc::proto::golem::worker as proto;
-use golem_schema::http::valid_decoded_segment;
 use jiff::Timestamp as JiffTimestamp;
 
 #[cfg(test)]
@@ -22,18 +22,37 @@ mod selection_tests;
 
 pub const FILE_READ_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Rejects noncanonical raw filesystem text before any path normalization. No URI decoding.
+/// Rejects a noncanonical raw path before any path normalization: a relative path, an empty
+/// segment, a `.` or `..` segment, a NUL, and a segment that holds a native path separator, such
+/// as a backslash on Windows. No URI decoding. A file name can hold every other character, such
+/// as a control character or, on POSIX, a backslash, which its escaped form names.
 pub fn validate_file_read_path(path: &str) -> Result<(), FileReadError> {
     if !path.starts_with('/')
-        || path.chars().any(char::is_control)
+        || path.contains('\0')
         || (path != "/"
-            && path[1..]
-                .split('/')
-                .any(|part| !valid_decoded_segment(part)))
+            && path[1..].split('/').any(|part| {
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part.contains(std::path::is_separator)
+            }))
     {
         return Err(FileReadError::InvalidTarget);
     }
     Ok(())
+}
+
+/// The raw path that the escaped path `escaped` of a read or a listing names
+/// ([`unescape_file_path`]), checked as a read checks it. A path that no raw path escapes to, a
+/// raw path that is not UTF-8 and a raw path that a read refuses give `InvalidTarget`.
+pub fn unescape_file_read_path(
+    escaped: &CanonicalFilePath,
+) -> Result<CanonicalFilePath, FileReadError> {
+    let raw = unescape_file_path(escaped.as_abs_str())
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .ok_or(FileReadError::InvalidTarget)?;
+    validate_file_read_path(&raw)?;
+    CanonicalFilePath::from_abs_str(&raw).map_err(|_| FileReadError::InvalidTarget)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,8 +472,7 @@ mod tests {
     #[test]
     fn file_read_path_rejects_noncanonical_paths_before_normalization() {
         for path in [
-            "", "relative", "//", "/a/", "/a//b", "/./a", "/a/../b", "/a\\b", "/a\0b", "/a\nb",
-            "/a\u{7f}", "/a\u{85}",
+            "", "relative", "//", "/a/", "/a//b", "/./a", "/a/../b", "/a/.", "/a\0b",
         ] {
             assert_eq!(
                 validate_file_read_path(path),
@@ -470,8 +488,28 @@ mod tests {
             "/",
             "/public/sub/file",
             "/public/%2e%2e/%2f/$1/café+e\u{301}",
+            "/a\nb/c\td",
+            "/a\u{7f}\u{85}",
+            "/a*b/*/**",
+            "/...",
         ] {
             assert_eq!(validate_file_read_path(path), Ok(()), "{path:?}");
         }
+    }
+
+    #[test]
+    fn file_read_path_rejects_a_native_separator_inside_a_segment() {
+        // A snapshot read opens the raw path as a native path. On Windows a backslash separates
+        // components there, so `child\secret.txt` would name a file one level below what a grant
+        // on `/public/*` checked. On POSIX it is literal file name text.
+        let expected = if cfg!(windows) {
+            Err(FileReadError::InvalidTarget)
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            validate_file_read_path("/public/child\\secret.txt"),
+            expected
+        );
     }
 }

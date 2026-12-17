@@ -894,6 +894,52 @@ fn component_file_node_reports_the_write_permission_of_a_file() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn component_file_node_gives_the_escaped_name() {
+    use crate::services::agent_filesystem as agent_fs;
+    use std::os::unix::ffi::OsStrExt;
+    let file = agent_fs::Attributes {
+        kind: agent_fs::ObjectKind::File,
+        link_count: 1,
+        size: 0,
+        accessed: None,
+        modified: None,
+        read_only: false,
+    };
+
+    let names = [
+        &b"dir/plain.txt"[..],
+        b"dir/two\nlines.log",
+        b"back\\slash",
+        b"a*b.log",
+        b"*",
+        b"bad\xff.log",
+        b"bad\xfe.log",
+    ]
+    .map(|path| {
+        component_file_node(
+            PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+            file.clone(),
+        )
+        .unwrap()
+        .name
+    });
+
+    assert_eq!(
+        names,
+        [
+            "plain.txt",
+            "two\\nlines.log",
+            "back\\\\slash",
+            "a\\*b.log",
+            "\\*",
+            "bad\\xff.log",
+            "bad\\xfe.log"
+        ]
+    );
+}
+
 #[test]
 fn entity_store_liveness_is_scoped_to_its_invocation_mode() {
     let primary = StoreReplayState::new(None);
