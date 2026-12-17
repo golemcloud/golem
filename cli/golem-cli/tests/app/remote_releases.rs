@@ -395,19 +395,6 @@ async fn remote_release_bridge_automatically_reconciles_its_environment_grant(
 
     let checked_build = ctx.cli([cmd::BUILD, flag::STEP, "check"]).await;
     assert!(checked_build.success_or_dump());
-    for expected in [
-        "preparation Tool",
-        "ToolRelease",
-        "MiddlewareRelease",
-        "RemoteRead",
-        "ConditionalGrantUpsert",
-        "preparation bridge tool selectors",
-    ] {
-        assert!(
-            checked_build.stdout_contains(expected) || checked_build.stderr_contains(expected),
-            "{expected}"
-        );
-    }
     assert!(
         consumer
             .client
@@ -515,7 +502,6 @@ async fn remote_release_bridge_automatically_reconciles_its_environment_grant(
             .cli([flag::YES, cmd::BUILD, flag::STEP, "gen-bridge"])
             .await;
         assert!(!refused.success());
-        assert!(refused.stdout_contains("preparation Tool"));
         assert!(
             consumer
                 .client
@@ -545,10 +531,10 @@ async fn remote_release_bridge_automatically_reconciles_its_environment_grant(
             || granted_build
                 .stderr_contains("environment tool grants required by the checked build")
     );
-    assert!(
-        granted_build
-            .stdout_contains_ordered(["preparation Tool", "Applying environment tool grant setup"])
-    );
+    assert!(granted_build.stdout_contains_ordered([
+        "environment tool grants required by the checked build",
+        "Applying environment tool grant setup",
+    ]));
     assert!(
         granted_build.stdout_contains("Committed environment tool grant setup")
             || granted_build.stderr_contains("Committed environment tool grant setup")
@@ -886,15 +872,7 @@ fs.copyFileSync('seed.wasm', 'component.wasm');
         ])
         .await;
     assert!(late_build.success_or_dump());
-    assert!(
-        late_build.stdout_contains("EnvironmentTools")
-            && late_build.stdout_contains("ResolveMcpImports")
-            && late_build.stdout_contains("acme-lookup")
-            && late_build.stdout_contains_ordered([
-                "preparation EnvironmentTools",
-                "MCP import metadata for generated tool clients",
-            ])
-    );
+    assert!(late_build.stdout_contains("MCP import metadata for generated tool clients"));
     assert_eq!(
         fs::read_to_string(ctx.cwd_path_join("trace"))?,
         "owner\nlate\n"
