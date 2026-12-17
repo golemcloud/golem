@@ -520,6 +520,43 @@ async fn a_tool_invocation_fed_by_stdin_is_not_retried(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    refused_retry_of_a_session_start(
+        deps,
+        Some(b"stdin-fed".to_vec()),
+        false,
+        |error| matches!(error, RetryError::NeedsStreamInput { .. }),
+        "the retry refuses a tool invocation that read stdin",
+    )
+    .await
+}
+
+/// A retry cannot attach output streams, so the retry of a tool invocation whose stdout was
+/// attached is refused before it sends anything, without stdin in play.
+#[test]
+#[timeout("4m")]
+async fn a_tool_invocation_with_attached_stdout_is_not_retried(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    refused_retry_of_a_session_start(
+        deps,
+        None,
+        true,
+        |error| matches!(error, RetryError::NeedsStreamOutput { .. }),
+        "the retry refuses a tool invocation with attached stdout",
+    )
+    .await
+}
+
+/// Runs the `optional-streams` command as an invocation session with the given attachments,
+/// then checks that its retry is refused as `expected` and starts nothing.
+async fn refused_retry_of_a_session_start(
+    deps: &EnvBasedTestDependencies,
+    stdin: Option<Vec<u8>>,
+    stdout: bool,
+    expected: fn(&RetryError) -> bool,
+    what: &str,
+) -> anyhow::Result<()> {
     let fixture = hosted_tool_invocation(deps).await?;
     let (original, _) = run_tool_session(
         deps,
@@ -537,15 +574,15 @@ async fn a_tool_invocation_fed_by_stdin_is_not_retried(
                 expected_fingerprint: None,
             },
             input: Box::new(public_empty_input()?),
-            stdin: true,
-            stdout: false,
+            stdin: stdin.is_some(),
+            stdout,
             stderr: false,
             env_overlay: BTreeMap::new(),
             expected_deployment_revision: None,
             refuse_provisioned_files: false,
             version: INVOCATION_SESSION_VERSION,
         },
-        Some(b"stdin-fed".to_vec()),
+        stdin,
     )
     .await?;
     let operation = format!("tool:{STREAMING_TOOL}/{OPTIONAL_STREAMS}");
@@ -573,13 +610,9 @@ async fn a_tool_invocation_fed_by_stdin_is_not_retried(
         &IdempotencyKey::fresh(),
     )
     .await
-    .expect_err("the retry of a stdin-fed tool invocation is refused");
+    .expect_err("the retry is refused");
 
-    assert_refused(
-        &refused,
-        |error| matches!(error, RetryError::NeedsStreamInput { .. }),
-        "the retry refuses a tool invocation that read stdin",
-    );
+    assert_refused(&refused, expected, what);
     assert_eq!(count().await?, before, "the refused retry starts nothing");
     Ok(())
 }
