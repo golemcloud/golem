@@ -16,16 +16,22 @@ use crate::Tracing;
 use golem_cli::error::service::ServiceError;
 use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation, RetryError};
 use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
-use golem_client::api::{AgentClient, InvocationClient, InvocationClientLive};
+use golem_client::api::{
+    AgentClient, InvocationClient, InvocationClientLive, RegistryServiceClient,
+};
 use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome,
     InvocationState, InvocationSummary, NativeToolInvocationMode, NativeToolInvocationRequest,
+    NativeToolResult,
 };
 use golem_common::base_model::worker::{RevertLastInvocations, RevertWorkerTarget};
 use golem_common::model::AgentStatus;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::card::parse_polymorphic_permission;
-use golem_common::model::component::ComponentDto;
+use golem_common::model::component::{
+    AgentFileOptions, AgentFilePath, AgentFilePermissions, ArchiveFilePath, CanonicalFilePath,
+    ComponentDto, ComponentUpdate, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
+};
 use golem_common::model::environment::Environment;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::quota::{EnforcementAction, TimePeriod};
@@ -37,11 +43,14 @@ use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, build_ifs_archive, component_update};
+use golem_test_framework::model::IFSEntry;
 use integration_tests::agents::lookup_keyed_agent;
 use integration_tests::quota::{CallCounter, provision_rate_resource};
 use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
@@ -298,6 +307,7 @@ struct StreamingInput {
 /// A finished invocation of the `streaming` tool hosted by a `ToolStreamingCaller` agent.
 struct HostedToolInvocation {
     user: TestUserContext<EnvBasedTestDependencies>,
+    provider: ComponentDto,
     env: Environment,
     agent: OwnedAgentId,
     original: OwnedInvocationId,
@@ -313,7 +323,8 @@ async fn hosted_tool_invocation(
         .name("retry:caller")
         .store()
         .await?;
-    user.component(&env.id, "golem_it_tool_streaming_rust_provider_release")
+    let provider = user
+        .component(&env.id, "golem_it_tool_streaming_rust_provider_release")
         .name("retry:provider")
         .with_tool_agent_binding("streaming", "ToolStreamingCaller")?
         .store()
@@ -349,6 +360,7 @@ async fn hosted_tool_invocation(
         )
         .await?;
     Ok(HostedToolInvocation {
+        provider,
         original: response.invocation_id.parse().map_err(anyhow::Error::msg)?,
         user,
         env,
@@ -416,17 +428,118 @@ async fn tool_invocations(
     .len())
 }
 
-/// The server cannot yet bind a retry of a hosted tool to the deployment revision and the agent
-/// incarnation that the CLI checked, so the retry refuses it before it sends anything.
+/// The retry of a hosted tool starts the recorded command again on the agent, as a new
+/// invocation.
 #[test]
 #[timeout("4m")]
-async fn a_hosted_tool_invocation_is_not_retried(
+async fn a_hosted_tool_invocation_is_retried_on_its_agent(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = hosted_tool_invocation(deps).await?;
 
-    let refused = retry(
+    let retried = retry(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &fixture.original,
+        &IdempotencyKey::fresh(),
+    )
+    .await?;
+
+    assert_ne!(retried.invocation_id, fixture.original.to_string());
+    assert!(
+        matches!(
+            &retried.result,
+            Some(InvocationOutcome::Tool(tool)) if matches!(tool.result, NativeToolResult::Success(_))
+        ),
+        "the retry runs the tool command again: {:?}",
+        retried.result
+    );
+    assert_eq!(tool_invocations(deps, &fixture).await?, 2);
+    Ok(())
+}
+
+/// The start of a tool that provisions files must be decided as `invoke-tool-with-files`, which
+/// does not exist yet, so the server refuses the retry of such a tool before it accepts it.
+#[test]
+#[timeout("4m")]
+async fn a_tool_with_provisioned_files_is_not_retried(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = hosted_tool_invocation(deps).await?;
+    let file = IFSEntry {
+        source_path: PathBuf::from("initial-file-system/files/foo.txt"),
+        target_path: CanonicalFilePath::from_abs_str("/config/foo.txt")
+            .map_err(anyhow::Error::msg)?,
+        permissions: AgentFilePermissions::ReadOnly,
+    };
+    let (_archive_dir, archive) =
+        build_ifs_archive(deps.component_directory(), std::slice::from_ref(&file)).await?;
+    let update = ComponentUpdate {
+        tool_deployment_config_updates: Some(BTreeMap::from([(
+            STREAMING_TOOL.try_into().map_err(anyhow::Error::msg)?,
+            ToolDeploymentConfigUpdate {
+                tool: None,
+                provision: Some(ToolProvisionConfigUpdate {
+                    config: None,
+                    env: None,
+                    plugin_updates: Vec::new(),
+                    files_to_add_or_update: BTreeMap::from([(
+                        ArchiveFilePath(file.target_path.clone()),
+                        AgentFileOptions {
+                            target_path: AgentFilePath(file.target_path.clone()),
+                            permissions: file.permissions,
+                        },
+                    )]),
+                    files_to_remove: Vec::new(),
+                    file_permission_updates: BTreeMap::new(),
+                }),
+                binding: None,
+                initial_permissions: None,
+                components: None,
+                agents: None,
+            },
+        )])),
+        ..component_update(fixture.provider.revision)
+    };
+    fixture
+        .user
+        .registry_service_client()
+        .await
+        .update_component(
+            &fixture.provider.id.0,
+            &update,
+            None::<Vec<u8>>,
+            Some(tokio::fs::read(&archive).await?),
+        )
+        .await?;
+    fixture.user.deploy_environment(fixture.env.id).await?;
+
+    // The executor drops its cached tool deployment when the registry notifies it, after the
+    // deployment returns, so an early retry can still run the tool without the file.
+    let mut refused = None;
+    for _ in 0..100 {
+        match retry(
+            deps,
+            &fixture.env,
+            &fixture.user.token,
+            &fixture.original,
+            &IdempotencyKey::fresh(),
+        )
+        .await
+        {
+            Err(error) => {
+                refused = Some(error);
+                break;
+            }
+            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+        }
+    }
+    let refused = refused.ok_or_else(|| anyhow::anyhow!("the retry was never refused"))?;
+    let before = tool_invocations(deps, &fixture).await?;
+    let again = retry(
         deps,
         &fixture.env,
         &fixture.user.token,
@@ -434,19 +547,21 @@ async fn a_hosted_tool_invocation_is_not_retried(
         &IdempotencyKey::fresh(),
     )
     .await
-    .expect_err("the retry of a hosted tool is refused");
+    .expect_err("the retry of a tool with provisioned files is refused");
 
-    assert!(
-        matches!(
-            refused.downcast_ref::<RetryError>(),
-            Some(RetryError::HostedToolUnsupported { .. })
-        ),
-        "the retry refuses a hosted tool: {refused:?}"
-    );
+    for error in [&refused, &again] {
+        assert!(
+            matches!(
+                error.downcast_ref::<RetryError>(),
+                Some(RetryError::ReadsToolFiles { tool_name }) if tool_name == STREAMING_TOOL
+            ),
+            "the retry refuses a tool that provisions files: {error:?}"
+        );
+    }
     assert_eq!(
         tool_invocations(deps, &fixture).await?,
-        1,
-        "the refused retry submits nothing"
+        before,
+        "the refused retry starts nothing"
     );
     Ok(())
 }

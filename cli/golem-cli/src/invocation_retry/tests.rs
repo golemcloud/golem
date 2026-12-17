@@ -30,6 +30,7 @@ use golem_client::model::{
     UpdateWorkerResponse, WorkersMetadataRequest, WorkersMetadataResponse,
 };
 use golem_common::base_model::StreamValuePathStep;
+use golem_common::base_model::api::error_code;
 use golem_common::base_model::card::{PublicInvocationWalletPin, WalletVersionToken};
 use golem_common::base_model::error::ErrorBody;
 use golem_common::model::Timestamp;
@@ -45,8 +46,8 @@ use golem_common::model::oplog::public_oplog_entry::{
     InvocationCancelDeliveredParams, InvocationCancelRequestedParams, RevertParams, SuspendParams,
 };
 use golem_common::model::oplog::{
-    AgentMethodInvocationParameters, OmittedOplogEntry, OplogCursor, OplogIndex,
-    PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
+    AgentMethodInvocationParameters, ExternalToolInvocationParameters, OmittedOplogEntry,
+    OplogCursor, OplogIndex, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
 };
 use golem_common::model::oplog::{
     OplogRevisionScan, OplogScan, OplogScanAllowance, PublicOplogEntryRead,
@@ -142,6 +143,8 @@ const ORIGINAL: Uuid = Uuid::from_u128(0x10);
 const DECOY: Uuid = Uuid::from_u128(0x11);
 const AGENT_TYPE: &str = "RustMethodFailure";
 const METHOD: &str = "fail_once";
+const TOOL: &str = "streaming";
+const COMMAND: &str = "no-stream";
 /// The indexes that one search page scans.
 const SEARCH_WINDOW: u64 = 3;
 const MAX_ENTRY_BYTES: u64 = 1024;
@@ -163,6 +166,9 @@ struct Server {
     searches: AtomicU64,
     entry_reads: Mutex<Vec<u64>>,
     invokes: Mutex<Vec<AgentInvocationRequest>>,
+    tool_invokes: Mutex<Vec<NativeToolInvocationRequest>>,
+    /// Whether the selected tool provisions files, so a start that refuses them conflicts.
+    tool_provisions_files: bool,
 }
 
 impl Server {
@@ -177,6 +183,8 @@ impl Server {
             searches: AtomicU64::new(0),
             entry_reads: Mutex::new(vec![]),
             invokes: Mutex::new(vec![]),
+            tool_invokes: Mutex::new(vec![]),
+            tool_provisions_files: false,
         };
         server.push(PublicOplogEntry::Create(CreateParams {
             timestamp: Timestamp::from(0),
@@ -276,6 +284,40 @@ impl Server {
         ));
     }
 
+    /// A server whose oplog holds the start of the original as a command of a hosted tool.
+    fn with_tool_start(input: TypedSchemaValue) -> Self {
+        let mut server = Self::new();
+        server.push(PublicOplogEntry::AgentInvocationStarted(
+            AgentInvocationStartedParams {
+                timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(ORIGINAL),
+                invocation: PublicAgentInvocation::ExternalTool(ExternalToolInvocationParameters {
+                    invocation_id: InvocationId(ORIGINAL),
+                    tool_name: TOOL.to_string(),
+                    command_path: vec![COMMAND.to_string()],
+                    input,
+                    trace_id: TraceId::generate(),
+                    trace_states: vec![],
+                    invocation_context: vec![],
+                    caller: PublicCaller {
+                        original: PublicPrincipal::Anonymous(Empty {}),
+                        immediate: PublicPrincipal::Anonymous(Empty {}),
+                        tokens: vec![],
+                    },
+                }),
+                wallet_pin: PublicInvocationWalletPin {
+                    wallet_token: WalletVersionToken {
+                        wallet_id_hash: [0; 32],
+                        generation: 1,
+                    },
+                    scope_card_id: None,
+                },
+                ancestors: vec![],
+            },
+        ));
+        server
+    }
+
     /// Adds `count` entries that are not a start.
     fn fill(&mut self, count: u64) {
         for _ in 0..count {
@@ -315,6 +357,10 @@ impl Server {
         assert!(
             self.invokes.lock().unwrap().is_empty(),
             "the refused retry sends no invocation"
+        );
+        assert!(
+            self.tool_invokes.lock().unwrap().is_empty() || self.tool_provisions_files,
+            "the refused retry sends no tool invocation"
         );
         error
             .downcast_ref::<RetryError>()
@@ -467,11 +513,29 @@ impl AgentClient for Server {
 
     async fn invoke_tool(
         &self,
-        _: &Uuid,
+        environment_id: &Uuid,
         _: Option<&str>,
-        _: &NativeToolInvocationRequest,
+        value: &NativeToolInvocationRequest,
     ) -> Result<NativeToolInvocationResponse, golem_client::Error<AgentError>> {
-        unimplemented!()
+        assert_eq!(*environment_id, ENVIRONMENT);
+        self.tool_invokes.lock().unwrap().push(value.clone());
+        if self.tool_provisions_files && value.refuse_provisioned_files == Some(true) {
+            return Err(golem_client::Error::Item(AgentError::Error409(ErrorBody {
+                code: error_code::TOOL_PROVISIONS_FILES.to_string(),
+                error: "tool provisions files".to_string(),
+                cause: None,
+            })));
+        }
+        Ok(NativeToolInvocationResponse {
+            invocation_id: format!("{AGENT}.{}", Uuid::from_u128(0x21)),
+            agent_id: Some(AGENT.0),
+            idempotency_key: Uuid::from_u128(0x21),
+            result: None,
+            status: None,
+            component_revision: None,
+            agent_fingerprint: Some(FINGERPRINT),
+            oplog_index: None,
+        })
     }
 
     async fn describe_tool(
@@ -1009,5 +1073,58 @@ async fn an_invocation_withdrawn_before_its_start_is_not_started() {
     assert!(matches!(
         server.refusal().await,
         RetryError::NotStarted { .. }
+    ));
+}
+
+#[test]
+async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_refuses_files() {
+    let server = Server::with_tool_start(native(SchemaValue::Bool(true)));
+
+    let retried = server.retry().await.unwrap();
+
+    let sent = server.tool_invokes.lock().unwrap().clone();
+    let [request] = sent.as_slice() else {
+        panic!("the retry sends one tool invocation: {sent:?}");
+    };
+    assert_eq!(request.agent_id, Some(AGENT.0));
+    assert_eq!(request.tool_name, TOOL);
+    assert_eq!(request.command_path, vec![COMMAND.to_string()]);
+    assert_eq!(
+        request.expected_fingerprint,
+        Some(FINGERPRINT),
+        "the retry names the incarnation that ran the original"
+    );
+    assert!(
+        request.refuse_provisioned_files == Some(true),
+        "the retry asks the server to refuse a tool with files"
+    );
+    assert!(server.invokes.lock().unwrap().is_empty());
+    assert_eq!(
+        retried.original_invocation_id,
+        format!("{AGENT}.{ORIGINAL}")
+    );
+}
+
+#[test]
+async fn a_hosted_tool_retry_that_the_server_refuses_for_files_reads_tool_files() {
+    let mut server = Server::with_tool_start(native(SchemaValue::Bool(true)));
+    server.tool_provisions_files = true;
+
+    assert_eq!(
+        server.refusal().await,
+        RetryError::ReadsToolFiles {
+            tool_name: TOOL.to_string()
+        }
+    );
+}
+
+#[test]
+async fn a_hosted_tool_request_with_a_secret_needs_host_values() {
+    let server =
+        Server::with_tool_start(native(record(vec![placeholder(HostManagedKind::Secret)])));
+
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NeedsHostValues { .. }
     ));
 }
