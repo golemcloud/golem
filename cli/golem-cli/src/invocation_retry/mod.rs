@@ -86,6 +86,10 @@ pub enum RetryError {
     )]
     NeedsStreamInput { invocation_id: String },
     #[error(
+        "invocation {invocation_id} had its stdout or stderr attached, which a retry cannot attach again, so the retry would lose that output"
+    )]
+    NeedsStreamOutput { invocation_id: String },
+    #[error(
         "the idempotency key {idempotency_key} is the key of invocation {invocation_id}, so it would return the original; retry with another key"
     )]
     ReusesOriginalKey {
@@ -110,6 +114,7 @@ impl RetryError {
             RetryError::NeedsCards { .. } => "retry-needs-cards",
             RetryError::NeedsHostValues { .. } => "retry-needs-host-values",
             RetryError::NeedsStreamInput { .. } => "retry-needs-stream-input",
+            RetryError::NeedsStreamOutput { .. } => "retry-needs-stream-output",
             RetryError::ReusesOriginalKey { .. } => "retry-reuses-original-key",
             RetryError::ReadsToolFiles { .. } => "retry-reads-tool-files",
         }
@@ -258,15 +263,23 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                     invocation_id: original.to_string(),
                     reason: "the oplog has no start of its tool command".to_string(),
                 })?;
-                // The record does not keep the bytes that a live stdin attachment fed the
-                // original, so a retry cannot send them again.
-                if let Some(PublicEntityInvocationOperation::Tool(operation)) = &root.operation
-                    && operation.has_stdin
-                {
-                    return Err(RetryError::NeedsStreamInput {
-                        invocation_id: original.to_string(),
+                if let Some(PublicEntityInvocationOperation::Tool(operation)) = &root.operation {
+                    // The record does not keep the bytes that a live stdin attachment fed the
+                    // original, so a retry cannot send them again.
+                    if operation.has_stdin {
+                        return Err(RetryError::NeedsStreamInput {
+                            invocation_id: original.to_string(),
+                        }
+                        .into());
                     }
-                    .into());
+                    // A retry attaches no output streams: a command that requires one fails,
+                    // and the output of an optional one is lost.
+                    if operation.has_stdout || operation.has_stderr {
+                        return Err(RetryError::NeedsStreamOutput {
+                            invocation_id: original.to_string(),
+                        }
+                        .into());
+                    }
                 }
                 self.refuse_original_key(
                     original,

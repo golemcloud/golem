@@ -155,6 +155,14 @@ const MAX_ENTRY_BYTES: u64 = 1024;
 /// The reads after which the fake gives up, so that an unbounded search fails instead of hanging.
 const MAX_READS: u64 = 100;
 
+/// The streams that a live attachment fed or read in a hosted tool invocation.
+#[derive(Default)]
+struct Streams {
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+}
+
 /// A server with one agent whose oplog holds the original, and the requests the retry sent.
 struct Server {
     state: InvocationState,
@@ -290,11 +298,11 @@ impl Server {
 
     /// A server whose oplog holds the start of the original as a command of a hosted tool, then
     /// a decoy entity start of another invocation, then the root entity start of the original
-    /// with `env_overlay` and `has_stdin`.
+    /// with `env_overlay` and the attached `streams`.
     fn with_tool_start(
         input: TypedSchemaValue,
         env_overlay: Option<BTreeMap<String, String>>,
-        has_stdin: bool,
+        streams: Streams,
     ) -> Self {
         let mut server = Self::new();
         let start_index = OplogIndex::from_u64(server.entries.len() as u64 + 1);
@@ -329,9 +337,13 @@ impl Server {
         server.push_entity_start(
             OplogIndex::from_u64(1),
             Some(BTreeMap::from([("DECOY".to_string(), "1".to_string())])),
-            true,
+            Streams {
+                stdin: true,
+                stdout: true,
+                stderr: true,
+            },
         );
-        server.push_entity_start(start_index, env_overlay, has_stdin);
+        server.push_entity_start(start_index, env_overlay, streams);
         server
     }
 
@@ -341,7 +353,7 @@ impl Server {
         &mut self,
         parent_start_index: OplogIndex,
         env_overlay: Option<BTreeMap<String, String>>,
-        has_stdin: bool,
+        streams: Streams,
     ) {
         let index = OplogIndex::from_u64(self.entries.len() as u64 + 1);
         self.entries.push(PublicOplogEntryWithIndex {
@@ -357,11 +369,11 @@ impl Server {
                     operation: Some(PublicEntityInvocationOperation::Tool(
                         PublicToolInvocationOperation {
                             command_path: vec![COMMAND.to_string()],
-                            has_stdin,
-                            has_stdout: false,
-                            declares_stdout: false,
-                            has_stderr: false,
-                            declares_stderr: false,
+                            has_stdin: streams.stdin,
+                            has_stdout: streams.stdout,
+                            declares_stdout: true,
+                            has_stderr: streams.stderr,
+                            declares_stderr: true,
                         },
                     )),
                     env_overlay,
@@ -1163,7 +1175,7 @@ async fn an_invocation_withdrawn_before_its_start_is_not_started() {
 
 #[test]
 async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_refuses_files() {
-    let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, false);
+    let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
 
     let retried = server.retry().await.unwrap();
 
@@ -1192,7 +1204,8 @@ async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_refuses_files(
 
 #[test]
 async fn a_hosted_tool_retry_that_the_server_refuses_for_files_reads_tool_files() {
-    let mut server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, false);
+    let mut server =
+        Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
     server.tool_provisions_files = true;
 
     assert_eq!(
@@ -1208,7 +1221,7 @@ async fn a_hosted_tool_request_with_a_secret_needs_host_values() {
     let server = Server::with_tool_start(
         native(record(vec![placeholder(HostManagedKind::Secret)])),
         None,
-        false,
+        Streams::default(),
     );
 
     assert!(matches!(
@@ -1223,7 +1236,7 @@ async fn a_hosted_tool_retry_sends_the_env_overlay_of_the_original() {
     let server = Server::with_tool_start(
         native(SchemaValue::Bool(true)),
         Some(overlay.clone()),
-        false,
+        Streams::default(),
     );
 
     server.retry().await.unwrap();
@@ -1245,10 +1258,38 @@ async fn a_hosted_tool_retry_sends_the_env_overlay_of_the_original() {
 
 #[test]
 async fn a_hosted_tool_retry_of_a_stdin_fed_original_needs_stream_input() {
-    let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, true);
+    let server = Server::with_tool_start(
+        native(SchemaValue::Bool(true)),
+        None,
+        Streams {
+            stdin: true,
+            ..Default::default()
+        },
+    );
 
     assert!(matches!(
         server.refusal().await,
         RetryError::NeedsStreamInput { .. }
     ));
+}
+
+#[test]
+async fn a_hosted_tool_retry_of_an_original_with_attached_output_needs_stream_output() {
+    for streams in [
+        Streams {
+            stdout: true,
+            ..Default::default()
+        },
+        Streams {
+            stderr: true,
+            ..Default::default()
+        },
+    ] {
+        let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, streams);
+
+        assert!(matches!(
+            server.refusal().await,
+            RetryError::NeedsStreamOutput { .. }
+        ));
+    }
 }
