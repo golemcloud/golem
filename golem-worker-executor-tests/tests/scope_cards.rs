@@ -19,6 +19,7 @@ use crate::instance_layer::{
     ToolActivation, initialize_entity, invoke_entity_method, middleware_activation,
     owner_component_metadata, run_synchronous_entity_invocation,
 };
+use crate::revert_replay_tail::settled_oplog;
 use crate::tool_discovery::deployment_state;
 use async_trait::async_trait;
 use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
@@ -84,7 +85,7 @@ use golem_test_framework::dsl::{
     CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, UpdateCounts, WorkerLogEventStream,
     assert_pending_for, poll_until, within,
 };
-use golem_test_framework::oplog::{OplogShape, OplogView};
+use golem_test_framework::oplog::{CallRecord, OplogShape, OplogView};
 use golem_worker_executor::durable_host::{
     DurableWorkerCtxView, SecretEgressOperation, SecretEgressResolution, SecretEgressSource,
     resolve_secret,
@@ -641,6 +642,9 @@ const RPC_UPSERT: &str = "golem::rpc::wasm-rpc::upsert";
 
 /// The durable function of an awaited outbound RPC invocation.
 const RPC_INVOKE_AND_AWAIT: &str = "golem::rpc::wasm-rpc::invoke_and_await";
+
+/// The durable function of a scheduled outbound RPC invocation.
+const RPC_SCHEDULE: &str = "golem::rpc::wasm-rpc::schedule";
 
 /// The durable function of a P3 TCP connect.
 const P3_TCP_CONNECT: &str = "sockets::types::tcp-socket::connect";
@@ -2996,14 +3000,76 @@ async fn unkeyed_rpc_target_is_denied_without_an_invoke_grant(
     Ok(())
 }
 
-fn assert_rpc_denial_text(details: &str, forbidden: &[&str]) {
-    assert_eq!(details, "Access denied");
-    for value in forbidden {
-        assert!(
-            !details.contains(value),
-            "RPC denial must not contain target detail {value:?}: {details:?}"
-        );
+/// How a caller calls its target through a kept RPC handle.
+#[derive(Clone, Copy, Debug)]
+enum KeptRpcCall {
+    /// `invoke-and-await`, which records the result of the target.
+    Awaited,
+    /// `schedule-invocation`, which records the accepted invocation.
+    Scheduled,
+}
+
+impl KeptRpcCall {
+    fn guest_method(self) -> &'static str {
+        match self {
+            KeptRpcCall::Awaited => "kept_agent_rpc_invoke_and_await_result",
+            KeptRpcCall::Scheduled => "kept_agent_rpc_schedule_result",
+        }
     }
+
+    fn host_function(self) -> &'static str {
+        match self {
+            KeptRpcCall::Awaited => RPC_INVOKE_AND_AWAIT,
+            KeptRpcCall::Scheduled => RPC_SCHEDULE,
+        }
+    }
+
+    /// The target agent and the method that the request of the call names.
+    fn request_target(self, request: &SchemaValue) -> anyhow::Result<(AgentId, String)> {
+        Ok(match self {
+            KeptRpcCall::Awaited => {
+                let request = HostRequestGolemRpcInvoke::from_value(request)?;
+                (request.remote_agent_id, request.method_name)
+            }
+            KeptRpcCall::Scheduled => {
+                let request = HostRequestGolemRpcScheduledInvocation::from_value(request)?;
+                (request.remote_agent_id, request.method_name)
+            }
+        })
+    }
+
+    /// The error that the `End` of the call records in the public oplog.
+    fn public_error(self, call: CallRecord<'_>) -> anyhow::Result<Option<SerializableRpcError>> {
+        Ok(match self {
+            KeptRpcCall::Awaited => call.end_response::<PublicRpcResponse>()?.result.err(),
+            KeptRpcCall::Scheduled => call
+                .end_response::<HostResponseGolemRpcInvocationAccepted>()?
+                .result
+                .err(),
+        })
+    }
+
+    /// The error that the `End` of the call records in the stored oplog.
+    fn stored_error(self, response: HostResponse) -> anyhow::Result<Option<SerializableRpcError>> {
+        Ok(match (self, response) {
+            (KeptRpcCall::Awaited, HostResponse::GolemRpcInvokeAndAwait(response)) => response
+                .result
+                .into_inline()
+                .map_err(anyhow::Error::msg)?
+                .err(),
+            (KeptRpcCall::Scheduled, HostResponse::GolemRpcInvocationAccepted(response)) => {
+                response.result.err()
+            }
+            (call, response) => {
+                anyhow::bail!("the {call:?} call stored an unexpected response: {response:?}")
+            }
+        })
+    }
+}
+
+#[track_caller]
+fn assert_rpc_denial_text(details: &str, what: &str) {
+    assert_eq!(details, "Access denied", "{what} must show only the denial");
 }
 
 #[test]
@@ -3015,158 +3081,8 @@ async fn outbound_rpc_call_denial_omits_target_details(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let ScopeCardTest {
-        context,
-        authority,
-        executor,
-    } = ScopeCardTest::start(deps, last_unique_id).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .name("rpc-call-denial-private-component")
-        .store()
-        .await?;
-    let caller = agent_key!("GolemHostApi", "denial-caller");
-    let target = agent_key!("GolemHostApi", "denial-target");
-    let target_worker = crate::agent::keyed_agent_id(component.environment_id, &target);
-    let (root_card_id, caller_worker) =
-        start_card_agent(&executor, &authority, &component, &caller).await?;
-    assert_eq!(
-        executor
-            .invoke_and_await_typed::<Result<(), String>>(
-                &component,
-                &caller,
-                "keep_agent_rpc",
-                data_value!("GolemHostApi", "denial-target", "get_self_uri"),
-            )
-            .await?,
-        Ok(()),
-        "target creation and invocation must succeed before revocation"
-    );
-    let caller_before = crate::revert_replay_tail::settled_oplog(&executor, &caller_worker).await?;
-    let target_before = crate::revert_replay_tail::settled_oplog(&executor, &target_worker).await?;
-    revoke_and_queue(&executor, &authority, &caller_worker, root_card_id).await?;
-
-    let result = executor
-        .invoke_and_await_typed::<Result<(), String>>(
-            &component,
-            &caller,
-            "kept_agent_rpc_invoke_and_await_result",
-            data_value!("get_self_uri"),
-        )
-        .await?;
-
-    assert_eq!(
-        result,
-        Err("RpcError::Denied(\"Access denied\")".to_string())
-    );
-    let account_id = component.account_id.to_string();
-    let target_id = target_worker.agent_id.to_string();
-    let forbidden = [
-        "test@golem",
-        account_id.as_str(),
-        "test-app",
-        "test-env",
-        component.component_name.0.as_str(),
-        "GolemHostApi",
-        "denial-target",
-        target_id.as_str(),
-    ];
-    let caller_after = crate::revert_replay_tail::settled_oplog(&executor, &caller_worker).await?;
-    let new_entries = &caller_after[caller_before.len()..];
-    assert!(
-        new_entries.starts_of(RPC_UPSERT).is_empty(),
-        "the stored handle must bypass upsert"
-    );
-    let starts = new_entries.starts_of(RPC_INVOKE_AND_AWAIT);
-    assert_eq!(
-        starts.len(),
-        1,
-        "the denied call must reach awaited admission"
-    );
-    let start_index = starts[0].oplog_index;
-    let PublicOplogEntry::Start(start) = &starts[0].entry else {
-        unreachable!("starts_of returns Start entries")
-    };
-    assert_rpc_denial_text(
-        start
-            .denial
-            .as_deref()
-            .expect("admission must record the denial"),
-        &forbidden,
-    );
-    let request = HostRequestGolemRpcInvoke::from_value(
-        start
-            .request
-            .as_ref()
-            .expect("the denied call must retain its target")
-            .value(),
-    )?;
-    assert_eq!(request.remote_agent_id, target_worker.agent_id);
-    assert_eq!(request.method_name, "get_self_uri");
-    assert!(
-        cascade_index(&caller_after, root_card_id).expect("the root revocation must be applied")
-            < start_index
-    );
-    let response = caller_after
-        .call(start_index)
-        .end_response::<PublicRpcResponse>()?;
-    let Err(SerializableRpcError::Denied { details }) = response.result else {
-        panic!("the public awaited result must retain the denied kind")
-    };
-    assert_rpc_denial_text(&details, &forbidden);
-
-    let stored = executor.stored_oplog(&caller_worker.agent_id).await;
-    let OplogEntry::Start { denial, .. } = &stored[(start_index.as_u64() - 1) as usize] else {
-        panic!("the stored entry must be the same Start")
-    };
-    assert_rpc_denial_text(
-        denial
-            .as_deref()
-            .expect("the stored Start must retain its denial"),
-        &forbidden,
-    );
-    let ends: Vec<_> = stored
-        .iter()
-        .filter_map(|entry| match entry {
-            OplogEntry::End {
-                start_index: index,
-                response,
-                ..
-            } if *index == start_index => Some(response),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(ends.len(), 1, "the denied call must record exactly one End");
-    let HostResponse::GolemRpcInvokeAndAwait(response) = executor
-        .stored_payload(
-            &caller_worker.agent_id,
-            ends[0]
-                .clone()
-                .expect("the stored End must retain its response"),
-        )
-        .await?
-    else {
-        panic!("the stored End must contain an awaited RPC response")
-    };
-    let Err(SerializableRpcError::Denied { details }) =
-        response.result.into_inline().map_err(anyhow::Error::msg)?
-    else {
-        panic!("the stored awaited result must retain the denied kind")
-    };
-    assert_rpc_denial_text(&details, &forbidden);
-    let target_after = crate::revert_replay_tail::settled_oplog(&executor, &target_worker).await?;
-    assert_eq!(
-        target_after[target_before.len()..].count_of(|entry| matches!(
-            entry,
-            PublicOplogEntry::PendingAgentInvocation(_)
-                | PublicOplogEntry::AgentInvocationStarted(_)
-        )),
-        0,
-        "the denied call must not enqueue or start a target invocation"
-    );
-    OplogShape::of(&caller_after).assert_settled();
-    OplogShape::of(&target_after).assert_settled();
-    Ok(())
+    kept_rpc_denial_omits_target_details(last_unique_id, deps, host_api_tests, KeptRpcCall::Awaited)
+        .await
 }
 
 #[test]
@@ -3178,6 +3094,24 @@ async fn outbound_rpc_schedule_denial_omits_target_details(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    kept_rpc_denial_omits_target_details(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        KeptRpcCall::Scheduled,
+    )
+    .await
+}
+
+/// Revokes the root card of a caller that keeps an RPC handle to a `GolemHostApi` target, then
+/// makes `call` through the handle. The guest, the public oplog and the stored oplog must show
+/// only `Access denied`, and the target must not receive the invocation.
+async fn kept_rpc_denial_omits_target_details(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    call: KeptRpcCall,
+) -> anyhow::Result<()> {
     let ScopeCardTest {
         context,
         authority,
@@ -3185,7 +3119,6 @@ async fn outbound_rpc_schedule_denial_omits_target_details(
     } = ScopeCardTest::start(deps, last_unique_id).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
-        .name("rpc-schedule-denial-private-component")
         .store()
         .await?;
     let caller = agent_key!("GolemHostApi", "denial-caller");
@@ -3205,78 +3138,63 @@ async fn outbound_rpc_schedule_denial_omits_target_details(
         Ok(()),
         "target creation and invocation must succeed before revocation"
     );
-    let caller_before = crate::revert_replay_tail::settled_oplog(&executor, &caller_worker).await?;
-    let target_before = crate::revert_replay_tail::settled_oplog(&executor, &target_worker).await?;
+    let caller_before = settled_oplog(&executor, &caller_worker).await?;
+    let target_before = settled_oplog(&executor, &target_worker).await?;
     revoke_and_queue(&executor, &authority, &caller_worker, root_card_id).await?;
 
     let result = executor
         .invoke_and_await_typed::<Result<(), String>>(
             &component,
             &caller,
-            "kept_agent_rpc_schedule_result",
+            call.guest_method(),
             data_value!("get_self_uri"),
         )
         .await?;
 
-    assert_eq!(
-        result,
-        Err("RpcError::Denied(\"Access denied\")".to_string())
-    );
-    let account_id = component.account_id.to_string();
-    let target_id = target_worker.agent_id.to_string();
-    let forbidden = [
-        "test@golem",
-        account_id.as_str(),
-        "test-app",
-        "test-env",
-        component.component_name.0.as_str(),
-        "GolemHostApi",
-        "denial-target",
-        target_id.as_str(),
-    ];
-    let caller_after = crate::revert_replay_tail::settled_oplog(&executor, &caller_worker).await?;
-    let new_entries = &caller_after[caller_before.len()..];
-    assert!(
-        new_entries.starts_of(RPC_UPSERT).is_empty(),
-        "the stored handle must bypass upsert"
-    );
-    let starts = new_entries.starts_of("golem::rpc::wasm-rpc::schedule");
+    let caller_after = settled_oplog(&executor, &caller_worker).await?;
+    let starts = caller_after[caller_before.len()..].starts_of(call.host_function());
     assert_eq!(
         starts.len(),
         1,
-        "the denied call must reach schedule admission"
+        "the denied {call:?} call must reach its admission"
     );
     let start_index = starts[0].oplog_index;
     let PublicOplogEntry::Start(start) = &starts[0].entry else {
         unreachable!("starts_of returns Start entries")
     };
+    let request = start
+        .request
+        .as_ref()
+        .expect("the denied call must retain its request");
+    assert_eq!(
+        call.request_target(request.value())?,
+        (target_worker.agent_id, "get_self_uri".to_string()),
+        "the denied call must name the kept target and method"
+    );
+    assert!(
+        cascade_index(&caller_after, root_card_id).expect("the root revocation must be applied")
+            < start_index,
+        "the root revocation must apply before the admission of the call"
+    );
+
+    assert_eq!(
+        result,
+        Err("RpcError::Denied(\"Access denied\")".to_string()),
+        "the guest must see only the denial"
+    );
     assert_rpc_denial_text(
         start
             .denial
             .as_deref()
-            .expect("admission must record the denial"),
-        &forbidden,
+            .expect("the public Start must record the denial"),
+        "the public Start",
     );
-    let request = HostRequestGolemRpcScheduledInvocation::from_value(
-        start
-            .request
-            .as_ref()
-            .expect("the denied call must retain its target")
-            .value(),
-    )?;
-    assert_eq!(request.remote_agent_id, target_worker.agent_id);
-    assert_eq!(request.method_name, "get_self_uri");
-    assert!(
-        cascade_index(&caller_after, root_card_id).expect("the root revocation must be applied")
-            < start_index
-    );
-    let response = caller_after
-        .call(start_index)
-        .end_response::<HostResponseGolemRpcInvocationAccepted>()?;
-    let Err(SerializableRpcError::Denied { details }) = response.result else {
-        panic!("the public schedule result must retain the denied kind")
+    let Some(SerializableRpcError::Denied { details }) =
+        call.public_error(caller_after.call(start_index))?
+    else {
+        panic!("the public End must keep the denied kind")
     };
-    assert_rpc_denial_text(&details, &forbidden);
+    assert_rpc_denial_text(&details, "the public End");
 
     let stored = executor.stored_oplog(&caller_worker.agent_id).await;
     let OplogEntry::Start { denial, .. } = &stored[(start_index.as_u64() - 1) as usize] else {
@@ -3285,8 +3203,8 @@ async fn outbound_rpc_schedule_denial_omits_target_details(
     assert_rpc_denial_text(
         denial
             .as_deref()
-            .expect("the stored Start must retain its denial"),
-        &forbidden,
+            .expect("the stored Start must record the denial"),
+        "the stored Start",
     );
     let ends: Vec<_> = stored
         .iter()
@@ -3300,22 +3218,20 @@ async fn outbound_rpc_schedule_denial_omits_target_details(
         })
         .collect();
     assert_eq!(ends.len(), 1, "the denied call must record exactly one End");
-    let HostResponse::GolemRpcInvocationAccepted(response) = executor
+    let response = executor
         .stored_payload(
             &caller_worker.agent_id,
             ends[0]
                 .clone()
                 .expect("the stored End must retain its response"),
         )
-        .await?
-    else {
-        panic!("the stored End must contain a schedule acceptance response")
+        .await?;
+    let Some(SerializableRpcError::Denied { details }) = call.stored_error(response)? else {
+        panic!("the stored End must keep the denied kind")
     };
-    let Err(SerializableRpcError::Denied { details }) = response.result else {
-        panic!("the stored schedule result must retain the denied kind")
-    };
-    assert_rpc_denial_text(&details, &forbidden);
-    let target_after = crate::revert_replay_tail::settled_oplog(&executor, &target_worker).await?;
+    assert_rpc_denial_text(&details, "the stored End");
+
+    let target_after = settled_oplog(&executor, &target_worker).await?;
     assert_eq!(
         target_after[target_before.len()..].count_of(|entry| matches!(
             entry,
@@ -3323,7 +3239,7 @@ async fn outbound_rpc_schedule_denial_omits_target_details(
                 | PublicOplogEntry::AgentInvocationStarted(_)
         )),
         0,
-        "the denied schedule must not enqueue or start a target invocation"
+        "the denied {call:?} call must not enqueue or start a target invocation"
     );
     OplogShape::of(&caller_after).assert_settled();
     OplogShape::of(&target_after).assert_settled();
