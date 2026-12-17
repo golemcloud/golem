@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use desert_rust::{
@@ -946,6 +946,62 @@ pub struct UsableAutomaticSnapshot {
     pub bootstrap: Option<OplogRegion>,
 }
 
+/// Whether a webhook accepts requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum WebhookState {
+    Open,
+    /// A one-shot webhook that accepted its request.
+    Used,
+    Closed,
+}
+
+/// A webhook of the owner, folded from its oplog.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct WebhookRecord {
+    pub kind: crate::model::webhook::WebhookKind,
+    pub options: crate::model::webhook::WebhookOptions,
+    pub state: WebhookState,
+    /// The accepted requests whose delivery has not buffered them.
+    pub pending_count: u64,
+    /// The bytes of those requests ([`crate::model::webhook::WebhookRequest::size_bytes`]).
+    pub pending_bytes: u64,
+    /// While the gate is closed, the next delivery of the webhook stays pending.
+    pub gate_open: bool,
+    /// The queued requests that Golem removed because they outlived the age bound.
+    pub removed_by_age: u64,
+    /// The requests that Golem removed after their reruns exhausted the retry policy.
+    pub removed_after_failure: u64,
+}
+
+/// Whether a promise still accepts a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum PromiseState {
+    Open,
+    /// The `PromiseCompleted` entry of the first send.
+    Sent(OplogIndex),
+}
+
+/// A promise of the owner, folded from its oplog.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct PromiseRecord {
+    /// The `PromiseCreated` entry, which holds the schema of the value.
+    pub schema_entry: OplogIndex,
+    pub state: PromiseState,
+    /// The invocation that created the promise. The promise belongs to the owner and stays
+    /// open after this invocation ends.
+    pub creating_invocation_id: InvocationId,
+}
+
+/// A webhook delivery whose request counts against the queued bounds of its webhook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct QueuedWebhookDelivery {
+    pub webhook_number: u64,
+    pub request_bytes: u64,
+}
+
 /// Contains status information about a worker according to a given oplog index.
 ///
 /// This status is just cached information, all fields must be computable by the oplog alone.
@@ -961,6 +1017,9 @@ pub struct AgentStatusRecord {
     pub terminal_failure_at: Option<Timestamp>,
     /// The oplog index of the entry identified by `terminal_failure_at`.
     pub terminal_failure_index: Option<OplogIndex>,
+    /// The oplog index of the `Suspend` entry that established the current suspended state.
+    /// Cleared when execution leaves that state.
+    pub suspend_index: Option<OplogIndex>,
     pub skipped_regions: DeletedRegions,
     pub overridden_retry_config: Option<RetryConfig>,
     pub pending_invocations: Vec<PendingInvocationRef>,
@@ -1003,6 +1062,15 @@ pub struct AgentStatusRecord {
     /// A registration recorded after a result position that the invocation results still hold is
     /// not added: the waiter learns the result from its registration.
     pub rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
+    /// The owner's webhooks, by number.
+    pub webhooks: BTreeMap<u64, WebhookRecord>,
+    /// The owner's promises, by number.
+    pub promises: BTreeMap<u64, PromiseRecord>,
+    /// The webhook deliveries whose request is still queued or not yet buffered, by invocation.
+    pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    /// The number of the next webhook or promise of the owner. `None` once the owner has used
+    /// the number `u64::MAX`: no number is ever given to a second webhook or promise.
+    pub next_webhook_or_promise_number: Option<u64>,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
@@ -1072,6 +1140,7 @@ impl Default for AgentStatusRecord {
             last_error_kind: None,
             terminal_failure_at: None,
             terminal_failure_index: None,
+            suspend_index: None,
             skipped_regions: DeletedRegions::new(),
             overridden_retry_config: None,
             pending_invocations: Vec::new(),
@@ -1094,6 +1163,10 @@ impl Default for AgentStatusRecord {
             pending_durable_stream_cancellations: HashMap::new(),
             running: RunningInvocations::default(),
             rpc_waiters: HashMap::new(),
+            webhooks: BTreeMap::new(),
+            promises: BTreeMap::new(),
+            webhook_deliveries: BTreeMap::new(),
+            next_webhook_or_promise_number: Some(0),
             withdrawn_again: None,
             component_revision: ComponentRevision::INITIAL,
             component_size: 0,
@@ -1683,6 +1756,28 @@ impl AgentStatusRecord {
             .iter()
             .any(|pending| pending.is_due(now))
             || !self.pending_updates.is_empty()
+    }
+
+    /// Whether the agent has pending work that a recovery after a shard assignment starts it
+    /// for. A suspended agent is started for a promise value sent after its `Suspend` entry,
+    /// because the start that the send requested can be lost after the commit. A failed or
+    /// exited agent is not started for a webhook delivery that it keeps. The delivery stays
+    /// pending until the agent can run again, for example after a revert.
+    pub fn has_pending_work_to_recover(&self, now: Timestamp) -> bool {
+        if !matches!(self.status, AgentStatus::Failed | AgentStatus::Exited) {
+            return self.has_pending_work(now)
+                || self.suspend_index.is_some_and(|suspended_at| {
+                    self.promises.values().any(|promise| {
+                        matches!(promise.state, PromiseState::Sent(sent_at) if sent_at > suspended_at)
+                    })
+                });
+        }
+        self.pending_invocations.iter().any(|pending| {
+            pending.is_due(now)
+                && !pending
+                    .idempotency_key
+                    .is_some_and(|key| self.webhook_deliveries.contains_key(&key))
+        }) || !self.pending_updates.is_empty()
     }
 }
 

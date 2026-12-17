@@ -430,6 +430,17 @@ pub trait OplogService: Debug + Send + Sync {
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String>;
 
+    /// Deletes the external payload `payload_id` of the agent, which no entry refers to.
+    async fn delete_raw_payload(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+        _payload_id: PayloadId,
+        _md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        Err("this oplog service keeps no external payloads".to_string())
+    }
+
     async fn download_raw_payload_classified(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -977,6 +988,19 @@ pub trait Oplog: Any + Debug + Send + Sync {
         self.download_raw_payload(payload_id, md5_hash)
             .await
             .map_err(|message| RawOplogPayloadDownloadError::Backend(anyhow::Error::msg(message)))
+    }
+
+    /// Deletes the external payload `payload_id`, which this oplog uploaded and which no entry
+    /// refers to. A wrapper deletes through its inner oplog.
+    async fn delete_raw_payload(
+        &self,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        match self.inner() {
+            Some(inner) => inner.delete_raw_payload(payload_id, md5_hash).await,
+            None => Err("this oplog keeps no external payloads".to_string()),
+        }
     }
 
     /// Reserves a reference for a (possibly large) `serialized_request` payload, builds the call's

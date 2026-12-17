@@ -1637,6 +1637,7 @@ fn wit_control_records_keep_their_requester() {
             timestamp,
             invocation_id,
             requester: Some(boxed()),
+            removal_reason: None,
         },
         OplogEntry::SimulatedCrash {
             timestamp,
@@ -1712,6 +1713,7 @@ fn wit_control_records_keep_their_requester() {
             timestamp,
             invocation_id,
             requester: None,
+            removal_reason: None,
         },
     ] {
         let encoded = oplog::OplogEntry::try_from(internal.clone()).unwrap();
@@ -1736,6 +1738,7 @@ fn wit_control_records_keep_their_requester() {
                 timestamp,
                 invocation_id,
                 requester,
+                removal_reason: None,
             }),
         ]
         .map(

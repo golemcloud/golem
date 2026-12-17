@@ -86,6 +86,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         last_error_kind: status.last_error_kind,
         terminal_failure_at: status.terminal_failure_at,
         terminal_failure_index: status.terminal_failure_index,
+        suspend_index: status.suspend_index,
         skipped_regions: DeletedRegions::new(),
         overridden_retry_config: status.overridden_retry_config.clone(),
         pending_invocations: status.pending_invocations.clone(),
@@ -129,6 +130,10 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         invocations_since_snapshot: status.invocations_since_snapshot,
         agent_mode: status.agent_mode,
         export_fork_admissions: status.export_fork_admissions.clone(),
+        webhooks: status.webhooks.clone(),
+        promises: status.promises.clone(),
+        webhook_deliveries: status.webhook_deliveries.clone(),
+        next_webhook_or_promise_number: status.next_webhook_or_promise_number,
     }
 }
 

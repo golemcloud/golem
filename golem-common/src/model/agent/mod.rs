@@ -43,9 +43,9 @@ pub use status::{
     FailedUpdateRecord, InvocationEnd, InvocationOperation, InvocationRequestRef,
     InvocationResultBloom, InvocationResultMembership, InvocationResultPosition,
     MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope, OplogProcessorCheckpointState,
-    PendingCardEventRef, PendingUpdateKind, PendingUpdateRef, RpcWaiter, RunningInvocation,
-    RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
-    UsableAutomaticSnapshot,
+    PendingCardEventRef, PendingUpdateKind, PendingUpdateRef, PromiseRecord, PromiseState,
+    QueuedWebhookDelivery, RpcWaiter, RunningInvocation, RunningInvocations, RunningPhase,
+    SnapshotFiles, SuccessfulUpdateRecord, UsableAutomaticSnapshot, WebhookRecord, WebhookState,
 };
 
 #[cfg(test)]

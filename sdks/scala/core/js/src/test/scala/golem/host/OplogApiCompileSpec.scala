@@ -65,7 +65,14 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       )
     ),
     AgentInvocation.ManualUpdate(BigInt(2), sampleCaller),
-    AgentInvocation.SaveSnapshot(sampleCaller)
+    AgentInvocation.SaveSnapshot(sampleCaller),
+    AgentInvocation.WebhookDelivery(
+      invocationUuid,
+      BigInt(3),
+      ts,
+      WebhookRequest("POST", List(WebhookHeader("content-type", "text/plain".getBytes)), "hi".getBytes),
+      sampleCaller
+    )
   )
 
   private val updateDescs: List[UpdateDescription] = List(
@@ -144,6 +151,11 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.PeriodicSnapshotRejections(ts, indexes) =>
       s"periodic-snapshot-rejections($ts,$indexes)"
     case OplogEntry.SecretStandInCreated(ts, secret) => s"secret-stand-in-created($ts,$secret)"
+    case OplogEntry.WebhookCreated(p)                => s"webhook-created(${p.number},${p.kind})"
+    case OplogEntry.PromiseCreated(p)                => s"promise-created(${p.number},${p.creatingInvocationId})"
+    case OplogEntry.WebhookClosed(p)                 => s"webhook-closed(${p.number})"
+    case OplogEntry.PromiseCompleted(p)              => s"promise-completed(${p.number})"
+    case OplogEntry.WebhookGate(p)                   => s"webhook-gate(${p.number},${p.open})"
     case OplogEntry.SpanClosed(ts, idx, sf)          => s"span-closed($ts,$idx,${sf.outcome})"
     case e: OplogEntry.FilesystemOrderingPoint       => s"filesystem-ordering-point(${e.anchor},${e.point})"
     case e: OplogEntry.RpcWaiterRegistered           => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
@@ -187,7 +199,23 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.RemoveRetryPolicy(RemoveRetryPolicyParameters(ts, None, "default")),
       OplogEntry.EndRemoteWrite(EndRemoteWriteParameters(ts, BigInt(2))),
       OplogEntry.GrowMemory(GrowMemoryParameters(ts, BigInt(65536))),
-      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, None)),
+      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, None, None)),
+      OplogEntry.CancelPendingInvocation(
+        CancelPendingInvocationParameters(ts, invocationUuid, None, Some(PendingInvocationRemovalReason.Age))
+      ),
+      OplogEntry.WebhookCreated(
+        WebhookCreatedParameters(
+          ts,
+          BigInt(3),
+          WebhookKind.Multishot,
+          WebhookOptions(List("POST"), BigInt(1024), BigInt(8)),
+          Some(invocationUuid)
+        )
+      ),
+      OplogEntry.PromiseCreated(PromiseCreatedParameters(ts, BigInt(4), sampleTyped.graph, invocationUuid, None)),
+      OplogEntry.WebhookClosed(WebhookClosedParameters(ts, BigInt(3))),
+      OplogEntry.PromiseCompleted(PromiseCompletedParameters(ts, BigInt(4), sampleTyped)),
+      OplogEntry.WebhookGate(WebhookGateParameters(ts, BigInt(3), open = false)),
       OplogEntry.BeginRemoteTransaction(BeginRemoteTransactionParameters(ts, "tx-1")),
       OplogEntry.PreCommitRemoteTransaction(RemoteTransactionParameters(ts, BigInt(10))),
       OplogEntry.PreRollbackRemoteTransaction(RemoteTransactionParameters(ts, BigInt(11))),
@@ -257,7 +285,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc, sampleCaller)),
       OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3), sampleCaller)),
       OplogEntry.Resumed(ResumedParameters(ts, Some(sampleCaller))),
-      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, Some(sampleCaller))),
+      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, Some(sampleCaller), None)),
       OplogEntry.SimulatedCrash(SimulatedCrashParameters(ts, sampleCaller)),
       OplogEntry.ResumeRequested(ResumeRequestedParameters(ts, sampleCaller)),
       OplogEntry.Start(
@@ -287,7 +315,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 47)
+      assertTrue(distinctTags.size == 52)
     },
     test("periodic snapshot rejections decode unsigned oplog indexes in order") {
       val raw = js.Dynamic.literal(
@@ -311,6 +339,44 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
         )
       )
       assertTrue(OplogEntry.fromJs(raw) == OplogEntry.SecretStandInCreated(ts, "‹secret config.api-key›"))
+    },
+    test("webhook entries and a removal reason decode from their WIT form") {
+      val timestamp = js.Dynamic.literal(seconds = js.BigInt("1700000000"), nanoseconds = 500000000)
+      val created   = js.Dynamic.literal(
+        tag = "webhook-created",
+        `val` = js.Dynamic.literal(
+          timestamp = timestamp,
+          number = js.BigInt("3"),
+          kind = "one-shot",
+          options = js.Dynamic.literal(
+            methods = js.Array("POST", "PUT"),
+            maxBodyBytes = js.BigInt("1024"),
+            bufferedCount = js.BigInt("8")
+          )
+        )
+      )
+      val cancelled = js.Dynamic.literal(
+        tag = "cancel-pending-invocation",
+        `val` = js.Dynamic.literal(
+          timestamp = timestamp,
+          invocationId = js.Dynamic.literal(highBits = js.BigInt("1"), lowBits = js.BigInt("2")),
+          removalReason = "failed"
+        )
+      )
+      assertTrue(
+        OplogEntry.fromJs(created) == OplogEntry.WebhookCreated(
+          WebhookCreatedParameters(
+            ts,
+            BigInt(3),
+            WebhookKind.OneShot,
+            WebhookOptions(List("POST", "PUT"), BigInt(1024), BigInt(8)),
+            None
+          )
+        ),
+        OplogEntry.fromJs(cancelled) == OplogEntry.CancelPendingInvocation(
+          CancelPendingInvocationParameters(ts, invocationUuid, None, Some(PendingInvocationRemovalReason.Failed))
+        )
+      )
     },
     test("exhaustive OplogEntry match compiles") {
       allEntries.foreach(e => Predef.assert(describeEntry(e).nonEmpty))
@@ -336,6 +402,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
         case AgentInvocation.SaveSnapshot(c)           => Predef.assert(c.tokens.nonEmpty)
         case AgentInvocation.LoadSnapshot(c)           => Predef.assert(c.tokens.nonEmpty)
         case AgentInvocation.ProcessOplogEntries(k, _) => Predef.assert(k == invocationUuid)
+        case d: AgentInvocation.WebhookDelivery        => Predef.assert(d.request.body.nonEmpty)
       }
       assertCompletes
     },

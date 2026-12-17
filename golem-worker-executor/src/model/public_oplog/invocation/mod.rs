@@ -210,6 +210,21 @@ pub(super) async fn agent_invocation_to_public(
                 caller: PublicCaller::new(&caller, claims),
             },
         )),
+        AgentInvocation::WebhookDelivery {
+            idempotency_key,
+            webhook_number,
+            accepted_at,
+            request,
+            caller,
+        } => Ok(PublicAgentInvocation::WebhookDelivery(
+            golem_common::model::oplog::WebhookDeliveryParameters {
+                invocation_id: idempotency_key,
+                webhook_number,
+                accepted_at,
+                request: *request,
+                caller: PublicCaller::new(&caller, claims),
+            },
+        )),
     }
 }
 

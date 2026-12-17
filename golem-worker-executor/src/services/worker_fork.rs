@@ -1024,6 +1024,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     timestamp: now,
                     invocation_id: idempotency_key,
                     requester: None,
+                    removal_reason: None,
                 })
                 .await?;
         }
@@ -1714,6 +1715,7 @@ mod tests {
             OplogEntry::cancel_pending_invocation(
                 test_invocation_id("fork-requester".to_string()),
                 Some(Box::new(requester.clone())),
+                None,
             ),
         ];
         for entry in entries {

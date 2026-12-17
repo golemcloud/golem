@@ -27,6 +27,7 @@ use crate::model::oplog::payload::types::{
 use crate::model::oplog::types::AgentMetadataForGuests;
 use crate::model::oplog::{OplogEntry, OplogIndex, RawSnapshotData};
 use crate::model::tool::{ToolActivationSnapshot, ToolName};
+use crate::model::webhook::WebhookRequest;
 use crate::model::{AgentFingerprint, AgentId, InvocationId, Timestamp};
 use crate::schema::{ResultValuePayload, SchemaValue, TypedSchemaValue};
 use uuid::Uuid;
@@ -40,6 +41,7 @@ pub enum AgentInvocationKind {
     SaveSnapshot,
     ProcessOplogEntries,
     ExternalTool,
+    WebhookDelivery,
 }
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
@@ -98,6 +100,15 @@ pub enum AgentInvocation {
         entries: Vec<OplogEntry>,
         caller: Caller,
     },
+    /// Delivers an accepted request of the owner's webhook `webhook_number`. The owner starts
+    /// it; `caller` is the provenance of the sender.
+    WebhookDelivery {
+        idempotency_key: InvocationId,
+        webhook_number: u64,
+        accepted_at: Timestamp,
+        request: Box<WebhookRequest>,
+        caller: Caller,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
@@ -146,6 +157,12 @@ pub enum AgentInvocationPayload {
         entries: Vec<crate::model::oplog::OplogEntry>,
         caller: Caller,
     },
+    WebhookDelivery {
+        webhook_number: u64,
+        accepted_at: Timestamp,
+        request: Box<WebhookRequest>,
+        caller: Caller,
+    },
 }
 
 /// What an accepted request runs. The request entries of the oplog hold it next to the
@@ -168,6 +185,13 @@ pub enum InvocationRequestOperation {
     LoadSnapshot,
     SaveSnapshot,
     ProcessOplogEntries,
+    /// A delivery of the webhook `webhook_number`, with the size of its request in bytes
+    /// ([`WebhookRequest::size_bytes`]), so that the queued bytes of the webhook are known
+    /// without its payload.
+    WebhookDelivery {
+        webhook_number: u64,
+        request_bytes: u64,
+    },
 }
 
 impl InvocationRequestOperation {
@@ -184,9 +208,10 @@ impl InvocationRequestOperation {
                 tool_name,
                 command_path,
             } => Some(InvocationOperation::tool(tool_name, command_path)),
-            Self::LoadSnapshot | Self::SaveSnapshot | Self::ProcessOplogEntries => {
-                Some(InvocationOperation::Internal)
-            }
+            Self::LoadSnapshot
+            | Self::SaveSnapshot
+            | Self::ProcessOplogEntries
+            | Self::WebhookDelivery { .. } => Some(InvocationOperation::Internal),
         }
     }
 
@@ -240,6 +265,11 @@ pub enum StoredAgentInvocationPayload {
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<crate::model::oplog::OplogEntry>,
+        caller: Caller,
+    },
+    WebhookDelivery {
+        accepted_at: Timestamp,
+        request: Box<WebhookRequest>,
         caller: Caller,
     },
 }
@@ -327,6 +357,22 @@ impl StoredAgentInvocationPayload {
                 entries,
                 caller,
             },
+            (
+                Self::WebhookDelivery {
+                    accepted_at,
+                    request,
+                    caller,
+                },
+                Op::WebhookDelivery {
+                    webhook_number,
+                    request_bytes,
+                },
+            ) if request.size_bytes() == request_bytes => AgentInvocationPayload::WebhookDelivery {
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            },
             (payload, operation) => {
                 return Err(format!(
                     "the stored invocation payload {} does not match the operation {operation:?}",
@@ -345,6 +391,7 @@ impl StoredAgentInvocationPayload {
             Self::LoadSnapshot { .. } => "LoadSnapshot",
             Self::SaveSnapshot { .. } => "SaveSnapshot",
             Self::ProcessOplogEntries { .. } => "ProcessOplogEntries",
+            Self::WebhookDelivery { .. } => "WebhookDelivery",
         }
     }
 }
@@ -378,6 +425,14 @@ impl AgentInvocationPayload {
             Self::LoadSnapshot { .. } => InvocationRequestOperation::LoadSnapshot,
             Self::SaveSnapshot { .. } => InvocationRequestOperation::SaveSnapshot,
             Self::ProcessOplogEntries { .. } => InvocationRequestOperation::ProcessOplogEntries,
+            Self::WebhookDelivery {
+                webhook_number,
+                request,
+                ..
+            } => InvocationRequestOperation::WebhookDelivery {
+                webhook_number: *webhook_number,
+                request_bytes: request.size_bytes(),
+            },
         }
     }
 
@@ -458,6 +513,22 @@ impl AgentInvocationPayload {
                     metadata,
                     first_entry_index,
                     entries,
+                    caller,
+                },
+            ),
+            Self::WebhookDelivery {
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            } => (
+                Op::WebhookDelivery {
+                    webhook_number,
+                    request_bytes: request.size_bytes(),
+                },
+                Stored::WebhookDelivery {
+                    accepted_at,
+                    request,
                     caller,
                 },
             ),
@@ -580,6 +651,23 @@ impl AgentInvocationPayload {
                     && stderr == other_stderr
                     && caller == other_caller
                     && scope_card == other_card
+            }
+            // The acceptance time is the executor's, not the sender's.
+            (
+                Self::WebhookDelivery {
+                    webhook_number,
+                    request,
+                    caller,
+                    ..
+                },
+                Self::WebhookDelivery {
+                    webhook_number: other_number,
+                    request: other_request,
+                    caller: other_caller,
+                    ..
+                },
+            ) => {
+                webhook_number == other_number && request == other_request && caller == other_caller
             }
             _ => self == other,
         }
@@ -951,6 +1039,18 @@ impl AgentInvocation {
                 entries,
                 caller,
             },
+            AgentInvocationPayload::WebhookDelivery {
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            } => Self::WebhookDelivery {
+                idempotency_key,
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            },
         }
     }
 
@@ -1062,6 +1162,22 @@ impl AgentInvocation {
                 },
                 InvocationContextStack::fresh(),
             ),
+            Self::WebhookDelivery {
+                idempotency_key,
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            } => (
+                idempotency_key,
+                AgentInvocationPayload::WebhookDelivery {
+                    webhook_number,
+                    accepted_at,
+                    request,
+                    caller,
+                },
+                InvocationContextStack::fresh(),
+            ),
         }
     }
 
@@ -1087,6 +1203,9 @@ impl AgentInvocation {
                 idempotency_key, ..
             } => Some(idempotency_key),
             Self::LoadSnapshot {
+                idempotency_key, ..
+            } => Some(idempotency_key),
+            Self::WebhookDelivery {
                 idempotency_key, ..
             } => Some(idempotency_key),
             _ => None,
@@ -1117,6 +1236,7 @@ impl AgentInvocation {
             Self::LoadSnapshot { .. } => AgentInvocationKind::LoadSnapshot,
             Self::SaveSnapshot { .. } => AgentInvocationKind::SaveSnapshot,
             Self::ProcessOplogEntries { .. } => AgentInvocationKind::ProcessOplogEntries,
+            Self::WebhookDelivery { .. } => AgentInvocationKind::WebhookDelivery,
         }
     }
 
@@ -1133,6 +1253,9 @@ impl AgentInvocation {
             Self::LoadSnapshot { .. } => "load-snapshot".to_string(),
             Self::SaveSnapshot { .. } => "save-snapshot".to_string(),
             Self::ProcessOplogEntries { .. } => "process-oplog-entries".to_string(),
+            Self::WebhookDelivery { webhook_number, .. } => {
+                format!("webhook-delivery:{webhook_number}")
+            }
         }
     }
 
@@ -1143,7 +1266,8 @@ impl AgentInvocation {
             | Self::ExternalTool { caller, .. }
             | Self::LoadSnapshot { caller, .. }
             | Self::SaveSnapshot { caller, .. }
-            | Self::ProcessOplogEntries { caller, .. } => Some(caller),
+            | Self::ProcessOplogEntries { caller, .. }
+            | Self::WebhookDelivery { caller, .. } => Some(caller),
             _ => None,
         }
     }

@@ -1,11 +1,16 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationId;
+use golem_common::model::InvocationRequestOperation;
 use golem_common::model::agent::RpcWaiter;
+use golem_common::model::agent::{
+    PromiseRecord, PromiseState, QueuedWebhookDelivery, WebhookRecord, WebhookState,
+};
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
+use golem_common::model::webhook::{PendingInvocationRemovalReason, WebhookKind};
 
 pub(super) fn calculate_revoked_cards(
     mut revoked_cards: HashSet<golem_common::model::card::CardId>,
@@ -1246,4 +1251,172 @@ pub(super) fn calculate_plugin_status(
             (active_plugins, checkpoints),
             |plugin_status, (idx, entry)| apply_plugin_entry(plugin_status, *idx, entry),
         )
+}
+
+/// The owner's webhooks, promises, queued webhook deliveries and next webhook or promise number
+/// after `entries`.
+///
+/// A revert undoes the creation, the closing, the gate and the promise send that the reverted
+/// region holds, but the number of a reverted webhook or promise stays used: a number that the
+/// owner handed out must never name a second webhook or promise. A webhook delivery follows its
+/// pending invocation across a revert: a delivery accepted in the reverted region stays queued, a
+/// delivery whose start the revert drops never runs and leaves its webhook, and a delivery whose
+/// finish the revert drops runs again and still counts.
+///
+/// A delivery's request counts against its webhook until the delivery finishes, which buffers
+/// the request, or until a `CancelPendingInvocation` removes it. A failed delivery runs again,
+/// so its request still counts. Only the first send to a promise is kept.
+pub(super) struct WebhookAndPromiseFields {
+    pub webhooks: BTreeMap<u64, WebhookRecord>,
+    pub promises: BTreeMap<u64, PromiseRecord>,
+    pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    pub next_number: Option<u64>,
+}
+
+impl WebhookAndPromiseFields {
+    pub(super) fn fold(
+        mut self,
+        entries: &BTreeMap<OplogIndex, OplogEntry>,
+        deleted_regions: &DeletedRegions,
+    ) -> Self {
+        for (index, entry) in entries {
+            if deleted_regions.is_in_deleted_region(*index) {
+                match entry {
+                    OplogEntry::WebhookCreated { number, .. }
+                    | OplogEntry::PromiseCreated { number, .. } => {
+                        self.allocate(*number);
+                        continue;
+                    }
+                    OplogEntry::WebhookClosed { .. }
+                    | OplogEntry::WebhookGate { .. }
+                    | OplogEntry::PromiseCompleted { .. } => continue,
+                    // The delivery runs again from its retained start, so it still counts.
+                    OplogEntry::AgentInvocationFinished { .. } => continue,
+                    // The start took the delivery out of the pending invocations, and the
+                    // revert drops the start, so the delivery never runs.
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                        self.dequeue(invocation_id, None);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            match entry {
+                OplogEntry::WebhookCreated {
+                    number,
+                    kind,
+                    options,
+                    ..
+                } => {
+                    self.allocate(*number);
+                    self.webhooks.entry(*number).or_insert(WebhookRecord {
+                        kind: *kind,
+                        options: options.as_ref().clone(),
+                        state: WebhookState::Open,
+                        pending_count: 0,
+                        pending_bytes: 0,
+                        gate_open: true,
+                        removed_by_age: 0,
+                        removed_after_failure: 0,
+                    });
+                }
+                OplogEntry::PromiseCreated {
+                    number,
+                    creating_invocation_id,
+                    ..
+                } => {
+                    self.allocate(*number);
+                    self.promises.entry(*number).or_insert(PromiseRecord {
+                        schema_entry: *index,
+                        state: PromiseState::Open,
+                        creating_invocation_id: *creating_invocation_id,
+                    });
+                }
+                OplogEntry::WebhookClosed { number, .. } => {
+                    if let Some(webhook) = self.webhooks.get_mut(number) {
+                        webhook.state = WebhookState::Closed;
+                    }
+                }
+                OplogEntry::WebhookGate { number, open, .. } => {
+                    if let Some(webhook) = self.webhooks.get_mut(number) {
+                        webhook.gate_open = *open;
+                    }
+                }
+                OplogEntry::PromiseCompleted { number, .. } => {
+                    if let Some(promise) = self.promises.get_mut(number)
+                        && promise.state == PromiseState::Open
+                    {
+                        promise.state = PromiseState::Sent(*index);
+                    }
+                }
+                OplogEntry::PendingAgentInvocation {
+                    invocation_id,
+                    operation,
+                    ..
+                } => {
+                    if let InvocationRequestOperation::WebhookDelivery {
+                        webhook_number,
+                        request_bytes,
+                    } = operation.as_ref()
+                        && !self.webhook_deliveries.contains_key(invocation_id)
+                    {
+                        self.webhook_deliveries.insert(
+                            *invocation_id,
+                            QueuedWebhookDelivery {
+                                webhook_number: *webhook_number,
+                                request_bytes: *request_bytes,
+                            },
+                        );
+                        if let Some(webhook) = self.webhooks.get_mut(webhook_number) {
+                            webhook.pending_count += 1;
+                            webhook.pending_bytes += request_bytes;
+                            if webhook.kind == WebhookKind::OneShot
+                                && webhook.state == WebhookState::Open
+                            {
+                                webhook.state = WebhookState::Used;
+                            }
+                        }
+                    }
+                }
+                OplogEntry::AgentInvocationFinished { invocation_id, .. } => {
+                    self.dequeue(invocation_id, None);
+                }
+                OplogEntry::CancelPendingInvocation {
+                    invocation_id,
+                    removal_reason,
+                    ..
+                } => {
+                    self.dequeue(invocation_id, *removal_reason);
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
+    /// Moves the next number past `number`.
+    fn allocate(&mut self, number: u64) {
+        if self.next_number.is_some_and(|next| next <= number) {
+            self.next_number = number.checked_add(1);
+        }
+    }
+
+    fn dequeue(
+        &mut self,
+        invocation_id: &InvocationId,
+        removal_reason: Option<PendingInvocationRemovalReason>,
+    ) {
+        let Some(delivery) = self.webhook_deliveries.remove(invocation_id) else {
+            return;
+        };
+        if let Some(webhook) = self.webhooks.get_mut(&delivery.webhook_number) {
+            webhook.pending_count -= 1;
+            webhook.pending_bytes -= delivery.request_bytes;
+            match removal_reason {
+                Some(PendingInvocationRemovalReason::Age) => webhook.removed_by_age += 1,
+                Some(PendingInvocationRemovalReason::Failed) => webhook.removed_after_failure += 1,
+                None => {}
+            }
+        }
+    }
 }

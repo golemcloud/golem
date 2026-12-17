@@ -185,6 +185,35 @@ missing or re-created agent is left alone.
 
 Keyed invocation admission checks fatal agent health inside the status actor's append job, after result-generation validation and before appending the pending entry. Acquiring a worker earlier does not authorize work after its constructor fails. A failed or exited agent refuses new immediate and scheduled methods without writing to its oplog. Generation changes return the caller to same-key result lookup first; recorded outcomes keep precedence. If failed health comes from recovery and a startup attempt is pending, ingress waits for that exact attempt's `WorkerLoaded` result without holding the lifecycle guard, then retries result lookup and admission. It does not wait for queued methods to finish or bypass the serialized health check. Keyless manual updates use their separate admission path so failed agents can still be repaired.
 
+Webhooks and promises of an owner are oplog records (`WebhookCreated`, `PromiseCreated`,
+`WebhookClosed`, `PromiseCompleted`, `WebhookGate`), folded into
+`AgentStatusRecord::{webhooks, promises, webhook_deliveries}` and one shared
+`next_webhook_or_promise_number`. A revert undoes the records in its deleted regions, but their
+numbers stay used. A delivery whose start a revert drops never runs and leaves its webhook; one
+whose finish it drops runs again and still counts. A webhook delivery (a `WebhookDelivery` pending invocation) and a
+promise send enter only through `Worker::send_to_owner`: it acquires the existing owner pinned to
+its fingerprint without creating it, checks a promise value against the schema in its
+`PromiseCreated` entry, and runs one status job (`StatusJob::AppendSend`) that checks the record
+(`send_decision`), appends and commits with `CommitLevel::Always` before it answers. The send runs
+in a `TaskScope` bound to the owner's `WorkerTasks`, so a deletion or a final retirement stops it
+before the owner's oplog stops. After the commit it signals a running owner and requests, without
+awaiting, the start of a sleeping owner that is not failed. The first send to a promise wins; a
+later send is `PromiseAlreadySent` and requests the start again. The fold keeps the index of the
+`Suspend` entry of a suspended owner (`suspend_index`), and recovery after a shard assignment starts
+a suspended owner with a promise value after it, so a start lost after the commit is not lost for
+good. A never-live owner refuses a new send with `AgentNeverLive`. A delivery is deduplicated like
+keyed admission: the lookup reads every result of the owner before the upload, a known invocation
+ID with the same request appends nothing, another request is an `IdempotencyConflict`, a never-live
+owner and the webhook's record refuse a new delivery before its upload, and the job asks for a new
+lookup when the result generations changed or another send stored the delivery. A delivery that
+the job refuses after its upload deletes its uploaded request (`Oplog::delete_raw_payload`). Unlike
+keyed admission, the job does not refuse a failed owner: the send is stored, the owner stays failed
+and is not started for it, also by recovery after a shard assignment
+(`has_pending_work_to_recover`), and ordinary invocations are still refused. A delivery leaves its
+webhook's pending count at its `AgentInvocationFinished` or its `CancelPendingInvocation`; only a
+removal of a delivery carries a `removal_reason`. Tests:
+`tests/webhooks_and_promises.rs`, `worker/state_actor/report_tests.rs::a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins`, `worker/status/tests.rs::a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used`, `worker/status/tests.rs::a_reverted_start_drops_a_delivery_and_a_reverted_finish_keeps_it`.
+
 Durable scheduling commits `PendingAgentInvocation { not_before }` in the target oplog before
 returning acceptance, without starting its guest. Local and remote guest calls use the same target
 admission contract, pinned to the activated incarnation. Same-key repair preserves the original
