@@ -35,7 +35,8 @@ mod revision_reads;
 mod rpc_auth;
 mod security_schemes;
 pub(crate) mod streaming_rpc;
-mod tool_env_overlay;
+pub(crate) mod tool_env_overlay;
+mod tool_invocation_pins;
 
 use golem_test_framework::config::EnvBasedTestDependencies;
 use test_r::inherit_test_dep;

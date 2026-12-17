@@ -26,6 +26,7 @@ use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
 use golem_common::model::application::Application;
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::component::ComponentId;
 use golem_common::model::environment::Environment;
 use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicInvocationResult,
@@ -51,19 +52,19 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
-const PROBE: &str = "env-overlay-probe";
-const OBSERVE: &str = "observe";
-const OWNER_TERM: &str = "owner-term";
+pub(crate) const PROBE: &str = "env-overlay-probe";
+pub(crate) const OBSERVE: &str = "observe";
+pub(crate) const OWNER_TERM: &str = "owner-term";
 
 #[derive(IntoSchema)]
 struct ProbeInput {}
 
 #[derive(Debug, PartialEq, Eq, FromSchema)]
-struct EnvOverlayObservation {
-    term: Option<String>,
-    columns: Option<String>,
-    lines: Option<String>,
-    golem_agent_id: Option<String>,
+pub(crate) struct EnvOverlayObservation {
+    pub(crate) term: Option<String>,
+    pub(crate) columns: Option<String>,
+    pub(crate) lines: Option<String>,
+    pub(crate) golem_agent_id: Option<String>,
 }
 
 struct SessionRequest {
@@ -98,11 +99,11 @@ fn overlay(entries: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
-fn empty_input() -> anyhow::Result<TypedSchemaValue> {
+pub(crate) fn empty_input() -> anyhow::Result<TypedSchemaValue> {
     Ok(ProbeInput {}.into_typed_schema_value()?)
 }
 
-fn public_empty_input() -> anyhow::Result<PublicTypedValue> {
+pub(crate) fn public_empty_input() -> anyhow::Result<PublicTypedValue> {
     let (graph, value) = empty_input()?.into_parts();
     let value = encode_public_schema_value(&graph, &graph.root, &value, |_, _| {
         Err(PublicSchemaValueError::new(
@@ -114,7 +115,9 @@ fn public_empty_input() -> anyhow::Result<PublicTypedValue> {
     Ok(PublicTypedValue { graph, value })
 }
 
-fn rest_observation(result: Option<NativeToolResult>) -> anyhow::Result<EnvOverlayObservation> {
+pub(crate) fn rest_observation(
+    result: Option<NativeToolResult>,
+) -> anyhow::Result<EnvOverlayObservation> {
     let Some(NativeToolResult::Success(success)) = result else {
         anyhow::bail!("expected a successful env-overlay-probe result, got {result:?}");
     };
@@ -127,7 +130,9 @@ fn rest_observation(result: Option<NativeToolResult>) -> anyhow::Result<EnvOverl
     EnvOverlayObservation::from_value(&value).map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
-fn session_observation(result: PublicInvocationResult) -> anyhow::Result<EnvOverlayObservation> {
+pub(crate) fn session_observation(
+    result: PublicInvocationResult,
+) -> anyhow::Result<EnvOverlayObservation> {
     let PublicInvocationResult::ToolSuccess {
         result: Some(PublicTypedValue { graph, value }),
     } = result
@@ -150,15 +155,16 @@ fn session_observation(result: PublicInvocationResult) -> anyhow::Result<EnvOver
     EnvOverlayObservation::from_value(&value).map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
-struct HostedProbe {
-    user: TestUserContext<EnvBasedTestDependencies>,
-    app: Application,
-    env: Environment,
-    agent: AgentId,
+pub(crate) struct HostedProbe {
+    pub(crate) user: TestUserContext<EnvBasedTestDependencies>,
+    pub(crate) app: Application,
+    pub(crate) env: Environment,
+    pub(crate) caller: ComponentId,
+    pub(crate) agent: AgentId,
 }
 
 impl HostedProbe {
-    async fn deploy(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+    pub(crate) async fn deploy(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
         let user = deps.user().await?;
         let (app, env) = user.app_and_env().await?;
         let caller = user
@@ -172,24 +178,34 @@ impl HostedProbe {
             .store()
             .await?;
 
-        let agent = user
+        let agent = Self::start_agent(&user, &caller.id).await?;
+        Ok(Self {
+            user,
+            app,
+            env,
+            caller: caller.id,
+            agent,
+        })
+    }
+
+    /// Starts the probe's caller agent, with the owner's `TERM`. After a deletion it starts a
+    /// new incarnation with the same ID.
+    pub(crate) async fn start_agent(
+        user: &TestUserContext<EnvBasedTestDependencies>,
+        caller: &ComponentId,
+    ) -> anyhow::Result<AgentId> {
+        Ok(user
             .start_agent_with(
-                &caller.id,
+                caller,
                 agent_key!("EnvOverlayCaller", "env-overlay-integration"),
                 HashMap::from([("TERM".to_string(), OWNER_TERM.to_string())]),
                 Vec::new(),
             )
             .await?
-            .agent_id;
-        Ok(Self {
-            user,
-            app,
-            env,
-            agent,
-        })
+            .agent_id)
     }
 
-    async fn read_invocation(
+    pub(crate) async fn read_invocation(
         &self,
         deps: &EnvBasedTestDependencies,
         id: &str,
@@ -230,6 +246,7 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
         input: Some(input.clone()),
         mode: NativeToolInvocationMode::Await,
         schedule_at: None,
+        expected_fingerprint: None,
         env_overlay: Some(env_overlay),
     };
     let rest_key = IdempotencyKey::fresh();
@@ -280,6 +297,7 @@ async fn websocket_tool_env_overlay_reaches_hosted_body(
         app,
         env,
         agent,
+        ..
     } = &fixture;
     let worker_service = deps.worker_service();
     let session_key = IdempotencyKey::fresh();
@@ -305,7 +323,10 @@ async fn websocket_tool_env_overlay_reaches_hosted_body(
                 idempotency_key: session_key.value.clone(),
                 tool_name: PROBE.to_string(),
                 command_path: vec![OBSERVE.to_string()],
-                target: PublicNativeToolTarget::Agent { agent_id: *agent },
+                target: PublicNativeToolTarget::Agent {
+                    agent_id: *agent,
+                    expected_fingerprint: None,
+                },
                 input: Box::new(public_empty_input()?),
                 stdin: false,
                 stdout: false,

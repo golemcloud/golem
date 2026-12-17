@@ -4516,10 +4516,13 @@ impl WorkerService {
         let env_name = EnvironmentName::try_from(start.environment)
             .map_err(WorkerServiceError::TypeChecker)?;
         let idempotency_key = IdempotencyKey::new(start.idempotency_key);
-        let (agent_id, component_id) = match start.target {
-            PublicNativeToolTarget::Agent { agent_id } => (Some(agent_id), None),
+        let (agent_id, expected_fingerprint, component_id) = match start.target {
+            PublicNativeToolTarget::Agent {
+                agent_id,
+                expected_fingerprint,
+            } => (Some(agent_id), expected_fingerprint, None),
             PublicNativeToolTarget::Component { component_id } => {
-                (None, Some(ComponentId(component_id)))
+                (None, None, Some(ComponentId(component_id)))
             }
         };
         let (
@@ -4534,6 +4537,7 @@ impl WorkerService {
             .tool_target(
                 start.environment_id,
                 agent_id,
+                expected_fingerprint,
                 component_id,
                 &request_key,
                 &start.tool_name,
@@ -5130,6 +5134,7 @@ impl WorkerService {
         &self,
         environment_id: EnvironmentId,
         agent_id: Option<AgentId>,
+        expected_fingerprint: Option<AgentFingerprint>,
         component_id: Option<ComponentId>,
         request_key: &InvocationRequestKey,
         tool_name: &str,
@@ -5160,7 +5165,7 @@ impl WorkerService {
                 let agent = self
                     .managed_agent(
                         &OwnedAgentId::new(environment_id, &agent_id),
-                        None,
+                        expected_fingerprint,
                         auth,
                         &tool_access(
                             verb == AgentVerb::View,
@@ -5205,6 +5210,11 @@ impl WorkerService {
                     command_path,
                     None,
                     name,
+                ))
+            }
+            (None, Some(_)) if expected_fingerprint.is_some() => {
+                Err(WorkerServiceError::TypeChecker(
+                    "expected_fingerprint requires an agent_id target".to_string(),
                 ))
             }
             (None, Some(component_id)) => {
@@ -5277,6 +5287,7 @@ impl WorkerService {
             .tool_target(
                 environment_id,
                 request.agent_id,
+                request.expected_fingerprint,
                 request.component_id,
                 &request_key,
                 &request.tool_name,
@@ -8400,6 +8411,7 @@ mod tests {
                 input: Some(empty_constructor_parameters().try_into().unwrap()),
                 mode: NativeToolInvocationMode::Await,
                 schedule_at: None,
+                expected_fingerprint: None,
                 env_overlay: Default::default(),
             }
         }
@@ -13527,6 +13539,7 @@ mod tests {
                         .tool_target(
                             agent.environment_id,
                             Some(agent.agent_id),
+                            None,
                             None,
                             &InvocationRequestKey::external(None, Some(&key)),
                             "weather",
