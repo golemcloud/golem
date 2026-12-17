@@ -665,7 +665,7 @@ fn a_listing_decides_each_row_as_its_row_operation() {
 }
 
 #[test]
-fn a_row_operation_has_the_verb_and_the_resource_of_its_listing() {
+fn a_row_operation_has_the_verb_of_its_listing_and_its_resource_or_one_of_its_resources() {
     let listings: Vec<CatalogOperation> = CatalogOperation::ALL
         .iter()
         .copied()
@@ -675,7 +675,18 @@ fn a_row_operation_has_the_verb_and_the_resource_of_its_listing() {
         listings,
         vec![
             CatalogOperation::ListInvocations,
-            CatalogOperation::ListAgents
+            CatalogOperation::ListAgents,
+            CatalogOperation::ListApplications,
+            CatalogOperation::ListEnvironments,
+            CatalogOperation::ListVisibleEnvironments,
+            CatalogOperation::ListComponents,
+            CatalogOperation::ListHostRegistrations,
+            CatalogOperation::ListHttpApiDeployments,
+            CatalogOperation::ListMcpDeployments,
+            CatalogOperation::ListPermissionShares,
+            CatalogOperation::ListResourceDefinitions,
+            CatalogOperation::ListRetryPolicies,
+            CatalogOperation::ListSecuritySchemes,
         ]
     );
     for listing in listings {
@@ -683,12 +694,139 @@ fn a_row_operation_has_the_verb_and_the_resource_of_its_listing() {
         match (listing.parts(), row.parts()) {
             ([listing_part], [row_part]) => {
                 assert_eq!(row_part.verb, listing_part.verb, "{listing}");
-                assert_eq!(row_part.resource, listing_part.resource, "{listing}");
+                // A listing of every resource decides each row on the one resource it is.
+                let expected = match listing_part.resource {
+                    ResourceKind::All => ResourceKind::Name,
+                    resource => resource,
+                };
+                assert_eq!(row_part.resource, expected, "{listing}");
                 assert!(row.row_operation().is_none(), "{row} has rows of its own");
             }
             _ => panic!("{listing} and its row operation {row} must have one part each"),
         }
     }
+}
+
+#[test]
+fn a_listing_of_every_resource_decides_each_row_on_its_own_resource() {
+    let environment = Target::Environment(EnvironmentTarget {
+        account_id: AccountId(Uuid::from_u128(0xacc0)),
+        application_id: ApplicationId(Uuid::from_u128(0xa0)),
+        environment_id: EnvironmentId(Uuid::from_u128(0xe0)),
+    });
+    let hosts = Operation::single(
+        CatalogOperation::ListHostRegistrations,
+        Resource::All,
+        environment.clone(),
+    )
+    .unwrap();
+
+    // Each row names its own host, and two rows stay apart.
+    let host = |name: &str| Resource::Name(name.to_string());
+    for name in ["api.example.com", "www.example.com"] {
+        assert_eq!(
+            hosts
+                .row_with_resource(environment.clone(), host(name))
+                .unwrap(),
+            Operation::single(
+                CatalogOperation::ViewHostRegistration,
+                host(name),
+                environment.clone()
+            )
+            .unwrap()
+        );
+    }
+
+    // Copying the listing's `All` into a row is refused: no row is every host.
+    assert!(matches!(
+        hosts.row(environment.clone()),
+        Err(OperationShapeError::Resource {
+            expected: ResourceKind::Name,
+            actual: ResourceKind::All,
+            ..
+        })
+    ));
+    // A row resource of another kind, or a row of another target kind, is refused.
+    assert!(matches!(
+        hosts.row_with_resource(environment.clone(), Resource::Revision(3)),
+        Err(OperationShapeError::Resource { .. })
+    ));
+    assert!(matches!(
+        hosts.row_with_resource(Target::Agent(agent()), host("api.example.com")),
+        Err(OperationShapeError::Target { .. })
+    ));
+    // An operation that is not a listing has no rows, whatever the resource.
+    let view = Operation::single(
+        CatalogOperation::ViewHostRegistration,
+        host("api.example.com"),
+        environment.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        view.row_with_resource(environment, host("api.example.com")),
+        Err(OperationShapeError::NoRows { .. })
+    ));
+}
+
+#[test]
+fn component_and_agent_type_targets_name_their_environment_and_round_trip() {
+    let environment = EnvironmentTarget {
+        account_id: AccountId(Uuid::from_u128(0xacc0)),
+        application_id: ApplicationId(Uuid::from_u128(0xa0)),
+        environment_id: EnvironmentId(Uuid::from_u128(0xe0)),
+    };
+    let component = Target::Component(ComponentTarget {
+        environment: environment.clone(),
+        component_name: crate::base_model::component::ComponentName("shop".to_string()),
+    });
+    let agent_type = Target::AgentType(AgentTypeTarget {
+        environment,
+        agent_type: AgentTypeName("Cart".to_string()),
+    });
+    for target in [&component, &agent_type] {
+        assert_eq!(&round_trip_json(target), target);
+        assert_eq!(&round_trip_desert(target), target);
+        assert_eq!(target.owner_kind(), None);
+        assert_eq!(target.kind().designated_kind(), None);
+    }
+
+    // A revision read names the revision as its resource; the component target holds no
+    // revision.
+    let revision = Operation::single(
+        CatalogOperation::ViewComponentRevision,
+        Resource::Revision(7),
+        component.clone(),
+    )
+    .unwrap();
+    assert_eq!(round_trip_desert(&revision), revision);
+    assert!(
+        Operation::single(
+            CatalogOperation::ViewComponentRevision,
+            Resource::None,
+            component.clone()
+        )
+        .is_err()
+    );
+    // A type-wide view names the agent type, never an agent.
+    assert!(
+        Operation::single(
+            CatalogOperation::ViewAgentType,
+            Resource::None,
+            agent_type.clone()
+        )
+        .is_ok()
+    );
+    assert!(
+        Operation::single(
+            CatalogOperation::ViewAgentType,
+            Resource::None,
+            Target::Agent(agent())
+        )
+        .is_err()
+    );
+    assert!(
+        Operation::single(CatalogOperation::ViewComponent, Resource::None, agent_type).is_err()
+    );
 }
 
 #[test]
