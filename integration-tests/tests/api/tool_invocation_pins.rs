@@ -380,6 +380,102 @@ impl WithFiles {
     }
 }
 
+/// The probe after a deployment that no longer binds its tool to the agent's type.
+struct Unbound {
+    recreated: Recreated,
+    stale: DeploymentRevision,
+}
+
+impl Unbound {
+    async fn deploy(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        let probe = HostedProbe::deploy(deps).await?;
+        let agent = OwnedAgentId::new(probe.env.id, &probe.agent);
+        let fingerprint = probe.user.get_worker_metadata(&agent).await?.fingerprint;
+        let stale = probe.user.get_last_deployment_revision(&probe.env.id)?;
+        let update = ComponentUpdate {
+            tool_deployment_config_updates: Some(BTreeMap::from([(
+                PROBE.try_into().map_err(anyhow::Error::msg)?,
+                ToolDeploymentConfigUpdate {
+                    provision: None,
+                    environment_binding: Default::default(),
+                    component_bindings: None,
+                    agent_bindings: Some(BTreeMap::new()),
+                },
+            )])),
+            ..component_update(probe.provider.revision)
+        };
+        probe
+            .user
+            .registry_service_client()
+            .await
+            .update_component(
+                &probe.provider.id.0,
+                &update,
+                None::<Vec<u8>>,
+                None::<Vec<u8>>,
+            )
+            .await?;
+        let current = probe.user.deploy_environment(probe.env.id).await?.revision;
+        assert!(current > stale, "the deployment changed");
+        let unbound = Self {
+            recreated: Recreated {
+                probe,
+                agent,
+                stale: fingerprint,
+                current: fingerprint,
+            },
+            stale,
+        };
+        unbound.wait_for_the_unbinding(deps).await?;
+        Ok(unbound)
+    }
+
+    /// Sends unpinned requests until one fails because the tool is not bound. The services drop
+    /// their cached tool deployment when the registry notifies them of the deployment, which
+    /// happens after the deployment returns, so an earlier request still runs the tool.
+    async fn wait_for_the_unbinding(&self, deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
+        let probe = &self.recreated.probe;
+        let client = deps
+            .worker_service()
+            .agent_http_client(&probe.user.token)
+            .await;
+        for _ in 0..100 {
+            match client
+                .invoke_tool(
+                    &probe.env.id.0,
+                    Some(&IdempotencyKey::fresh().value),
+                    &self.recreated.rest_request(self.recreated.current)?,
+                )
+                .await
+            {
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                Err(golem_client::Error::Item(_)) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::bail!("the services did not see the deployment without the binding")
+    }
+
+    fn rest_request(&self) -> anyhow::Result<NativeToolInvocationRequest> {
+        Ok(NativeToolInvocationRequest {
+            expected_deployment_revision: Some(self.stale.get()),
+            ..self.recreated.rest_request(self.recreated.current)?
+        })
+    }
+
+    fn session_start(&self) -> anyhow::Result<PublicClientMessage> {
+        let mut start = self.recreated.session_start(self.recreated.current)?;
+        if let PublicClientMessage::ToolStart {
+            expected_deployment_revision,
+            ..
+        } = &mut start
+        {
+            *expected_deployment_revision = Some(self.stale);
+        }
+        Ok(start)
+    }
+}
+
 #[test]
 #[timeout("4m")]
 async fn rest_tool_invocation_that_refuses_files_conflicts_on_a_tool_with_files(
@@ -546,6 +642,75 @@ async fn session_tool_start_pinned_to_a_replaced_deployment_conflicts_and_runs_n
             Some(PublicServerMessage::InvocationFinished { .. })
         ),
         "the current deployment revision runs the tool: {current:?}"
+    );
+    Ok(())
+}
+
+/// The deployment that the request names had the tool. The current one does not bind it, so the
+/// request conflicts on the revision before any lookup reports the missing binding.
+#[test]
+#[timeout("4m")]
+async fn rest_tool_invocation_pinned_to_a_deployment_with_the_tool_conflicts_after_its_removal(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let fixture = Unbound::deploy(deps).await?;
+    let probe = &fixture.recreated.probe;
+    let client = deps
+        .worker_service()
+        .agent_http_client(&probe.user.token)
+        .await;
+
+    let starts_before = fixture.recreated.tool_starts().await?;
+    let stale = client
+        .invoke_tool(
+            &probe.env.id.0,
+            Some(&IdempotencyKey::fresh().value),
+            &fixture.rest_request()?,
+        )
+        .await;
+
+    assert_api_error(&stale, 409, error_code::DEPLOYMENT_REVISION_MISMATCH);
+    assert_eq!(
+        fixture.recreated.tool_starts().await?,
+        starts_before,
+        "a request pinned to the replaced deployment starts nothing"
+    );
+    Ok(())
+}
+
+/// The session form of
+/// `rest_tool_invocation_pinned_to_a_deployment_with_the_tool_conflicts_after_its_removal`.
+#[test]
+#[timeout("4m")]
+async fn session_tool_start_pinned_to_a_deployment_with_the_tool_conflicts_after_its_removal(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let fixture = Unbound::deploy(deps).await?;
+    let probe = &fixture.recreated.probe;
+
+    let starts_before = fixture.recreated.tool_starts().await?;
+    let stale = PublicInvocationSocket::run_to_terminal(
+        deps,
+        probe.env.id,
+        &probe.user.token,
+        fixture.session_start()?,
+    )
+    .await?;
+
+    assert!(
+        matches!(
+            &stale[..],
+            [PublicServerMessage::InvocationRejected {
+                code: PublicErrorCode::DeploymentRevisionMismatch,
+                ..
+            }]
+        ),
+        "a start pinned to the replaced deployment conflicts: {stale:?}"
+    );
+    assert_eq!(
+        fixture.recreated.tool_starts().await?,
+        starts_before,
+        "a start pinned to the replaced deployment starts nothing"
     );
     Ok(())
 }
