@@ -27,7 +27,7 @@ use golem_common::base_model::deployment::DeploymentRetryPolicyDefault;
 use golem_common::base_model::retry_policy::{
     ApiNeverPolicy, ApiPredicate, ApiPredicateFalse, ApiRetryPolicy,
 };
-use golem_common::model::agent::OwnedAgentId;
+use golem_common::model::agent::{AgentTypeName, OwnedAgentId};
 use golem_common::model::component::{
     AgentFileOptions, AgentFilePath, AgentFilePermissions, ArchiveFilePath, CanonicalFilePath,
     ComponentUpdate, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
@@ -37,7 +37,10 @@ use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicNativeToolTarget,
     PublicServerMessage,
 };
+use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
+use golem_common::model::tool::ToolBindingInput;
+use golem_common::model::tool_middleware::ToolMiddlewareInstallation;
 use golem_common::model::{AgentFingerprint, IdempotencyKey};
 use golem_common::schema::ExternalTypedSchemaValue;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
@@ -262,13 +265,26 @@ impl Redeployed {
     }
 }
 
-/// The probe after a deployment that gave its tool a provisioned file.
+/// The universal pass-through middleware of the streaming middleware component.
+const PASS_THROUGH: &str = "streaming-universal-pass-through";
+
+/// Where a deployment puts the provisioned file of the probe's tool.
+#[derive(Clone, Copy, Debug)]
+enum FilesOn {
+    /// The tool itself.
+    Tool,
+    /// Only a middleware on the agent's binding of the tool; the tool itself has no files.
+    Middleware,
+}
+
+/// The probe after a deployment that gave its tool, or a middleware in its chain, a provisioned
+/// file.
 struct WithFiles {
     recreated: Recreated,
 }
 
 impl WithFiles {
-    async fn deploy(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+    async fn deploy(deps: &EnvBasedTestDependencies, files_on: FilesOn) -> anyhow::Result<Self> {
         let probe = HostedProbe::deploy(deps).await?;
         let agent = OwnedAgentId::new(probe.env.id, &probe.agent);
         let fingerprint = probe.user.get_worker_metadata(&agent).await?.fingerprint;
@@ -280,40 +296,86 @@ impl WithFiles {
         };
         let (_archive_dir, archive) =
             build_ifs_archive(deps.component_directory(), std::slice::from_ref(&file)).await?;
-        let update = ComponentUpdate {
-            tool_deployment_config_updates: Some(BTreeMap::from([(
-                PROBE.try_into().map_err(anyhow::Error::msg)?,
+        let mut archive = Some(tokio::fs::read(&archive).await?);
+        let provision = ToolProvisionConfigUpdate {
+            config: None,
+            env: None,
+            plugin_updates: Vec::new(),
+            files_to_add_or_update: BTreeMap::from([(
+                ArchiveFilePath(file.target_path.clone()),
+                AgentFileOptions {
+                    target_path: AgentFilePath(file.target_path.clone()),
+                    permissions: file.permissions,
+                },
+            )]),
+            files_to_remove: Vec::new(),
+            file_permission_updates: BTreeMap::new(),
+        };
+        let client = probe.user.registry_service_client().await;
+        let tool_config = match files_on {
+            FilesOn::Tool => ToolDeploymentConfigUpdate {
+                provision: Some(provision),
+                environment_binding: Default::default(),
+                component_bindings: None,
+                agent_bindings: None,
+            },
+            FilesOn::Middleware => {
+                let middleware = probe
+                    .user
+                    .component(
+                        &probe.env.id,
+                        "golem_it_tool_streaming_rust_middleware_release",
+                    )
+                    .store()
+                    .await?;
+                client
+                    .update_component(
+                        &middleware.id.0,
+                        &ComponentUpdate {
+                            tool_middleware_provision_config_updates: Some(BTreeMap::from([(
+                                PASS_THROUGH.try_into().map_err(anyhow::Error::msg)?,
+                                provision,
+                            )])),
+                            ..component_update(middleware.revision)
+                        },
+                        None::<Vec<u8>>,
+                        archive.take(),
+                    )
+                    .await?;
                 ToolDeploymentConfigUpdate {
-                    provision: Some(ToolProvisionConfigUpdate {
-                        config: None,
-                        env: None,
-                        plugin_updates: Vec::new(),
-                        files_to_add_or_update: BTreeMap::from([(
-                            ArchiveFilePath(file.target_path.clone()),
-                            AgentFileOptions {
-                                target_path: AgentFilePath(file.target_path.clone()),
-                                permissions: file.permissions,
-                            },
-                        )]),
-                        files_to_remove: Vec::new(),
-                        file_permission_updates: BTreeMap::new(),
-                    }),
+                    provision: None,
                     environment_binding: Default::default(),
                     component_bindings: None,
-                    agent_bindings: None,
-                },
-            )])),
-            ..component_update(probe.provider.revision)
+                    agent_bindings: Some(BTreeMap::from([(
+                        AgentTypeName("EnvOverlayCaller".to_string()),
+                        ToolBindingInput {
+                            middleware: Some(vec![ToolMiddlewareInstallation {
+                                name: PASS_THROUGH.try_into().map_err(anyhow::Error::msg)?,
+                                version: None,
+                                parameters: NormalizedJsonValue::new(serde_json::json!({})),
+                                account: None,
+                                secret_keys_readable: None,
+                                secret_keys_revealable: None,
+                                filesystem_access: Default::default(),
+                            }]),
+                            ..Default::default()
+                        },
+                    )])),
+                }
+            }
         };
-        probe
-            .user
-            .registry_service_client()
-            .await
+        client
             .update_component(
                 &probe.provider.id.0,
-                &update,
+                &ComponentUpdate {
+                    tool_deployment_config_updates: Some(BTreeMap::from([(
+                        PROBE.try_into().map_err(anyhow::Error::msg)?,
+                        tool_config,
+                    )])),
+                    ..component_update(probe.provider.revision)
+                },
                 None::<Vec<u8>>,
-                Some(tokio::fs::read(&archive).await?),
+                archive,
             )
             .await?;
         probe.user.deploy_environment(probe.env.id).await?;
@@ -481,7 +543,22 @@ impl Unbound {
 async fn rest_tool_invocation_that_refuses_files_conflicts_on_a_tool_with_files(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let fixture = WithFiles::deploy(deps).await?;
+    rest_refusal_of_files(deps, FilesOn::Tool).await
+}
+
+#[test]
+#[timeout("4m")]
+async fn rest_tool_invocation_that_refuses_files_conflicts_on_a_middleware_with_files(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    rest_refusal_of_files(deps, FilesOn::Middleware).await
+}
+
+async fn rest_refusal_of_files(
+    deps: &EnvBasedTestDependencies,
+    files_on: FilesOn,
+) -> anyhow::Result<()> {
+    let fixture = WithFiles::deploy(deps, files_on).await?;
     let probe = &fixture.recreated.probe;
     let client = deps
         .worker_service()
@@ -523,7 +600,22 @@ async fn rest_tool_invocation_that_refuses_files_conflicts_on_a_tool_with_files(
 async fn session_tool_start_that_refuses_files_is_rejected_on_a_tool_with_files(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let fixture = WithFiles::deploy(deps).await?;
+    session_refusal_of_files(deps, FilesOn::Tool).await
+}
+
+#[test]
+#[timeout("4m")]
+async fn session_tool_start_that_refuses_files_is_rejected_on_a_middleware_with_files(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    session_refusal_of_files(deps, FilesOn::Middleware).await
+}
+
+async fn session_refusal_of_files(
+    deps: &EnvBasedTestDependencies,
+    files_on: FilesOn,
+) -> anyhow::Result<()> {
+    let fixture = WithFiles::deploy(deps, files_on).await?;
     let probe = &fixture.recreated.probe;
 
     let starts_before = fixture.recreated.tool_starts().await?;
