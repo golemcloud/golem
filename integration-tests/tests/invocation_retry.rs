@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::api::tool_env_overlay::{
+    EnvOverlayObservation, HostedProbe, OBSERVE, OWNER_TERM, PROBE, empty_input, rest_observation,
+};
 use golem_cli::error::service::ServiceError;
 use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation, RetryError};
 use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
@@ -498,6 +501,66 @@ async fn a_tool_with_provisioned_files_is_not_retried(
         before,
         "the refused retry starts nothing"
     );
+    Ok(())
+}
+
+/// The retry runs the tool with the environment overlay of the original, so a result that
+/// depends on the overlay is the same.
+#[test]
+#[timeout("4m")]
+async fn a_tool_retry_keeps_the_env_overlay_of_the_original(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = HostedProbe::deploy(deps).await?;
+    let input = ExternalTypedSchemaValue::try_from(empty_input()?).map_err(anyhow::Error::msg)?;
+    let response = deps
+        .worker_service()
+        .agent_http_client(&fixture.user.token)
+        .await
+        .invoke_tool(
+            &fixture.env.id.0,
+            Some(&IdempotencyKey::fresh().value),
+            &NativeToolInvocationRequest {
+                agent_id: Some(fixture.agent.as_uuid()),
+                component_id: None,
+                tool_name: PROBE.to_string(),
+                command_path: vec![OBSERVE.to_string()],
+                input: Some(input),
+                mode: NativeToolInvocationMode::Await,
+                schedule_at: None,
+                expected_fingerprint: None,
+                expected_deployment_revision: None,
+                refuse_provisioned_files: None,
+                env_overlay: Some(std::collections::HashMap::from([(
+                    "COLUMNS".to_string(),
+                    "132".to_string(),
+                )])),
+            },
+        )
+        .await?;
+    let original: OwnedInvocationId = response.invocation_id.parse().map_err(anyhow::Error::msg)?;
+
+    let retried = retry(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &original,
+        &IdempotencyKey::fresh(),
+    )
+    .await?;
+
+    let Some(InvocationOutcome::Tool(tool)) = retried.result else {
+        anyhow::bail!("the retry has a tool result: {:?}", retried.result);
+    };
+    let expected = EnvOverlayObservation {
+        term: Some(OWNER_TERM.to_string()),
+        columns: Some("132".to_string()),
+        lines: None,
+        golem_agent_id: Some(fixture.agent.to_string()),
+    };
+    assert_eq!(rest_observation(response.result)?, expected);
+    assert_eq!(rest_observation(Some(tool.result))?, expected);
     Ok(())
 }
 
