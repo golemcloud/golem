@@ -3912,6 +3912,10 @@ impl WorkerService {
                     &tool.tool_name,
                     &tool.command_path,
                     &input,
+                    tool.expected_deployment_revision
+                        .map(DeploymentRevision::new)
+                        .transpose()
+                        .map_err(|error| WorkerServiceError::TypeChecker(error.to_string()))?,
                     &request_key,
                     &access,
                     &auth_ctx,
@@ -4607,6 +4611,7 @@ impl WorkerService {
                 &start.tool_name,
                 &start.command_path,
                 &typed_input,
+                start.expected_deployment_revision,
                 AgentVerb::Invoke,
                 &auth,
                 surface,

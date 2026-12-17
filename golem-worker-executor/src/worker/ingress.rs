@@ -597,11 +597,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     activation
                 }
                 crate::services::environment_state::ToolActivationOutcome::NotBound => {
+                    self.require_expected_deployment_of_a_missing_tool(
+                        expected_deployment_revision,
+                        component.id,
+                        component_revision,
+                    )
+                    .await?;
                     return Err(WorkerExecutorError::permission_denied(format!(
                         "tool '{tool_name}' is not bound to owner '{owner:?}'"
                     )));
                 }
                 crate::services::environment_state::ToolActivationOutcome::NotRegistered => {
+                    self.require_expected_deployment_of_a_missing_tool(
+                        expected_deployment_revision,
+                        component.id,
+                        component_revision,
+                    )
+                    .await?;
                     return Err(WorkerExecutorError::invalid_request(format!(
                         "tool '{tool_name}' is not registered"
                     )));
@@ -663,6 +675,35 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         Ok(invocation)
     }
+    /// Refuses with a revision mismatch a request for a tool that the agent's deployment does not
+    /// have, when the request names another deployment: that deployment can have the tool.
+    async fn require_expected_deployment_of_a_missing_tool(
+        &self,
+        expected_deployment_revision: Option<DeploymentRevision>,
+        component_id: ComponentId,
+        component_revision: ComponentRevision,
+    ) -> Result<(), WorkerExecutorError> {
+        let Some(expected) = expected_deployment_revision else {
+            return Ok(());
+        };
+        let deployment = self
+            .environment_state_service()
+            .get_live_tool_deployment_state(
+                self.owned_agent_id.environment_id,
+                component_id,
+                component_revision,
+            )
+            .await
+            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+        match deployment {
+            Some(deployment) => require_expected_tool_deployment_revision(
+                Some(expected),
+                deployment.deployment_revision,
+            ),
+            None => Ok(()),
+        }
+    }
+
     /// Invokes the worker and awaits for a result.
     ///
     /// For cacheable read-only `AgentMethod` invocations, concurrent Await

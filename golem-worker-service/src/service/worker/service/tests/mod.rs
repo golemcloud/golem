@@ -7451,6 +7451,7 @@ async fn unknown_agent_ids_require_environment_access_before_tag_resolution() {
                         "weather",
                         &[],
                         &empty_constructor_parameters(),
+                        None,
                         AgentVerb::Invoke,
                         &auth,
                         Surface::Rest,
@@ -8926,26 +8927,40 @@ async fn mcp_description_and_canonicalization_apply_declaration_middleware() {
     let service = &harness.worker_service;
     assert_eq!(
         service
-            .canonical_tool_command_path(&component, &agent, "weather", &["run".into()], &auth,)
+            .canonical_tool_command_path(
+                &component,
+                &agent,
+                "weather",
+                &["run".into()],
+                None,
+                &auth,
+            )
             .await
             .unwrap(),
         vec!["execute".to_string()]
     );
     assert!(
         service
-            .canonical_tool_command_path(&component, &agent, "weather", &[], &auth,)
+            .canonical_tool_command_path(&component, &agent, "weather", &[], None, &auth,)
             .await
             .is_err()
     );
     assert!(
         service
-            .canonical_tool_command_path(&component, &baseline, "weather", &[], &auth,)
+            .canonical_tool_command_path(&component, &baseline, "weather", &[], None, &auth,)
             .await
             .is_err()
     );
     assert_eq!(
         service
-            .canonical_tool_command_path(&component, &baseline, "weather", &["run".into()], &auth,)
+            .canonical_tool_command_path(
+                &component,
+                &baseline,
+                "weather",
+                &["run".into()],
+                None,
+                &auth,
+            )
             .await
             .unwrap(),
         vec!["execute".to_string()]

@@ -59,6 +59,7 @@ impl WorkerService {
         tool_name: &str,
         command_path: &[String],
         input: &TypedSchemaValue,
+        expected_deployment_revision: Option<DeploymentRevision>,
         verb: AgentVerb,
         auth: &AuthCtx,
         surface: Surface,
@@ -119,6 +120,7 @@ impl WorkerService {
                         &owner,
                         tool_name,
                         command_path,
+                        expected_deployment_revision,
                         auth,
                     )
                     .await?;
@@ -144,6 +146,7 @@ impl WorkerService {
                         tool_name,
                         command_path,
                         input,
+                        expected_deployment_revision,
                         request_key,
                         &AgentAccess::new(
                             CatalogOperation::InvokeTool,
@@ -227,6 +230,7 @@ impl WorkerService {
                 &request.tool_name,
                 &request.command_path,
                 &typed_input,
+                request.expected_deployment_revision,
                 agent_verb_for_invocation_mode(proto_mode),
                 &auth,
                 surface,
@@ -401,6 +405,7 @@ impl WorkerService {
                     &agent.component,
                     &ToolBindingOwner::AgentType { agent_type_name },
                     tool_name.as_str(),
+                    None,
                     &auth,
                 )
                 .await?;
@@ -429,6 +434,7 @@ impl WorkerService {
                 &identity,
                 &ToolBindingOwner::Declaration,
                 &tool_name,
+                None,
                 &auth,
             )
             .await?;
@@ -477,6 +483,7 @@ impl WorkerService {
         component: &Component,
         owner: &ToolBindingOwner,
         tool_name: &str,
+        expected_deployment_revision: Option<DeploymentRevision>,
         auth: &AuthCtx,
     ) -> WorkerResult<(golem_common::schema::tool::Tool, DeploymentRevision)> {
         let state = self
@@ -491,7 +498,14 @@ impl WorkerService {
         let tool_name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
         let identity = EnvironmentIdentity::from(component);
         let activation = self
-            .resolve_tool_activation(&state, &identity, owner, &tool_name, auth)
+            .resolve_tool_activation(
+                &state,
+                &identity,
+                owner,
+                &tool_name,
+                expected_deployment_revision,
+                auth,
+            )
             .await?;
         Ok((
             Self::tool_definition(&activation).clone(),
@@ -515,6 +529,7 @@ impl WorkerService {
         identity: &EnvironmentIdentity,
         owner: &ToolBindingOwner,
         tool_name: &ToolName,
+        expected_deployment_revision: Option<DeploymentRevision>,
         auth: &AuthCtx,
     ) -> WorkerResult<ToolActivationSnapshot> {
         if let Some(activation) = state
@@ -560,9 +575,11 @@ impl WorkerService {
                     return Ok(activation);
                 }
             }
-            Err(WorkerServiceError::TypeChecker(format!(
-                "tool '{tool_name}' is not registered"
-            )))
+            Err(missing_tool_error(
+                expected_deployment_revision,
+                state.deployment_revision,
+                format!("tool '{tool_name}' is not registered"),
+            ))
         }
     }
 
@@ -573,6 +590,7 @@ impl WorkerService {
         tool_name: &str,
         command_path: &[String],
         input: &TypedSchemaValue,
+        expected_deployment_revision: Option<DeploymentRevision>,
         request_key: &InvocationRequestKey,
         access: &AgentAccess,
         auth: &AuthCtx,
@@ -726,6 +744,7 @@ impl WorkerService {
                     &identity,
                     &ToolBindingOwner::Declaration,
                     &name,
+                    expected_deployment_revision,
                     auth,
                 )
                 .await?
@@ -850,17 +869,44 @@ impl WorkerService {
         owner: &ToolBindingOwner,
         tool_name: &str,
         command_path: &[String],
+        expected_deployment_revision: Option<DeploymentRevision>,
         auth: &AuthCtx,
     ) -> WorkerResult<Vec<String>> {
-        let (definition, _) = self
-            .effective_tool_definition(component, owner, tool_name, auth)
+        let (definition, deployment_revision) = self
+            .effective_tool_definition(
+                component,
+                owner,
+                tool_name,
+                expected_deployment_revision,
+                auth,
+            )
             .await?;
         definition
             .canonical_command_path(command_path)
             .ok_or_else(|| {
-                WorkerServiceError::TypeChecker(format!(
-                    "command path {command_path:?} does not name a command of tool '{tool_name}'"
-                ))
+                missing_tool_error(
+                    expected_deployment_revision,
+                    deployment_revision,
+                    format!(
+                        "command path {command_path:?} does not name a command of tool '{tool_name}'"
+                    ),
+                )
             })
+    }
+}
+
+/// The error of a tool lookup that found no tool or command. When the request names another
+/// deployment revision than the one that the lookup read, the revision mismatch is the error: the
+/// named deployment can have the tool.
+fn missing_tool_error(
+    expected: Option<DeploymentRevision>,
+    actual: DeploymentRevision,
+    details: String,
+) -> WorkerServiceError {
+    match expected {
+        Some(expected) if expected != actual => {
+            WorkerExecutorError::DeploymentRevisionMismatch { expected, actual }.into()
+        }
+        _ => WorkerServiceError::TypeChecker(details),
     }
 }

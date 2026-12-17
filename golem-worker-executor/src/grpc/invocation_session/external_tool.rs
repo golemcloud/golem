@@ -359,6 +359,15 @@ where
                         WorkerExecutorError::invalid_request("tool is not registered")
                     })?,
             };
+            // A deployment that the request names can have a tool that this one lacks, so
+            // the revision is checked before the tool is resolved.
+            crate::worker::require_expected_tool_deployment_revision(
+                tool.expected_deployment_revision
+                    .map(golem_common::model::deployment::DeploymentRevision::try_from)
+                    .transpose()
+                    .map_err(WorkerExecutorError::invalid_request)?,
+                deployment.deployment_revision,
+            )?;
             let auth = request
                 .auth_ctx
                 .clone()
@@ -392,13 +401,6 @@ where
                     ));
                 }
             };
-            crate::worker::require_expected_tool_deployment_revision(
-                tool.expected_deployment_revision
-                    .map(golem_common::model::deployment::DeploymentRevision::try_from)
-                    .transpose()
-                    .map_err(WorkerExecutorError::invalid_request)?,
-                activation.registered_tool.deployment_revision,
-            )?;
             crate::worker::require_no_provisioned_files(
                 tool.refuse_provisioned_files,
                 &activation,
