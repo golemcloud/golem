@@ -5687,14 +5687,15 @@ fn environment_service_deps_with_card_decisions(
                 Arc::new(DbPermissionShareRepo::new(pool.clone())),
                 account_service.clone(),
                 notifier.clone(),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let deployment_service = Arc::new(DeploymentService::new(
                 environment_service.clone(),
-                application_service,
                 Arc::new(DbDeploymentRepo::new(pool.clone())),
                 Arc::new(
                     golem_registry_service::services::native_tool_catalog::NativeToolCatalog::default(),
                 ),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let component_service = Arc::new(ComponentService::new(
                 Arc::new(DbComponentRepo::new(pool.clone())),
@@ -5703,6 +5704,7 @@ fn environment_service_deps_with_card_decisions(
                 ))),
                 environment_service.clone(),
                 deployment_service,
+                crate::repo::test_decisions(pool.clone()),
             ));
             let card_service = CardService::new(
                 Arc::new(DbCardRepo::new(pool.clone())),
@@ -5759,14 +5761,15 @@ fn environment_service_deps_with_card_decisions(
                 Arc::new(DbPermissionShareRepo::new(pool.clone())),
                 account_service.clone(),
                 notifier.clone(),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let deployment_service = Arc::new(DeploymentService::new(
                 environment_service.clone(),
-                application_service,
                 Arc::new(DbDeploymentRepo::new(pool.clone())),
                 Arc::new(
                     golem_registry_service::services::native_tool_catalog::NativeToolCatalog::default(),
                 ),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let component_service = Arc::new(ComponentService::new(
                 Arc::new(DbComponentRepo::new(pool.clone())),
@@ -5775,6 +5778,7 @@ fn environment_service_deps_with_card_decisions(
                 ))),
                 environment_service.clone(),
                 deployment_service,
+                crate::repo::test_decisions(pool.clone()),
             ));
             let card_service = CardService::new(
                 Arc::new(DbCardRepo::new(pool.clone())),
@@ -17393,6 +17397,10 @@ pub async fn test_mcp_http_policy(deps: &Deps) {
         .try_into()
         .unwrap();
     let usage = Arc::new(deps.account_usage_service());
+    let decisions = match &deps.test_db {
+        TestDb::Postgres(pool) => crate::repo::test_decisions(pool.clone()),
+        TestDb::Sqlite(pool) => crate::repo::test_decisions(pool.clone()),
+    };
     let recipient = RecipientPattern::Account {
         account: AccountEmail::new(&owner.revision.email),
     };
@@ -17433,7 +17441,11 @@ pub async fn test_mcp_http_policy(deps: &Deps) {
 
     // Collaborator consent needs scheme Update, not an agent network grant.
     let scheme = SecuritySchemeName("oauth".into());
-    assert!(McpHttpPolicy::operator(&auth, &environment, &scheme, usage.clone()).is_err());
+    assert!(
+        McpHttpPolicy::operator(&auth, &environment, &scheme, usage.clone(), &decisions)
+            .await
+            .is_err()
+    );
     let operator_id = AccountId(operator.revision.account_id);
     let recipient = RecipientPattern::Account {
         account: AccountEmail::new(&operator.revision.email),
@@ -17453,8 +17465,15 @@ pub async fn test_mcp_http_policy(deps: &Deps) {
         AccountEmail::new(&operator.revision.email),
         EffectiveSurface::from_grants(&[grant], &[], &[], &[], &recipient).unwrap(),
     );
-    let mut consent =
-        McpHttpPolicy::operator(&operator_auth, &environment, &scheme, usage.clone()).unwrap();
+    let mut consent = McpHttpPolicy::operator(
+        &operator_auth,
+        &environment,
+        &scheme,
+        usage.clone(),
+        &decisions,
+    )
+    .await
+    .unwrap();
     consent
         .admit(&"https://issuer.example/token".parse().unwrap())
         .await
