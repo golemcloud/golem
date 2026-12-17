@@ -99,12 +99,13 @@ mod tests {
     use golem_client::api::{WorkerClient, WorkerClientLive, WorkerError};
     use golem_client::model::PublicOplogEntryRead;
     use golem_common::model::oplog::{OplogIndex, OplogRevisionScan};
-    use golem_common::model::{AgentFingerprint, OwnedAgentId};
+    use golem_common::model::{AgentFingerprint, AgentStatus, OwnedAgentId};
     use golem_common::{agent_key, data_value};
     use golem_test_framework::dsl::{TestDsl, TestDslExtended};
     use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
     use integration_tests::executor_storage::executor_key_value_storage;
     use pretty_assertions::assert_eq;
+    use std::time::Duration;
     use test_r::{test, timeout};
 
     /// The entry allowance of each read. Each read scans this many entries before the entry, so
@@ -115,6 +116,8 @@ mod tests {
     const SCAN_MILLIS: u64 = 60_000;
     /// The invocations that give the oplog entries that the reads scan.
     const SCANNED_INVOCATIONS: usize = 3;
+    /// How long the test waits for the agent to become idle after its last invocation.
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// Stops the worker executors, removes the status that they stored for the agent incarnation
     /// `fingerprint`, and starts the executors again. After the stop no executor writes the
@@ -192,9 +195,15 @@ mod tests {
             user.invoke_and_await_agent(&component, &parsed_agent_id, "increment", data_value!())
                 .await?;
         }
+        // The result of an invocation returns before its settlement, and a running agent stays
+        // in the recovery index, so that the executors load it again at their start and write
+        // its status. An idle agent has its last entry and leaves the index.
+        let fingerprint = user
+            .wait_for_status(&agent_id, AgentStatus::Idle, IDLE_TIMEOUT)
+            .await?
+            .fingerprint;
         let oplog = user.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
         let target = oplog.last().expect("the oplog has entries").clone();
-        let fingerprint = user.get_worker_metadata(&agent_id).await?.fingerprint;
 
         restart_without_stored_status(deps, &agent_id, fingerprint).await?;
 
