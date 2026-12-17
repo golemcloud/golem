@@ -176,6 +176,10 @@ struct Server {
     /// The last entries, which the oplog gains after the first search read.
     later: u64,
     searches: AtomicU64,
+    /// The plain reads that started at an index instead of at a cursor.
+    index_reads: AtomicU64,
+    /// The page size of the retry's plain reads.
+    page_size: u64,
     entry_reads: Mutex<Vec<u64>>,
     invokes: Mutex<Vec<AgentInvocationRequest>>,
     tool_invokes: Mutex<Vec<NativeToolInvocationRequest>>,
@@ -193,6 +197,8 @@ impl Server {
             growth: 0,
             later: 0,
             searches: AtomicU64::new(0),
+            index_reads: AtomicU64::new(0),
+            page_size: 100,
             entry_reads: Mutex::new(vec![]),
             invokes: Mutex::new(vec![]),
             tool_invokes: Mutex::new(vec![]),
@@ -417,7 +423,7 @@ impl Server {
             oplog_reads: self,
             agents: self,
             environment_id: ENVIRONMENT,
-            page_size: 100,
+            page_size: self.page_size,
             max_entry_bytes: MAX_ENTRY_BYTES,
         }
         .retry(
@@ -643,24 +649,33 @@ impl WorkerClient for Server {
     ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
         assert_eq!((*environment_id, *agent_id), (ENVIRONMENT, AGENT.0));
         assert_eq!(expected_fingerprint, Some(&FINGERPRINT));
-        if let Some(from) = from {
-            assert!(
-                query.is_none() && cursor.is_none(),
-                "a plain read from an index"
-            );
+        if query.is_none() {
+            let start = match (from, cursor) {
+                (Some(from), None) => {
+                    self.index_reads.fetch_add(1, Ordering::SeqCst);
+                    from
+                }
+                (None, Some(cursor)) => cursor.next_oplog_index,
+                _ => panic!("a plain read starts at an index or at a cursor"),
+            };
+            let last_index = self.entries.len() as u64;
+            let end = start + count;
             let entries: Vec<_> = self
                 .entries
                 .iter()
-                .filter(|entry| entry.oplog_index.as_u64() >= from)
-                .take(count as usize)
+                .filter(|entry| (start..end).contains(&entry.oplog_index.as_u64()))
                 .cloned()
                 .map(PublicOplogPageEntry::Included)
                 .collect();
             return Ok(GetOplogResponse {
                 entries,
-                next: None,
-                first_index_in_chunk: from,
-                last_index: self.entries.len() as u64,
+                next: (end <= last_index).then(|| OplogCursor {
+                    next_oplog_index: end,
+                    current_component_revision: 0,
+                    query_hash: String::new(),
+                }),
+                first_index_in_chunk: start,
+                last_index,
                 scan: None,
             });
         }
@@ -1292,4 +1307,22 @@ async fn a_hosted_tool_retry_of_an_original_with_attached_output_needs_stream_ou
             RetryError::NeedsStreamOutput { .. }
         ));
     }
+}
+
+/// A read from an index scans the oplog before it, so only the first page of the search for the
+/// root entity start of the original starts at an index; the next pages follow the cursor.
+#[test]
+async fn the_search_for_the_root_tool_start_follows_the_cursor() {
+    let mut server =
+        Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+    server.page_size = 1;
+
+    server.retry().await.unwrap();
+
+    assert_eq!(server.tool_invokes.lock().unwrap().len(), 1);
+    assert_eq!(
+        server.index_reads.load(Ordering::SeqCst),
+        1,
+        "only the first read starts at an index"
+    );
 }
