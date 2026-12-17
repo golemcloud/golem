@@ -43,11 +43,14 @@ use golem_common::model::invocation_context::TraceId;
 use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::public_oplog_entry::{
     AgentInvocationStartedParams, CancelPendingInvocationParams, CreateParams,
-    InvocationCancelDeliveredParams, InvocationCancelRequestedParams, RevertParams, SuspendParams,
+    InvocationCancelDeliveredParams, InvocationCancelRequestedParams, RevertParams, StartParams,
+    SuspendParams,
 };
 use golem_common::model::oplog::{
     AgentMethodInvocationParameters, ExternalToolInvocationParameters, OmittedOplogEntry,
-    OplogCursor, OplogIndex, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
+    OplogCursor, OplogIndex, PublicAgentEntity, PublicAgentEntityKind, PublicDurableFunctionType,
+    PublicEntityCallMode, PublicEntityInvocationContext, PublicEntityInvocationOperation,
+    PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicToolInvocationOperation,
 };
 use golem_common::model::oplog::{
     OplogRevisionScan, OplogScan, OplogScanAllowance, PublicOplogEntryRead,
@@ -55,6 +58,7 @@ use golem_common::model::oplog::{
 use golem_common::model::regions::OplogRegion;
 use golem_common::schema::IntoTypedSchemaValue;
 use golem_schema::Empty;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -284,9 +288,16 @@ impl Server {
         ));
     }
 
-    /// A server whose oplog holds the start of the original as a command of a hosted tool.
-    fn with_tool_start(input: TypedSchemaValue) -> Self {
+    /// A server whose oplog holds the start of the original as a command of a hosted tool, then
+    /// a decoy entity start of another invocation, then the root entity start of the original
+    /// with `env_overlay` and `has_stdin`.
+    fn with_tool_start(
+        input: TypedSchemaValue,
+        env_overlay: Option<BTreeMap<String, String>>,
+        has_stdin: bool,
+    ) -> Self {
         let mut server = Self::new();
+        let start_index = OplogIndex::from_u64(server.entries.len() as u64 + 1);
         server.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
                 timestamp: Timestamp::from(0),
@@ -315,7 +326,60 @@ impl Server {
                 ancestors: vec![],
             },
         ));
+        server.push_entity_start(
+            OplogIndex::from_u64(1),
+            Some(BTreeMap::from([("DECOY".to_string(), "1".to_string())])),
+            true,
+        );
+        server.push_entity_start(start_index, env_overlay, has_stdin);
         server
+    }
+
+    /// Adds a root `golem::entity::invoke` start whose enclosing scope starts at
+    /// `parent_start_index`.
+    fn push_entity_start(
+        &mut self,
+        parent_start_index: OplogIndex,
+        env_overlay: Option<BTreeMap<String, String>>,
+        has_stdin: bool,
+    ) {
+        let index = OplogIndex::from_u64(self.entries.len() as u64 + 1);
+        self.entries.push(PublicOplogEntryWithIndex {
+            oplog_index: index,
+            attribution: PublicOplogEntryAttribution::Entity(PublicEntityInvocationContext {
+                invocation: PublicEntityInvocation {
+                    entity: PublicAgentEntity {
+                        kind: PublicAgentEntityKind::Tool,
+                        name: TOOL.to_string(),
+                    },
+                    start_index: index,
+                    call_mode: PublicEntityCallMode::Synchronous,
+                    operation: Some(PublicEntityInvocationOperation::Tool(
+                        PublicToolInvocationOperation {
+                            command_path: vec![COMMAND.to_string()],
+                            has_stdin,
+                            has_stdout: false,
+                            declares_stdout: false,
+                            has_stderr: false,
+                            declares_stderr: false,
+                        },
+                    )),
+                    env_overlay,
+                },
+                ancestors: vec![],
+            }),
+            entry: PublicOplogEntry::Start(StartParams {
+                timestamp: Timestamp::from(0),
+                parent_start_index: Some(parent_start_index),
+                function_name: "golem::entity::invoke".to_string(),
+                invocation_id: None,
+                observational_owner: None,
+                request: None,
+                durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
+                span_started: None,
+                denial: None,
+            }),
+        });
     }
 
     /// Adds `count` entries that are not a start.
@@ -555,8 +619,8 @@ impl WorkerClient for Server {
         &self,
         environment_id: &Uuid,
         agent_id: &Uuid,
-        _: Option<u64>,
-        _: u64,
+        from: Option<u64>,
+        count: u64,
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
         _: Option<&OplogInclude>,
@@ -566,8 +630,29 @@ impl WorkerClient for Server {
         _: Option<u64>,
     ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
         assert_eq!((*environment_id, *agent_id), (ENVIRONMENT, AGENT.0));
-        assert!(query.is_some(), "the retry searches the oplog");
         assert_eq!(expected_fingerprint, Some(&FINGERPRINT));
+        if let Some(from) = from {
+            assert!(
+                query.is_none() && cursor.is_none(),
+                "a plain read from an index"
+            );
+            let entries: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|entry| entry.oplog_index.as_u64() >= from)
+                .take(count as usize)
+                .cloned()
+                .map(PublicOplogPageEntry::Included)
+                .collect();
+            return Ok(GetOplogResponse {
+                entries,
+                next: None,
+                first_index_in_chunk: from,
+                last_index: self.entries.len() as u64,
+                scan: None,
+            });
+        }
+        assert!(query.is_some(), "the retry searches the oplog");
         let reads = self.searches.fetch_add(1, Ordering::SeqCst);
         assert!(reads < MAX_READS, "the search does not end");
         let later = if reads == 0 { self.later } else { 0 };
@@ -1078,7 +1163,7 @@ async fn an_invocation_withdrawn_before_its_start_is_not_started() {
 
 #[test]
 async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_refuses_files() {
-    let server = Server::with_tool_start(native(SchemaValue::Bool(true)));
+    let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, false);
 
     let retried = server.retry().await.unwrap();
 
@@ -1107,7 +1192,7 @@ async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_refuses_files(
 
 #[test]
 async fn a_hosted_tool_retry_that_the_server_refuses_for_files_reads_tool_files() {
-    let mut server = Server::with_tool_start(native(SchemaValue::Bool(true)));
+    let mut server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, false);
     server.tool_provisions_files = true;
 
     assert_eq!(
@@ -1120,11 +1205,40 @@ async fn a_hosted_tool_retry_that_the_server_refuses_for_files_reads_tool_files(
 
 #[test]
 async fn a_hosted_tool_request_with_a_secret_needs_host_values() {
-    let server =
-        Server::with_tool_start(native(record(vec![placeholder(HostManagedKind::Secret)])));
+    let server = Server::with_tool_start(
+        native(record(vec![placeholder(HostManagedKind::Secret)])),
+        None,
+        false,
+    );
 
     assert!(matches!(
         server.refusal().await,
         RetryError::NeedsHostValues { .. }
     ));
+}
+
+#[test]
+async fn a_hosted_tool_retry_sends_the_env_overlay_of_the_original() {
+    let overlay = BTreeMap::from([("COLUMNS".to_string(), "99".to_string())]);
+    let server = Server::with_tool_start(
+        native(SchemaValue::Bool(true)),
+        Some(overlay.clone()),
+        false,
+    );
+
+    server.retry().await.unwrap();
+
+    let sent = server.tool_invokes.lock().unwrap().clone();
+    let [request] = sent.as_slice() else {
+        panic!("the retry sends one tool invocation: {sent:?}");
+    };
+    assert_eq!(
+        request.env_overlay,
+        Some(
+            overlay
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>()
+        ),
+        "the retry sends the overlay of the original's root entity start, not another one's"
+    );
 }

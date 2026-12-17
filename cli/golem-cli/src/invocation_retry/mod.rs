@@ -34,13 +34,17 @@ use golem_client::model::{
 };
 use golem_common::base_model::api::error_code;
 use golem_common::model::agent::{AgentTypeName, PublicMethodInput};
-use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry};
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicEntityInvocation, PublicOplogEntry,
+    PublicOplogEntryAttribution, PublicOplogPageEntry,
+};
 use golem_common::model::{AgentId, IdempotencyKey, InvocationId, OwnedInvocationId};
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, HostManagedKind, ResultValuePayload,
     SchemaValue, TypedSchemaValue,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -196,7 +200,7 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
             .into());
         }
         let incarnation = self.incarnation(agent_id).await?;
-        let recorded = recorded_request(
+        let (start_index, recorded) = recorded_request(
             self.oplog_reads,
             &self.environment_id,
             agent_id,
@@ -241,6 +245,19 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                 command_path,
                 input,
             } => {
+                let root = root_tool_invocation(
+                    self.oplog_reads,
+                    &self.environment_id,
+                    agent_id,
+                    &incarnation.fingerprint,
+                    start_index,
+                    self.page_size,
+                )
+                .await?
+                .ok_or_else(|| RetryError::RequestUnavailable {
+                    invocation_id: original.to_string(),
+                    reason: "the oplog has no start of its tool command".to_string(),
+                })?;
                 self.refuse_original_key(
                     original,
                     agent_id,
@@ -255,6 +272,8 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                     tool_name,
                     command_path,
                     input,
+                    root.env_overlay
+                        .map(|overlay| overlay.into_iter().collect()),
                     idempotency_key,
                 )
                 .await
@@ -275,6 +294,7 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
         tool_name: String,
         command_path: Vec<String>,
         input: TypedSchemaValue,
+        env_overlay: Option<HashMap<String, String>>,
         idempotency_key: &IdempotencyKey,
     ) -> anyhow::Result<RetriedInvocation> {
         let response = self
@@ -294,7 +314,7 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                     expected_fingerprint: Some(incarnation.fingerprint),
                     expected_deployment_revision: None,
                     refuse_provisioned_files: Some(true),
-                    env_overlay: Default::default(),
+                    env_overlay,
                 },
             )
             .await;
@@ -441,10 +461,11 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
     }
 }
 
-/// The recorded request of `original`, from the `AgentInvocationStarted` entry that the history
-/// of the agent keeps. The search ends at the last entry of the oplog when it starts: the original
-/// had finished by then, so its start is not later, and a log that keeps growing does not keep the
-/// search going. The retry ignores the entries after that end, also when a page holds them.
+/// The recorded request of `original`, and the index of the `AgentInvocationStarted` entry that
+/// the history of the agent keeps. The search ends at the last entry of the oplog when it starts:
+/// the original had finished by then, so its start is not later, and a log that keeps growing
+/// does not keep the search going. The retry ignores the entries after that end, also when a page
+/// holds them.
 ///
 /// A revert drops a region of the oplog but leaves its entries in the oplog, and the key of a
 /// reverted invocation gives a later invocation the same ID. So the search also reads the `Revert`
@@ -458,7 +479,7 @@ async fn recorded_request<W: WorkerClient>(
     original: &OwnedInvocationId,
     page_size: u64,
     max_entry_bytes: u64,
-) -> anyhow::Result<PublicAgentInvocation> {
+) -> anyhow::Result<(OplogIndex, PublicAgentInvocation)> {
     let query = format!(
         "revert OR (agent-invocation-started AND \"{}\")",
         original.uuid()
@@ -549,8 +570,8 @@ async fn recorded_request<W: WorkerClient>(
             _ => break,
         }
     }
-    if let Some((_, invocation)) = kept {
-        return Ok(invocation);
+    if let Some(kept) = kept {
+        return Ok(kept);
     }
     Err(match too_large.first() {
         Some((_, size)) => RetryError::RequestUnavailable {
@@ -565,6 +586,93 @@ async fn recorded_request<W: WorkerClient>(
         },
     }
     .into())
+}
+
+/// The root entity invocation of the hosted tool command that the `AgentInvocationStarted` entry
+/// at `start_index` started: the `golem::entity::invoke` start with no ancestors whose enclosing
+/// scope is this entry. It records the env overlay and the stream attachments of the original. The search
+/// ends at the last entry of the oplog when it starts, as in [`recorded_request`].
+async fn root_tool_invocation<W: WorkerClient>(
+    oplog_reads: &W,
+    environment_id: &Uuid,
+    agent_id: &AgentId,
+    fingerprint: &Uuid,
+    start_index: OplogIndex,
+    page_size: u64,
+) -> anyhow::Result<Option<PublicEntityInvocation>> {
+    let mut from = start_index.as_u64() + 1;
+    let mut last_index = None;
+    loop {
+        let page = oplog_reads
+            .get_oplog(
+                environment_id,
+                &agent_id.0,
+                Some(from),
+                page_size,
+                None,
+                None,
+                None,
+                Some(fingerprint),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_service_error()?;
+        let last_index = *last_index.get_or_insert(page.last_index);
+        let mut next = None;
+        for page_entry in page.entries {
+            let (index, attribution, is_start) = match &page_entry {
+                PublicOplogPageEntry::Included(entry) => (
+                    entry.oplog_index,
+                    &entry.attribution,
+                    matches!(entry.entry, PublicOplogEntry::Start(_)),
+                ),
+                PublicOplogPageEntry::Omitted(omitted) => (
+                    omitted.oplog_index,
+                    &omitted.attribution,
+                    omitted.entry_type == "Start",
+                ),
+            };
+            next = Some(index.as_u64() + 1);
+            let PublicOplogEntryAttribution::Entity(context) = attribution else {
+                continue;
+            };
+            if !is_start || !context.ancestors.is_empty() || context.invocation.start_index != index
+            {
+                continue;
+            }
+            let entry = match page_entry {
+                PublicOplogPageEntry::Included(entry) => entry,
+                PublicOplogPageEntry::Omitted(omitted) => oplog_reads
+                    .get_oplog_entry(
+                        environment_id,
+                        &agent_id.0,
+                        index.as_u64(),
+                        Some(omitted.component_revision.into()),
+                        None,
+                        Some(fingerprint),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_service_error()?
+                    .into_entry()
+                    .map_err(anyhow::Error::msg)?,
+            };
+            if let PublicOplogEntry::Start(start) = &entry.entry
+                && start.parent_start_index == Some(start_index)
+                && let PublicOplogEntryAttribution::Entity(context) = entry.attribution
+            {
+                return Ok(Some(context.invocation));
+            }
+        }
+        match next {
+            Some(next) if next <= last_index => from = next,
+            _ => return Ok(None),
+        }
+    }
 }
 
 /// Why a recorded request is not one that a retry sends.
