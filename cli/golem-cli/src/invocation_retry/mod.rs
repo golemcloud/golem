@@ -573,16 +573,19 @@ async fn root_tool_invocation<W: WorkerClient>(
     start_index: OplogIndex,
     page_size: u64,
 ) -> anyhow::Result<Option<PublicEntityInvocation>> {
-    let mut from = start_index.as_u64() + 1;
+    // Only the first read starts at an index: a read from an index scans the oplog prefix for
+    // the component revision there, so the next pages follow the cursor.
+    let mut from = Some(start_index.as_u64() + 1);
+    let mut cursor = None;
     let mut last_index = None;
     loop {
         let page = oplog_reads
             .get_oplog(
                 environment_id,
                 &agent_id.0,
-                Some(from),
+                from.take(),
                 page_size,
-                None,
+                cursor.as_ref(),
                 None,
                 None,
                 Some(fingerprint),
@@ -593,7 +596,6 @@ async fn root_tool_invocation<W: WorkerClient>(
             .await
             .map_service_error()?;
         let last_index = *last_index.get_or_insert(page.last_index);
-        let mut next = None;
         for page_entry in page.entries {
             let (index, attribution, is_start) = match &page_entry {
                 PublicOplogPageEntry::Included(entry) => (
@@ -607,7 +609,6 @@ async fn root_tool_invocation<W: WorkerClient>(
                     omitted.entry_type == "Start",
                 ),
             };
-            next = Some(index.as_u64() + 1);
             let PublicOplogEntryAttribution::Entity(context) = attribution else {
                 continue;
             };
@@ -636,8 +637,8 @@ async fn root_tool_invocation<W: WorkerClient>(
                 return Ok(Some(context.invocation));
             }
         }
-        match next {
-            Some(next) if next <= last_index => from = next,
+        match page.next {
+            Some(next) if next.next_oplog_index <= last_index => cursor = Some(next),
             _ => return Ok(None),
         }
     }
