@@ -86,7 +86,6 @@ body:has(.next) {
 }
 .next .brand img {
   display: block;
-  filter: brightness(0.1);
 }
 .next nav,
 .next .buttons,
@@ -683,7 +682,7 @@ body:has(.next) {
     height: 66px;
   }
   .next .brand img {
-    width: 96px;
+    width: clamp(96px, 29vw, 122px);
     height: auto;
   }
   .next .bar .small {

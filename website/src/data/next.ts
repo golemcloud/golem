@@ -16,7 +16,7 @@ export const hero = {
     "Run apps and agents written by you or your AI. Golem resumes your code after a crash and enforces the limits you set, even on code you’ve never read.",
   primary: "Start building",
   secondary: "Try the demo",
-  alt: "A stone giant cradles a floating orange cube above the mountains.",
+  alt: "The Golem mascot holds a floating orange cube above the mountains.",
 };
 
 export const demo = {

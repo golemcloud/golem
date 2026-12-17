@@ -2,7 +2,7 @@
 import { Image } from "astro:assets";
 import BaseLayout from "../layouts/BaseLayout.astro";
 import CustomerLogos from "../components/CustomerLogos.astro";
-import brand from "../assets/logo/golem-horizontal-white.png";
+import brand from "../assets/logo/golem-horizontal-black.svg";
 import guardian from "../assets/home/guardian.png";
 import portrait from "../assets/testimonials/samuel-iyeh.jpg";
 import { customerStories } from "../data/homepage";
@@ -19,7 +19,7 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
     <header>
       <div class="frame bar">
         <a href="#top" class="brand"
-          ><Image src={brand} alt="Golem" width={132} loading="eager" /></a
+          ><Image src={brand} alt="Golem" width={140} loading="eager" /></a
         >
         <button id="menu" aria-label="Menu" aria-controls="nav" aria-expanded="false"
           ><i></i><i></i></button
