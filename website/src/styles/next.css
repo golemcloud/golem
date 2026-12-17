@@ -377,6 +377,10 @@
   font-size: 17px;
   line-height: 1.55;
 }
+.next .cloud-link {
+  text-decoration: underline;
+  text-underline-offset: 0.17em;
+}
 .next .more {
   display: inline-block;
   font-weight: 500;

@@ -1,390 +1,253 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
 import PageIntro from "../components/PageIntro.astro";
-import { meta, hero, featuredCase, jobs, tools, fit, experiment } from "../data/use-cases";
-
-const navigation = [featuredCase, ...jobs];
+import { cases, examples, hero, meta } from "../data/use-cases";
+const number = (index: number) => String(index + 1).padStart(2, "0");
 ---
 
 <BaseLayout title={meta.title} description={meta.description}>
-  <main id="main" class="frame interior use-cases-page" tabindex="-1">
-    <section class="hero" aria-labelledby="page-title">
-      <div class="container">
-        <PageIntro {...hero} headingId="page-title" />
-        <nav class="job-navigation" aria-label={hero.navigationLabel}>
-          <ul>
-            {
-              navigation.map((job) => (
+  <main id="main" class="frame interior">
+    <section class="container split intro" aria-labelledby="page-title">
+      <PageIntro {...hero} headingId="page-title" />
+      <nav aria-label="Use cases">
+        {
+          cases.map((item, i) => (
+            <a href={`#${item.id}`}>
+              <span class="mono">{number(i)}</span>
+              {item.label}
+              <span aria-hidden="true">↓</span>
+            </a>
+          ))
+        }
+        <a href="#more"
+          ><span class="mono">{number(cases.length)}</span>More examples<span aria-hidden="true"
+            >↓</span
+          ></a
+        >
+      </nav>
+    </section>
+    {
+      cases.map((item, i) => (
+        <section class="container split case" id={item.id} aria-labelledby={item.id + "-title"}>
+          <div>
+            <span class="eyebrow">
+              {number(i)} / {item.label}
+            </span>
+            <h2 id={item.id + "-title"}>{item.title}</h2>
+            <p class="story">{item.story}</p>
+            <p>{item.design}</p>
+            <a class="guide" href={item.href}>
+              {item.action} ↗
+            </a>
+          </div>
+          <figure>
+            <figcaption>{item.caption}</figcaption>
+            <ol>
+              {item.events.map(([event, status]) => (
                 <li>
-                  <a class="case-card" href={`#${job.id}`} aria-labelledby={`${job.id}-overview`}>
-                    <h2 id={`${job.id}-overview`}>{job.navLabel}</h2>
-                    <p>{job.example}</p>
-                    <span aria-hidden="true">{hero.exploreLabel} →</span>
-                  </a>
+                  <span>{event}</span>
+                  <strong>{status}</strong>
                 </li>
-              ))
-            }
-          </ul>
-        </nav>
-      </div>
-    </section>
-
-    <section class="featured-section" aria-labelledby={featuredCase.id}>
-      <div class="container">
-        <div class="section-intro">
-          <h2 id={featuredCase.id} tabindex="-1">{featuredCase.title}</h2>
-          <p>{featuredCase.pain}</p>
-        </div>
-        <div class="worked-example">
-          <h3 class="example-title">{featuredCase.exampleTitle}</h3>
-          <p class="runtime-copy">{featuredCase.runtime}</p>
-          <p class="tool-choice">{featuredCase.toolChoice}</p>
-          <div class="example-parts">
-            {
-              featuredCase.parts.map((part) => (
-                <div class="example-part">
-                  <h4>{part.title}</h4>
-                  <p>{part.body}</p>
-                </div>
-              ))
-            }
-          </div>
-          <aside class="recovery" aria-labelledby="recovery-title">
-            <h4 id="recovery-title">{featuredCase.recoveryLabel}</h4>
-            <p>{featuredCase.recovery}</p>
-          </aside>
-        </div>
-        <p class="integration-note">
-          <strong>{featuredCase.integrationLabel}.</strong>
-          {featuredCase.integration}
-        </p>
-        <div class="documentation-links">
-          {
-            featuredCase.links.map((link) => (
-              <a href={link.href}>
-                {link.label}
-                <span aria-hidden="true"> →</span>
+              ))}
+            </ol>
+          </figure>
+        </section>
+      ))
+    }
+    <section class="container" id="more" aria-labelledby="more-title">
+      <span class="eyebrow">{number(cases.length)} / More examples</span>
+      <h2 id="more-title">What else can you build?</h2>
+      <div class="examples">
+        {
+          examples.map((item) => (
+            <article id={item.id}>
+              <h3>{item.title}</h3>
+              <p>{item.body}</p>
+              <a class="guide" href={item.href}>
+                {item.action} ↗
               </a>
-            ))
-          }
-        </div>
+            </article>
+          ))
+        }
       </div>
     </section>
-
-    <div class="job-sections container">
-      {
-        jobs.map((job) => (
-          <section class="job" aria-labelledby={job.id}>
-            <div class="job-intro">
-              <h2 id={job.id} tabindex="-1">
-                {job.title}
-              </h2>
-              <p>{job.pain}</p>
-            </div>
-            <div class="job-detail">
-              <p class="application-example">{job.example}</p>
-              <p>{job.help}</p>
-              <div class="documentation-links">
-                {job.links.map((link) => (
-                  <a href={link.href}>
-                    {link.label}
-                    <span aria-hidden="true"> →</span>
-                  </a>
-                ))}
-              </div>
-            </div>
-          </section>
-        ))
-      }
-    </div>
-
-    <section class="tools-section" aria-labelledby="tools-title">
-      <div class="container">
-        <div class="tools-copy">
-          <h2 id="tools-title">{tools.title}</h2>
-          <p>{tools.body}</p>
-          <div class="documentation-links">
-            <a href={tools.link.href}>{tools.link.label}<span aria-hidden="true"> →</span></a>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="fit-section" aria-labelledby="fit-title">
-      <div class="container">
-        <h2 id="fit-title">{fit.title}</h2>
-        <div class="fit-grid">
-          {
-            fit.items.map((item) => (
-              <div class="fit-item">
-                <h3>{item.title}</h3>
-                <p>{item.body}</p>
-              </div>
-            ))
-          }
-        </div>
-      </div>
-    </section>
-
-    <section class="experiment" aria-labelledby="experiment-title">
-      <div class="container">
-        <div class="experiment-copy">
-          <h2 id="experiment-title">{experiment.title}</h2>
-          <p class="experiment-intro">{experiment.intro}</p>
-          {experiment.paragraphs.map((paragraph) => <p>{paragraph}</p>)}
-          <div class="actions">
-            {
-              experiment.actions.map((link, index) => (
-                <a
-                  class:list={["btn", index === 0 ? "btn-primary" : "btn-secondary"]}
-                  href={link.href}
-                >
-                  {link.label}
-                </a>
-              ))
-            }
-          </div>
-        </div>
+    <section class="container closing">
+      <h2>Try it with an app of your own.</h2>
+      <div class="buttons">
+        <a class="btn btn-primary" href="https://learn.golem.cloud/v1.6/quickstart"
+          >Start locally →</a
+        >
+        <a class="btn btn-secondary" href="/cloud/">Explore Golem Cloud →</a>
       </div>
     </section>
   </main>
 </BaseLayout>
-
 <style>
-  [id] {
-    scroll-margin-top: 5.5rem;
+  .container {
+    padding-block: clamp(3rem, 6vw, 5.5rem);
+  }
+  section + section {
+    border-top: 1px solid var(--rule);
+  }
+  .split,
+  .examples {
+    display: grid;
+    grid-template-columns: 1.08fr 1fr;
+    gap: 8%;
+    align-items: center;
+  }
+  .intro {
+    grid-template-columns: 1.25fr 1fr;
+  }
+  nav a {
+    display: flex;
+    align-items: center;
+    gap: 1.1rem;
+    font-size: clamp(17px, 1.55vw, 22px);
+    padding: 14px 0;
+    border-top: 1px solid var(--rule);
+    color: var(--ink);
+    letter-spacing: -0.03em;
+  }
+  nav a:last-child {
+    border-bottom: 1px solid var(--rule);
+  }
+  nav .mono {
+    font-size: 12px;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  nav a :last-child {
+    margin-left: auto;
+  }
+  nav a:hover,
+  nav a:hover .mono {
+    color: var(--ember);
+  }
+  .case:nth-child(odd) figure {
+    order: -1;
   }
   h2 {
-    font-size: clamp(1.6rem, 2.7vw, 2.05rem);
-    margin-bottom: 1rem;
+    font-size: clamp(2rem, 3.45vw, 3.25rem);
+    line-height: 1.08;
     text-wrap: balance;
   }
+  h3 {
+    font-size: 1.55rem;
+    font-weight: 500;
+    letter-spacing: -0.04em;
+  }
   p {
-    line-height: 1.65;
+    margin-top: 1rem;
+    line-height: 1.6;
   }
-  .hero {
-    padding: 0 0 3.5rem;
+  .story {
+    font-size: 1.15rem;
+    color: var(--ink);
   }
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.75rem;
-    margin-top: 1.5rem;
+  .guide {
+    display: inline-block;
+    margin-top: 1.3rem;
+    font-weight: 500;
   }
-  .actions .btn {
-    white-space: normal;
-  }
-  .job-navigation ul {
-    list-style: none;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1px;
-    background: var(--rule);
+  figure {
     border: 1px solid var(--rule);
-    counter-reset: cases;
+    background: var(--bg-elevated);
+    border-radius: 7px;
+    overflow: hidden;
   }
-  .case-card {
+  figcaption {
+    padding: 1.2rem 1.5rem;
+    background: var(--ink);
+    color: var(--paper);
+    font: 13px var(--font-mono);
+  }
+  ol {
+    list-style: none;
+    padding: 1rem clamp(1rem, 2vw, 2rem);
+  }
+  li {
+    display: flex;
+    position: relative;
+    gap: 1rem;
+    align-items: center;
+    padding: 1.75rem 0 1.75rem 1.65rem;
+  }
+  li::before {
+    content: "";
+    position: absolute;
+    left: 4px;
+    height: 100%;
+    width: 1px;
+    background: var(--rule);
+  }
+  li:first-child::before {
+    top: 50%;
+  }
+  li:last-child::before {
+    bottom: 50%;
+  }
+  li::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    width: 9px;
+    height: 9px;
+    background: var(--ink);
+  }
+  li:nth-child(2)::after {
+    background: var(--orange);
+  }
+  strong {
+    margin-left: auto;
+    font: 13px var(--font-mono);
+    text-align: right;
+    color: var(--muted);
+  }
+  .examples {
+    align-items: stretch;
+    gap: 0 6%;
+    margin-top: 2rem;
+  }
+  article {
+    border-top: 1px solid var(--rule);
+    padding-block: 2rem;
     display: flex;
     flex-direction: column;
-    height: 100%;
-    background: var(--paper);
-    padding: clamp(1.35rem, 3vw, 2.5rem);
-    color: var(--text);
+    align-items: start;
   }
-  .case-card::before {
-    counter-increment: cases;
-    content: counter(cases, decimal-leading-zero);
-    font: 12px var(--font-mono);
-    color: var(--ember);
-    margin-bottom: 1rem;
+  article p {
+    flex: 1;
   }
-  .case-card:hover {
+  .closing {
     background: var(--bg-card);
   }
-  .case-card h2 {
-    font-size: clamp(1.4rem, 2vw, 1.9rem);
-    margin-bottom: 0.75rem;
-    text-wrap: initial;
-  }
-  .case-card p {
-    flex: 1;
-    margin-bottom: 1.25rem;
-  }
-  .case-card span {
-    color: var(--accent);
-    font-size: 0.9rem;
-  }
-  .featured-section {
-    border-block: 1px solid var(--border);
-    background: var(--bg-elevated);
-    padding: 3rem 0;
-  }
-  .section-intro {
-    max-width: 78ch;
-  }
-  .worked-example {
-    margin-top: 2rem;
-    border: 1px solid var(--border-strong);
-    border-radius: 10px;
-    background: var(--bg);
-    padding: clamp(1.25rem, 3vw, 2rem);
-  }
-  .example-title {
-    font-size: 1.15rem;
-    line-height: 1.4;
-    margin-bottom: 1rem;
-  }
-  .runtime-copy {
-    max-width: 85ch;
-  }
-  .tool-choice {
-    margin-top: 1rem;
-    margin-bottom: 1.75rem;
-    font-size: 0.94rem;
-  }
-  .example-parts {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    list-style: none;
-    gap: 1.5rem;
-  }
-  .example-part {
-    border-top: 1px solid var(--border-strong);
-    padding-top: 1rem;
-  }
-  .example-parts h4 {
-    font-size: 1rem;
-    margin-bottom: 0.6rem;
-    line-height: 1.4;
-  }
-  .example-parts p {
-    font-size: 0.94rem;
-  }
-  .recovery {
-    margin-top: 1.75rem;
-    padding: 1rem 1.25rem;
-    border-left: 3px solid var(--accent);
-    background: var(--bg-elevated);
-  }
-  .recovery h4 {
-    font-size: 0.95rem;
-    margin-bottom: 0.4rem;
-  }
-  .recovery p {
-    font-size: 0.94rem;
-    max-width: 96ch;
-  }
-  .integration-note {
-    max-width: 85ch;
-    margin-top: 1.5rem;
-  }
-  .documentation-links {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem 1.75rem;
-    margin-top: 1rem;
-  }
-  .documentation-links a {
-    display: inline-block;
-    padding-block: 0.4rem;
-    text-decoration: underline;
-    text-underline-offset: 0.25em;
-    text-decoration-color: var(--accent-border);
-  }
-  .documentation-links a:hover {
-    text-decoration-color: currentColor;
-  }
-  .job {
-    display: grid;
-    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
-    gap: clamp(2rem, 6vw, 5rem);
-    border-bottom: 1px solid var(--border);
-    padding: 2.75rem 0;
-  }
-  .job:last-child {
-    border-bottom: 0;
-  }
-  .job h2 {
-    font-size: clamp(1.4rem, 2.2vw, 1.7rem);
-  }
-  .application-example {
-    color: var(--text);
-    font-size: 0.95rem;
-    font-weight: 500;
-    margin-bottom: 1rem;
-    border-left: 2px solid var(--accent-border);
-    padding-left: 1rem;
-  }
-  .tools-section {
-    padding: 2.75rem 0;
-    border-top: 1px solid var(--border);
-  }
-  .tools-copy {
-    max-width: 85ch;
-  }
-  .integration-note strong {
-    color: var(--text);
-  }
-  .fit-section {
-    padding: 3rem 0;
-    background: var(--bg-elevated);
-    border-block: 1px solid var(--border);
-  }
-  .fit-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 1.75rem 3rem;
-    margin-top: 1.75rem;
-  }
-  .fit-item h3 {
-    font-size: 1rem;
-    margin-bottom: 0.6rem;
-  }
-  .fit-item p {
-    font-size: 0.95rem;
-  }
-  .experiment {
-    padding: 3.5rem 0;
-  }
-  .experiment-copy {
-    max-width: 80ch;
-  }
-  .experiment p + p {
-    margin-top: 1rem;
-  }
-  .experiment-intro {
-    color: var(--text);
-  }
-  @media (max-width: 960px) {
-    .example-parts,
-    .fit-grid {
-      grid-template-columns: minmax(0, 1fr);
+  @media (max-width: 850px) {
+    .split {
+      grid-template-columns: 1fr;
+      gap: 2rem;
     }
-  }
-  @media (max-width: 640px) {
-    .example-parts,
-    .job,
-    .fit-grid {
-      grid-template-columns: minmax(0, 1fr);
+    .case:nth-child(odd) figure {
+      order: initial;
     }
-    .job {
-      gap: 1.25rem;
-      padding: 2.25rem 0;
-    }
-    .documentation-links {
-      flex-direction: column;
-      align-items: flex-start;
+    li {
+      padding-block: 1.2rem;
     }
   }
   @media (max-width: 600px) {
-    .hero {
-      padding-bottom: 2.5rem;
+    .examples {
+      grid-template-columns: 1fr;
     }
-    .job-navigation ul {
-      grid-template-columns: minmax(0, 1fr);
+    li {
+      font-size: 14px;
+      gap: 0.5rem;
+      padding-left: 1.1rem;
     }
-    .case-card {
-      padding: 1.35rem;
+    strong {
+      font-size: 12px;
+    }
+    figcaption {
+      padding: 1rem;
     }
   }
 </style>

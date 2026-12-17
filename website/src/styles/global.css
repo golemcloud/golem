@@ -363,8 +363,13 @@ body > header {
   display: flex;
   align-items: center;
 }
+.bar nav a[aria-current="page"] {
+  color: var(--ember);
+  text-decoration: underline;
+  text-underline-offset: 5px;
+}
 .bar nav {
-  gap: 32px;
+  gap: 28px;
   margin-right: auto;
 }
 .button {

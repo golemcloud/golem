@@ -17,37 +17,37 @@ const socialIcons: Record<string, string> = {
     <a class="brand" href="/"><Image src={brandLogo} width={104} alt="Golem" /></a>
     {start.paths.map(([name, url]) => <a href={url}>{name} ↗</a>)}
   </div>
-  {
-    Astro.url.pathname !== "/" && (
-      <div class="directory">
-        <div class="footer-grid">
-          {footerSections.map((section) => (
-            <div>
-              <div class="mono">{section.title}</div>
-              {section.links.map((link) => (
-                <a href={link.href}>{link.label}</a>
-              ))}
-            </div>
-          ))}
-        </div>
-        <div class="socials">
-          <span>{footerCopyright}</span>
-          {footerSocials.map((item) => (
-            <a href={item.href} aria-label={item.label}>
-              <svg
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="currentColor"
-                aria-hidden="true"
-                set:html={socialIcons[item.icon]}
-              />
-            </a>
-          ))}
-        </div>
-      </div>
-    )
-  }
+  <div class="directory">
+    <div class="footer-grid">
+      {
+        footerSections.map((section) => (
+          <div>
+            <div class="mono">{section.title}</div>
+            {section.links.map((link) => (
+              <a href={link.href}>{link.label}</a>
+            ))}
+          </div>
+        ))
+      }
+    </div>
+    <div class="socials">
+      <span>{footerCopyright}</span>
+      {
+        footerSocials.map((item) => (
+          <a href={item.href} aria-label={item.label}>
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+              set:html={socialIcons[item.icon]}
+            />
+          </a>
+        ))
+      }
+    </div>
+  </div>
 </footer>
 
 <style>

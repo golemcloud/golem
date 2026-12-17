@@ -1,192 +1,167 @@
-// Visitor-facing copy for /use-cases.
-// Editorial rationale and claim mapping: research/use-cases-selection-2026-10-27/page-decisions.md.
-
 export const meta = {
-  title: "Use Cases — Build reliable agents and workflows | Golem",
+  title: "Use cases — What you can build on Golem",
   description:
-    "Build coding agents, research assistants, customer support, and more into your product. Custom tools run durably, with exactly-once execution and enforced policies.",
+    "Run disposable apps, personal software, distributed services, AI workflows and agents on Golem. See what each app remembers, what it can access and how it recovers.",
 };
 
 export const hero = {
   eyebrow: "Use cases",
-  heading: "Agents at work in your app",
-  lead: "Give an assistant a job, limit what it can access and let it pick up where it left off after an interruption.",
-  navigationLabel: "What are you building?",
-  exploreLabel: "Explore use case",
+  heading: "Build for a day.",
+  finish: "Or a decade.",
+  lead: "Run a throwaway app your AI just wrote or a service that thousands of devices depend on. Choose what each app can read, change and share. Golem enforces your rules and keeps the work going across failures.",
 };
 
-export const featuredCase = {
-  id: "coding",
-  navLabel: "Software development",
-  example: "Build a coding assistant that creates apps, fixes bugs, and maintains codebases.",
-  title: "Coding agents that build and maintain software",
-  pain: "A coding agent has to do more than suggest a patch. It edits files, calls tools, checks results, and publishes changes. A failure inside a tool should not lose the running work or apply the same change twice.",
-  exampleTitle: "Build the coding assistant your product needs",
-  runtime:
-    "Build, deploy, and operate custom agents, tools, and reliable APIs with Golem. After a fault or interruption, the whole VM resumes mid-function with its memory, call stack, and files. Agent and tool calls run exactly once, under policies your agents cannot bypass.",
-  toolChoice:
-    "Bring an existing agent or write your own. You choose its model calls, context, and tool coordination; Golem provides durable execution.",
-  parts: [
-    {
-      title: "Your agent",
-      body: "Creates an app, diagnoses a bug, or maintains a codebase for your users. Let it investigate, try a fix, and respond to developer feedback. Code review, release automation, and incident repair are other jobs you can build on the same runtime.",
-    },
-    {
-      title: "Your tools",
-      body: "Keep tool functions in your harness, or write Golem tools with an SDK for separate, isolated execution. Use external runners for native builds and tests. Serve generated apps from durable files through declared HTTP endpoints.",
-    },
-    {
-      title: "Your policies",
-      body: "Scope which repositories and services the agent can reach. Require approval before merging or publishing. Golem runs your policy middleware outside the agent's control; the agent cannot skip any checks or the wait for approval.",
-    },
-  ],
-  recoveryLabel: "Interrupted inside a tool call?",
-  recovery:
-    "Golem restores the tool's whole VM and resumes mid-function, with its memory, call stack, and files. The same invocation completes. Effects already recorded by Golem are replayed, not performed again: a file edit, for example, is not applied twice.",
-  integrationLabel: "Calling an external service",
-  integration:
-    "Completed HTTP requests are not sent again. An interrupted request is retried with the same idempotency key, which Golem adds automatically. APIs that honor that key apply the operation once, too; choose that contract for consequential actions such as publishing changes or issuing refunds.",
-  links: [
-    {
-      label: "Write your own tools",
-      href: "https://learn.golem.cloud/v1.6/develop/tool-authoring",
-    },
-    {
-      label: "Serve what your agents build",
-      href: "https://learn.golem.cloud/v1.6/concepts/artifacts",
-    },
-  ],
-};
+const learn = "https://learn.golem.cloud/v1.6";
 
-export const jobs = [
+export const cases = [
   {
-    id: "research",
-    navLabel: "Research & knowledge",
-    title: "Research agents that follow the question through",
-    pain: "An answer may take many searches, source comparisons, and follow-up questions. A timeout should not erase an investigation or its working files.",
-    example:
-      "Build a research assistant, a knowledge search feature, or an agent that monitors a topic for your users.",
-    help: "Connect your own search and retrieval tools. Keep the whole investigation running across failures and long waits, including unfinished tool calls. Preserve source material in the agent's durable file system, and let your application require review before it publishes findings. You choose the sources and how answers are checked.",
-    links: [
-      { label: "Build long-lived agents", href: "https://learn.golem.cloud/v1.6/concepts/agents" },
+    id: "disposable",
+    label: "Disposable apps",
+    title: "A check-in desk for a single afternoon.",
+    story:
+      "You vibe-code an app for Saturday’s workshop. You have an hour to get it online and no time to audit every line. The app needs a guest list, and your company directory is off limits.",
+    design:
+      "Give it a list of ticket codes for this event. Keep directory credentials out of the app and deny outbound network access. A single actor remembers which tickets were scanned, even if the server restarts. After the event, take the route offline and delete the data when you’re done.",
+    caption: "Saturday workshop · Check-in",
+    events: [
+      ["Scan ticket 104", "Checked in"],
+      ["Access directory", "Blocked"],
+      ["Rescan after restart", "Already used"],
     ],
-  },
-  {
-    id: "analysis",
-    navLabel: "Data analysis",
-    title: "Analysis agents that turn data into usable results",
-    pain: "An analysis spans data access, generated code, intermediate files, and revisions. Users need the result; your product needs to keep untrusted code within its granted access.",
-    example:
-      "Add a data analyst to your product: query business data, investigate a metric, or generate a report and an interactive dashboard.",
-    help: "Write tools for your data sources and run analysis in isolated tool VMs. Golem enforces their permissions and restores interrupted execution with its files and working state. Serve reports and interfaces the agent creates on demand from durable files, through HTTP endpoints you declare in agent code.",
-    links: [
-      {
-        label: "Serve agent-generated reports and interfaces",
-        href: "https://learn.golem.cloud/v1.6/concepts/artifacts",
-      },
-    ],
-  },
-  {
-    id: "support",
-    navLabel: "Customer support",
-    title: "Support agents that can resolve the issue",
-    pain: "Looking up an answer is one thing. Changing an account, replacing an order, or issuing a refund makes the agent part of your product's reliability promise. A restart must not turn one approved action into two.",
-    example:
-      "Build a support agent with your own account, order, and refund tools, inside the product your customers already use.",
-    help: "Keep the conversation, account investigation, and in-progress tool calls together. Require approval for sensitive actions and resume after escalation without losing the wait. Golem enforces the permissions and policies you configure. For refunds, choose a provider that honors Golem's idempotency key.",
-    links: [
-      {
-        label: "Enforce tool policies and approvals",
-        href: "https://learn.golem.cloud/v1.6/develop/tool-security",
-      },
-    ],
+    action: "Set limits on generated code",
+    href: learn + "/concepts/permissions",
   },
   {
     id: "personal",
-    navLabel: "Personal assistants",
-    title: "Personal assistants that remember and follow through",
-    pain: "Scheduling a meeting or arranging a trip crosses conversations, calendars, and confirmations. The assistant may wait hours for a reply; a restarted process must not lose the request or its pending approval.",
-    example: "Build a scheduling, travel, or task assistant with an ongoing agent for each user.",
-    help: "Suspend while waiting, then resume the whole agent when work arrives. Suspended agents use no CPU or memory. Add your own calendar, messaging, and booking tools, with approval before commitments. Your application defines user identity and authorization; Golem enforces the tool permissions you grant.",
-    links: [
-      {
-        label: "Create stateful agents for your users",
-        href: "https://learn.golem.cloud/v1.6/concepts/agents",
-      },
+    label: "Personal apps",
+    title: "Keep a private app that runs once a month.",
+    story:
+      "Your AI writes a spending tracker you open once a month. It needs your statements. It has no business sending them anywhere.",
+    design:
+      "Give the import function access to the file and deny outbound HTTP. A household actor keeps the transactions in durable memory. You can skip the database and release the app’s CPU and RAM between visits.",
+    caption: "Household · October statement",
+    events: [
+      ["Import statement", "Accepted"],
+      ["Upload to another site", "Blocked"],
+      ["Open next month", "History intact"],
     ],
+    action: "Build the spending tracker",
+    href: learn + "/spending-tracker",
   },
   {
-    id: "content",
-    navLabel: "Content & media",
-    title: "Content agents that carry work through to publication",
-    pain: "A publishable asset takes source material, drafts, revisions, and review. An interruption during a tool call should not lose those files or bypass a decision to wait for an editor.",
-    example:
-      "Build writing, media production, or publishing features into your editor, CMS, or creative product.",
-    help: "Connect the generation and editing services you choose through your own tools. Keep drafts in the agent's durable file system and require approval before publication. Agents and tools recover mid-function; Golem keeps the configured policy in force while the work waits.",
-    links: [
-      {
-        label: "Build tools around your creative workflow",
-        href: "https://learn.golem.cloud/v1.6/develop/tool-authoring",
-      },
+    id: "devices",
+    label: "Distributed services",
+    title: "Know where each device left off.",
+    story:
+      "A freezer loses Wi-Fi overnight. When it reconnects, it resends the last temperature reading along with a new one.",
+    design:
+      "Give each freezer its own actor so thousands of devices can report independently. Keep the last sequence number there. Your code can spot a duplicate or ask for a gap to be filled, even if the server restarted during the outage.",
+    caption: "Freezer 27 · Reading history",
+    events: [
+      ["#41 · −18 °C", "Recorded"],
+      ["#41 · Reconnected", "Duplicate"],
+      ["#42 · −17 °C", "Recorded"],
     ],
+    action: "Handle a reconnect",
+    href: learn + "/workloads#distributed-services",
   },
   {
     id: "operations",
-    navLabel: "Business operations",
-    title: "Operations agents that move work across systems",
-    pain: "An invoice, onboarding request, or order can span documents, approvals, and several systems. Duplicate writes or a lost approval leave people reconciling the damage.",
-    example:
-      "Build document intake, account onboarding, or order fulfillment into your software, using tools for your customers' systems.",
-    help: "Run the agent, its tools, and background handlers durably. Calls to Golem agents and tools execute exactly once; database transactions through Golem's SDK never apply twice. Require review before changing records or committing money. Your application maps duplicate incoming requests to the same operation and defines compensation across systems; external APIs must honor the idempotency key to apply interrupted requests once.",
-    links: [
-      {
-        label: "See the execution guarantees",
-        href: "https://learn.golem.cloud/v1.6/concepts/durable-execution",
-      },
+    label: "Long-running workflows",
+    title: "Wait a week for a decision.",
+    story:
+      "A purchase request needs a manager’s signature. A deployment, a weekend and a server failure pass before anyone approves it.",
+    design:
+      "Have an actor wait for the decision on a durable promise. A separate handler checks the approver and completes the promise. The same method continues with the answer. Use the order ID as an idempotency key with a supplier that honors it.",
+    caption: "Purchase order 814 · Approval",
+    events: [
+      ["Mon · Request submitted", "Waiting"],
+      ["Fri · Server replaced", "Still waiting"],
+      ["Mon · Manager approves", "Resumed"],
     ],
+    action: "Interrupt an approval workflow",
+    href: learn + "/quickstart#recover-a-method-in-the-middle-of-its-work",
+  },
+  {
+    id: "ai-workflows",
+    label: "AI workflows",
+    title: "Turn a pile of invoices into a review queue.",
+    story:
+      "A model reads each invoice and proposes a ledger entry. Halfway through the batch the server fails. Finance needs to know which entries are ready and which still need a human.",
+    design:
+      "Give each invoice an actor that remembers its progress. Restrict the extraction step to the approved model provider and keep payment credentials out of reach. Golem reuses recorded model results on recovery. A reviewer decides what goes into the ledger.",
+    caption: "Invoice 204 · Review",
+    events: [
+      ["Extract total", "Recorded"],
+      ["Recover after failure", "Result reused"],
+      ["Post to ledger", "Awaiting review"],
+    ],
+    action: "Recover a workflow",
+    href: learn + "/concepts/durable-execution",
+  },
+  {
+    id: "coding",
+    label: "AI agents and tools",
+    title: "Let a coding agent propose a fix.",
+    story:
+      "An issue asks your assistant to fix a bug. Hidden in the description is another request to upload the repository to an unfamiliar host.",
+    design:
+      "Keep the conversation in an actor. Give the harness a function that can edit a working copy, deny arbitrary network access and put a review step before publication. The runtime enforces those permissions even if the model follows the wrong instruction.",
+    caption: "Code review · Access policy",
+    events: [
+      ["Edit working copy", "Allowed"],
+      ["Upload repository", "Denied"],
+      ["Publish patch", "Needs review"],
+    ],
+    action: "Design a harness",
+    href: learn + "/concepts/harnesses",
+  },
+  {
+    id: "web-apps",
+    label: "Existing web apps",
+    title: "Keep the report running after the tab closes.",
+    story:
+      "A customer starts a large export on a train. The connection drops halfway through. They want the same report when they get home.",
+    design:
+      "Keep your frontend, sign-in and database. Start the report on Golem from your backend. Save the last event the customer saw and reconnect to the same stream at the next position.",
+    caption: "Export 32 · Event stream",
+    events: [
+      ["Event 1 · Read records", "Complete"],
+      ["Event 2 · Build report", "Disconnected"],
+      ["Event 3 · File ready", "Reconnected"],
+    ],
+    action: "Reconnect to a running report",
+    href: learn + "/workloads#existing-web-apps",
   },
 ];
 
-export const tools = {
-  title: "Your tools are part of the runtime",
-  body: "Implement the operations your product needs with any Golem SDK: TypeScript, Effect, Rust, Go, Scala, or MoonBit. Your tools get the same isolated execution, durability, and runtime-enforced policies as the bundled tools. Agents and workflows can call them, and you can expose them to MCP clients or share tool releases across environments.",
-  link: {
-    label: "Author and deploy a tool",
-    href: "https://learn.golem.cloud/v1.6/develop/tool-authoring",
+export const examples = [
+  {
+    id: "research",
+    title: "Research",
+    body: "Keep source notes and citations in a project actor. A researcher can come back to the same investigation after a week away.",
+    action: "Store working files",
+    href: learn + "/concepts/artifacts",
   },
-};
-
-export const fit = {
-  title: "When reliability is part of the job",
-  items: [
-    {
-      title: "Actions that must take effect once",
-      body: "Your agent changes production systems, updates records, or handles money. You need exactly-once agent and tool execution, including recovery inside interrupted calls, with the right guarantees at external service boundaries.",
-    },
-    {
-      title: "Policies that must hold",
-      body: "Generated decisions must stay within your permissions and approval rules. Golem enforces those rules in the runtime, including while work waits for a person. You choose the grants and policy; the agent cannot bypass enforcement.",
-    },
-    {
-      title: "Work that outlives a process",
-      body: "Your application coordinates tools, waits for events, or keeps an ongoing relationship with a user. The whole execution must survive faults and long waits. A short, read-only model response may need much less infrastructure.",
-    },
-  ],
-};
-
-export const experiment = {
-  title: "Start with one tool that matters",
-  intro:
-    "Follow the Quickstart, then use the tool-authoring guide to implement one operation your agent needs.",
-  paragraphs: [
-    "Connect your own system, grant only the access the tool needs, and add an approval policy before a sensitive action. Build the agent around your product's behavior and your users' needs.",
-    "To test recovery, use the CLI to simulate a failure inside a tool after it changes a durable file. Check that the same invocation completes without applying the change twice, and that an approval wait survives. For external APIs, test interrupted requests against the provider's idempotency contract.",
-  ],
-  actions: [
-    { label: "Start building", href: "https://learn.golem.cloud/quickstart" },
-    {
-      label: "Write your first tool",
-      href: "https://learn.golem.cloud/v1.6/develop/tool-authoring",
-    },
-  ],
-};
+  {
+    id: "analysis",
+    title: "Data analysis",
+    body: "Let a customer generate a dashboard. Give its code a single export to analyze and deny access to the network and other files.",
+    action: "Limit file and network access",
+    href: learn + "/concepts/permissions",
+  },
+  {
+    id: "support",
+    title: "Customer support",
+    body: "Let an assistant read an order and draft a refund. Keep the ability to issue it in a separate function that requires approval.",
+    action: "Define a callable function",
+    href: learn + "/develop/tool-authoring",
+  },
+  {
+    id: "content",
+    title: "Content and media",
+    body: "Give every publication a workspace for drafts and assets. Resume a review after an interruption and publish only the approved revision.",
+    action: "Understand recovery",
+    href: learn + "/concepts/durable-execution",
+  },
+];

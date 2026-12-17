@@ -15,7 +15,10 @@ import { urls } from "../data/site";
     <nav id="nav" aria-label="Main">
       {
         navigation.map(([text, href]) => (
-          <a href={href.startsWith("#") ? "/" + href : href}>
+          <a
+            href={href.startsWith("#") ? "/" + href : href}
+            aria-current={Astro.url.pathname === href ? "page" : undefined}
+          >
             {text}
             {href.startsWith("https") && <span aria-hidden="true"> ↗</span>}
           </a>

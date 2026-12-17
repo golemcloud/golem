@@ -2,38 +2,29 @@
 interface Props {
   eyebrow: string;
   heading: string;
+  finish: string;
   lead: string;
   headingId: string;
 }
 
-const { eyebrow, heading, lead, headingId } = Astro.props;
+const { eyebrow, heading, finish, lead, headingId } = Astro.props;
 ---
 
 <header class="page-intro">
   <span class="eyebrow">{eyebrow}</span>
-  <h1 id={headingId}>{heading}</h1>
+  <h1 id={headingId}>{heading} <em>{finish}</em></h1>
   <p class="lede">{lead}</p>
+  <slot />
 </header>
 
 <style>
-  .page-intro {
-    max-width: 760px;
-    padding-top: clamp(3rem, 6vw, 5rem);
-    margin-bottom: 3rem;
+  h1 em {
+    display: block;
   }
   .lede {
-    max-width: 620px;
-    color: var(--text-secondary);
-    font-size: 1.15rem;
-    line-height: 1.65;
-  }
-  @media (max-width: 600px) {
-    .page-intro {
-      padding-top: 2.5rem;
-      margin-bottom: 1.5rem;
-    }
-    .lede {
-      font-size: 1.02rem;
-    }
+    max-width: 48ch;
+    font-size: clamp(17px, 1.47vw, 21px);
+    line-height: 1.5;
+    letter-spacing: -0.02em;
   }
 </style>

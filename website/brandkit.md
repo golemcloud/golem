@@ -28,6 +28,8 @@ The homepage pairs a hand-drawn Golem with a working app. It feels like a carefu
 
 ## Review a change
 
+Check that primary destinations still have direct links in the header and that the footer lists the rest of the site. A teaser on the homepage should lead to the complete page.
+
 Compare the homepage with the page at desktop, tablet and phone widths. Skim just the labels and headings. Check the logo, rails, text measure, first action and footer. Tab through controls, open the menu, run a search and inspect the results. In Learn also switch version and theme, read a table and switch a language tab. Inspect actual screenshots alongside overflow checks. A clean build cannot tell you when two pages look unrelated.
 
 The [audit](brand-audit.md) records the starting point. Marketing uses [global styles](src/styles/global.css) and [the homepage](src/styles/next.css). Learn applies the same values in [its theme](../docs/src/styles/globals.css) and [root layout](../docs/src/app/layout.tsx).

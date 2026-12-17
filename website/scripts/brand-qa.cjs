@@ -28,6 +28,30 @@ assert.deepEqual(
 async function check(page, url) {
   const response = await page.goto(url);
   assert(response.ok(), `${response.status()} at ${url}`);
+  if (url === marketing + "/") {
+    const links = await page
+      .locator("header nav a, footer a")
+      .evaluateAll((anchors) => anchors.map((a) => a.href));
+    for (const path of [
+      "use-cases",
+      "cloud",
+      "about",
+      "careers",
+      "legal",
+      "blog",
+      "search",
+      "tags",
+    ]) {
+      assert(sitePages.includes(marketing + "/" + path + "/"), "Missing page " + path);
+      assert(
+        links.some((href) => href.replace(/\/$/, "") === marketing + "/" + path),
+        "Missing homepage link to " + path
+      );
+    }
+    for (const path of ["use-cases", "cloud"]) {
+      assert.equal(await page.locator(`header nav a[href="/${path}/"]`).count(), 1);
+    }
+  }
   for (const width of widths) {
     await page.setViewportSize({ width, height: 900 });
     const problem = await page.evaluate(() => {

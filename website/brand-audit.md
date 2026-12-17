@@ -20,6 +20,12 @@ The audit covers public HTML in `website/` and `docs/`. Console, hosted support,
 
 See the [brand kit](brandkit.md) for design decisions and the review procedure.
 
+## Route coverage
+
+The homepage used an in-page link for Use cases and put Cloud in a short footer. Both pages still existed, but visitors could miss them. The shared header now links directly to both pages. The full footer directory includes About, Careers, Legal, Search and Tags. The route check protects both the pages and their links.
+
+The Use Cases page starts with disposable and personal apps. It covers distributed services, long-running processes, AI workflows, agents and existing web apps. The original seven topic anchors remain. Cloud leads with a managed application and an interactive example of scale to zero. The pricing section retains the Developer Preview conditions, resource model and FAQ.
+
 ## Visual verification
 
 The layout sweep covered every built marketing and versioned Learn page at 320, 390, 768 and 1440px in headless Chromium. It found horizontal scrolling in the manifest examples across all releases and in the homepage prompt at 320px. Commands now scroll inside their panel and the prompt wraps at long URLs.

@@ -4,6 +4,8 @@ import PageIntro from "../components/PageIntro.astro";
 import {
   meta,
   hero,
+  lifecycle,
+  benefits,
   offers,
   previewNotice,
   resources,
@@ -16,9 +18,81 @@ import {
 
 <BaseLayout title={meta.title} description={meta.description}>
   <main id="main" class="frame interior">
-    <section class="pricing-intro" aria-labelledby="pricing-title">
+    <section class="cloud-intro container" aria-labelledby="cloud-title">
+      <PageIntro {...hero} headingId="cloud-title">
+        <div class="buttons">
+          <a href={hero.guide} class="btn btn-primary">Deploy a test app →</a>
+          <a href="#pricing" class="btn btn-secondary">Pricing ↓</a>
+        </div>
+        <p class="availability">
+          Free during <a href="/legal/#preview">Developer Preview</a>. For prototypes only.
+        </p>
+      </PageIntro>
+      <figure class="lifecycle">
+        <figcaption>Invoice example <span class="mono">Account 42</span></figcaption>
+        <div class="switch" role="group" aria-label="Explore the app lifecycle">
+          {
+            lifecycle.map((step, i) => (
+              <button
+                type="button"
+                data-phase
+                aria-pressed={i === 1 ? "true" : "false"}
+                aria-controls="account-state"
+              >
+                {step.label}
+              </button>
+            ))
+          }
+        </div>
+        <div id="account-state" aria-live="polite">
+          {
+            lifecycle.map((step, i) => (
+              <div data-state hidden={i !== 1}>
+                <div class="timeline mono">
+                  {step.time} · {step.status}
+                </div>
+                <strong>{step.compute}</strong>
+                <div class="activity" aria-hidden="true">
+                  {Array.from({ length: 36 }, (_, bar) => {
+                    const active = i === 0 ? bar > 29 : bar < 6 || (i === 2 && bar > 30);
+                    return (
+                      <i
+                        class:list={{ active }}
+                        style={{ height: active ? 24 + ((bar * 23) % 58) + "%" : "4px" }}
+                      />
+                    );
+                  })}
+                </div>
+                <div class="stored">
+                  <>
+                    <span>Durable state</span>
+                    <b>{step.state}</b>
+                  </>
+                </div>
+                <p>{step.copy}</p>
+              </div>
+            ))
+          }
+        </div>
+      </figure>
+    </section>
+    <section class="benefits container" aria-label="The managed runtime">
+      {
+        benefits.map((benefit) => (
+          <article>
+            <h2>{benefit.title}</h2>
+            <p>{benefit.body}</p>
+            <a href={benefit.href}>{benefit.label} ↗</a>
+          </article>
+        ))
+      }
+    </section>
+    <section class="pricing-intro section" id="pricing" aria-labelledby="pricing-title">
       <div class="container">
-        <PageIntro {...hero} headingId="pricing-title" />
+        <header class="section-header">
+          <span class="eyebrow">Pricing</span>
+          <h2 id="pricing-title">Start with a prototype.</h2>
+        </header>
         <div class="offer-grid">
           {
             offers.map((offer) => (
@@ -200,9 +274,149 @@ import {
   </main>
 </BaseLayout>
 
+<script>
+  const phases = document.querySelectorAll<HTMLButtonElement>("[data-phase]");
+  const states = document.querySelectorAll<HTMLElement>("[data-state]");
+  phases.forEach((button, index) =>
+    button.addEventListener("click", () => {
+      phases.forEach((phase, i) => {
+        phase.setAttribute("aria-pressed", String(index === i));
+        states[i].hidden = i !== index;
+      });
+    })
+  );
+</script>
+
 <style>
-  .pricing-intro {
-    padding: 0 0 3.5rem;
+  .cloud-intro {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 6%;
+    align-items: center;
+    padding-block: clamp(3rem, 6vw, 6rem);
+  }
+  .availability {
+    font-size: 14px;
+    margin-top: 1rem;
+  }
+  .lifecycle {
+    border-radius: 10px;
+    border: 1px solid var(--rule);
+    background: var(--bg-elevated);
+    overflow: hidden;
+  }
+  figcaption,
+  .stored {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+  figcaption {
+    padding: 1rem 1.5rem;
+    background: var(--ink);
+    color: var(--paper);
+    font-size: 18px;
+  }
+  figcaption span {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+  }
+  .switch {
+    display: flex;
+    border-bottom: 1px solid var(--rule);
+  }
+  .switch button {
+    flex: 1;
+    padding: 14px 0;
+    font-size: 15px;
+    color: var(--muted);
+    outline-offset: -4px;
+  }
+  .switch button[aria-pressed="true"] {
+    color: var(--ink);
+    box-shadow: inset 0 -3px var(--orange);
+    background: var(--bg-card);
+  }
+  .switch button:hover {
+    color: var(--ember);
+  }
+  #account-state {
+    padding: clamp(18px, 2.5vw, 36px);
+  }
+  .timeline {
+    color: var(--ember);
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+  }
+  .lifecycle strong {
+    font-weight: 500;
+    font-size: clamp(28px, 3.2vw, 46px);
+    letter-spacing: -0.055em;
+  }
+  .activity {
+    display: flex;
+    gap: 4px;
+    align-items: end;
+    height: 65px;
+    margin-bottom: 18px;
+  }
+  .activity i {
+    flex: 1;
+    background: var(--rule);
+  }
+  .activity .active {
+    background: var(--orange);
+  }
+  .stored {
+    padding-block: 14px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+  }
+  .stored b {
+    font-weight: 500;
+  }
+  .lifecycle p {
+    margin-top: 1rem;
+    min-height: 4.65em;
+  }
+  .benefits {
+    border-top: 1px solid var(--rule);
+    padding-block: 3.5rem;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 5%;
+  }
+  .benefits article {
+    display: flex;
+    flex-direction: column;
+    align-items: start;
+  }
+  .benefits h2 {
+    font-size: clamp(1.5rem, 2vw, 1.85rem);
+    text-wrap: balance;
+  }
+  .benefits p {
+    margin: 1rem 0;
+    flex: 1;
+  }
+  .benefits a {
+    font-size: 15px;
+  }
+  @media (max-width: 890px) {
+    .cloud-intro,
+    .benefits {
+      grid-template-columns: 1fr;
+      gap: 2rem;
+    }
+    .benefits {
+      padding-block: 2.5rem;
+    }
+    .lifecycle {
+      max-width: 540px;
+    }
   }
   .offer-grid {
     display: grid;
@@ -324,8 +538,8 @@ import {
   }
   h2 {
     font-size: clamp(1.65rem, 3vw, 2.15rem);
-    font-weight: 550;
-    letter-spacing: -0.025em;
+    font-weight: 500;
+    letter-spacing: -0.04em;
     line-height: 1.2;
   }
   .section-header > p {

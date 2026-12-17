@@ -173,6 +173,7 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
     <section id="uses" class="frame pad split">
       <div>
         <p class="kicker">{uses.label}</p><h2>{uses.title}</h2><p class="lead">{uses.intro}</p>
+        <a class="more" href="/use-cases/">Explore use cases →</a>
       </div>
       <div>
         {
@@ -205,7 +206,10 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
     </figure>
     <section id="start" class="frame pad split">
       <div>
-        <p class="kicker">{start.label}</p><h2>{start.title}</h2><p class="lead">{start.copy}</p>
+        <p class="kicker">{start.label}</p><h2>{start.title}</h2><p class="lead">
+          {start.copy}
+          <a class="cloud-link" href="/cloud/">Explore Golem Cloud →</a>
+        </p>
         <p>
           <a class="more" href="https://learn.golem.cloud/v1.6/spending-tracker"
             >Build the spending tracker →</a

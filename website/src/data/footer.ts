@@ -14,8 +14,8 @@ export const footerSections: FooterSection[] = [
   {
     title: "Product",
     links: [
-      { label: "Use Cases", href: "/use-cases" },
-      { label: "Cloud", href: "/cloud" },
+      { label: "Use cases", href: "/use-cases/" },
+      { label: "Cloud", href: "/cloud/" },
     ],
   },
   {
@@ -31,7 +31,9 @@ export const footerSections: FooterSection[] = [
     links: [
       { label: "GitHub", href: "https://github.com/golemcloud/golem" },
       { label: "Discord", href: "https://discord.com/invite/UjXeH8uG4x" },
-      { label: "Blog", href: "/blog" },
+      { label: "Blog", href: "/blog/" },
+      { label: "Search", href: "/search/" },
+      { label: "Tags", href: "/tags/" },
     ],
   },
   {

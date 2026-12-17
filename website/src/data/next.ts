@@ -3,7 +3,8 @@ import { urls } from "./site";
 export const navigation = [
   ["Demo", "#demo"],
   ["Platform", "#platform"],
-  ["Use cases", "#uses"],
+  ["Use cases", "/use-cases/"],
+  ["Cloud", "/cloud/"],
   ["Docs", urls.docs],
   ["Blog", "/blog/"],
 ];
@@ -131,7 +132,7 @@ export const uses = {
 export const start = {
   label: "Get started",
   title: "What will you run?",
-  copy: "Start locally with one executable. Deploy on your own infrastructure or explore Golem Cloud.",
+  copy: "Start with one executable. Run Golem yourself or let us host your app.",
   promptLabel: "Build the tracker with AI",
   prompt:
     "Use the Golem documentation at https://learn.golem.cloud/v1.6/spending-tracker to build and run a local spending tracker with TypeScript. Use one durable instance per household. Serve a browser UI with sample spending of $460 for groceries, $350 for travel, $280 for home and $150 for other expenses. Grant file access but deny outbound HTTP in Golem. Test that Golem blocks an upload of dummy data to a local test server. Show the app, then add a monthly budget without losing data. Use only sample data and deploy only locally.",
