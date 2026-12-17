@@ -1203,9 +1203,32 @@ pub mod shared_args {
             long,
             value_name = "N",
             default_value_t = crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES,
-            requires = "obfuscate"
+            requires = "export"
         )]
         pub max_entry_bytes: u64,
+        /// Follow the agent calls that the oplog records, up to DEPTH calls deep (1 without a
+        /// value). At each followed call, the export shows the invocation that the call started in
+        /// the callee, nested at the call. Without `--obfuscate`, the report shows the values in
+        /// clear.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "1",
+            require_equals = true,
+            value_name = "DEPTH",
+            conflicts_with_all = ["html", "serve"],
+            hide = true
+        )]
+        pub follow_rpc: Option<u32>,
+        /// The largest number of agents that `--follow-rpc` exports, the root included. Default: 20.
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "follow_rpc",
+            value_parser = clap::value_parser!(u32).range(1..=100),
+            hide = true
+        )]
+        pub max_agents: Option<u32>,
     }
 
     #[derive(Debug, Args)]
@@ -1962,13 +1985,7 @@ pub mod worker {
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
         },
-        /// Interrupts a running agent
-        #[command(after_help = crate::command_examples::AGENT_INTERRUPT)]
-        Interrupt {
-            #[command(flatten)]
-            agent_id: AgentIdArgs,
-        },
-        /// Resume an interrupted agent
+        /// Resume a suspended, interrupted or retrying agent
         #[command(after_help = crate::command_examples::AGENT_RESUME)]
         Resume {
             #[command(flatten)]
@@ -1976,8 +1993,9 @@ pub mod worker {
         },
         /// Simulates a crash on an agent for testing purposes.
         ///
-        /// The agent starts recovering and resuming immediately. Use `-Y/--yes` to skip the
-        /// interactive confirmation.
+        /// A durable agent recovers from its oplog and continues its running invocation. An
+        /// ephemeral agent cannot recover, so the invocation that it runs fails. Use `-Y/--yes` to
+        /// skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_SIMULATE_CRASH)]
         SimulateCrash {
             #[command(flatten)]
@@ -1990,6 +2008,11 @@ pub mod worker {
         /// `agent.oplog-page` document with one page of entries and the cursor of the next page.
         /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
         #[command(after_help = crate::command_examples::AGENT_OPLOG)]
+        #[command(group(
+            clap::ArgGroup::new("export")
+                .args(["obfuscate", "follow_rpc"])
+                .multiple(true)
+        ))]
         Oplog {
             #[command(flatten)]
             agent_id: AgentIdArgs,
@@ -2008,18 +2031,18 @@ pub mod worker {
             /// Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by
             /// default), for example an entry with a large snapshot, invocation input or host call
             /// response. By default the CLI reads each omitted entry in full.
-            #[arg(long, conflicts_with = "obfuscate")]
+            #[arg(long, conflicts_with_all = ["obfuscate", "follow_rpc"])]
             omit_payloads: bool,
             /// Show the verified claims of the users among the callers of each invocation. The
             /// server shows them only to a reader who may read the oplog. An obfuscated export
             /// never shows claims.
-            #[arg(long, conflicts_with = "obfuscate")]
+            #[arg(long, conflicts_with_all = ["obfuscate", "follow_rpc"])]
             show_claims: bool,
             /// Read one page of at most the HTTP batch size (50) entries and print it as one
             /// `agent.oplog-page` document, with the `cursor` of the next page when the oplog has
             /// entries after the page. A search page ends early when the server's scan budget ends
             /// the search, so a page with a cursor can have fewer entries, or none.
-            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate"])]
+            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate", "follow_rpc"])]
             page: bool,
             /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged,
             /// with the same `--query`. The cursor is opaque; use `--from` to start at an oplog
@@ -2062,12 +2085,16 @@ pub mod worker {
         /// The path is resolved inside the agent's guest filesystem (the
         /// sandboxed filesystem visible to the agent's WASM component), NOT
         /// the host filesystem of the machine running the CLI.
+        ///
+        /// Each listed name is in its escaped form: `\\` for a backslash, `\*`
+        /// for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another
+        /// control character or of a name that is not UTF-8.
         #[command(after_help = crate::command_examples::AGENT_FILES)]
         Files {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g. `/`,
-            /// `/data`). Always starts with `/`.
+            /// `/data`), in the escaped form of a listing. Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
             /// List the live directory: load an unloaded agent that can run instead of listing
@@ -2088,12 +2115,16 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g.
-            /// `/data/state.json`). Always starts with `/`.
+            /// `/data/state.json`), in the escaped form of a listing, such as
+            /// `/logs/a\*b.log` for the file `a*b.log`. Always starts with `/`.
             path: String,
             /// Local (host) path (including filename) to save the file contents
             /// to. Use `-` to write the raw bytes to stdout. If omitted, the file
-            /// is saved in the current directory using the guest file basename,
-            /// or output.bin if no basename is available.
+            /// is saved in the current directory under the escaped text after the
+            /// last `/` of PATH, on every OS: `/logs/a\*b.log` saves as
+            /// `a\*b.log`. On Windows a backslash separates paths, so a name with
+            /// one fails and needs `--output`. If PATH has no file name, the file
+            /// is saved as output.bin.
             #[arg(long)]
             output: Option<String>,
             /// Read the live file: load an unloaded agent that can run instead of reading its
@@ -3805,6 +3836,124 @@ mod test {
     }
 
     #[test]
+    fn oplog_max_entry_bytes_with_follow_rpc_only() {
+        let export =
+            oplog_export_args(parse_oplog(&["--follow-rpc", "--max-entry-bytes", "1024"]).unwrap());
+        assert_eq!(export.follow_rpc, Some(1));
+        assert!(!export.obfuscate);
+        assert_eq!(export.max_entry_bytes, 1024);
+        let error = parse_oplog(&["--max-entry-bytes", "1024"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse_oplog(&["--max-entry-bytes", "1024", "--obfuscate"]).is_ok());
+        assert!(parse_oplog(&["--max-entry-bytes", "1024", "--obfuscate", "--follow-rpc"]).is_ok());
+    }
+
+    #[test]
+    fn oplog_omit_payloads_conflicts_with_follow_rpc() {
+        for flag in ["--omit-payloads", "--show-claims", "--page"] {
+            let error = parse_oplog(&[flag, "--follow-rpc"]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn oplog_keep_flags_need_obfuscate_with_follow_rpc() {
+        for flag in ["--keep-scalars", "--keep-shape", "--keep-error-text"] {
+            let error = parse_oplog(&["--follow-rpc", flag]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+            assert!(
+                parse_oplog(&["--follow-rpc", flag, "--obfuscate"]).is_ok(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn oplog_follow_rpc_conflicts_with_html_and_serve() {
+        for extra in [vec!["--html", "report.html"], vec!["--serve"]] {
+            for obfuscate in [false, true] {
+                let mut args = vec!["--follow-rpc"];
+                args.extend(extra.iter().copied());
+                if obfuscate {
+                    args.push("--obfuscate");
+                }
+                let error = parse_oplog(&args).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oplog_follow_rpc_parses_depth() {
+        assert_eq!(
+            oplog_export_args(parse_oplog(&[]).unwrap()).follow_rpc,
+            None
+        );
+        assert_eq!(
+            oplog_export_args(parse_oplog(&["--follow-rpc"]).unwrap()).follow_rpc,
+            Some(1)
+        );
+        assert_eq!(
+            oplog_export_args(parse_oplog(&["--follow-rpc=3"]).unwrap()).follow_rpc,
+            Some(3)
+        );
+        let before_address = GolemCliCommand::try_parse_from([
+            "golem",
+            "agent",
+            "oplog",
+            "--follow-rpc",
+            "Agent(\"x\")",
+        ])
+        .unwrap();
+        match before_address.subcommand {
+            GolemCliSubcommand::Agent {
+                subcommand:
+                    crate::command::worker::AgentSubcommand::Oplog {
+                        agent_id, export, ..
+                    },
+            } => {
+                assert_eq!(export.follow_rpc, Some(1));
+                assert!(
+                    format!("{:?}", agent_id.agent_id).contains("Agent(\\\"x\\\")"),
+                    "{agent_id:?}"
+                );
+            }
+            _ => panic!("expected agent oplog"),
+        }
+        let export =
+            oplog_export_args(parse_oplog(&["--follow-rpc=2", "--max-agents", "100"]).unwrap());
+        assert_eq!(export.max_agents, Some(100));
+        for bad in ["0", "101"] {
+            let error = parse_oplog(&["--follow-rpc", "--max-agents", bad]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
+        let error = parse_oplog(&["--max-agents", "5"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
     fn oplog_omit_payloads_and_page_conflict_with_obfuscate() {
         for flag in ["--omit-payloads", "--page"] {
             let error = parse_oplog(&[flag, "--obfuscate"]).unwrap_err();
@@ -3818,10 +3967,12 @@ mod test {
     }
 
     #[test]
-    fn oplog_show_claims_conflicts_only_with_obfuscate() {
-        // An obfuscated export never shows claims.
-        let error = parse_oplog(&["--show-claims", "--obfuscate"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    fn oplog_show_claims_conflicts_only_with_the_export() {
+        // An export never shows claims.
+        for export in ["--obfuscate", "--follow-rpc"] {
+            let error = parse_oplog(&["--show-claims", export]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
         // Every other output of the oplog takes the flag: the text and structured output, one
         // page, a search, the HTML export and the live viewer.
         for allowed in [

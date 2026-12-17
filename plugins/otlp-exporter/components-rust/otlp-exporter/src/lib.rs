@@ -66,9 +66,14 @@ async fn export_processed_batch(
 struct OtlpExporterComponent;
 
 impl OplogProcessorGuest for OtlpExporterComponent {
+    fn describe_installation_config()
+    -> golem_rust::oplog_processor::exports::golem::api::oplog_processor::InstallationConfigSchema
+    {
+        golem_rust::oplog_processor::installation_config_schema::<config::InstallationConfig>()
+    }
+
     async fn process(
         _account_info: golem_rust::oplog_processor::exports::golem::api::oplog_processor::AccountInfo,
-        config: Vec<(String, String)>,
         agent_id: AgentId,
         metadata: golem_rust::oplog_processor::host::AgentMetadata,
         _first_entry_index: OplogIndex,
@@ -78,7 +83,7 @@ impl OplogProcessorGuest for OtlpExporterComponent {
             return Ok(());
         }
 
-        let exporter_config = match ExporterConfig::from_params(&config) {
+        let exporter_config = match ExporterConfig::load() {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(()),
             Err(e) => {

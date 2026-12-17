@@ -46,6 +46,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::InvocationId;
 use golem_common::model::OwnedInvocationId;
 use golem_common::model::RetryContext;
+use golem_common::model::caller::Caller;
 use golem_common::model::oplog::host_functions::{
     GolemRpcInvocationAwait, GolemRpcInvocationCancel, GolemRpcInvocationStatus,
 };
@@ -256,10 +257,19 @@ where
     Pair: HostPayloadPair,
 {
     let properties = RetryContext::custom(operation_verb(operation), &format!("invocation://{id}"));
+    // The caller is read once, when the call is made, so that every retry asks as the same caller.
+    let caller = with_import_access(accessor, |mut access| access.get().outgoing_caller())
+        .map_err(|error| handle.trap(error))?;
     let observed = loop {
-        let observed = observe(accessor, id, operation, handle.agent_auth_ctx().clone())
-            .await
-            .map_err(|interrupt| handle.trap(interrupt))?;
+        let observed = observe(
+            accessor,
+            id,
+            operation,
+            handle.agent_auth_ctx().clone(),
+            caller.clone(),
+        )
+        .await
+        .map_err(|interrupt| handle.trap(interrupt))?;
         let operational_failure =
             matches!(&observed, Err(error) if recorded_refusal(error).is_none());
         let retry = operational_failure
@@ -321,15 +331,13 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
     id: &OwnedInvocationId,
     operation: InvocationHandleOperation,
     auth: AuthCtx,
+    caller: Caller,
 ) -> Result<Observed, golem_common::model::InterruptKind> {
-    let (rpc, caller) = with_import_access(accessor, |mut access| {
-        let ctx = access.get();
-        (ctx.rpc(), ctx.outgoing_caller())
-    });
+    let rpc = with_import_access(accessor, |mut access| access.get().rpc());
     // Only an `await` lasts until the invocation's result, which its owner wakes the agent for.
     let awaited = AwaitedRpc::Step(
         (operation == InvocationHandleOperation::Await)
-            .then(|| Box::new((id.clone(), auth.clone()))),
+            .then(|| Box::new((id.clone(), auth.clone(), caller.clone()))),
     );
     suspendable(accessor, awaited, async move {
         rpc.invocation_handle(id, &caller, operation, &auth).await

@@ -709,6 +709,45 @@ pub(super) fn glob_resource_cases() -> Vec<(
     ]
 }
 
+#[test]
+fn filesystem_patterns_take_escaped_asterisks_as_literal_text() {
+    let parse = |text| FilesystemResourcePattern::parse_resource(text);
+    let segments = |text| {
+        let FilesystemResourcePattern::Path(path) = parse(text).unwrap();
+        path.segments
+    };
+    assert_eq!(
+        segments("/logs/a\\*b.log"),
+        vec![fs_lit("logs"), fs_lit("a\\*b.log")]
+    );
+    assert_eq!(segments("/logs/\\*"), vec![fs_lit("logs"), fs_lit("\\*")]);
+    assert_eq!(
+        segments("/logs/\\*\\*/a\\\\b"),
+        vec![fs_lit("logs"), fs_lit("\\*\\*"), fs_lit("a\\\\b")]
+    );
+    assert_eq!(
+        segments("/logs/*/**"),
+        vec![
+            fs_lit("logs"),
+            FilesystemPathSegmentPattern::Star,
+            FilesystemPathSegmentPattern::GlobStar
+        ]
+    );
+    for text in [
+        "/logs/a*b",
+        "/logs/a\\\\*b",
+        "/logs/\\**",
+        "/logs/*\\*",
+        "/logs/***",
+    ] {
+        assert!(parse(text).is_err(), "{text}");
+    }
+
+    let named_star = fs_path(vec![fs_lit("logs"), fs_lit("\\*")]);
+    assert!(!named_star.subsumes(&fs_path(vec![fs_lit("logs"), fs_lit("x")])));
+    assert!(parse("/logs/*").unwrap().subsumes(&named_star));
+}
+
 #[test_gen]
 fn generate_glob_resource_subsumption_tests(r: &mut DynamicTestRegistration) {
     for (name, left, right, expected) in glob_resource_cases() {

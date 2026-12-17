@@ -40,6 +40,6 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
     async fn caller(&mut self) -> anyhow::Result<InvocationCaller> {
         DurabilityHost::observe_function_call(self, "golem_agent", "caller");
-        Ok(self.invocation_caller().into())
+        Ok(self.invocation_caller()?.into())
     }
 }

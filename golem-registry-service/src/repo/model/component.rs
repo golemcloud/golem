@@ -339,6 +339,7 @@ impl ComponentRevisionRecord {
                 .package_metadata
                 .as_ref()
                 .map(|metadata| metadata.0.clone()),
+            oplog_processor_config: self.metadata.value().oplog_processor_config().cloned(),
             agent_types: self
                 .metadata
                 .value()

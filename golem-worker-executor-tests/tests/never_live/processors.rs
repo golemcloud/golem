@@ -281,7 +281,11 @@ async fn no_oplog_processor_receives_the_oplog_of_a_never_live_fork(
             installation_name: "never-live-processor".to_string(),
             environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
             priority: PluginPriority(0),
-            parameters: [("callback-url".to_string(), callback_url)].into(),
+            parameters: [(
+                "callback-url".to_string(),
+                serde_json::json!(callback_url).to_string(),
+            )]
+            .into(),
             plugin_registration_id: Some(PluginRegistrationId::new()),
             plugin_name: "never-live-processor".to_string(),
             plugin_version: "1".to_string(),

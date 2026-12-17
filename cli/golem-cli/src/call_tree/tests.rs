@@ -19,8 +19,8 @@ use bytes::Bytes;
 use golem_client::model::{
     ActivatePluginResponse, AgentLogPage, AgentMetadataDto, CompleteParameters,
     DeactivatePluginResponse, DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse,
-    GetFilesResponse, GetOplogResponse, InterruptResponse, OplogInclude, ResumeResponse,
-    RevertWorkerResponse, RevertWorkerTarget, StoredCard, UpdateWorkerRequest,
+    GetFilesResponse, GetOplogResponse, OplogInclude, ResumeResponse, RevertWorkerResponse,
+    RevertWorkerTarget, SimulateCrashResponse, StoredCard, UpdateWorkerRequest,
     UpdateWorkerResponse,
 };
 use golem_common::base_model::card::{PublicInvocationWalletPin, WalletVersionToken};
@@ -692,13 +692,12 @@ impl WorkerClient for FakeServer {
         unimplemented!()
     }
 
-    async fn interrupt_worker(
+    async fn simulate_crash(
         &self,
         _: &Uuid,
         _: &Uuid,
-        _: Option<bool>,
         _: Option<&Uuid>,
-    ) -> Result<InterruptResponse, golem_client::Error<WorkerError>> {
+    ) -> Result<SimulateCrashResponse, golem_client::Error<WorkerError>> {
         unimplemented!()
     }
 

@@ -276,6 +276,7 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
         package_metadata: None,
         component_provision_config: None,
         agent_types: None,
+        oplog_processor_config: None,
         agent_type_provision_config_updates: None,
         tools: None,
         tool_deployment_config_updates: None,
@@ -851,19 +852,7 @@ pub trait TestDsl {
             .unwrap_or(OplogIndex::INITIAL))
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()>;
-
-    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, false).await
-    }
-
-    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, true).await
-    }
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()>;
 
     async fn resume(&self, agent_id: &OwnedAgentId, force: bool) -> anyhow::Result<()>;
 

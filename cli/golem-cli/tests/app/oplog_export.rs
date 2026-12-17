@@ -1009,8 +1009,8 @@ async fn oplog_export_hides_customer_data() {
     assert!(html_path.is_file());
 
     // A root that is deleted and created again during a one-shot export fails the export, and
-    // the existing page stays unchanged. The proxy holds the second read of the `Create` entry,
-    // the final root check, until the agent is recreated.
+    // the existing page stays unchanged. The proxy holds the second page read, which sends the
+    // fingerprint of the pinned root, until the agent is recreated.
     let outputs = ctx
         .cli_with_env(
             [
@@ -1039,16 +1039,16 @@ async fn oplog_export_hides_customer_data() {
     };
     let files_before = report_files();
     ctx.add_env_var("GOLEM_HTTP_BATCH_SIZE", "2");
-    let is_create_read = |request: &str| {
+    let is_pinned_next_page = |request: &str| {
         request
             .split_whitespace()
             .nth(1)
             .and_then(|uri| uri.split('?').next())
             .is_some_and(|path| path.ends_with("/oplog"))
-            && query_param(request, "from") == Some("1")
-            && query_param(request, "count") == Some("1")
+            && query_param(request, "cursor").is_some()
+            && query_param(request, "expectedFingerprint").is_some()
     };
-    let (held, release) = proxy.hold(is_create_read, 1);
+    let (held, release) = proxy.hold(is_pinned_next_page, 0);
     let failed_export = ctx.cli([
         cmd::AGENT,
         "oplog",
@@ -1062,7 +1062,7 @@ async fn oplog_export_hides_customer_data() {
     let recreate = async {
         tokio::time::timeout(std::time::Duration::from_secs(300), held)
             .await
-            .expect("the export never read the Create entry a second time")
+            .expect("the export never read a second page")
             .unwrap();
         let outputs = ctx
             .cli([flag::YES, cmd::AGENT, "delete", RECREATED_PROBE])
@@ -1257,12 +1257,16 @@ async fn oplog_export_serves_obfuscated_pages() {
     let response = get(&format!("{url}api/agent")).await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
 
-    // A failed read answers a fixed text: the read of a deleted agent quotes its ID upstream.
+    // A failed read answers a fixed text: the read of a deleted agent quotes its ID upstream. A
+    // page read of the deleted agent finds no agent, and the status read fails upstream.
     let outputs = ctx.cli([flag::YES, cmd::AGENT, "delete", PROBE]).await;
     assert!(outputs.success_or_dump());
-    for endpoint in ["api/oplog?count=2", "api/agent"] {
+    for (endpoint, status) in [
+        ("api/oplog?count=2", reqwest::StatusCode::NOT_FOUND),
+        ("api/agent", reqwest::StatusCode::BAD_GATEWAY),
+    ] {
         let response = get(&format!("{url}{endpoint}")).await;
-        assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(response.status(), status, "{endpoint}");
         assert_no_leak(&response.text().await.unwrap(), &forbidden, endpoint);
     }
     let outputs = ctx
@@ -1289,4 +1293,442 @@ async fn oplog_export_serves_obfuscated_pages() {
 
     server.start_kill().unwrap();
     server.wait().await.unwrap();
+}
+
+const GRAPH_SOURCE: &str = indoc! { r#"
+    use golem_rust::{agent_definition, agent_implementation};
+
+    #[agent_definition]
+    pub trait GraphRoot {
+        fn new(name: String) -> Self;
+        async fn call_relay(&self, text: String) -> u64;
+        async fn call_leaves(&self, text: String) -> u64;
+    }
+
+    struct GraphRootImpl;
+
+    #[agent_implementation]
+    impl GraphRoot for GraphRootImpl {
+        fn new(_name: String) -> Self {
+            Self
+        }
+
+        async fn call_relay(&self, text: String) -> u64 {
+            GraphRelayClient::upsert("relay".to_string()).relay(text).await
+        }
+
+        async fn call_leaves(&self, text: String) -> u64 {
+            let mut total = 0;
+            for name in ["one", "two", "three"] {
+                total += GraphLeafClient::upsert(name.to_string())
+                    .measure(text.clone())
+                    .await;
+            }
+            total
+        }
+    }
+
+    #[agent_definition]
+    pub trait GraphRelay {
+        fn new(name: String) -> Self;
+        async fn relay(&self, text: String) -> u64;
+    }
+
+    struct GraphRelayImpl;
+
+    #[agent_implementation]
+    impl GraphRelay for GraphRelayImpl {
+        fn new(_name: String) -> Self {
+            Self
+        }
+
+        async fn relay(&self, text: String) -> u64 {
+            GraphLeafClient::upsert("leaf".to_string()).measure(text).await
+        }
+    }
+
+    #[agent_definition]
+    pub trait GraphLeaf {
+        fn new(name: String) -> Self;
+        fn measure(&self, text: String) -> u64;
+    }
+
+    struct GraphLeafImpl;
+
+    #[agent_implementation]
+    impl GraphLeaf for GraphLeafImpl {
+        fn new(_name: String) -> Self {
+            Self
+        }
+
+        fn measure(&self, text: String) -> u64 {
+            text.len() as u64
+        }
+    }
+"# };
+
+const GRAPH_ROOT: &str = "GraphRoot(\"root\")";
+const GRAPH_FAN: &str = "GraphRoot(\"fan\")";
+const GRAPH_RELAY: &str = "GraphRelay(\"relay\")";
+const GRAPH_LEAF: &str = "GraphLeaf(\"leaf\")";
+
+/// The `Create` entry of a plain oplog dump.
+fn plain_create(plain: &[Value]) -> &Value {
+    &plain
+        .iter()
+        .find(|document| document["entry"]["type"] == "Create")
+        .expect("a Create entry")["entry"]
+}
+
+/// The agent ID and the fingerprint of `agent`, from its `Create` entry.
+async fn identity(ctx: &TestContext, agent: &str) -> (String, String) {
+    let plain = plain_dump(ctx, agent).await;
+    let create = plain_create(&plain);
+    (
+        create["agentId"].as_str().unwrap().to_string(),
+        create["instanceId"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn graph_export(ctx: &TestContext, agent: &str, extra: &[&str]) -> Vec<Value> {
+    let mut args = vec![cmd::AGENT, "oplog", agent];
+    args.extend(extra);
+    args.extend([flag::FORMAT, "json"]);
+    let outputs = ctx.cli(args).await;
+    assert!(outputs.success_or_dump());
+    outputs.stdout_json::<Value>()
+}
+
+/// The agents of the agent documents, each once, in the order of their first document.
+fn exported_agents(documents: &[Value]) -> Vec<String> {
+    let mut agents = Vec::new();
+    for document in documents_of_type(documents, "agent.oplog-export-agent") {
+        let agent_id = document["agent"]["agentId"].as_str().unwrap().to_string();
+        if !agents.contains(&agent_id) {
+            agents.push(agent_id);
+        }
+    }
+    agents
+}
+
+/// The link documents of `kind` to `target` that follow an agent document of `source`.
+fn links<'a>(documents: &'a [Value], source: &str, target: &str, kind: &str) -> Vec<&'a Value> {
+    let mut owner = None;
+    let mut found = Vec::new();
+    for document in documents {
+        if document["$type"] == "agent.oplog-export-agent" {
+            owner = document["agent"]["agentId"].as_str();
+        } else if document["$type"] == "agent.oplog-export-link"
+            && owner == Some(source)
+            && document["target"] == target
+            && document["kind"] == kind
+        {
+            found.push(document);
+        }
+    }
+    found
+}
+
+fn link<'a>(documents: &'a [Value], source: &str, target: &str, kind: &str) -> &'a Value {
+    let found = links(documents, source, target, kind);
+    assert_eq!(
+        found.len(),
+        1,
+        "{kind} links from {source} to {target}: {found:?}"
+    );
+    found[0]
+}
+
+/// The text of the entries of the agent document of `agent_id`.
+fn agent_entries_text(documents: &[Value], agent_id: &str) -> String {
+    let mut owner = None;
+    let mut text = String::new();
+    for document in documents {
+        if document["$type"] == "agent.oplog-export-agent" {
+            owner = document["agent"]["agentId"].as_str().map(str::to_string);
+        } else if document["$type"] == "agent.oplog-export-entry"
+            && owner.as_deref() == Some(agent_id)
+        {
+            text.push_str(&document.to_string());
+        }
+    }
+    text
+}
+
+/// Every keyed token in `text`.
+fn tokens(text: &str) -> std::collections::HashSet<String> {
+    let mut found = std::collections::HashSet::new();
+    let bytes = text.as_bytes();
+    for (start, _) in text.match_indices(':') {
+        let hex = &bytes[start + 1..(start + 33).min(bytes.len())];
+        if hex.len() == 32 && hex.iter().all(|b| b.is_ascii_hexdigit()) {
+            let domain_start = text[..start]
+                .rfind(|c: char| !(c.is_ascii_lowercase() || c == ':'))
+                .map_or(0, |i| i + 1);
+            found.insert(text[domain_start..start + 33].to_string());
+        }
+    }
+    found
+}
+
+#[test]
+#[timeout("40 minutes")]
+async fn oplog_export_follows_the_agent_graph() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, APP_NAME, flag::TEMPLATE, "rust"])
+        .await;
+    assert!(outputs.success_or_dump());
+    ctx.cd(APP_NAME);
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! { r#"
+            manifestVersion: {MANIFEST_VERSION}
+
+            app: {APP_NAME}
+
+            environments:
+              local:
+                server: local
+                componentPresets: debug
+
+            components:
+              {APP_NAME}:rust-main:
+                templates: rust
+        "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
+    )
+    .unwrap();
+    fs::write_str(ctx.cwd_path_join("src/counter_agent.rs"), GRAPH_SOURCE).unwrap();
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(outputs.success_or_dump());
+
+    let marker_text = format!("\"{MARKER}\"");
+    for (agent, method) in [(GRAPH_ROOT, "call_relay"), (GRAPH_FAN, "call_leaves")] {
+        let outputs = ctx
+            .cli([
+                flag::YES,
+                cmd::AGENT,
+                cmd::INVOKE,
+                agent,
+                method,
+                &marker_text,
+            ])
+            .await;
+        assert!(outputs.success_or_dump());
+    }
+
+    let (root, root_fingerprint) = identity(&ctx, GRAPH_ROOT).await;
+    let (relay, relay_fingerprint) = identity(&ctx, GRAPH_RELAY).await;
+    let (leaf, leaf_fingerprint) = identity(&ctx, GRAPH_LEAF).await;
+    let relay_plain = plain_dump(&ctx, GRAPH_RELAY).await;
+    let relay_started = invocation_indices(&relay_plain, "relay");
+    assert_eq!(relay_started.len(), 1, "{relay_plain:?}");
+
+    // Depth 1, obfuscated: the root and, nested at its call, the invocation of the relay, with
+    // the same tokens and no customer data.
+    let obfuscated = graph_export(&ctx, GRAPH_ROOT, &["--obfuscate", "--follow-rpc"]).await;
+    assert_eq!(
+        exported_agents(&obfuscated),
+        vec![root.clone(), relay.clone()]
+    );
+    assert_eq!(obfuscated[0]["$type"], "agent.oplog-export-header");
+    assert_eq!(obfuscated[0]["obfuscate"], true);
+    let create = link(&obfuscated, &root, &relay, "rpcCreate");
+    assert!(create.get("notExported").is_none(), "{create}");
+    assert!(create.get("pairing").is_none(), "{create}");
+    let invoke = link(&obfuscated, &root, &relay, "rpcInvoke");
+    assert!(invoke.get("notExported").is_none(), "{invoke}");
+    assert_eq!(
+        invoke["pairing"],
+        serde_json::json!({
+            "kind": "paired",
+            "calleeIndex": relay_started[0],
+        })
+    );
+    // The invocation of the relay starts right after the link of the call that started it.
+    let nested = obfuscated
+        .iter()
+        .position(|document| std::ptr::eq(document, invoke))
+        .unwrap();
+    assert_eq!(obfuscated[nested + 1]["$type"], "agent.oplog-export-agent");
+    assert_eq!(obfuscated[nested + 1]["agent"]["agentId"], relay.as_str());
+    assert_eq!(
+        obfuscated[nested + 1]["call"]["callerAgentId"],
+        root.as_str()
+    );
+    assert_eq!(obfuscated[nested + 2]["index"], relay_started[0]);
+    // The relay's caller is where the walk came from: the walk shows it and goes no further up.
+    let parents = links(&obfuscated, &relay, &root, "parent");
+    assert!(!parents.is_empty());
+    assert!(
+        parents
+            .iter()
+            .all(|parent| parent["notExported"] == "notFollowed"),
+        "{parents:?}"
+    );
+    let create_leaf = link(&obfuscated, &relay, &leaf, "rpcCreate");
+    assert!(create_leaf.get("notExported").is_none(), "{create_leaf}");
+    let to_leaf = link(&obfuscated, &relay, &leaf, "rpcInvoke");
+    assert_eq!(to_leaf["notExported"], "depth", "{to_leaf}");
+    assert_eq!(
+        link(&obfuscated, &relay, &leaf, "rpcInvoke")["pairing"],
+        serde_json::json!({"kind": "notPaired", "reason": "notExported"})
+    );
+    let coverage = obfuscated.last().unwrap();
+    assert_eq!(coverage["$type"], "agent.oplog-export-coverage");
+    assert_eq!(
+        coverage["followRpc"],
+        serde_json::json!({"requested": 1, "reached": 1})
+    );
+    assert_eq!(coverage["incomplete"], false);
+    let mut forbidden = forbidden_texts(&ctx, GRAPH_ROOT).await;
+    let text = obfuscated
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_no_leak(&text, &forbidden, "obfuscated graph export");
+    let shared: Vec<String> = tokens(&agent_entries_text(&obfuscated, &root))
+        .intersection(&tokens(&agent_entries_text(&obfuscated, &relay)))
+        .filter(|token| token.starts_with("str"))
+        .cloned()
+        .collect();
+    assert!(
+        !shared.is_empty(),
+        "the root and the relay share no str token"
+    );
+
+    // The same graph in clear: the same agents and links, and the marker in both agents.
+    let raw = graph_export(&ctx, GRAPH_ROOT, &["--follow-rpc"]).await;
+    assert_eq!(raw[0]["obfuscate"], false);
+    for document_type in ["agent.oplog-export-agent", "agent.oplog-export-link"] {
+        assert_eq!(
+            documents_of_type(&raw, document_type),
+            documents_of_type(&obfuscated, document_type)
+        );
+    }
+    assert!(agent_entries_text(&raw, &root).contains(MARKER));
+    assert!(agent_entries_text(&raw, &relay).contains(MARKER));
+
+    // No identity or graph field holds a component ID, an environment ID or a fingerprint.
+    forbidden.retain(|text| text.len() == 36 && text.chars().filter(|c| *c == '-').count() == 4);
+    forbidden.extend([
+        root_fingerprint.clone(),
+        relay_fingerprint.clone(),
+        leaf_fingerprint.clone(),
+    ]);
+    for documents in [&obfuscated, &raw] {
+        let mut graph_text = String::new();
+        for document in documents {
+            if document["$type"] == "agent.oplog-export-agent"
+                || document["$type"] == "agent.oplog-export-link"
+            {
+                graph_text.push_str(&document.to_string());
+            }
+        }
+        let coverage = documents.last().unwrap();
+        for field in [
+            "followRpc",
+            "truncatedAgents",
+            "notExported",
+            "linksUnknown",
+            "notPaired",
+        ] {
+            graph_text.push_str(&coverage[field].to_string());
+        }
+        graph_text.push_str(&documents[0]["root"].to_string());
+        assert_no_leak(&graph_text, &forbidden, "graph fields");
+    }
+
+    // Depth 2 reaches the leaf and pairs the relay's call.
+    let deep = graph_export(&ctx, GRAPH_ROOT, &["--obfuscate", "--follow-rpc=2"]).await;
+    assert_eq!(
+        exported_agents(&deep),
+        vec![root.clone(), relay.clone(), leaf.clone()]
+    );
+    assert_eq!(deep.last().unwrap()["followRpc"]["reached"], 2);
+    assert_eq!(
+        link(&deep, &relay, &leaf, "rpcInvoke")["pairing"]["kind"],
+        "paired"
+    );
+
+    // The agent limit cuts the calls after it, each at its call.
+    let (fan, _) = identity(&ctx, GRAPH_FAN).await;
+    let (one, _) = identity(&ctx, "GraphLeaf(\"one\")").await;
+    let limited = graph_export(
+        &ctx,
+        GRAPH_FAN,
+        &["--obfuscate", "--follow-rpc", "--max-agents", "2"],
+    )
+    .await;
+    assert_eq!(exported_agents(&limited), vec![fan.clone(), one]);
+    for name in ["two", "three"] {
+        let (target, _) = identity(&ctx, &format!("GraphLeaf(\"{name}\")")).await;
+        assert_eq!(
+            link(&limited, &fan, &target, "rpcInvoke")["notExported"],
+            "limit"
+        );
+    }
+    assert_eq!(limited.last().unwrap()["incomplete"], true);
+
+    // The relay's export shows its parent links and follows only its calls down.
+    let up = graph_export(&ctx, GRAPH_RELAY, &["--obfuscate", "--follow-rpc"]).await;
+    assert_eq!(exported_agents(&up), vec![relay.clone(), leaf.clone()]);
+    let parents = links(&up, &relay, &root, "parent");
+    assert!(!parents.is_empty());
+    assert!(
+        parents
+            .iter()
+            .all(|parent| parent["notExported"] == "notFollowed"),
+        "{parents:?}"
+    );
+    assert_eq!(up.last().unwrap()["incomplete"], false);
+
+    // A graph export cannot write the single-agent HTML viewer or serve, and leaves the file.
+    let html = ctx.cwd_path_join("graph.html");
+    fs::write_str(&html, "unchanged").unwrap();
+    for extra in [
+        vec!["--html", html.to_str().unwrap()],
+        vec!["--serve", "--no-open"],
+    ] {
+        let mut args = vec![cmd::AGENT, "oplog", GRAPH_ROOT, "--follow-rpc"];
+        args.extend(extra.iter().copied());
+        let outputs = ctx.cli(args).await;
+        assert!(!outputs.success(), "{extra:?} must be rejected");
+    }
+    assert_eq!(fs::read_to_string(&html).unwrap(), "unchanged");
+
+    // A relay that was deleted and created again is not the one that the root reached.
+    let outputs = ctx
+        .cli([flag::YES, cmd::AGENT, "delete", GRAPH_RELAY])
+        .await;
+    assert!(outputs.success_or_dump());
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            cmd::INVOKE,
+            GRAPH_RELAY,
+            "relay",
+            "\"again\"",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    let (recreated, recreated_fingerprint) = identity(&ctx, GRAPH_RELAY).await;
+    assert_eq!(recreated, relay);
+    assert_ne!(recreated_fingerprint, relay_fingerprint);
+    let replaced = graph_export(&ctx, GRAPH_ROOT, &["--obfuscate", "--follow-rpc"]).await;
+    assert_eq!(exported_agents(&replaced), vec![root.clone()]);
+    assert!(
+        link(&replaced, &root, &relay, "rpcCreate")
+            .get("notExported")
+            .is_none()
+    );
+    let invoke = link(&replaced, &root, &relay, "rpcInvoke");
+    assert_eq!(invoke["notExported"], "replaced");
+    assert_eq!(
+        invoke["pairing"],
+        serde_json::json!({"kind": "notPaired", "reason": "notExported"})
+    );
 }

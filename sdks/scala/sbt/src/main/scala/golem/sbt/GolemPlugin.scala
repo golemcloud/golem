@@ -47,7 +47,9 @@ object GolemPlugin extends AutoPlugin {
 
   private final case class GuestArtifact(fileName: String)
 
-  private val AgentGuestArtifact = GuestArtifact("agent_guest.wasm")
+  private val AgentGuestArtifact          = GuestArtifact("agent_guest.wasm")
+  private val OplogProcessorGuestArtifact = GuestArtifact("oplog_processor_guest.wasm")
+  private val guestArtifact               = settingKey[GuestArtifact]("The embedded WASM for this component's guest role.")
 
   private lazy val scalafmt: Scalafmt = Scalafmt.create(getClass.getClassLoader)
 
@@ -154,6 +156,9 @@ object GolemPlugin extends AutoPlugin {
   }
 
   object autoImport {
+    val golemOplogProcessor: SettingKey[Boolean] =
+      settingKey[Boolean]("Prepare the oplog processor guest runtime instead of the ordinary agent guest runtime.")
+
     val golemBasePackage: SettingKey[Option[String]] =
       settingKey[Option[String]](
         "Base package whose @agentImplementation classes should be auto-registered (Scala.js)."
@@ -161,15 +166,15 @@ object GolemPlugin extends AutoPlugin {
 
     val golemAgentGuestWasmFile: SettingKey[File] =
       settingKey[File](
-        "Where to write the embedded base guest runtime WASM (agent_guest.wasm) for use by app manifests."
+        "Where to write the selected guest runtime WASM for use by app manifests."
       )
 
     val golemWriteAgentGuestWasm: TaskKey[File] =
-      taskKey[File]("Writes the embedded base guest runtime WASM (agent_guest.wasm) to golemAgentGuestWasmFile.")
+      taskKey[File]("Writes the selected guest runtime WASM to golemAgentGuestWasmFile.")
 
     val golemEnsureAgentGuestWasm: TaskKey[File] =
       taskKey[File](
-        "Ensures the base guest runtime WASM (agent_guest.wasm) exists at golemAgentGuestWasmFile; writes it if missing."
+        "Ensures the selected guest runtime WASM exists at golemAgentGuestWasmFile; writes it if missing."
       )
 
     val golemPrepare: TaskKey[Unit] =
@@ -200,27 +205,31 @@ object GolemPlugin extends AutoPlugin {
         }
       },
       golemBasePackage        := None,
+      golemOplogProcessor     := false,
+      guestArtifact           := (if (golemOplogProcessor.value) OplogProcessorGuestArtifact else AgentGuestArtifact),
       golemAgentGuestWasmFile := {
         val projectRoot = (ThisProject / baseDirectory).value
-        appGeneratedArtifactFile(projectRoot, AgentGuestArtifact.fileName)
+        appGeneratedArtifactFile(projectRoot, guestArtifact.value.fileName)
       },
       golemWriteAgentGuestWasm := {
         val out = golemAgentGuestWasmFile.value
         val log = streams.value.log
 
         val repoRootFallback = (LocalRootProject / baseDirectory).value
-        val bytes            = embeddedGuestWasmBytes(AgentGuestArtifact, getClass.getClassLoader, repoRootFallback)
+        val artifact         = guestArtifact.value
+        val bytes            = embeddedGuestWasmBytes(artifact, getClass.getClassLoader, repoRootFallback)
 
         writeGuestWasm(out, bytes)
 
-        log.info(s"[golem] Wrote embedded agent_guest.wasm to ${out.getAbsolutePath}")
+        log.info(s"[golem] Wrote embedded ${artifact.fileName} to ${out.getAbsolutePath}")
         out
       },
       golemEnsureAgentGuestWasm := {
         Def.taskDyn {
           val out              = golemAgentGuestWasmFile.value
           val repoRootFallback = (LocalRootProject / baseDirectory).value
-          val bytes            = embeddedGuestWasmBytes(AgentGuestArtifact, getClass.getClassLoader, repoRootFallback)
+          val artifact         = guestArtifact.value
+          val bytes            = embeddedGuestWasmBytes(artifact, getClass.getClassLoader, repoRootFallback)
           val expectedSha      = sha256(bytes)
 
           if (sameSha256(out, expectedSha)) Def.task(out)
@@ -228,7 +237,7 @@ object GolemPlugin extends AutoPlugin {
             Def.task {
               val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
               streams.value.log.info(
-                s"[golem] agent_guest.wasm is $reason at ${out.getAbsolutePath}; writing embedded copy."
+                s"[golem] ${artifact.fileName} is $reason at ${out.getAbsolutePath}; writing embedded copy."
               )
               golemWriteAgentGuestWasm.value
             }
@@ -249,7 +258,7 @@ object GolemPlugin extends AutoPlugin {
 
           agentWasmOpt.foreach { p =>
             val target   = file(p)
-            val artifact = AgentGuestArtifact
+            val artifact = guestArtifact.value
             val bytes    =
               embeddedGuestWasmBytes(artifact, getClass.getClassLoader, (LocalRootProject / baseDirectory).value)
             val sha = sha256(bytes)

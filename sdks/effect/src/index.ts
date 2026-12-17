@@ -203,6 +203,9 @@ export * as Multimodal from "./Multimodal.js"
  */
 export * as Oplog from "./Oplog.js"
 
+/** Define an oplog processor guest with typed installation config. @since 1.6.0 @category modules */
+export * as OplogProcessor from "./OplogProcessor.js"
+
 /**
  * Effect-typed permission-card management over `golem:permissions@0.1.0`:
  * inspection, derivation, scope cards, revocation, installation, the wallet,

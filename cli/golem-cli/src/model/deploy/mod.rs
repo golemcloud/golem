@@ -24,7 +24,7 @@ use crate::model::component::{
 use crate::model::language::GuestLanguage;
 use crate::model::masking::{
     Masked, MaskingConfig, is_sensitive_key, mask_json_secret_for_deploy_diff,
-    mask_secret_with_fingerprint,
+    mask_plugin_installation_parameters, mask_secret_with_fingerprint,
 };
 use crate::model::text_format::{
     Column, FieldsBuilder, MessageWithFields, NoTextOutput, TextOutput, format_id, format_main_id,
@@ -548,6 +548,8 @@ fn classify_environment_setup_entries<T: Clone + PartialEq>(
 pub struct DeploymentDisplayComponent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oplog_processor_config_hash: Option<diff::Hash>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, DeploymentDisplayAgentType>,
 }
@@ -857,16 +859,11 @@ fn display_remote_tools(
         )?);
         provision.env = display_env(ctx.masking, &provision.env);
         for plugin in &mut provision.plugins {
-            plugin.parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(ctx.masking, key, value),
-                    )
-                })
-                .collect();
+            mask_plugin_installation_parameters(
+                ctx.masking,
+                &mut plugin.parameters,
+                mask_secret_with_fingerprint,
+            );
         }
 
         let bindings = remote_tool
@@ -931,6 +928,10 @@ fn display_components(
                 .and_then(|component| component.as_value());
 
             let binary_hash = component.map(|component| component.wasm_hash.to_string());
+            let oplog_processor_config_hash = component
+                .and_then(|component| component.oplog_processor_config.as_ref())
+                .map(diff::hash_from_serialized_value)
+                .transpose()?;
 
             let agents = agent_types
                 .iter()
@@ -947,6 +948,7 @@ fn display_components(
                 component_name.clone(),
                 DeploymentDisplayComponent {
                     binary_hash,
+                    oplog_processor_config_hash,
                     agents,
                 },
             ))
@@ -1102,16 +1104,12 @@ fn display_plugins(
         .plugins_by_installation_name
         .iter()
         .map(|(key, plugin)| {
-            let parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(masking, key, value),
-                    )
-                })
-                .collect();
+            let mut parameters = plugin.parameters.clone();
+            mask_plugin_installation_parameters(
+                masking,
+                &mut parameters,
+                mask_secret_with_fingerprint,
+            );
 
             (
                 key.clone(),
@@ -1660,6 +1658,9 @@ impl TextOutput for DeploymentDiff {
                             if diff.package_metadata_changed {
                                 logln("    - package metadata");
                             }
+                            if diff.oplog_processor_config_changed {
+                                logln("    - oplog processor config declaration");
+                            }
                             if !diff.agent_type_changes.is_empty() {
                                 logln("    - agent type declarations");
                                 for (agent_type, change) in &diff.agent_type_changes {
@@ -1996,20 +1997,11 @@ fn mask_deployment_diff_secrets(diff: &mut DeploymentDiff) -> anyhow::Result<()>
         remote_tool.provision.env =
             display_env(MaskingConfig::hide_secrets(), &remote_tool.provision.env);
         for plugin in &mut remote_tool.provision.plugins {
-            plugin.parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(
-                            MaskingConfig::hide_secrets(),
-                            key,
-                            value,
-                        ),
-                    )
-                })
-                .collect();
+            mask_plugin_installation_parameters(
+                MaskingConfig::hide_secrets(),
+                &mut plugin.parameters,
+                mask_secret_with_fingerprint,
+            );
         }
         for binding in remote_tool.bindings.values_mut() {
             binding.parameters = NormalizedJsonValue(mask_json_secret_for_deploy_diff(

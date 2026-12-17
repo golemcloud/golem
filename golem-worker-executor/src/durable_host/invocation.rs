@@ -374,9 +374,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Interrupt(InterruptKind::EntityCancellation) => {
                 unreachable!("entity cancellation must settle at its invocation boundary")
             }
-            TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => Some(
-                OplogEntry::interrupted(self.worker.interrupt_requester(*kind)),
-            ),
+            TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
             TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
             TrapType::Interrupt(
                 InterruptKind::Jump
@@ -1262,6 +1260,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state
             .loop_invocation_state_mut()
             .authorize_by_operator(authorized);
+    }
+
+    pub(crate) fn set_loop_processor_config(
+        &mut self,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
+    ) {
+        self.state
+            .loop_invocation_state_mut()
+            .set_processor_config(config);
     }
 
     /// Whether the operator authorizes the host calls of the invocation the calling code is

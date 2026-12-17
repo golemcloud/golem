@@ -72,13 +72,16 @@ Completed WASMs are cached per application for every language, including benchma
 builds. There is no separate application or output allowlist. Each successful build
 records the WASMs it exports. The key hashes the application's checked-in directory,
 SDK and WIT sources, the CLI and its local dependencies, shared build recipes and
-the build preset. Unrelated component and
+the build preset. It also hashes each component directory that the application's
+`golem.yaml` files declare outside the application, such as a tool provider that
+generates a client in it. Unrelated component and
 executor changes do not invalidate that application's entry. CLI binary Git-version
 strings are not input identities.
 
-Fixture applications keep their implementation sources inside their own directory.
-Copied providers, middleware and transport helpers evolve independently; changing
-the originals does not invalidate their copies. The Git and bounded-stream probes
+Fixture applications keep their implementation sources inside their own directory,
+except for component directories that their manifests declare. Copied providers,
+middleware and transport helpers evolve independently; changing the originals does
+not invalidate their copies. The Git and bounded-stream probes
 exercise fixture implementations, not the latest built-in tool sources. Copies use
 distinct component identities and exported Wasm names so cache restores cannot
 overwrite another application's output. SDKs, WIT and common recipes remain shared.

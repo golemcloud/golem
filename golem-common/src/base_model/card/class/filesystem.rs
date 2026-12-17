@@ -134,11 +134,27 @@ fn parse_filesystem_path_segment(value: &str) -> Result<FilesystemPathSegmentPat
         Ok(FilesystemPathSegmentPattern::Star)
     } else if value == "**" {
         Ok(FilesystemPathSegmentPattern::GlobStar)
-    } else if value.contains('*') || value.contains('/') {
+    } else if has_bare_asterisk(value) || value.contains('/') {
         Err(value.to_string())
     } else {
         Ok(FilesystemPathSegmentPattern::Literal(value.to_string()))
     }
+}
+
+/// Whether the literal segment `value` has an asterisk that no backslash escapes. A literal keeps
+/// the escaped text of a file name, in which `\*` is an asterisk and `\\` is a backslash.
+fn has_bare_asterisk(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next();
+            }
+            b'*' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn filesystem_path_segments_subsume(

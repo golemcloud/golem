@@ -98,7 +98,7 @@ export type InvocationStatus =
   | 'waiting'
   /** Started and waiting to retry after a failure */
   | 'retrying'
-  /** Started, and its agent was interrupted by an operator */
+  /** Started, and Golem interrupted its agent, for example to clean up an unfinished HTTP request */
   | 'interrupted'
   /** Finished with a result */
   | 'completed'
