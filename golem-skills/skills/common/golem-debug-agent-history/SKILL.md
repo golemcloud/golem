@@ -59,7 +59,7 @@ Rules:
 - Agent references are in clear in an `agent` node `{ agentId, agentType? }`, shown as `Type[<uuid>]` or as the UUID alone. Only the own references of the exported agent (the header `root` and its own `Create.agentId`) carry the agent type, from its `Create` entry. Every other reference holds the agent ID only. A UUID without the layout of a Golem agent ID stays a `str` token.
 - The report holds only the named agent.
 - Tokens are equal only inside one export or one `--serve` session. Do not compare two reports by their tokens.
-- The `--keep-*` flags and `--max-entry-bytes` need `--obfuscate`. `--omit-payloads` and `--page` cannot be used with it, so there is no paged obfuscated export. `--serve --obfuscate` works; a served page that answers HTTP 409 means that the agent was created again, so start the viewer again.
+- The `--keep-*` flags and `--max-entry-bytes` need `--obfuscate`. `--omit-payloads` and `--page` cannot be used with it, so there is no paged obfuscated export. `--serve --obfuscate` works; a served page that answers HTTP 409 means that the agent was created again, so start the viewer again; HTTP 404 means that the agent was deleted or that you may no longer read it.
 - The user who exports reads the raw oplog with the `oplog : read` permission. Obfuscation protects the shared report, not the read.
 
 ### Output
@@ -95,7 +95,7 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `SET RETRY POLICY` / `REMOVE RETRY POLICY` | Retry policy changes |
 | `RESTART` | Agent restart |
 | `RESUMED` | A start that continues an interrupted invocation; shows who requested the resume, none for a start that no resume asked for |
-| `INTERRUPTED` / `EXITED` | Agent interrupted or exited; an interrupt shows who requested it, none for an internal interrupt |
+| `INTERRUPTED` / `EXITED` | Agent interrupted by Golem, or exited |
 | `CARD INSTALLED` / `CARD DERIVED` / `CARD REVOKED` / `CARD EXPIRED` / `CARD TRANSFER STARTED` / … | Permission card lifecycle |
 | `STREAM REGISTERED` / `STREAM ITEMS` / `STREAM END` / `STREAM CANCEL` / `STREAM SESSION` | Streaming invocation events |
 | `ENQUEUED EXTERNAL TOOL` / `INVOKE EXTERNAL TOOL` | External tool invocations on the agent |
@@ -118,7 +118,7 @@ Search for specific entries:
 golem agent oplog <AGENT_ID> --query "error"
 ```
 
-Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect; an interrupt that never reaches a terminal write leaves no entry:
+Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect:
 ```shell
 golem agent oplog <AGENT_ID> --query "requester:/.+/"
 ```

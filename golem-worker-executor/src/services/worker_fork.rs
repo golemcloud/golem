@@ -1709,7 +1709,6 @@ mod tests {
                 revision(2),
                 Box::new(requester.clone()),
             ),
-            OplogEntry::interrupted(Some(Box::new(requester.clone()))),
             OplogEntry::resumed(Some(Box::new(requester.clone()))),
             OplogEntry::simulated_crash(Box::new(requester.clone())),
             OplogEntry::resume_requested(Box::new(requester.clone())),

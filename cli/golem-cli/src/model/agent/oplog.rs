@@ -630,9 +630,6 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
                 ));
-                for line in render_optional_requester_lines(pad, &params.requester) {
-                    logln(line);
-                }
             }
             PublicOplogEntry::Exited(params) => {
                 logln(format_message_highlight("EXITED"));

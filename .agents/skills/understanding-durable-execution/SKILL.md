@@ -1387,10 +1387,11 @@ Loop stop never claims a terminal merely to discard it. Tests:
 `tests/scalability.rs::interrupt_during_oom_backoff_is_durable_before_restart` and
 `tests/resource_limits/mod.rs::concurrent_agent_limit_restarted_waiter_stops_without_permit`.
 
-`recover_immediately` selects `Restart` for Running, Suspended and Retrying workers. It never
-turns a simulated crash of a parked worker into a permanent interruption. If no invocation loop
-remains, the existing promise, scheduler or permit wakeup starts reconstruction; the queued
-restart does not fail the invocation waiter or append `Interrupted`.
+A simulated crash (the `SimulateCrash` request) selects `Restart` for Running, Suspended and
+Retrying workers. It never turns a simulated crash of a parked worker into a permanent
+interruption. If no invocation loop remains, the existing promise, scheduler or permit wakeup
+starts reconstruction; the queued restart does not fail the invocation waiter or append
+`Interrupted`.
 
 When a trap chooses `RetryDecision::Delayed`, the invocation loop snapshots the finite command
 prefix already queued before teardown. Duplicate `WorkAvailable` edges in that prefix collapse to
@@ -1867,10 +1868,21 @@ agents retain their clean fail-stop lifecycle and never append it. Every other a
 resume (of a suspended, idle or retrying agent, a forced resume, or a resume of an interrupted
 agent without running work) commits the status-neutral `ResumeRequested` hint with its requester
 under the instance lock instead, before it starts or wakes the agent. A refused resume writes
-nothing. `start_if_needed_by` sets `last_resume_request` before it takes the instance lock and
-before its own acceptance checks, so a resume refused by those checks still moves the resume
-timestamp, and the invocation loop can then ignore an older suspension request without a record
-of the resume.
+nothing. The invocation loop ignores a `TryStop` suspension that is older than the last published
+resume (`Worker::resumed_since`). Every start, also an internal one, takes its resume time before
+it waits for the instance lock, and `start_if_needed_by` publishes that time only after the start
+is accepted and its `Resumed` or `ResumeRequested` is committed, still under the lock; the publish
+keeps the later of two times. A start that is refused (deleting, retired, monthly cleanup failure,
+a failed start) or whose record does not commit supersedes no suspension. A suspension that the
+loop decides while an accepted start commits its record goes ahead: its stop takes the lock after
+the publish, and every stop for a suspension, also one
+during instantiation, rechecks the resume after it (`restart_if_resumed_since`) and starts the
+agent again; or the start waits for the stop and starts the unloaded agent. A management resume
+runs its start in its own task (`Worker::start_for_resume`), so a request that the client drops
+once it is polled, while the start waits for the lock or during the commit, still commits its
+record, publishes and starts or wakes the agent. A record that the commit stored but whose
+status report failed also takes its effect; the start returns the report error after it, as a
+simulated crash does.
 
 ### Resharding, revocation and the oplog epoch fence
 
@@ -5025,9 +5037,12 @@ Processor batches use the ordinary committed invocation queue, durable results, 
 index and outer-loop reconstruction. Scheduler activation reconstructs only an existing
 incarnation; it cannot recreate a deleted processor through agent admission. Processor owners
 accept `ProcessOplogEntries`, not agent initialization, methods or external-tool invocations.
-They retain component-level environment defaults, files and permissions, and have no
-typed config declarations or bindings and no attached forwarding plugins. Plugin installation
-parameters remain inputs to the processor invocation. With both snapshot exports they use `oplog_processor_snapshotting`;
+They retain component-level environment defaults, files and permissions, and have no attached
+forwarding plugins. The forwarder fills the pinned installation's config against the pinned
+processor schema. The processor executor restores the typed entries from the durable batch input
+as invocation state. The owner-config import checks the requested type and reads that state only
+for calls attributed to the batch, without recording another copy as a host result.
+With both snapshot exports they use `oplog_processor_snapshotting`;
 otherwise they use `default_snapshotting`. Snapshot lowering branches on the resolved owner:
 a processor passes an empty constructor record to load-snapshot, while an agent passes its
 recorded constructor parameters. A component agent missing those parameters fails owner

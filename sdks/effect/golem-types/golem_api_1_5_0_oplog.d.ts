@@ -892,11 +892,6 @@ declare module 'golem:api/oplog@1.5.0' {
     /** Who requested the revert */
     requester: PublicCaller;
   };
-  export type InterruptedParameters = {
-    timestamp: Datetime;
-    /** Who asked for the interrupt; none for an internal interrupt */
-    requester?: PublicCaller;
-  };
   export type ResumedParameters = {
     timestamp: Datetime;
     /**
@@ -1586,14 +1581,6 @@ declare module 'golem:api/oplog@1.5.0' {
     /** Who requested the revert, in the oplog's binary encoding of a caller */
     requester: Uint8Array;
   };
-  export type RawInterruptedParameters = {
-    timestamp: Datetime;
-    /**
-     * Who asked for the interrupt, in the oplog's binary encoding of a caller; none for an
-     * internal interrupt
-     */
-    requester?: Uint8Array;
-  };
   export type RawResumedParameters = {
     timestamp: Datetime;
     /**
@@ -1781,7 +1768,7 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   {
     tag: 'interrupted'
-    val: RawInterruptedParameters
+    val: Timestamp
   } |
   /** Indicates that the agent has been exited using WASI's exit function. */
   {
@@ -2121,7 +2108,7 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   {
     tag: 'interrupted'
-    val: InterruptedParameters
+    val: Timestamp
   } |
   /** Indicates that the agent has been exited using WASI's exit function. */
   {

@@ -901,12 +901,6 @@ interface oplog {
         requester: public-caller,
     }
 
-    record interrupted-parameters {
-        timestamp: datetime,
-        /// Who asked for the interrupt; none for an internal interrupt
-        requester: option<public-caller>,
-    }
-
     record resumed-parameters {
         timestamp: datetime,
         /// Who asked for the start with a management resume; none for a start that no resume
@@ -1435,13 +1429,6 @@ interface oplog {
         requester: list<u8>,
     }
 
-    record raw-interrupted-parameters {
-        timestamp: datetime,
-        /// Who asked for the interrupt, in the oplog's binary encoding of a caller; none for an
-        /// internal interrupt
-        requester: option<list<u8>>,
-    }
-
     record raw-resumed-parameters {
         timestamp: datetime,
         /// Who asked for the start with a management resume, in the oplog's binary encoding of a
@@ -1607,7 +1594,7 @@ interface oplog {
         recovery-succeeded(timestamp),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
-        interrupted(raw-interrupted-parameters),
+        interrupted(timestamp),
         /// Indicates that the agent has been exited using WASI's exit function.
         exited(timestamp),
         /// An invocation request arrived while the agent was busy
@@ -1741,7 +1728,7 @@ interface oplog {
         recovery-succeeded(timestamp),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
-        interrupted(interrupted-parameters),
+        interrupted(timestamp),
         /// Indicates that the agent has been exited using WASI's exit function.
         exited(timestamp),
         /// An invocation request arrived while the agent was busy

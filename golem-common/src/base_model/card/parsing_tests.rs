@@ -1602,7 +1602,7 @@ fn agent_resources_are_validated_for_each_verb() {
 
     for grant in [
         format!("{prefix} : delete : *"),
-        format!("{prefix} : interrupt : method"),
+        format!("{prefix} : simulate-crash : method"),
         format!("{prefix} : resume : 42"),
         format!("{prefix} : update-revision : plugin"),
         format!("{prefix} : fork : *"),
@@ -1755,7 +1755,7 @@ fn legacy_agent_debug_is_only_a_parse_time_expansion() {
             "env(acme/shop/prod/cart/00000007-0000-8000-8000-000000000002) @ acme : read : *",
             "config(acme/shop/prod/cart/00000007-0000-8000-8000-000000000002) @ acme : read : *",
             "agent(acme/shop/prod/cart/00000007-0000-8000-8000-000000000002) @ acme : fork : ",
-            "agent(acme/shop/prod/cart/00000007-0000-8000-8000-000000000002) @ acme : interrupt : ",
+            "agent(acme/shop/prod/cart/00000007-0000-8000-8000-000000000002) @ acme : simulate-crash : ",
             "agent(acme/shop/prod/cart/00000007-0000-8000-8000-000000000002) @ acme : resume : ",
         ]
     );

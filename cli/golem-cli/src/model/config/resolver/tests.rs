@@ -80,6 +80,43 @@ fn record(fields: Vec<(&str, SchemaType)>) -> SchemaType {
 }
 
 #[test]
+fn processor_config_rejects_secret_selectors() {
+    let sources = catalog(json!({"auth": {"$kind": "secret"}}));
+    let installation = origin("installation");
+    let error = expand_static_fill(
+        &json!({"settings": [{"$secret": "auth"}]}),
+        &sources,
+        &installation,
+        &|value, _| Ok(value.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(error.origin, installation.child("settings").child("0"));
+    assert_eq!(
+        error.message,
+        "processor config cannot read managed catalog entries"
+    );
+}
+
+#[test]
+fn processor_config_rejects_managed_catalog_entries() {
+    for kind in ["shared", "secret", "resource"] {
+        let sources = catalog(json!({"settings": {"$kind": kind}}));
+        let error = expand_static_fill(
+            &json!({"settings": {"$config": "settings"}}),
+            &sources,
+            &origin("installation"),
+            &|value, _| Ok(value.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(error.origin, origin("catalog").child("settings"));
+        assert_eq!(
+            error.message,
+            "processor config cannot read managed catalog entries"
+        );
+    }
+}
+
+#[test]
 fn evaluated_config_errors_do_not_echo_values() {
     let private_value = "private-environment-value!";
     let id = TypeId::new("RetryPolicy");

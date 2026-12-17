@@ -18,14 +18,25 @@ use assert2::{assert, check, let_assert};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::join_all;
+use golem_common::base_model::account_path::AccountPath;
 use golem_common::base_model::agent::{
     AgentIdBinding, AgentIdBindingDetails, AgentMode, AgentTypeName, CorsOptions,
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
+use golem_common::base_model::authority::{
+    AccountTarget, AgentTarget, AgentTypeTarget, AuthorizationRequest, CardTokenId,
+    CatalogOperation, Class, Decision, Denial, EntityIdText, Grantors, Operation, PresentedToken,
+    Resource, Scope, SessionRef, Target, ToolTarget,
+};
+use golem_common::base_model::caller::{
+    AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, Principal, ToolPrincipal,
+};
 use golem_common::base_model::caller::{GolemSubject, Pair};
 use golem_common::base_model::card::v2;
+use golem_common::base_model::card::v2::{AgentPlace, Directory, EntityOwner, EnvironmentPlace};
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::base_model::volume::{VolumeAuthPath, VolumeConfig, VolumeKind, VolumeRevision};
+use golem_common::model::Timestamp as GolemTimestamp;
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::account_usage::{
     AccountUsagePeriod, AdminResourceGrantChangeValue, AdminResourceGrantDimension,
@@ -92,6 +103,9 @@ use golem_registry_service::repo::card::{CardRepo, DbCardRepo};
 use golem_registry_service::repo::card_store::{
     CardStoreRepo, CardStoreRepoError, DbCardStoreRepo,
 };
+use golem_registry_service::repo::card_token::{
+    CardTokenMetadata, CardTokenRecord, CardTokenRepo, CardTokenRepoError, DbCardTokenRepo,
+};
 use golem_registry_service::repo::component::{ComponentRepo, DbComponentRepo};
 use golem_registry_service::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
 use golem_registry_service::repo::environment::{
@@ -100,6 +114,7 @@ use golem_registry_service::repo::environment::{
 };
 use golem_registry_service::repo::environment_tool_grant::EnvironmentToolGrantRepoError;
 use golem_registry_service::repo::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantRepoError;
+use golem_registry_service::repo::limit::{DbLimitRepo, LimitRepo, LimitRepoError};
 use golem_registry_service::repo::model::account::{
     AccountDeletionHoldRecord, AccountExtRevisionRecord, AccountRepoError, AccountRevisionRecord,
 };
@@ -163,7 +178,12 @@ use golem_registry_service::repo::tool_middleware_release::{
 use golem_registry_service::repo::tool_release::{DbToolReleaseRepo, ToolReleaseRepoError};
 use golem_registry_service::repo::volume::{DbVolumeRepo, VolumeRepo, VolumeRepoError};
 use golem_registry_service::services::card_store::{CardStoreError, CardStoreService};
+use golem_registry_service::services::card_token::{
+    CardTokenError, CardTokenOptions, CardTokenRecoveryLog, CardTokenService,
+    NoopCardTokenRecoveryLog,
+};
 use golem_registry_service::services::component_object_store::ComponentObjectStore;
+use golem_registry_service::services::limit::{LimitService, LimitServiceError};
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_registry_service::services::registry_change_notifier::{
     RegistryChangeNotifier, SqliteRegistryChangeNotifier,
@@ -185,9 +205,10 @@ use golem_schema::http::{CustomHttpMethod, FileMapping, LiteralSegment};
 use golem_service_base::clients::registry::ResourceUsageMetering;
 use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
 use golem_service_base::db::{postgres::PostgresPool, sqlite::SqlitePool};
+use golem_service_base::model::auth::Authorizer;
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::repo::Blob;
-use golem_service_base::repo::{NumericU64, SqlDateTime};
+use golem_service_base::repo::{NumericU64, RepoResult, SqlDateTime};
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::{
     BlobMetadata, BlobMissingError, BlobRangeStream, BlobStorage, BlobStorageBackend,
@@ -195,9 +216,11 @@ use golem_service_base::storage::blob::{
 };
 use heck::ToKebabCase;
 use jiff::Timestamp;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::default::Default;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use strum::IntoEnumIterator;
@@ -530,6 +553,7 @@ fn package_test_config(wasm: String) -> golem_package::PackageConfig {
             PackageComponent {
                 wasm,
                 metadata: ExtractedComponentMetadata {
+                    oplog_processor_config: None,
                     agent_types: vec![],
                     tools: vec![],
                     tool_middlewares: vec![],
@@ -1719,6 +1743,783 @@ fn card_store_v2(deps: &Deps) -> (CardStoreService, GolemIssuer) {
         TestDb::Sqlite(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
     };
     (CardStoreService::new(repo, issuer.clone()), issuer)
+}
+
+struct LimitFacts {
+    issuer: String,
+    accounts: Vec<(AccountId, AccountPath)>,
+    environments: Vec<(EnvironmentId, EnvironmentPlace)>,
+    agents: Vec<(golem_common::model::AgentId, AgentPlace)>,
+}
+
+impl LimitFacts {
+    fn new(issuer: &GolemIssuer) -> Self {
+        Self {
+            issuer: issuer.to_string(),
+            accounts: (1..=4)
+                .zip(["/acme", "/acme/a", "/acme/a/shop", "/acme/ab"])
+                .map(|(id, path)| (AccountId(Uuid::from_u128(id)), path.parse().unwrap()))
+                .collect(),
+            environments: vec![(
+                EnvironmentId(Uuid::from_u128(10)),
+                EnvironmentPlace {
+                    account: "/acme/a".parse().unwrap(),
+                    application: ApplicationName("shop".into()),
+                    environment: EnvironmentName("prod".into()),
+                },
+            )],
+            agents: vec![],
+        }
+    }
+}
+
+impl Directory for LimitFacts {
+    fn golem_issuer(&self) -> &str {
+        &self.issuer
+    }
+    fn account_path(&self, id: &AccountId) -> Option<AccountPath> {
+        self.accounts
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, value)| value.clone())
+    }
+    fn environment(&self, id: &EnvironmentId) -> Option<EnvironmentPlace> {
+        self.environments
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, value)| value.clone())
+    }
+    fn agent(&self, id: &golem_common::model::AgentId) -> Option<AgentPlace> {
+        self.agents
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, value)| value.clone())
+    }
+    fn entity_owner(&self, _: Class, _: &EntityIdText) -> Option<EntityOwner> {
+        None
+    }
+}
+
+struct LimitAuthorizer(bool);
+
+#[async_trait]
+impl Authorizer for LimitAuthorizer {
+    async fn decide(&self, _: &AuthorizationRequest) -> Decision {
+        if self.0 {
+            Decision::Allow(Grantors::default())
+        } else {
+            Decision::Deny(Denial::Forbidden {
+                missing_grant: None,
+            })
+        }
+    }
+    async fn filter(&self, _: &AuthorizationRequest, targets: Vec<Target>) -> Vec<Target> {
+        targets
+    }
+    async fn scope(&self, _: &AuthorizationRequest) -> Scope {
+        Scope::default()
+    }
+}
+
+fn limit_store(deps: &Deps, issuer: &GolemIssuer) -> (Arc<dyn LimitRepo>, LimitService) {
+    let repo: Arc<dyn LimitRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbLimitRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbLimitRepo::logged(pool.clone())),
+    };
+    (repo.clone(), LimitService::new(repo, issuer.clone()))
+}
+
+fn limit_account(issuer: &str, id: u128) -> Principal {
+    Principal::Account(AccountPrincipal {
+        issuer: issuer.to_string(),
+        account_id: AccountId(Uuid::from_u128(id)),
+        authentication: AccountAuthentication::ApiToken,
+    })
+}
+
+fn limit_request(target: &v2::LimitTarget, principal: Principal) -> AuthorizationRequest {
+    let (operation, target) = match target {
+        v2::LimitTarget::Account(account_id) => (
+            CatalogOperation::LimitAccount,
+            Target::Account(AccountTarget {
+                account_id: *account_id,
+            }),
+        ),
+        v2::LimitTarget::AgentType {
+            environment_id,
+            agent_type,
+        } => (
+            CatalogOperation::LimitAgentType,
+            Target::AgentType(AgentTypeTarget {
+                environment_id: *environment_id,
+                agent_type: agent_type.clone(),
+            }),
+        ),
+        v2::LimitTarget::Tool {
+            environment_id,
+            tool_name,
+        } => (
+            CatalogOperation::LimitTool,
+            Target::Tool(ToolTarget {
+                environment_id: *environment_id,
+                tool_name: tool_name.clone(),
+            }),
+        ),
+        v2::LimitTarget::Agent {
+            agent_id,
+            fingerprint,
+        } => (
+            CatalogOperation::LimitAgent,
+            Target::Agent(AgentTarget {
+                environment_id: EnvironmentId(Uuid::from_u128(10)),
+                agent_type: AgentTypeName("Support".into()),
+                agent_id: *agent_id,
+                fingerprint: Some(*fingerprint),
+            }),
+        ),
+    };
+    AuthorizationRequest::new(
+        Caller {
+            original: principal.clone(),
+            immediate: principal,
+            tokens: vec![],
+        },
+        Operation::single(operation, Resource::None, target).unwrap(),
+    )
+}
+
+pub async fn test_limit_store_roundtrip_and_target_isolation(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    let targets = [
+        v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            agent_type: AgentTypeName("support".into()),
+        },
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(Uuid::from_u128(11)),
+            agent_type: AgentTypeName("support".into()),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            tool_name: "support".parse().unwrap(),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(Uuid::from_u128(11)),
+            tool_name: "support".parse().unwrap(),
+        },
+    ];
+    let mut limits = vec![];
+    for (n, target) in targets.iter().enumerate() {
+        assert_eq!(store.get(target).await.unwrap(), None);
+        let mut grant: v2::Grant = format!("filesystem(?agent) @ * : read : /data/{n}/**")
+            .parse()
+            .unwrap();
+        grant.agent_fingerprints.insert(
+            AgentId::from_parts(7, 15),
+            AgentFingerprint(Uuid::from_u128(75)),
+        );
+        let limit = v2::Limit::new(
+            target.clone(),
+            vec![grant],
+            vec![
+                format!("filesystem(?agent) @ * : read : /data/{n}/private/**")
+                    .parse()
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let request = limit_request(target, limit_account("https://external.example", 1));
+        store
+            .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
+            .await
+            .unwrap();
+        limits.push(limit);
+    }
+    for limit in &limits {
+        assert_eq!(store.get(&limit.target).await.unwrap(), Some(limit.clone()));
+    }
+    let empty = v2::Limit::new(targets[1].clone(), vec![], vec![]).unwrap();
+    let request = limit_request(&empty.target, limit_account("https://external.example", 1));
+    store
+        .set(empty.clone(), &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    assert_eq!(store.get(&empty.target).await.unwrap(), Some(empty.clone()));
+    assert_eq!(
+        store.get(&targets[2]).await.unwrap(),
+        Some(limits[2].clone())
+    );
+    for target in &targets {
+        let request = limit_request(target, limit_account("https://external.example", 1));
+        assert!(
+            store
+                .remove(target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .remove(target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get(target).await.unwrap(), None);
+    }
+}
+
+pub async fn test_limit_changes_require_owner_scope(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    let target = v2::LimitTarget::Account(AccountId(Uuid::from_u128(2)));
+    let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+    let request = limit_request(&target, limit_account(&issuer.to_string(), 1));
+    for target in [
+        target.clone(),
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            agent_type: AgentTypeName("Support".into()),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            tool_name: "git".parse().unwrap(),
+        },
+    ] {
+        let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+        let request = limit_request(&target, request.principal.clone());
+        store
+            .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
+            .await
+            .unwrap();
+        let replacement = v2::Limit::new(
+            target.clone(),
+            vec!["network(?account) @ * : connect : *:443".parse().unwrap()],
+            vec![],
+        )
+        .unwrap();
+        assert!(matches!(
+            store
+                .set(replacement, &request, &LimitAuthorizer(false), &facts)
+                .await,
+            Err(LimitServiceError::Denied(_))
+        ));
+        assert!(matches!(
+            store
+                .remove(&target, &request, &LimitAuthorizer(false), &facts)
+                .await,
+            Err(LimitServiceError::Denied(_))
+        ));
+        assert_eq!(store.get(&target).await.unwrap(), Some(limit));
+        if !matches!(target, v2::LimitTarget::Account(_)) {
+            store
+                .remove(&target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap();
+        }
+    }
+    let other = limit_request(
+        &v2::LimitTarget::Account(AccountId(Uuid::from_u128(3))),
+        request.principal.clone(),
+    );
+    assert!(matches!(
+        store
+            .set(limit.clone(), &other, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::InvalidRequest)
+    ));
+    assert!(matches!(
+        store
+            .remove(&target, &other, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::InvalidRequest)
+    ));
+    let mut wrong_operation = request.clone();
+    wrong_operation.operation = Operation::single(
+        CatalogOperation::UpdateAccount,
+        Resource::None,
+        Target::Account(AccountTarget {
+            account_id: AccountId(Uuid::from_u128(2)),
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        store
+            .set(
+                limit.clone(),
+                &wrong_operation,
+                &LimitAuthorizer(true),
+                &facts
+            )
+            .await,
+        Err(LimitServiceError::InvalidRequest)
+    ));
+    assert_eq!(store.get(&target).await.unwrap(), Some(limit));
+    store
+        .remove(&target, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let absent = v2::LimitTarget::Account(AccountId(Uuid::from_u128(4)));
+    let request = limit_request(&absent, request.principal);
+    assert!(matches!(
+        store
+            .remove(&absent, &request, &LimitAuthorizer(false), &facts)
+            .await,
+        Err(LimitServiceError::Denied(_))
+    ));
+}
+
+pub async fn test_limit_changes_refuse_self_and_enclosing_targets(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let mut facts = LimitFacts::new(&issuer);
+    let env = EnvironmentId(Uuid::from_u128(10));
+    let agent = AgentPrincipal::of_agent(
+        issuer.to_string(),
+        golem_common::model::AgentId::from_parts(7, 1),
+        golem_common::model::AgentFingerprint(Uuid::from_u128(99)),
+        AgentTypeName("Support".into()),
+        env,
+    );
+    let own_agent = v2::LimitTarget::Agent {
+        agent_id: agent.address,
+        fingerprint: agent.fingerprint,
+    };
+    facts.agents.push((
+        agent.address,
+        AgentPlace {
+            environment: facts.environment(&env).unwrap(),
+            agent_type: agent.agent_type.clone(),
+        },
+    ));
+    let own_type = v2::LimitTarget::AgentType {
+        environment_id: env,
+        agent_type: agent.agent_type.clone(),
+    };
+    let own_tool = v2::LimitTarget::Tool {
+        environment_id: env,
+        tool_name: "git".parse().unwrap(),
+    };
+    let tool = Principal::Tool(ToolPrincipal {
+        issuer: issuer.to_string(),
+        environment_id: env,
+        tool_name: "git".parse().unwrap(),
+    });
+    for (principal, targets) in [
+        (
+            limit_account(&issuer.to_string(), 2),
+            vec![
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
+            ],
+        ),
+        (
+            Principal::Agent(agent.clone()),
+            vec![
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
+                own_type.clone(),
+                own_agent,
+                v2::LimitTarget::Agent {
+                    agent_id: agent.address,
+                    fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(100)),
+                },
+            ],
+        ),
+        (
+            tool.clone(),
+            vec![
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
+                own_tool.clone(),
+            ],
+        ),
+    ] {
+        for target in targets {
+            let mut request = limit_request(&target, principal.clone());
+            request.caller.original = limit_account("https://external.example", 99);
+            assert!(matches!(
+                store
+                    .check_change(&target, &request, &LimitAuthorizer(true), &facts)
+                    .await,
+                Err(LimitServiceError::Denied(_))
+            ));
+            if !matches!(target, v2::LimitTarget::Agent { .. }) {
+                assert!(matches!(
+                    store
+                        .set(
+                            v2::Limit::new(target.clone(), vec![], vec![]).unwrap(),
+                            &request,
+                            &LimitAuthorizer(true),
+                            &facts
+                        )
+                        .await,
+                    Err(LimitServiceError::Denied(_))
+                ));
+                assert!(matches!(
+                    store
+                        .remove(&target, &request, &LimitAuthorizer(true), &facts)
+                        .await,
+                    Err(LimitServiceError::Denied(_))
+                ));
+                assert_eq!(store.get(&target).await.unwrap(), None);
+            }
+        }
+    }
+    for principal in [
+        limit_account(&issuer.to_string(), 2),
+        Principal::Agent(agent.clone()),
+        tool.clone(),
+    ] {
+        for id in [3, 4] {
+            let target = v2::LimitTarget::Account(AccountId(Uuid::from_u128(id)));
+            let request = limit_request(&target, principal.clone());
+            store
+                .check_change(&target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap();
+        }
+    }
+    let sibling = v2::LimitTarget::Account(AccountId(Uuid::from_u128(2)));
+    store
+        .check_change(
+            &sibling,
+            &limit_request(&sibling, limit_account(&issuer.to_string(), 4)),
+            &LimitAuthorizer(true),
+            &facts,
+        )
+        .await
+        .unwrap();
+    for (environment_id, name) in [
+        (EnvironmentId(Uuid::from_u128(11)), "Support"),
+        (env, "Other"),
+    ] {
+        let target = v2::LimitTarget::AgentType {
+            environment_id,
+            agent_type: AgentTypeName(name.into()),
+        };
+        store
+            .check_change(
+                &target,
+                &limit_request(&target, Principal::Agent(agent.clone())),
+                &LimitAuthorizer(true),
+                &facts,
+            )
+            .await
+            .unwrap();
+    }
+    for (environment_id, name) in [(EnvironmentId(Uuid::from_u128(11)), "git"), (env, "other")] {
+        let target = v2::LimitTarget::Tool {
+            environment_id,
+            tool_name: name.parse().unwrap(),
+        };
+        store
+            .check_change(
+                &target,
+                &limit_request(&target, tool.clone()),
+                &LimitAuthorizer(true),
+                &facts,
+            )
+            .await
+            .unwrap();
+    }
+    let unknown = v2::LimitTarget::Account(AccountId(Uuid::from_u128(999)));
+    let request = limit_request(&unknown, Principal::Agent(agent.clone()));
+    assert!(matches!(
+        store
+            .check_change(&unknown, &request, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
+    let foreign = LimitFacts::new(&GolemIssuer::generate());
+    let request = limit_request(&own_tool, limit_account(&issuer.to_string(), 1));
+    assert!(matches!(
+        store
+            .check_change(&own_tool, &request, &LimitAuthorizer(true), &foreign)
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
+    facts.environments.clear();
+    let target = v2::LimitTarget::Account(AccountId(Uuid::from_u128(1)));
+    let request = limit_request(&target, Principal::Agent(agent.clone()));
+    assert!(matches!(
+        store
+            .check_change(&target, &request, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
+    let external = Principal::Agent(AgentPrincipal {
+        issuer: "https://external.example".into(),
+        ..agent
+    });
+    let request = limit_request(&own_type, external);
+    store
+        .check_change(&own_type, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let external = Principal::Tool(ToolPrincipal {
+        issuer: "https://external.example".into(),
+        environment_id: env,
+        tool_name: "git".parse().unwrap(),
+    });
+    let request = limit_request(&own_tool, external);
+    store
+        .check_change(&own_tool, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let own_account = v2::LimitTarget::Account(AccountId(Uuid::from_u128(2)));
+    let request = limit_request(&own_account, limit_account("https://external.example", 2));
+    store
+        .check_change(&own_account, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+}
+
+pub async fn test_limit_survives_redeployment(deps: &Deps) {
+    let env = setup_resolve_env(deps).await;
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    let targets = [
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(env.environment_id),
+            agent_type: AgentTypeName("shared-name".into()),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(env.environment_id),
+            tool_name: "shared-name".parse().unwrap(),
+        },
+    ];
+    deps.full_deployment_repo
+        .deploy_current(
+            type_id_deployment(deps, &env, 2, "shared-name").await,
+            false,
+        )
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    for target in &targets {
+        store
+            .set(
+                v2::Limit::new(target.clone(), vec![], vec![]).unwrap(),
+                &limit_request(target, limit_account("https://external.example", 1)),
+                &LimitAuthorizer(true),
+                &facts,
+            )
+            .await
+            .unwrap();
+    }
+    deps.full_deployment_repo
+        .deploy_current(
+            type_id_deployment(deps, &env, 3, "shared-name").await,
+            false,
+        )
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    let (_, fresh) = limit_store(deps, &issuer);
+    for target in &targets {
+        assert_eq!(
+            fresh.get(target).await.unwrap(),
+            Some(v2::Limit::new(target.clone(), vec![], vec![]).unwrap())
+        );
+        let replacement = v2::Limit::new(
+            target.clone(),
+            vec!["network(?account) @ * : connect : *:443".parse().unwrap()],
+            vec![],
+        )
+        .unwrap();
+        fresh
+            .set(
+                replacement.clone(),
+                &limit_request(target, limit_account("https://external.example", 1)),
+                &LimitAuthorizer(true),
+                &facts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get(target).await.unwrap(), Some(replacement));
+    }
+}
+
+pub async fn test_limit_store_refuses_agent_rows(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (repo, store) = limit_store(deps, &issuer);
+    let before = limit_row_count(deps).await;
+    let mut facts = LimitFacts::new(&issuer);
+    let id = golem_common::model::AgentId::from_parts(7, 1);
+    facts.agents.push((
+        id,
+        AgentPlace {
+            environment: facts
+                .environment(&EnvironmentId(Uuid::from_u128(10)))
+                .unwrap(),
+            agent_type: AgentTypeName("Support".into()),
+        },
+    ));
+    let target = v2::LimitTarget::Agent {
+        agent_id: id,
+        fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(99)),
+    };
+    let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+    let request = limit_request(&target, limit_account("https://external.example", 1));
+    store
+        .check_change(&target, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let mut wrong = request.clone();
+    let other = v2::LimitTarget::Agent {
+        agent_id: id,
+        fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(100)),
+    };
+    wrong.operation = limit_request(&other, request.principal.clone()).operation;
+    assert!(matches!(
+        store
+            .check_change(&target, &wrong, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::InvalidRequest)
+    ));
+    facts.environments.push((
+        EnvironmentId(Uuid::from_u128(11)),
+        EnvironmentPlace {
+            account: "/acme/a".parse().unwrap(),
+            application: ApplicationName("shop".into()),
+            environment: EnvironmentName("staging".into()),
+        },
+    ));
+    let Target::Agent(place) = request.operation.parts()[0].target.clone() else {
+        unreachable!();
+    };
+    for wrong_place in [
+        AgentTarget {
+            agent_type: AgentTypeName("Other".into()),
+            ..place.clone()
+        },
+        AgentTarget {
+            environment_id: EnvironmentId(Uuid::from_u128(11)),
+            ..place
+        },
+    ] {
+        let mut wrong = request.clone();
+        wrong.operation = Operation::single(
+            CatalogOperation::LimitAgent,
+            Resource::None,
+            Target::Agent(wrong_place),
+        )
+        .unwrap();
+        assert!(matches!(
+            store
+                .check_change(&target, &wrong, &LimitAuthorizer(true), &facts)
+                .await,
+            Err(LimitServiceError::InvalidRequest)
+        ));
+    }
+    let unknown = v2::LimitTarget::Agent {
+        agent_id: golem_common::model::AgentId::from_parts(7, 2),
+        fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(99)),
+    };
+    assert!(matches!(
+        store
+            .check_change(
+                &unknown,
+                &limit_request(&unknown, request.principal.clone()),
+                &LimitAuthorizer(true),
+                &facts
+            )
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
+    assert!(matches!(
+        repo.get(&target).await,
+        Err(LimitRepoError::AgentLimit)
+    ));
+    assert!(matches!(
+        repo.set(&limit).await,
+        Err(LimitRepoError::AgentLimit)
+    ));
+    assert!(matches!(
+        repo.remove(&target).await,
+        Err(LimitRepoError::AgentLimit)
+    ));
+    assert!(matches!(
+        store.get(&target).await,
+        Err(LimitServiceError::AgentLimit)
+    ));
+    assert!(matches!(
+        store
+            .set(limit, &request, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::AgentLimit)
+    ));
+    assert!(matches!(
+        store
+            .remove(&target, &request, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::AgentLimit)
+    ));
+    assert_eq!(limit_row_count(deps).await, before);
+}
+
+pub async fn test_limit_store_accepts_the_longest_deployable_names(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    // Pseudo-random letters, so that PostgreSQL cannot compress the index row.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut name = |len: usize| -> String {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'a' + (state % 26) as u8)
+            })
+            .collect()
+    };
+    let environment_id = EnvironmentId(Uuid::from_u128(10));
+    // The longest names that the `environment_agent_type_ids` key accepts on PostgreSQL.
+    for target in [
+        v2::LimitTarget::AgentType {
+            environment_id,
+            agent_type: AgentTypeName(name(2664)),
+        },
+        v2::LimitTarget::Tool {
+            environment_id,
+            tool_name: name(2668).parse().unwrap(),
+        },
+    ] {
+        let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+        let request = limit_request(&target, limit_account("https://external.example", 1));
+        store
+            .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
+            .await
+            .unwrap();
+        assert_eq!(store.get(&target).await.unwrap(), Some(limit));
+        assert!(
+            store
+                .remove(&target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+async fn limit_row_count(deps: &Deps) -> i64 {
+    let count: (i64,) = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "limit_rows")
+            .fetch_one_as(sqlx::query_as("SELECT COUNT(*) FROM limits"))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "limit_rows")
+            .fetch_one_as(sqlx::query_as("SELECT COUNT(*) FROM limits"))
+            .await
+            .unwrap(),
+    };
+    count.0
 }
 
 fn stored_card_v2(ancestors: Vec<v2::CardId>) -> v2::Card {
@@ -18892,4 +19693,996 @@ pub async fn test_audit_staging_keeps_the_record_of_a_decision(deps: &Deps) {
         .unwrap()
         .unwrap();
     assert!(stored.to_audit_record().unwrap() == record);
+}
+
+/// Token values computed outside this code base from the token form: the 43 base62 digits of a
+/// 256-bit number, the 6 base62 digits of the CRC32 of those digits, and the SHA-256 of the whole
+/// value.
+const CARD_TOKEN_VECTORS: [(&str, &str); 4] = [
+    (
+        "golem_ct_00000000000000000000000000000000000000000002CZclj",
+        "b344d6da40ae68fa8ffa0473d3d27518871f196b00033af0cb778d397bf2cc8b",
+    ),
+    (
+        "golem_ct_00000000000000000000000000000000000000000010HNUPx",
+        "1be89e4b81f0491fcff55a2ead631ee3d90f07415817994ffa893aeef41d5c20",
+    ),
+    (
+        "golem_ct_yhjskwdA6OZ1AL1YmHWZWm8LLG7HjnuCA2j5rOw8Xp13sRzl1",
+        "b1d85d47d9f2cf8cf731c27f16fcef2790c3f2aad0e42ed6e927b5a7f41db6de",
+    ),
+    (
+        "golem_ct_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP",
+        "65e4015c9c95347ab42e676d6eeee2274511ec6a0c699b7edbe6d15458d78958",
+    ),
+];
+
+/// A value in the token form that no test stores.
+const ABSENT_CARD_TOKEN: &str = "golem_ct_ehv1hsdOHPxDuX3xn9YyIKbgl4yJuySCWzdimD4heup3lAlsO";
+
+/// A '-' in the random part, with the CRC32 of those 43 characters.
+const NON_ALPHABET_CARD_TOKEN: &str = "golem_ct_000000000000000000000000000000000000000000-0V0SnO";
+
+/// 2^256 with a correct checksum: one more than the largest random part.
+const OVERFLOWING_CARD_TOKEN: &str = "golem_ct_yhjskwdA6OZ1AL1YmHWZWm8LLG7HjnuCA2j5rOw8Xp21MwCft";
+
+fn card_token_repo(deps: &Deps) -> Arc<dyn CardTokenRepo> {
+    match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbCardTokenRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbCardTokenRepo::logged(pool.clone())),
+    }
+}
+
+fn card_token_service(repo: Arc<dyn CardTokenRepo>) -> CardTokenService {
+    CardTokenService::new(repo, Arc::new(NoopCardTokenRecoveryLog))
+}
+
+fn token_card_v2() -> v2::Card {
+    v2::Card {
+        token_permission: true,
+        ..stored_card_v2(Vec::new())
+    }
+}
+
+fn millis_from_now(delta: i64) -> GolemTimestamp {
+    GolemTimestamp::from((GolemTimestamp::now_utc().to_millis() as i64 + delta) as u64)
+}
+
+fn sha256_of(value: &str) -> [u8; 32] {
+    Sha256::digest(value.as_bytes()).into()
+}
+
+type CardTokenRow = (Vec<u8>, Vec<u8>, String, Option<String>, Option<Vec<u8>>);
+
+async fn card_token_row(deps: &Deps, id: CardTokenId) -> CardTokenRow {
+    let query = "SELECT value_hash, source_networks, card_id, maker, session FROM card_tokens WHERE token_id = $1";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "card_token_row")
+            .fetch_one_as(sqlx::query_as(query).bind(id.0))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "card_token_row")
+            .fetch_one_as(sqlx::query_as(query).bind(id.0))
+            .await
+            .unwrap(),
+    }
+}
+
+async fn card_token_lent_child_is_null(deps: &Deps, id: CardTokenId) -> bool {
+    let query = "SELECT lent_child IS NULL FROM card_tokens WHERE token_id = $1";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            let (null,): (bool,) = pool
+                .with_ro("test", "card_token_lent_child_is_null")
+                .fetch_one_as(sqlx::query_as(query).bind(id.0))
+                .await
+                .unwrap();
+            null
+        }
+        TestDb::Sqlite(pool) => {
+            let (null,): (bool,) = pool
+                .with_ro("test", "card_token_lent_child_is_null")
+                .fetch_one_as(sqlx::query_as(query).bind(id.0))
+                .await
+                .unwrap();
+            null
+        }
+    }
+}
+
+async fn clear_card_token_lent_child(deps: &Deps, id: CardTokenId) {
+    let query = "UPDATE card_tokens SET lent_child = NULL WHERE token_id = $1";
+    let updated = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_rw("test", "clear_card_token_lent_child")
+            .execute(sqlx::query(query).bind(id.0))
+            .await
+            .unwrap()
+            .rows_affected(),
+        TestDb::Sqlite(pool) => pool
+            .with_rw("test", "clear_card_token_lent_child")
+            .execute(sqlx::query(query).bind(id.0))
+            .await
+            .unwrap()
+            .rows_affected(),
+    };
+    assert_eq!(updated, 1);
+}
+
+fn invocation_v2() -> v2::InvocationRef {
+    let (agent_id, fingerprint) = agent_v2();
+    v2::InvocationRef::Agent {
+        agent_id,
+        fingerprint,
+        invocation_id: InvocationId(Uuid::new_v4()),
+    }
+}
+
+/// A lent child whose grants, exceptions, conditions, bounds and confinement differ from the
+/// defaults of the other test cards.
+fn lent_child_v2(lender: &v2::Card, invocation: &v2::InvocationRef, ordinal: u32) -> v2::Card {
+    v2::Card {
+        id: v2::CardId::Lent {
+            invocation: invocation.clone(),
+            ordinal,
+        },
+        ancestors: lender
+            .ancestors
+            .iter()
+            .cloned()
+            .chain([lender.id.clone()])
+            .collect(),
+        grants: vec!["filesystem(?agent) @ * : write : /data/**".parse().unwrap()],
+        except: vec![
+            "filesystem(?agent) @ * : write : /data/secret/**"
+                .parse()
+                .unwrap(),
+        ],
+        conditions: vec![v2::Condition::SourceNetworks(vec![
+            "192.168.0.0/16".parse().unwrap(),
+        ])],
+        bounds: vec![
+            v2::Bound::Time(millis_from_now(3_600_000)),
+            v2::Bound::Invocation(invocation.clone()),
+        ],
+        token_permission: true,
+        confinement: Some(invocation.clone()),
+        revoked_at: None,
+    }
+}
+
+/// A directory that knows no account, environment, agent or entity. A derivation that keeps its
+/// source's grants needs no fact from it.
+struct NoDirectory;
+
+impl v2::Directory for NoDirectory {
+    fn golem_issuer(&self) -> &str {
+        ""
+    }
+
+    fn account_path(&self, _: &AccountId) -> Option<AccountPath> {
+        None
+    }
+
+    fn environment(&self, _: &EnvironmentId) -> Option<v2::EnvironmentPlace> {
+        None
+    }
+
+    fn agent(&self, _: &AgentId) -> Option<v2::AgentPlace> {
+        None
+    }
+
+    fn entity_owner(&self, _: Class, _: &EntityIdText) -> Option<v2::EntityOwner> {
+        None
+    }
+}
+
+/// Counts the reads that reach the store.
+struct CountingCardTokenRepo {
+    inner: Arc<dyn CardTokenRepo>,
+    reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl CardTokenRepo for CountingCardTokenRepo {
+    async fn insert(&self, record: &CardTokenRecord) -> Result<(), CardTokenRepoError> {
+        self.inner.insert(record).await
+    }
+
+    async fn get(&self, id: CardTokenId) -> RepoResult<Option<CardTokenRecord>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(id).await
+    }
+
+    async fn get_by_value_hash(
+        &self,
+        value_hash: &[u8; 32],
+    ) -> RepoResult<Option<CardTokenRecord>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_by_value_hash(value_hash).await
+    }
+
+    async fn list_by_card(&self, card: &v2::CardId) -> RepoResult<Vec<CardTokenMetadata>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_by_card(card).await
+    }
+
+    async fn revoke(&self, id: CardTokenId, revoked_at: &SqlDateTime) -> RepoResult<bool> {
+        self.inner.revoke(id, revoked_at).await
+    }
+}
+
+/// A recovery log that can refuse its writes. Each write notes whether the token was still live
+/// in the store while the write was pending.
+struct FakeCardTokenRecoveryLog {
+    repo: Arc<dyn CardTokenRepo>,
+    fail: AtomicBool,
+    records: std::sync::Mutex<Vec<(CardTokenId, GolemTimestamp, bool)>>,
+}
+
+#[async_trait]
+impl CardTokenRecoveryLog for FakeCardTokenRecoveryLog {
+    async fn record_revocation(
+        &self,
+        id: CardTokenId,
+        revoked_at: GolemTimestamp,
+    ) -> Result<(), anyhow::Error> {
+        let live = self
+            .repo
+            .get(id)
+            .await
+            .unwrap()
+            .is_some_and(|record| record.token().revoked_at.is_none());
+        self.records.lock().unwrap().push((id, revoked_at, live));
+        if self.fail.load(Ordering::SeqCst) {
+            Err(anyhow::anyhow!("the recovery log is unavailable"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub async fn test_card_token_hash_only_and_metadata_listing(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    let card = token_card_v2();
+    let other_card = token_card_v2();
+    let first = service
+        .create(
+            &card,
+            Some(Pair::new("https://login.acme.example", "a\0b")),
+            CardTokenOptions {
+                expires_at: Some(
+                    GolemTimestamp::from_str("2999-01-01T00:00:00.123456789Z").unwrap(),
+                ),
+                source_networks: vec!["10.0.0.0/8".parse().unwrap()],
+                session: Some(SessionRef("s\0t".to_string())),
+            },
+        )
+        .await
+        .unwrap();
+    let second = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let other = service
+        .create(&other_card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    assert!(first.value.value() != second.value.value());
+
+    for created in [&first, &second, &other] {
+        let value = created.value.value();
+        let random_part = &value.as_bytes()["golem_ct_".len()..][..43];
+        let (hash, networks, card_id, maker, session) =
+            card_token_row(deps, created.metadata.id).await;
+        assert_eq!(hash, sha256_of(value).to_vec());
+        for column in [
+            networks,
+            card_id.into_bytes(),
+            maker.unwrap_or_default().into_bytes(),
+            session.unwrap_or_default(),
+        ] {
+            assert!(
+                !column.windows(random_part.len()).any(|w| w == random_part),
+                "a column holds the token value"
+            );
+        }
+        let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+        assert_eq!(resolved.token().id, created.metadata.id);
+        assert_eq!(resolved.token().value_hash, sha256_of(value));
+    }
+
+    assert_eq!(
+        first.metadata.expires_at,
+        Some(GolemTimestamp::from_str("2999-01-01T00:00:00.123Z").unwrap())
+    );
+    let mut expected = vec![first.metadata.clone(), second.metadata.clone()];
+    for _ in 0..6 {
+        expected.push(
+            service
+                .create(&card, None, CardTokenOptions::default())
+                .await
+                .unwrap()
+                .metadata,
+        );
+    }
+    expected.sort_by_key(|metadata| metadata.id);
+    assert_eq!(service.list_by_card(&card.id).await.unwrap(), expected);
+    assert_eq!(
+        service.list_by_card(&other_card.id).await.unwrap(),
+        vec![other.metadata.clone()]
+    );
+    assert_eq!(
+        service.list_by_card(&token_card_v2().id).await.unwrap(),
+        Vec::new()
+    );
+}
+
+pub async fn test_card_token_format_and_checksum(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let card = token_card_v2();
+
+    for _ in 0..3 {
+        let created = service
+            .create(&card, None, CardTokenOptions::default())
+            .await
+            .unwrap();
+        let value = created.value.value();
+        assert_eq!(value.len(), 58, "{value}");
+        let digits = value.strip_prefix("golem_ct_").unwrap();
+        assert!(digits.bytes().all(|b| b.is_ascii_alphanumeric()), "{value}");
+        let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+        assert_eq!(resolved.token().id, created.metadata.id);
+    }
+
+    for (value, hash_hex) in CARD_TOKEN_VECTORS {
+        let value_hash: [u8; 32] = hex::decode(hash_hex).unwrap().try_into().unwrap();
+        let token = v2::Token {
+            id: CardTokenId(Uuid::new_v4()),
+            value_hash,
+            card: card.id.clone(),
+            maker: None,
+            expires_at: None,
+            source_networks: Vec::new(),
+            session: None,
+            revoked_at: None,
+        };
+        match repo
+            .insert(&CardTokenRecord::new(token, None).unwrap())
+            .await
+        {
+            Ok(()) | Err(CardTokenRepoError::TokenAlreadyExists(_)) => {}
+            Err(error) => panic!("{error}"),
+        }
+        let resolved = service.resolve(&PresentedToken::new(value)).await.unwrap();
+        assert_eq!(
+            resolved.map(|record| record.token().value_hash),
+            Some(value_hash),
+            "{value}"
+        );
+    }
+}
+
+pub async fn test_card_token_malformed_values_do_not_read(deps: &Deps) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let service = card_token_service(Arc::new(CountingCardTokenRepo {
+        inner: card_token_repo(deps),
+        reads: reads.clone(),
+    }));
+    let valid = ABSENT_CARD_TOKEN;
+    let last = if valid.ends_with('O') { 'P' } else { 'O' };
+    let malformed = vec![
+        String::new(),
+        valid.replacen("golem_ct_", "golem_cx_", 1),
+        valid[..57].to_string(),
+        format!("{valid}0"),
+        format!(" {valid}"),
+        format!("{valid} "),
+        format!("{}\u{e9}{}", &valid[..20], &valid[22..]),
+        format!("{}-{}", &valid[..20], &valid[21..]),
+        format!("{}{last}", &valid[..57]),
+        OVERFLOWING_CARD_TOKEN.to_string(),
+        NON_ALPHABET_CARD_TOKEN.to_string(),
+    ];
+    for value in malformed {
+        assert!(
+            service
+                .resolve(&PresentedToken::new(value.clone()))
+                .await
+                .unwrap()
+                .is_none(),
+            "{value}"
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    assert!(
+        service
+            .resolve(&PresentedToken::new(valid))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+pub async fn test_card_token_unique_hash_and_id(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let card = token_card_v2();
+    let first = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let second = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let first_token = repo.get(first.metadata.id).await.unwrap().unwrap();
+    let second_token = repo.get(second.metadata.id).await.unwrap().unwrap();
+
+    let same_hash = v2::Token {
+        id: CardTokenId(Uuid::new_v4()),
+        card: token_card_v2().id,
+        ..first_token.token().clone()
+    };
+    assert!(matches!(
+        repo.insert(&CardTokenRecord::new(same_hash, None).unwrap())
+            .await,
+        Err(CardTokenRepoError::TokenAlreadyExists(_))
+    ));
+    let same_id = v2::Token {
+        value_hash: sha256_of(&Uuid::new_v4().to_string()),
+        card: token_card_v2().id,
+        ..second_token.token().clone()
+    };
+    assert!(matches!(
+        repo.insert(&CardTokenRecord::new(same_id.clone(), None).unwrap())
+            .await,
+        Err(CardTokenRepoError::TokenAlreadyExists(_))
+    ));
+
+    assert_eq!(
+        service.resolve(&first.value).await.unwrap(),
+        Some(first_token)
+    );
+    assert_eq!(
+        repo.get(second.metadata.id).await.unwrap(),
+        Some(second_token)
+    );
+    assert_eq!(
+        repo.get_by_value_hash(&same_id.value_hash).await.unwrap(),
+        None
+    );
+}
+
+pub async fn test_card_token_creation_rejects_invalid_card_or_expiry(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    let refusals = [
+        (stored_card_v2(Vec::new()), None),
+        (
+            v2::Card {
+                revoked_at: Some(millis_from_now(-1_000)),
+                ..token_card_v2()
+            },
+            None,
+        ),
+        (
+            v2::Card {
+                bounds: vec![v2::Bound::SelfBound],
+                ..token_card_v2()
+            },
+            None,
+        ),
+        (
+            v2::Card {
+                bounds: vec![
+                    v2::Bound::Time(millis_from_now(3_600_000)),
+                    v2::Bound::Time(millis_from_now(-1_000)),
+                ],
+                ..token_card_v2()
+            },
+            None,
+        ),
+    ];
+    let mut errors = Vec::new();
+    for (card, expires_at) in &refusals {
+        let error = service
+            .create(
+                card,
+                None,
+                CardTokenOptions {
+                    expires_at: *expires_at,
+                    ..CardTokenOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        errors.push(error.to_string());
+        assert_eq!(service.list_by_card(&card.id).await.unwrap(), Vec::new());
+    }
+    assert!(matches!(
+        errors.as_slice(),
+        [a, b, c, d] if a.contains("token permission")
+            && b.contains("revoked")
+            && c.contains("self bound")
+            && d.contains("ended")
+    ));
+
+    let end = millis_from_now(3_600_000);
+    let bounded = v2::Card {
+        bounds: vec![
+            v2::Bound::Time(millis_from_now(7_200_000)),
+            v2::Bound::Time(end),
+            v2::Bound::Time(millis_from_now(10_800_000)),
+        ],
+        ..token_card_v2()
+    };
+    for expires_at in [
+        GolemTimestamp::from(end.to_millis() + 1),
+        millis_from_now(-1_000),
+        GolemTimestamp::from_str("1969-12-31T23:59:59Z").unwrap(),
+    ] {
+        assert!(matches!(
+            service
+                .create(
+                    &bounded,
+                    None,
+                    CardTokenOptions {
+                        expires_at: Some(expires_at),
+                        ..CardTokenOptions::default()
+                    },
+                )
+                .await,
+            Err(CardTokenError::InvalidExpiry)
+        ));
+    }
+    assert_eq!(service.list_by_card(&bounded.id).await.unwrap(), Vec::new());
+
+    let unbounded = token_card_v2();
+    assert!(matches!(
+        service
+            .create(
+                &unbounded,
+                None,
+                CardTokenOptions {
+                    expires_at: Some(GolemTimestamp::from_str("9999-12-31T00:00:00Z").unwrap()),
+                    ..CardTokenOptions::default()
+                },
+            )
+            .await,
+        Err(CardTokenError::InvalidExpiry)
+    ));
+    assert_eq!(
+        service.list_by_card(&unbounded.id).await.unwrap(),
+        Vec::new()
+    );
+
+    let at_end = service
+        .create(
+            &bounded,
+            None,
+            CardTokenOptions {
+                expires_at: Some(end),
+                ..CardTokenOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let without_expiry = service
+        .create(&bounded, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(at_end.metadata.expires_at, Some(end));
+    assert_eq!(without_expiry.metadata.expires_at, None);
+    assert_eq!(service.list_by_card(&bounded.id).await.unwrap().len(), 2);
+}
+
+pub async fn test_card_token_revoke_preserves_card_and_first_time(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let (store, _) = card_store_v2(deps);
+    let card = token_card_v2();
+    store.store(card.clone()).await.unwrap();
+    let first = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let second = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+
+    assert!(service.revoke(first.metadata.id).await.unwrap());
+    let revoked_at = repo
+        .get(first.metadata.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .token()
+        .revoked_at;
+    assert!(revoked_at.is_some());
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!service.revoke(first.metadata.id).await.unwrap());
+    assert!(
+        !repo
+            .revoke(first.metadata.id, &SqlDateTime::now())
+            .await
+            .unwrap()
+    );
+    assert!(!service.revoke(CardTokenId(Uuid::new_v4())).await.unwrap());
+
+    let resolved = service.resolve(&first.value).await.unwrap().unwrap();
+    assert_eq!(resolved.token().revoked_at, revoked_at);
+    assert_eq!(
+        repo.get(second.metadata.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .token()
+            .revoked_at,
+        None
+    );
+    assert_eq!(service.list_by_card(&card.id).await.unwrap().len(), 2);
+    assert_eq!(store.get(&card.id).await.unwrap(), Some(card.clone()));
+    assert!(!store.is_revoked(&card).await.unwrap());
+}
+
+pub async fn test_card_token_recovery_failure_prevents_revoke(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let recovery = Arc::new(FakeCardTokenRecoveryLog {
+        repo: repo.clone(),
+        fail: AtomicBool::new(true),
+        records: std::sync::Mutex::new(Vec::new()),
+    });
+    let service = CardTokenService::new(repo.clone(), recovery.clone());
+    let created = service
+        .create(&token_card_v2(), None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let id = created.metadata.id;
+
+    assert!(matches!(
+        service.revoke(id).await,
+        Err(CardTokenError::RecoveryRecord(_))
+    ));
+    assert_eq!(
+        service
+            .resolve(&created.value)
+            .await
+            .unwrap()
+            .unwrap()
+            .token()
+            .revoked_at,
+        None
+    );
+
+    recovery.fail.store(false, Ordering::SeqCst);
+    assert!(service.revoke(id).await.unwrap());
+    let records = recovery.records.lock().unwrap().clone();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|(record_id, _, live)| *record_id == id && *live)
+    );
+    assert_eq!(
+        repo.get(id).await.unwrap().unwrap().token().revoked_at,
+        Some(records[1].1)
+    );
+
+    assert!(!service.revoke(id).await.unwrap());
+    assert_eq!(recovery.records.lock().unwrap().len(), 2);
+}
+
+pub async fn test_card_token_keeps_typed_card_ids(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    let issuer = GolemIssuer::generate();
+    let (agent_id, fingerprint) = agent_v2();
+    let invocation = invocation_v2();
+    let confined = v2::Card {
+        ancestors: vec![v2::CardId::Stored(Uuid::new_v4())],
+        bounds: vec![v2::Bound::Invocation(invocation.clone())],
+        confinement: Some(invocation),
+        ..token_card_v2()
+    };
+    let initial = v2::CardId::Initial {
+        holder: tool_pair(&issuer),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(9),
+    };
+    for card in [
+        confined,
+        v2::Card {
+            id: initial,
+            ..token_card_v2()
+        },
+        v2::Card {
+            id: narrowing,
+            ..token_card_v2()
+        },
+    ] {
+        let card_id = card.id.clone();
+        let created = service
+            .create(&card, None, CardTokenOptions::default())
+            .await
+            .unwrap();
+        let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+        assert_eq!(resolved.token().card, card_id);
+        assert_eq!(resolved.lent_child(), None);
+        assert!(card_token_lent_child_is_null(deps, created.metadata.id).await);
+        assert_eq!(
+            service.list_by_card(&card_id).await.unwrap(),
+            vec![created.metadata]
+        );
+    }
+}
+
+pub async fn test_card_token_accepts_initial_cards_of_any_size(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    // Random text, so that no backend can compress it below its index entry limit.
+    let long = |prefix: &str| {
+        let mut text = prefix.to_string();
+        for _ in 0..250 {
+            text.push_str(&Uuid::new_v4().to_string());
+        }
+        text
+    };
+    let holder = Pair::new(long("https://login."), long(""));
+    let neighbour = Pair::new(holder.issuer.clone(), format!("{}-", holder.subject));
+    let declared_by = v2::TypeOrTool::Tool {
+        environment_id: EnvironmentId(Uuid::new_v4()),
+        tool_name: ToolName::try_from("pdf").unwrap(),
+    };
+    let initial = v2::CardId::Initial {
+        holder: holder.clone(),
+        declared_by: declared_by.clone(),
+    };
+    let other_initial = v2::CardId::Initial {
+        holder: neighbour,
+        declared_by,
+    };
+    let card = v2::Card {
+        id: initial.clone(),
+        ..token_card_v2()
+    };
+    let created = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .resolve(&created.value)
+            .await
+            .unwrap()
+            .unwrap()
+            .token()
+            .card,
+        initial
+    );
+    assert_eq!(
+        service.list_by_card(&initial).await.unwrap(),
+        vec![created.metadata]
+    );
+    assert_eq!(
+        service.list_by_card(&other_initial).await.unwrap(),
+        Vec::new()
+    );
+}
+
+pub async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let (store, _) = card_store_v2(deps);
+    let root = token_card_v2();
+    let lender = v2::Card {
+        token_permission: true,
+        ..derived_card_v2(&[&root])
+    };
+    store.store(root.clone()).await.unwrap();
+    store.store(lender.clone()).await.unwrap();
+    let invocation = invocation_v2();
+    let derived = root
+        .derive(
+            v2::Derivation {
+                grants: root.grants.clone(),
+                expires_in: Some(std::time::Duration::from_secs(3_600)),
+                ..v2::Derivation::default()
+            },
+            v2::CardId::Stored(Uuid::new_v4()),
+            "2030-01-02T02:04:05.006789Z".parse().unwrap(),
+            &NoDirectory,
+        )
+        .unwrap();
+    let mut child = lent_child_v2(&lender, &invocation, 3);
+    child.bounds.extend(derived.bounds);
+    assert_eq!(child.ancestors, vec![root.id.clone(), lender.id.clone()]);
+
+    let created = service
+        .create(&child, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let id = created.metadata.id;
+    let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+    assert_eq!(resolved.token().card, child.id);
+    assert_eq!(resolved.lent_child(), Some(&child));
+    assert!(!card_token_lent_child_is_null(deps, created.metadata.id).await);
+    assert_eq!(
+        repo.get(created.metadata.id).await.unwrap(),
+        Some(resolved.clone())
+    );
+    assert_eq!(
+        service.list_by_card(&child.id).await.unwrap(),
+        vec![created.metadata]
+    );
+    assert!(matches!(
+        store.get(&child.id).await,
+        Err(CardStoreError::Store(CardStoreRepoError::NotStored(_)))
+    ));
+
+    let copy = resolved.lent_child().unwrap();
+    assert!(!store.is_revoked(copy).await.unwrap());
+    assert!(store.revoke(&root.id).await.unwrap());
+    assert!(store.is_revoked(copy).await.unwrap());
+
+    let token = resolved.token().clone();
+    let sibling = lent_child_v2(&lender, &invocation, 4);
+    let elsewhere = v2::Card {
+        confinement: Some(invocation_v2()),
+        ..child.clone()
+    };
+    let refusals = [
+        (token.clone(), None),
+        (token.clone(), Some(sibling)),
+        (token.clone(), Some(elsewhere.clone())),
+        (
+            token.clone(),
+            Some(v2::Card {
+                confinement: None,
+                ..child.clone()
+            }),
+        ),
+        (
+            token.clone(),
+            Some(v2::Card {
+                bounds: vec![v2::Bound::Invocation(invocation_v2())],
+                ..child.clone()
+            }),
+        ),
+        (
+            v2::Token {
+                card: lender.id.clone(),
+                ..token.clone()
+            },
+            Some(child.clone()),
+        ),
+    ];
+    for (token, lent_child) in refusals {
+        assert!(matches!(
+            CardTokenRecord::new(token, lent_child),
+            Err(CardTokenRepoError::InvalidLentChild(..))
+        ));
+    }
+
+    assert!(matches!(
+        service
+            .create(&elsewhere, None, CardTokenOptions::default())
+            .await,
+        Err(CardTokenError::Store(CardTokenRepoError::InvalidLentChild(
+            ..
+        )))
+    ));
+    assert_eq!(service.list_by_card(&child.id).await.unwrap().len(), 1);
+
+    let mut precise = lent_child_v2(&lender, &invocation, 5);
+    precise.bounds.push(v2::Bound::Time(
+        "2090-01-02T03:04:05.006789Z".parse().unwrap(),
+    ));
+    assert!(matches!(
+        service
+            .create(&precise, None, CardTokenOptions::default())
+            .await,
+        Err(CardTokenError::TimeBoundPrecision)
+    ));
+    assert_eq!(service.list_by_card(&precise.id).await.unwrap(), Vec::new());
+    assert!(matches!(
+        CardTokenRecord::new(
+            v2::Token {
+                card: precise.id.clone(),
+                ..token.clone()
+            },
+            Some(precise.clone()),
+        ),
+        Err(CardTokenRepoError::InvalidLentChild(..))
+    ));
+
+    clear_card_token_lent_child(deps, id).await;
+    assert!(repo.get(id).await.is_err());
+    assert!(service.resolve(&created.value).await.is_err());
+}
+
+pub async fn test_card_token_final_outcome_ends_only_child_tokens(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let recovery = Arc::new(FakeCardTokenRecoveryLog {
+        repo: repo.clone(),
+        fail: AtomicBool::new(true),
+        records: std::sync::Mutex::new(Vec::new()),
+    });
+    let service = CardTokenService::new(repo.clone(), recovery.clone());
+    let lender = token_card_v2();
+    let child = lent_child_v2(&lender, &invocation_v2(), 0);
+    let other = lent_child_v2(&lender, &invocation_v2(), 0);
+    let mut tokens = Vec::new();
+    for card in [&child, &child, &child, &other] {
+        tokens.push(
+            service
+                .create(card, None, CardTokenOptions::default())
+                .await
+                .unwrap()
+                .metadata
+                .id,
+        );
+    }
+    let revoked_at = |id| {
+        let repo = repo.clone();
+        async move { repo.get(id).await.unwrap().unwrap().token().revoked_at }
+    };
+    let at = GolemTimestamp::from_str("2026-01-02T03:04:05.006007008Z").unwrap();
+    let stored_at = GolemTimestamp::from_str("2026-01-02T03:04:05.006Z").unwrap();
+
+    assert!(matches!(
+        service.end_lent_child(&lender.id, at).await,
+        Err(CardTokenError::NotLentChild)
+    ));
+    for unstorable in ["1969-12-31T23:59:59Z", "9999-12-31T00:00:00Z"] {
+        assert!(matches!(
+            service
+                .end_lent_child(&child.id, GolemTimestamp::from_str(unstorable).unwrap())
+                .await,
+            Err(CardTokenError::InvalidRevocationTime)
+        ));
+    }
+    assert!(recovery.records.lock().unwrap().is_empty());
+    assert!(matches!(
+        service.end_lent_child(&child.id, at).await,
+        Err(CardTokenError::RecoveryRecord(_))
+    ));
+    for id in &tokens {
+        assert_eq!(revoked_at(*id).await, None);
+    }
+
+    recovery.fail.store(false, Ordering::SeqCst);
+    assert!(service.revoke(tokens[1]).await.unwrap());
+    let first_revocation = revoked_at(tokens[1]).await;
+    assert!(first_revocation.is_some_and(|first| first != stored_at));
+
+    assert_eq!(service.end_lent_child(&child.id, at).await.unwrap(), 2);
+    assert_eq!(revoked_at(tokens[0]).await, Some(stored_at));
+    assert_eq!(revoked_at(tokens[1]).await, first_revocation);
+    assert_eq!(revoked_at(tokens[2]).await, Some(stored_at));
+    assert_eq!(revoked_at(tokens[3]).await, None);
+
+    let records = recovery.records.lock().unwrap().len();
+    assert_eq!(service.end_lent_child(&child.id, at).await.unwrap(), 0);
+    assert_eq!(service.end_lent_child(&other.id, at).await.unwrap(), 1);
+    assert_eq!(revoked_at(tokens[3]).await, Some(stored_at));
+    let recorded = recovery.records.lock().unwrap().clone();
+    assert_eq!(recorded.len(), records + 1);
+    assert!(
+        recorded
+            .iter()
+            .filter(|(id, _, _)| *id != tokens[1])
+            .all(|(_, time, live)| *time == stored_at && *live)
+    );
 }

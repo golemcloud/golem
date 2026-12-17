@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::workerctx::EntityCallIdentity;
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
@@ -27,10 +28,16 @@ impl PrimaryInvocationBody {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// Installs the entity invocation that this Store runs, with the identity of its call, or
+    /// removes the invocation with that identity. The caller and the tool that a middleware layer
+    /// wraps enter with the invocation, before the Store starts the component, so that code which
+    /// runs while the component starts reads the caller and calls out as the wrapped tool too. Both
+    /// leave with the invocation, so that the code of the call never runs without them.
     pub fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError> {
+        let (scope, identity) = scope.unzip();
         match (&self.runtime, &self.entity_invocation_scope, &scope) {
             (OwnerRuntime::Agent, _, Some(_)) => Err(WorkerExecutorError::runtime(
                 "Cannot install an entity invocation scope in the primary Store",
@@ -76,6 +83,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     self.state.entity_logical_key_position =
                         scope.logical_key_positions().then_some(OplogIndex::INITIAL);
                 } else {
+                    self.set_invocation_caller(None);
                     self.state.clear_current_idempotency_key();
                     self.state.entity_logical_key_position = None;
                 }
@@ -103,6 +111,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 self.state.authority_mut().invalidate();
                 self.rederive_agent_effective_surface_from_wallet();
                 self.entity_invocation_scope = scope;
+                if let Some(EntityCallIdentity {
+                    caller,
+                    middleware_wrapped_tool,
+                }) = identity
+                {
+                    self.set_invocation_caller(Some(caller));
+                    self.state
+                        .loop_invocation_state_mut()
+                        .middleware_wrapped_tool = middleware_wrapped_tool.map(Box::new);
+                }
                 Ok(())
             }
         }
@@ -171,17 +189,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    /// Installs the tool that the running middleware layer wraps, whose identity the layer's own
-    /// calls carry.
-    pub(crate) fn set_middleware_wrapped_tool(
-        &mut self,
-        binding: Option<golem_common::model::tool::CompiledToolBinding>,
-    ) {
-        self.state
-            .loop_invocation_state_mut()
-            .middleware_wrapped_tool = binding.map(Box::new);
-    }
-
     /// Installs the ID of the invocation the loop runs, or removes it when `running` is false.
     pub(crate) fn set_invocation_id(&mut self, running: bool) -> Result<(), WorkerExecutorError> {
         let invocation_id = running
@@ -218,17 +225,24 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// agent itself in both roles for code that no invocation started. It never answers with the
     /// caller of another invocation that runs at the same time.
     ///
-    /// An open invocation whose caller is not installed yet also gets the agent itself in both
-    /// roles. That happens while a tool Store instantiates its component under the tool's
-    /// invocation, before the tool call installs its caller.
-    pub(crate) fn invocation_caller(&self) -> Caller {
+    /// The executor installs the caller of every invocation before the invocation's code runs, so
+    /// an open invocation without a caller is an executor error, never the agent itself.
+    pub(crate) fn invocation_caller(&self) -> anyhow::Result<Caller> {
         outgoing_caller::running_code_caller(
             &self.state.invocations,
             &self.state.invocation_callers,
             self.state.attribution.resolve(),
             || self.self_principal(),
         )
-        .unwrap_or_else(|_| Caller::entry(self.self_principal()))
+        .map_err(outgoing_caller::MissingCaller::into_host_error)
+    }
+
+    /// The caller that this Store holds for the invocation that its loop runs, as the executor
+    /// installed it. Tests read it at the Store's cleanup boundary.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn installed_invocation_caller(&self) -> Option<Caller> {
+        let invocations = &self.state.invocations;
+        invocations.get(Some(invocations.loop_key())).caller.clone()
     }
 
     /// This agent as a principal.
@@ -241,8 +255,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// The caller that a call made now by the code of this Store gets: an agent call, a create,
     /// a schedule, a fork or a tool call. Compute it when the call is made, never inside a task
     /// that the call spawns, so that every retry of the call carries the same caller.
-    pub(crate) fn outgoing_caller(&self) -> Caller {
-        outgoing_caller::outgoing_caller(&self.invocation_caller(), &self.calling_code())
+    pub(crate) fn outgoing_caller(&self) -> anyhow::Result<Caller> {
+        Ok(outgoing_caller::outgoing_caller(
+            &self.invocation_caller()?,
+            &self.calling_code(),
+        ))
     }
 
     /// How the code of this Store appears to what it calls: the agent in its own Store, the tool

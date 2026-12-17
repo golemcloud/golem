@@ -15,6 +15,7 @@
 use super::replay_state::{OrderingPointReplay, ReplayDeliveryBarrier};
 use super::*;
 use crate::worker::suspension::GuestBlockWaiter;
+use golem_common::base_model::path::escape_file_path;
 
 /// Lists the node at `path` in the filesystem generation of `generation_handle`: the node itself for
 /// a file, its entries for a directory. Symlinks are followed.
@@ -124,7 +125,7 @@ pub(in crate::durable_host) fn component_file_node(
 
     let name = relative
         .file_name()
-        .map(|name| name.to_string_lossy().to_string())
+        .map(|name| escape_file_path(name.as_encoded_bytes()))
         .unwrap_or_else(|| "/".to_string());
     let last_modified = attributes.modified.unwrap_or(SystemTime::UNIX_EPOCH);
     let details = match attributes.kind {

@@ -16,7 +16,7 @@ use crate::base_model::caller::test_support::{account_principal, sample_caller, 
 use crate::base_model::caller::{Caller, Claims, Principal, UserPrincipal};
 use crate::base_model::component::PluginInstallationId;
 use crate::base_model::tool::ToolName;
-use crate::model::agent::{AgentMode, OwnerKind};
+use crate::model::agent::{AgentMode, OwnerKind, TypedAgentConfigEntry};
 use crate::model::card::{InvocationWalletPin, WalletVersionToken};
 use crate::model::component::{ComponentRevision, InstalledPlugin, PluginPriority};
 use crate::model::deployment::DeploymentRevision;
@@ -513,10 +513,13 @@ fn a_nested_batch_reaches_a_processor_without_the_installation_parameters() {
     let entry = started(serialized_inline(
         StoredAgentInvocationPayload::ProcessOplogEntries {
             account_id: AccountId(Uuid::from_u128(0xacc0)),
-            config: vec![(
-                "target".to_string(),
-                String::from_utf8(PARAMETER_MARKER.to_vec()).unwrap(),
-            )],
+            config: vec![TypedAgentConfigEntry {
+                path: vec!["target".to_string()],
+                value: String::from_utf8(PARAMETER_MARKER.to_vec())
+                    .unwrap()
+                    .into_typed_schema_value()
+                    .unwrap(),
+            }],
             metadata: guest_metadata(),
             first_entry_index: OplogIndex::INITIAL,
             entries: Vec::new(),
@@ -572,10 +575,6 @@ fn a_control_requester_reaches_a_processor_without_the_users_claims() {
     let requester = Box::new(sample_caller());
     let installation_id = PluginInstallationId(Uuid::from_u128(0x77));
     let entries = [
-        OplogEntry::Interrupted {
-            timestamp,
-            requester: Some(requester.clone()),
-        },
         OplogEntry::Resumed {
             timestamp,
             requester: Some(requester.clone()),
@@ -620,11 +619,7 @@ fn a_control_requester_reaches_a_processor_without_the_users_claims() {
         let received = entry.for_oplog_processor().unwrap();
 
         assert!(!holds_claims(&received), "{received:?}");
-        let (OplogEntry::Interrupted {
-            requester: Some(requester),
-            ..
-        }
-        | OplogEntry::Resumed {
+        let (OplogEntry::Resumed {
             requester: Some(requester),
             ..
         }

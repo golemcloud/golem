@@ -1252,7 +1252,7 @@ pub enum InvocationStatus {
     Waiting,
     /// Started and waiting to retry after a failure
     Retrying,
-    /// Started, and its agent was interrupted by an operator
+    /// Started, and Golem interrupted its agent, for example to clean up an unfinished HTTP request
     Interrupted,
     /// Finished with a result
     Completed,

@@ -223,26 +223,15 @@ pub async fn StreamingRpcCaller::benchmark_producer(
 }
 
 ///|
-#derive.golem_schema
-pub(all) struct ProduceInput {
-  chunk_count : UInt32
-  chunk_size : UInt32
-}
-
-///|
-#derive.golem_schema
-pub(all) struct ToolSummary {
-  chunks_read : UInt32
-  bytes_read : UInt64
-  output_closed : Bool
-}
-
-///|
 #derive.agent
-struct ToolStreamingCaller { name : String }
+struct ToolStreamingCaller {
+  name : String
+}
 
 ///|
-fn ToolStreamingCaller::new(name : String) -> Self { { name, } }
+fn ToolStreamingCaller::new(name : String) -> Self {
+  { name, }
+}
 
 ///|
 pub async fn ToolStreamingCaller::benchmark_producer(
@@ -250,15 +239,16 @@ pub async fn ToolStreamingCaller::benchmark_producer(
   chunk_count : UInt32,
   chunk_size : UInt32,
 ) -> StreamReport {
-  guard chunk_count > 0 && chunk_size > 0 else { abort("chunk dimensions must be positive") }
+  guard chunk_count > 0 && chunk_size > 0 else {
+    abort("chunk dimensions must be positive")
+  }
   let started = @clock.now()
-  let client = @tool.ToolClient::new("streaming")
+  let client = @streaming.StreamingClient::new()
   defer client.drop()
-  let input : ProduceInput = { chunk_count, chunk_size, }
-  let invocation : @tool.ToolInvocation[@tool.NoToolError] = match client.start(
-    ["produce"], @model.typed_schema_value_to_wit(@schema.try_into_typed_schema_value(input)),
-    None, true, false, fn(_, _) { None },
-  ) { Ok(value) => value; Err(_) => abort("tool start failed") }
+  let invocation = match client.produce(chunk_count, chunk_size) {
+    Ok(value) => value
+    Err(_) => abort("tool start failed")
+  }
   defer invocation.cancel()
   let stdout = invocation.stdout.unwrap()
   let mut bytes = 0UL
@@ -267,21 +257,31 @@ pub async fn ToolStreamingCaller::benchmark_producer(
     match stdout.read(65536) {
       None => break
       Some(chunk) => {
-        if bytes == 0 && !chunk.is_empty() { first = @clock.now() - started }
+        if bytes == 0 && !chunk.is_empty() {
+          first = @clock.now() - started
+        }
         for byte in chunk {
-          guard byte == ((bytes / chunk_size.to_uint64()) % 251).to_byte() else { abort("incorrect tool byte") }
+          guard byte == (bytes / chunk_size.to_uint64() % 251).to_byte() else {
+            abort("incorrect tool byte")
+          }
           bytes += 1
         }
       }
     }
   }
-  let result = match invocation.get() { Ok(value) => value; Err(_) => abort("tool result failed") }
-  let decoded : Result[ToolSummary, @tool.ToolError[@tool.NoToolError]] = @tool.decode_wire_result_value(result)
-  let summary = match decoded {
+  let summary = match invocation.get() {
     Ok(value) => value
-    Err(_) => abort("incorrect tool summary shape")
+    Err(_) => abort("tool result failed")
   }
   guard bytes == chunk_count.to_uint64() * chunk_size.to_uint64() &&
-    summary.chunks_read == chunk_count && summary.bytes_read == bytes && !summary.output_closed else { abort("incorrect tool summary") }
-  { first_chunk_nanos: first, total_nanos: @clock.now() - started, chunks_read: chunk_count, }
+    summary.chunks_read == chunk_count &&
+    summary.bytes_read == bytes &&
+    !summary.output_closed else {
+    abort("incorrect tool summary")
+  }
+  {
+    first_chunk_nanos: first,
+    total_nanos: @clock.now() - started,
+    chunks_read: chunk_count,
+  }
 }

@@ -1,0 +1,5 @@
+_build/
+target/
+.mooncakes/
+golem-temp/
+component/golem_*.mbt

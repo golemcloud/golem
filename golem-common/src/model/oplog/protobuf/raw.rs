@@ -767,11 +767,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 retrying_start_index: retrying_start_index.map(Into::into),
             }),
             OplogEntry::RecoverySucceeded { .. } => Entry::RecoverySucceeded(RawTimestampOnly {}),
-            OplogEntry::Interrupted { requester, .. } => {
-                Entry::Interrupted(golem_api_grpc::proto::golem::worker::RawInterruptedParameters {
-                    requester: requester.map(|requester| (*requester).into()),
-                })
-            }
+            OplogEntry::Interrupted { .. } => Entry::Interrupted(RawTimestampOnly {}),
             OplogEntry::Exited { .. } => Entry::Exited(RawTimestampOnly {}),
             OplogEntry::PendingAgentInvocation {
                 not_before,
@@ -1594,10 +1590,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(entry)
             }
             Entry::RecoverySucceeded(_) => Ok(OplogEntry::RecoverySucceeded { timestamp }),
-            Entry::Interrupted(p) => Ok(OplogEntry::Interrupted {
-                timestamp,
-                requester: optional_requester(p.requester)?,
-            }),
+            Entry::Interrupted(_) => Ok(OplogEntry::Interrupted { timestamp }),
             Entry::Exited(_) => Ok(OplogEntry::Exited { timestamp }),
             Entry::PendingAgentInvocation(p) => {
                 let invocation_id = p.invocation_id.ok_or("Missing invocation_id")?.into();

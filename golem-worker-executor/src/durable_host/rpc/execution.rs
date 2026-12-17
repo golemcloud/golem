@@ -422,6 +422,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     initial_freshness_disposition: InvocationFreshnessDisposition,
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
+    caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
 ) -> RpcTask {
     let retry_params = {
@@ -458,7 +459,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
         input,
         ctx.created_by(),
         *ctx.agent_id(),
-        ctx.outgoing_caller(),
+        caller,
         env,
         config,
         ctx.clone_as_inherited_stack(span_id),
@@ -542,12 +543,12 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     span_id: &SpanId,
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
+    caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
 ) -> RpcTask {
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
     let agent_id = *ctx.agent_id();
-    let caller = ctx.outgoing_caller();
     let stack = ctx.clone_as_inherited_stack(span_id);
     let activity = ctx.runtime_suspension.as_ref().map(|runtime| {
         runtime.rpc_activity(

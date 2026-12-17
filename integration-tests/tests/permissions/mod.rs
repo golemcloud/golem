@@ -588,7 +588,6 @@ async fn filesystem_permissions_enforce_recipient_isolation_across_recovery(
         "a denied write must not create its target"
     );
 
-    user.interrupt(&worker).await?;
     user.resume(&worker, false).await?;
     user.simulated_crash(&worker).await?;
     let recovered = user

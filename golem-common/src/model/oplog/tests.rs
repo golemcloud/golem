@@ -2018,11 +2018,29 @@ fn agent_invocation_settled_is_a_hint_and_roundtrips() {
 fn interrupted_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Interrupted(InterruptedParams {
         timestamp: Timestamp::now_utc().rounded(),
-        requester: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
     assert_eq!(entry, deserialized);
+}
+
+#[test]
+fn interrupted_records_only_its_timestamp() {
+    let with_requester = serde_json::json!({
+        "type": "Interrupted",
+        "timestamp": "2026-12-13T10:00:00.000Z",
+        "requester": {
+            "original": { "kind": "anonymous" },
+            "immediate": { "kind": "anonymous" },
+            "tokens": [],
+        },
+    });
+    let entry: PublicOplogEntry = serde_json::from_value(with_requester).unwrap();
+    let serialized: serde_json::Value = serde_json::from_str(&entry.to_json_string()).unwrap();
+    assert_eq!(
+        serialized,
+        serde_json::json!({ "type": "Interrupted", "timestamp": "2026-12-13T10:00:00.000Z" })
+    );
 }
 
 #[test]
@@ -5162,17 +5180,13 @@ fn plugin_description() -> PluginInstallationDescription {
     }
 }
 
-/// Every raw entry that records the requester of a control: the effects `Interrupted`,
-/// `Resumed`, `CancelPendingInvocation`, `Revert`, `ActivatePlugin` and `DeactivatePlugin`, and
-/// the hints `SimulatedCrash` and `ResumeRequested`.
+/// Every raw entry that records the requester of a control: the effects `Resumed`,
+/// `CancelPendingInvocation`, `Revert`, `ActivatePlugin` and `DeactivatePlugin`, and the hints
+/// `SimulatedCrash` and `ResumeRequested`.
 fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
     let timestamp = Timestamp::from(3_000);
     let requester = Box::new(requester.clone());
     vec![
-        OplogEntry::Interrupted {
-            timestamp,
-            requester: Some(requester.clone()),
-        },
         OplogEntry::Resumed {
             timestamp,
             requester: Some(requester.clone()),
@@ -5217,10 +5231,6 @@ fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
 fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
     let timestamp = Timestamp::from(3_000);
     vec![
-        PublicOplogEntry::Interrupted(InterruptedParams {
-            timestamp,
-            requester: Some(requester.clone()),
-        }),
         PublicOplogEntry::Resumed(ResumedParams {
             timestamp,
             requester: Some(requester.clone()),
@@ -5265,10 +5275,6 @@ fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
 fn raw_internal_records() -> Vec<OplogEntry> {
     let timestamp = Timestamp::from(3_000);
     vec![
-        OplogEntry::Interrupted {
-            timestamp,
-            requester: None,
-        },
         OplogEntry::Resumed {
             timestamp,
             requester: None,
@@ -5286,10 +5292,6 @@ fn raw_internal_records() -> Vec<OplogEntry> {
 fn public_internal_records() -> Vec<PublicOplogEntry> {
     let timestamp = Timestamp::from(3_000);
     vec![
-        PublicOplogEntry::Interrupted(InterruptedParams {
-            timestamp,
-            requester: None,
-        }),
         PublicOplogEntry::Resumed(ResumedParams {
             timestamp,
             requester: None,
@@ -5305,11 +5307,7 @@ fn public_internal_records() -> Vec<PublicOplogEntry> {
 
 fn control_requester_of(entry: &OplogEntry) -> &Caller {
     match entry {
-        OplogEntry::Interrupted {
-            requester: Some(requester),
-            ..
-        }
-        | OplogEntry::Resumed {
+        OplogEntry::Resumed {
             requester: Some(requester),
             ..
         }
@@ -5330,9 +5328,7 @@ fn control_requester_of(entry: &OplogEntry) -> &Caller {
 fn has_optional_requester(entry: &OplogEntry) -> bool {
     matches!(
         entry,
-        OplogEntry::Interrupted { .. }
-            | OplogEntry::Resumed { .. }
-            | OplogEntry::CancelPendingInvocation { .. }
+        OplogEntry::Resumed { .. } | OplogEntry::CancelPendingInvocation { .. }
     )
 }
 
@@ -5374,7 +5370,6 @@ fn control_records_round_trip_the_requester() {
 
         let mut without = proto;
         match without.entry.as_mut() {
-            Some(raw_oplog_entry::Entry::Interrupted(params)) => params.requester = None,
             Some(raw_oplog_entry::Entry::Resumed(params)) => params.requester = None,
             Some(raw_oplog_entry::Entry::CancelPendingInvocation(params)) => {
                 params.requester = None
@@ -5429,10 +5424,6 @@ fn control_records_round_trip_the_requester() {
 
             let mut without = proto;
             let required = match without.entry.as_mut() {
-                Some(oplog_entry::Entry::Interrupted(params)) => {
-                    params.requester = None;
-                    false
-                }
                 Some(oplog_entry::Entry::Resumed(params)) => {
                     params.requester = None;
                     false

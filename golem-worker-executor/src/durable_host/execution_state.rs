@@ -34,6 +34,7 @@ use crate::model::InvocationContext;
 use crate::services::card_interest::CardInterestContribution;
 use crate::worker::owner_lane::OwnerInvocationId;
 use golem_common::model::OwnedInvocationId;
+use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, EffectiveSurface, ScopeCard, StoredCard};
 use golem_common::model::invocation_context::SpanId;
@@ -452,6 +453,8 @@ pub struct InvocationExecutionState {
     /// so the batch's host calls skip the agent's permission checks. Set only while the
     /// executor-created `ProcessOplogEntries` call is dispatched.
     operator_authorized: bool,
+    /// Installation config captured in the durable input of an oplog processor batch.
+    processor_config: Vec<TypedAgentConfigEntry>,
     /// The fallback retry point: the index attached to an `Error` entry for a trap that happens
     /// outside any in-flight durable call. `begin_function`, transaction begin and the explicit
     /// HTTP and RPC retry-point writes maintain it, so it normally tracks the last persisted side
@@ -505,6 +508,18 @@ impl InvocationExecutionState {
     /// of an oplog-processor batch.
     pub fn authorize_by_operator(&mut self, authorized: bool) {
         self.operator_authorized = authorized;
+        if !authorized {
+            self.processor_config.clear();
+        }
+    }
+
+    pub(crate) fn set_processor_config(&mut self, config: Vec<TypedAgentConfigEntry>) {
+        self.processor_config = config;
+    }
+
+    pub(crate) fn processor_config(&self) -> Option<&[TypedAgentConfigEntry]> {
+        self.operator_authorized
+            .then_some(self.processor_config.as_slice())
     }
 
     pub fn streams(&self) -> &InvocationStreams {
@@ -530,6 +545,7 @@ impl Default for InvocationExecutionState {
             strictness: InvocationStrictness::Normal,
             read_only_method_name: None,
             operator_authorized: false,
+            processor_config: Vec::new(),
             retry_point: OplogIndex::INITIAL,
             http_call_count: 0,
             rpc_call_count: 0,
@@ -621,7 +637,7 @@ impl Invocations {
             entry.tail_work.reopen();
         } else {
             entry.tail_work = TailWorkTracker::default();
-            entry.operator_authorized = false;
+            entry.authorize_by_operator(false);
             entry.strictness = InvocationStrictness::Normal;
             entry.read_only_method_name = None;
             entry.trap_retry_scopes.clear();

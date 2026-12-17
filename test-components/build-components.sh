@@ -6,9 +6,9 @@ IFS=$'\n\t'
 rust_test_apps=("tool-streaming" "agent-initializer" "external-durable-streams" "agent-counters-v2" "trapped-leaf-observer" "agent-updates-v1" "agent-mcp" "agent-updates-v4" "tool-runtime-bypass" "agent-sdk-rust" "agent-counters" "agent-updates-v3" "initial-file-system" "scalability" "output-redaction" "host-api-tests" "agent-updates-v2" "oplog-processor" "audit-middleware" "agent-invocation-context" "http-tests" "fault-matrix-rust" "gc-heap" "snapshot-decline")
 ts_test_apps=("agent-constructor-parameter-echo" "agent-promise" "agent-sdk-ts" "agent-self-rpc" "agent-rpc" "tool-streaming-ts" "git-network-probe" "fault-matrix-ts")
 effect_test_apps=("tool-streaming-effect" "snapshot-sqlite-effect" "permissions-effect" "http-update-effect" "custom-durability-effect" "fault-matrix-effect")
-scala_test_apps=("tool-streaming-scala" "fault-matrix-scala" "static-config-scala")
-moonbit_test_apps=("tool-streaming-moonbit" "tool-streaming-moonbit-lifecycle-gol40" "agent-sdk-moonbit" "agent-config-moonbit" "fault-matrix-moonbit")
-go_test_apps=("agent-sdk-go" "agent-rpc-go" "tool-streaming-go" "fault-matrix-go")
+scala_test_apps=("tool-streaming-scala" "fault-matrix-scala" "static-config-scala" "oplog-processor-scala")
+moonbit_test_apps=("tool-streaming-moonbit" "tool-streaming-moonbit-lifecycle-gol40" "agent-sdk-moonbit" "agent-config-moonbit" "fault-matrix-moonbit" "oplog-processor-moonbit")
+go_test_apps=("agent-sdk-go" "agent-rpc-go" "tool-streaming-go" "fault-matrix-go" "oplog-processor-go")
 benchmark_apps=("benchmarks")
 
 RUST_CHUNKS=3 # Number of chunks to split rust apps into for parallel CI builds
@@ -504,6 +504,19 @@ fi
 
 if [ "$single_group" = "false" ] || [ "$group" = "effect" ]; then
   NODE_GROUP_LABEL="Effect" build_node_apps "${effect_test_apps[@]}"
+fi
+
+if [ "$clean_only" = false ] && [ "$check_only" = false ]; then
+  if { [ "$single_group" = false ] || [[ "$group" == ts || "$group" == ts-1 ]]; } &&
+    ! restore_fixture oplog-processor-js ts; then
+    node oplog-processor-js/build.mjs ts
+    stage_fixture oplog-processor-js ts
+  fi
+  if { [ "$single_group" = false ] || [ "$group" = effect ]; } &&
+    ! restore_fixture oplog-processor-js effect; then
+    node oplog-processor-js/build.mjs effect
+    stage_fixture oplog-processor-js effect
+  fi
 fi
 
 if [ "$single_group" = "false" ] || [ "$group" = "scala" ]; then

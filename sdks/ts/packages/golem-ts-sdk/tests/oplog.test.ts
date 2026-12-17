@@ -147,9 +147,8 @@ describe('oplog checkpoint enrichment', () => {
     };
     const invocationId = { highBits: 1n, lowBits: 2n };
     const raw: RawPublicOplogEntry[] = [
-      { tag: 'interrupted', val: { timestamp, requester } },
-      { tag: 'interrupted', val: { timestamp, requester: undefined } },
       { tag: 'resumed', val: { timestamp, requester } },
+      { tag: 'resumed', val: { timestamp, requester: undefined } },
       { tag: 'cancel-pending-invocation', val: { timestamp, invocationId, requester } },
       { tag: 'simulated-crash', val: { timestamp, requester } },
       { tag: 'resume-requested', val: { timestamp, requester } },
@@ -162,12 +161,15 @@ describe('oplog checkpoint enrichment', () => {
       raw.map((entry) => ({ attribution: { tag: 'agent' as const }, entry })),
     );
 
-    const [interrupted, internal, resumed, cancel, crash, resumeRequested, revert] =
-      enrichOplogEntries(environmentId, agentId, [], 99n).map((attributed) => attributed.entry);
+    const [resumed, internal, cancel, crash, resumeRequested, revert] = enrichOplogEntries(
+      environmentId,
+      agentId,
+      [],
+      99n,
+    ).map((attributed) => attributed.entry);
     if (
-      interrupted?.tag !== 'interrupted' ||
-      internal?.tag !== 'interrupted' ||
       resumed?.tag !== 'resumed' ||
+      internal?.tag !== 'resumed' ||
       cancel?.tag !== 'cancel-pending-invocation' ||
       crash?.tag !== 'simulated-crash' ||
       resumeRequested?.tag !== 'resume-requested' ||
@@ -178,7 +180,6 @@ describe('oplog checkpoint enrichment', () => {
     expect(internal.val.requester).toBeUndefined();
     expect(cancel.val.invocationId).toEqual(invocationId);
     for (const found of [
-      interrupted.val.requester,
       resumed.val.requester,
       cancel.val.requester,
       crash.val.requester,

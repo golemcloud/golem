@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::agentic::ExtendedAgentConfigDeclaration;
+use crate::golem_agentic::golem::agent::common::AgentConfigSource;
 use crate::golem_agentic::golem::agent::host::get_config_value;
 use crate::schema::wit::direct::{self, FromWire, WireSchema};
 use crate::schema::wit::wire;
-use crate::schema::{SchemaGraph, SchemaType, SecretSpec};
+use crate::schema::{SchemaGraph, SchemaType, SchemaValue, SecretSpec};
 use crate::secrets::GuestSecretHandle;
 use heck::ToLowerCamelCase;
 use std::collections::HashSet;
@@ -24,6 +24,15 @@ use std::marker::PhantomData;
 
 pub use crate::bindings::golem::secrets::types::SecretError;
 pub use crate::golem_agentic::golem::agent::host::ConfigValueError;
+
+#[derive(Clone)]
+pub struct ExtendedAgentConfigDeclaration {
+    pub source: AgentConfigSource,
+    pub path: Vec<String>,
+    pub value_type: SchemaGraph,
+    /// Native static data. An absent default differs from an option-none value.
+    pub default_value: Option<SchemaValue>,
+}
 
 #[derive(Debug)]
 pub enum SecretAccessError {
@@ -42,11 +51,9 @@ impl<T> Default for Config<T> {
 impl<T> Config<T> {
     /// Creates a config handle.
     ///
-    /// This exists primarily for SDK-generated code that materializes
-    /// `#[agent_config]` constructor parameters. User code should receive
-    /// `Config<T>` through constructor injection instead of constructing it
-    /// manually, because agent config metadata is only registered from
-    /// `#[agent_config]` constructor parameters.
+    /// Agents receive `Config<T>` through `#[agent_config]` constructor injection,
+    /// which registers the agent's config metadata. Oplog processors declare their
+    /// installation config separately and construct the handle to read it.
     pub fn new() -> Self {
         Self(PhantomData)
     }

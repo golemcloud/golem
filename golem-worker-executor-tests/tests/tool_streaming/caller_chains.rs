@@ -17,8 +17,8 @@
 //! appears as a caller.
 
 use super::support::{
-    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, StreamEvidence, extracted_metadata, merge_deployment,
-    set_filesystem_access,
+    CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, StreamEvidence, extracted_metadata,
+    merge_deployment, set_filesystem_access,
 };
 use super::*;
 use async_trait::async_trait;
@@ -68,6 +68,7 @@ async fn deploy_streaming_and_bash(
     provider_component: &ComponentDto,
     streaming: &PrecompiledComponent,
     bash: &PrecompiledComponent,
+    middleware: Option<(&RustMiddleware, &[&str])>,
 ) -> anyhow::Result<()> {
     let mut deployment: Option<ToolDeploymentState> = None;
     // The streaming tools run in the provider component that the tests read: a second stored
@@ -106,6 +107,9 @@ async fn deploy_streaming_and_bash(
     }
     let mut deployment = deployment.unwrap();
     set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    if let Some((middleware, names)) = middleware {
+        middleware.install(&mut deployment, "streaming", names);
+    }
     environment.set_tool_deployment(
         context.default_environment_id,
         caller_component.id,
@@ -150,6 +154,49 @@ impl ChainHarness {
         bash: &PrecompiledComponent,
         overrides: TestExecutorOverrides,
     ) -> anyhow::Result<Self> {
+        Self::start_inner(
+            last_unique_id,
+            deps,
+            streaming,
+            caller,
+            bash,
+            overrides,
+            &[],
+        )
+        .await
+    }
+
+    /// As [`ChainHarness::start`], with a chain of the Rust middlewares `middlewares`, outermost
+    /// first, around the `streaming` tool.
+    async fn start_with_middleware(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        streaming: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        bash: &PrecompiledComponent,
+        middlewares: &[&str],
+    ) -> anyhow::Result<Self> {
+        Self::start_inner(
+            last_unique_id,
+            deps,
+            streaming,
+            caller,
+            bash,
+            TestExecutorOverrides::default(),
+            middlewares,
+        )
+        .await
+    }
+
+    async fn start_inner(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        streaming: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        bash: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+        middlewares: &[&str],
+    ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
         let environment = Arc::new(TestEnvironmentStateService::default());
         let executor = start_with_overrides(
@@ -172,6 +219,19 @@ impl ChainHarness {
             .component_dep(&context.default_environment_id, streaming)
             .store()
             .await?;
+        let middleware = if middlewares.is_empty() {
+            None
+        } else {
+            Some(
+                RustMiddleware::store(
+                    &executor,
+                    &context.default_environment_id,
+                    deps,
+                    "golem-it:tool-streaming-rust-middleware",
+                )
+                .await?,
+            )
+        };
         deploy_streaming_and_bash(
             &executor,
             deps,
@@ -181,6 +241,9 @@ impl ChainHarness {
             &provider_component,
             streaming,
             bash,
+            middleware
+                .as_ref()
+                .map(|middleware| (middleware, middlewares)),
         )
         .await?;
         Ok(Self {
@@ -518,6 +581,156 @@ async fn a_chain_keeps_the_original_caller(
     for (name, recorded) in recorded {
         assert_eq!(recorded, agent_caller, "{name}");
     }
+    Ok(())
+}
+
+/// A tool's start-up code runs while the tool's Store starts the component, under the tool's
+/// invocation. It reads the tool call's caller, the same caller that the tool's body reads: the
+/// user as the original caller and the calling agent as the immediate caller. The provider is
+/// built with Rust 1.100 or newer, which runs its constructors while the component starts.
+#[test]
+#[timeout("3m")]
+async fn a_tools_start_up_code_reads_the_tool_calls_caller(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let user = callers::account(AccountId::new());
+    let a = harness.agent("start-up-a");
+
+    let view = harness
+        .run_mode("start-up-a", &user, "start-up-caller")
+        .await?;
+    let a_principal = harness.agent_principal(&a).await?;
+    let tool_caller = callers::caller_text(&with_immediate(&user, a_principal));
+    assert_eq!(view, format!("{tool_caller}\n{tool_caller}"));
+    Ok(())
+}
+
+/// A middleware's start-up code runs while the middleware's Store starts the component, under the
+/// tool call's invocation. Its calls carry the same identity as the calls of the middleware's body:
+/// the user as the original caller and the wrapped tool as the immediate caller. Each of the two
+/// calls creates a report agent, which records the caller of its creation. The middleware is built
+/// with Rust 1.100 or newer, which runs its constructors while the component starts.
+#[test]
+#[timeout("3m")]
+async fn a_middlewares_start_up_code_calls_out_as_the_wrapped_tool(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The Rust middleware component calls out only in the Stores of this agent.
+    const AGENT: &str = "middleware-outgoing-identity";
+    let harness = ChainHarness::start_with_middleware(
+        last_unique_id,
+        deps,
+        streaming,
+        caller,
+        bash,
+        &["outgoing-identity-probe"],
+    )
+    .await?;
+    let user = callers::account(AccountId::new());
+
+    harness.run_mode(AGENT, &user, "caller").await?;
+
+    let expected = with_immediate(&user, harness.streaming_tool());
+    for report in [format!("{AGENT}-start-up"), format!("{AGENT}-body")] {
+        let recorded = harness
+            .executor
+            .recorded_callers(&harness.report_agent(&report).agent_id)
+            .await;
+        let created = recorded
+            .iter()
+            .find(|(operation, _)| operation == "create")
+            .map(|(_, caller)| caller);
+        assert_eq!(created, Some(&expected), "{report}: {recorded:?}");
+    }
+    Ok(())
+}
+
+/// A task of a tool's body creates another agent after the body returned its result. The call
+/// keeps the tool call's caller: the user as the original caller and the tool as the immediate
+/// caller. This guard also passes without the caller leaving with the tool's invocation: the
+/// executor runs such a task only until its first pending call, before the call's caller is
+/// removed, and then disposes of the returned Store and drops that call.
+#[test]
+#[timeout("3m")]
+async fn a_tools_task_after_the_result_calls_out_with_the_tool_calls_caller(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let user = callers::account(AccountId::new());
+
+    let view = harness
+        .run_mode("late-a", &user, "late-create-agent:late-b")
+        .await?;
+    assert_eq!(view, "started");
+
+    let b = harness.report_agent("late-b");
+    let recorded = poll_until(
+        SETTLE_TIMEOUT,
+        SCHEDULED_CALL_POLL_INTERVAL,
+        "the late call to create its agent",
+        || async {
+            let recorded = harness.executor.recorded_callers(&b.agent_id).await;
+            if recorded.iter().any(|(name, _)| name == "create") {
+                Ok(Ok(recorded))
+            } else {
+                Ok(Err(format!("{recorded:?}")))
+            }
+        },
+    )
+    .await?;
+    let expected = with_immediate(&user, harness.streaming_tool());
+    for (name, recorded) in recorded {
+        assert_eq!(recorded, expected, "{name}");
+    }
+    Ok(())
+}
+
+/// A tool call's caller belongs to the tool's entity invocation until the tool's Store removes the
+/// invocation. The body returned, and the Store prepares its parent end: it still holds the caller
+/// of the call, the user as the original caller and the calling agent as the immediate caller.
+/// Once the Store removed the invocation, it holds no caller.
+#[test]
+#[timeout("3m")]
+async fn a_tools_caller_leaves_with_its_entity_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let user = callers::account(AccountId::new());
+    let a = harness.agent("scope-removal-a");
+    let mut removals = harness.executor.probe_entity_scope_removal(&a.agent_id);
+
+    harness.run_mode("scope-removal-a", &user, "caller").await?;
+
+    let removal = tokio::time::timeout(SETTLE_TIMEOUT, removals.recv())
+        .await?
+        .expect("the tool's Store removes its entity invocation");
+    let a_principal = harness.agent_principal(&a).await?;
+    assert_eq!(
+        removal.caller_before,
+        Some(with_immediate(&user, a_principal))
+    );
+    assert_eq!(removal.caller_after, None);
     Ok(())
 }
 

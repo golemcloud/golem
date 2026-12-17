@@ -9,6 +9,7 @@ import "golem/component/producers.proto";
 import "golem/component/linear_memory.proto";
 import "golem/common/empty.proto";
 import "golem/schema/agent.proto";
+import "golem/schema/schema.proto";
 import "golem/tool/tool.proto";
 
 message KnownExports {
@@ -32,6 +33,12 @@ message ComponentMetadata {
   map<string, ToolMiddlewareDeploymentMetadata> tool_middlewares = 15;
   map<string, uint32> agent_type_ids = 16;
   map<string, uint32> tool_type_ids = 17;
+  OplogProcessorConfigDeclaration oplog_processor_config = 18;
+}
+
+message OplogProcessorConfigDeclaration {
+  golem.schema.SchemaGraph schema = 1;
+  repeated golem.schema.AgentConfigDeclarationSchema fields = 2;
 }
 
 message ComponentProvisionConfig {

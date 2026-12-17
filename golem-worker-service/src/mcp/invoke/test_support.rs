@@ -635,10 +635,19 @@ impl WorkerClient for RecordingWorkerClient {
     async fn interrupt(
         &self,
         _: &AgentId,
-        _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
-        _: Option<Caller>,
+        _: AuthCtx,
+    ) -> WorkerResult<()> {
+        unimplemented!()
+    }
+
+    async fn simulate_crash(
+        &self,
+        _: &AgentId,
+        _: EnvironmentId,
+        _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -1142,7 +1151,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: ComponentRevision,
         _: golem_common::model::InvocationId,
         _: AccountId,
-        _: HashMap<String, String>,
+        _: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         _: golem_api_grpc::proto::golem::worker::AgentMetadata,
         _: OplogIndex,
         _: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,

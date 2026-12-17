@@ -144,6 +144,23 @@ export const sourceInputs = Effect.fn("fixtureCache.sourceInputs")(function*(roo
         }
       }
     }
+    // Application manifests can declare components from another directory, such as a tool
+    // provider whose metadata generates a client in this application.
+    const declared: string[] = []
+    for (const manifest of tracked.filter((p) => p.startsWith(`${component}/`) && basename(p) === "golem.yaml")) {
+      const document: unknown = Bun.YAML.parse(await fs.readFile(join(root, manifest), "utf8"))
+      const components: unknown = typeof document === "object" && document !== null && "components" in document
+        ? document.components
+        : undefined
+      if (typeof components !== "object" || components === null) continue
+      for (const spec of Object.values(components)) {
+        const dir: unknown = typeof spec === "object" && spec !== null && "dir" in spec ? spec.dir : undefined
+        if (typeof dir !== "string") continue
+        const path = resolve(root, dirname(manifest), dir)
+        if (!inside(root, path)) fail("component directory outside checkout")
+        declared.push(relative(root, path))
+      }
+    }
     // CLI migrations and generators can read embedded skills and templates. Keep
     // these broad inputs until their exported-WASM dependency contract is explicit.
     const roots = [
@@ -158,6 +175,7 @@ export const sourceInputs = Effect.fn("fixtureCache.sourceInputs")(function*(roo
       "dev-tools/go-bindgen",
       "dev-tools/go-bindgen-fixup",
       component,
+      ...declared,
       ...[...manifests].map((p) => relative(root, dirname(p)))
     ]
     const paths = tracked.filter((p) =>
