@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::environment::{EnvironmentError, EnvironmentService};
+use super::domain_registration::environment_owner;
+use super::environment::{EnvironmentError, EnvironmentService, environment_view_check};
 use crate::model::api_definition::BoundCompiledRoute;
 use crate::model::security_scheme::SecurityScheme;
 use crate::repo::deployment::DeploymentRepo;
@@ -21,11 +22,15 @@ use crate::repo::model::security_scheme::{
     SecuritySchemeAuthExtRevisionRecord, SecuritySchemeRepoError, SecuritySchemeRevisionRecord,
 };
 use crate::repo::security_scheme::SecuritySchemeRepo;
+use crate::services::decision::{
+    Decisions, environment_target, environment_target_of, hide_refusal,
+};
 use crate::services::registry_change_notifier::{
     RegistryChangeNotifier, RequiresNotificationSignalExt,
 };
-use golem_common::model::account::AccountEmail;
-use golem_common::model::application::ApplicationName;
+use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::application::{ApplicationId, ApplicationName};
+use golem_common::model::authority::{CatalogOperation, Operation, OperationShapeError, Resource};
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
     ClassPermissionTarget, EnvironmentSecuritySchemeName, EnvironmentSecuritySchemeResourcePattern,
@@ -66,43 +71,28 @@ pub enum SecuritySchemeError {
     InternalError(#[from] anyhow::Error),
 }
 
-pub(super) fn authorize_security_scheme_permission(
-    auth: &AuthCtx,
-    environment: &Environment,
-    name: Option<&SecuritySchemeName>,
+/// Today's check of `verb` on the security scheme `name` in the environment of `owner`.
+pub(super) fn security_scheme_check(
+    owner: EnvironmentOwnerPattern,
+    name: &SecuritySchemeName,
     verb: EnvironmentSecuritySchemeVerb,
-) -> Result<(), AuthorizationError> {
-    authorize_security_scheme_permission_for_owner(
-        auth,
-        EnvironmentOwnerPattern::Environment {
-            account: environment.owner_account_email.clone(),
-            application: environment.application_name.clone(),
-            environment: environment.name.clone(),
-        },
-        name,
-        verb,
-    )
+) -> PermissionTarget {
+    PermissionTarget::EnvironmentSecurityScheme(ClassPermissionTarget {
+        verb: Some(verb),
+        owner,
+        resource: EnvironmentSecuritySchemeResourcePattern::Name(EnvironmentSecuritySchemeName(
+            name.0.clone(),
+        )),
+    })
 }
 
-fn authorize_security_scheme_permission_for_owner(
-    auth: &AuthCtx,
-    owner: EnvironmentOwnerPattern,
-    name: Option<&SecuritySchemeName>,
-    verb: EnvironmentSecuritySchemeVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&PermissionTarget::EnvironmentSecurityScheme(
-        ClassPermissionTarget {
-            verb: Some(verb),
-            owner,
-            resource: name
-                .map(|name| {
-                    EnvironmentSecuritySchemeResourcePattern::Name(EnvironmentSecuritySchemeName(
-                        name.0.clone(),
-                    ))
-                })
-                .unwrap_or(EnvironmentSecuritySchemeResourcePattern::Any),
-        },
-    ))
+/// The decision's operation for listing the security schemes of `environment`.
+fn list_security_schemes(environment: &Environment) -> Result<Operation, OperationShapeError> {
+    Operation::single(
+        CatalogOperation::ListSecuritySchemes,
+        Resource::All,
+        environment_target_of(environment),
+    )
 }
 
 fn environment_owner_from_security_scheme(
@@ -144,6 +134,7 @@ pub struct SecuritySchemeService {
     environment_service: Arc<EnvironmentService>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
     strict_issuer_url_validation: bool,
+    decisions: Decisions,
 }
 
 impl SecuritySchemeService {
@@ -153,6 +144,7 @@ impl SecuritySchemeService {
         environment_service: Arc<EnvironmentService>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
         strict_issuer_url_validation: bool,
+        decisions: Decisions,
     ) -> Self {
         Self {
             security_scheme_repo,
@@ -160,7 +152,25 @@ impl SecuritySchemeService {
             environment_service,
             registry_change_notifier,
             strict_issuer_url_validation,
+            decisions,
         }
+    }
+
+    /// The environment `environment_id`, without an access check, as the parent of a security
+    /// scheme: a missing environment is "parent environment not found".
+    async fn parent_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Environment, SecuritySchemeError> {
+        self.environment_service
+            .get_unchecked(environment_id)
+            .await
+            .map_err(|err| match err {
+                EnvironmentError::EnvironmentNotFound(_) => {
+                    SecuritySchemeError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })
     }
 
     pub async fn create(
@@ -178,29 +188,27 @@ impl SecuritySchemeService {
                         .map_err(anyhow::Error::from)
                         .map_err(SecuritySchemeError::from)
                 },
-                || async {
-                    self.environment_service
-                        .get(environment_id, false, auth)
-                        .await
-                        .map_err(|err| match err {
-                            EnvironmentError::EnvironmentNotFound(_) => {
-                                SecuritySchemeError::ParentEnvironmentNotFound(environment_id)
-                            }
-                            other => other.into(),
-                        })
-                },
+                || self.parent_environment(environment_id),
             )
             .await?;
         let http_routing_epoch = http_routing_epoch.ok_or(
             SecuritySchemeError::ParentEnvironmentNotFound(environment_id),
         )?;
 
-        authorize_security_scheme_permission(
-            auth,
-            &environment,
-            Some(&data.name),
-            EnvironmentSecuritySchemeVerb::Create,
-        )?;
+        self.decisions
+            .decide_in_environment(
+                auth,
+                CatalogOperation::CreateSecurityScheme,
+                Resource::Name(data.name.0.clone()),
+                &environment,
+                vec![security_scheme_check(
+                    environment_owner(&environment),
+                    &data.name,
+                    EnvironmentSecuritySchemeVerb::Create,
+                )],
+                || SecuritySchemeError::ParentEnvironmentNotFound(environment_id),
+            )
+            .await?;
 
         if self.strict_issuer_url_validation {
             data.provider_type
@@ -264,7 +272,7 @@ impl SecuritySchemeService {
         update: SecuritySchemeUpdate,
         auth: &AuthCtx,
     ) -> Result<SecurityScheme, SecuritySchemeError> {
-        let (http_routing_epoch, (mut security_scheme, owner)) =
+        let (http_routing_epoch, record) =
             crate::services::capture_http_routing_epoch_before_snapshot(
                 async {
                     self.security_scheme_repo
@@ -272,19 +280,22 @@ impl SecuritySchemeService {
                         .await
                         .map_err(SecuritySchemeError::from)
                 },
-                || self.get_with_environment(security_scheme_id, auth),
+                || self.get_record(security_scheme_id),
             )
             .await?;
         let http_routing_epoch = http_routing_epoch.ok_or(
             SecuritySchemeError::SecuritySchemeNotFound(security_scheme_id),
         )?;
 
-        authorize_security_scheme_permission_for_owner(
+        self.decide_on_record(
             auth,
-            owner,
-            Some(&security_scheme.name),
-            EnvironmentSecuritySchemeVerb::Update,
-        )?;
+            CatalogOperation::UpdateSecurityScheme,
+            &record,
+            Some(EnvironmentSecuritySchemeVerb::Update),
+            security_scheme_id,
+        )
+        .await?;
+        let mut security_scheme: SecurityScheme = record.security_scheme.try_into()?;
 
         if update.current_revision != security_scheme.revision {
             return Err(SecuritySchemeError::ConcurrentUpdateAttempt);
@@ -355,7 +366,7 @@ impl SecuritySchemeService {
         current_revision: SecuritySchemeRevision,
         auth: &AuthCtx,
     ) -> Result<SecurityScheme, SecuritySchemeError> {
-        let (http_routing_epoch, (mut security_scheme, owner)) =
+        let (http_routing_epoch, record) =
             crate::services::capture_http_routing_epoch_before_snapshot(
                 async {
                     self.security_scheme_repo
@@ -363,19 +374,22 @@ impl SecuritySchemeService {
                         .await
                         .map_err(SecuritySchemeError::from)
                 },
-                || self.get_with_environment(security_scheme_id, auth),
+                || self.get_record(security_scheme_id),
             )
             .await?;
         let http_routing_epoch = http_routing_epoch.ok_or(
             SecuritySchemeError::SecuritySchemeNotFound(security_scheme_id),
         )?;
 
-        authorize_security_scheme_permission_for_owner(
+        self.decide_on_record(
             auth,
-            owner,
-            Some(&security_scheme.name),
-            EnvironmentSecuritySchemeVerb::Delete,
-        )?;
+            CatalogOperation::DeleteSecurityScheme,
+            &record,
+            Some(EnvironmentSecuritySchemeVerb::Delete),
+            security_scheme_id,
+        )
+        .await?;
+        let mut security_scheme: SecurityScheme = record.security_scheme.try_into()?;
 
         if current_revision != security_scheme.revision {
             return Err(SecuritySchemeError::ConcurrentUpdateAttempt);
@@ -415,8 +429,16 @@ impl SecuritySchemeService {
         security_scheme_id: SecuritySchemeId,
         auth: &AuthCtx,
     ) -> Result<SecurityScheme, SecuritySchemeError> {
-        let (security_scheme, _) = self.get_with_environment(security_scheme_id, auth).await?;
-        Ok(security_scheme)
+        let record = self.get_record(security_scheme_id).await?;
+        self.decide_on_record(
+            auth,
+            CatalogOperation::ViewSecurityScheme,
+            &record,
+            None,
+            security_scheme_id,
+        )
+        .await?;
+        Ok(record.security_scheme.try_into()?)
     }
 
     pub async fn get_security_schemes_in_environment(
@@ -424,15 +446,15 @@ impl SecuritySchemeService {
         environment_id: EnvironmentId,
         auth: &AuthCtx,
     ) -> Result<Vec<SecurityScheme>, SecuritySchemeError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
+        let environment = self.parent_environment(environment_id).await?;
+        let view = environment_view_check(&environment);
+        self.decisions
+            .decide(auth, list_security_schemes(&environment), view.clone())
             .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(_) => {
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
                     SecuritySchemeError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
+                })
             })?;
 
         let security_schemes: Vec<SecurityScheme> = self
@@ -443,44 +465,28 @@ impl SecuritySchemeService {
             .map(|r| r.try_into())
             .collect::<Result<_, _>>()?;
 
-        Ok(security_schemes
-            .into_iter()
-            .filter(|security_scheme: &SecurityScheme| {
-                authorize_security_scheme_permission(
-                    auth,
-                    &environment,
-                    Some(&security_scheme.name),
-                    EnvironmentSecuritySchemeVerb::View,
+        // Each security scheme that the listing hands out gets its own view decision on its
+        // name; one that the caller may not view is left out without a record or a metric.
+        let listing = list_security_schemes(&environment);
+        let rows = self.decisions.rows();
+        let mut visible = Vec::with_capacity(security_schemes.len());
+        for security_scheme in security_schemes {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row_with_resource(
+                    environment_target_of(&environment),
+                    Resource::Name(security_scheme.name.0.clone()),
                 )
-                .is_ok()
-            })
-            .collect())
-    }
-
-    pub async fn get_security_scheme_for_environment_and_name(
-        &self,
-        environment: &Environment,
-        name: &SecuritySchemeName,
-        auth: &AuthCtx,
-    ) -> Result<SecurityScheme, SecuritySchemeError> {
-        authorize_security_scheme_permission(
-            auth,
-            environment,
-            Some(name),
-            EnvironmentSecuritySchemeVerb::View,
-        )
-        .map_err(|_| SecuritySchemeError::SecuritySchemeForNameNotFound(name.clone()))?;
-
-        let result = self
-            .security_scheme_repo
-            .get_for_environment_and_name(environment.id.0, &name.0)
-            .await?
-            .ok_or(SecuritySchemeError::SecuritySchemeForNameNotFound(
-                name.clone(),
-            ))?
-            .try_into()?;
-
-        Ok(result)
+            });
+            let view = security_scheme_check(
+                environment_owner(&environment),
+                &security_scheme.name,
+                EnvironmentSecuritySchemeVerb::View,
+            );
+            if rows.decide_row(auth, row, view).await? {
+                visible.push(security_scheme);
+            }
+        }
+        Ok(visible)
     }
 
     pub async fn get_in_environment(
@@ -489,23 +495,29 @@ impl SecuritySchemeService {
         name: &SecuritySchemeName,
         auth: &AuthCtx,
     ) -> Result<SecurityScheme, SecuritySchemeError> {
-        let owner = self
-            .environment_service
-            .get_owner_unchecked(environment_id)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(_) => {
-                    SecuritySchemeError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-        authorize_security_scheme_permission_for_owner(
-            auth,
-            owner,
-            Some(name),
+        // Today's code checks only the security scheme here, not the environment's view.
+        let environment = self.parent_environment(environment_id).await?;
+        let view = security_scheme_check(
+            environment_owner(&environment),
+            name,
             EnvironmentSecuritySchemeVerb::View,
-        )
-        .map_err(|_| SecuritySchemeError::SecuritySchemeForNameNotFound(name.clone()))?;
+        );
+        self.decisions
+            .decide(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewSecurityScheme,
+                    Resource::Name(name.0.clone()),
+                    environment_target_of(&environment),
+                ),
+                view.clone(),
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    SecuritySchemeError::SecuritySchemeForNameNotFound(name.clone())
+                })
+            })?;
 
         let result = self
             .security_scheme_repo
@@ -519,31 +531,54 @@ impl SecuritySchemeService {
         Ok(result)
     }
 
-    async fn get_with_environment(
+    /// The security scheme `security_scheme_id` with its environment, without an access check.
+    async fn get_record(
         &self,
         security_scheme_id: SecuritySchemeId,
-        auth: &AuthCtx,
-    ) -> Result<(SecurityScheme, EnvironmentOwnerPattern), SecuritySchemeError> {
-        let record = self
-            .security_scheme_repo
+    ) -> Result<SecuritySchemeAuthExtRevisionRecord, SecuritySchemeError> {
+        self.security_scheme_repo
             .get_by_id(security_scheme_id.0)
             .await?
             .ok_or(SecuritySchemeError::SecuritySchemeNotFound(
                 security_scheme_id,
-            ))?;
+            ))
+    }
 
-        let owner = environment_owner_from_security_scheme(&record);
-        let security_scheme: SecurityScheme = record.security_scheme.try_into()?;
-
-        authorize_security_scheme_permission_for_owner(
-            auth,
-            owner.clone(),
-            Some(&security_scheme.name),
-            EnvironmentSecuritySchemeVerb::View,
-        )
-        .map_err(|_| SecuritySchemeError::SecuritySchemeNotFound(security_scheme_id))?;
-
-        Ok((security_scheme, owner))
+    /// Decides `operation` on the security scheme of `record`: today's view check, whose refusal
+    /// is "security scheme not found", then today's check of `verb`, whose refusal keeps its
+    /// error.
+    async fn decide_on_record(
+        &self,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        record: &SecuritySchemeAuthExtRevisionRecord,
+        verb: Option<EnvironmentSecuritySchemeVerb>,
+        security_scheme_id: SecuritySchemeId,
+    ) -> Result<(), SecuritySchemeError> {
+        let owner = environment_owner_from_security_scheme(record);
+        let name = SecuritySchemeName(record.security_scheme.name.clone());
+        let view = security_scheme_check(owner.clone(), &name, EnvironmentSecuritySchemeVerb::View);
+        let checks = std::iter::once(view.clone())
+            .chain(verb.map(|verb| security_scheme_check(owner, &name, verb)))
+            .collect();
+        let target = environment_target(
+            AccountId(record.owner_account_id),
+            ApplicationId(record.application_id),
+            EnvironmentId(record.security_scheme.environment_id),
+        );
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(operation, Resource::Name(name.0), target),
+                checks,
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    SecuritySchemeError::SecuritySchemeNotFound(security_scheme_id)
+                })
+            })?;
+        Ok(())
     }
 
     async fn validate_current_deployment(

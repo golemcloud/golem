@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::environment::{EnvironmentError, EnvironmentService};
+use super::domain_registration::environment_owner;
+use super::environment::{EnvironmentError, EnvironmentService, environment_view_check};
 use super::registry_change_notifier::{RegistryChangeNotifier, RequiresNotificationSignalExt};
 use crate::repo::model::audit::DeletableRevisionAuditFields;
 use crate::repo::model::resource_definition::{
@@ -20,8 +21,12 @@ use crate::repo::model::resource_definition::{
     ResourceDefinitionRepoError, ResourceDefinitionRevisionRecord,
 };
 use crate::repo::resource_definition::ResourceDefinitionRepo;
-use golem_common::model::account::AccountEmail;
-use golem_common::model::application::ApplicationName;
+use crate::services::decision::{
+    Decisions, environment_target, environment_target_of, hide_refusal, refused_check,
+};
+use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::application::{ApplicationId, ApplicationName};
+use golem_common::model::authority::{CatalogOperation, Operation, OperationShapeError, Resource};
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
     ClassPermissionTarget, EnvironmentResourceDefinitionName,
@@ -58,43 +63,23 @@ pub enum ResourceDefinitionError {
     InternalError(#[from] anyhow::Error),
 }
 
-fn authorize_resource_definition_permission(
-    auth: &AuthCtx,
-    environment: &Environment,
-    name: Option<&ResourceName>,
-    verb: EnvironmentResourceDefinitionVerb,
-) -> Result<(), AuthorizationError> {
-    authorize_resource_definition_permission_for_owner(
-        auth,
-        EnvironmentOwnerPattern::Environment {
-            account: environment.owner_account_email.clone(),
-            application: environment.application_name.clone(),
-            environment: environment.name.clone(),
-        },
-        name,
-        verb,
-    )
-}
-
-fn authorize_resource_definition_permission_for_owner(
-    auth: &AuthCtx,
+/// Today's check of `verb` on the resource definition `name` in the environment of `owner`.
+pub(super) fn resource_definition_check(
     owner: EnvironmentOwnerPattern,
     name: Option<&ResourceName>,
     verb: EnvironmentResourceDefinitionVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&PermissionTarget::EnvironmentResourceDefinition(
-        ClassPermissionTarget {
-            verb: Some(verb),
-            owner,
-            resource: name
-                .map(|name| {
-                    EnvironmentResourceDefinitionResourcePattern::Name(
-                        EnvironmentResourceDefinitionName(name.0.clone()),
-                    )
-                })
-                .unwrap_or(EnvironmentResourceDefinitionResourcePattern::Any),
-        },
-    ))
+) -> PermissionTarget {
+    PermissionTarget::EnvironmentResourceDefinition(ClassPermissionTarget {
+        verb: Some(verb),
+        owner,
+        resource: name
+            .map(|name| {
+                EnvironmentResourceDefinitionResourcePattern::Name(
+                    EnvironmentResourceDefinitionName(name.0.clone()),
+                )
+            })
+            .unwrap_or(EnvironmentResourceDefinitionResourcePattern::Any),
+    })
 }
 
 fn environment_owner_from_resource_definition(
@@ -133,6 +118,7 @@ pub struct ResourceDefinitionService {
     environment_service: Arc<EnvironmentService>,
     resource_definition_repo: Arc<dyn ResourceDefinitionRepo>,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
+    decisions: Decisions,
 }
 
 impl ResourceDefinitionService {
@@ -140,12 +126,31 @@ impl ResourceDefinitionService {
         environment_service: Arc<EnvironmentService>,
         resource_definition_repo: Arc<dyn ResourceDefinitionRepo>,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
+        decisions: Decisions,
     ) -> Self {
         Self {
             environment_service,
             resource_definition_repo,
             registry_change_notifier,
+            decisions,
         }
+    }
+
+    /// The environment `environment_id`, without an access check, as the parent of a resource
+    /// definition: a missing environment is "parent environment not found".
+    async fn parent_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Environment, ResourceDefinitionError> {
+        self.environment_service
+            .get_unchecked(environment_id)
+            .await
+            .map_err(|err| match err {
+                EnvironmentError::EnvironmentNotFound(_) => {
+                    ResourceDefinitionError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })
     }
 
     pub async fn create(
@@ -154,23 +159,21 @@ impl ResourceDefinitionService {
         data: ResourceDefinitionCreation,
         auth: &AuthCtx,
     ) -> Result<ResourceDefinition, ResourceDefinitionError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(id) => {
-                    ResourceDefinitionError::ParentEnvironmentNotFound(id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_resource_definition_permission(
-            auth,
-            &environment,
-            Some(&data.name),
-            EnvironmentResourceDefinitionVerb::Create,
-        )?;
+        let environment = self.parent_environment(environment_id).await?;
+        self.decisions
+            .decide_in_environment(
+                auth,
+                CatalogOperation::CreateResourceDefinition,
+                Resource::Name(data.name.0.clone()),
+                &environment,
+                vec![resource_definition_check(
+                    environment_owner(&environment),
+                    Some(&data.name),
+                    EnvironmentResourceDefinitionVerb::Create,
+                )],
+                || ResourceDefinitionError::ParentEnvironmentNotFound(environment_id),
+            )
+            .await?;
 
         let id = ResourceDefinitionId::new();
         let creation_args = ResourceDefinitionCreationArgs::new(
@@ -209,16 +212,14 @@ impl ResourceDefinitionService {
         update: ResourceDefinitionUpdate,
         auth: &AuthCtx,
     ) -> Result<ResourceDefinition, ResourceDefinitionError> {
-        let (mut resource_definition, owner) = self
-            .get_with_environment(resource_definition_id, auth)
+        let mut resource_definition = self
+            .get_decided(
+                resource_definition_id,
+                auth,
+                CatalogOperation::UpdateResourceDefinition,
+                Some(EnvironmentResourceDefinitionVerb::Update),
+            )
             .await?;
-
-        authorize_resource_definition_permission_for_owner(
-            auth,
-            owner,
-            Some(&resource_definition.name),
-            EnvironmentResourceDefinitionVerb::Update,
-        )?;
 
         if update.current_revision != resource_definition.revision {
             Err(ResourceDefinitionError::ConcurrentUpdate)?
@@ -272,16 +273,14 @@ impl ResourceDefinitionService {
         current_revision: ResourceDefinitionRevision,
         auth: &AuthCtx,
     ) -> Result<(), ResourceDefinitionError> {
-        let (mut resource_definition, owner) = self
-            .get_with_environment(resource_definition_id, auth)
+        let mut resource_definition = self
+            .get_decided(
+                resource_definition_id,
+                auth,
+                CatalogOperation::DeleteResourceDefinition,
+                Some(EnvironmentResourceDefinitionVerb::Delete),
+            )
             .await?;
-
-        authorize_resource_definition_permission_for_owner(
-            auth,
-            owner,
-            Some(&resource_definition.name),
-            EnvironmentResourceDefinitionVerb::Delete,
-        )?;
 
         if current_revision != resource_definition.revision {
             Err(ResourceDefinitionError::ConcurrentUpdate)?
@@ -313,10 +312,13 @@ impl ResourceDefinitionService {
         resource_definition_id: ResourceDefinitionId,
         auth: &AuthCtx,
     ) -> Result<ResourceDefinition, ResourceDefinitionError> {
-        let (resource_definition, _) = self
-            .get_with_environment(resource_definition_id, auth)
-            .await?;
-        Ok(resource_definition)
+        self.get_decided(
+            resource_definition_id,
+            auth,
+            CatalogOperation::ViewResourceDefinition,
+            None,
+        )
+        .await
     }
 
     pub async fn get_revision(
@@ -334,18 +336,17 @@ impl ResourceDefinitionService {
                 ResourceDefinitionError::ResourceDefinitionNotFound(resource_definition_id)
             })?;
 
-        let owner = environment_owner_from_resource_definition(&record);
-        let resource_definition: ResourceDefinition = record.resource_definition.try_into()?;
-
-        authorize_resource_definition_permission_for_owner(
+        self.decide_on_record(
             auth,
-            owner,
-            Some(&resource_definition.name),
-            EnvironmentResourceDefinitionVerb::View,
+            CatalogOperation::ViewResourceDefinitionRevision,
+            Resource::Revision(revision.get()),
+            &record,
+            None,
+            resource_definition_id,
         )
-        .map_err(|_| ResourceDefinitionError::ResourceDefinitionNotFound(resource_definition_id))?;
+        .await?;
 
-        Ok(resource_definition)
+        Ok(record.resource_definition.try_into()?)
     }
 
     pub async fn get_in_environment(
@@ -354,26 +355,33 @@ impl ResourceDefinitionService {
         resource_name: &ResourceName,
         auth: &AuthCtx,
     ) -> Result<ResourceDefinition, ResourceDefinitionError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(_) => {
-                    ResourceDefinitionError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
-        authorize_resource_definition_permission(
-            auth,
-            &environment,
+        let environment = self.parent_environment(environment_id).await?;
+        let environment_view = environment_view_check(&environment);
+        let view = resource_definition_check(
+            environment_owner(&environment),
             Some(resource_name),
             EnvironmentResourceDefinitionVerb::View,
-        )
-        .map_err(|_| {
-            ResourceDefinitionError::ResourceDefinitionByNameNotFound(resource_name.clone())
-        })?;
+        );
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewResourceDefinition,
+                    Resource::Name(resource_name.0.clone()),
+                    environment_target_of(&environment),
+                ),
+                vec![environment_view.clone(), view.clone()],
+            )
+            .await
+            .map_err(|error| match refused_check(&error) {
+                Some(check) if *check == environment_view => {
+                    ResourceDefinitionError::ParentEnvironmentNotFound(environment_id)
+                }
+                Some(check) if *check == view => {
+                    ResourceDefinitionError::ResourceDefinitionByNameNotFound(resource_name.clone())
+                }
+                _ => error.into(),
+            })?;
 
         let resource_definition: ResourceDefinition = self
             .resource_definition_repo
@@ -392,20 +400,23 @@ impl ResourceDefinitionService {
         environment_id: EnvironmentId,
         auth: &AuthCtx,
     ) -> Result<Vec<ResourceDefinition>, ResourceDefinitionError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
+        let environment = self.parent_environment(environment_id).await?;
+        let view = environment_view_check(&environment);
+        self.decisions
+            .decide(auth, list_resource_definitions(&environment), view.clone())
             .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(_) => {
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
                     ResourceDefinitionError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
+                })
             })?;
 
         self.list_in_fetched_environment(&environment, auth).await
     }
 
+    /// The resource definitions of `environment` that the caller may view. Each one that the
+    /// listing hands out gets its own view decision on its name; one that the caller may not
+    /// view is left out without a record or a metric.
     pub async fn list_in_fetched_environment(
         &self,
         environment: &Environment,
@@ -419,25 +430,38 @@ impl ResourceDefinitionService {
             .map(TryInto::try_into)
             .collect::<Result<_, _>>()?;
 
-        Ok(resource_definitions
-            .into_iter()
-            .filter(|resource_definition| {
-                authorize_resource_definition_permission(
-                    auth,
-                    environment,
-                    Some(&resource_definition.name),
-                    EnvironmentResourceDefinitionVerb::View,
+        let listing = list_resource_definitions(environment);
+        let rows = self.decisions.rows();
+        let mut visible = Vec::with_capacity(resource_definitions.len());
+        for resource_definition in resource_definitions {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row_with_resource(
+                    environment_target_of(environment),
+                    Resource::Name(resource_definition.name.0.clone()),
                 )
-                .is_ok()
-            })
-            .collect())
+            });
+            let view = resource_definition_check(
+                environment_owner(environment),
+                Some(&resource_definition.name),
+                EnvironmentResourceDefinitionVerb::View,
+            );
+            if rows.decide_row(auth, row, view).await? {
+                visible.push(resource_definition);
+            }
+        }
+        Ok(visible)
     }
 
-    async fn get_with_environment(
+    /// The resource definition `resource_definition_id`, under one decision of `operation` on
+    /// its name: today's view check, whose refusal is "resource definition not found", then
+    /// today's check of `verb`, whose refusal keeps its error.
+    async fn get_decided(
         &self,
         resource_definition_id: ResourceDefinitionId,
         auth: &AuthCtx,
-    ) -> Result<(ResourceDefinition, EnvironmentOwnerPattern), ResourceDefinitionError> {
+        operation: CatalogOperation,
+        verb: Option<EnvironmentResourceDefinitionVerb>,
+    ) -> Result<ResourceDefinition, ResourceDefinitionError> {
         let record = self
             .resource_definition_repo
             .get(resource_definition_id.0)
@@ -446,17 +470,62 @@ impl ResourceDefinitionService {
                 ResourceDefinitionError::ResourceDefinitionNotFound(resource_definition_id)
             })?;
 
-        let owner = environment_owner_from_resource_definition(&record);
-        let resource_definition: ResourceDefinition = record.resource_definition.try_into()?;
-
-        authorize_resource_definition_permission_for_owner(
+        self.decide_on_record(
             auth,
-            owner.clone(),
-            Some(&resource_definition.name),
-            EnvironmentResourceDefinitionVerb::View,
+            operation,
+            Resource::Name(record.resource_definition.name.clone()),
+            &record,
+            verb,
+            resource_definition_id,
         )
-        .map_err(|_| ResourceDefinitionError::ResourceDefinitionNotFound(resource_definition_id))?;
+        .await?;
 
-        Ok((resource_definition, owner))
+        Ok(record.resource_definition.try_into()?)
     }
+
+    /// Decides `operation` with `resource` on the resource definition of `record`: today's view
+    /// check, whose refusal is "resource definition not found", then today's check of `verb`.
+    async fn decide_on_record(
+        &self,
+        auth: &AuthCtx,
+        operation: CatalogOperation,
+        resource: Resource,
+        record: &ResourceDefinitionAuthExtRevisionRecord,
+        verb: Option<EnvironmentResourceDefinitionVerb>,
+        resource_definition_id: ResourceDefinitionId,
+    ) -> Result<(), ResourceDefinitionError> {
+        let owner = environment_owner_from_resource_definition(record);
+        let name = ResourceName(record.resource_definition.name.clone());
+        let view = resource_definition_check(
+            owner.clone(),
+            Some(&name),
+            EnvironmentResourceDefinitionVerb::View,
+        );
+        let checks = std::iter::once(view.clone())
+            .chain(verb.map(|verb| resource_definition_check(owner, Some(&name), verb)))
+            .collect();
+        let target = environment_target(
+            AccountId(record.owner_account_id),
+            ApplicationId(record.application_id),
+            EnvironmentId(record.resource_definition.environment_id),
+        );
+        self.decisions
+            .decide_checks(auth, Operation::single(operation, resource, target), checks)
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    ResourceDefinitionError::ResourceDefinitionNotFound(resource_definition_id)
+                })
+            })?;
+        Ok(())
+    }
+}
+
+/// The decision's operation for listing the resource definitions of `environment`.
+fn list_resource_definitions(environment: &Environment) -> Result<Operation, OperationShapeError> {
+    Operation::single(
+        CatalogOperation::ListResourceDefinitions,
+        Resource::All,
+        environment_target_of(environment),
+    )
 }
