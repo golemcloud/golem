@@ -3863,7 +3863,7 @@ impl WorkerClient for RecreatingService {
         _: Option<u64>,
         _: Option<&golem_client::model::OplogInclude>,
         expected_fingerprint: Option<&Uuid>,
-        _: Option<&golem_common::model::oplog::OplogRevisionScan>,
+        _: Option<&str>,
         _: Option<u64>,
         _: Option<u64>,
     ) -> Result<

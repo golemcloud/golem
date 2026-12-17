@@ -841,6 +841,8 @@ pub(crate) async fn read_scanned_entry(
     resume: Option<&OplogRevisionScan>,
     allowance: Option<OplogScanAllowance>,
 ) -> anyhow::Result<Option<PublicOplogEntryRead>> {
+    // The server takes the point in its string form.
+    let resume = resume.map(ToString::to_string);
     retained(
         client
             .get_oplog_entry(
@@ -850,7 +852,7 @@ pub(crate) async fn read_scanned_entry(
                 None,
                 None,
                 Some(fingerprint),
-                resume,
+                resume.as_deref(),
                 allowance.map(|left| left.entries),
                 allowance.map(|left| left.millis),
             )
