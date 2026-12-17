@@ -333,7 +333,9 @@ impl RetryPolicy {
             | RetryPolicy::Exponential { .. }
             | RetryPolicy::Fibonacci { .. }
             | RetryPolicy::Immediate
-            | RetryPolicy::Never => Ok(true),
+            | RetryPolicy::Never
+            | RetryPolicy::CountBox { max_retries: 0, .. } => Ok(true),
+            RetryPolicy::TimeBox { limit, .. } if limit.is_zero() => Ok(true),
             RetryPolicy::CountBox { inner, .. }
             | RetryPolicy::TimeBox { inner, .. }
             | RetryPolicy::Clamp { inner, .. }
