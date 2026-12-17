@@ -255,8 +255,10 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                     &self.environment_id,
                     agent_id,
                     &incarnation.fingerprint,
+                    original,
                     start_index,
                     self.page_size,
+                    self.max_entry_bytes,
                 )
                 .await?
                 .ok_or_else(|| RetryError::RequestUnavailable {
@@ -570,13 +572,16 @@ async fn root_tool_invocation<W: WorkerClient>(
     environment_id: &Uuid,
     agent_id: &AgentId,
     fingerprint: &Uuid,
+    original: &OwnedInvocationId,
     start_index: OplogIndex,
     page_size: u64,
+    max_entry_bytes: u64,
 ) -> anyhow::Result<Option<PublicEntityInvocation>> {
     // Only the first read starts at an index: a read from an index scans the oplog prefix for
     // the component revision there, so the next pages follow the cursor.
     let mut from = Some(start_index.as_u64() + 1);
     let mut cursor = None;
+    let mut too_large = None;
     let mut last_index = None;
     loop {
         let page = oplog_reads
@@ -618,6 +623,11 @@ async fn root_tool_invocation<W: WorkerClient>(
             }
             let entry = match page_entry {
                 PublicOplogPageEntry::Included(entry) => entry,
+                PublicOplogPageEntry::Omitted(omitted) if omitted.size > max_entry_bytes => {
+                    // A start that the retry does not read can be the original's.
+                    too_large = Some(omitted.size);
+                    continue;
+                }
                 PublicOplogPageEntry::Omitted(omitted) => oplog_reads
                     .get_oplog_entry(
                         environment_id,
@@ -639,8 +649,18 @@ async fn root_tool_invocation<W: WorkerClient>(
         }
         match page.next {
             Some(next) if next.next_oplog_index <= last_index => cursor = Some(next),
-            _ => return Ok(None),
+            _ => break,
         }
+    }
+    match too_large {
+        Some(size) => Err(RetryError::RequestUnavailable {
+            invocation_id: original.to_string(),
+            reason: format!(
+                "the start of its tool command can be the one of {size} bytes, larger than {max_entry_bytes} bytes"
+            ),
+        }
+        .into()),
+        None => Ok(None),
     }
 }
 

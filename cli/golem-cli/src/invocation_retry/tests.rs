@@ -366,6 +366,21 @@ impl Server {
         });
     }
 
+    /// The entry as a page gives it: omitted when `omitted` has its size.
+    fn page_entry(&self, entry: &PublicOplogEntryWithIndex) -> PublicOplogPageEntry {
+        match self.omitted.get(&entry.oplog_index.as_u64()) {
+            Some(size) => PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                oplog_index: entry.oplog_index,
+                attribution: entry.attribution.clone(),
+                timestamp: entry.entry.timestamp(),
+                entry_type: entry.entry.entry_type().to_string(),
+                size: *size,
+                component_revision: ComponentRevision::new(0).unwrap(),
+            }),
+            None => PublicOplogPageEntry::Included(entry.clone()),
+        }
+    }
+
     async fn retry(&self) -> anyhow::Result<RetriedInvocation> {
         InvocationRetry {
             invocations: self,
@@ -612,8 +627,7 @@ impl WorkerClient for Server {
                 .entries
                 .iter()
                 .filter(|entry| (start..end).contains(&entry.oplog_index.as_u64()))
-                .cloned()
-                .map(PublicOplogPageEntry::Included)
+                .map(|entry| self.page_entry(entry))
                 .collect();
             return Ok(GetOplogResponse {
                 entries,
@@ -638,19 +652,7 @@ impl WorkerClient for Server {
             .iter()
             .filter(|entry| (start..end).contains(&entry.oplog_index.as_u64()))
             .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .map(
-                |entry| match self.omitted.get(&entry.oplog_index.as_u64()) {
-                    Some(size) => PublicOplogPageEntry::Omitted(OmittedOplogEntry {
-                        oplog_index: entry.oplog_index,
-                        attribution: entry.attribution.clone(),
-                        timestamp: entry.entry.timestamp(),
-                        entry_type: entry.entry.entry_type().to_string(),
-                        size: *size,
-                        component_revision: ComponentRevision::new(0).unwrap(),
-                    }),
-                    None => PublicOplogPageEntry::Included(entry.clone()),
-                },
-            )
+            .map(|entry| self.page_entry(entry))
             .collect();
         Ok(GetOplogResponse {
             entries,
@@ -1112,4 +1114,29 @@ async fn the_search_for_the_root_tool_start_follows_the_cursor() {
         1,
         "only the first read starts at an index"
     );
+}
+
+/// The retry does not fetch an entity start larger than the limit. When it is a decoy, the retry
+/// finds the start of the original after it; when it can be the original's, the retry is refused.
+#[test]
+async fn a_root_tool_start_larger_than_the_limit_is_not_read() {
+    // `with_tool_start` puts the decoy entity start at index 3 and the original's at index 4.
+    for (oversized, refused) in [(3, false), (4, true)] {
+        let mut server =
+            Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+        server.omitted.insert(oversized, MAX_ENTRY_BYTES + 1);
+
+        if refused {
+            assert!(matches!(
+                server.refusal().await,
+                RetryError::RequestUnavailable { .. }
+            ));
+        } else {
+            server.retry().await.unwrap();
+        }
+        assert!(
+            !server.entry_reads.lock().unwrap().contains(&oversized),
+            "the retry does not fetch the body of an entity start larger than the limit"
+        );
+    }
 }
