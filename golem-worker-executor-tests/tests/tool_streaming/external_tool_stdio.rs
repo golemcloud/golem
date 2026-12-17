@@ -168,6 +168,7 @@ pub(super) async fn start_external_tool_command(
                     stderr,
                     fresh_owner: false,
                     expected_deployment_revision: None,
+                    refuse_provisioned_files: false,
                     env_overlay: Default::default(),
                     admitted_activation: None,
                 }),

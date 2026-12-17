@@ -346,7 +346,8 @@ fn decode_invocation_rejection(rejected: InvocationRejected) -> WorkerServiceErr
         Ok(
             InvocationRejectionReason::Internal
             | InvocationRejectionReason::IdempotencyConflict
-            | InvocationRejectionReason::DeploymentRevisionMismatch,
+            | InvocationRejectionReason::DeploymentRevisionMismatch
+            | InvocationRejectionReason::ToolProvisionsFiles,
         ) => match rejected.worker_error {
             Some(worker_error) => worker_error
                 .try_into()

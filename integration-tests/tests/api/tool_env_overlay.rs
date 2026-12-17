@@ -26,7 +26,7 @@ use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
 use golem_common::model::application::Application;
 use golem_common::model::auth::TokenSecret;
-use golem_common::model::component::ComponentId;
+use golem_common::model::component::{ComponentDto, ComponentId};
 use golem_common::model::environment::Environment;
 use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicInvocationResult,
@@ -160,6 +160,8 @@ pub(crate) struct HostedProbe {
     pub(crate) app: Application,
     pub(crate) env: Environment,
     pub(crate) caller: ComponentId,
+    /// The component that registers the probe tool.
+    pub(crate) provider: ComponentDto,
     pub(crate) agent: AgentId,
 }
 
@@ -172,7 +174,8 @@ impl HostedProbe {
             .name("golem-it:tool-streaming-rust-caller")
             .store()
             .await?;
-        user.component(&env.id, "golem_it_tool_streaming_rust_provider_release")
+        let provider = user
+            .component(&env.id, "golem_it_tool_streaming_rust_provider_release")
             .name("golem-it:tool-streaming-rust-provider")
             .with_tool_agent_binding(PROBE, "EnvOverlayCaller")?
             .store()
@@ -184,6 +187,7 @@ impl HostedProbe {
             app,
             env,
             caller: caller.id,
+            provider,
             agent,
         })
     }
@@ -247,6 +251,7 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
         schedule_at: None,
         expected_fingerprint: None,
         expected_deployment_revision: None,
+        refuse_provisioned_files: None,
         env_overlay: Some(env_overlay),
     };
     let rest_key = IdempotencyKey::fresh();
@@ -336,6 +341,7 @@ async fn websocket_tool_env_overlay_reaches_hosted_body(
                     ("LINES".to_string(), "40".to_string()),
                 ]),
                 expected_deployment_revision: None,
+                refuse_provisioned_files: false,
                 version: INVOCATION_SESSION_VERSION,
             }),
             session_token: None,

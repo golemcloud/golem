@@ -223,6 +223,11 @@ pub enum WorkerExecutorError {
         expected: DeploymentRevision,
         actual: DeploymentRevision,
     },
+    /// A tool invocation refused provisioned files, and the tool that admission selected, or a
+    /// middleware in its chain, provisions files. Nothing was accepted.
+    ToolProvisionsFiles {
+        tool_name: String,
+    },
 }
 
 /// Why the oplog of an agent failed.
@@ -693,6 +698,11 @@ impl Display for WorkerExecutorError {
                 "The tool invocation expects deployment revision {expected}, but the tool is \
                  selected from deployment revision {actual}"
             ),
+            Self::ToolProvisionsFiles { tool_name } => write!(
+                f,
+                "The tool invocation refuses provisioned files, but tool '{tool_name}' or a \
+                 middleware in its chain provisions files"
+            ),
         }
     }
 }
@@ -752,6 +762,7 @@ impl Error for WorkerExecutorError {
             Self::ReentrantCall { .. } => "Reentrant call",
             Self::AwaitedRpcReservationLost { .. } => "Awaited call lost its reservation",
             Self::DeploymentRevisionMismatch { .. } => "Deployment revision mismatch",
+            Self::ToolProvisionsFiles { .. } => "Tool provisions files",
         }
     }
 }
@@ -803,6 +814,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::ReentrantCall { .. } => "ReentrantCall",
             Self::AwaitedRpcReservationLost { .. } => "AwaitedRpcReservationLost",
             Self::DeploymentRevisionMismatch { .. } => "DeploymentRevisionMismatch",
+            Self::ToolProvisionsFiles { .. } => "ToolProvisionsFiles",
         }
     }
 
@@ -826,6 +838,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::ReentrantCall { .. }
             | Self::AwaitedRpcReservationLost { .. }
             | Self::DeploymentRevisionMismatch { .. }
+            | Self::ToolProvisionsFiles { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -920,6 +933,7 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
             | WorkerExecutorError::DeploymentRevisionMismatch { .. }
+            | WorkerExecutorError::ToolProvisionsFiles { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }) => {
                 let code = match error {
                     WorkerExecutorError::AgentAlreadyExists { .. } => tonic::Code::AlreadyExists,
@@ -1444,6 +1458,13 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
+            WorkerExecutorError::ToolProvisionsFiles { tool_name } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::ToolProvisionsFiles(
+                        golem::worker::v1::ToolProvisionsFiles { tool_name },
+                    ),
+                ),
+            },
         }
     }
 }
@@ -1745,6 +1766,11 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
                 expected: DeploymentRevision::try_from(error.expected)?,
                 actual: DeploymentRevision::try_from(error.actual)?,
             }),
+            Some(golem::worker::v1::worker_execution_error::Error::ToolProvisionsFiles(error)) => {
+                Ok(Self::ToolProvisionsFiles {
+                    tool_name: error.tool_name,
+                })
+            }
         }
     }
 }
@@ -1883,6 +1909,9 @@ mod read_only_violation_trap_tests {
             WorkerExecutorError::DeploymentRevisionMismatch {
                 expected: DeploymentRevision::new(3).unwrap(),
                 actual: DeploymentRevision::new(4).unwrap(),
+            },
+            WorkerExecutorError::ToolProvisionsFiles {
+                tool_name: "reader".to_string(),
             },
         ] {
             let status: Status = expected.clone().into();

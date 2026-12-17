@@ -319,6 +319,9 @@ pub fn error_to_status(error: AgentError) -> Status {
                     "Deployment Revision Mismatch: Expected = {}, Actual = {}",
                     err.expected, err.actual
                 ),
+                worker_execution_error::Error::ToolProvisionsFiles(err) => {
+                    format!("Tool Provisions Files: Tool = {}", err.tool_name)
+                }
                 worker_execution_error::Error::OplogExpired(err) => format!(
                     "Oplog Expired: Worker ID = {:?}, Retained Start = {}",
                     err.agent_id, err.retained_start

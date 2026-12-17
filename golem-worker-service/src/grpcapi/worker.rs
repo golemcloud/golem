@@ -669,6 +669,9 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     WorkerServiceError::GolemError(
                         golem_service_base::error::worker_executor::WorkerExecutorError::DeploymentRevisionMismatch { .. },
                     ) => InvocationRejectionReason::DeploymentRevisionMismatch,
+                    WorkerServiceError::GolemError(
+                        golem_service_base::error::worker_executor::WorkerExecutorError::ToolProvisionsFiles { .. },
+                    ) => InvocationRejectionReason::ToolProvisionsFiles,
                     WorkerServiceError::InternalCallError(_) => InvocationRejectionReason::Internal,
                     _ => InvocationRejectionReason::Internal,
                 };

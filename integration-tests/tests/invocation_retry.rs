@@ -343,6 +343,7 @@ async fn hosted_tool_invocation(
                 schedule_at: None,
                 expected_fingerprint: None,
                 expected_deployment_revision: None,
+                refuse_provisioned_files: None,
                 env_overlay: Default::default(),
             },
         )

@@ -416,6 +416,9 @@ impl From<WorkerExecutorError> for ApiEndpointError {
             WorkerExecutorError::DeploymentRevisionMismatch { .. } => {
                 Self::conflict(api::error_code::DEPLOYMENT_REVISION_MISMATCH, error)
             }
+            WorkerExecutorError::ToolProvisionsFiles { .. } => {
+                Self::conflict(api::error_code::TOOL_PROVISIONS_FILES, error)
+            }
             WorkerExecutorError::AgentNeverLive { .. } => {
                 Self::conflict(api::error_code::AGENT_NEVER_LIVE, error)
             }
@@ -734,6 +737,13 @@ mod tests {
                 },
                 StatusCode::CONFLICT,
                 api::error_code::DEPLOYMENT_REVISION_MISMATCH,
+            ),
+            (
+                WorkerExecutorError::ToolProvisionsFiles {
+                    tool_name: "reader".to_string(),
+                },
+                StatusCode::CONFLICT,
+                api::error_code::TOOL_PROVISIONS_FILES,
             ),
             (
                 WorkerExecutorError::CreateIdempotencyKeyConflict { agent_id },

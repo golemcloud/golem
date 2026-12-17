@@ -17,7 +17,9 @@
 use super::standalone_fixture::BaselineOwnerComponentService;
 use super::*;
 use crate::rpc::guest_invocation_handles::HandleAnswer;
+use golem_common::model::agent::AgentFileContentHash;
 use golem_common::model::card::EffectiveSurface;
+use golem_common::model::component::{AgentFilePath, AgentFilePermissions, InitialAgentFile};
 use golem_common::model::environment::EnvironmentIdentity;
 use golem_common::model::tool::ToolActivationSnapshot;
 use golem_test_framework::dsl::invocation_session::SessionTerminal;
@@ -998,6 +1000,58 @@ async fn standalone_invalid_activation_does_not_create_an_owner(
     assert!(
         executor
             .stored_oplog(&unaccepted_owner.agent_id)
+            .await
+            .is_empty()
+    );
+
+    // A start that refuses provisioned files is refused before the pin when the tool has files.
+    let mut with_files = fixture.tools.deployment.clone();
+    with_files
+        .registered_tools
+        .get_mut(&ToolName::try_from("streaming").unwrap())
+        .unwrap()
+        .registration
+        .configuration
+        .provision
+        .files = vec![InitialAgentFile {
+        content_hash: AgentFileContentHash(Default::default()),
+        path: AgentFilePath::from_abs_str("/config/settings.txt").map_err(anyhow::Error::msg)?,
+        permissions: AgentFilePermissions::ReadOnly,
+        size: 1,
+    }];
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(with_files),
+    );
+    let StandaloneToolCall {
+        owned: files_owner,
+        request: mut files,
+        ..
+    } = fixture
+        .call(&executor, "standalone-files", "standalone-files")
+        .await?;
+    files
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .refuse_provisioned_files = true;
+    let error = executor.invoke_agent_session(files).await.unwrap_err();
+    assert!(
+        matches!(
+            error.invocation_error(),
+            Some(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::ToolProvisionsFiles { tool_name }),
+                ..
+            }) if tool_name == "streaming"
+        ),
+        "{error:#}"
+    );
+    assert!(executor.get_worker_metadata(&files_owner).await.is_err());
+    assert!(
+        executor
+            .stored_oplog(&files_owner.agent_id)
             .await
             .is_empty()
     );

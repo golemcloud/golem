@@ -399,6 +399,11 @@ where
                     .map_err(WorkerExecutorError::invalid_request)?,
                 activation.registered_tool.deployment_revision,
             )?;
+            crate::worker::require_no_provisioned_files(
+                tool.refuse_provisioned_files,
+                &activation,
+                &tool_name,
+            )?;
             crate::worker::require_canonical_command_path(
                 &activation,
                 &tool_name,
@@ -486,6 +491,7 @@ where
             tool.stdout,
             tool.stderr,
             expected_deployment_revision,
+            tool.refuse_provisioned_files,
             context,
             caller,
             scope_card,

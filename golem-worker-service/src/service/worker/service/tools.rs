@@ -285,6 +285,7 @@ impl WorkerService {
                 stdout: false,
                 stderr: false,
                 fresh_owner,
+                refuse_provisioned_files: request.refuse_provisioned_files,
                 expected_deployment_revision: request
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),

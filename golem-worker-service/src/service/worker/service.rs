@@ -1055,6 +1055,7 @@ pub struct PublicToolSessionStart {
     pub idempotency_key: String,
     pub attempt_id: uuid::Uuid,
     pub expected_deployment_revision: Option<DeploymentRevision>,
+    pub refuse_provisioned_files: bool,
     pub env_overlay: EnvOverlay,
 }
 
@@ -4677,6 +4678,7 @@ impl WorkerService {
                 expected_deployment_revision: start
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),
+                refuse_provisioned_files: start.refuse_provisioned_files,
                 env_overlay: start.env_overlay.into_iter().collect(),
                 admitted_activation,
             }),

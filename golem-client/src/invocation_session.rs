@@ -5006,6 +5006,7 @@ mod tests {
             stdout: true,
             stderr: false,
             expected_deployment_revision: None,
+            refuse_provisioned_files: false,
             version: 1,
         }
     }

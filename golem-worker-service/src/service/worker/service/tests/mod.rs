@@ -2332,6 +2332,7 @@ impl RestHarness {
             schedule_at: None,
             expected_fingerprint: None,
             expected_deployment_revision: None,
+            refuse_provisioned_files: false,
             env_overlay: Default::default(),
         }
     }
