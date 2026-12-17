@@ -19,19 +19,26 @@
 //! agent that owns it, which needs `oplog : read` on the agent. It then sends the request with
 //! the ordinary invoke, under the caller's own authority and the idempotency key that the caller
 //! chose. The retry is a new invocation with its own ID; the original keeps its state and result.
+//!
+//! A tool invocation hosted by an agent is retried as a hosted exec of the same tool command, on
+//! the incarnation of the agent that ran the original: another incarnation with the same ID is
+//! not found. The server refuses a tool that provisions files before it accepts anything.
 
 use crate::error::service::MapServiceError;
+use golem_client::ErrorInfo;
 use golem_client::api::{AgentClient, InvocationClient, WorkerClient};
 use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, InvocationBackgroundFailure, InvocationKind,
-    InvocationMethodResult, InvocationOutcome, InvocationState,
+    InvocationMethodResult, InvocationOutcome, InvocationState, InvocationToolResult,
+    NativeToolInvocationMode, NativeToolInvocationRequest,
 };
+use golem_common::base_model::api::error_code;
 use golem_common::model::agent::{AgentTypeName, PublicMethodInput};
 use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry};
 use golem_common::model::{AgentId, IdempotencyKey, InvocationId, OwnedInvocationId};
 use golem_common::schema::{
-    ExternalSchemaValue, FromSchema, HostManagedKind, ResultValuePayload, SchemaValue,
-    TypedSchemaValue,
+    ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, HostManagedKind, ResultValuePayload,
+    SchemaValue, TypedSchemaValue,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -82,9 +89,9 @@ pub enum RetryError {
         idempotency_key: String,
     },
     #[error(
-        "invocation {invocation_id} is a tool invocation hosted by an agent, which cannot be retried yet: the server does not bind a retry to the deployment revision and the agent incarnation that the CLI checked (GOL-2297), and a tool that reads static `File` config needs `invoke-tool-with-files` (GOL-1086)"
+        "tool {tool_name} or a middleware in its chain provisions files, so the start of its retry must be decided as `invoke-tool-with-files`, which does not exist yet"
     )]
-    HostedToolUnsupported { invocation_id: String },
+    ReadsToolFiles { tool_name: String },
 }
 
 impl RetryError {
@@ -100,7 +107,7 @@ impl RetryError {
             RetryError::NeedsHostValues { .. } => "retry-needs-host-values",
             RetryError::NeedsStreamInput { .. } => "retry-needs-stream-input",
             RetryError::ReusesOriginalKey { .. } => "retry-reuses-original-key",
-            RetryError::HostedToolUnsupported { .. } => "retry-hosted-tool-unsupported",
+            RetryError::ReadsToolFiles { .. } => "retry-reads-tool-files",
         }
     }
 }
@@ -137,6 +144,18 @@ enum RetryRequest {
         method: String,
         parameters: SchemaValue,
     },
+    /// A command of a tool hosted by the agent.
+    HostedTool {
+        tool_name: String,
+        command_path: Vec<String>,
+        input: TypedSchemaValue,
+    },
+}
+
+/// The operation whose invocations under a key the key check reads.
+enum Operation<'a> {
+    Method(&'a str),
+    Tool(&'a str, &'a [String]),
 }
 
 /// The incarnation of the agent that owns the original, from its `Create` entry.
@@ -197,12 +216,16 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
             Unretryable::Cards => RetryError::NeedsCards { invocation_id },
             Unretryable::HostValues => RetryError::NeedsHostValues { invocation_id },
             Unretryable::StreamInput => RetryError::NeedsStreamInput { invocation_id },
-            Unretryable::HostedTool => RetryError::HostedToolUnsupported { invocation_id },
         })?;
         match request {
             RetryRequest::Method { method, parameters } => {
-                self.refuse_original_key(original, agent_id, &method, idempotency_key)
-                    .await?;
+                self.refuse_original_key(
+                    original,
+                    agent_id,
+                    Operation::Method(&method),
+                    idempotency_key,
+                )
+                .await?;
                 self.retry_method(
                     original,
                     agent_id,
@@ -213,7 +236,85 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                 )
                 .await
             }
+            RetryRequest::HostedTool {
+                tool_name,
+                command_path,
+                input,
+            } => {
+                self.refuse_original_key(
+                    original,
+                    agent_id,
+                    Operation::Tool(&tool_name, &command_path),
+                    idempotency_key,
+                )
+                .await?;
+                self.retry_hosted_tool(
+                    original,
+                    agent_id,
+                    &incarnation,
+                    tool_name,
+                    command_path,
+                    input,
+                    idempotency_key,
+                )
+                .await
+            }
         }
+    }
+
+    /// Starts the recorded tool command again on the incarnation that ran the original. The
+    /// server refuses a tool that provisions files, itself or through a middleware in its
+    /// chain, before it accepts anything: such a start must be decided as
+    /// `invoke-tool-with-files`, which does not exist yet.
+    #[allow(clippy::too_many_arguments)]
+    async fn retry_hosted_tool(
+        &self,
+        original: &OwnedInvocationId,
+        agent_id: &AgentId,
+        incarnation: &Incarnation,
+        tool_name: String,
+        command_path: Vec<String>,
+        input: TypedSchemaValue,
+        idempotency_key: &IdempotencyKey,
+    ) -> anyhow::Result<RetriedInvocation> {
+        let response = self
+            .agents
+            .invoke_tool(
+                &self.environment_id,
+                Some(&idempotency_key.value),
+                &NativeToolInvocationRequest {
+                    agent_id: Some(agent_id.0),
+                    component_id: None,
+                    tool_name: tool_name.clone(),
+                    command_path,
+                    input: Some(
+                        ExternalTypedSchemaValue::try_from(input).map_err(anyhow::Error::msg)?,
+                    ),
+                    mode: NativeToolInvocationMode::Await,
+                    schedule_at: None,
+                    expected_fingerprint: Some(incarnation.fingerprint),
+                    expected_deployment_revision: None,
+                    refuse_provisioned_files: Some(true),
+                    env_overlay: Default::default(),
+                },
+            )
+            .await;
+        let response = match response {
+            Err(golem_client::Error::Item(error))
+                if error.code() == Some(error_code::TOOL_PROVISIONS_FILES) =>
+            {
+                return Err(RetryError::ReadsToolFiles { tool_name }.into());
+            }
+            other => other.map_service_error()?,
+        };
+        Ok(RetriedInvocation {
+            original_invocation_id: original.to_string(),
+            invocation_id: response.invocation_id,
+            idempotency_key: idempotency_key.value.clone(),
+            result: response
+                .result
+                .map(|result| InvocationOutcome::Tool(InvocationToolResult { result })),
+        })
     }
 
     async fn retry_method(
@@ -274,18 +375,22 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
         &self,
         original: &OwnedInvocationId,
         agent_id: &AgentId,
-        method: &str,
+        operation: Operation<'_>,
         idempotency_key: &IdempotencyKey,
     ) -> anyhow::Result<()> {
         let original_id = original.to_string();
+        let (tool, command, method) = match operation {
+            Operation::Method(method) => (None, None, Some(method)),
+            Operation::Tool(tool, command_path) => (Some(tool), Some(command_path.join(" ")), None),
+        };
         let reused = self
             .invocations
             .lookup_invocations(
                 &self.environment_id,
                 Some(&agent_id.0),
-                None,
-                None,
-                Some(method),
+                tool,
+                command.as_deref(),
+                method,
                 &idempotency_key.value,
             )
             .await
@@ -423,8 +528,6 @@ enum Unretryable {
     HostValues,
     /// The request had stream inputs, whose content the record does not keep.
     StreamInput,
-    /// The request is a command of a tool hosted by the agent.
-    HostedTool,
 }
 
 /// The request that a retry of the recorded invocation sends.
@@ -435,7 +538,14 @@ fn retry_request(recorded: &PublicAgentInvocation) -> Result<RetryRequest, Unret
             parameters: method_parameters(&params.function_input)?,
         }),
         PublicAgentInvocation::AgentInitialization(_) => Err(Unretryable::Constructor),
-        PublicAgentInvocation::ExternalTool(_) => Err(Unretryable::HostedTool),
+        PublicAgentInvocation::ExternalTool(params) => {
+            check_values(params.input.value())?;
+            Ok(RetryRequest::HostedTool {
+                tool_name: params.tool_name.clone(),
+                command_path: params.command_path.clone(),
+                input: params.input.clone(),
+            })
+        }
         _ => Err(Unretryable::Request(
             "it is not an invocation of a method".to_string(),
         )),

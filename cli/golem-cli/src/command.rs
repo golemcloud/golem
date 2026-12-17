@@ -2929,10 +2929,11 @@ pub mod invocation {
         /// as `<redacted: secret>`, is refused too. The check of the key reads the invocations
         /// of the agent under that key, which needs `agent : view` on the agent.
         ///
-        /// The retry of a tool invocation hosted by an agent is refused before it sends
-        /// anything. The server cannot yet bind the new invocation to the deployment revision
-        /// and the agent incarnation that the CLI checked (GOL-2297), and the start of a tool
-        /// that reads static `File` config needs `invoke-tool-with-files` (GOL-1086).
+        /// The retry of a tool invocation hosted by an agent starts the same tool command again,
+        /// as a hosted exec, on the incarnation of the agent that ran the original. It needs
+        /// the checks of a hosted exec of the tool. The server refuses a tool that provisions
+        /// files, itself or through a middleware in its chain, before it accepts anything: that
+        /// start must be decided as `invoke-tool-with-files`, which does not exist yet.
         #[command(after_help = crate::command_examples::INVOCATION_RETRY)]
         Retry {
             /// Invocation ID, `<agent ID>.<UUID>`.
