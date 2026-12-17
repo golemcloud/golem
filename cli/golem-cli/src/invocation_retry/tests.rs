@@ -1029,3 +1029,13 @@ async fn a_hosted_tool_retry_sends_the_env_overlay_of_the_original() {
         "the retry sends the overlay of the original's root entity start, not another one's"
     );
 }
+
+#[test]
+async fn a_hosted_tool_retry_of_a_stdin_fed_original_needs_stream_input() {
+    let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, true);
+
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NeedsStreamInput { .. }
+    ));
+}
