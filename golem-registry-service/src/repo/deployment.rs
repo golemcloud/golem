@@ -2340,7 +2340,7 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
                 {owner_filter}
             ),
             env AS (
-              SELECT e.environment_id, owner.account_id AS owner_account_id, a.email AS owner_account_email
+              SELECT e.environment_id, ap.application_id, owner.account_id AS owner_account_id, a.email AS owner_account_email
               FROM owner
               JOIN accounts a
                 ON a.account_id = owner.account_id
@@ -2353,6 +2353,7 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
             target AS (
               SELECT
                 env.environment_id,
+                env.application_id,
                 env.owner_account_id,
                 env.owner_account_email,
                 {deployment_revision_expr} AS deployment_revision_id,
@@ -2360,7 +2361,7 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
               FROM env
             )
             SELECT
-              r.environment_id, r.deployment_revision_id, target.current_deployment_revision_id,
+              r.environment_id, target.application_id, r.deployment_revision_id, target.current_deployment_revision_id,
               (SELECT ids.type_id FROM environment_agent_type_ids ids WHERE ids.environment_id = r.environment_id AND ids.kind = 'agent-type' AND ids.name = r.agent_type_name) AS type_id,
               r.agent_type_name, r.canonical_agent_type_name,
               r.component_id, c.name AS component_name, r.component_revision_id,

@@ -1169,6 +1169,7 @@ impl DeploymentRegisteredAgentTypeScopedRecord {
 #[derive(Debug, Clone, PartialEq, FromRow)]
 pub struct ResolvedAgentTypeRecord {
     pub environment_id: Uuid,
+    pub application_id: Uuid,
     pub deployment_revision_id: i64,
     pub type_id: i64,
     pub current_deployment_revision_id: Option<i64>,
