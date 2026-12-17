@@ -21,7 +21,10 @@ use crate::repo::model::audit::ImmutableAuditFields;
 use crate::repo::model::domain_registration::{
     DomainRegistrationAuthRecord, DomainRegistrationRecord, DomainRegistrationRepoError,
 };
-use crate::services::decision::{Decisions, environment_target};
+use crate::services::decision::{
+    Decisions, environment_target, environment_target_of, hide_refusal,
+};
+use crate::services::environment::environment_view_check;
 use crate::services::registry_change_notifier::{
     RegistryChangeNotifier, RequiresNotificationSignalExt,
 };
@@ -29,8 +32,8 @@ pub use config::{
     AvailableDomainsConfig, DomainRegistrationConfig, RestrictedAvailableDomainsConfig,
 };
 pub use errors::DomainRegistrationError;
-use golem_common::model::account::AccountEmail;
-use golem_common::model::application::ApplicationName;
+use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::authority::{CatalogOperation, Operation, Resource};
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
@@ -42,7 +45,7 @@ use golem_common::model::domain_registration::{
     Domain, DomainRegistration, DomainRegistrationCreation, DomainRegistrationId,
 };
 use golem_common::model::environment::{Environment, EnvironmentId, EnvironmentName};
-use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
+use golem_service_base::model::auth::AuthCtx;
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -80,34 +83,19 @@ impl DomainRegistrationService {
         data: DomainRegistrationCreation,
         auth: &AuthCtx,
     ) -> Result<DomainRegistration, DomainRegistrationError> {
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
-                    DomainRegistrationError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-
+        let environment = self.parent_environment(environment_id).await?;
         self.decisions
-            .decide(
+            .decide_in_environment(
                 auth,
-                Operation::single(
-                    CatalogOperation::RegisterHost,
-                    Resource::Name(data.domain.0.clone()),
-                    environment_target(
-                        environment.owner_account_id,
-                        environment.application_id,
-                        environment.id,
-                    ),
-                ),
-                domain_registration_check(
+                CatalogOperation::RegisterHost,
+                Resource::Name(data.domain.0.clone()),
+                &environment,
+                vec![domain_registration_check(
                     environment_owner(&environment),
                     Some(&data.domain),
                     EnvironmentDomainRegistrationVerb::Create,
-                ),
+                )],
+                || DomainRegistrationError::ParentEnvironmentNotFound(environment_id),
             )
             .await?;
 
@@ -168,16 +156,13 @@ impl DomainRegistrationService {
         domain_registration_id: DomainRegistrationId,
         auth: &AuthCtx,
     ) -> Result<DomainRegistration, DomainRegistrationError> {
-        let (domain_registration, owner) = self
-            .get_by_id_with_environment(domain_registration_id, auth)
-            .await?;
-
-        authorize_domain_registration_permission_for_owner(
+        self.decide_on_registration(
+            domain_registration_id,
             auth,
-            owner,
-            Some(&domain_registration.domain),
-            EnvironmentDomainRegistrationVerb::Delete,
-        )?;
+            CatalogOperation::DeleteHostRegistration,
+            Some(EnvironmentDomainRegistrationVerb::Delete),
+        )
+        .await?;
 
         let deleted_record = self
             .domain_registration_repo
@@ -198,36 +183,30 @@ impl DomainRegistrationService {
         domain_registration_id: DomainRegistrationId,
         auth: &AuthCtx,
     ) -> Result<DomainRegistration, DomainRegistrationError> {
-        Ok(self
-            .get_by_id_with_environment(domain_registration_id, auth)
-            .await?
-            .0)
+        self.decide_on_registration(
+            domain_registration_id,
+            auth,
+            CatalogOperation::ViewHostRegistration,
+            None,
+        )
+        .await
     }
 
-    pub async fn get_in_environment(
+    /// The registration of `domain` in the environment `environment_id`, without an access
+    /// check. The caller's own decision checks the registration's view.
+    pub(crate) async fn get_in_environment_unchecked(
         &self,
-        environment: &Environment,
+        environment_id: EnvironmentId,
         domain: &Domain,
-        auth: &AuthCtx,
     ) -> Result<DomainRegistration, DomainRegistrationError> {
-        authorize_domain_registration_permission(
-            auth,
-            environment,
-            Some(domain),
-            EnvironmentDomainRegistrationVerb::View,
-        )
-        .map_err(|_| DomainRegistrationError::DomainRegistrationByDomainNotFound(domain.clone()))?;
-
-        let domain_registration: DomainRegistration = self
+        Ok(self
             .domain_registration_repo
-            .get_in_environment(environment.id.0, &domain.0)
+            .get_in_environment(environment_id.0, &domain.0)
             .await?
             .ok_or(DomainRegistrationError::DomainRegistrationByDomainNotFound(
                 domain.clone(),
             ))?
-            .into();
-
-        Ok(domain_registration)
+            .into())
     }
 
     pub async fn get_in_environment_by_domain(
@@ -236,34 +215,32 @@ impl DomainRegistrationService {
         domain: &Domain,
         auth: &AuthCtx,
     ) -> Result<DomainRegistration, DomainRegistrationError> {
-        let owner = self
-            .environment_service
-            .get_owner_unchecked(environment_id)
-            .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(_) => {
-                    DomainRegistrationError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
-            })?;
-        authorize_domain_registration_permission_for_owner(
-            auth,
-            owner,
+        // Today's code checks only the registration here, not the environment's view.
+        let environment = self.parent_environment(environment_id).await?;
+        let view = domain_registration_check(
+            environment_owner(&environment),
             Some(domain),
             EnvironmentDomainRegistrationVerb::View,
-        )
-        .map_err(|_| DomainRegistrationError::DomainRegistrationByDomainNotFound(domain.clone()))?;
+        );
+        self.decisions
+            .decide(
+                auth,
+                Operation::single(
+                    CatalogOperation::ViewHostRegistration,
+                    Resource::Name(domain.0.clone()),
+                    environment_target_of(&environment),
+                ),
+                view.clone(),
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    DomainRegistrationError::DomainRegistrationByDomainNotFound(domain.clone())
+                })
+            })?;
 
-        let domain_registration: DomainRegistration = self
-            .domain_registration_repo
-            .get_in_environment(environment_id.0, &domain.0)
-            .await?
-            .ok_or(DomainRegistrationError::DomainRegistrationByDomainNotFound(
-                domain.clone(),
-            ))?
-            .into();
-
-        Ok(domain_registration)
+        self.get_in_environment_unchecked(environment_id, domain)
+            .await
     }
 
     pub async fn list_in_environment(
@@ -273,15 +250,20 @@ impl DomainRegistrationService {
     ) -> Result<Vec<DomainRegistration>, DomainRegistrationError> {
         // Optimally this is fetched together with the grant data instead of up front
         // see EnvironmentService::list_in_application for a better pattern
-        let environment = self
-            .environment_service
-            .get(environment_id, false, auth)
+        let environment = self.parent_environment(environment_id).await?;
+        let listing = Operation::single(
+            CatalogOperation::ListHostRegistrations,
+            Resource::All,
+            environment_target_of(&environment),
+        );
+        let view = environment_view_check(&environment);
+        self.decisions
+            .decide(auth, listing.clone(), view.clone())
             .await
-            .map_err(|err| match err {
-                EnvironmentError::EnvironmentNotFound(environment_id) => {
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
                     DomainRegistrationError::ParentEnvironmentNotFound(environment_id)
-                }
-                other => other.into(),
+                })
             })?;
 
         let domain_registrations: Vec<DomainRegistration> = self
@@ -292,25 +274,55 @@ impl DomainRegistrationService {
             .map(|r| r.into())
             .collect();
 
-        Ok(domain_registrations
-            .into_iter()
-            .filter(|domain_registration| {
-                authorize_domain_registration_permission(
-                    auth,
-                    &environment,
-                    Some(&domain_registration.domain),
-                    EnvironmentDomainRegistrationVerb::View,
+        // Each registration that the listing hands out gets its own view decision on its host.
+        let rows = self.decisions.rows();
+        let mut visible = Vec::with_capacity(domain_registrations.len());
+        for domain_registration in domain_registrations {
+            let row = listing.as_ref().map_err(Clone::clone).and_then(|listing| {
+                listing.row_with_resource(
+                    environment_target_of(&environment),
+                    Resource::Name(domain_registration.domain.0.clone()),
                 )
-                .is_ok()
-            })
-            .collect())
+            });
+            let check = domain_registration_check(
+                environment_owner(&environment),
+                Some(&domain_registration.domain),
+                EnvironmentDomainRegistrationVerb::View,
+            );
+            if rows.decide_row(auth, row, check).await? {
+                visible.push(domain_registration);
+            }
+        }
+        Ok(visible)
     }
 
-    async fn get_by_id_with_environment(
+    /// The environment `environment_id`, without an access check, as the parent of a
+    /// registration: a missing environment is "parent environment not found".
+    async fn parent_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Environment, DomainRegistrationError> {
+        self.environment_service
+            .get_unchecked(environment_id)
+            .await
+            .map_err(|err| match err {
+                EnvironmentError::EnvironmentNotFound(_) => {
+                    DomainRegistrationError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })
+    }
+
+    /// The registration `domain_registration_id`, under one decision of `operation` on its host:
+    /// today's view check of the registration, whose refusal is "registration not found", then
+    /// today's check of `verb`, whose refusal keeps its error.
+    async fn decide_on_registration(
         &self,
         domain_registration_id: DomainRegistrationId,
         auth: &AuthCtx,
-    ) -> Result<(DomainRegistration, EnvironmentOwnerPattern), DomainRegistrationError> {
+        operation: CatalogOperation,
+        verb: Option<EnvironmentDomainRegistrationVerb>,
+    ) -> Result<DomainRegistration, DomainRegistrationError> {
         let record = self
             .domain_registration_repo
             .get_by_id(domain_registration_id.0)
@@ -320,17 +332,40 @@ impl DomainRegistrationService {
             ))?;
 
         let owner = environment_owner_from_domain_registration(&record);
+        let target = environment_target(
+            AccountId(record.owner_account_id),
+            ApplicationId(record.application_id),
+            EnvironmentId(record.domain_registration.environment_id),
+        );
         let domain_registration: DomainRegistration = record.domain_registration.into();
+        let domain = Some(&domain_registration.domain);
 
-        authorize_domain_registration_permission_for_owner(
-            auth,
+        let view = domain_registration_check(
             owner.clone(),
-            Some(&domain_registration.domain),
+            domain,
             EnvironmentDomainRegistrationVerb::View,
-        )
-        .map_err(|_| DomainRegistrationError::DomainRegistrationNotFound(domain_registration_id))?;
+        );
+        let checks = std::iter::once(view.clone())
+            .chain(verb.map(|verb| domain_registration_check(owner, domain, verb)))
+            .collect();
+        self.decisions
+            .decide_checks(
+                auth,
+                Operation::single(
+                    operation,
+                    Resource::Name(domain_registration.domain.0.clone()),
+                    target,
+                ),
+                checks,
+            )
+            .await
+            .map_err(|error| {
+                hide_refusal(error, &view, || {
+                    DomainRegistrationError::DomainRegistrationNotFound(domain_registration_id)
+                })
+            })?;
 
-        Ok((domain_registration, owner))
+        Ok(domain_registration)
     }
 
     pub fn validate_domain_for_http_api(
@@ -465,35 +500,12 @@ impl DomainMatcher {
     }
 }
 
-fn authorize_domain_registration_permission(
-    auth: &AuthCtx,
-    environment: &Environment,
-    domain: Option<&Domain>,
-    verb: EnvironmentDomainRegistrationVerb,
-) -> Result<(), AuthorizationError> {
-    authorize_domain_registration_permission_for_owner(
-        auth,
-        environment_owner(environment),
-        domain,
-        verb,
-    )
-}
-
-fn environment_owner(environment: &Environment) -> EnvironmentOwnerPattern {
+pub(crate) fn environment_owner(environment: &Environment) -> EnvironmentOwnerPattern {
     EnvironmentOwnerPattern::Environment {
         account: environment.owner_account_email.clone(),
         application: environment.application_name.clone(),
         environment: environment.name.clone(),
     }
-}
-
-fn authorize_domain_registration_permission_for_owner(
-    auth: &AuthCtx,
-    owner: EnvironmentOwnerPattern,
-    domain: Option<&Domain>,
-    verb: EnvironmentDomainRegistrationVerb,
-) -> Result<(), AuthorizationError> {
-    auth.authorize_permission(&domain_registration_check(owner, domain, verb))
 }
 
 /// Today's card check of `verb` on the registration of `domain` in the environment of `owner`.
