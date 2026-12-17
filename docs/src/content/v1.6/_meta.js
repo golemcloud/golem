@@ -1,55 +1,26 @@
 export default {
   index: "Home",
-  "-- Getting Started": {
-    type: "separator",
-    title: "Getting Started",
-  },
+  "-- start": { type: "separator", title: "Start here" },
   "what-is-golem": "What is Golem?",
-  quickstart: "Quickstart",
-  concepts: {
-    title: "Concepts",
-  },
-  "-- Evaluate": {
-    type: "separator",
-    title: "Evaluate",
-  },
+  "spending-tracker": "Build a spending tracker",
+  quickstart: "Quickstart: restart and recover",
+  workloads: "What you can build",
+  "-- understand": { type: "separator", title: "Understand and evaluate" },
+  concepts: { title: "Programming model" },
   comparison: "How Golem compares",
-  "-- Develop": {
-    type: "separator",
-    title: "Develop",
-  },
-  develop: "Develop",
-  "-- Usage": {
-    type: "separator",
-    title: "Usage",
-  },
-  usage: "Overview",
-  deploy: {
-    title: "Deploy",
-  },
-  invoke: {
-    title: "Invoke",
-  },
-  debug: {
-    title: "Debug",
-  },
-  operate: {
-    title: "Operate",
-  },
-  cli: {
-    title: "CLI",
-  },
-  "-- How-To Guides": {
-    type: "separator",
-    title: "How-To Guides",
-  },
-  "how-to-guides": {
-    title: "How-To Guides",
-  },
-  "-- References": {
-    type: "separator",
-    title: "References",
-  },
+  "-- build": { type: "separator", title: "Build and serve" },
+  develop: "Build an application",
+  invoke: "Serve and call your app",
+  "how-to-guides": { title: "Recipes by task and SDK" },
+  "-- ship": { type: "separator", title: "Deploy and update" },
+  usage: "Deploy an application",
+  debug: "Debug",
+  "-- operate": { type: "separator", title: "Run Golem" },
+  deploy: { title: "Self-host Golem" },
+  operate: { title: "Operate the runtime" },
+  "-- references": { type: "separator", title: "Reference" },
+  terminology: "Names in 1.6.x",
+  cli: "CLI",
   "app-manifest": "Application Manifest",
   "name-mapping": "Name Mapping",
   "type-mapping": "Type Mapping",

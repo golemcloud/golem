@@ -11,7 +11,7 @@ Golem has three related permission-management surfaces:
 
 - **API tokens** authenticate automation that calls Golem APIs.
 - **Permission shares** grant bounded card authority from one account to another.
-- **Cards** carry authority in account and agent wallets.
+- **Cards** carry authority in account and actor wallets.
 
 For the underlying model, see [Permissions](/v1.6/concepts/permissions) and the [cards reference](/v1.6/develop/cards).
 
@@ -58,7 +58,7 @@ Permission strings use `class(owner) @ recipient : verb : resource`. For example
 ### Create a share
 
 ```shell copy
-golem account permission-share new recipient@example.com deployers \
+golem account permission-share new recipient@example.com viewers \
   --lower-positive 'application(owner@example.com/shop) @ recipient@example.com : view :'
 ```
 
@@ -82,7 +82,7 @@ Get a share by ID or by its owner-scoped name:
 
 ```shell copy
 golem account permission-share get <permission-share-id>
-golem account permission-share get-by-name deployers
+golem account permission-share get-by-name viewers
 ```
 
 ### Update or delete a share
@@ -98,6 +98,29 @@ golem account permission-share delete <permission-share-id>
 On update, omitting `--name`, `--lower-positive`, or `--lower-negative` preserves that existing value. Supplying a grant option replaces the corresponding list; repeat it to provide the complete replacement list. Updates and deletes use the share's current revision and fail on a concurrent modification rather than overwriting it.
 
 Every successful update creates a replacement managed card and revokes the previous card and all its descendants, even when only the share name changes. Deleting the share revokes its managed card and descendants without replacement.
+
+## Scope a builder to one environment
+
+The view grant above only lets a recipient see the application. To let a coding agent deploy, use a separate account and scope its grants to a test environment. Keep production credentials out of its configuration. Start with a plan in an existing environment.
+
+```shell
+golem account permission-share new builder@example.com shop-test \
+  --lower-positive 'environment(owner@example.com/shop/test) @ builder@example.com : view :' \
+  --lower-positive 'environment(owner@example.com/shop/test) @ builder@example.com : view-deployment-plan :' \
+  --lower-positive 'environment(owner@example.com/shop/test) @ builder@example.com : view-deployment :' \
+  --lower-positive 'environment(owner@example.com/shop/test) @ builder@example.com : deploy :' \
+  --lower-positive 'application(owner@example.com/shop) @ builder@example.com : view :' \
+  --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : view : *' \
+  --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : create : *' \
+  --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : update : *' \
+  --lower-positive 'environment.http-api-deployment(owner@example.com/shop/test) @ builder@example.com : view : *' \
+  --lower-positive 'environment.http-api-deployment(owner@example.com/shop/test) @ builder@example.com : create : *' \
+  --lower-positive 'environment.http-api-deployment(owner@example.com/shop/test) @ builder@example.com : update : *'
+```
+
+This example scopes component and HTTP deployment changes to `shop/test`. Omit unused grants. Provision domains separately and check which additional operations the plan requires before applying it. Review [initial cards](/v1.6/concepts/permissions) too. A deployer cannot issue more authority than it holds.
+
+From the builder’s profile, inspect the test plan with `golem -E test deploy --plan`. After a successful test deployment, try planning against an isolated second environment outside the grant. Verify access is denied. If it succeeds, check other cards and account ownership before sharing credentials. Review or revoke the share when the work ends.
 
 ## Inspect and revoke cards
 
@@ -116,13 +139,13 @@ golem card list --include-environment-defaults --include-agent-initials
 
 The account scope flags `--account <email>` and `--account-id <uuid>` are mutually exclusive.
 
-To inspect an agent's active wallet instead, use an agent reference. This activates the agent if necessary:
+To inspect an actor's active wallet instead, use an actor reference. This activates the actor if necessary:
 
 ```shell copy
 golem card list --agent <agent-reference>
 ```
 
-Agent wallet listing cannot be combined with account scope or include flags.
+Actor wallet listing cannot be combined with account scope or include flags.
 
 Inspect one card:
 

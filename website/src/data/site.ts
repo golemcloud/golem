@@ -2,9 +2,9 @@
 // Keep this file small — section-specific copy lives in `homepage.ts`.
 
 export const site = {
-  title: "Golem — Agents, tools, and artifacts on one durable runtime",
+  title: "Golem — A cloud for every app, whoever wrote it",
   description:
-    "Golem is the durable runtime for agents, their tools, and their artifacts — state persists, every tool call executes exactly once, and the host enforces every policy. Open source.",
+    "Run apps and agents written by you or your AI. Golem resumes your code after a crash and enforces the limits you set.",
   brand: {
     name: "Golem",
   },

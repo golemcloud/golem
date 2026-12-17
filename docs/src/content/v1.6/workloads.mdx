@@ -1,0 +1,47 @@
+# What you can build
+
+Start with the thing that needs to remember. For a household it might be three bank statements. For a device it might be the last reading you accepted. Give each one an actor and choose the function that accepts new work.
+
+## Personal apps
+
+In the [spending tracker](/v1.6/spending-tracker), the router always calls the demo household. Before serving customers, protect the page **and** its API with [sign-in](/v1.6/invoke/making-custom-apis/authentication). Resolve membership from trusted application data before creating the actor client.
+
+```text
+loadReport(signedInUser, requestedHousehold):
+  if requestedHousehold is absent from memberships(signedInUser):
+    return forbidden
+  return household(requestedHousehold).summary()
+```
+
+Give Alice and Bob different households. Log in as Bob and request Alice’s URL directly. Expect a rejection before the actor call, even if Bob knows Alice’s ID. Repeat against the upload route.
+
+Use separate actors when customers share code and deployment policy. Give customers separate deployments when each needs a different revision, configuration or release schedule. An idle dashboard can [give up active compute](/v1.6/concepts/agent-lifecycle) between visits.
+
+## Distributed services
+
+A temperature sensor keeps sending readings after a disconnect. Route each upload to the actor selected by tenant and device ID. For an ordered device stream with a persistent sequence counter, use this method logic.
+
+```text
+accept(sequence, reading):
+  if sequence <= last: return last
+  if sequence != last + 1: return requestMissing(last + 1, sequence - 1)
+  append(reading)
+  last = sequence
+  return last
+```
+
+Start at zero. Send 1 and 2, disconnect, then resend 2 and send 3. The history should contain three readings. The device needs an explicit gap policy because a reconnect can produce a new call even when [a previous call was durable](/v1.6/concepts/durable-execution).
+
+## Long-running workflows
+
+Start the [approval workflow](/v1.6/quickstart#recover-a-method-in-the-middle-of-its-work). Stop the server while the method waits. Restart it, approve the request and check the result with the same idempotency key.
+
+For a deadline, schedule a separate deadline actor to complete the same [promise](/v1.6/develop/promises) with an expired result. The first completion decides the outcome. Handle a late response as already resolved. Avoid queuing the approval behind the waiting method on the same actor.
+
+## AI agents and tools
+
+Put the [harness](/v1.6/concepts/harnesses) in a conversation actor. Let a bound tool read a draft and try to send it to an unapproved host. Return the denial to the model and preserve the conversation. Inspect the actor’s log to distinguish an attempted call from a completed external request.
+
+## Existing web apps
+
+Keep the frontend and sign-in flow. Have your backend start a report using a [typed client](/v1.6/invoke/bridge-libraries). Save the last consumed position in its [progress stream](/v1.6/invoke/making-custom-apis/durable-streams). Disconnect after the second event. Reconnect at the next unread position and confirm that the same report continues. Starting a second report would duplicate the work.

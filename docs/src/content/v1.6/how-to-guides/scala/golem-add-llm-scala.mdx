@@ -7,7 +7,7 @@ There are no Golem-specific AI libraries for Scala. To integrate with LLM provid
 1. **Use a third-party Scala library** — but only if it is **Scala.js-compatible** and uses `fetch` under the hood (JVM-only HTTP clients will not work)
 2. **Call the provider's REST API directly** using `fetch` or ZIO HTTP's fetch backend (recommended)
 
-See the [`golem-make-http-request-scala`](/v1.6/how-to-guides/scala/golem-make-http-request-scala) skill for full details on making HTTP requests from Scala agents.
+See the [`golem-make-http-request-scala`](/v1.6/how-to-guides/scala/golem-make-http-request-scala) skill for full details on making HTTP requests from Scala actors.
 
 ## Option 1: Using a Third-Party Library
 
@@ -21,7 +21,7 @@ libraryDependencies += "com.example" %%% "llm-client" % "1.0.0"
 
 ## Option 2: Calling the API Directly with `fetch` (Recommended)
 
-Since Golem Scala agents compile to JavaScript via Scala.js, the global `fetch` function is available. This is the most reliable approach:
+Since Golem Scala actors compile to JavaScript via Scala.js, the global `fetch` function is available. This is the most reliable approach:
 
 ```scala
 import scala.scalajs.js
@@ -62,7 +62,7 @@ def chatCompletion(prompt: String, apiKey: String): Future[String] = {
 
 ## Option 3: Using ZIO HTTP
 
-For ZIO-based agents, use `zio-http` which provides a typed Scala HTTP client:
+For ZIO-based actors, use `zio-http` which provides a typed Scala HTTP client:
 
 ```scala
 import zio._
@@ -118,7 +118,7 @@ golem secret create apiKey --type String --value "sk-..."
 
 Access in code with `config.value.apiKey.get`.
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```scala
 import golem.runtime.annotations.{agentDefinition, agentImplementation, endpoint}
@@ -184,7 +184,7 @@ final class ChatAgentImpl(private val chatName: String) extends ChatAgent {
 
 ## Key Constraints
 
-- Golem Scala agents are compiled to JavaScript via **Scala.js** — only Scala.js-compatible libraries work
+- Golem Scala actors are compiled to JavaScript via **Scala.js** — only Scala.js-compatible libraries work
 - Third-party libraries must use `fetch` or another browser-compatible HTTP mechanism — JVM HTTP clients will **not** work
 - Use `%%%` (not `%%`) in `build.sbt` for Scala.js-compatible dependencies
 - Calling the REST API directly with `fetch` is the most reliable approach

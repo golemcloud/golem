@@ -2,11 +2,10 @@ import { Callout } from "nextra/components"
 import { Cards } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 import {ArtifactLink} from "@/components/releaselink"
-import { NEXT_RELEASE_VERSION } from "@/lib/releases"
 
 # Golem CLI Introduction
 
-Golem CLI is a command-line interface for interacting with Golem. Golem CLI allows users to upload their components, launch new agents based on these components and call functions on running agents.
+Use the Golem CLI to build components, deploy apps and call actor methods. See [names in 1.6.x](/v1.6/terminology) for the commands you will see in this release.
 
 ## Golem CLI versions
 There are precompiled binaries of two variants of the CLI:
@@ -33,22 +32,22 @@ You can download the precompiled version of `golem` (and `golem-cli`) from the f
   
   | Platform | Link |
   | -------- | ---- |
-  | Mac ARM64 | <ArtifactLink artifact="golem" platform="mac-arm64" version={NEXT_RELEASE_VERSION} /> |
-  | Mac x86_64 | <ArtifactLink artifact="golem" platform="mac-x64" version={NEXT_RELEASE_VERSION} /> |
-  | Linux ARM64 | <ArtifactLink artifact="golem" platform="linux-arm64" version={NEXT_RELEASE_VERSION} /> |
-  | Linux x86_64 | <ArtifactLink artifact="golem" platform="linux-x64" version={NEXT_RELEASE_VERSION} /> |
-  | Windows x86_64 | <ArtifactLink artifact="golem" platform="windows-x64" version={NEXT_RELEASE_VERSION} /> |
+  | Mac ARM64 | <ArtifactLink artifact="golem" platform="mac-arm64" version="v1.6.4" /> |
+  | Mac x86_64 | <ArtifactLink artifact="golem" platform="mac-x64" version="v1.6.4" /> |
+  | Linux ARM64 | <ArtifactLink artifact="golem" platform="linux-arm64" version="v1.6.4" /> |
+  | Linux x86_64 | <ArtifactLink artifact="golem" platform="linux-x64" version="v1.6.4" /> |
+  | Windows x86_64 | <ArtifactLink artifact="golem" platform="windows-x64" version="v1.6.4" /> |
   </Tabs.Tab>
   <Tabs.Tab>
   ##### Lightweight client version, to work with an existing Golem cluster
   
   | Platform | Link |
   | -------- | ---- |
-  | Mac ARM64 | <ArtifactLink artifact="golem-cli" platform="mac-arm64" version={NEXT_RELEASE_VERSION} /> |
-  | Mac x86_64 | <ArtifactLink artifact="golem-cli" platform="mac-x64" version={NEXT_RELEASE_VERSION} /> |
-  | Linux ARM64 | <ArtifactLink artifact="golem-cli" platform="linux-arm64" version={NEXT_RELEASE_VERSION} /> |
-  | Linux x86_64 | <ArtifactLink artifact="golem-cli" platform="linux-x64" version={NEXT_RELEASE_VERSION} /> |
-  | Windows x86_64 | <ArtifactLink artifact="golem-cli" platform="windows-x64" version={NEXT_RELEASE_VERSION} /> |
+  | Mac ARM64 | <ArtifactLink artifact="golem-cli" platform="mac-arm64" version="v1.6.4" /> |
+  | Mac x86_64 | <ArtifactLink artifact="golem-cli" platform="mac-x64" version="v1.6.4" /> |
+  | Linux ARM64 | <ArtifactLink artifact="golem-cli" platform="linux-arm64" version="v1.6.4" /> |
+  | Linux x86_64 | <ArtifactLink artifact="golem-cli" platform="linux-x64" version="v1.6.4" /> |
+  | Windows x86_64 | <ArtifactLink artifact="golem-cli" platform="windows-x64" version="v1.6.4" /> |
   
   <Callout type="info">
       On Windows, use WSL (Windows Subsystem for Linux) and follow the Linux instructions. Native Windows binaries are available to try, but Windows is not fully supported and operation is not guaranteed.
@@ -83,6 +82,6 @@ These bootstrap skills give your coding agent enough knowledge to get started wi
 
 Golem CLI can manage components. See the [Golem CLI components page](/v1.6/cli/components) for details.
 
-## Interacting with agents
+## Interacting with actors
 
-Golem CLI allows creating, invoking and observing [agents](/v1.6/concepts/agents). See the [Golem CLI agents page](/v1.6/cli/agents) for more information.
+Golem CLI allows creating, invoking and observing [actors](/v1.6/concepts/agents). See the [Golem CLI actors page](/v1.6/cli/agents) for more information.

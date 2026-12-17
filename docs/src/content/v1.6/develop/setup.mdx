@@ -3,7 +3,7 @@ import { Tabs } from "@/components/tabs"
 
 # Setting up the development environment
 
-Building Golem agents requires the `golem` CLI and the toolchain of the language you write agents in. Golem 1.6 has six SDKs across five languages: TypeScript, Effect, Rust, Scala, MoonBit, and Go. `golem build` checks the required tools and versions for the languages in your application and reports anything that is missing.
+Building Golem actors requires the `golem` CLI and the toolchain of the language you write actors in. Golem 1.6 has six SDKs across five languages: TypeScript, Effect, Rust, Scala, MoonBit, and Go. `golem build` checks the required tools and versions for the languages in your application and reports anything that is missing.
 
 <Callout type="info">
 On Windows, use WSL (Windows Subsystem for Linux) and follow the Linux instructions. Native Windows binaries are available to try, but Windows is not fully supported and operation is not guaranteed.
@@ -24,10 +24,10 @@ Generated projects include compatible versions of `effect` and `@golemcloud/effe
 <Tabs.Tab>
 ### Setup Rust
 
-Developing **Golem agents** in **Rust** requires **Rust 1.99.1** (`rustc` and `cargo`) and the WASM target used by Golem 1.6.
+Developing **Golem actors** in **Rust** requires **Rust 1.99.1** (`rustc` and `cargo`) and the WASM target used by Golem 1.6.
 
 <Callout type="warning">
-Golem 1.6 does not support agents built with Rust 1.100 or newer yet. Rust 1.100 changes how a WebAssembly component starts, and agents built with it can fail to resume after an update or a restart. Build Golem 1.6 agents with Rust 1.99.1, also when a newer stable Rust is installed. From Golem 1.6.4, `golem build` stops with an error when the application builds with Rust 1.100 or newer.
+Golem 1.6 does not support actors built with Rust 1.100 or newer yet. Rust 1.100 changes how a WebAssembly component starts, and actors built with it can fail to resume after an update or a restart. Build Golem 1.6 actors with Rust 1.99.1, also when a newer stable Rust is installed. From Golem 1.6.4, `golem build` stops with an error when the application builds with Rust 1.100 or newer.
 </Callout>
 
 #### Installing Rust
@@ -78,7 +78,7 @@ Golem 1.6 uses the standard `cargo build` toolchain, so no additional `cargo` su
 <Tabs.Tab>
 ### Setup Scala
 
-Developing **Golem agents** in **Scala** requires a Java Development Kit and `sbt`, because Golem 1.6 compiles Scala agents through **Scala.js** using an `sbt` plugin.
+Developing **Golem actors** in **Scala** requires a Java Development Kit and `sbt`, because Golem 1.6 compiles Scala actors through **Scala.js** using an `sbt` plugin.
 
 #### Installing Java
 
@@ -94,11 +94,11 @@ Once Java and `sbt` are installed, `golem build` will drive the full Scala.js-ba
 <Tabs.Tab>
 ### Setup MoonBit
 
-Developing **Golem agents** in **MoonBit** requires the MoonBit toolchain and `wasm-tools`, because Golem 1.6 compiles MoonBit agents to WebAssembly using `moon` and packages them as components with `wasm-tools`.
+Developing **Golem actors** in **MoonBit** requires the MoonBit toolchain and `wasm-tools`, because Golem 1.6 compiles MoonBit actors to WebAssembly using `moon` and packages them as components with `wasm-tools`.
 
 #### Installing MoonBit
 
-Install the latest stable version of the MoonBit toolchain by following the official [instructions](https://docs.moonbitlang.com/).
+For Golem 1.6.4, use the MoonBit toolchain and core version `0.10.11+6ff76a5f9` from the [release build](https://github.com/golemcloud/golem/blob/v1.6.4/.github/workflows/ci.yaml). The template runs `moon install` without arguments. Newer versions that require a source argument cannot build this template. See the [installation instructions](https://docs.moonbitlang.com/).
 
 #### Installing `wasm-tools`
 
@@ -110,7 +110,7 @@ Once `moon` and `wasm-tools` are installed, `golem build` will install the requi
 <Tabs.Tab>
 ### Setup Go
 
-Golem 1.6 ships Go SDK 0.1.0. Go agents are compiled to WebAssembly components with `componentize-go`, which each generated component pins through a `tool` directive in its `go.mod`.
+Golem 1.6 ships Go SDK 0.1.0. Go actors are compiled to WebAssembly components with `componentize-go`, which each generated component pins through a `tool` directive in its `go.mod`.
 
 #### The Golem Go toolchain
 

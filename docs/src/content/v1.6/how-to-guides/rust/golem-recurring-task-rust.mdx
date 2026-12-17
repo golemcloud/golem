@@ -1,7 +1,7 @@
 # Recurring tasks via self-scheduling (Rust)
 
-A durable agent can schedule its own next invocation after completing each tick. Scheduled
-invocations survive recovery and execute sequentially with the agent's other invocations.
+A durable actor can schedule its own next invocation after completing each tick. Scheduled
+invocations survive recovery and execute sequentially with the actor's other invocations.
 
 Use the current `#[agent_definition]` and `#[agent_implementation]` macros, construct a
 `golem_rust::ScheduledTime`, pass method arguments before the scheduled time, and handle the
@@ -60,7 +60,7 @@ signature is `schedule_<method>(arguments..., scheduled_time)`; `ScheduledTime` 
 
 ## Backoff
 
-Store the consecutive failure count in agent state. Reset it after success; otherwise compute a
+Store the consecutive failure count in actor state. Reset it after success; otherwise compute a
 capped delay and schedule one next invocation. For example:
 
 ```rust
@@ -80,7 +80,7 @@ PollerAgentClient::get(self.name.clone())
 ## Cancel the pending tick
 
 `schedule_cancelable_<method>(arguments..., scheduled_time)` returns
-`Result<CancellationToken, RpcError>` for a durable agent. Store the token in agent state
+`Result<CancellationToken, RpcError>` for a durable actor. Store the token in actor state
 and call `cancel()` to prevent that scheduled invocation from starting:
 
 ```rust

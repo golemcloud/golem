@@ -1,30 +1,30 @@
-# Phantom Agents in MoonBit
+# Phantom Actors in MoonBit
 
-Phantom agents allow creating **multiple distinct agent instances** that share the same constructor parameters. Normally, an agent is uniquely identified by its constructor parameter values — calling `get` with the same parameters always returns the same agent. Phantom agents add an extra **phantom ID** (a UUID) to the identity, so you can have many independent instances with identical parameters.
+Phantom actors allow creating **multiple distinct actor instances** that share the same constructor parameters. Normally, an actor is uniquely identified by its constructor parameter values — calling `get` with the same parameters always returns the same actor. Phantom actors add an extra **phantom ID** (a UUID) to the identity, so you can have many independent instances with identical parameters.
 
-## Agent ID Format
+## Actor ID Format
 
-A phantom agent's ID appends the phantom UUID in square brackets:
+A phantom actor's ID appends the phantom UUID in square brackets:
 
 ```
 agent-type(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
 ```
 
-A non-phantom agent ID has no bracket suffix:
+A non-phantom actor ID has no bracket suffix:
 
 ```
 agent-type(param1, param2)
 ```
 
-## Creating and Addressing Phantom Agents (RPC)
+## Creating and Addressing Phantom Actors (RPC)
 
 The `#derive(agent)` macro generates a `<AgentName>Client` with three constructor methods:
 
 | Method | Description |
 |--------|-------------|
-| `AgentClient::get(params...)` | Get or create a **non-phantom** agent identified solely by its parameters |
-| `AgentClient::new_phantom(params...)` | Create a **new phantom** agent with a freshly generated random UUID |
-| `AgentClient::get_phantom(params..., phantom_id)` | Get or create a phantom agent with a **specific** UUID |
+| `AgentClient::get(params...)` | Get or create a **non-phantom** actor identified solely by its parameters |
+| `AgentClient::new_phantom(params...)` | Create a **new phantom** actor with a freshly generated random UUID |
+| `AgentClient::get_phantom(params..., phantom_id)` | Get or create a phantom actor with a **specific** UUID |
 
 ### Example
 
@@ -89,7 +89,7 @@ CounterClient::scoped_get_phantom("shared", phantom_id, fn(client) {
 
 ### WithConfig Variants
 
-If the agent has `@config` fields, additional methods are generated:
+If the actor has `@config` fields, additional methods are generated:
 
 - `AgentClient::get_with_config(params..., config_fields...)`
 - `AgentClient::new_phantom_with_config(params..., config_fields...)`
@@ -107,9 +107,9 @@ let id : @rpcTypes.Uuid? = phantom.phantom_id()
 // Returns Some(uuid) for phantom agents, None for non-phantom agents
 ```
 
-## HTTP-Mounted Phantom Agents
+## HTTP-Mounted Phantom Actors
 
-When an agent is mounted as an HTTP endpoint, you can set `mount_phantom` to `true` to make every incoming HTTP request create a **new phantom instance** automatically:
+When an actor is mounted as an HTTP endpoint, you can set `mount_phantom` to `true` to make every incoming HTTP request create a **new phantom instance** automatically:
 
 ```moonbit
 #derive(agent)
@@ -130,13 +130,13 @@ pub fn RequestHandler::handle(self : Self, input : String) -> String {
 }
 ```
 
-Each HTTP request will be handled by a fresh agent instance with its own phantom ID, even though all instances share the same (empty) constructor parameters.
+Each HTTP request will be handled by a fresh actor instance with its own phantom ID, even though all instances share the same (empty) constructor parameters.
 
 ## Key Points
 
-- Phantom agents are **fully durable** — they persist just like regular agents.
+- Phantom actors are **fully durable** — they persist just like regular actors.
 - The phantom ID is a standard UUID.
 - `new_phantom` generates the UUID internally.
-- `get_phantom` is idempotent: calling it with the same UUID and parameters always returns the same agent.
-- Phantom and non-phantom agents with the same constructor parameters are **different agents** — they do not share state.
+- `get_phantom` is idempotent: calling it with the same UUID and parameters always returns the same actor.
+- Phantom and non-phantom actors with the same constructor parameters are **different actors** — they do not share state.
 - Always call `client.drop()` when done, or use the `scoped_*` variants which handle this automatically.

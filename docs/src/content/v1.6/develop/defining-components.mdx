@@ -109,9 +109,9 @@ golem new . --template go --component-name my:component --yes
     </Tabs.Tab>
 </Tabs>
 
-## TypeScript agents, tools, and middleware
+## TypeScript actors, tools, and middleware
 
-TypeScript components use one default guest world for agents, tools, snapshots, and tool middleware. Select the `ts` component template regardless of which of these categories the component exports:
+TypeScript components use one default guest world for actors, tools, snapshots, and tool middleware. Select the `ts` component template regardless of which of these categories the component exports:
 
 ```yaml filename="golem.yaml"
 components:
@@ -120,7 +120,7 @@ components:
         templates: ts
 ```
 
-Standalone middleware components remain supported. Import their authoring APIs from the middleware entry point; unused agent and tool discovery returns empty lists:
+Standalone middleware components remain supported. Import their authoring APIs from the middleware entry point; unused actor and tool discovery returns empty lists:
 
 ```typescript
 import {
@@ -132,13 +132,13 @@ import {
 The default guest imports `golem:tool/host`; ambient calls remain subject to runtime permission
 checks. Invocation-scoped underlying access still advances the pinned middleware chain.
 
-## Defining agents
+## Defining actors
 
-Defining Golem agents is done using the Golem SDK, which is included in all the templates provided by `golem`.
+Defining Golem actors is done using the Golem SDK, which is included in all the templates provided by `golem`.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
-An agent is declared with `defineAgent(...)` and given its behaviour with `.implement(...)`:
+An actor is declared with `defineAgent(...)` and given its behaviour with `.implement(...)`:
 
 ```typescript
 import { z } from 'zod';
@@ -161,7 +161,7 @@ export const MyAgentImpl = MyAgent.implement({
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-An Effect agent is declared with `defineAgent(...)` and registered with `.implement(...)`. Methods return Effects:
+An Effect actor is declared with `defineAgent(...)` and registered with `.implement(...)`. Methods return Effects:
 
 ```typescript
 import { Effect, Schema } from "effect"
@@ -182,7 +182,7 @@ MyAgent.implement({
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-An agent is defined by a **trait** annotated as `#[agent_definition]` and a `struct` implementing it, annotated as `#[agent_implementation]`:
+An actor is defined by a **trait** annotated as `#[agent_definition]` and a `struct` implementing it, annotated as `#[agent_implementation]`:
 
 ```rust
 use golem_rust::{agent_definition, agent_implementation};
@@ -208,7 +208,7 @@ impl MyAgent for MyAgentImpl {
 
     </Tabs.Tab>
     <Tabs.Tab>
-An agent is defined by a **trait** extending `BaseAgent`, annotated as `@agentDefinition()`, and an implementation class annotated as `@agentImplementation()`:
+An actor is defined by a **trait** extending `BaseAgent`, annotated as `@agentDefinition()`, and an implementation class annotated as `@agentImplementation()`:
 
 ```scala
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
@@ -227,7 +227,7 @@ final class MyAgentImpl() extends MyAgent {
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-An agent is defined by a `struct` annotated as `#derive.agent` and a `::new` constructor:
+An actor is defined by a `struct` annotated as `#derive.agent` and a `::new` constructor:
 
 ```moonbit
 #derive.agent
@@ -241,7 +241,7 @@ fn MyAgent::new(name : String) -> MyAgent {
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-An agent is declared in a **definition** package with `golem.DefineAgent(...)` and given its behaviour in a nested `impl` package with `Agent.Implement(...)` and one `Handle` per method:
+An actor is declared in a **definition** package with `golem.DefineAgent(...)` and given its behaviour in a nested `impl` package with `Agent.Implement(...)` and one `Handle` per method:
 
 ```go
 // agents/myagent/myagent.go
@@ -273,17 +273,17 @@ func init() {
 }
 ```
 
-The component's `main.go` blank-imports each agent's `impl` package (`_ "myapp/agents/myagent/impl"`) so that it is registered.
+The component's `main.go` blank-imports each actor's `impl` package (`_ "myapp/agents/myagent/impl"`) so that it is registered.
     </Tabs.Tab>
 
 </Tabs>
 
-An agent component must define at least one agent, but can also define multiple ones.
+An actor component must define at least one actor, but can also define multiple ones.
 
-### Agent constructors
-Every agent must define a **constructor** with an arbitrary number of parameters. These parameters form the **agent identifier**. Every possible parameter value combination identifies a particular agent instance.
+### Actor constructors
+Every actor must define a **constructor** with an arbitrary number of parameters. These parameters form the **actor identifier**. Every possible parameter value combination identifies a particular actor instance.
 
-For example, an agent working on a particular user's particular request could be defined as:
+For example, an actor working on a particular user's particular request could be defined as:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
@@ -344,7 +344,7 @@ fn RequestHandler::new(user_id : String, request_id : String) -> RequestHandler 
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-The constructor parameters are the fields of the agent's `ID` struct:
+The constructor parameters are the fields of the actor's `ID` struct:
 
 ```go
 type ID struct {
@@ -357,19 +357,19 @@ var Agent = golem.DefineAgent[ID](golem.Spec{Name: "RequestHandler"})
     </Tabs.Tab>
 </Tabs>
 
-The Effect agent shown here is identified by `RequestHandler("user-123", "request-456")`; agent identifiers preserve the declared agent name.
+The Effect actor shown here is identified by `RequestHandler("user-123", "request-456")`; actor identifiers preserve the declared actor name.
 
-### Agent methods
+### Actor methods
 
-Every method an agent declares is an **agent method**, which can be called by other remote agents, externally through Golem's invocation API, and can [also be mapped to HTTP APIs](/v1.6/invoke/making-custom-apis).
+Every method an actor declares is an **actor method**, which can be called by other remote actors, externally through Golem's invocation API, and can [also be mapped to HTTP APIs](/v1.6/invoke/making-custom-apis).
 
-Agent methods can (and should) be also annotated with the metadata such as `prompt` and `description`
+Actor methods can (and should) be also annotated with the metadata such as `prompt` and `description`
 - `prompt` should provide information for an external AI to understand what needs to be passed to the method as parameters
 - `description` should be a human-readable description of what the method does
 
-This metadata is stored in the Golem component and can be used when exposing the agents through MCP, for example.
+This metadata is stored in the Golem component and can be used when exposing the actors through MCP, for example.
 
-The following example shows the use of how to attach these metadata to simple agent methods in different languages
+The following example shows the use of how to attach these metadata to simple actor methods in different languages
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
@@ -551,10 +551,10 @@ var AddDetails = Agent.Method[AddDetailsIn, RequestHandlerStatus]("addDetails",
 
 </Tabs>
 
-Agent methods can be both sync or async. Effect TypeScript handlers always return an `Effect`, whether the work represented by that Effect is synchronous or asynchronous.
+Actor methods can be both sync or async. Effect TypeScript handlers always return an `Effect`, whether the work represented by that Effect is synchronous or asynchronous.
 
 ### Supported data types
-The SDK supports a large variety of data types in agent constructors and agent methods, both in parameter and return type position. Validation timing is SDK-specific; Effect TypeScript validates whether its schemas have an unambiguous Golem representation during registration and discovery.
+The SDK supports a large variety of data types in actor constructors and actor methods, both in parameter and return type position. Validation timing is SDK-specific; Effect TypeScript validates whether its schemas have an unambiguous Golem representation during registration and discovery.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
@@ -566,9 +566,9 @@ The SDK supports a large variety of data types in agent constructors and agent m
     </Tabs.Tab>
 
     <Tabs.Tab>
-    In Rust, any data type that implements the `golem_rust::agentic::Schema` trait can be used as a constructor parameter or as a parameter or return type of an agent method. For user-defined types, `#[derive(Schema)]` is usually enough to derive the implementation automatically. See the [page about data type mapping](/v1.6/type-mapping) for more details about the supported built-in types.
+    In Rust, any data type that implements the `golem_rust::agentic::Schema` trait can be used as a constructor parameter or as a parameter or return type of an actor method. For user-defined types, `#[derive(Schema)]` is usually enough to derive the implementation automatically. See the [page about data type mapping](/v1.6/type-mapping) for more details about the supported built-in types.
 
-    Note that parameters must be passed by value to agent methods, not as references (`Schema` is not implemented for `&T`).
+    Note that parameters must be passed by value to actor methods, not as references (`Schema` is not implemented for `&T`).
     </Tabs.Tab>
 
     <Tabs.Tab>
@@ -588,7 +588,7 @@ The SDK supports a large variety of data types in agent constructors and agent m
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
-    See the [JS APIs](/v1.6/js-apis) page for a detailed overview of all the supported Web Platform and Node.js APIs. Most 3rd party libraries can be installed using `npm` and used in the agent code, as long as they only rely on the supported APIs and do not require native addons.
+    See the [JS APIs](/v1.6/js-apis) page for a detailed overview of all the supported Web Platform and Node.js APIs. Most 3rd party libraries can be installed using `npm` and used in the actor code, as long as they only rely on the supported APIs and do not require native addons.
     </Tabs.Tab>
 
     <Tabs.Tab>
@@ -612,8 +612,8 @@ The SDK supports a large variety of data types in agent constructors and agent m
     </Tabs.Tab>
 </Tabs>
 
-### Agent mode - durable or ephemeral
-By default every agent is **durable**. To define an **ephemeral agent**, override the agent mode in the agent definition:
+### Advanced instance modes
+By default every actor is **durable**. To define an **ephemeral actor**, override the actor mode in the actor definition:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
@@ -687,11 +687,11 @@ By default every agent is **durable**. To define an **ephemeral agent**, overrid
     </Tabs.Tab>
 </Tabs>
 
-An ephemeral agent takes no [snapshots](/v1.6/develop/snapshotting). Do not set a snapshotting option on an ephemeral agent: the SDK refuses the definition with an error that names the agent, and `golem build` refuses the component.
+An ephemeral actor takes no [snapshots](/v1.6/develop/snapshotting). Do not set a snapshotting option on an ephemeral actor: the SDK refuses the definition with an error that names the actor, and `golem build` refuses the component.
 
-## Agent configuration
+## Actor configuration
 
-It is often required to pass _configuration values_ to agents when they are started.
+It is often required to pass _configuration values_ to actors when they are started.
 
 Golem supports two ways of doing this:
 
@@ -754,28 +754,28 @@ import "os"
 region := os.Getenv("REGION")
 ```
 
-`os.Getenv` keeps the values from when the component started. Read the agent's own id with `ctx.AgentID()` in a method (or `ic.AgentID()` in the constructor): a fork's copy and a replay see the right id there.
+`os.Getenv` keeps the values from when the component started. Read the actor's own id with `ctx.AgentID()` in a method (or `ic.AgentID()` in the constructor): a fork's copy and a replay see the right id there.
 </Tabs.Tab>
 
 </Tabs>
 
-Environment variables can be specified when an agent is **explicitly created**, but there are some environment variables that are always set by Golem:
+Environment variables can be specified when an actor is **explicitly created**, but there are some environment variables that are always set by Golem:
 
-- `GOLEM_AGENT_ID` - the ID of the agent
-- `GOLEM_AGENT_TYPE` - the agent type (first part of the agent ID)
-- `GOLEM_COMPONENT_ID` - the ID of the agent's component
-- `GOLEM_COMPONENT_REVISION` - the revision of the component used for this agent
+- `GOLEM_AGENT_ID` - the ID of the actor
+- `GOLEM_AGENT_TYPE` - the actor type (first part of the actor ID)
+- `GOLEM_COMPONENT_ID` - the ID of the actor's component
+- `GOLEM_COMPONENT_REVISION` - the revision of the component used for this actor
 
-An agent type with an explicit `initialCard` sees these variables only when its card allows the agent to read them, for example with `env(?agent) @ ?agent : read : GOLEM_AGENT_ID`; see [Default and explicit permissions](/v1.6/concepts/permissions#default-and-explicit-permissions).
+An actor type with an explicit `initialCard` sees these variables only when its card allows the actor to read them, for example with `env(?agent) @ ?agent : read : GOLEM_AGENT_ID`; see [Default and explicit permissions](/v1.6/concepts/permissions#default-and-explicit-permissions).
 
-In addition to these, when using [Agent to Agent communication](/v1.6/develop/rpc), agents created by remote calls **inherit the environment variables of the caller**.
+In addition to these, when using [Actor to Actor communication](/v1.6/develop/rpc), actors created by remote calls **inherit the environment variables of the caller**.
 
-This feature makes environment variables a good fit for passing configuration such as hostnames, ports, or access tokens to trees of agents.
+This feature makes environment variables a good fit for passing configuration such as hostnames, ports, or access tokens to trees of actors.
 
 #### Default environment variables
-It is possible to define default environment values and config key-value pairs for a component using the **app manifest**. These values are automatically set for each agent created from the component, but can be overridden when creating the agent.
+It is possible to define default environment values and config key-value pairs for a component using the **app manifest**. These values are automatically set for each actor created from the component, but can be overridden when creating the actor.
 
-With an explicit `initialCard`, an agent sees an environment variable only if its card allows the agent to read it; see [Default and explicit permissions](/v1.6/concepts/permissions#default-and-explicit-permissions).
+With an explicit `initialCard`, an actor sees an environment variable only if its card allows the actor to read it; see [Default and explicit permissions](/v1.6/concepts/permissions#default-and-explicit-permissions).
 
 To set component level environment variables, use the `env` section of the `golem.yaml`:
 
@@ -787,11 +787,11 @@ components:
             ANOTHER_ENV_VAR: "another value"
 ```
 
-### Per-agent configuration
+### Per-actor configuration
 
-Configuration resolves from the component template and component first. Agent templates are then applied, followed by agent properties, environment presets, and finally custom presets. Each level can define `env` (environment variables) and `files` (initial filesystem), with later, more specific levels overriding earlier ones according to their merge modes.
+Configuration resolves from the component template and component first. Actor templates are then applied, followed by actor properties, environment presets, and finally custom presets. Each level can define `env` (environment variables) and `files` (initial filesystem), with later, more specific levels overriding earlier ones according to their merge modes.
 
-#### Agent-level configuration in golem.yaml
+#### Actor configuration in golem.yaml
 
 ```yaml
 agents:
@@ -830,7 +830,7 @@ Similarly, `filesMergeMode` controls how initial files are merged: `append` (def
 
 #### Presets
 
-Both components and agents support presets that can override configuration per deployment target:
+Both components and actors support presets that can override configuration per deployment target:
 
 ```yaml
 environments:

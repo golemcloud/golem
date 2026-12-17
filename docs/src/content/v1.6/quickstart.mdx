@@ -1,23 +1,21 @@
+import { ExecutionPath } from "@/components/execution-path"
 import { Cards } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 import { ArtifactLink } from "@/components/releaselink"
-import { NEXT_RELEASE_VERSION } from "@/lib/releases"
-import { ThemedImage } from "@/components/themed-image"
 
 # Quickstart
 
-In this quickstart you run Golem on your machine, deploy a small counter agent, and call it four times. Between calls you crash the agent and restart the whole server. The counter still returns 1, 2, 3, 4, because Golem keeps the agent's state without any database or save call in your code.
+In this quickstart you run Golem on your machine, deploy a small counter actor, and call it four times. Between calls you stop the server and restart it with the same data directory. The counter still returns 1, 2, 3, 4, because Golem keeps the actor's state without any database or save call in your code.
 
 It takes about ten minutes once the prerequisites are installed.
 
-<ThemedImage
-  lightSrc="/images/getting-started/quickstart-flow-light.webp"
-  darkSrc="/images/getting-started/quickstart-flow-dark.webp"
-  alt={`Four increment calls to CounterAgent("my-counter") on a timeline return 1, 2, 3, and 4. A simulated crash happens between the second and third calls, and a server restart between the third and fourth. One oplog keeps the same history across the crash and the restart.`}
-  caption="The counter keeps counting across a crash and a server restart."
-  width={1536}
-  height={1024}
-/>
+The 1.6.4 templates use `CounterAgent` for the counter actor. Keep that name and the `golem agent` command when you copy these examples. See [names in 1.6.x](/v1.6/terminology).
+
+<ExecutionPath steps={[
+  ["Start", "Increment to 1, then 2"],
+  ["Same actor", "Increment again to 3"],
+  ["Restart Golem", "Next call returns 4"],
+]} />
 
 ## Before you start
 
@@ -27,11 +25,11 @@ The `golem` binary contains the command-line interface and a complete Golem serv
 
 | Platform | Binary |
 | -------- | ------ |
-| macOS ARM64 | <ArtifactLink artifact="golem" platform="mac-arm64" version={NEXT_RELEASE_VERSION} /> |
-| macOS x86_64 | <ArtifactLink artifact="golem" platform="mac-x64" version={NEXT_RELEASE_VERSION} /> |
-| Linux ARM64 | <ArtifactLink artifact="golem" platform="linux-arm64" version={NEXT_RELEASE_VERSION} /> |
-| Linux x86_64 | <ArtifactLink artifact="golem" platform="linux-x64" version={NEXT_RELEASE_VERSION} /> |
-| Windows x86_64 | <ArtifactLink artifact="golem" platform="windows-x64" version={NEXT_RELEASE_VERSION} /> |
+| macOS ARM64 | <ArtifactLink artifact="golem" platform="mac-arm64" version="v1.6.4" /> |
+| macOS x86_64 | <ArtifactLink artifact="golem" platform="mac-x64" version="v1.6.4" /> |
+| Linux ARM64 | <ArtifactLink artifact="golem" platform="linux-arm64" version="v1.6.4" /> |
+| Linux x86_64 | <ArtifactLink artifact="golem" platform="linux-x64" version="v1.6.4" /> |
+| Windows x86_64 | <ArtifactLink artifact="golem" platform="windows-x64" version="v1.6.4" /> |
 
 Rename the downloaded file to `golem`, make it executable (`chmod +x golem` on macOS and Linux), and move it to a directory on your `PATH`. Some systems block downloaded binaries until you allow them in the system settings. Check the installation:
 
@@ -45,7 +43,7 @@ A lighter `golem-cli` binary without the local server exists for working against
 
 ### Install the toolchain for your language
 
-`golem build` compiles agents with the language's own toolchain. TypeScript and Effect need **Node.js 24.11 or newer** and **npm 11.6.2 or newer**. For Rust, Scala, MoonBit, and Go, install the toolchain listed on the [Setup](/v1.6/develop/setup) page.
+`golem build` compiles actors with the language's own toolchain. TypeScript and Effect need **Node.js 24.11 or newer** and **npm 11.6.2 or newer**. For Rust, Scala, MoonBit, and Go, install the toolchain listed on the [Setup](/v1.6/develop/setup) page.
 
 ## Start Golem locally
 
@@ -61,7 +59,7 @@ The first start downloads and provisions Golem's built-in plugins and tools, so 
 
 ## Create and deploy a counter
 
-In **Terminal 2**, generate an application named `agent-examples` from your language's default template. The default template defines a counter agent type with an `increment` method, so there is no code to write.
+In **Terminal 2**, generate an application named `agent-examples` from your language's default template. The default template defines a counter actor type with an `increment` method, so there is no code to write.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -98,7 +96,7 @@ golem new --template go --yes agent-examples
   </Tabs.Tab>
 </Tabs>
 
-The generated agent is ordinary code. Its state is a field, and `increment` changes it:
+The generated actor is ordinary code. Its state is a field, and `increment` changes it:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -268,13 +266,13 @@ golem build
 golem deploy --yes
 ```
 
-`--yes` confirms the deployment plan that `golem deploy` prints. Deploying makes the agent type available; it does not start any agent.
+`--yes` confirms the deployment plan that `golem deploy` prints. Deploying makes the actor type available; it does not start any actor.
 
 Keep Terminal 2 in the `agent-examples` directory for the remaining commands.
 
-## Call the same agent twice
+## Call the same actor twice
 
-An agent is addressed by its agent type and its constructor parameters. `CounterAgent("my-counter")` names one agent; Golem creates it on the first call. In **Terminal 2**, from the `agent-examples` directory:
+An actor is addressed by its actor type and its constructor parameters. `CounterAgent("my-counter")` names one actor; Golem creates it on the first call. In **Terminal 2**, from the `agent-examples` directory:
 
 ```shell copy
 golem agent invoke 'CounterAgent("my-counter")' increment
@@ -288,18 +286,17 @@ Invocation result in TypeScript syntax:
 2
 ```
 
-A different name, such as `CounterAgent("other")`, addresses a different agent with its own count starting at zero.
+A different name, such as `CounterAgent("other")`, addresses a different actor with its own count starting at zero.
 
-## Crash the agent
+## Confirm the stored count
 
-Simulate a crash, then call the agent again without redeploying:
+Call the same actor a third time. Expect `3`.
 
 ```shell copy
-golem agent simulate-crash 'CounterAgent("my-counter")'
 golem agent invoke 'CounterAgent("my-counter")' increment
 ```
 
-The invocation prints `3`. The crash discarded the agent's running instance and its memory. Golem started a fresh instance and rebuilt the agent's state from its oplog, the durable record of what the agent has done.
+The counter is now idle. The CLI can acknowledge `simulate-crash` on an idle actor without restarting it. Restart the server below to verify recovery, or [interrupt a running report](/v1.6/spending-tracker#optional-exercise--interrupt-a-report) to see recovery during a method.
 
 ## Restart the server
 
@@ -309,9 +306,9 @@ In **Terminal 1**, stop the server with `Ctrl+C`, then start it again without `-
 golem server run
 ```
 
-`golem server run --clean` deletes all local server data, including every agent and oplog, and would reset the counter.
+`golem server run --clean` deletes all local server data, including every actor and oplog, and would reset the counter.
 
-When the server is running again, call the agent from **Terminal 2**:
+When the server is running again, call the actor from **Terminal 2**:
 
 ```shell copy
 golem agent invoke 'CounterAgent("my-counter")' increment
@@ -319,7 +316,7 @@ golem agent invoke 'CounterAgent("my-counter")' increment
 
 The invocation prints `4`.
 
-Optionally, in **Terminal 2**, inspect the agent's recorded invocations:
+Optionally, in **Terminal 2**, inspect the actor's recorded invocations:
 
 ```shell copy
 golem agent oplog 'CounterAgent("my-counter")'
@@ -329,16 +326,16 @@ golem agent oplog 'CounterAgent("my-counter")'
 
 | Property | What it shows |
 | -------- | ------------- |
-| Identity | `CounterAgent("my-counter")` reached the same agent on every call. Its type and constructor parameters are its address. |
+| Identity | `CounterAgent("my-counter")` reached the same actor on every call. Its type and constructor parameters are its address. |
 | Ordinary state | The count is an ordinary field. The code has no save call or database write. |
-| Recovery | After the crash, Golem rebuilt the state from the oplog, with no redeploy or manual restore. |
-| Persistent local server data | The local server keeps components, agents, and oplogs in a `golem` directory under the platform's local data directory, so state survives a restart without `--clean`. |
+| Recovery | After the restart, Golem rebuilt the state from the oplog, with no redeploy or manual restore. |
+| Persistent local server data | The local server keeps components, actors, and oplogs in a `golem` directory under the platform's local data directory, so state survives a restart without `--clean`. |
 
 ## Recover a method in the middle of its work
 
 The counter's state survived between calls. This second example shows Golem recovering a method that is still running. A `WorkflowAgent` starts a workflow, asks a `HumanAgent` for approval, and then waits inside its `start` method until the human decides. You restart the server while it waits, approve the workflow afterwards, and the method continues from the line where it stopped.
 
-The example uses the `human-in-the-loop` template. The waiting is ordinary code: the method creates a promise, sends its ID to the human agent, and awaits it. In **Terminal 2**, leave the `agent-examples` directory, then follow the tab for your language. The constructor parameter `report-q3` names the workflow agent. The idempotency key `report-q3` identifies the waiting invocation, so you can ask for its result later.
+The example uses the `human-in-the-loop` template. The waiting is ordinary code: the method creates a promise, sends its ID to the human actor, and awaits it. In **Terminal 2**, leave the `agent-examples` directory, then follow the tab for your language. The constructor parameter `report-q3` names the workflow actor. The idempotency key `report-q3` identifies the waiting invocation, so you can ask for its result later.
 
 `--trigger` returns before the workflow finishes registering its request. If the pending list is
 empty, repeat the list command. Restart only after the list contains the workflow ID and
@@ -517,7 +514,7 @@ The original invocation returns `"Workflow report-q3 was approved ✅"`.
   </Tabs.Tab>
   <Tabs.Tab>
 The MoonBit template's async `WorkflowAgent::start` creates a host promise, sends its full
-identity to the human agent, and waits with `@api.await_promise(promise_id)`. Its public
+identity to the human actor, and waits with `@api.await_promise(promise_id)`. Its public
 method names use snake case.
 
 ```shell copy
@@ -596,12 +593,12 @@ Invocation result in Go syntax:
   </Tabs.Tab>
 </Tabs>
 
-The approval completed the promise that `start` was waiting on, and the method continued on a server that did not exist when it started. Repeating the invocation with the same idempotency key returned the recorded result instead of starting a second workflow, because a method invocation executes exactly once per idempotency key. [Durable execution](/v1.6/concepts/durable-execution) explains how recovery works, and [Agent communication](/v1.6/concepts/communication) covers promises and waiting.
+The approval completed the promise that `start` was waiting on, and the method continued on a server that did not exist when it started. Repeating the invocation with the same idempotency key returned the recorded result instead of starting a second workflow, because a method invocation executes exactly once per idempotency key. [Durable execution](/v1.6/concepts/durable-execution) explains how recovery works, and [Actor communication](/v1.6/concepts/communication) covers promises and waiting.
 
 ## Next
 
 <Cards num={3}>
   <Cards.Card title="How recovery works: Durable execution" href="/v1.6/concepts/durable-execution" />
-  <Cards.Card title="Concepts: Agents" href="/v1.6/concepts/agents" />
-  <Cards.Card title="Build your own agents: Develop" href="/v1.6/develop" />
+  <Cards.Card title="Build a spending tracker" href="/v1.6/spending-tracker" />
+  <Cards.Card title="Build your own actors: Develop" href="/v1.6/develop" />
 </Cards>

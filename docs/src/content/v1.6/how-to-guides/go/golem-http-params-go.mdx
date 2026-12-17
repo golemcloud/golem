@@ -2,7 +2,7 @@
 
 ## Overview
 
-When a Go agent is exposed over HTTP (see [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go)), the platform maps parts of each request onto the agent's constructor (`ID`) fields and the method's **input struct** fields. This skill covers how path segments, query parameters, headers, and the request body bind to those fields, which Go types each binding accepts, and how return types map to HTTP responses.
+When a Go actor is exposed over HTTP (see [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go)), the platform maps parts of each request onto the actor's constructor (`ID`) fields and the method's **input struct** fields. This skill covers how path segments, query parameters, headers, and the request body bind to those fields, which Go types each binding accepts, and how return types map to HTTP responses.
 
 Binding is **metadata only** and declared on the definition: the mount `Path` on `Spec.HTTP` and the `golem.HTTP(...)` option on each method. There is no incoming-request handler in the guest.
 
@@ -17,7 +17,7 @@ Binding is **metadata only** and declared on the definition: the mount `Path` on
 
 `{var}` segments bind by schema name.
 
-- **Mount path** `{var}`s bind the agent's constructor (`ID`) fields. **Every `ID` field must appear as a `{var}`** so a request selects one instance.
+- **Mount path** `{var}`s bind the actor's constructor (`ID`) fields. **Every `ID` field must appear as a `{var}`** so a request selects one instance.
 - **Endpoint path** `{var}`s bind the method's input fields.
 
 ```go
@@ -164,7 +164,7 @@ var Download = Agent.Method[DownloadIn, golem.Result[*golem.UnstructuredBinary[g
 ### Related Guides
 | Guide | Description |
 |---|---|
-| [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | The high-level workflow of mounting an agent and adding routes |
+| [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | The high-level workflow of mounting an actor and adding routes |
 | [`golem-add-http-auth-go`](/v1.6/how-to-guides/go/golem-add-http-auth-go) | Require authentication on endpoints |
 | [`golem-add-cors-go`](/v1.6/how-to-guides/go/golem-add-cors-go) | Allow cross-origin requests |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the agent and its input/output types |
+| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its input/output types |

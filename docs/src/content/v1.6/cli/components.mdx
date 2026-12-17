@@ -4,7 +4,7 @@ import { Callout } from "nextra/components"
 
 Golem components are WASM components deployed to Golem for execution.
 
-Components are created with `golem new`, built with `golem build` and deployed with `golem deploy`. To inspect deployed components and manage their agents you can use the `golem component` command.
+Components are created with `golem new`, built with `golem build` and deployed with `golem deploy`. To inspect deployed components and manage their actors you can use the `golem component` command.
 
 ## Creating a new component
 
@@ -76,32 +76,32 @@ golem component list
 
 To update a component just run the `golem deploy` command again.
 
-To update existing agents after deployment, pass an explicit update mode, for example `golem deploy --update-agents auto`. This is mutually exclusive with `--redeploy-agents` and `--reset`.
+To update existing actors after deployment, pass an explicit update mode, for example `golem deploy --update-agents auto`. This is mutually exclusive with `--redeploy-agents` and `--reset`.
 
-## Updating agents
+## Updating actors
 
-Use `component update-agents` to update durable agents that use an older revision than the selected component's currently deployed revision.
+Use `component update-agents` to update durable actors that use an older revision than the selected component's currently deployed revision.
 
-It triggers updates one by one for the eligible agents:
+It triggers updates one by one for the eligible actors:
 
 ```shell copy
 golem component update-agents example:component
 ```
 
-By default, update requests are enqueued and processed asynchronously. Pass `--await` to wait for completion, or `--disable-wakeup` to leave suspended agents asleep until they next wake.
+By default, update requests are enqueued and processed asynchronously. Pass `--await` to wait for completion, or `--disable-wakeup` to leave suspended actors asleep until they next wake.
 
 <Callout type="warning">
-  Note that automatic agent update is not guaranteed to succeed, if the updated component differs
+  Note that automatic actor update is not guaranteed to succeed, if the updated component differs
   too much from the previous one.
 </Callout>
 
 Omit the positional component name to use directory-based component selection.
 
-## Redeploying agents
+## Redeploying actors
 
-During development, it is often useful to deploy new component code and then restart its test agents from scratch.
+During development, it is often useful to deploy new component code and then restart its test actors from scratch.
 
-This is different from updating agents because they lose their state, but it can speed up the feedback loop during development.
+This is different from updating actors because they lose their state, but it can speed up the feedback loop during development.
 
 This workflow is supported by the `component redeploy-agents` command:
 
@@ -109,6 +109,6 @@ This workflow is supported by the `component redeploy-agents` command:
 golem component redeploy-agents example:component
 ```
 
-This command does not build or deploy code. It deletes and recreates **all** agents of the selected component using the currently deployed revision. Agent IDs, environment variables, and configuration are preserved, but agent state is lost.
+This command does not build or deploy code. It deletes and recreates **all** actors of the selected component using the currently deployed revision. Actor IDs, environment variables, and configuration are preserved, but actor state is lost.
 
 Omit the positional component name to use directory-based component selection.

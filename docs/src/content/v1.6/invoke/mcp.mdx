@@ -3,7 +3,7 @@ import { Tabs } from "@/components/tabs"
 
 # MCP Server
 
-Any Golem application can be automatically exposed through **MCP** (Model Context Protocol). It requires no code — MCP is available for any agent automatically — but it must be enabled in the application manifest.
+Any Golem application can be automatically exposed through **MCP** (Model Context Protocol). It requires no code — MCP is available for any actor automatically — but it must be enabled in the application manifest.
 
 <Callout type="info">
 The MCP server uses port **9007** by default, separate from the HTTP API gateway on port 9006.
@@ -17,7 +17,7 @@ For self-hosted ingress, shared ports, and SSE keep-alives, see
 
 ## Enabling MCP
 
-Add an `mcp` section to `golem.yaml` choosing which agents to deploy to which subdomains per environment:
+Add an `mcp` section to `golem.yaml` choosing which actors to deploy to which subdomains per environment:
 
 ```yaml
 mcp:
@@ -46,7 +46,7 @@ A session remembers the deployment that served its last `initialize` or list req
 
 ## Exporting native tools
 
-Native Golem tools can be exported without deploying an agent. A complete tools-only application declares the implementation, binds it to an owner component, and selects commands for the MCP deployment:
+Native Golem tools can be exported without deploying an actor. A complete tools-only application declares the implementation, binds it to an owner component, and selects commands for the MCP deployment:
 
 ```yaml
 app: mcp-tools-demo
@@ -80,13 +80,13 @@ mcp:
               - list **
 ```
 
-The top-level declaration provisions the `file-tools` implementation. The `components.my-app:tool-owner.tools` binding authorizes each fresh owner to invoke it; an agent-only binding is insufficient. Component bindings also become defaults for real agents exported by that component, where agent bindings and presets can narrow or remove them. Use a separate component with no agents as the owner when those defaults are not wanted. The implementation component and owner component may be different, as above.
+The top-level declaration provisions the `file-tools` implementation. The `components.my-app:tool-owner.tools` binding authorizes each fresh owner to invoke it; an agent-only binding is insufficient. Component bindings also become defaults for real actors exported by that component, where actor bindings and presets can narrow or remove them. Use a separate component with no actors as the owner when those defaults are not wanted. The implementation component and owner component may be different, as above.
 
-Finally, `mcp.deployments.local[].tools.file-tools` exports the selected executable commands. The deployment must contain at least one agent or tool. All security scheme references in it must agree; that scheme protects the whole domain.
+Finally, `mcp.deployments.local[].tools.file-tools` exports the selected executable commands. The deployment must contain at least one actor or tool. All security scheme references in it must agree; that scheme protects the whole domain.
 
 For a remote release, put its exact `release` reference in the top-level declaration instead of `component`. The target environment must have a grant for that release. An application deployment plans and automatically reconciles grants derived from its remote declarations when the deploy actor has permission; separately managed grants are not removed.
 
-Each call creates a fresh **ephemeral owner** using that component's configuration, permissions, files, and tool bindings. It instantiates the deployed component, including its core initializers, but does not select an agent type or call an agent constructor. Tool and middleware bodies run through native invocation queueing and permission checks. Accepted execution is not restarted after owner loss, including interruption during core initialization. To invoke a tool on an existing real agent, use the native REST API or `golem tool invoke --agent`, not MCP.
+Each call creates a fresh **ephemeral owner** using that component's configuration, permissions, files, and tool bindings. It instantiates the deployed component, including its core initializers, but does not select an actor type or call an actor constructor. Tool and middleware bodies run through native invocation queueing and permission checks. Accepted execution is not restarted after owner loss, including interruption during core initialization. To invoke a tool on an existing real actor, use the native REST API or `golem tool invoke --agent`, not MCP.
 
 ### Commands and schemas
 
@@ -110,15 +110,15 @@ Listings and calls are tied to a deployment definition. After a deployment chang
 
 ## Automatic Mapping
 
-Agent methods are automatically mapped to MCP entities based on the agent type and method signature:
+Actor methods are automatically mapped to MCP entities based on the actor type and method signature:
 
-| Agent | Method | MCP entity |
+| Actor | Method | MCP entity |
 | --- | --- | --- |
 | Singleton | No parameters | Resource |
 | Non-singleton | No parameters | Resource template |
 | Any | Has parameters | Tool |
 
-Singleton agents (those with no constructor parameters) expose parameterless methods as **MCP resources** — static pieces of data that can be read by the client. Non-singleton agents expose parameterless methods as **MCP resource templates**, where the constructor parameters become template variables. Any method that takes parameters is exposed as an **MCP tool** that can be invoked by the AI model.
+Singleton actors (those with no constructor parameters) expose parameterless methods as **MCP resources** — static pieces of data that can be read by the client. Non-singleton actors expose parameterless methods as **MCP resource templates**, where the constructor parameters become template variables. Any method that takes parameters is exposed as an **MCP tool** that can be invoked by the AI model.
 
 ## Method metadata
 
@@ -255,7 +255,7 @@ Golem provides special data types that map naturally to MCP content types:
 - **`UnstructuredText`** — for text with MIME types, mapped to MCP text content
 - **`Multipart`** — for multipart data, supporting mixed content in a single response
 
-These types allow agents to exchange rich content with MCP clients beyond simple JSON values.
+These types allow actors to exchange rich content with MCP clients beyond simple JSON values.
 
 MoonBit exposes `@schema.UnstructuredText[L]` and `@schema.UnstructuredBinary[M]`
 from `golemcloud/golem_sdk/schema`, including inline and URL constructors.
@@ -273,12 +273,12 @@ You can test your MCP server using the [MCP Inspector](https://github.com/modelc
 npx @modelcontextprotocol/inspector node build/index.js
 ```
 
-The inspector provides a web UI to browse available tools and resources, invoke them, and inspect the responses — useful for verifying your agent's MCP interface before connecting it to an AI model.
+The inspector provides a web UI to browse available tools and resources, invoke them, and inspect the responses — useful for verifying your actor's MCP interface before connecting it to an AI model.
 
 ## Importing tools from another MCP server
 
-`mcp.deployments` exposes Golem agents to external clients. In the opposite direction,
-`mcp.imports` makes an external MCP server's tools available to Golem agents through
+`mcp.deployments` exposes Golem actors to external clients. In the opposite direction,
+`mcp.imports` makes an external MCP server's tools available to Golem actors through
 the ordinary tool APIs and generated tool clients.
 
 For example, import the page-fetching tool from the public
@@ -310,7 +310,7 @@ The supported import protocol is currently `2026-07-28` Streamable HTTP.
 
 ### Generate typed clients
 
-Follow [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients#generate-an-mcp-imported-tool-client) for the generated package setup. Client generation selects a schema; a deployed binding and the calling agent's permissions authorize invocation.
+Follow [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients#generate-an-mcp-imported-tool-client) for the generated package setup. Client generation selects a schema; a deployed binding and the calling actor's permissions authorize invocation.
 
 Add the projected name to a component's tool dependencies, using the component's
 normal language template:
@@ -328,7 +328,7 @@ components:
 The dependency automatically selects client generation in the consumer's language;
 no `bridge.<language>.internal.tools` entry is needed. The separate `tools` binding
 exposes the import for invocation. A dependency does not add a binding, and a
-binding alone does not generate a client. Configure the calling agent's runtime
+binding alone does not generate a client. Configure the calling actor's runtime
 permissions separately.
 
 `golem build` resolves the current manifest's imports before automatically generating
@@ -351,7 +351,7 @@ concurrently.
 
 ### Call the imported tool
 
-These helpers fetch the Azure Functions overview. Call the helper from an agent
+These helpers fetch the Azure Functions overview. Call the helper from an actor
 method after `golem build` generates the client. Add the generated package to your
 language's dependencies as described in the client generation guide above.
 The empty map supplies additional input properties; this tool needs only `url`.
@@ -534,7 +534,7 @@ import. Alternatively, configure `auth.bearer` or `auth.basic` (`user` and
 Keep credentials out of committed manifests and use environment-variable templates
 for secret values.
 
-The calling agent needs network permission for the MCP endpoint and, when OAuth
+The calling actor needs network permission for the MCP endpoint and, when OAuth
 tokens must be refreshed, the provider's token endpoint. Discovery and refresh
 consume the environment owner's HTTP quota.
 
@@ -601,11 +601,11 @@ Cache misses fetch on demand, so periodic refresh is only an optimization.
 Deployment attempts best-effort discovery using the operator's permissions. It
 reports excluded definitions, collisions and unavailable metadata as warnings,
 without blocking a valid deployment or dropping its import declarations. These
-warnings do not guarantee that a later agent call has the necessary permissions
+warnings do not guarantee that a later actor call has the necessary permissions
 or that the upstream definitions remain unchanged.
 
 Durable invocations select imports from the deployment associated with the running
-agent and record the dynamic definition used. Completed tool calls replay their
+actor and record the dynamic definition used. Completed tool calls replay their
 recorded results without contacting the MCP server or OAuth provider. An
 interrupted, incomplete call may be retried with the same derived idempotency key;
 avoiding duplicate upstream effects still requires the provider to honor that key.

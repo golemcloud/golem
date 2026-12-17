@@ -1,24 +1,24 @@
-# Phantom Agents in TypeScript
+# Phantom Actors in TypeScript
 
-Phantom agents allow creating **multiple distinct agent instances** that share the same identity (`id` record) values. Normally, an agent is uniquely identified by its `id` record — addressing it with the same id values always reaches the same agent. Phantom agents add an extra **phantom ID** (a UUID) to the identity, so you can have many independent instances with identical id values.
+Phantom actors allow creating **multiple distinct actor instances** that share the same identity (`id` record) values. Normally, an actor is uniquely identified by its `id` record — addressing it with the same id values always reaches the same actor. Phantom actors add an extra **phantom ID** (a UUID) to the identity, so you can have many independent instances with identical id values.
 
-## Agent ID Format
+## Actor ID Format
 
-A phantom agent's ID appends the phantom UUID in square brackets:
+A phantom actor's ID appends the phantom UUID in square brackets:
 
 ```
 agent-type(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
 ```
 
-A non-phantom agent ID has no bracket suffix:
+A non-phantom actor ID has no bracket suffix:
 
 ```
 agent-type(param1, param2)
 ```
 
-## Creating and Addressing Phantom Agents (RPC)
+## Creating and Addressing Phantom Actors (RPC)
 
-You address another agent through the typed `client` namespace attached to its `defineAgent` definition:
+You address another actor through the typed `client` namespace attached to its `defineAgent` definition:
 
 ```typescript
 Def.client.get(id, config?)                         // non-phantom
@@ -28,9 +28,9 @@ Def.client.newPhantom(id, config?)                  // new phantom with generate
 
 | Call | Description |
 |--------|-------------|
-| `Def.client.get(id)` | Get or create a **non-phantom** agent identified solely by its id record |
-| `Def.client.newPhantom(id)` | Create a **new phantom** agent and return `{ client, agentId, phantomId }` |
-| `Def.client.getPhantom(id, savedUuid)` | Get or create a phantom agent with a **specific** UUID |
+| `Def.client.get(id)` | Get or create a **non-phantom** actor identified solely by its id record |
+| `Def.client.newPhantom(id)` | Create a **new phantom** actor and return `{ client, agentId, phantomId }` |
+| `Def.client.getPhantom(id, savedUuid)` | Get or create a phantom actor with a **specific** UUID |
 | `Def.client.get(id, { foo })` | Override the target's non-secret config for this call (secrets stay host-provisioned) |
 
 Each method on the client has, besides the awaited call: `.trigger(input)` (fire-and-forget) and `.schedule(at, input) → CancellationToken`. Cancel an awaited invocation with the normal call shape's trailing `{ signal }` option: `method(input, { signal })`, or `method({ signal })` for a method with no input.
@@ -96,9 +96,9 @@ When the target declares local config, the generated client also provides
 `getWithConfig`, `getPhantomWithConfig`, and `newPhantomWithConfig`. See the
 [`golem-call-another-agent-ts`](/v1.6/how-to-guides/ts/golem-call-another-agent-ts) skill for cross-component manifest, TypeScript
 source-path, and import setup. The definition-client forms above are for calls
-within the component that defines the agent.
+within the component that defines the actor.
 
-## Querying the Phantom ID from Inside an Agent
+## Querying the Phantom ID from Inside an Actor
 
 A handler can check its own phantom ID via `this.getPhantomId()`:
 
@@ -122,9 +122,9 @@ MyAgent.implement({
 });
 ```
 
-## HTTP-Mounted Phantom Agents
+## HTTP-Mounted Phantom Actors
 
-When an agent is mounted as an HTTP endpoint, set `phantomAgent: true` in the mount options to make every incoming HTTP request create a **new phantom instance** automatically:
+When an actor is mounted as an HTTP endpoint, set `phantomAgent: true` in the mount options to make every incoming HTTP request create a **new phantom instance** automatically:
 
 ```typescript
 import { http } from '@golemcloud/golem-ts-sdk';
@@ -137,11 +137,11 @@ export const RequestHandler = defineAgent({
 });
 ```
 
-Each HTTP request will be handled by a fresh agent instance with its own phantom ID, even though all instances share the same id values.
+Each HTTP request will be handled by a fresh actor instance with its own phantom ID, even though all instances share the same id values.
 
 ## Key Points
 
-- Phantom agents are **fully durable** — they persist just like regular agents.
+- Phantom actors are **fully durable** — they persist just like regular actors.
 - The phantom ID is a standard UUID; prefer `client.newPhantom(id)` for a fresh one, and use `Uuid.parse(str)` to restore a saved one or `Uuid.generate()` when the caller must choose the ID itself.
-- Reaching a phantom with the same UUID and id values always returns the same agent (idempotent).
-- Phantom and non-phantom agents with the same id values are **different agents** — they do not share state.
+- Reaching a phantom with the same UUID and id values always returns the same actor (idempotent).
+- Phantom and non-phantom actors with the same id values are **different actors** — they do not share state.

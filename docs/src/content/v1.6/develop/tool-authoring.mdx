@@ -3,7 +3,7 @@ import { Tabs } from "@/components/tabs"
 
 # Tool Authoring and Lifecycle
 
-This page shows how to define, test, bind, publish, and consume a [Golem tool](/v1.6/concepts/tools). A tool is stateless metadata plus handlers. Its identity is scoped to the owning agent and tool name, and each component-tool invocation runs in a fresh isolated instance under the owner's execution.
+This page shows how to define, test, bind, publish, and consume a [Golem tool](/v1.6/concepts/tools). A tool is stateless metadata plus handlers. Its identity is scoped to the owning actor and tool name, and each component-tool invocation runs in a fresh isolated instance under the owner's execution.
 
 ## Define a tool
 
@@ -314,7 +314,7 @@ Effect exports typed and universal middleware from `@golemcloud/effect-golem/mid
 
 ## Declare and bind
 
-A local declaration identifies the component that implements the tool. A binding exposes it to a component's agents, then an agent entry can override, replace, or remove inherited settings:
+A local declaration identifies the component that implements the tool. A binding exposes it to a component's actors, then an actor entry can override, replace, or remove inherited settings:
 
 ```yaml filename="golem.yaml"
 tools:
@@ -341,7 +341,7 @@ agents:
             parameters: { channel: security }
 ```
 
-Bindings expose a tool; permission cards authorize calls. Component bindings provide defaults that agent entries can override, replace, or remove. Readable configuration and secret scopes intersect across retained layers and between environment and owner bindings; revealable secrets are also limited to readable secrets. Filesystem access uses the last explicit cascade value, with denial taking precedence when environment and owner bindings are combined. `toolsMergeMode` can `upsert`, `replace`, or `remove` inherited bindings. Middleware order is environment-wide middleware, then the merged per-tool list (universal or monomorphic), then the leaf tool; `middlewareMergeMode` is `prepend` (the default), `append`, or `replace` and changes only the per-tool list.
+Bindings expose a tool; permission cards authorize calls. Component bindings provide defaults that actor entries can override, replace, or remove. Readable configuration and secret scopes intersect across retained layers and between environment and owner bindings; revealable secrets are also limited to readable secrets. Filesystem access uses the last explicit cascade value, with denial taking precedence when environment and owner bindings are combined. `toolsMergeMode` can `upsert`, `replace`, or `remove` inherited bindings. Middleware order is environment-wide middleware, then the merged per-tool list (universal or monomorphic), then the leaf tool; `middlewareMergeMode` is `prepend` (the default), `append`, or `replace` and changes only the per-tool list.
 
 The example assumes that the `audit` middleware is declared separately under `tools.middleware`.
 
@@ -381,7 +381,7 @@ tools:
 Deployment reconciles the environment's release grant before reading metadata or generating clients. Publication is additive: removing `toolReleases` does not de-publish. Existing deployment snapshots stay pinned. Use `golem tool release list|get|de-publish|restore` and `golem tool grant create|list|get|delete|restore` for explicit lifecycle operations.
 
 <Callout type="warning">
-  A release grant permits consumption of an artifact. It does not bind the tool to an agent and is not a runtime permission-card grant.
+  A release grant permits consumption of an artifact. It does not bind the tool to an actor and is not a runtime permission-card grant.
 </Callout>
 
 ## Wrap MCP or a CLI

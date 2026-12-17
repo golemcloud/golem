@@ -1,7 +1,7 @@
-# Fire-and-Forget Agent Invocation with Effect
+# Fire-and-Forget Actor Invocation with Effect
 
-A fire-and-forget call submits an invocation to another agent and continues without waiting for
-that method's result. Every typed remote method obtained through an Effect Golem agent's `client`
+A fire-and-forget call submits an invocation to another actor and continues without waiting for
+that method's result. Every typed remote method obtained through an Effect Golem actor's `client`
 has a `.trigger(input)` form for this purpose.
 
 ## Trigger a Remote Method
@@ -56,7 +56,7 @@ result is intentionally not needed.
 
 ## Break an Awaited RPC Cycle
 
-Durable agents process invocations sequentially. If agent A awaits agent B and B then awaits A,
+Durable actors process invocations sequentially. If actor A awaits actor B and B then awaits A,
 both can wait forever. Trigger the callback so B does not wait for A to become available:
 
 ```typescript
@@ -84,13 +84,13 @@ for (const region of ["us-east", "us-west", "eu-central"]) {
 }
 ```
 
-Each `yield*` waits only for that submission to be accepted. The target agents execute the reports
+Each `yield*` waits only for that submission to be accepted. The target actors execute the reports
 asynchronously.
 
-## Agent Definitions and Imports
+## Actor Definitions and Imports
 
 The typed client is attached to the value returned by `defineAgent(...)`. Import that exported
-agent spec to access `.client`. For agents shared across components or involved in module cycles,
+actor spec to access `.client`. For actors shared across components or involved in module cycles,
 keep the spec and implementation separate:
 
 - `agents/Counter.ts` exports the `defineAgent(...)` spec without implementing it;
@@ -100,13 +100,13 @@ keep the spec and implementation separate:
 
 Use emitted `.js` suffixes for local imports in generated Effect projects. There is no public SDK
 helper that creates this typed client from a component URI or an arbitrary `AgentId`; use the
-imported agent definition's `.client`.
+imported actor definition's `.client`.
 
 ## When to Use
 
 - **Breaking RPC cycles** when a callback must not wait for the original caller
 - **Background work** whose return value and remote domain error are intentionally ignored
-- **Fan-out** to enqueue work on multiple target agents
+- **Fan-out** to enqueue work on multiple target actors
 - **Event notifications** that should not couple the sender to receiver completion time
 
 Use a normal `yield* remote.method(input)` call instead when the result or typed domain error is
@@ -114,7 +114,7 @@ required before the caller can continue.
 
 ## CLI Equivalent
 
-This skill covers agent-to-agent calls in Effect code. From the CLI, `--trigger` performs a
+This skill covers actor-to-actor calls in Effect code. From the CLI, `--trigger` performs a
 fire-and-forget invocation; Effect applications use TypeScript casing and value syntax:
 
 ```shell

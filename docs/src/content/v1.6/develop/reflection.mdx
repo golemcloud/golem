@@ -1,8 +1,8 @@
-# Agent reflection
+# Actor reflection
 
 import { Tabs } from "@/components/tabs"
 
-Use reflection when your application selects an agent type or method at runtime. You can discover deployed types, inspect and validate their schemas, construct agent IDs, address phantom agents, and invoke methods without importing the target's definition.
+Use reflection when your application selects an actor type or method at runtime. You can discover deployed types, inspect and validate their schemas, construct actor IDs, address phantom actors, and invoke methods without importing the target's definition.
 
 For ordinary application code, prefer [Agent-to-Agent communication](/v1.6/develop/rpc), including generated guest bridges between components. Reflection is useful for gateways and adapters whose target is not known at build time.
 
@@ -10,14 +10,14 @@ For ordinary application code, prefer [Agent-to-Agent communication](/v1.6/devel
 | --- | --- | --- |
 | **Normal RPC** | The target is known at build time through a definition or generated guest client | Generated static codecs validate typed inputs and decode outputs |
 | **Caller-defined static client** | The caller knows a stable interface but does not share the producer's source definition | Caller-owned schemas and codecs validate the fields they describe |
-| **Discovered client** | The caller selects an agent, method, tool, or command from the current environment | An immutable discovery snapshot automatically validates inputs and declared outputs |
+| **Discovered client** | The caller selects an actor, method, tool, or command from the current environment | An immutable discovery snapshot automatically validates inputs and declared outputs |
 | **Fully dynamic client** | Infrastructure already transports packed schema-native values | The caller explicitly owns packing and validation; the host still validates authorization and the deployed target |
 
 Normal RPC is not reflection. It provides the strongest compile-time experience with the least setup, through a source definition or a generated guest client.
 
 Caller-defined static clients are useful for integrations that deliberately
-own a typed view of another component. A full agent definition can create and
-identify agents and validate known configuration declarations. A method-only
+own a typed view of another component. A full actor definition can create and
+identify actors and validate known configuration declarations. A method-only
 definition can bind an existing durable identity, but cannot validate an
 identity or configuration declarations it does not describe. Caller-defined
 tool definitions similarly provide typed access to a selected tool surface.
@@ -28,14 +28,14 @@ by that snapshot. The snapshot does not change under the caller: rediscover
 explicitly when a newer deployment should be used.
 
 Fully dynamic clients are the lowest-level option. They invoke an existing
-durable agent identity or an explicit tool command using schema-native values.
+durable actor identity or an explicit tool command using schema-native values.
 Use them for gateways, adapters, and other infrastructure that intentionally
 keeps schema selection, packing, and result validation separate from
 transport.
 
-The examples below use a durable `CounterAgent` with constructor field `name: string` and method `add(by: signed 32-bit integer)`, returning a signed 32-bit integer. Later snippets reuse variables from the discovery example. Run calls inside an agent method; these are guest SDK APIs, not external REST clients.
+The examples below use a durable `CounterAgent` with constructor field `name: string` and method `add(by: signed 32-bit integer)`, returning a signed 32-bit integer. Later snippets reuse variables from the discovery example. Run calls inside an actor method; these are guest SDK APIs, not external REST clients.
 
-## Discover, inspect, and call an agent
+## Discover, inspect, and call an actor
 
 List the visible types or look up one by name. A discovered type exposes its name, description, lifecycle mode, source language, implementing component, constructor schema, methods, and configuration declarations. Each method exposes its name, description, input schema, and optional output schema. Input schemas contain caller-supplied fields, not fields supplied by Golem such as the principal.
 
@@ -124,7 +124,7 @@ Missing types and methods return errors. Inspect `name()`, `mode()`, `source_lan
   </Tabs.Tab>
   <Tabs.Tab>
 
-Inside agent code with an implicit `scala.concurrent.ExecutionContext`:
+Inside actor code with an implicit `scala.concurrent.ExecutionContext`:
 
 ```scala
 import golem.reflection.*
@@ -152,7 +152,7 @@ val call = for {
 }
 ```
 
-Discovery returns `Either[GolemReflectError, Option[AgentType]]`. Metadata method lookup returns `Option`. `call` is an `Either` containing a `Future[Either[...]]`: await the future in your agent method and handle both error boundaries. Inspect `constructorInput`, `methods`, `config`, `mode`, and `implementedBy`.
+Discovery returns `Either[GolemReflectError, Option[AgentType]]`. Metadata method lookup returns `Option`. `call` is an `Either` containing a `Future[Either[...]]`: await the future in your actor method and handle both error boundaries. Inspect `constructorInput`, `methods`, `config`, `mode`, and `implementedBy`.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -166,7 +166,7 @@ import {
 }
 ```
 
-Inside an async agent method, with no `await` keyword:
+Inside an async actor method, with no `await` keyword:
 
 ```moonbit
 let available = @reflection.get_all_agent_types()
@@ -225,7 +225,7 @@ Discovery and method lookup return a `found` boolean. Other operations return er
 
 ## Caller-defined static clients
 
-A full client describes the type name, constructor, lifecycle, and methods using caller-owned codecs. A method-only client describes just methods and binds a durable agent ID supplied by the caller. Neither performs discovery. Method-only clients cannot validate constructor or configuration declarations they do not describe.
+A full client describes the type name, constructor, lifecycle, and methods using caller-owned codecs. A method-only client describes just methods and binds a durable actor ID supplied by the caller. Neither performs discovery. Method-only clients cannot validate constructor or configuration declarations they do not describe.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -339,7 +339,7 @@ struct AddInput {
 }
 ```
 
-Inside an async agent method:
+Inside an async actor method:
 
 ```moonbit
 let full = @reflection.FullAgentClient::get(
@@ -386,9 +386,9 @@ Use the SDK's patched Go toolchain, which supports generic methods.
   </Tabs.Tab>
 </Tabs>
 
-## Construct, parse, and bind agent IDs
+## Construct, parse, and bind actor IDs
 
-An ID contains the agent type name, constructor values, and optional phantom ID. Constructing or parsing it does not invoke the agent. Binding prepares a client; a later invocation reaches the durable agent and creates it if necessary. Discovery by ID is a separate lookup and does not create an agent.
+An ID contains the actor type name, constructor values, and optional phantom ID. Constructing or parsing it does not invoke the actor. Binding prepares a client; a later invocation reaches the durable actor and creates it if necessary. Discovery by ID is a separate lookup and does not create an actor.
 
 Use a discovered type or full client to construct an ID with schema validation. Raw ID constructors are for infrastructure that already owns packed constructor values. A full or discovered client checks the type name and constructor when binding; a method-only or fully dynamic client has no such local schema authority.
 
@@ -489,11 +489,11 @@ rebound := golem.Must(currentType.Bind(id))
   </Tabs.Tab>
 </Tabs>
 
-## Phantom and ephemeral agents
+## Phantom and ephemeral actors
 
 A durable phantom has its own reusable ID. Allocate a new phantom, save its phantom ID, or address an existing phantom using that ID and the same constructor values.
 
-An ephemeral client is a logical handle for one-shot invocations, not a reusable final agent identity. Use its fresh or known-phantom factory rather than ordinary durable binding. Invocation metadata records the final agent ID and idempotency key. Do not rebind a completed ephemeral agent ID for another call.
+An ephemeral client is a logical handle for one-shot invocations, not a reusable final actor identity. Use its fresh or known-phantom factory rather than ordinary durable binding. Invocation metadata records the final actor ID and idempotency key. Do not rebind a completed ephemeral actor ID for another call.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -610,7 +610,7 @@ For ephemeral types, `NewPhantom` creates a fresh logical client. `Get` requires
 
 ## Creation-time configuration
 
-You can override declared local configuration values, not secrets. Unknown paths and invalid values fail before RPC. Overrides apply only when the durable agent is created; calling an existing agent does not replace its persisted configuration.
+You can override declared local configuration values, not secrets. Unknown paths and invalid values fail before RPC. Overrides apply only when the durable actor is created; calling an existing actor does not replace its persisted configuration.
 
 These examples assume that `CounterAgent` declares a local signed 32-bit value at `limits.max`.
 
@@ -691,7 +691,7 @@ Use `WithConfigValue` for a native value. `Get`, `NewPhantom`, and `Bind` accept
 
 ## Trigger, schedule, and cancel calls
 
-Awaited calls return results and invocation metadata. Triggered calls return metadata without waiting for a result. Scheduled calls return a cancellation handle as well as metadata. Metadata contains the target agent ID and idempotency key.
+Awaited calls return results and invocation metadata. Triggered calls return metadata without waiting for a result. Scheduled calls return a cancellation handle as well as metadata. Metadata contains the target actor ID and idempotency key.
 
 These examples use an application-supplied absolute time `at`. Cancelling observation of a running call does not undo remote side effects or prove that the invocation never ran.
 
@@ -756,7 +756,7 @@ val scheduled = method.flatMap(_.scheduleJson(at, args))
 scheduled.foreach(_.cancellationToken.cancel())
 ```
 
-`at` is `golem.Datetime`. Awaited reflected agent calls return a `Future`, with no public pending-call cancellation handle. Scheduled calls expose a cancellation token.
+`at` is `golem.Datetime`. Awaited reflected actor calls return a `Future`, with no public pending-call cancellation handle. Scheduled calls expose a cancellation token.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -767,7 +767,7 @@ defer scheduled.drop()
 scheduled.cancel()
 ```
 
-Use the datetime supplied by your application's clock integration for `at`. Dropping a schedule releases its handle; cancelling is separate. Awaited agent calls have no public pending-call cancellation handle.
+Use the datetime supplied by your application's clock integration for `at`. Dropping a schedule releases its handle; cancelling is separate. Awaited actor calls have no public pending-call cancellation handle.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -979,9 +979,9 @@ Reflected non-awaited calls have additional restrictions for live streams. Do no
 
 ## Discover and call tools
 
-Reflection also exposes native tools. A tool contains a command tree, not agent methods. Inspect the selected command's arguments, input schema, result schema, and stream requirements. A namespace can contain subcommands without having a callable body.
+Reflection also exposes native tools. A tool contains a command tree, not actor methods. Inspect the selected command's arguments, input schema, result schema, and stream requirements. A namespace can contain subcommands without having a callable body.
 
-These examples assume a visible tool named `reports` with a callable `summary` command that accepts `name` and requires no input or output streams. Tool errors remain structured and are distinct from remote agent errors.
+These examples assume a visible tool named `reports` with a callable `summary` command that accepts `name` and requires no input or output streams. Tool errors remain structured and are distinct from remote actor errors.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -1090,12 +1090,12 @@ Schema projection is unsatisfiable.
 The host remains authoritative for visibility, authorization, effective
 configuration, durable identity resolution, and the deployed target schema.
 Awaited calls also verify whether an output is required and whether the
-returned value matches the declared schema. Remote agent failures, tool
+returned value matches the declared schema. Remote actor failures, tool
 failures, and custom error payloads remain structured so callers can handle
 them without parsing messages.
 
-Configuration overrides apply when an agent is created. Rebinding an existing
-durable identity does not reconfigure that agent; it keeps its persisted
+Configuration overrides apply when an actor is created. Rebinding an existing
+durable identity does not reconfigure that actor; it keeps its persisted
 initial configuration.
 
 ## Further examples

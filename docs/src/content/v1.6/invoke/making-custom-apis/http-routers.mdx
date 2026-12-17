@@ -4,8 +4,8 @@ import { Tabs } from "@/components/tabs"
 # Using HTTP routers and files
 
 Use an HTTP router to handle streaming requests, serve static assets, or integrate
-an HTTP framework. To publish files created by a durable agent, add live file
-mappings to that agent instead. The [router and file semantics](/v1.6/invoke/making-custom-apis/http-routers/semantics)
+an HTTP framework. To publish files created by a durable actor, add live file
+mappings to that actor instead. The [router and file semantics](/v1.6/invoke/making-custom-apis/http-routers/semantics)
 page explains how these features interact with code-first endpoints, authentication,
 and durable execution.
 
@@ -495,9 +495,9 @@ directory, declare two `/assets/*` mappings, first to `/overrides/$1`, then to
   roots and protect private mounts with authentication.
 </Callout>
 
-## Serving live agent files
+## Serving live actor files
 
-Use a normal durable agent when files are created or modified at runtime. Bind its
+Use a normal durable actor when files are created or modified at runtime. Bind its
 constructor parameters in the mount and expose only the desired files. This
 `FileOwner` creates `/value.txt` during initialization and overwrites it on `update`:
 
@@ -700,13 +700,13 @@ curl http://localhost:9006/files/alice/value
 
 The first read returns `initial:alice`; the second returns `updated`. Reads use
 `Cache-Control: no-store` with no ETag. No exported method is called to serve the
-file, but the first read can initialize the agent. A slow download can delay other
-work on that agent; see [live-file lifecycle](/v1.6/invoke/making-custom-apis/http-routers/semantics#live-durable-agent-files).
+file, but the first read can initialize the actor. A slow download can delay other
+work on that actor; see [live-file lifecycle](/v1.6/invoke/making-custom-apis/http-routers/semantics#live-durable-agent-files).
 
-### Calling an agent from a router
+### Calling an actor from a router
 
-Call ordinary agents through the same clients used for
-[agent-to-agent communication](/v1.6/develop/rpc). For example, inside an async
+Call ordinary actors through the same clients used for
+[actor-to-actor communication](/v1.6/develop/rpc). For example, inside an async
 handler, update the file owner before constructing the response:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
@@ -760,8 +760,8 @@ fileowner.Update.MustCall(fileowner.FileOwner.Get(fileowner.FileOwnerID{Name: "f
 </Tabs>
 
 For cross-component calls, declare the dependency and generate its client as described
-in [Calling an agent in another component](/v1.6/develop/rpc#calling-an-agent-in-another-component).
-A router's cancellation does not roll back completed agent calls. Client retries are
+in [Calling an actor in another component](/v1.6/develop/rpc#calling-an-actor-in-another-component).
+A router's cancellation does not roll back completed actor calls. Client retries are
 new requests and can repeat effects; see
 [cancellation and recovery](/v1.6/invoke/making-custom-apis/http-routers/semantics#cancellation-and-ephemeral-recovery).
 

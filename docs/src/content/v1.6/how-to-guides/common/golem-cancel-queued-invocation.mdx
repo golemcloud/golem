@@ -2,13 +2,13 @@
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
 ## Background
 
-Agent invocations are processed sequentially — one at a time. When an invocation arrives while the agent is already busy, it is **enqueued** (queued) and waits until the current invocation finishes. Queued invocations can be canceled before they start processing, using their **idempotency key**.
+Actor invocations are processed sequentially — one at a time. When an invocation arrives while the actor is already busy, it is **enqueued** (queued) and waits until the current invocation finishes. Queued invocations can be canceled before they start processing, using their **idempotency key**.
 
-An idempotency key is a unique string assigned to an invocation. You can set one explicitly when triggering an invocation with `--idempotency-key`, or use `--idempotency-key -` to have Golem auto-generate one. The pending invocation count is visible in the agent's metadata (`golem agent get`).
+An idempotency key is a unique string assigned to an invocation. You can set one explicitly when triggering an invocation with `--idempotency-key`, or use `--idempotency-key -` to have Golem auto-generate one. The pending invocation count is visible in the actor's metadata (`golem agent get`).
 
 ## `agent cancel-invocation` — Cancel a Queued Invocation
 

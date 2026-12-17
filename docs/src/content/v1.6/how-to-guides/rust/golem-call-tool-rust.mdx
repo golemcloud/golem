@@ -13,7 +13,7 @@ to the consumer manifest:
 bash-tool-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/bash-tool-guest-client" }
 ```
 
-Inside an async agent method, call the built-in `bash` release `0.2.1`:
+Inside an async actor method, call the built-in `bash` release `0.2.1`:
 
 ```rust
 use bash_tool_guest_client::BashClient;
@@ -25,7 +25,7 @@ match BashClient::new().run("printf 'hello\\n'".into(), "".into(), 600).await {
 ```
 
 The script's `exit_code` is part of the result; check it when a nonzero exit should
-fail the agent method. A command with output attachments instead returns a
+fail the actor method. A command with output attachments instead returns a
 `ToolInvocation`; use its collection helper to drain both channels concurrently
 and check the result and output outcomes separately. Use the generated signature
 for MCP structured results rather than assuming the call returns a string.

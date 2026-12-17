@@ -2,9 +2,9 @@
 
 ## Overview
 
-There are no AI-specific libraries for MoonBit. To integrate with LLM providers, call the provider's REST API directly using **WASI HTTP** — the same HTTP mechanism available for all outgoing requests in MoonBit Golem agents.
+There are no AI-specific libraries for MoonBit. To integrate with LLM providers, call the provider's REST API directly using **WASI HTTP** — the same HTTP mechanism available for all outgoing requests in MoonBit Golem actors.
 
-See the [`golem-make-http-request-moonbit`](/v1.6/how-to-guides/moonbit/golem-make-http-request-moonbit) skill for full details on making HTTP requests from MoonBit agents.
+See the [`golem-make-http-request-moonbit`](/v1.6/how-to-guides/moonbit/golem-make-http-request-moonbit) skill for full details on making HTTP requests from MoonBit actors.
 
 ## Calling an LLM API
 
@@ -89,7 +89,7 @@ The same WASI HTTP approach works for any LLM provider — change the authority,
 | Groq | `api.groq.com` | `/openai/v1/chat/completions` | `Bearer $GROQ_API_KEY` |
 | Mistral | `api.mistral.ai` | `/v1/chat/completions` | `Bearer $MISTRAL_API_KEY` |
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```moonbit
 #derive.agent

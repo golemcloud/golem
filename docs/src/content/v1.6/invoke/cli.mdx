@@ -2,25 +2,25 @@ import { Tabs } from "@/components/tabs"
 
 # Invoke using Golem CLI
 
-The `golem` command line interface exposes agent and native tool invocations:
+The `golem` command line interface exposes actor and native tool invocations:
 
-- `golem agent invoke` triggers a function invocation on an agent and awaits its result
+- `golem agent invoke` triggers a function invocation on an actor and awaits its result
 - `golem agent invoke --trigger` (or `-t`) fire-and-forget mode — triggers the invocation without waiting for the result
 - `golem agent invoke --trigger --schedule-at <DATETIME>` schedules the invocation at a specific time (ISO 8601 format; requires `--trigger`)
 - `golem tool invoke` invokes a deployed tool using its declared command-line interface, as described below
 
 ## Specifying what to invoke
 
-The command requires specifying which agent to invoke, and the name of the function.
+The command requires specifying which actor to invoke, and the name of the function.
 
-There are multiple options for selecting the agent:
+There are multiple options for selecting the actor:
 
 - `AgentType(agent-parameters)`
 - `environment/AgentType(agent-parameters)`
 - `application/environment/AgentType(agent-parameters)`
 - `account/application/environment/AgentType(agent-parameters)`
 
-Note that `AgentType(agent-parameters)` is the _agent ID_. The agent type name uses the casing of the agent's source language, matching the name in the source code.
+Note that `AgentType(agent-parameters)` is the _agent ID_. The actor type name uses the casing of the actor's source language, matching the name in the source code.
 
 The account, application and environment prefixes can be omitted when they can be inferred from the context, i.e. from the `--environment`/`--local`/`--cloud` flags, the selected profile, or the application manifest found from the current directory.
 
@@ -58,7 +58,7 @@ Object field names must be unquoted: use `{ text: "hello" }`, not `{"text": "hel
 | `processOrder` | `input: { orderId: Schema.String, quantity: Schema.Number }` | `processOrder '"order-456"' 42` |
 | `history` | `input: {}` | `history` |
 
-Effect agents use TypeScript value syntax, including unquoted object field names. See the [Effect invocation guide](/v1.6/how-to-guides/effect/golem-invoke-agent-effect).
+Effect actors use TypeScript value syntax, including unquoted object field names. See the [Effect invocation guide](/v1.6/how-to-guides/effect/golem-invoke-agent-effect).
 
 </Tabs.Tab>
 <Tabs.Tab>
@@ -119,7 +119,7 @@ The [Type Mapping](/v1.6/type-mapping) page describes schema-directed JSON value
 
 ## Getting results
 
-For methods without streams, when using `invoke` without the `--trigger` flag, the CLI awaits the result of the invocation and prints the result value to the standard output. By default it uses the `text` format, in which case it prints the result value using the source language syntax of the invoked agent (for example `Invocation result in TypeScript syntax:` followed by the value).
+For methods without streams, when using `invoke` without the `--trigger` flag, the CLI awaits the result of the invocation and prints the result value to the standard output. By default it uses the `text` format, in which case it prints the result value using the source language syntax of the invoked actor (for example `Invocation result in TypeScript syntax:` followed by the value).
 
 Use `--format json` or `--format yaml` for structured output. The output includes the idempotency key, the typed result in `resultJson` (its schema graph and value), and the source-language rendering in `result` with its `resultFormat`. This is a CLI output envelope, not the bare canonical value described on the [Type Mapping page](/v1.6/type-mapping). Methods with no result omit the result fields.
 
@@ -146,7 +146,7 @@ golem agent invoke 'MediaAgent("studio-a")' render_audio \
   --stdout-format raw > soundtrack.aac
 ```
 
-For `stream<binary>`, raw stdin forms fixed 64 KiB logical items except for the final shorter item. For `stream<u8>`, each byte is an item. Raw stdout contains only bytes, so diagnostics remain off stdout. These method data streams are separate from the agent's log channels described below.
+For `stream<binary>`, raw stdin forms fixed 64 KiB logical items except for the final shorter item. For `stream<u8>`, each byte is an item. Raw stdout contains only bytes, so diagnostics remain off stdout. These method data streams are separate from the actor's log channels described below.
 
 ### Session checkpoints and resume
 
@@ -174,13 +174,13 @@ See the [checkpoint format](/v1.6/stream-session-public-protocol-v1#13-checkpoin
 
 ## Logs
 
-By default, `agent invoke` streams the agent's standard output, standard error, and log channels live during the invocation. This works the same as running a separate `golem agent stream` command during the invocation. Use `--no-stream` (or `-n`) to disable this behavior.
+By default, `agent invoke` streams the actor's standard output, standard error, and log channels live during the invocation. This works the same as running a separate `golem agent stream` command during the invocation. Use `--no-stream` (or `-n`) to disable this behavior.
 
 The streaming output can be customized with the following parameters:
 
 - `--stream-no-log-level` to hide log levels in stream output
 - `--stream-no-timestamp` to hide timestamps in stream output
-- `--logs-only` to only show entries coming from the agent, suppressing invocation markers and stream status messages
+- `--logs-only` to only show entries coming from the actor, suppressing invocation markers and stream status messages
 
 ## Cancelling pending invocations
 
@@ -192,7 +192,7 @@ golem agent cancel-invocation <agent-id> <idempotency-key>
 
 ## Invoking native tools
 
-Tool arguments follow the tool's declared CLI interface, regardless of its implementation language. Select exactly one owner with `--agent` (an existing agent) or `--component` (a fresh ephemeral owner), then supply the tool name. Put the tool's subcommands, positional arguments, and flags **after `--`**. Golem options stay before that separator.
+Tool arguments follow the tool's declared CLI interface, regardless of its implementation language. Select exactly one owner with `--agent` (an existing actor) or `--component` (a fresh ephemeral owner), then supply the tool name. Put the tool's subcommands, positional arguments, and flags **after `--`**. Golem options stay before that separator.
 
 For example, if `search` declares a `query` command with a string positional argument and a `--limit` option:
 
@@ -203,7 +203,7 @@ golem tool invoke --agent 'Assistant("alice")' search -- \
   query "durable streams" --limit 10
 ```
 
-The owner must have a binding for the tool; a top-level implementation declaration alone does not authorize invocation. Component-targeted calls instantiate the deployed component, including core initializers, but do not select an agent type or call an agent constructor.
+The owner must have a binding for the tool; a top-level implementation declaration alone does not authorize invocation. Component-targeted calls instantiate the deployed component, including core initializers, but do not select an actor type or call an actor constructor.
 
 ### Tool help and argument values
 
@@ -213,7 +213,7 @@ golem tool invoke --component my-app:tool-owner search -- --help
 golem tool invoke --component my-app:tool-owner search -- query --help
 ```
 
-The first command shows Golem's invocation options; the others show the bound tool's root or command help without invoking it. Help and parsing use the owner's effective deployed definition, including middleware, and require view permission on the selected agent or component's agents in addition to invocation permission. A tool that declares its own `help` or `-h` option retains that option instead of generated help.
+The first command shows Golem's invocation options; the others show the bound tool's root or command help without invoking it. Help and parsing use the owner's effective deployed definition, including middleware, and require view permission on the selected actor or component's actors in addition to invocation permission. A tool that declares its own `help` or `-h` option retains that option instead of generated help.
 
 Strings are ordinary shell arguments; quote spaces using your shell. Numbers, booleans, and enums are parsed against the declared schema. Composite values use JSON in one shell argument. You do not supply a `{schema, value}` document. Declared aliases, inherited global options, defaults, repeated options, and constraints apply. Tool metadata never reads the caller's local environment variables; pass those values explicitly if needed. Optional-valued options use `--option=VALUE` for an explicit value and bare `--option` for their declared default. A second `--` belongs to the tool's own argument grammar, for example to pass a positional value beginning with `-`.
 

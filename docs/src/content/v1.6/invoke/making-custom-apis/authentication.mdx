@@ -3,7 +3,7 @@ import { Tabs } from "@/components/tabs"
 # Make Secure HTTP APIs
 
 Golem API gateway has built-in authentication support to identify users using the OpenID protocol.
-When authentication is enabled on a mount or endpoint, agent constructors and methods can receive a `Principal` parameter containing information about the authenticated caller.
+When authentication is enabled on a mount or endpoint, actor constructors and methods can receive a `Principal` parameter containing information about the authenticated caller.
 
 ## Setup Security for your API routes in Golem
 
@@ -51,11 +51,11 @@ golem api security-scheme create my-custom-oidc \
   --scope openid
 ```
 
-By now, you are having a security scheme registered with `golem` which enables authentication for your agents.
+By now, you are having a security scheme registered with `golem` which enables authentication for your actors.
 
-### Enable authentication in your agent code
+### Enable authentication in your actor code
 
-Once the security scheme is registered, enable authentication using the `auth` option on your agent's mount or on individual endpoints:
+Once the security scheme is registered, enable authentication using the `auth` option on your actor's mount or on individual endpoints:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -219,9 +219,9 @@ The `Principal` parameter is automatically injected from the authentication cont
 
 Cookie login is convenient when the browser accesses the protected API directly. For a public frontend hosted on another origin, configure the security scheme to use the OAuth 2.0 authorization code flow with PKCE:
 
-### Configure the gateway and agent
+### Configure the gateway and actor
 
-Run this command from your development machine or deployment environment. It registers the security scheme with Golem; it is not frontend or agent code. Keep the upstream client secret out of the browser application.
+Run this command from your development machine or deployment environment. It registers the security scheme with Golem; it is not frontend or actor code. Keep the upstream client secret out of the browser application.
 
 ```shell copy
 golem api security-scheme create my-security \
@@ -239,9 +239,9 @@ golem api security-scheme create my-security \
 
 The upstream `--redirect-url` is a gateway callback URL that you register with the identity provider. Each `--frontend-redirect-uri` is an exact URI where Golem may return the frontend after login. Each `--frontend-origin` is allowed to call the generated token endpoint through CORS. Production URIs must use HTTPS; loopback HTTP URIs (`localhost`, `*.localhost`, `127.0.0.1` and `[::1]`) are accepted for local development.
 
-The security scheme's frontend origins apply only to its generated authorization and token endpoints. In your **agent code**, enable authentication and allow `https://frontend.example.com` through [CORS on the protected application routes](/v1.6/invoke/making-custom-apis#cors). Use the example for your agent's SDK; this configuration is separate from the browser code below.
+The security scheme's frontend origins apply only to its generated authorization and token endpoints. In your **actor code**, enable authentication and allow `https://frontend.example.com` through [CORS on the protected application routes](/v1.6/invoke/making-custom-apis#cors). Use the example for your actor's SDK; this configuration is separate from the browser code below.
 
-Golem exposes the following endpoints on the API deployment's origin. The gateway implements them; do not add agent methods or frontend routes for them. Replace `<security-scheme-id>` with the ID of the registered security scheme:
+Golem exposes the following endpoints on the API deployment's origin. The gateway implements them; do not add actor methods or frontend routes for them. Replace `<security-scheme-id>` with the ID of the registered security scheme:
 
 ```text
 /.golem/oidc/<security-scheme-id>/authorize
@@ -250,7 +250,7 @@ Golem exposes the following endpoints on the API deployment's origin. The gatewa
 
 ### Start login in the browser frontend
 
-The next two snippets are **browser-side TypeScript**, independent of the SDK used to write your agent. They are not agent implementations. Adapt them to your frontend framework and run them in the same browser tab, where `sessionStorage` retains the verifier across the login redirects.
+The next two snippets are **browser-side TypeScript**, independent of the SDK used to write your actor. They are not actor implementations. Adapt them to your frontend framework and run them in the same browser tab, where `sessionStorage` retains the verifier across the login redirects.
 
 Put this first fragment in an async login-button handler or a browser module that starts login. Replace `SECURITY_SCHEME_ID`, the API origin, and the frontend callback URI with the values from your security scheme. It generates a fresh verifier, derives its S256 challenge, stores the verifier under a random state value, and navigates to the gateway's authorization endpoint:
 

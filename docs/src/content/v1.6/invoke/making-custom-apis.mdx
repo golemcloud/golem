@@ -4,9 +4,9 @@ import { Tabs } from "@/components/tabs"
 # Make Custom HTTP APIs for your Golem App
 
 Golem's [gateway](/v1.6/operate/architecture#the-gateway) service not only exposes the [low-level REST API for invocations](/v1.6/invoke/http)
-but also provides a way to expose agent methods as HTTP APIs.
+but also provides a way to expose actor methods as HTTP APIs.
 
-In Golem 1.5, HTTP endpoints are defined **directly in agent code** using language-native decorators and macros — no YAML route definitions or scripting languages needed.
+In Golem, HTTP endpoints are defined **directly in actor code** using language-native decorators and macros — no YAML route definitions or scripting languages needed.
 
 For raw streaming request/response handling, framework-owned routing, or static and
 live file mappings, see [HTTP routers and file serving](/v1.6/invoke/making-custom-apis/http-routers).
@@ -14,7 +14,7 @@ Complete code-first endpoints take precedence over those mounted fallback behavi
 
 ## Mount Points
 
-Every agent that wants to expose HTTP endpoints must first define a **mount point** — the base URL prefix under which all its endpoints are available. The mount path can contain placeholders like `{name}` that map to the agent's constructor parameters.
+Every actor that wants to expose HTTP endpoints must first define a **mount point** — the base URL prefix under which all its endpoints are available. The mount path can contain placeholders like `{name}` that map to the actor's constructor parameters.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -82,11 +82,11 @@ Mount path variables bind the `ID` fields by their schema name (`Name` is `{name
 </Tabs.Tab>
 </Tabs>
 
-If there are multiple agent constructor parameters, they all have to be mapped in the mount path.
+If there are multiple actor constructor parameters, they all have to be mapped in the mount path.
 
 ## Endpoints
 
-Once the mount is defined, individual agent methods can be exposed as HTTP **endpoints**. Each endpoint specifies an HTTP method and a path suffix relative to the mount point. Path placeholders are mapped to method parameters. Parameters not mapped through the path or headers are taken from the request body.
+Once the mount is defined, individual actor methods can be exposed as HTTP **endpoints**. Each endpoint specifies an HTTP method and a path suffix relative to the mount point. Path placeholders are mapped to method parameters. Parameters not mapped through the path or headers are taken from the request body.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -399,7 +399,7 @@ content, and `500` with the JSON error.
 
 ### Binary Request Bodies
 
-Use the `UnstructuredBinary` type to receive raw binary data in the request body. Each example below declares a `POST /echo` endpoint that accepts any MIME type and returns a binary body. Endpoint paths are relative to the agent's HTTP mount.
+Use the `UnstructuredBinary` type to receive raw binary data in the request body. Each example below declares a `POST /echo` endpoint that accepts any MIME type and returns a binary body. Endpoint paths are relative to the actor's HTTP mount.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -701,11 +701,11 @@ The host fills a `golem.Principal` input field; it is never bound from the path,
 </Tabs.Tab>
 </Tabs>
 
-When authentication is enabled, agent constructors and methods can optionally receive a `Principal` parameter containing information about the authenticated caller.
+When authentication is enabled, actor constructors and methods can optionally receive a `Principal` parameter containing information about the authenticated caller.
 
-## Phantom Agents
+## Phantom Actors
 
-Endpoints can be served by **phantom agents** — separate instances with the same constructor parameters and an additional UUID. Without an explicit selector, `phantomAgent: true` creates a fresh phantom for each ordinary HTTP request. This is useful for gateway-like agents that dispatch to internal agents, allowing requests to be processed completely in parallel. Phantom identity is distinct from the agent's durable or ephemeral execution mode; a durable phantom can retain state and be addressed again by its UUID.
+Endpoints can be served by **phantom actors** — separate instances with the same constructor parameters and an additional UUID. Without an explicit selector, `phantomAgent: true` creates a fresh phantom for each ordinary HTTP request. This is useful for gateway-like actors that dispatch to internal actors, allowing requests to be processed completely in parallel. Phantom identity is distinct from the actor's durable or ephemeral execution mode; a durable phantom can retain state and be addressed again by its UUID.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -772,9 +772,9 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 
 ### Selecting a known phantom UUID
 
-A mount can declare a path or query selector to address an exact phantom instead of choosing a fresh one. For example, `/decisions/d7/state?instance=dc7f9909-2975-42b3-9635-2f5ba7c73782` addresses that phantom of `DecisionAgent("d7")`. The UUID is scoped to the component and constructor parameters: using the same UUID with `d8` selects a different agent.
+A mount can declare a path or query selector to address an exact phantom instead of choosing a fresh one. For example, `/decisions/d7/state?instance=dc7f9909-2975-42b3-9635-2f5ba7c73782` addresses that phantom of `DecisionAgent("d7")`. The UUID is scoped to the component and constructor parameters: using the same UUID with `d8` selects a different actor.
 
-Selection is **not cloning**. If the selected UUID has not been used, Golem follows normal agent creation. To copy existing state, fork through the SDK or [Durable Streams fork operation](/v1.6/invoke/making-custom-apis/durable-streams/forks), then select the resulting phantom UUID. Subsequent requests with the same constructor parameters and UUID reconnect to that instance.
+Selection is **not cloning**. If the selected UUID has not been used, Golem follows normal actor creation. To copy existing state, fork through the SDK or [Durable Streams fork operation](/v1.6/invoke/making-custom-apis/durable-streams/forks), then select the resulting phantom UUID. Subsequent requests with the same constructor parameters and UUID reconnect to that instance.
 
 The following mount fragments declare an optional query selector. Omit the optional flag to make it required:
 
@@ -831,7 +831,7 @@ For path selection, use `/decisions/{decision}/{instance}` and change `query` to
 | Request | Result |
 | --- | --- |
 | Valid UUID supplied | Select that exact phantom. |
-| Optional selector omitted | Select the original agent, **even with `phantomAgent: true`**. |
+| Optional selector omitted | Select the original actor, **even with `phantomAgent: true`**. |
 | Required query selector omitted | `400 Bad Request`. |
 | Required path selector omitted | No matching route (`404`). |
 | Empty, malformed, or repeated query selector (even repeated identical UUIDs) | `400 Bad Request`. |
@@ -844,7 +844,7 @@ Authentication and authorization run before selection; a UUID is an address, not
 
 An endpoint with stream inputs or outputs is exposed as a [Durable Streams](/v1.6/invoke/making-custom-apis/durable-streams) URL family. By default, each URL uses the canonical method parameter name (and `$result` for a direct stream result), JSON streams use `application/json`, byte streams use `application/octet-stream`, external writes and both deletion operations are enabled, and the worker-service defaults control admission.
 
-Route metadata can customize that HTTP surface without changing the agent method or the durable stream itself:
+Route metadata can customize that HTTP surface without changing the actor method or the durable stream itself:
 
 | Customization | Effect |
 | --- | --- |
@@ -1018,7 +1018,7 @@ External writes stay enabled unless `NoExternalWrites` is set.
 
 ## Deployments
 
-To make the code-first routes accessible, a deployment section is needed in the application manifest (`golem.yaml`). This maps agents to domains per environment:
+To make the code-first routes accessible, a deployment section is needed in the application manifest (`golem.yaml`). This maps actors to domains per environment:
 
 ```yaml
 httpApi:
@@ -1029,7 +1029,7 @@ httpApi:
         Tasks: {}
 ```
 
-You can specify which agents to deploy to which (sub)domains, organized by environment (e.g. `local`, `staging`, `prod`).
+You can specify which actors to deploy to which (sub)domains, organized by environment (e.g. `local`, `staging`, `prod`).
 
 ## Deploying the API
 
@@ -1047,7 +1047,7 @@ Golem automatically generates an OpenAPI specification from the code-first route
 curl http://app-name.localhost:9006/openapi.yaml
 ```
 
-This returns an OpenAPI 3.1 specification describing the deployed endpoints, including path parameters and request/response schemas. Download this deployment-specific document when generating an HTTP client; the Golem management API specification does not describe your agents' routes.
+This returns an OpenAPI 3.1 specification describing the deployed endpoints, including path parameters and request/response schemas. Download this deployment-specific document when generating an HTTP client; the Golem management API specification does not describe your actors' routes.
 
 Methods with stream parameters or results appear as Durable Streams URL families:
 

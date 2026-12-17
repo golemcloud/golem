@@ -1,0 +1,19 @@
+# Names in Golem 1.6.x
+
+When you see `golem agent invoke`, you are calling an actor method. The CLI, generated projects and wire formats use some names that predate this guide. Examples use the published 1.6.4 toolchain.
+
+| In the guide | In the CLI, TypeScript SDK or manifest |
+| --- | --- |
+| Actor | `golem agent`, `defineAgent`, `agents`, `GOLEM_AGENT_ID` |
+| Method | An operation declared with `method`. An invocation is one call to it. |
+| Request handler | A function attached to a router with `defineHttpRouter`. |
+| CLI tool | A function with a command interface, declared with `toolDefinition` and bound through `tools`. |
+| Harness | Your code that calls a model and dispatches tools. An AI agent can use a harness inside an actor. |
+
+The [1.6.x terminology update](https://github.com/golemcloud/golem/pull/4909) adds spellings such as `golem actor`, `golem function`, `defineActor` and `functionDefinition`. On builds containing that change, `golem actor invoke` and `golem agent invoke` call the same operation. Check `golem --version`, `golem actor --help` and your installed SDK exports before using the aliases. Keep manifest keys and generated identifiers exactly as declared.
+
+## When you see a different instance mode
+
+Use a regular actor for state that outlives a request. The [low-level SDK reference](/v1.6/develop/defining-components) also covers ephemeral instances for fresh calls and phantom instances for separate copies with identical constructor arguments. For HTTP work start with [a router](/v1.6/invoke/making-custom-apis/http-routers). A request handler can fail after a durable method commits. Make retries safe at the method boundary.
+
+A [worker](/v1.6/operate/architecture) is an execution detail you may see in logs. Search by the actor ID when debugging a specific household.

@@ -1,0 +1,44 @@
+.path {
+  display: flex;
+  gap: 2rem;
+  margin: 1.75rem 0;
+  list-style: none;
+  padding: 0;
+}
+
+.path li {
+  flex: 1;
+  position: relative;
+  padding: 1rem;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 0.65rem;
+  background: color-mix(in srgb, currentColor 3%, transparent);
+}
+.path li:last-child {
+  background: rgb(255 112 42 / 9%);
+  border-color: #ef7435;
+}
+.path span {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 0.875rem;
+}
+.path li + li::before {
+  position: absolute;
+  content: "→";
+  left: -2rem;
+  width: 2rem;
+  top: 50%;
+  transform: translateY(-50%);
+  text-align: center;
+}
+@media (max-width: 760px) {
+  .path {
+    flex-direction: column;
+  }
+  .path li + li::before {
+    content: "↓";
+    top: -1rem;
+    left: calc(50% - 1rem);
+  }
+}
