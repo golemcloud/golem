@@ -16,6 +16,7 @@ use desert_rust::BinaryCodec;
 use golem_api_grpc::proto::golem;
 use golem_common::SafeDisplay;
 use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::oplog::{AgentError, ReplayDivergence};
@@ -215,6 +216,12 @@ pub enum WorkerExecutorError {
     /// request was not accepted; the caller may reserve and dispatch it again.
     AwaitedRpcReservationLost {
         agent_id: AgentId,
+    },
+    /// A tool invocation named the deployment revision that it expects, and admission selected
+    /// the tool from another deployment revision. Nothing was accepted.
+    DeploymentRevisionMismatch {
+        expected: DeploymentRevision,
+        actual: DeploymentRevision,
     },
 }
 
@@ -681,6 +688,11 @@ impl Display for WorkerExecutorError {
                 f,
                 "Agent {agent_id} has no reservation for the dispatched awaited call"
             ),
+            Self::DeploymentRevisionMismatch { expected, actual } => write!(
+                f,
+                "The tool invocation expects deployment revision {expected}, but the tool is \
+                 selected from deployment revision {actual}"
+            ),
         }
     }
 }
@@ -739,6 +751,7 @@ impl Error for WorkerExecutorError {
             Self::PendingBoundFull { .. } => "Too many pending invocations",
             Self::ReentrantCall { .. } => "Reentrant call",
             Self::AwaitedRpcReservationLost { .. } => "Awaited call lost its reservation",
+            Self::DeploymentRevisionMismatch { .. } => "Deployment revision mismatch",
         }
     }
 }
@@ -789,6 +802,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::PendingBoundFull { .. } => "PendingBoundFull",
             Self::ReentrantCall { .. } => "ReentrantCall",
             Self::AwaitedRpcReservationLost { .. } => "AwaitedRpcReservationLost",
+            Self::DeploymentRevisionMismatch { .. } => "DeploymentRevisionMismatch",
         }
     }
 
@@ -811,6 +825,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::PendingBoundFull { .. }
             | Self::ReentrantCall { .. }
             | Self::AwaitedRpcReservationLost { .. }
+            | Self::DeploymentRevisionMismatch { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -904,6 +919,7 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::AgentKeyCollision { .. }
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
+            | WorkerExecutorError::DeploymentRevisionMismatch { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }) => {
                 let code = match error {
                     WorkerExecutorError::AgentAlreadyExists { .. } => tonic::Code::AlreadyExists,
@@ -1418,6 +1434,16 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
+            WorkerExecutorError::DeploymentRevisionMismatch { expected, actual } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::DeploymentRevisionMismatch(
+                        golem::worker::v1::DeploymentRevisionMismatch {
+                            expected: expected.get(),
+                            actual: actual.get(),
+                        },
+                    ),
+                ),
+            },
         }
     }
 }
@@ -1713,6 +1739,12 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
                     details: error.details,
                 })
             }
+            Some(golem::worker::v1::worker_execution_error::Error::DeploymentRevisionMismatch(
+                error,
+            )) => Ok(Self::DeploymentRevisionMismatch {
+                expected: DeploymentRevision::try_from(error.expected)?,
+                actual: DeploymentRevision::try_from(error.actual)?,
+            }),
         }
     }
 }
@@ -1848,6 +1880,10 @@ mod read_only_violation_trap_tests {
                 boundary: "golem::rpc::wasm-rpc::invoke-and-await".to_string(),
             },
             WorkerExecutorError::reentrant_call(&golem_common::model::AgentId::from_parts(7, 4)),
+            WorkerExecutorError::DeploymentRevisionMismatch {
+                expected: DeploymentRevision::new(3).unwrap(),
+                actual: DeploymentRevision::new(4).unwrap(),
+            },
         ] {
             let status: Status = expected.clone().into();
             assert_eq!(status.code(), tonic::Code::FailedPrecondition);

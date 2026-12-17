@@ -1485,6 +1485,7 @@ where
                         stdout,
                         stderr,
                         env_overlay,
+                        expected_deployment_revision,
                         ..
                     } => Ok(Some(InitialMessage::ToolStart {
                         start: PublicToolSessionStart {
@@ -1500,7 +1501,7 @@ where
                             stderr,
                             idempotency_key,
                             attempt_id,
-                            expected_deployment_revision: None,
+                            expected_deployment_revision,
                             env_overlay,
                         },
                         attempt_id,
@@ -3256,6 +3257,9 @@ pub(crate) fn public_start_error(error: PublicAgentSessionStartError) -> (Public
                 | WorkerServiceError::RegistryServiceError(RegistryServiceError::NotFound(_)) => {
                     PublicErrorCode::NotFound
                 }
+                WorkerServiceError::GolemError(
+                    WorkerExecutorError::DeploymentRevisionMismatch { .. },
+                ) => PublicErrorCode::DeploymentRevisionMismatch,
                 _ => PublicErrorCode::InternalError,
             };
             (code, error.to_safe_string())
@@ -3282,6 +3286,9 @@ fn rejection_code(rejected: &InvocationRejected) -> PublicErrorCode {
             InvocationRejectionReason::ResourceExhausted
             | InvocationRejectionReason::PendingBoundFull,
         ) => PublicErrorCode::ResourceExhausted,
+        Ok(InvocationRejectionReason::DeploymentRevisionMismatch) => {
+            PublicErrorCode::DeploymentRevisionMismatch
+        }
         // The unary and agent-RPC paths reroute on a routing miss; a session client is told the
         // same thing so it can retry instead of surfacing a server fault.
         Ok(InvocationRejectionReason::Internal) if is_routing_miss(rejected) => {
@@ -3374,6 +3381,9 @@ fn safe_rejection_message(code: PublicErrorCode) -> String {
         PublicErrorCode::StreamAlreadyConsumed => "stream reference was already consumed",
         PublicErrorCode::StreamConflict => "stream mapping conflicts with the session",
         PublicErrorCode::IdempotencyConflict => "idempotency key conflict",
+        PublicErrorCode::DeploymentRevisionMismatch => {
+            "the tool resolves to another deployment revision"
+        }
         PublicErrorCode::AttemptConflict => "attempt conflict",
         PublicErrorCode::StaleSession => "session attachment is stale",
         PublicErrorCode::FutureSession => "session attachment generation is invalid",

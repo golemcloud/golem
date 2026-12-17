@@ -315,6 +315,10 @@ pub fn error_to_status(error: AgentError) -> Status {
                 worker_execution_error::Error::NeverLiveEffectRefused(err) => {
                     format!("Never-Live Effect Refused: Boundary = {}", err.boundary)
                 }
+                worker_execution_error::Error::DeploymentRevisionMismatch(err) => format!(
+                    "Deployment Revision Mismatch: Expected = {}, Actual = {}",
+                    err.expected, err.actual
+                ),
                 worker_execution_error::Error::OplogExpired(err) => format!(
                     "Oplog Expired: Worker ID = {:?}, Retained Start = {}",
                     err.agent_id, err.retained_start

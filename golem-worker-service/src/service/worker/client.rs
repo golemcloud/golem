@@ -344,7 +344,9 @@ fn decode_invocation_rejection(rejected: InvocationRejected) -> WorkerServiceErr
             WorkerServiceError::AuthError(AuthServiceError::CouldNotAuthenticate)
         }
         Ok(
-            InvocationRejectionReason::Internal | InvocationRejectionReason::IdempotencyConflict,
+            InvocationRejectionReason::Internal
+            | InvocationRejectionReason::IdempotencyConflict
+            | InvocationRejectionReason::DeploymentRevisionMismatch,
         ) => match rejected.worker_error {
             Some(worker_error) => worker_error
                 .try_into()

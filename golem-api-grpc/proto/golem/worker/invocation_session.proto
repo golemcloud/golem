@@ -352,6 +352,8 @@ enum InvocationRejectionReason {
   INVOCATION_REJECTION_REASON_RESOURCE_EXHAUSTED = 14;
   INVOCATION_REJECTION_REASON_PENDING_BOUND_FULL = 15;
   INVOCATION_REJECTION_REASON_REENTRANT_CALL = 16;
+  // The start expected another deployment revision than the one admission selected the tool from.
+  INVOCATION_REJECTION_REASON_DEPLOYMENT_REVISION_MISMATCH = 17;
 }
 
 message InvocationRejected {

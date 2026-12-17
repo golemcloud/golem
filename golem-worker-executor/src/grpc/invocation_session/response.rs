@@ -239,6 +239,9 @@ pub(super) fn pre_acceptance_rejection_reason(
         WorkerExecutorError::InvalidAccount => InvocationRejectionReason::Unauthorized,
         WorkerExecutorError::PendingBoundFull { .. } => InvocationRejectionReason::PendingBoundFull,
         WorkerExecutorError::ReentrantCall { .. } => InvocationRejectionReason::ReentrantCall,
+        WorkerExecutorError::DeploymentRevisionMismatch { .. } => {
+            InvocationRejectionReason::DeploymentRevisionMismatch
+        }
         _ => InvocationRejectionReason::Internal,
     }
 }

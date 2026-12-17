@@ -23161,6 +23161,12 @@ components:
             incarnation with the same ID is not found. Only an `agentId` target takes it.
           type: string
           format: uuid
+        expectedDeploymentRevision:
+          description: |-
+            The deployment revision that admission must select the tool from. Another revision
+            refuses the invocation with `409 DEPLOYMENT_REVISION_MISMATCH` before it is accepted.
+          type: integer
+          format: uint64
         envOverlay:
           description: |-
             Environment variables for the invocation and every tool call it makes. They apply over

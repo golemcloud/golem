@@ -12,16 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A tool invocation on an agent can name the incarnation of the agent that it must run on.
+//! A tool invocation on an agent can name the incarnation of the agent and the deployment
+//! revision that it must run on.
 
 use crate::api::tool_env_overlay::{
     EnvOverlayObservation, HostedProbe, OBSERVE, OWNER_TERM, PROBE, empty_input,
     public_empty_input, rest_observation,
 };
+use golem_client::ErrorInfo;
 use golem_client::api::AgentClient;
 use golem_client::model::{NativeToolInvocationMode, NativeToolInvocationRequest};
 use golem_common::base_model::api::error_code;
+use golem_common::base_model::deployment::DeploymentRetryPolicyDefault;
+use golem_common::base_model::retry_policy::{
+    ApiNeverPolicy, ApiPredicate, ApiPredicateFalse, ApiRetryPolicy,
+};
 use golem_common::model::agent::OwnedAgentId;
+use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicNativeToolTarget,
     PublicServerMessage,
@@ -30,7 +37,7 @@ use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogE
 use golem_common::model::{AgentFingerprint, IdempotencyKey};
 use golem_common::schema::ExternalTypedSchemaValue;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use golem_test_framework::oplog::OplogView;
 use integration_tests::api_error::assert_api_error;
 use integration_tests::public_session::PublicInvocationSocket;
@@ -82,6 +89,7 @@ impl Recreated {
             mode: NativeToolInvocationMode::Await,
             schedule_at: None,
             expected_fingerprint: Some(expected_fingerprint.0),
+            expected_deployment_revision: None,
             env_overlay: None,
         })
     }
@@ -106,6 +114,7 @@ impl Recreated {
             stdout: false,
             stderr: false,
             env_overlay: Default::default(),
+            expected_deployment_revision: None,
             version: INVOCATION_SESSION_VERSION,
         })
     }
@@ -129,6 +138,197 @@ impl Recreated {
             })
             .count())
     }
+}
+
+/// The probe after a deployment that changed nothing in its components. The agent keeps its
+/// component revision, so its tools resolve to the new deployment.
+struct Redeployed {
+    recreated: Recreated,
+    stale: DeploymentRevision,
+    current: DeploymentRevision,
+}
+
+impl Redeployed {
+    async fn deploy(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        let probe = HostedProbe::deploy(deps).await?;
+        let agent = OwnedAgentId::new(probe.env.id, &probe.agent);
+        let fingerprint = probe.user.get_worker_metadata(&agent).await?.fingerprint;
+        let stale = probe.user.get_last_deployment_revision(&probe.env.id)?;
+        let current = probe
+            .user
+            .deploy_environment_with(probe.env.id, |deployment| {
+                deployment
+                    .retry_policy_defaults
+                    .push(DeploymentRetryPolicyDefault {
+                        name: "matches-nothing".to_string(),
+                        priority: 0,
+                        predicate: ApiPredicate::False(ApiPredicateFalse {}),
+                        policy: ApiRetryPolicy::Never(ApiNeverPolicy {}),
+                    });
+            })
+            .await?
+            .revision;
+        assert!(current > stale, "the deployment changed");
+        let redeployed = Self {
+            recreated: Recreated {
+                probe,
+                agent,
+                stale: fingerprint,
+                current: fingerprint,
+            },
+            stale,
+            current,
+        };
+        redeployed.run_on_the_current_revision(deps).await?;
+        Ok(redeployed)
+    }
+
+    /// Runs the tool pinned to the current revision until the executor accepts it. The executor
+    /// drops its cached tool deployment when the registry notifies it of the deployment, which
+    /// happens after the deployment returns.
+    async fn run_on_the_current_revision(
+        &self,
+        deps: &EnvBasedTestDependencies,
+    ) -> anyhow::Result<()> {
+        let probe = &self.recreated.probe;
+        let client = deps
+            .worker_service()
+            .agent_http_client(&probe.user.token)
+            .await;
+        for _ in 0..100 {
+            match client
+                .invoke_tool(
+                    &probe.env.id.0,
+                    Some(&IdempotencyKey::fresh().value),
+                    &self.rest_request(self.current)?,
+                )
+                .await
+            {
+                Ok(response) => {
+                    assert_eq!(
+                        rest_observation(response.result)?.golem_agent_id,
+                        Some(probe.agent.to_string()),
+                        "the current deployment revision runs the tool"
+                    );
+                    return Ok(());
+                }
+                Err(golem_client::Error::Item(error))
+                    if error.code() == Some(error_code::DEPLOYMENT_REVISION_MISMATCH) =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::bail!(
+            "the executor did not see deployment revision {}",
+            self.current
+        )
+    }
+
+    fn rest_request(
+        &self,
+        expected_deployment_revision: DeploymentRevision,
+    ) -> anyhow::Result<NativeToolInvocationRequest> {
+        Ok(NativeToolInvocationRequest {
+            expected_deployment_revision: Some(expected_deployment_revision.get()),
+            ..self.recreated.rest_request(self.recreated.current)?
+        })
+    }
+
+    fn session_start(
+        &self,
+        expected_deployment_revision: DeploymentRevision,
+    ) -> anyhow::Result<PublicClientMessage> {
+        let mut start = self.recreated.session_start(self.recreated.current)?;
+        if let PublicClientMessage::ToolStart {
+            expected_deployment_revision: expected,
+            ..
+        } = &mut start
+        {
+            *expected = Some(expected_deployment_revision);
+        }
+        Ok(start)
+    }
+}
+
+#[test]
+#[timeout("4m")]
+async fn rest_tool_invocation_pinned_to_a_replaced_deployment_conflicts_and_runs_nothing(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let fixture = Redeployed::deploy(deps).await?;
+    let probe = &fixture.recreated.probe;
+    let client = deps
+        .worker_service()
+        .agent_http_client(&probe.user.token)
+        .await;
+
+    let starts_before = fixture.recreated.tool_starts().await?;
+    let stale = client
+        .invoke_tool(
+            &probe.env.id.0,
+            Some(&IdempotencyKey::fresh().value),
+            &fixture.rest_request(fixture.stale)?,
+        )
+        .await;
+    let starts_after = fixture.recreated.tool_starts().await?;
+
+    assert_api_error(&stale, 409, error_code::DEPLOYMENT_REVISION_MISMATCH);
+    assert_eq!(
+        starts_after, starts_before,
+        "a request pinned to the replaced deployment starts nothing"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn session_tool_start_pinned_to_a_replaced_deployment_conflicts_and_runs_nothing(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let fixture = Redeployed::deploy(deps).await?;
+    let probe = &fixture.recreated.probe;
+
+    let starts_before = fixture.recreated.tool_starts().await?;
+    let stale = PublicInvocationSocket::run_to_terminal(
+        deps,
+        probe.env.id,
+        &probe.user.token,
+        fixture.session_start(fixture.stale)?,
+    )
+    .await?;
+    let starts_after = fixture.recreated.tool_starts().await?;
+    let current = PublicInvocationSocket::run_to_terminal(
+        deps,
+        probe.env.id,
+        &probe.user.token,
+        fixture.session_start(fixture.current)?,
+    )
+    .await?;
+
+    assert!(
+        matches!(
+            &stale[..],
+            [PublicServerMessage::InvocationRejected {
+                code: PublicErrorCode::DeploymentRevisionMismatch,
+                ..
+            }]
+        ),
+        "a start pinned to the replaced deployment conflicts: {stale:?}"
+    );
+    assert_eq!(
+        starts_after, starts_before,
+        "a start pinned to the replaced deployment starts nothing"
+    );
+    assert!(
+        matches!(
+            current.last(),
+            Some(PublicServerMessage::InvocationFinished { .. })
+        ),
+        "the current deployment revision runs the tool: {current:?}"
+    );
+    Ok(())
 }
 
 #[test]

@@ -5005,6 +5005,7 @@ mod tests {
             stdin: true,
             stdout: true,
             stderr: false,
+            expected_deployment_revision: None,
             version: 1,
         }
     }

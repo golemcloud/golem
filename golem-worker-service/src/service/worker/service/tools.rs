@@ -285,7 +285,9 @@ impl WorkerService {
                 stdout: false,
                 stderr: false,
                 fresh_owner,
-                expected_deployment_revision: None,
+                expected_deployment_revision: request
+                    .expected_deployment_revision
+                    .map(DeploymentRevision::get),
                 env_overlay: request.env_overlay.into_iter().collect(),
                 admitted_activation,
             }),

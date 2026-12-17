@@ -955,8 +955,10 @@ async fn standalone_invalid_activation_does_not_create_an_owner(
     assert!(
         matches!(
             error.invocation_error(),
-            Some(InvocationError::Rejected { worker_error: Some(WorkerExecutorError::InvalidRequest { details }), .. })
-                if details == "external tool deployment revision does not match"
+            Some(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::DeploymentRevisionMismatch { .. }),
+                ..
+            })
         ),
         "{error:#}"
     );
@@ -1113,8 +1115,10 @@ async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_disc
     assert!(
         matches!(
             error.invocation_error(),
-            Some(InvocationError::Rejected { worker_error: Some(WorkerExecutorError::InvalidRequest { details }), .. })
-                if details == "external tool deployment revision does not match"
+            Some(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::DeploymentRevisionMismatch { .. }),
+                ..
+            })
         ),
         "{error:#}"
     );
