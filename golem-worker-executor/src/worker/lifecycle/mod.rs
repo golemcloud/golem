@@ -378,6 +378,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// Starts or wakes the agent for a management resume by `requester`. The start runs in its
+    /// own task, so a request dropped once it is polled still finishes it: a stored `Resumed` or
+    /// `ResumeRequested` always gets its effect, the publish of the resume and the start or wake.
+    pub(in crate::worker) async fn start_for_resume(
+        self: Arc<Self>,
+        requester: Caller,
+    ) -> Result<(), WorkerExecutorError> {
+        tokio::spawn(Self::start_if_needed_by(self, 0, None, Some(requester)))
+            .await
+            .map_err(|error| WorkerExecutorError::runtime(format!("Resume failed: {error}")))?
+            .map(|_| ())
+    }
+
     pub async fn resume<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -444,8 +457,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     ),
                     _ => unreachable!(),
                 }
-                Self::start_if_needed_by(worker, 0, None, Some(requester)).await?;
-                Ok(())
+                worker.start_for_resume(requester).await
             }
             ResumeDecision::Reject => Err(WorkerExecutorError::invalid_request(format!(
                 "Worker {agent_id} is not suspended, interrupted, idle, or retrying",

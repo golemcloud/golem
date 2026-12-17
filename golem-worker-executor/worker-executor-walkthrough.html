@@ -3031,7 +3031,7 @@ Fork input:   [A, B] ── cut ── [X, Y]
     <tr><td><code>Immediate</code></td><td>Recreate the instance now, keeping the existing permits (memory, concurrency).</td></tr>
     <tr><td><code>Delayed(d)</code></td><td>Recreate after <code>d</code> (retry policy backoff), keeping permits. Status folds to <code>Retrying</code>.</td></tr>
     <tr><td><code>ReacquirePermits</code></td><td>Recreate immediately but drop and re-acquire permits — used when memory needs were mis-estimated. Accepted, queued live invocations survive this.</td></tr>
-    <tr><td><code>TryStop(t)</code></td><td>Stop if no resume request arrives after <code>t</code>, but allow resuming (unlike <code>None</code>). Idle workers end here before eviction.</td></tr>
+    <tr><td><code>TryStop(t)</code></td><td>Stop unless a start that took its resume time after <code>t</code> has published it, but allow resuming (unlike <code>None</code>). A start publishes its time only once it is accepted and its <code>Resumed</code> or <code>ResumeRequested</code> is committed, so a refused resume supersedes no suspension. Idle workers end here before eviction.</td></tr>
     <tr><td><code>None</code></td><td>No retry possible: retries exhausted or the agent exited. Status folds to <code>Failed</code> / <code>Exited</code>.</td></tr>
   </tbody>
 </table>
