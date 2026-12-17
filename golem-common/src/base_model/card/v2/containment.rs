@@ -129,8 +129,18 @@ pub struct Derivation {
 }
 
 impl Card {
+    /// Whether each time bound of this card has whole milliseconds, the precision that the
+    /// stores keep for card times.
+    pub fn has_whole_millisecond_time_bounds(&self) -> bool {
+        self.bounds.iter().all(|bound| match bound {
+            Bound::Time(end) => whole_milliseconds(*end) == *end,
+            _ => true,
+        })
+    }
+
     /// Derives a card from this held card. Possession is enough: the deriving principal need
-    /// not be admitted by the card's recipients.
+    /// not be admitted by the card's recipients. Each time bound that the request adds has
+    /// whole milliseconds, as the stores keep card times.
     pub fn derive(
         &self,
         request: Derivation,
@@ -151,6 +161,10 @@ impl Card {
             })
             .transpose()?;
         for bound in request.bounds.into_iter().chain(relative) {
+            let bound = match bound {
+                Bound::Time(end) => Bound::Time(whole_milliseconds(end)),
+                other => other,
+            };
             if !bounds.contains(&bound) {
                 bounds.push(bound);
             }
@@ -1418,6 +1432,22 @@ fn condition_kept(condition: &Condition, kept: &[Condition]) -> bool {
             }
         }),
     }
+}
+
+/// `end` with whole milliseconds since 1970, as the binary codec of a card keeps it. The count
+/// of milliseconds drops its fraction toward 1970, so the result lies between 1970 and `end`.
+fn whole_milliseconds(end: Timestamp) -> Timestamp {
+    let millis = end
+        .0
+        .duration_since(iso8601_timestamp::Timestamp::UNIX_EPOCH)
+        .whole_milliseconds();
+    i64::try_from(millis)
+        .ok()
+        .and_then(|millis| {
+            iso8601_timestamp::Timestamp::UNIX_EPOCH
+                .checked_add(iso8601_timestamp::Duration::milliseconds(millis))
+        })
+        .map_or(end, Timestamp)
 }
 
 /// A time bound is kept by any bound that ends no later. Every other bound is kept only by

@@ -2140,6 +2140,31 @@ fn an_invocation_wallet_holds_only_the_cards_of_its_invocation() {
             Err(InvocationWalletError::Child)
         );
     }
+    let ending_at = |time: &str| Card {
+        bounds: vec![
+            Bound::Invocation(i7.clone()),
+            Bound::Time(time.parse().unwrap()),
+        ],
+        ..child.clone()
+    };
+    assert_eq!(
+        new(
+            i7.clone(),
+            Some(ending_at("2090-01-02T03:04:05.006789Z")),
+            vec![],
+            vec![]
+        ),
+        Err(InvocationWalletError::ChildTimeBound)
+    );
+    assert!(
+        new(
+            i7.clone(),
+            Some(ending_at("2090-01-02T03:04:05.006Z")),
+            vec![],
+            vec![]
+        )
+        .is_ok()
+    );
     assert_eq!(
         new(i7.clone(), None, vec![confined(card.clone(), &i7)], vec![]),
         Err(InvocationWalletError::AgentInstall)

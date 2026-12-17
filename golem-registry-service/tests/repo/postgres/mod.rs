@@ -504,6 +504,73 @@ async fn test_card_store_writes_no_row_per_agent(#[dimension(postgres_variant)] 
 }
 
 #[test]
+async fn test_card_token_hash_only_and_metadata_listing(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_token_hash_only_and_metadata_listing(deps).await;
+}
+
+#[test]
+async fn test_card_token_format_and_checksum(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_card_token_format_and_checksum(deps).await;
+}
+
+#[test]
+async fn test_card_token_malformed_values_do_not_read(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_card_token_malformed_values_do_not_read(deps).await;
+}
+
+#[test]
+async fn test_card_token_unique_hash_and_id(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_card_token_unique_hash_and_id(deps).await;
+}
+
+#[test]
+async fn test_card_token_creation_rejects_invalid_card_or_expiry(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_token_creation_rejects_invalid_card_or_expiry(deps).await;
+}
+
+#[test]
+async fn test_card_token_revoke_preserves_card_and_first_time(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_token_revoke_preserves_card_and_first_time(deps).await;
+}
+
+#[test]
+async fn test_card_token_recovery_failure_prevents_revoke(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_token_recovery_failure_prevents_revoke(deps).await;
+}
+
+#[test]
+async fn test_card_token_keeps_typed_card_ids(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_card_token_keeps_typed_card_ids(deps).await;
+}
+
+#[test]
+async fn test_card_token_accepts_initial_cards_of_any_size(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_token_accepts_initial_cards_of_any_size(deps).await;
+}
+
+#[test]
+async fn test_card_token_lent_child_copy_and_ancestors(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_card_token_lent_child_copy_and_ancestors(deps).await;
+}
+
+#[test]
+async fn test_card_token_final_outcome_ends_only_child_tokens(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_card_token_final_outcome_ends_only_child_tokens(deps).await;
+}
+
+#[test]
 async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
