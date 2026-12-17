@@ -706,8 +706,11 @@ fn external_tool_deployment_revision_fence_is_optional_and_exact() {
     assert!(require_expected_tool_deployment_revision(Some(listed), listed).is_ok());
     let error = require_expected_tool_deployment_revision(Some(listed), changed).unwrap_err();
     assert_eq!(
-        error.to_string(),
-        "Invalid request: external tool deployment revision does not match"
+        error,
+        WorkerExecutorError::DeploymentRevisionMismatch {
+            expected: listed,
+            actual: changed,
+        }
     );
 }
 

@@ -7,9 +7,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::{
-    InputStreamItem, InvocationAccepted, InvocationRequest, StreamDirection, StreamEnd,
-    StreamTerminalAuthor, ToolByteStreamRole, input_stream_item, invocation_request,
-    invocation_response, invocation_session_completion, invocation_session_result,
+    InputStreamItem, InvocationAccepted, InvocationRejected, InvocationRejectionReason,
+    InvocationRequest, StreamDirection, StreamEnd, StreamTerminalAuthor, ToolByteStreamRole,
+    input_stream_item, invocation_request, invocation_response, invocation_session_completion,
+    invocation_session_result,
 };
 use golem_common::model::AgentId;
 use golem_common::model::caller::Caller;
@@ -307,7 +308,7 @@ async fn collect_session(
                             }
                             return Ok((result, stdout, stderr));
                         }
-                        Some(invocation_response::Response::Rejected(rejected)) => return Err(invalid(rejected.error)),
+                        Some(invocation_response::Response::Rejected(rejected)) => return Err(rejection(rejected)),
                         _ => return Err(invalid("native tool attachment was revoked or returned an invalid frame")),
                     }
                 }
@@ -491,6 +492,21 @@ fn project_channel(
 
 fn invalid(message: impl Into<String>) -> ErrorData {
     ErrorData::invalid_params(message.into(), None)
+}
+
+/// The answer to a call whose deployment changed after the client listed its tools.
+pub(crate) fn changed_tool_set() -> ErrorData {
+    ErrorData::invalid_params("tool set changed; list tools again", None)
+}
+
+/// The executor selects the tool from the deployment revision that the call names, so a
+/// rejection for another revision means that the tool set changed.
+fn rejection(rejected: InvocationRejected) -> ErrorData {
+    if rejected.reason() == InvocationRejectionReason::DeploymentRevisionMismatch {
+        changed_tool_set()
+    } else {
+        invalid(rejected.error)
+    }
 }
 
 fn reject_capability(

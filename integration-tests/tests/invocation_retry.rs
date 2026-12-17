@@ -279,6 +279,7 @@ async fn hosted_tool_invocation(
                 mode: NativeToolInvocationMode::Await,
                 schedule_at: None,
                 expected_fingerprint: None,
+                expected_deployment_revision: None,
                 env_overlay: Default::default(),
             },
         )

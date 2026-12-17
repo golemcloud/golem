@@ -1985,7 +1985,8 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
             component_id, reason
         ),
         error @ (WorkerExecutorError::AgentNeverLive { .. }
-        | WorkerExecutorError::NeverLiveEffectRefused { .. }) => error.to_string(),
+        | WorkerExecutorError::NeverLiveEffectRefused { .. }
+        | WorkerExecutorError::DeploymentRevisionMismatch { .. }) => error.to_string(),
         WorkerExecutorError::PromiseNotFound { promise_id } => {
             format!("Promise not found: {:?}", promise_id)
         }

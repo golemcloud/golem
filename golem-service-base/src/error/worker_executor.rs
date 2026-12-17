@@ -17,6 +17,7 @@ use golem_api_grpc::proto::golem;
 use golem_common::SafeDisplay;
 use golem_common::metrics::api::ApiErrorDetails;
 use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{AgentError, ReplayDivergence};
 use golem_common::model::quota::ResourceName;
@@ -202,6 +203,12 @@ pub enum WorkerExecutorError {
     /// raised as a trap and fails the update as not replayable.
     NeverLiveEffectRefused {
         boundary: String,
+    },
+    /// A tool invocation named the deployment revision that it expects, and admission selected
+    /// the tool from another deployment revision. Nothing was accepted.
+    DeploymentRevisionMismatch {
+        expected: DeploymentRevision,
+        actual: DeploymentRevision,
     },
 }
 
@@ -650,6 +657,11 @@ impl Display for WorkerExecutorError {
                 "A never-live agent cannot execute {boundary}: replaying its history needs an \
                  effect on a peer"
             ),
+            Self::DeploymentRevisionMismatch { expected, actual } => write!(
+                f,
+                "The tool invocation expects deployment revision {expected}, but the tool is \
+                 selected from deployment revision {actual}"
+            ),
         }
     }
 }
@@ -706,6 +718,7 @@ impl Error for WorkerExecutorError {
             Self::CannotCancelRunningInvocation => "Cannot cancel a running invocation yet",
             Self::AgentNeverLive { .. } => "Agent is a never-live sandbox fork",
             Self::NeverLiveEffectRefused { .. } => "A never-live agent refused a peer effect",
+            Self::DeploymentRevisionMismatch { .. } => "Deployment revision mismatch",
         }
     }
 }
@@ -754,6 +767,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::CannotCancelRunningInvocation => "CannotCancelRunningInvocation",
             Self::AgentNeverLive { .. } => "AgentNeverLive",
             Self::NeverLiveEffectRefused { .. } => "NeverLiveEffectRefused",
+            Self::DeploymentRevisionMismatch { .. } => "DeploymentRevisionMismatch",
         }
     }
 
@@ -774,6 +788,7 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::InvocationCancelled
             | Self::CannotCancelRunningInvocation
             | Self::AgentNeverLive { .. }
+            | Self::DeploymentRevisionMismatch { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -865,6 +880,7 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::AgentKeyCollision { .. }
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
+            | WorkerExecutorError::DeploymentRevisionMismatch { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }) => {
                 let code = if matches!(error, WorkerExecutorError::AgentAlreadyExists { .. }) {
                     tonic::Code::AlreadyExists
@@ -1357,6 +1373,16 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
+            WorkerExecutorError::DeploymentRevisionMismatch { expected, actual } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::DeploymentRevisionMismatch(
+                        golem::worker::v1::DeploymentRevisionMismatch {
+                            expected: expected.get(),
+                            actual: actual.get(),
+                        },
+                    ),
+                ),
+            },
         }
     }
 }
@@ -1636,6 +1662,12 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             )) => Ok(Self::NeverLiveEffectRefused {
                 boundary: error.boundary,
             }),
+            Some(golem::worker::v1::worker_execution_error::Error::DeploymentRevisionMismatch(
+                error,
+            )) => Ok(Self::DeploymentRevisionMismatch {
+                expected: DeploymentRevision::try_from(error.expected)?,
+                actual: DeploymentRevision::try_from(error.actual)?,
+            }),
         }
     }
 }
@@ -1769,6 +1801,10 @@ mod read_only_violation_trap_tests {
             },
             WorkerExecutorError::NeverLiveEffectRefused {
                 boundary: "golem::rpc::wasm-rpc::invoke-and-await".to_string(),
+            },
+            WorkerExecutorError::DeploymentRevisionMismatch {
+                expected: DeploymentRevision::new(3).unwrap(),
+                actual: DeploymentRevision::new(4).unwrap(),
             },
         ] {
             let status: Status = expected.clone().into();

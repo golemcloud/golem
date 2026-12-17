@@ -49,7 +49,15 @@ message WorkerExecutionError {
     OplogExpired oplog_expired = 37;
     AgentNeverLive agent_never_live = 38;
     NeverLiveEffectRefused never_live_effect_refused = 39;
+    DeploymentRevisionMismatch deployment_revision_mismatch = 40;
   }
+}
+
+// A tool invocation named the deployment revision that it expects, and admission selected the
+// tool from another deployment revision. Nothing was accepted.
+message DeploymentRevisionMismatch {
+  uint64 expected = 1;
+  uint64 actual = 2;
 }
 
 message NotAnAgent {

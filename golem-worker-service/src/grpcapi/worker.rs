@@ -658,6 +658,9 @@ impl GrpcWorkerService for WorkerGrpcApi {
                         InvocationRejectionReason::NotFound
                     }
                     WorkerServiceError::TypeChecker(_) => InvocationRejectionReason::Validation,
+                    WorkerServiceError::GolemError(
+                        golem_service_base::error::worker_executor::WorkerExecutorError::DeploymentRevisionMismatch { .. },
+                    ) => InvocationRejectionReason::DeploymentRevisionMismatch,
                     WorkerServiceError::InternalCallError(_) => InvocationRejectionReason::Internal,
                     _ => InvocationRejectionReason::Internal,
                 };

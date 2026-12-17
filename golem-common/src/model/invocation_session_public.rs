@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use uuid::Uuid;
 
+use crate::model::deployment::DeploymentRevision;
 use crate::model::{AgentFingerprint, AgentId, InvocationId};
 use crate::schema::SchemaGraph;
 
@@ -99,6 +100,9 @@ pub enum PublicErrorCode {
     /// request, and a client that retries reaches the new owner - which is why this is not
     /// `InternalError`.
     RoutingMiss,
+    /// A tool start expected another deployment revision than the one that admission selected
+    /// the tool from. Nothing was accepted.
+    DeploymentRevisionMismatch,
     InternalError,
 }
 
@@ -132,6 +136,7 @@ impl PublicErrorCode {
             Self::InvocationFailed => "invocation-failed",
             Self::PreviousInvocationFailed => "previous-invocation-failed",
             Self::RoutingMiss => "routing-miss",
+            Self::DeploymentRevisionMismatch => "deployment-revision-mismatch",
             Self::InternalError => "internal-error",
         }
     }
@@ -188,6 +193,7 @@ const ALL_ERROR_CODES: &[PublicErrorCode] = &[
     PublicErrorCode::InvocationFailed,
     PublicErrorCode::PreviousInvocationFailed,
     PublicErrorCode::RoutingMiss,
+    PublicErrorCode::DeploymentRevisionMismatch,
     PublicErrorCode::InternalError,
 ];
 
@@ -458,6 +464,14 @@ pub enum PublicClientMessage {
             skip_serializing_if = "BTreeMap::is_empty"
         )]
         env_overlay: BTreeMap<String, String>,
+        /// The deployment revision that the start expects admission to select the tool from.
+        /// Another revision rejects the start with `deployment-revision-mismatch`.
+        #[serde(
+            rename = "expectedDeploymentRevision",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_deployment_revision: Option<DeploymentRevision>,
         version: u8,
     },
     #[serde(rename = "resumeAttach")]
@@ -966,6 +980,11 @@ pub fn decode_client_text(bytes: &[u8]) -> Result<PublicClientMessage, PublicPro
                 .transpose()
                 .map_err(|_| invalid_client_message())?
                 .unwrap_or_default(),
+            expected_deployment_revision: fields
+                .remove("expectedDeploymentRevision")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid_client_message())?,
             version: take_client_field(&mut fields, "version")?,
         },
         "resumeAttach" => PublicClientMessage::ResumeAttach {
@@ -1894,6 +1913,7 @@ mod tests {
         validate_durable_stream_fork_name, validate_durable_stream_session_id,
         validate_message_size,
     };
+    use crate::model::deployment::DeploymentRevision;
     use crate::schema::{SchemaGraph, SchemaType};
     use serde::Deserialize;
     use serde_json::Value;
@@ -2414,6 +2434,7 @@ mod tests {
             stdout: true,
             stderr: true,
             env_overlay: std::collections::BTreeMap::new(),
+            expected_deployment_revision: None,
             version: 1,
         };
         let encoded = encode_text(&message).unwrap();
@@ -2442,6 +2463,18 @@ mod tests {
             PublicClientMessage::ToolStart { env_overlay, .. }
                 if env_overlay == std::collections::BTreeMap::from([("COLUMNS".to_string(), "132".to_string())])
         ));
+        let mut pinned = message.clone();
+        let PublicClientMessage::ToolStart {
+            expected_deployment_revision,
+            ..
+        } = &mut pinned
+        else {
+            unreachable!()
+        };
+        *expected_deployment_revision = Some(DeploymentRevision::new(7).unwrap());
+        let encoded = encode_text(&pinned).unwrap();
+        assert!(encoded.contains("\"expectedDeploymentRevision\":7"));
+        assert_eq!(decode_client_text(encoded.as_bytes()).unwrap(), pinned);
         for invalid in ["", "A=B"] {
             assert_eq!(
                 decode_client_text(with_overlay(invalid).as_bytes())

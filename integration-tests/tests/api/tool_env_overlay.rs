@@ -247,6 +247,7 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
         mode: NativeToolInvocationMode::Await,
         schedule_at: None,
         expected_fingerprint: None,
+        expected_deployment_revision: None,
         env_overlay: Some(env_overlay),
     };
     let rest_key = IdempotencyKey::fresh();
@@ -335,6 +336,7 @@ async fn websocket_tool_env_overlay_reaches_hosted_body(
                     ("COLUMNS".to_string(), "99".to_string()),
                     ("LINES".to_string(), "40".to_string()),
                 ]),
+                expected_deployment_revision: None,
                 version: INVOCATION_SESSION_VERSION,
             }),
             session_token: None,

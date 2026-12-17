@@ -5348,7 +5348,9 @@ impl WorkerService {
                 stdout: false,
                 stderr: false,
                 fresh_owner,
-                expected_deployment_revision: None,
+                expected_deployment_revision: request
+                    .expected_deployment_revision
+                    .map(DeploymentRevision::get),
                 env_overlay: request.env_overlay.into_iter().collect(),
             }),
         };
@@ -8412,6 +8414,7 @@ mod tests {
                 mode: NativeToolInvocationMode::Await,
                 schedule_at: None,
                 expected_fingerprint: None,
+                expected_deployment_revision: None,
                 env_overlay: Default::default(),
             }
         }

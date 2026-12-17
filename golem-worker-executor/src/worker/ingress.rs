@@ -1997,12 +1997,11 @@ pub(crate) fn require_expected_tool_deployment_revision(
     expected: Option<DeploymentRevision>,
     actual: DeploymentRevision,
 ) -> Result<(), WorkerExecutorError> {
-    if expected.is_some_and(|expected| expected != actual) {
-        Err(WorkerExecutorError::invalid_request(
-            "external tool deployment revision does not match",
-        ))
-    } else {
-        Ok(())
+    match expected {
+        Some(expected) if expected != actual => {
+            Err(WorkerExecutorError::DeploymentRevisionMismatch { expected, actual })
+        }
+        _ => Ok(()),
     }
 }
 

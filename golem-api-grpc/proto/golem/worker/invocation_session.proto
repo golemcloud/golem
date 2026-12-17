@@ -294,6 +294,8 @@ enum InvocationRejectionReason {
   INVOCATION_REJECTION_REASON_INPUT_CONFLICT = 12;
   INVOCATION_REJECTION_REASON_INPUT_GAP = 13;
   INVOCATION_REJECTION_REASON_RESOURCE_EXHAUSTED = 14;
+  // The start expected another deployment revision than the one admission selected the tool from.
+  INVOCATION_REJECTION_REASON_DEPLOYMENT_REVISION_MISMATCH = 15;
 }
 
 message InvocationRejected {

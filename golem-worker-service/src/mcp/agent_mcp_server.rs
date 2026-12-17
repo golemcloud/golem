@@ -84,7 +84,7 @@ impl GolemAgentMcpServer {
                 if let Ok(current) = self.mcp_definitions_lookup.get(&compiled.domain).await
                     && !same_deployment(compiled, &current.compiled)
                 {
-                    return Err(changed_tool_set());
+                    return Err(invoke::native_tool::changed_tool_set());
                 }
             }
             return result.map(Into::into);
@@ -153,10 +153,6 @@ fn same_deployment(left: &CompiledMcp, right: &CompiledMcp) -> bool {
     left.domain == right.domain
         && left.environment_id == right.environment_id
         && left.deployment_revision == right.deployment_revision
-}
-
-fn changed_tool_set() -> ErrorData {
-    ErrorData::invalid_params("tool set changed; list tools again", None)
 }
 
 #[allow(deprecated)]
@@ -392,7 +388,7 @@ mod tests {
     mod serving {
         use super::super::GolemAgentMcpServer;
         use crate::config::McpConfig;
-        use crate::mcp::invoke::test_support::streamed_messages;
+        use crate::mcp::invoke::test_support::{NativeSessions, streamed_messages};
         use crate::mcp::serving::StatelessServing;
         use crate::mcp::{
             InvocationHarness, McpCapabilitiesLookupError, McpCapabilityLookup, McpDeployment,
@@ -571,6 +567,26 @@ mod tests {
             assert_eq!(harness.native_session_keys().len(), 1);
             assert_eq!(refused.len(), 1, "{refused:?}");
             assert_eq!(refused[0]["id"], 1);
+            assert_eq!(refused[0]["error"]["code"], -32602);
+            assert_eq!(
+                refused[0]["error"]["message"],
+                "tool set changed; list tools again"
+            );
+        }
+
+        /// The executor selects a native tool from the deployment revision that the call names,
+        /// so its rejection for another revision tells the client to list its tools again, also
+        /// before the lookup sees the new deployment.
+        #[test]
+        async fn a_deployment_revision_rejection_gives_the_tool_set_changed_error() {
+            let harness = InvocationHarness::with_run_method(AgentMode::Durable);
+            harness.answer_native_sessions(NativeSessions::RejectDeploymentRevision);
+            let refused = messages(
+                &endpoint(&harness, Lookup::default()),
+                post(call(1, "native"), stateless(&harness, true)),
+            )
+            .await;
+            assert_eq!(refused.len(), 1, "{refused:?}");
             assert_eq!(refused[0]["error"]["code"], -32602);
             assert_eq!(
                 refused[0]["error"]["message"],
