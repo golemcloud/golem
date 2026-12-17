@@ -35,8 +35,8 @@ use golem_client::model::{
 use golem_common::base_model::api::error_code;
 use golem_common::model::agent::{AgentTypeName, PublicMethodInput};
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicEntityInvocation, PublicOplogEntry,
-    PublicOplogEntryAttribution, PublicOplogPageEntry,
+    OplogIndex, PublicAgentInvocation, PublicEntityInvocation, PublicEntityInvocationOperation,
+    PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogPageEntry,
 };
 use golem_common::model::{AgentId, IdempotencyKey, InvocationId, OwnedInvocationId};
 use golem_common::schema::{
@@ -258,6 +258,16 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                     invocation_id: original.to_string(),
                     reason: "the oplog has no start of its tool command".to_string(),
                 })?;
+                // The record does not keep the bytes that a live stdin attachment fed the
+                // original, so a retry cannot send them again.
+                if let Some(PublicEntityInvocationOperation::Tool(operation)) = &root.operation
+                    && operation.has_stdin
+                {
+                    return Err(RetryError::NeedsStreamInput {
+                        invocation_id: original.to_string(),
+                    }
+                    .into());
+                }
                 self.refuse_original_key(
                     original,
                     agent_id,

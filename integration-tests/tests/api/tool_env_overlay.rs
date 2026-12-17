@@ -27,12 +27,12 @@ use golem_common::base_model::api::error_code;
 use golem_common::model::application::Application;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::component::{ComponentDto, ComponentId};
-use golem_common::model::environment::Environment;
+use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicInvocationResult,
     PublicNativeToolTarget, PublicTypedValue,
 };
-use golem_common::model::{AgentId, IdempotencyKey};
+use golem_common::model::{AgentId, IdempotencyKey, OwnedInvocationId};
 use golem_common::schema::public_json::{
     PublicSchemaValueError, PublicStreamReferencePolicy, decode_public_schema_value,
     encode_public_schema_value,
@@ -90,6 +90,54 @@ impl InvocationSessionRequestProvider for SessionRequest {
         );
         Ok(request)
     }
+}
+
+/// Runs the tool start `start` as an invocation session to its result, feeding it `stdin` when
+/// given, and returns the ID of the accepted invocation with the result.
+pub(crate) async fn run_tool_session(
+    deps: &EnvBasedTestDependencies,
+    environment_id: EnvironmentId,
+    token: &TokenSecret,
+    start: PublicClientMessage,
+    stdin: Option<Vec<u8>>,
+) -> anyhow::Result<(OwnedInvocationId, PublicInvocationResult)> {
+    let worker_service = deps.worker_service();
+    let session = InvocationSession::open(
+        Arc::new(SessionRequest {
+            url: format!(
+                "ws://{}:{}/v1/runtime/envs/{}/invoke-agent-session",
+                worker_service.http_host(),
+                worker_service.http_port(),
+                environment_id
+            ),
+            token: token.clone(),
+        }),
+        None,
+        ReconnectPolicy::Unlimited,
+        InvocationSessionStateSnapshot {
+            delivered_output_cursors: BTreeMap::new(),
+            stable_stream_bindings: BTreeMap::new(),
+            pending_operation: Some(start),
+            session_token: None,
+            accepted_invocation: None,
+        },
+        false,
+        Arc::new(()),
+    )
+    .await?;
+    let deliveries = session.delivery_tracker();
+    let result = drive_native_tool_session(
+        session,
+        stdin.map(std::io::Cursor::new),
+        &mut tokio::io::sink(),
+        &mut tokio::io::sink(),
+    )
+    .await?;
+    let accepted = deliveries
+        .snapshot()
+        .accepted_invocation
+        .ok_or_else(|| anyhow::anyhow!("the tool session ended without an acceptance"))?;
+    Ok((accepted, result))
 }
 
 fn overlay(entries: &[(&str, &str)]) -> HashMap<String, String> {
@@ -304,65 +352,36 @@ async fn websocket_tool_env_overlay_reaches_hosted_body(
         agent,
         ..
     } = &fixture;
-    let worker_service = deps.worker_service();
-    let session_key = IdempotencyKey::fresh();
-    let session = InvocationSession::open(
-        Arc::new(SessionRequest {
-            url: format!(
-                "ws://{}:{}/v1/runtime/envs/{}/invoke-agent-session",
-                worker_service.http_host(),
-                worker_service.http_port(),
-                env.id
-            ),
-            token: user.token.clone(),
-        }),
-        None,
-        ReconnectPolicy::Unlimited,
-        InvocationSessionStateSnapshot {
-            delivered_output_cursors: BTreeMap::new(),
-            stable_stream_bindings: BTreeMap::new(),
-            pending_operation: Some(PublicClientMessage::ToolStart {
-                attempt_id: uuid::Uuid::new_v4(),
-                application: app.name.to_string(),
-                environment: env.name.to_string(),
-                idempotency_key: session_key.value.clone(),
-                tool_name: PROBE.to_string(),
-                command_path: vec![OBSERVE.to_string()],
-                target: PublicNativeToolTarget::Agent {
-                    agent_id: *agent,
-                    expected_fingerprint: None,
-                },
-                input: Box::new(public_empty_input()?),
-                stdin: false,
-                stdout: false,
-                stderr: false,
-                env_overlay: BTreeMap::from([
-                    ("COLUMNS".to_string(), "99".to_string()),
-                    ("LINES".to_string(), "40".to_string()),
-                ]),
-                expected_deployment_revision: None,
-                refuse_provisioned_files: false,
-                version: INVOCATION_SESSION_VERSION,
-            }),
-            session_token: None,
-            accepted_invocation: None,
+    let (accepted, result) = run_tool_session(
+        deps,
+        env.id,
+        &user.token,
+        PublicClientMessage::ToolStart {
+            attempt_id: uuid::Uuid::new_v4(),
+            application: app.name.to_string(),
+            environment: env.name.to_string(),
+            idempotency_key: IdempotencyKey::fresh().value,
+            tool_name: PROBE.to_string(),
+            command_path: vec![OBSERVE.to_string()],
+            target: PublicNativeToolTarget::Agent {
+                agent_id: *agent,
+                expected_fingerprint: None,
+            },
+            input: Box::new(public_empty_input()?),
+            stdin: false,
+            stdout: false,
+            stderr: false,
+            env_overlay: BTreeMap::from([
+                ("COLUMNS".to_string(), "99".to_string()),
+                ("LINES".to_string(), "40".to_string()),
+            ]),
+            expected_deployment_revision: None,
+            refuse_provisioned_files: false,
+            version: INVOCATION_SESSION_VERSION,
         },
-        false,
-        Arc::new(()),
+        None,
     )
     .await?;
-    let deliveries = session.delivery_tracker();
-    let result = drive_native_tool_session(
-        session,
-        None::<tokio::io::Empty>,
-        &mut tokio::io::sink(),
-        &mut tokio::io::sink(),
-    )
-    .await?;
-    let accepted = deliveries
-        .snapshot()
-        .accepted_invocation
-        .ok_or_else(|| anyhow::anyhow!("the tool session ended without an acceptance"))?;
     let stored = fixture.read_invocation(deps, &accepted.to_string()).await?;
 
     let expected_session = EnvOverlayObservation {

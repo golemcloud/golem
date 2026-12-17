@@ -14,7 +14,8 @@
 
 use crate::Tracing;
 use crate::api::tool_env_overlay::{
-    EnvOverlayObservation, HostedProbe, OBSERVE, OWNER_TERM, PROBE, empty_input, rest_observation,
+    EnvOverlayObservation, HostedProbe, OBSERVE, OWNER_TERM, PROBE, empty_input,
+    public_empty_input, rest_observation, run_tool_session,
 };
 use golem_cli::error::service::ServiceError;
 use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation, RetryError};
@@ -29,6 +30,7 @@ use golem_client::model::{
 };
 use golem_common::base_model::worker::{RevertLastInvocations, RevertWorkerTarget};
 use golem_common::model::AgentStatus;
+use golem_common::model::application::Application;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::{
@@ -36,6 +38,9 @@ use golem_common::model::component::{
     ComponentDto, ComponentUpdate, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
 };
 use golem_common::model::environment::Environment;
+use golem_common::model::invocation_session_public::{
+    INVOCATION_SESSION_VERSION, PublicClientMessage, PublicNativeToolTarget,
+};
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::quota::{EnforcementAction, TimePeriod};
 use golem_common::model::{AgentId, InvocationId};
@@ -68,6 +73,7 @@ const FAIL_ONCE_VALUE: i64 = 5;
 const AFTER_REVERT_VALUE: i64 = 7;
 const STREAMING_TOOL: &str = "streaming";
 const NO_STREAM: &str = "no-stream";
+const OPTIONAL_STREAMS: &str = "optional-streams";
 /// The name of the `CapabilityRpcReceiver` that `send_card` sends a card to.
 const CARD_RECEIVER: &str = "retry-card-receiver";
 const QUOTA_RESOURCE: &str = "retry-rate";
@@ -311,6 +317,7 @@ struct StreamingInput {
 struct HostedToolInvocation {
     user: TestUserContext<EnvBasedTestDependencies>,
     provider: ComponentDto,
+    app: Application,
     env: Environment,
     agent: OwnedAgentId,
     original: OwnedInvocationId,
@@ -320,7 +327,7 @@ async fn hosted_tool_invocation(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<HostedToolInvocation> {
     let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let (app, env) = user.app_and_env().await?;
     let caller = user
         .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
         .name("retry:caller")
@@ -364,6 +371,7 @@ async fn hosted_tool_invocation(
         .await?;
     Ok(HostedToolInvocation {
         provider,
+        app,
         original: response.invocation_id.parse().map_err(anyhow::Error::msg)?,
         user,
         env,
@@ -566,6 +574,78 @@ async fn a_tool_with_provisioned_files_is_not_retried(
         before,
         "the refused retry starts nothing"
     );
+    Ok(())
+}
+
+/// The record keeps no stdin bytes, so the retry of a tool invocation that read stdin is refused
+/// before it sends anything.
+#[test]
+#[timeout("4m")]
+async fn a_tool_invocation_fed_by_stdin_is_not_retried(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = hosted_tool_invocation(deps).await?;
+    let (original, _) = run_tool_session(
+        deps,
+        fixture.env.id,
+        &fixture.user.token,
+        PublicClientMessage::ToolStart {
+            attempt_id: Uuid::new_v4(),
+            application: fixture.app.name.to_string(),
+            environment: fixture.env.name.to_string(),
+            idempotency_key: IdempotencyKey::fresh().value,
+            tool_name: STREAMING_TOOL.to_string(),
+            command_path: vec![OPTIONAL_STREAMS.to_string()],
+            target: PublicNativeToolTarget::Agent {
+                agent_id: fixture.agent.agent_id,
+                expected_fingerprint: None,
+            },
+            input: Box::new(public_empty_input()?),
+            stdin: true,
+            stdout: false,
+            stderr: false,
+            env_overlay: BTreeMap::new(),
+            expected_deployment_revision: None,
+            refuse_provisioned_files: false,
+            version: INVOCATION_SESSION_VERSION,
+        },
+        Some(b"stdin-fed".to_vec()),
+    )
+    .await?;
+    let operation = format!("tool:{STREAMING_TOOL}/{OPTIONAL_STREAMS}");
+    let count = async || {
+        anyhow::Ok(
+            invocations_of(
+                deps,
+                &fixture.user.token,
+                &fixture.env,
+                &fixture.agent,
+                Some(&operation),
+                None,
+            )
+            .await?
+            .len(),
+        )
+    };
+    let before = count().await?;
+
+    let refused = retry(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &original,
+        &IdempotencyKey::fresh(),
+    )
+    .await
+    .expect_err("the retry of a stdin-fed tool invocation is refused");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::NeedsStreamInput { .. }),
+        "the retry refuses a tool invocation that read stdin",
+    );
+    assert_eq!(count().await?, before, "the refused retry starts nothing");
     Ok(())
 }
 
