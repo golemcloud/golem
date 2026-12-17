@@ -37,7 +37,7 @@ golem agent oplog <AGENT_ID> [OPTIONS]
 | `--keep-error-text` | Requires `--obfuscate`. Keep the free text of error messages. Leaks any customer value that the text contains, such as a URL, an input value or a file name. |
 | `--max-entry-bytes <N>` | Requires `--obfuscate`. Read an entry that the oplog page omitted only when its size is at most `N` bytes (default 16777216). A larger entry stays omitted with its size. |
 | `--page` | Read one page of at most 50 entries (the HTTP batch size) and print it as one `agent.oplog-page` document, with a `cursor` when the oplog has entries after the page. A search page can end early at the server's scan budget, so it can have fewer entries, or none, and still have a cursor. Cannot be combined with `--html`, `--serve` or `--obfuscate`. |
-| `--cursor <CURSOR>` | With `--page`: read the page after the one that returned `CURSOR`. Pass the cursor back unchanged, with the same `--query`. The server refuses a cursor of another query, or one past the end of the oplog, with `STALE_CURSOR`. A cursor below the retained start of the oplog gives `OPLOG_EXPIRED`. |
+| `--cursor <CURSOR>` | With `--page`: read the page after the one that returned `CURSOR`. Pass the cursor back unchanged, with the same `--query`. The server refuses a cursor of another query or of another incarnation of the agent, or one past the end of the oplog, with `STALE_CURSOR`. A cursor below the retained start of the oplog gives `OPLOG_EXPIRED`. |
 
 If neither `--from` nor `--query` is provided, the entire retained oplog is streamed, from its retained start. Without `--page`, the CLI follows the cursors to the end of the oplog.
 
@@ -59,7 +59,7 @@ Rules:
 - Agent references are in clear in an `agent` node `{ agentId, agentType? }`, shown as `Type[<uuid>]` or as the UUID alone. Only the own references of the exported agent (the header `root` and its own `Create.agentId`) carry the agent type, from its `Create` entry. Every other reference holds the agent ID only. A UUID without the layout of a Golem agent ID stays a `str` token.
 - The report holds only the named agent.
 - Tokens are equal only inside one export or one `--serve` session. Do not compare two reports by their tokens.
-- The `--keep-*` flags and `--max-entry-bytes` need `--obfuscate`. `--omit-payloads` and `--page` cannot be used with it, so there is no paged obfuscated export. `--serve --obfuscate` works; a served page that answers HTTP 409 means that the agent was created again, so start the viewer again.
+- The `--keep-*` flags and `--max-entry-bytes` need `--obfuscate`. `--omit-payloads` and `--page` cannot be used with it, so there is no paged obfuscated export. `--serve --obfuscate` works; a served page that answers HTTP 409 means that the agent was created again, so start the viewer again; HTTP 404 means that the agent was deleted or that you may no longer read it.
 - The user who exports reads the raw oplog with the `oplog : read` permission. Obfuscation protects the shared report, not the read.
 
 ### Output
@@ -72,7 +72,7 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `START` / `END` / `CANCELLED` | Durable host call — `START` shows the function name, input, and parent start index; `END` shows the result and the start index it completes; `CANCELLED` marks a call that will not complete. Span start, finish, and attributes are shown on these entries |
 | `COMPLETION DELIVERED` / `COMPLETION DISCARDED` | Whether a completed host call's result was consumed by the agent |
 | `INVOKE` | Agent method invocation started — shows method name, idempotency key, and input |
-| `INVOKE COMPLETED` | Invocation finished — shows consumed fuel and result |
+| `INVOKE COMPLETED` | Invocation finished — shows consumed fuel, whether its background work still drains until a later `INVOKE SETTLED` (`awaits settlement`), and result |
 | `ENQUEUED INVOCATION` | Pending method invocation — shows method name and idempotency key |
 | `ENQUEUED AGENT INITIALIZATION` | Pending agent initialization |
 | `ENQUEUED SAVE SNAPSHOT` / `ENQUEUED LOAD SNAPSHOT` | Pending snapshot operations |
@@ -95,7 +95,7 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `SET RETRY POLICY` / `REMOVE RETRY POLICY` | Retry policy changes |
 | `RESTART` | Agent restart |
 | `RESUMED` | A start that continues an interrupted invocation; shows who requested the resume, none for a start that no resume asked for |
-| `INTERRUPTED` / `EXITED` | Agent interrupted or exited; an interrupt shows who requested it, none for an internal interrupt |
+| `INTERRUPTED` / `EXITED` | Agent interrupted by Golem, or exited |
 | `CARD INSTALLED` / `CARD DERIVED` / `CARD REVOKED` / `CARD EXPIRED` / `CARD TRANSFER STARTED` / … | Permission card lifecycle |
 | `STREAM REGISTERED` / `STREAM ITEMS` / `STREAM END` / `STREAM CANCEL` / `STREAM SESSION` | Streaming invocation events |
 | `ENQUEUED EXTERNAL TOOL` / `INVOKE EXTERNAL TOOL` | External tool invocations on the agent |
@@ -118,7 +118,7 @@ Search for specific entries:
 golem agent oplog <AGENT_ID> --query "error"
 ```
 
-Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect; an interrupt that never reaches a terminal write leaves no entry:
+Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor). A control is found on the entry of its effect:
 ```shell
 golem agent oplog <AGENT_ID> --query "requester:/.+/"
 ```

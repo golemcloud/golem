@@ -32,7 +32,7 @@ use golem_common::base_model::oplog::QueuedCardEvent;
 use golem_common::base_model::oplog::secret::SecretStandInMapping;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::{
-    AgentConfigEntryDto, ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget,
+    AgentConfigEntryDto, AgentMode, ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget,
 };
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
@@ -92,10 +92,6 @@ use golem_worker_executor::services::card::{
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
-use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
-use golem_worker_executor::storage::keyvalue::fault_injecting::{
-    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
-};
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
@@ -4945,6 +4941,55 @@ async fn every_protected_p2_and_p3_filesystem_import_enforces_permissions(
 }
 
 #[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn a_filesystem_grant_names_a_guest_file_by_its_escaped_path(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    // `/a\nb` is the escaped path of the file `a`, a newline, `b`, not of the file `a\nb`.
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .unique()
+        .without_default_host_permissions("FileSystem")
+        .grant("FileSystem", [filesystem_permission("write", "/a\\nb")])
+        .store()
+        .await?;
+    let agent_id = agent_key!("FileSystem", "escaped-grant");
+    start_card_agent(&executor, &authority, &component, &agent_id).await?;
+
+    for preview in ["probe_p2", "probe_p3"] {
+        for (path, permitted) in [("a\nb", true), ("a\\nb", false), ("a\nb", true)] {
+            let result = executor
+                .invoke_and_await_typed::<Result<(), String>>(
+                    &component,
+                    &agent_id,
+                    preview,
+                    data_value!("open-create", path, ""),
+                )
+                .await?;
+            if permitted {
+                assert_eq!(result, Ok(()), "{preview} must create {path:?}");
+            } else {
+                assert_guest_error(
+                    &result,
+                    is_not_permitted,
+                    &format!("{preview} must refuse {path:?}, which the grant does not name"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[timeout("4m")]
 #[tracing::instrument]
 async fn denied_filesystem_imports_are_recorded_and_replayed_after_restart(
@@ -6170,6 +6215,7 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     for index in (tip + 1)..=101 {
         let entry = OplogEntry::Log {
             timestamp: golem_common::model::Timestamp::now_utc(),
+            invocation: None,
             parent_start_index: None,
             level: golem_common::model::oplog::LogLevel::Stderr,
             context: String::new(),
@@ -6550,6 +6596,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
                 context: String::new(),
                 message: "filler".to_string(),
                 trace_context: None,
+                invocation: None,
             },
         };
         let added = executor
@@ -6654,9 +6701,15 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
 /// The attribution of an entry in a guest oplog batch reads the `Start` entries that own the
 /// entry. When an owner lies outside the batch, the batch also needs the grant for it: without the
 /// grant the batch is refused and the owner is not read, and with it the batch reads the owner and
-/// attributes the entry. The target holds log entries at 100, which the first search batch (1 to
-/// 100) holds, and at 250, which a `get-oplog` batch from 201 holds; both are owned by the custom
-/// `Start` at 150, which the agent itself executed.
+/// attributes the entry. The target holds a log entry at 250, which a `get-oplog` batch from 201
+/// holds, owned by the custom `Start` at 150, which the agent itself executed.
+///
+/// A guest search has no case here. It starts at index 1 and reads its batches one after the
+/// other, and each batch needs the grant for its whole window. With a grant that does not change,
+/// an owner before a later batch lies in an earlier batch, which the grant already covered, so the
+/// check of the search can refuse an owner only when the grant gets narrower between two batches.
+/// The unit test `entity_attribution_is_nested_page_independent_and_order_preserving` covers the
+/// check of the search.
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
@@ -6701,15 +6754,16 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
             },
             _ => OplogEntry::Log {
                 timestamp: golem_common::model::Timestamp::now_utc(),
-                parent_start_index: matches!(index, 100 | 250).then_some(owner_index),
+                parent_start_index: (index == 250).then_some(owner_index),
                 level: LogLevel::Stderr,
                 context: String::new(),
                 message: match index {
-                    100 | 250 => "owned-entry",
+                    250 => "owned-entry",
                     _ => "filler",
                 }
                 .to_string(),
                 trace_context: None,
+                invocation: None,
             },
         };
         let added = executor
@@ -6756,18 +6810,6 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
             .await?;
 
         let reads = executor.oplog_service_reads(&target.agent_id()).len();
-        let search = executor
-            .invoke_and_await_typed::<Result<Option<Vec<(u64, Vec<u64>)>>, String>>(
-                &reader,
-                &reader_agent,
-                "search_oplog_attributions",
-                data_value!(target.agent_id(), "owned-entry"),
-            )
-            .await?;
-        let search_read_the_owner =
-            executor.oplog_service_reads(&target.agent_id())[reads..].contains(&(owner_index, 1));
-
-        let reads = executor.oplog_service_reads(&target.agent_id()).len();
         let batch = executor
             .invoke_and_await_typed::<Result<Option<u64>, String>>(
                 &reader,
@@ -6778,13 +6820,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
             .await?;
         let batch_read_the_owner =
             executor.oplog_service_reads(&target.agent_id())[reads..].contains(&(owner_index, 1));
-        results.push((
-            name,
-            search,
-            search_read_the_owner,
-            batch,
-            batch_read_the_owner,
-        ));
+        results.push((name, batch, batch_read_the_owner));
     }
 
     let denied = "OplogReadError::PermissionDenied".to_string();
@@ -6792,20 +6828,8 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
     assert_eq!(
         results,
         vec![
-            (
-                "owner-ungranted",
-                Err(denied.clone()),
-                false,
-                Err(denied),
-                false
-            ),
-            (
-                "owner-granted",
-                Ok(Some(vec![(100, vec![])])),
-                true,
-                Ok(Some((last - 200).min(100))),
-                true
-            ),
+            ("owner-ungranted", Err(denied), false),
+            ("owner-granted", Ok(Some((last - 200).min(100))), true),
         ]
     );
     Ok(())
@@ -6938,6 +6962,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
             _ => OplogEntry::Log {
                 timestamp,
                 parent_start_index: None,
+                invocation: None,
                 level: LogLevel::Stderr,
                 context: String::new(),
                 message: "filler".to_string(),
@@ -7753,6 +7778,7 @@ impl ForgedRpcEnd {
                 OplogEntry::Log {
                     timestamp,
                     parent_start_index: None,
+                    invocation: None,
                     level: LogLevel::Stderr,
                     context: String::new(),
                     message: "filler".to_string(),
@@ -7987,8 +8013,8 @@ async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution
 /// A failure of the grant check backend in a guest oplog read traps the call, which leaves its
 /// `Start` for the retry to repair. The reader reads the `End` of a [`ForgedRpcEnd`] in each way of
 /// [`ForgedRpcEndRead`], with a grant for the whole oplog of the target. The grant checks of the
-/// read set, of the attribution, of the public form and of the divergences read the agent mode of
-/// the target, and so do the reads of the target oplog. Each read of an agent mode in a call fails
+/// read set, of the attribution, of the public form and of the divergences resolve the identity of
+/// the target, and so do the reads of the target oplog. Each identity read in a call fails
 /// once in turn. A failure in a grant check traps the call once, and the retry reads the `End`. A
 /// failure in another read reaches the caller, and the test counts these reads for each way of
 /// reading. No call leaves its `Start` without a terminal.
@@ -8001,8 +8027,8 @@ async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    const AGENT_MODE_READ: &str = "read_cached_agent_mode";
-    const FAILURE: &str = "the key-value storage failed";
+    const IDENTITY_READ: &str = "read_identity";
+    const FAILURE: &str = "the identity storage failed";
     const READS: [ForgedRpcEndRead; 4] = [
         ForgedRpcEndRead::Enrich,
         ForgedRpcEndRead::EnrichRepaired,
@@ -8034,23 +8060,16 @@ async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
         Ok((errors, unfinished))
     }
 
-    let faults = KeyValueStorageFaults::default();
     let forged = ForgedRpcEnd::start(
         deps,
         last_unique_id,
         host_api_tests,
         "grant-backend-failure",
-        |overrides| TestExecutorOverrides {
-            wrap_key_value_storage: Some(Arc::new({
-                let faults = faults.clone();
-                move |inner| Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
-            })),
-            ..overrides
-        },
+        |overrides| overrides,
     )
     .await?;
 
-    // The reads of another reader count the reads of an agent mode in each way of reading, and
+    // The reads of another reader count the target identity reads in each way of reading, and
     // the Error entries that a read adds without a failure, such as the loss of an End.
     let counter = forged
         .reader(host_api_tests, "grant-backend-failure-counter", &windows)
@@ -8061,7 +8080,9 @@ async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
         let start = std::sync::Mutex::new(0);
         let result = forged
             .read(&counter, read, || {
-                *start.lock().unwrap() = faults.calls(AGENT_MODE_READ)
+                *start.lock().unwrap() = forged
+                    .executor
+                    .oplog_service_call_count(&forged.target.agent_id, IDENTITY_READ)
             })
             .await;
         assert_eq!(
@@ -8069,7 +8090,11 @@ async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
             Ok(()),
             "the reader has every grant that it needs: {read:?}"
         );
-        let reads = faults.calls(AGENT_MODE_READ) - *start.lock().unwrap();
+        let reads = forged
+            .executor
+            .oplog_service_call_count(&forged.target.agent_id, IDENTITY_READ)
+            - *start.lock().unwrap();
+        assert!(reads > 0, "{read:?} must exercise target identity reads");
         let (errors, _) = reader_oplog(&forged.executor, &counter).await?;
         calls.push((read, reads, errors - errors_before));
     }
@@ -8086,15 +8111,14 @@ async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
                 .await?;
             let result = forged
                 .read(&reader, read, || {
-                    faults.fail_after(
-                        AGENT_MODE_READ,
+                    forged.executor.fail_identity_read_after(
+                        &forged.target,
+                        AgentMode::Durable,
                         failed,
-                        1,
-                        KeyValueStorageError::Other(FAILURE.to_string()),
+                        FAILURE,
                     )
                 })
                 .await;
-            faults.clear();
             let (errors, unfinished) = reader_oplog(&forged.executor, &reader).await?;
             outcomes.push((read, failed, result, errors - base_errors, unfinished));
         }
@@ -8115,12 +8139,19 @@ async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
         "each failure traps the call once and the retry reads, or it reaches the caller, and each \
          Start gets a terminal: {unexpected:?} of {outcomes:?}"
     );
-    // The failures that reach the caller are not in a grant check. The executor resolves the
-    // reader to start the invocation, except in the retry of a repaired call. The call resolves
-    // the target before it reads the target oplog: get-oplog and search-oplog do so for each
-    // batch, and get-oplog also reads the target status for its first batch. The call reports
-    // these failures as read errors. A failure in a grant check that reached the caller would add
-    // to these counts.
+    for read in READS {
+        assert!(
+            outcomes.iter().any(|(call_read, _, result, traps, _)| {
+                *call_read == read && result.is_ok() && *traps == 1
+            }),
+            "{read:?} must retry a failed grant check: {outcomes:?}"
+        );
+    }
+    // The failures that reach the caller are not in a grant check. Each call resolves the target
+    // before reading its oplog and checks its incarnation after reading it. Get-oplog also reads
+    // the target status for its first batch. The search continuation reads two batches, including
+    // its empty terminal batch. A failure in a grant check that reached the caller would add to
+    // these counts.
     let caller_failures = READS.map(|read| {
         let count = outcomes
             .iter()
@@ -8132,9 +8163,9 @@ async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
         caller_failures,
         [
             (ForgedRpcEndRead::Enrich, 2),
-            (ForgedRpcEndRead::EnrichRepaired, 1),
+            (ForgedRpcEndRead::EnrichRepaired, 2),
             (ForgedRpcEndRead::GetOplog, 3),
-            (ForgedRpcEndRead::SearchOplog, 3),
+            (ForgedRpcEndRead::SearchOplog, 4),
         ],
         "only the failures that are not in a grant check reach the caller: {outcomes:?}"
     );

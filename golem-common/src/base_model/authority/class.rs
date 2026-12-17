@@ -146,7 +146,7 @@ classes! {
     },
     Agent("agent") => AgentVerb {
         Create("create"), Invoke("invoke"), Exec("exec"), View("view"), Delete("delete"),
-        Interrupt("interrupt"), Resume("resume"), UpdateRevision("update-revision"), Fork("fork"),
+        Resume("resume"), UpdateRevision("update-revision"), Fork("fork"),
         Revert("revert"), ActivateProcessor("activate-processor"),
         DeactivateProcessor("deactivate-processor"), SimulateCrash("simulate-crash"),
         Limit("limit"), Replay("replay"), CloseWebhook("close-webhook"),

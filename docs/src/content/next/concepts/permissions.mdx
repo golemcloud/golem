@@ -40,7 +40,7 @@ A grant has four parts: `resource-type(owner) @ recipient : operation : target`.
 | Resource type and owner | `filesystem(?agent)` | The filesystem that belongs to the agent |
 | Recipient | `@ ?agent` | Who may use the grant: the agent holding the card |
 | Operation | `read` | What may be done |
-| Target | `/data/**` | Where: anything under `/data` (`*` matches one path segment, `**` any depth) |
+| Target | `/data/**` | Where: anything under `/data` (`*` matches one path segment, `**` any depth). A file name in a path is in the escaped form of a file listing, so `/logs/a\nb.log` names the file `a`, a newline, `b.log` |
 
 The second grant lets the agent open connections to `api.openai.com` on port 443. `?agent` stands for whichever agent holds the card, so the same grant works for every agent of a type. Similar placeholders exist for the agent's component (`?component`) and environment (`?env`).
 
@@ -48,7 +48,9 @@ A card has two sets of grants. Its **lower bound** lists what the card allows; a
 
 ## Default and explicit permissions
 
-If an agent type does not declare its permissions, Golem gives it a **broad default card** so that a first deployment works without configuration. The default card allows the agent's own files, any network destination, the environment's secrets and storage, and calls to any agent and tool in the environment.
+If an agent type does not declare its permissions, Golem gives it a **broad default card** so that a first deployment works without configuration. The default card allows the agent's own files, outgoing network connections, the environment's secrets and storage, and calls to any agent and tool in the environment.
+
+The default card's network grant uses the wildcard `*`. When an operator enables sockets with [`outbound_sockets.enabled`](/next/deploy/server#configuration), a wildcard grant lets a socket connect or send datagrams only to public IP addresses that do not belong to the Golem host. A loopback, private or other non-public address, or a public address of the Golem host, needs a grant that names the address, for example `network() @ ?agent : connect : 127.0.0.1:3993`. A grant that names a hostname, such as `localhost:3993`, covers the addresses that the agent's own lookups of that hostname returned. Link-local and cloud metadata addresses, and the Golem executor's own ports on the Golem host, stay blocked whatever the grants say. This restriction does not apply to outgoing HTTP requests or to DNS lookups.
 
 <Callout type="warning">
   The default card is meant for getting started. Before you run agents that act on untrusted

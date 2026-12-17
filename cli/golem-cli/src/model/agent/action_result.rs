@@ -102,20 +102,6 @@ impl StructuredOutput for AgentFileContentsResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentInterruptResult {
-    pub interrupted: bool,
-    pub agent_id: AgentId,
-}
-
-impl NoTextOutput for AgentInterruptResult {}
-impl TextOutput for AgentInterruptResult {}
-
-impl StructuredOutput for AgentInterruptResult {
-    const KIND: &'static str = "agent.interrupt";
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AgentResumeResult {
     pub resumed: bool,
     pub agent_id: AgentId,

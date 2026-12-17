@@ -959,15 +959,22 @@ impl InvocationCall {
         call_outcome: std::thread::Result<Result<InvokeResult, WorkerExecutorError>>,
     ) -> Result<InvokeResult, WorkerExecutorError> {
         let durable_ctx = store.data_mut().durable_ctx_mut();
-        durable_ctx.focus_invocation(self.key);
-        durable_ctx.set_invocation_caller(None);
-        let cleared_identity = durable_ctx.set_invocation_id(false);
+        // When the call's invocation settled earlier and a newer invocation began, the loop's
+        // entry is the newer invocation's: the end of this call leaves that entry untouched.
+        let owns_loop_entry = durable_ctx.focus_invocation(self.key);
+        // A call that settled earlier clears only its own caller, never a newer invocation's.
+        durable_ctx.clear_invocation_caller(self.key);
+        let cleared_identity = if owns_loop_entry {
+            durable_ctx.set_invocation_id(false)
+        } else {
+            Ok(())
+        };
         durable_ctx.set_invocation_in_flight(self.key, false);
 
-        if self.read_only {
+        if self.read_only && owns_loop_entry {
             store.data_mut().exit_read_only_mode();
         }
-        if self.operator_authorized {
+        if self.operator_authorized && owns_loop_entry {
             store
                 .data_mut()
                 .durable_ctx_mut()
@@ -1124,7 +1131,15 @@ impl InvocationCall {
             }
         }
 
-        store.data_mut().on_agent_invocation_finished().await;
+        // The authority cleanup also acts on the loop's entry, so it focuses the call's invocation
+        // again after the drains above, and skips a newer invocation's entry.
+        if store
+            .data_mut()
+            .durable_ctx_mut()
+            .focus_invocation(self.key)
+        {
+            store.data_mut().on_agent_invocation_finished().await;
+        }
 
         apply_invocation_deadline(store, self.deadline, call_result).await
     }
@@ -3936,6 +3951,10 @@ async fn dispatch_call<Ctx: WorkerCtx>(
         } => {
             let guest = load_oplog_processor_guest(store, instance)?;
             let _usage = prepare_metered_guest_call(store, display_name, false).await?;
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .set_loop_processor_config(config);
             let result = run_guest_call_settled(store, async |accessor| {
                 attribution
                     .armed(
@@ -3943,7 +3962,6 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                         guest.call_process(
                             accessor,
                             account_info,
-                            config,
                             agent_id,
                             metadata,
                             first_entry_index,
@@ -4614,7 +4632,7 @@ enum LoweredCall {
     },
     ProcessOplogEntries {
         account_info: oplog_processor_exports::AccountInfo,
-        config: Vec<(String, String)>,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
         agent_id: core_wire::AgentId,
         metadata: golem_api_1_x::host::AgentMetadata,
         first_entry_index: u64,
@@ -4661,7 +4679,7 @@ enum PreparedCall {
     },
     ProcessOplogEntries {
         account_info: oplog_processor_exports::AccountInfo,
-        config: Vec<(String, String)>,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
         agent_id: core_wire::AgentId,
         metadata: golem_api_1_x::host::AgentMetadata,
         first_entry_index: u64,

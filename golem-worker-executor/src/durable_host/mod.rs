@@ -638,7 +638,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 parent,
                 call_mode,
                 activation: scope.activation().clone(),
-                caller: self.invocation_caller(),
+                caller: self
+                    .invocation_caller()
+                    .map_err(|error| WorkerExecutorError::runtime(format!("{error:#}")))?,
                 descriptor: golem_common::model::entity::EntityInvocationDescriptor::Tool(
                     golem_common::model::entity::ToolInvocationDescriptor {
                         attempt_ordinal: 0,
@@ -972,6 +974,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             &self.state.oplog,
             self.state.is_live(),
             self.entity_parent_start_index(),
+            self.log_invocation_anchor(),
             trace_context,
         )
         .await;
@@ -1180,6 +1183,9 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
+    /// The callers of this Store's invocations, kept for their tasks that outlive them; see
+    /// [`outgoing_caller::InvocationCallers`].
+    invocation_callers: outgoing_caller::InvocationCallers,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1822,10 +1828,11 @@ impl PrivateDurableWorkerState {
         self.tail_work.end_invocation();
     }
 
-    /// Makes the open invocation `invocation_key` the one the invocation loop acts on; see
+    /// Makes the open invocation `invocation_key` the one the invocation loop acts on, and
+    /// returns whether the loop's entry holds its state; see
     /// [`execution_state::Invocations::focus`].
-    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) {
-        self.invocations.focus(invocation_key);
+    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) -> bool {
+        self.invocations.focus(invocation_key)
     }
 
     /// Makes the agent-level entry the one the invocation loop acts on; see

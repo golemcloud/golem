@@ -276,6 +276,7 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
         package_metadata: None,
         component_provision_config: None,
         agent_types: None,
+        oplog_processor_config: None,
         agent_type_provision_config_updates: None,
         tools: None,
         tool_deployment_config_updates: None,
@@ -814,6 +815,13 @@ pub trait TestDsl {
         query: &str,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
 
+    /// Reads every page of the agent's recorded output, its lines in oplog order. A line that a
+    /// page omits is read in full from the oplog.
+    async fn get_agent_log(
+        &self,
+        agent_id: &OwnedAgentId,
+    ) -> anyhow::Result<Vec<golem_common::model::oplog::AgentLogLine>>;
+
     async fn check_oplog_is_queryable(&self, agent_id: &OwnedAgentId) -> crate::Result<()> {
         let entries = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;
 
@@ -844,19 +852,7 @@ pub trait TestDsl {
             .unwrap_or(OplogIndex::INITIAL))
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()>;
-
-    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, false).await
-    }
-
-    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, true).await
-    }
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()>;
 
     async fn resume(&self, agent_id: &OwnedAgentId, force: bool) -> anyhow::Result<()>;
 
@@ -1269,8 +1265,9 @@ pub trait TestDsl {
     }
 
     /// Reads the file at `path` of the agent and gives where the read found it. Without `latest`,
-    /// an unloaded or failed agent gives the file of its newest filesystem snapshot; with
-    /// `latest`, an agent that can run is loaded and gives its live file.
+    /// an unloaded agent gives the file of its newest filesystem snapshot; with `latest`, an agent
+    /// that can run is loaded and gives its live file. An agent that cannot run (failed, exited or
+    /// never-live) gives the file of its newest filesystem snapshot in both modes.
     async fn read_file(
         &self,
         agent_id: &OwnedAgentId,

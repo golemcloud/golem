@@ -568,6 +568,7 @@ mod tests {
             invocation_id,
             error: "snapshot failed".into(),
             start_index: OplogIndex::from_u64(start),
+            awaits_settlement: true,
         })
     }
 

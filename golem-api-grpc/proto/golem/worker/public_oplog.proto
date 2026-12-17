@@ -33,7 +33,7 @@ message OplogEntry {
     AgentInvocationReturnedParameters AgentInvocationReturned = 74;
     TimestampParameter Suspend = 5;
     ErrorParameters Error = 6;
-    InterruptedParameters Interrupted = 9;
+    TimestampParameter Interrupted = 9;
     TimestampParameter Exited = 10;
     PendingAgentInvocationParameters PendingAgentInvocation = 16;
     PendingUpdateParameters PendingUpdate = 17;
@@ -359,6 +359,7 @@ message AgentInvocationFinishedParameters {
   uint64 component_revision = 4;
   optional string method_name = 5;
   golem.common.UUID invocation_id = 6;
+  bool awaits_settlement = 7;
 }
 
 message AgentInvocationFailedParameters {
@@ -366,6 +367,7 @@ message AgentInvocationFailedParameters {
   golem.common.UUID invocation_id = 2;
   string error = 3;
   uint64 start_index = 4;
+  bool awaits_settlement = 5;
 }
 
 message AgentInvocationSettledParameters {
@@ -856,12 +858,6 @@ message RevertParameters {
   golem.component.PublicCaller requester = 5;
 }
 
-message InterruptedParameters {
-  google.protobuf.Timestamp timestamp = 1;
-  // Who asked for the interrupt. Absent for an internal interrupt.
-  optional golem.component.PublicCaller requester = 2;
-}
-
 message ResumedParameters {
   google.protobuf.Timestamp timestamp = 1;
   // Who asked for the start with a management resume. Absent for a start that no resume asked for.
@@ -906,6 +902,7 @@ message LogParameters {
   string context = 3;
   string message = 4;
   optional LogTraceContext trace_context = 5;
+  optional golem.common.UUID invocation_id = 6;
 }
 
 message LogTraceContext {

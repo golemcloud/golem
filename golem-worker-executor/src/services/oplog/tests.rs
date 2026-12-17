@@ -816,6 +816,14 @@ pub(crate) struct ReadCountingIndexedStorage {
     append_failures: StdMutex<VecDeque<InjectedAppendFailure>>,
     append_many_failures: StdMutex<VecDeque<InjectedAppendFailure>>,
     held_appends: StdMutex<Vec<HeldAppend>>,
+    /// Holds the next `append_many` before it writes: it reports its start on the first sender
+    /// and writes once the second receiver gets a value.
+    pause_append_many: StdMutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     hold_drop_prefix: AtomicBool,
     held_drop_prefixes: StdMutex<Vec<HeldDropPrefix>>,
     /// Fails the next release of an archive write claim, as a transfer stopped before its
@@ -884,6 +892,27 @@ impl ReadCountingIndexedStorage {
 
     fn inject_append_failure(&self, failure: InjectedAppendFailure) {
         self.append_failures.lock().unwrap().push_back(failure);
+    }
+
+    /// Fences the next `append_many`, the write of an oplog commit, as the storage refuses the
+    /// write of an executor that lost the shard. It is the one storage failure that an oplog
+    /// commit returns instead of retrying it or panicking.
+    pub(crate) fn fence_next_append_many(&self) {
+        self.inject_append_many_failure(InjectedAppendFailure::Fenced);
+    }
+
+    /// Holds the next `append_many`, the write of an oplog commit, before it writes. The first
+    /// receiver completes when it is held, and it writes once the sender is sent to.
+    pub(crate) fn pause_next_append_many(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause_append_many.lock().unwrap() = Some((started_tx, release_rx));
+        (started_rx, release_tx)
     }
 
     fn inject_append_many_failure(&self, failure: InjectedAppendFailure) {
@@ -1196,6 +1225,11 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
         self.append_many_attempts.fetch_add(1, Ordering::Relaxed);
+        let pause = self.pause_append_many.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
+        }
         if self.discard_compressed_appends
             && matches!(namespace, IndexedStorageNamespace::CompressedOpLog { .. })
         {
@@ -2375,6 +2409,7 @@ async fn an_ephemeral_create_over_the_debris_of_a_stopped_delete_removes_it_firs
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
     let debris_entry = |message: &str| {
         OplogEntry::log(
+            None,
             None,
             LogLevel::Debug,
             "debris".to_string(),
@@ -3784,7 +3819,7 @@ async fn archiving_auto_committed_entries_does_not_consume_explicit_commit_repor
 
     let mut before_commit = BTreeMap::new();
     for entry in [
-        OplogEntry::interrupted(None).rounded(),
+        OplogEntry::interrupted().rounded(),
         OplogEntry::resumed(None).rounded(),
     ] {
         before_commit.insert(oplog.add(entry.clone()).await.unwrap(), entry);
@@ -5688,7 +5723,7 @@ async fn open_add_and_read_back_many(_tracing: &Tracing) {
     let entry1 = OplogEntry::grow_memory(12).rounded();
     let entry2 = OplogEntry::suspend().rounded();
     let entry3 = OplogEntry::exited().rounded();
-    let entry4 = OplogEntry::interrupted(None).rounded();
+    let entry4 = OplogEntry::interrupted().rounded();
     let entry5 = OplogEntry::recovery_succeeded().rounded();
 
     oplog.add(entry1.clone()).await.unwrap();
@@ -5899,7 +5934,7 @@ async fn open_add_and_read_back_many_ephemeral(_tracing: &Tracing) {
     let entry1 = OplogEntry::grow_memory(12).rounded();
     let entry2 = OplogEntry::suspend().rounded();
     let entry3 = OplogEntry::exited().rounded();
-    let entry4 = OplogEntry::interrupted(None).rounded();
+    let entry4 = OplogEntry::interrupted().rounded();
 
     oplog.add(entry1.clone()).await.unwrap();
     oplog.add(entry2.clone()).await.unwrap();
@@ -5969,7 +6004,7 @@ async fn ephemeral_read_exact_committed_only(_tracing: &Tracing) {
 
     let entry1 = OplogEntry::suspend().rounded();
     let entry2 = OplogEntry::exited().rounded();
-    let entry3 = OplogEntry::interrupted(None).rounded();
+    let entry3 = OplogEntry::interrupted().rounded();
 
     oplog.add(entry1.clone()).await.unwrap();
     oplog.add(entry2.clone()).await.unwrap();
@@ -6125,7 +6160,7 @@ async fn ephemeral_read_exact_partial_range(_tracing: &Tracing) {
     oplog.commit(CommitLevel::Always).await.unwrap();
 
     // Add 2 more uncommitted
-    let uncommitted1 = OplogEntry::interrupted(None).rounded();
+    let uncommitted1 = OplogEntry::interrupted().rounded();
     let uncommitted2 = OplogEntry::suspend().rounded();
     oplog.add(uncommitted1.clone()).await.unwrap();
     oplog.add(uncommitted2.clone()).await.unwrap();
@@ -6245,7 +6280,7 @@ async fn ephemeral_read_exact_across_archive_layers(_tracing: &Tracing) {
     oplog.commit(CommitLevel::Always).await.unwrap();
 
     // Add 2 uncommitted entries
-    let uncommitted1 = OplogEntry::interrupted(None).rounded();
+    let uncommitted1 = OplogEntry::interrupted().rounded();
     let uncommitted2 = OplogEntry::suspend().rounded();
     oplog.add(uncommitted1.clone()).await.unwrap();
     oplog.add(uncommitted2.clone()).await.unwrap();
@@ -9139,7 +9174,7 @@ async fn read_from_archive_impl(use_blob: bool) {
         oplog.add(entry.clone()).await.unwrap();
     }
     oplog.commit(CommitLevel::Always).await.unwrap();
-    let uncommitted1 = OplogEntry::interrupted(None).rounded();
+    let uncommitted1 = OplogEntry::interrupted().rounded();
     let uncommitted2 = OplogEntry::suspend().rounded();
     oplog.add(uncommitted1.clone()).await.unwrap();
     oplog.add(uncommitted2.clone()).await.unwrap();
@@ -13531,6 +13566,7 @@ async fn multilayer_scan_for_type(_tracing: &Tracing) {
                     oplog
                         .add_and_commit(OplogEntry::log(
                             None,
+                            None,
                             LogLevel::Debug,
                             "test".to_string(),
                             "test".to_string(),
@@ -13552,6 +13588,7 @@ async fn multilayer_scan_for_type(_tracing: &Tracing) {
                     oplog
                         .add_and_commit(OplogEntry::log(
                             None,
+                            None,
                             LogLevel::Debug,
                             "test".to_string(),
                             "test".to_string(),
@@ -13568,6 +13605,7 @@ async fn multilayer_scan_for_type(_tracing: &Tracing) {
                     debug!("Adding more oplog entries to primary");
                     oplog
                         .add_and_commit(OplogEntry::log(
+                            None,
                             None,
                             LogLevel::Debug,
                             "test".to_string(),

@@ -452,9 +452,8 @@ impl PublicOplogEntry {
                 Self::string_match("recoverysucceeded", &[], query_path, query)
                     || Self::string_match("recovery-succeeded", &[], query_path, query)
             }
-            PublicOplogEntry::Interrupted(params) => {
+            PublicOplogEntry::Interrupted(_params) => {
                 Self::string_match("interrupted", &[], query_path, query)
-                    || Self::optional_requester_match(&params.requester, query_path, query)
             }
             PublicOplogEntry::Exited(_params) => {
                 Self::string_match("exited", &[], query_path, query)
@@ -575,6 +574,9 @@ impl PublicOplogEntry {
                 Self::string_match("log", &[], query_path, query)
                     || Self::string_match(&params.context, &[], query_path, query)
                     || Self::string_match(&params.message, &[], query_path, query)
+                    || params.invocation_id.as_ref().is_some_and(|invocation_id| {
+                        Self::string_match(&invocation_id.to_string(), &[], query_path, query)
+                    })
             }
             PublicOplogEntry::Restart(_params) => {
                 Self::string_match("restart", &[], query_path, query)

@@ -23,7 +23,7 @@ use axum::body::Bytes;
 use axum::routing::post;
 use golem_cli::{fs, versions};
 use golem_common::model::oplog::PublicOplogEntry;
-use indoc::formatdoc;
+use indoc::{formatdoc, indoc};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -42,9 +42,19 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug, serde::Deserialize)]
 struct Batch {
     source_worker_id: String,
-    first_entry_index: u64,
+    first_entry_index: Value,
     entry_count: u64,
     invocations: Vec<Invocation>,
+    settings: Option<serde_json::Value>,
+    secret_probe: Option<serde_json::Value>,
+}
+
+impl Batch {
+    fn rust_first_entry_index(&self) -> u64 {
+        self.first_entry_index
+            .as_u64()
+            .expect("Rust processor reports a numeric first entry index")
+    }
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -173,6 +183,135 @@ async fn json(ctx: &TestContext, args: &[&str]) -> Vec<Value> {
     output.stdout_json()
 }
 
+#[test]
+#[timeout("10 minutes")]
+async fn sdk_processors_read_installation_config() -> anyhow::Result<()> {
+    let variants = [
+        (
+            "rust",
+            "oplog_processor_release.wasm",
+            "callback-url",
+            11,
+            "rust-default",
+        ),
+        (
+            "ts",
+            "oplog_processor_ts.wasm",
+            "callbackUrl",
+            17,
+            "sdk-default",
+        ),
+        (
+            "effect",
+            "oplog_processor_effect.wasm",
+            "callbackUrl",
+            17,
+            "sdk-default",
+        ),
+        (
+            "go",
+            "oplog_processor_go.wasm",
+            "callbackUrl",
+            7,
+            "go-default",
+        ),
+        (
+            "scala",
+            "oplog_processor_scala_release.wasm",
+            "callbackUrl",
+            16,
+            "scala-default",
+        ),
+        (
+            "moonbit",
+            "oplog_processor_moonbit_release.wasm",
+            "callback-url",
+            10,
+            "moonbit-default",
+        ),
+    ];
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let mut manifest = environment(versions::sdk::MANIFEST);
+    manifest.push_str("app: processor-sdk-contract\ncomponents:\n  it:agent-counters:\n    componentWasm: counter.wasm\n");
+    std::fs::copy(
+        fixture("it_agent_counters_release.wasm"),
+        ctx.cwd_path_join("counter.wasm"),
+    )?;
+    fs::write_str(ctx.cwd_path_join("fixture-config.txt"), "processor fixture")?;
+
+    for (sdk, wasm, ..) in variants {
+        let file = format!("{sdk}.wasm");
+        std::fs::copy(fixture(wasm), ctx.cwd_path_join(&file))?;
+        manifest.push_str(&format!("  oplog:{sdk}:\n    componentWasm: {file}\n"));
+    }
+    manifest.push_str(indoc! {"
+        agents:
+          PackageFileAgent:
+            config:
+              file: ./fixture-config.txt
+              text: processor fixture
+          Counter:
+            plugins:
+    "});
+    let mut callbacks = Vec::new();
+    for (index, (sdk, _, callback_field, default_limit, default_label)) in
+        variants.into_iter().enumerate()
+    {
+        for (suffix, limit, labels) in [
+            ("default", default_limit, vec![default_label]),
+            ("override", 23 + index, vec![sdk, "configured"]),
+        ] {
+            let name = format!("{sdk}-{suffix}");
+            let callback = Callbacks::start().await;
+            let url = &callback.url;
+            manifest.push_str(&format!(
+                "      - installationName: {name}\n        component: oplog:{sdk}\n        parameters:\n          {callback_field}: {url}\n"
+            ));
+            if suffix == "override" {
+                let labels = labels.join(", ");
+                manifest.push_str(&format!(
+                    "          settings: {{ batchLimit: {limit}, labels: [{labels}] }}\n"
+                ));
+            }
+            let expected = serde_json::json!({"batch_limit": limit, "labels": labels});
+            callbacks.push((name, callback, expected));
+        }
+    }
+    fs::write_str(ctx.cwd_path_join("golem.yaml"), manifest)?;
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+
+    let key = r#"Counter("sdk-settings")"#;
+    let created = json(&ctx, &[cmd::AGENT, cmd::CREATE, key, "--keyed"]).await;
+    let id = created
+        .iter()
+        .find_map(|doc| doc["agentId"].as_str())
+        .expect("agent ID");
+    assert!(
+        ctx.cli([cmd::AGENT, cmd::INVOKE, key, "increment"])
+            .await
+            .success_or_dump()
+    );
+    for (name, callback, expected) in &callbacks {
+        callback.wait_for_method(id, "increment").await;
+        let batches = callback.batches.lock().unwrap();
+        assert!(
+            batches.iter().any(|batch| {
+                batch.source_worker_id == id
+                    && batch
+                        .invocations
+                        .iter()
+                        .any(|inv| inv.fn_name == "increment")
+            }),
+            "{name} did not receive increment: {batches:?}"
+        );
+        for batch in batches.iter().filter(|batch| batch.source_worker_id == id) {
+            assert_eq!(batch.settings.as_ref(), Some(expected), "{name}: {batch:?}");
+        }
+    }
+    Ok(())
+}
+
 /// The processor installation `audit` of the `Counter` agent type, as `golem component get`
 /// prints it for the counters component.
 async fn counter_installation(ctx: &TestContext) -> Value {
@@ -254,6 +393,7 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
     let mut ctx = TestContext::new();
     ctx.start_server().await;
     let callbacks = Callbacks::start().await;
+    let second_callbacks = Callbacks::start().await;
 
     // The publisher packs the processor twice: version 1.0.0, and a distinct newer 1.1.0.
     fs::create_dir_all(ctx.cwd_path_join("publisher"))?;
@@ -268,8 +408,7 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
     pack_processor(&mut ctx, "1.1.0", "processor-1.1.0.tar").await;
     ctx.cd("..");
 
-    // The installer installs 1.0.0 only, and installs the package's component as the `audit`
-    // processor of the Counter agent type.
+    // The installer uses the same 1.0.0 component for two installations on Counter.
     fs::create_dir_all(ctx.cwd_path_join("installer"))?;
     ctx.cd("installer");
     let installer = ctx.cwd_path_join(".");
@@ -283,6 +422,11 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
         ctx.cwd_path_join("golem.yaml"),
         formatdoc! {r#"
             {environment}app: installer
+            config:
+              local:
+                processor-settings:
+                  batchLimit: 31
+                  labels: [packaged, audit]
             components:
               it:agent-counters:
                 componentWasm: component.wasm
@@ -297,7 +441,15 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
                     component: {PROCESSOR_COMPONENT}
                     parameters:
                       callback-url: {callback_url}
-        "#, environment = environment(versions::sdk::MANIFEST), callback_url = callbacks.url},
+                      secret-provider: null
+                      settings: {{ $config: processor-settings }}
+                  - installationName: second-audit
+                    component: {PROCESSOR_COMPONENT}
+                    parameters:
+                      callback-url: {second_callback_url}
+                      settings: {{ batchLimit: 7, labels: [independent] }}
+        "#, environment = environment(versions::sdk::MANIFEST), callback_url = callbacks.url,
+        second_callback_url = second_callbacks.url},
     )?;
     assert!(
         ctx.cli(["install", "./processor.tar"])
@@ -305,6 +457,23 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
             .success_or_dump()
     );
     assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+
+    let manifest_path = ctx.cwd_path_join("golem.yaml");
+    let manifest = fs::read_to_string(&manifest_path)?;
+    let invalid = manifest.replace("batchLimit: 31", "batchLimit: not-a-number");
+    assert_ne!(invalid, manifest);
+    fs::write_str(&manifest_path, invalid)?;
+    let rejected = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    let output = format!("{}{}", rejected.stdout_text(), rejected.stderr_text());
+    assert!(
+        !rejected.success(),
+        "deployment accepted invalid config: {output}"
+    );
+    assert!(
+        output.contains("settings") && output.contains("declared config type"),
+        "{output}"
+    );
+    fs::write_str(&manifest_path, manifest)?;
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
 
     // Two agents of the type, each with an `increment` before anything is toggled.
@@ -322,6 +491,28 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
                 .success_or_dump()
         );
         callbacks.wait_for_method(&agent_id, "increment").await;
+        second_callbacks
+            .wait_for_method(&agent_id, "increment")
+            .await;
+        for (callbacks, settings) in [
+            (
+                &callbacks,
+                serde_json::json!({"batch_limit": 31, "labels": ["packaged", "audit"]}),
+            ),
+            (
+                &second_callbacks,
+                serde_json::json!({"batch_limit": 7, "labels": ["independent"]}),
+            ),
+        ] {
+            let batches = callbacks.batches.lock().unwrap();
+            for batch in batches
+                .iter()
+                .filter(|batch| batch.source_worker_id == agent_id)
+            {
+                assert!(batch.secret_probe.is_none());
+                assert_eq!(batch.settings.as_ref(), Some(&settings));
+            }
+        }
         agent_ids.push((key, agent_id));
     }
     let (toggled_key, toggled_id) = agent_ids[0].clone();
@@ -586,10 +777,10 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
                         let received = callbacks.batches.lock().unwrap();
                         let batches = received.iter().filter(|batch| {
                             batch.source_worker_id == agent_id
-                                && batch.first_entry_index <= settled_index
+                                && batch.rust_first_entry_index() <= settled_index
                         });
                         if batches.clone().any(|batch| {
-                            batch.first_entry_index + batch.entry_count > settled_index
+                            batch.rust_first_entry_index() + batch.entry_count > settled_index
                         }) {
                             // The oplog snapshot already contains every index before these batches.
                             return batches.cloned().collect::<Vec<_>>();
@@ -612,7 +803,7 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
             );
             let mut end = 1;
             for batch in batches {
-                let start = batch.first_entry_index;
+                let start = batch.rust_first_entry_index();
                 // The executor need not forward a range that contains only checkpoints.
                 assert!(
                     start >= end && checkpoints.range(end..start).count() as u64 == start - end,
@@ -624,7 +815,10 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
                 .values()
                 .find(|checkpoint| checkpoint.plugin.installation_name == name)
                 .expect("installation checkpoint");
-            assert_eq!(checkpoint.plugin.parameters["callback-url"], callbacks.url);
+            assert_eq!(
+                serde_json::from_str::<String>(&checkpoint.plugin.parameters["callback-url"])?,
+                callbacks.url
+            );
             targets.push(checkpoint.target_agent_id);
         }
         assert_ne!(

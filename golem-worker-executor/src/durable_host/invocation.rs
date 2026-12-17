@@ -374,9 +374,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Interrupt(InterruptKind::EntityCancellation) => {
                 unreachable!("entity cancellation must settle at its invocation boundary")
             }
-            TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => Some(
-                OplogEntry::interrupted(self.worker.interrupt_requester(*kind)),
-            ),
+            TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
             TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
             TrapType::Interrupt(
                 InterruptKind::Jump
@@ -623,9 +621,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// Makes the open invocation `invocation` the one the invocation loop acts on: the loop
     /// focuses an invocation in flight before it records its result, drains its background work
-    /// or ends its call.
-    pub fn focus_invocation(&mut self, invocation: attribution::InvocationKey) {
-        self.state.focus_invocation(invocation);
+    /// or ends its call. Returns whether the loop's entry holds the state of `invocation`: false
+    /// when `invocation` closed and a newer invocation began.
+    pub fn focus_invocation(&mut self, invocation: attribution::InvocationKey) -> bool {
+        self.state.focus_invocation(invocation)
     }
 
     /// Makes the agent-level entry the one the invocation loop acts on, before replay begins an
@@ -1261,6 +1260,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state
             .loop_invocation_state_mut()
             .authorize_by_operator(authorized);
+    }
+
+    pub(crate) fn set_loop_processor_config(
+        &mut self,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
+    ) {
+        self.state
+            .loop_invocation_state_mut()
+            .set_processor_config(config);
     }
 
     /// Whether the operator authorizes the host calls of the invocation the calling code is

@@ -337,7 +337,6 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | ReadToolInvocationOplog
         | ListAgents
         | DeleteAgent
-        | InterruptAgent
         | ResumeAgent
         | UpdateAgentRevision
         | ForkAgent

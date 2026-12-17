@@ -152,6 +152,7 @@ impl ComponentDto {
         Ok(diff::Component {
             wasm_hash: self.wasm_hash,
             package_metadata: self.package_metadata.clone(),
+            oplog_processor_config: metadata.oplog_processor_config().cloned(),
             agent_types: metadata
                 .agent_types()
                 .iter()
@@ -334,6 +335,7 @@ mod tests {
         let expected = diff::Component {
             wasm_hash,
             package_metadata: None,
+            oplog_processor_config: None,
             agent_types: BTreeMap::new(),
             component_config: diff::ComponentConfig::default().into(),
             agent_type_provision_configs: BTreeMap::from([(

@@ -5273,6 +5273,8 @@ async fn test_control_records_name_the_requesting_account() {
         .await
         .expect("the slow invocation must run before it is controlled");
     };
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "resume", agent]).await;
+    assert!(outputs.success_or_dump());
     let outputs = ctx
         .cli([
             flag::YES,
@@ -5285,17 +5287,9 @@ async fn test_control_records_name_the_requesting_account() {
         .await;
     assert!(outputs.success_or_dump());
     wait_for_call().await;
-    let outputs = ctx.cli([flag::YES, cmd::AGENT, "interrupt", agent]).await;
-    assert!(outputs.success_or_dump());
-    let outputs = ctx.cli([flag::YES, cmd::AGENT, "resume", agent]).await;
-    assert!(outputs.success_or_dump());
-    wait_for_call().await;
     let outputs = ctx
         .cli([flag::YES, cmd::AGENT, "simulate-crash", agent])
         .await;
-    assert!(outputs.success_or_dump());
-    wait_for_call().await;
-    let outputs = ctx.cli([flag::YES, cmd::AGENT, "interrupt", agent]).await;
     assert!(outputs.success_or_dump());
 
     // JSON: one entry with a requester per control, each requested by the profile's account in
@@ -5315,13 +5309,7 @@ async fn test_control_records_name_the_requesting_account() {
         .collect::<Vec<_>>();
     assert_eq!(
         types,
-        [
-            "Revert",
-            "Interrupted",
-            "Resumed",
-            "SimulatedCrash",
-            "Interrupted"
-        ],
+        ["Revert", "ResumeRequested", "SimulatedCrash"],
         "{entries:#?}"
     );
     let requester = &records[0]["entry"]["requester"];
@@ -5346,7 +5334,7 @@ async fn test_control_records_name_the_requesting_account() {
         .filter(|(_, line)| line.trim() == "requested by:")
         .map(|(index, _)| lines[index + 1].trim())
         .collect::<Vec<_>>();
-    assert_eq!(requested.len(), 5, "{text}");
+    assert_eq!(requested.len(), 3, "{text}");
     assert!(
         requested
             .iter()
@@ -6708,7 +6696,8 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
 
     let queued_agent = r#"UpdateAwaitAgent("queued")"#;
     // Disable-wakeup only suppresses immediate activation; shard recovery can still start queued
-    // work. An interrupted agent stays stopped through recovery as well.
+    // work. The agent stays busy in `wait` through recovery, and a manual update starts only on
+    // an idle agent, so the update stays queued.
     let outputs = ctx
         .cli([cmd::AGENT, cmd::INVOKE, queued_agent, "wait", "--trigger"])
         .await;
@@ -6723,13 +6712,7 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
         }
     })
     .await
-    .expect("the invocation must start before it can be interrupted");
-    let outputs = ctx.cli([cmd::AGENT, "interrupt", queued_agent]).await;
-    assert!(outputs.success_or_dump());
-    assert_eq!(
-        get_update_await_metadata(&ctx, queued_agent).await.status,
-        "Interrupted"
-    );
+    .expect("the invocation must start before the update is queued");
 
     ctx.server_process.take().unwrap().kill().await.unwrap();
     ctx.startup_ports = None;
@@ -7146,10 +7129,15 @@ async fn test_agent_oplog_served_viewer() {
     );
 
     let second_page: serde_json::Value = get(&format!(
-        "api/oplog?from=1&count=2&cursorIndex={}&cursorRevision={}",
-        cursor["nextOplogIndex"], cursor["currentComponentRevision"]
+        "api/oplog?from=1&count=2&cursorIndex={}&cursorRevision={}&cursorQueryHash={}",
+        cursor["nextOplogIndex"],
+        cursor["currentComponentRevision"],
+        url::form_urlencoded::byte_serialize(cursor["queryHash"].as_str().unwrap().as_bytes())
+            .collect::<String>()
     ))
     .await
+    .unwrap()
+    .error_for_status()
     .unwrap()
     .json()
     .await

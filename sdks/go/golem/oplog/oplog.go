@@ -85,7 +85,6 @@ type (
 	AgentInvocationFinishedParameters = oplogwit.AgentInvocationFinishedParameters
 	AgentInvocationFailedParameters   = oplogwit.AgentInvocationFailedParameters
 	AgentInvocationSettledParameters  = oplogwit.AgentInvocationSettledParameters
-	InterruptedParameters             = oplogwit.InterruptedParameters
 	ResumedParameters                 = oplogwit.ResumedParameters
 	SimulatedCrashParameters          = oplogwit.SimulatedCrashParameters
 	ResumeRequestedParameters         = oplogwit.ResumeRequestedParameters

@@ -1,7 +1,7 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{
-    AgentStream, InputStream, InvocationContext, OutputStream, Principal, Secret as ConfigSecret,
-    pump_tool_stdin, spawn_local,
+    AgentStream, Caller, InputStream, InvocationContext, OutputStream, Principal,
+    Secret as ConfigSecret, pump_tool_stdin, spawn_local,
 };
 use golem_rust::golem_agentic::golem::agent::host as agent_host;
 use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure, ToolRpc};
@@ -20,8 +20,10 @@ use golem_rust::{
     agent_definition, agent_implementation, decode_schema_value, encode_schema_graph,
     tool_definition, tool_implementation,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::task::{Poll, Waker};
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
 mod wallet_recovery;
@@ -295,6 +297,22 @@ impl ConcurrentNapFetchOwner for ConcurrentNapFetchOwnerImpl {
 
     async fn follow_up(&self) -> String {
         "settled".to_string()
+    }
+}
+
+/// The caller that this component's start-up code read, in a Store that runs under Golem.
+static START_UP_CALLER: OnceLock<String> = OnceLock::new();
+
+/// Start-up code that reads the caller while the component starts. Rust 1.100 runs every
+/// constructor in the reactor `_initialize`, which the component's start function calls. It reads
+/// the caller only under Golem: metadata discovery starts the component without
+/// `GOLEM_AGENT_ID`, and every Golem host function traps there.
+#[ctor::ctor]
+fn read_the_caller_at_start_up() {
+    if std::env::var_os("GOLEM_AGENT_ID").is_some() {
+        let caller: Caller =
+            golem_rust::golem_agentic::golem::agent::invocation_context::caller().into();
+        let _ = START_UP_CALLER.set(caller_text(&caller));
     }
 }
 
@@ -2461,6 +2479,45 @@ impl Streaming for StreamingImpl {
         }
         if mode == "caller" {
             return write_text(stdout, caller_text(context.caller())).await;
+        }
+        if mode == "start-up-caller" {
+            let start_up = START_UP_CALLER.get().map_or("not set", String::as_str);
+            return write_text(
+                stdout,
+                format!("{start_up}\n{}", caller_text(context.caller())),
+            )
+            .await;
+        }
+        if let Some(name) = mode.strip_prefix("late-create-agent:") {
+            // A task of the body creates another agent once the body has returned its result. It
+            // waits on a signal that the body sets right before it returns. The executor drops a
+            // returned tool Store's pending calls, so the task makes only this one call.
+            let signal = Rc::new(RefCell::new((false, None::<Waker>)));
+            let wait = signal.clone();
+            let name = name.to_string();
+            spawn_local(async move {
+                std::future::poll_fn(|cx| {
+                    let mut state = wait.borrow_mut();
+                    if state.0 {
+                        Poll::Ready(())
+                    } else {
+                        state.1 = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await;
+                let _created = CallerReportClient::upsert(name);
+            });
+            let summary = write_text(stdout, "started".to_string()).await;
+            let waker = {
+                let mut state = signal.borrow_mut();
+                state.0 = true;
+                state.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            return summary;
         }
         if mode == "nested-caller" {
             let nested = run_nested_caller().await;

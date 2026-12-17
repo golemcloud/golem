@@ -517,6 +517,10 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}consumed fuel:     {}",
                     format_id(&params.consumed_fuel),
                 ));
+                logln(format!(
+                    "{pad}awaits settlement: {}",
+                    params.awaits_settlement
+                ));
                 match &params.result {
                     PublicAgentInvocationResult::AgentInitialization(output)
                     | PublicAgentInvocationResult::AgentMethod(output) => {
@@ -557,6 +561,10 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.invocation_id)
                 ));
                 logln(format!("{pad}start index:       {}", params.start_index));
+                logln(format!(
+                    "{pad}awaits settlement: {}",
+                    params.awaits_settlement
+                ));
                 logln(format!(
                     "{pad}error:             {}",
                     format_error(&params.error)
@@ -622,9 +630,6 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
                 ));
-                for line in render_optional_requester_lines(pad, &params.requester) {
-                    logln(line);
-                }
             }
             PublicOplogEntry::Exited(params) => {
                 logln(format_message_highlight("EXITED"));
@@ -735,6 +740,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
                 logln(format!(
                     "{pad}level:             {}",
                     format_id(&format!("{:?}", params.level)),

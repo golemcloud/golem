@@ -100,6 +100,6 @@ components:
           signals: "traces,logs"
 ```
 
-The `name` and `version` must identify a plugin available to the target environment. `parameters` are plugin-specific key/value pairs. Multiple entries are applied in manifest order. Run `golem deploy` to reconcile the declared installations with the deployed component.
+The `name` and `version` must identify a plugin available to the target environment. `parameters` fill the processor's declared config fields. Use YAML values of the declared types or a `$config` reference to static data in the environment's config catalog. Multiple entries are applied in manifest order. Run `golem deploy` to reconcile the declared installations with the deployed component.
 
 Manifest configuration is the source of truth; retired `component plugin` and `project plugin` commands are not part of the current CLI.

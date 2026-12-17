@@ -254,6 +254,7 @@ fn log_trace_context_binary_and_raw_protobuf_roundtrip() {
 
     let entry = OplogEntry::Log {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation: Some(OplogIndex::from_u64(5)),
         parent_start_index: Some(OplogIndex::from_u64(7)),
         level: LogLevel::Info,
         context: "request".to_string(),
@@ -873,6 +874,7 @@ fn entity_attribution_raw_protobuf_roundtrip() {
         ),
         OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
+            invocation: None,
             parent_start_index,
             level: LogLevel::Info,
             context: "entity".to_string(),
@@ -1623,6 +1625,26 @@ fn matcher_matches_span_started_trace_context() {
 }
 
 #[test]
+fn matcher_matches_a_log_line_by_the_invocation_that_wrote_it() {
+    let writer = crate::model::InvocationId::new();
+    let line = |invocation_id| {
+        PublicOplogEntry::Log(LogParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            invocation_id,
+            level: LogLevel::Stdout,
+            context: String::new(),
+            message: "hello".to_string(),
+            trace_context: None,
+        })
+    };
+    let query = Query::parse(&writer.to_string()).unwrap();
+
+    assert!(line(Some(writer)).matches(&query));
+    assert!(!line(Some(crate::model::InvocationId::new())).matches(&query));
+    assert!(!line(None).matches(&query));
+}
+
+#[test]
 fn matcher_matches_all_structured_span_terminal_fields() {
     let span_id = SpanId::from_string("0000000000000001").unwrap();
     let attribute_span_id = SpanId::from_string("0000000000000002").unwrap();
@@ -1816,6 +1838,7 @@ fn agent_invocation_finished_serialization_poem_serde_equivalence() {
         method_name: Some("test".to_string()),
         consumed_fuel: 100,
         component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: true,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -1925,6 +1948,7 @@ fn agent_invocation_failed_contract_roundtrips() {
         invocation_id,
         error: "method gave up".into(),
         start_index: OplogIndex::from_u64(17),
+        awaits_settlement: true,
     });
     assert_eq!(
         serde_json::from_str::<PublicOplogEntry>(&public.to_json_string()).unwrap(),
@@ -1990,11 +2014,29 @@ fn agent_invocation_settled_is_a_hint_and_roundtrips() {
 fn interrupted_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Interrupted(InterruptedParams {
         timestamp: Timestamp::now_utc().rounded(),
-        requester: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
     assert_eq!(entry, deserialized);
+}
+
+#[test]
+fn interrupted_records_only_its_timestamp() {
+    let with_requester = serde_json::json!({
+        "type": "Interrupted",
+        "timestamp": "2026-12-13T10:00:00.000Z",
+        "requester": {
+            "original": { "kind": "anonymous" },
+            "immediate": { "kind": "anonymous" },
+            "tokens": [],
+        },
+    });
+    let entry: PublicOplogEntry = serde_json::from_value(with_requester).unwrap();
+    let serialized: serde_json::Value = serde_json::from_str(&entry.to_json_string()).unwrap();
+    assert_eq!(
+        serialized,
+        serde_json::json!({ "type": "Interrupted", "timestamp": "2026-12-13T10:00:00.000Z" })
+    );
 }
 
 #[test]
@@ -2319,6 +2361,7 @@ fn drop_resource_serialization_poem_serde_equivalence() {
 fn log_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Log(LogParams {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: Some(crate::model::InvocationId::new()),
         level: LogLevel::Stderr,
         context: "test".to_string(),
         message: "test".to_string(),
@@ -2593,6 +2636,46 @@ fn raw_recovery_error_naming_an_invocation_is_rejected() {
 }
 
 #[test]
+fn public_invocation_terminals_keep_awaits_settlement_in_the_raw_entry() {
+    use crate::model::InvocationId;
+    use crate::model::oplog::OplogEnrichmentEntry;
+
+    let invocation_id: InvocationId = Uuid::from_u128(0x0123456789abcdef_fedcba9876543213).into();
+    for awaits_settlement in [true, false] {
+        let finished = PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
+            timestamp: Timestamp::from(1_000),
+            invocation_id,
+            result: PublicAgentInvocationResult::ManualUpdate(Empty {}),
+            method_name: None,
+            consumed_fuel: 7,
+            component_revision: ComponentRevision::INITIAL,
+            awaits_settlement,
+        });
+        let failed = PublicOplogEntry::AgentInvocationFailed(AgentInvocationFailedParams {
+            timestamp: Timestamp::from(1_000),
+            invocation_id,
+            error: "method gave up".into(),
+            start_index: OplogIndex::from_u64(17),
+            awaits_settlement,
+        });
+        for public in [finished, failed] {
+            let raw = match OplogEnrichmentEntry::try_from(public.clone()).unwrap() {
+                OplogEnrichmentEntry::Other(
+                    OplogEntry::AgentInvocationFinished {
+                        awaits_settlement, ..
+                    }
+                    | OplogEntry::AgentInvocationFailed {
+                        awaits_settlement, ..
+                    },
+                ) => awaits_settlement,
+                entry => panic!("unexpected raw entry {entry:?}"),
+            };
+            assert_eq!(raw, awaits_settlement, "{public:?}");
+        }
+    }
+}
+
+#[test]
 fn invocation_terminals_carry_their_invocation_id_through_public_roundtrips() {
     use golem_schema::IntoTypedSchemaValue;
     let returned = PublicOplogEntry::AgentInvocationReturned(
@@ -2616,6 +2699,7 @@ fn invocation_terminals_carry_their_invocation_id_through_public_roundtrips() {
         method_name: None,
         consumed_fuel: 7,
         component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: true,
     });
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
         finished.clone().try_into().unwrap();
@@ -4039,6 +4123,7 @@ mod scope_projection {
                 11,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
+                    invocation: None,
                     parent_start_index: Some(idx(10)),
                     level: LogLevel::Info,
                     context: "entity".to_string(),
@@ -4050,6 +4135,7 @@ mod scope_projection {
                 12,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
+                    invocation: None,
                     parent_start_index: None,
                     level: LogLevel::Info,
                     context: "owner".to_string(),
@@ -4926,17 +5012,13 @@ fn plugin_description() -> PluginInstallationDescription {
     }
 }
 
-/// Every raw entry that records the requester of a control: the effects `Interrupted`,
-/// `Resumed`, `CancelPendingInvocation`, `Revert`, `ActivatePlugin` and `DeactivatePlugin`, and
-/// the hints `SimulatedCrash` and `ResumeRequested`.
+/// Every raw entry that records the requester of a control: the effects `Resumed`,
+/// `CancelPendingInvocation`, `Revert`, `ActivatePlugin` and `DeactivatePlugin`, and the hints
+/// `SimulatedCrash` and `ResumeRequested`.
 fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
     let timestamp = Timestamp::from(3_000);
     let requester = Box::new(requester.clone());
     vec![
-        OplogEntry::Interrupted {
-            timestamp,
-            requester: Some(requester.clone()),
-        },
         OplogEntry::Resumed {
             timestamp,
             requester: Some(requester.clone()),
@@ -4980,10 +5062,6 @@ fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
 fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
     let timestamp = Timestamp::from(3_000);
     vec![
-        PublicOplogEntry::Interrupted(InterruptedParams {
-            timestamp,
-            requester: Some(requester.clone()),
-        }),
         PublicOplogEntry::Resumed(ResumedParams {
             timestamp,
             requester: Some(requester.clone()),
@@ -5027,10 +5105,6 @@ fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
 fn raw_internal_records() -> Vec<OplogEntry> {
     let timestamp = Timestamp::from(3_000);
     vec![
-        OplogEntry::Interrupted {
-            timestamp,
-            requester: None,
-        },
         OplogEntry::Resumed {
             timestamp,
             requester: None,
@@ -5047,10 +5121,6 @@ fn raw_internal_records() -> Vec<OplogEntry> {
 fn public_internal_records() -> Vec<PublicOplogEntry> {
     let timestamp = Timestamp::from(3_000);
     vec![
-        PublicOplogEntry::Interrupted(InterruptedParams {
-            timestamp,
-            requester: None,
-        }),
         PublicOplogEntry::Resumed(ResumedParams {
             timestamp,
             requester: None,
@@ -5065,11 +5135,7 @@ fn public_internal_records() -> Vec<PublicOplogEntry> {
 
 fn control_requester_of(entry: &OplogEntry) -> &Caller {
     match entry {
-        OplogEntry::Interrupted {
-            requester: Some(requester),
-            ..
-        }
-        | OplogEntry::Resumed {
+        OplogEntry::Resumed {
             requester: Some(requester),
             ..
         }
@@ -5090,9 +5156,7 @@ fn control_requester_of(entry: &OplogEntry) -> &Caller {
 fn has_optional_requester(entry: &OplogEntry) -> bool {
     matches!(
         entry,
-        OplogEntry::Interrupted { .. }
-            | OplogEntry::Resumed { .. }
-            | OplogEntry::CancelPendingInvocation { .. }
+        OplogEntry::Resumed { .. } | OplogEntry::CancelPendingInvocation { .. }
     )
 }
 
@@ -5134,7 +5198,6 @@ fn control_records_round_trip_the_requester() {
 
         let mut without = proto;
         match without.entry.as_mut() {
-            Some(raw_oplog_entry::Entry::Interrupted(params)) => params.requester = None,
             Some(raw_oplog_entry::Entry::Resumed(params)) => params.requester = None,
             Some(raw_oplog_entry::Entry::CancelPendingInvocation(params)) => {
                 params.requester = None
@@ -5189,10 +5252,6 @@ fn control_records_round_trip_the_requester() {
 
             let mut without = proto;
             let required = match without.entry.as_mut() {
-                Some(oplog_entry::Entry::Interrupted(params)) => {
-                    params.requester = None;
-                    false
-                }
                 Some(oplog_entry::Entry::Resumed(params)) => {
                     params.requester = None;
                     false

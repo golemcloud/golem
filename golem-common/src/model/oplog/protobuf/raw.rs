@@ -730,11 +730,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 retrying_start_index: retrying_start_index.map(Into::into),
             }),
             OplogEntry::RecoverySucceeded { .. } => Entry::RecoverySucceeded(RawTimestampOnly {}),
-            OplogEntry::Interrupted { requester, .. } => {
-                Entry::Interrupted(golem_api_grpc::proto::golem::worker::RawInterruptedParameters {
-                    requester: requester.map(|requester| (*requester).into()),
-                })
-            }
+            OplogEntry::Interrupted { .. } => Entry::Interrupted(RawTimestampOnly {}),
             OplogEntry::Exited { .. } => Entry::Exited(RawTimestampOnly {}),
             OplogEntry::PendingAgentInvocation {
                 not_before,
@@ -848,6 +844,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             }),
             OplogEntry::Log {
                 parent_start_index,
+                invocation,
                 level,
                 context,
                 message,
@@ -860,6 +857,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 message,
                 parent_start_index: parent_start_index.map(|index| index.as_u64()),
                 trace_context: trace_context.map(Into::into),
+                invocation: invocation.map(|index| index.as_u64()),
             }),
             OplogEntry::Restart { .. } => Entry::Restart(RawTimestampOnly {}),
             OplogEntry::Resumed { requester, .. } => {
@@ -1509,10 +1507,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(entry)
             }
             Entry::RecoverySucceeded(_) => Ok(OplogEntry::RecoverySucceeded { timestamp }),
-            Entry::Interrupted(p) => Ok(OplogEntry::Interrupted {
-                timestamp,
-                requester: optional_requester(p.requester)?,
-            }),
+            Entry::Interrupted(_) => Ok(OplogEntry::Interrupted { timestamp }),
             Entry::Exited(_) => Ok(OplogEntry::Exited { timestamp }),
             Entry::PendingAgentInvocation(p) => {
                 let invocation_id = p.invocation_id.ok_or("Missing invocation_id")?.into();
@@ -1659,6 +1654,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::Log {
                     timestamp,
                     parent_start_index: p.parent_start_index.map(OplogIndex::from_u64),
+                    invocation: p.invocation.map(OplogIndex::from_u64),
                     level,
                     context: p.context,
                     message: p.message,

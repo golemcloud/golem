@@ -1,6 +1,6 @@
 import {
   "golemcloud/golem_sdk/api",
-  "golemcloud/golem_sdk/tool" @tool,
+  "streaming-tool-guest-client/client" @streaming,
   "golemcloud/golem_sdk/interface/wasi/random/random",
   "golemcloud/golem_sdk/interface/wasi/clocks/monotonic-clock" @clock,
   "golemcloud/golem_sdk/gen",
