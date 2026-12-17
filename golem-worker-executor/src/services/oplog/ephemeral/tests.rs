@@ -21,6 +21,7 @@ use crate::services::oplog::multilayer::{
     MultiLayerOplogService, OplogArchiveResult, OplogArchiveService, new_transfer_fiber,
 };
 use crate::services::oplog::primary::PrimaryOplogService;
+use crate::services::oplog::{ArchiveClaim, ScanPage};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use async_trait::async_trait;
 use golem_common::model::AgentFingerprint;
@@ -122,6 +123,14 @@ impl OplogArchive for GatedArchive {
         Ok(chunk.len() as u64)
     }
 
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.append(chunk).await
+    }
+
     async fn verify_persisted(
         &self,
         _entries: &[(OplogIndex, OplogEntry)],
@@ -149,6 +158,14 @@ impl OplogArchive for GatedArchive {
         Ok((old - entries.len()) as u64)
     }
 
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.drop_prefix(last_dropped_id).await
+    }
+
     async fn length(&self) -> OplogArchiveResult<u64> {
         Ok(self.entries.lock().unwrap().len() as u64)
     }
@@ -172,6 +189,7 @@ impl OplogArchiveService for SingletonArchiveService {
         &self,
         _: &OwnedAgentId,
         _: AgentMode,
+        _: golem_common::model::AgentFingerprint,
         _: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(self.0.clone())
@@ -180,11 +198,18 @@ impl OplogArchiveService for SingletonArchiveService {
         &self,
         _: &OwnedAgentId,
         _: AgentMode,
+        _: golem_common::model::AgentFingerprint,
         _: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(self.0.clone())
     }
-    async fn delete(&self, _: &OwnedAgentId, _: AgentMode) -> OplogArchiveResult<()> {
+    async fn delete(
+        &self,
+        _: &OwnedAgentId,
+        _: AgentMode,
+        _: crate::services::oplog::ArchiveIncarnations,
+        _: Option<golem_common::model::ShardEpoch>,
+    ) -> Result<(), crate::services::oplog::OplogError> {
         Ok(())
     }
     async fn read_source(
@@ -206,8 +231,12 @@ impl OplogArchiveService for SingletonArchiveService {
         _: Option<AgentMode>,
         cursor: ScanCursor,
         _: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
-        Ok((cursor, Vec::new()))
+    ) -> Result<ScanPage, WorkerExecutorError> {
+        Ok(ScanPage {
+            cursor,
+            agent_ids: Vec::new(),
+            examined_keys: 0,
+        })
     }
     async fn get_last_index(
         &self,

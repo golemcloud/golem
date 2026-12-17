@@ -620,6 +620,7 @@ mcp:
                 agent_types: vec![],
                 tools: vec![],
                 tool_middlewares: vec![],
+                oplog_processor_config: None,
             },
         )]);
         assert_eq!(

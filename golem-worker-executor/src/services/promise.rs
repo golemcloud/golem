@@ -640,6 +640,7 @@ impl<Ctx: WorkerCtx> DefaultPromiseWorkerAccess<Ctx> {
         } else if let Some(worker::GetWorkerMetadataResult {
             mut initial_worker_metadata,
             last_known_status,
+            ..
         }) = self.worker_service.get(owned_agent_id).await?
         {
             if initial_worker_metadata.fingerprint != fingerprint {

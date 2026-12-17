@@ -20,6 +20,7 @@ use crate::app::error::CustomCommandError;
 use crate::app::template::AppTemplateName;
 use crate::app::template::TemplateDescription;
 use crate::app::template::TemplateListView;
+use crate::app::version_source::{ResolvedAppVersionSource, compute_version};
 use crate::command::builtin_exec_subcommands;
 use crate::command::exec::ExecSubcommand;
 use crate::command::shared_args::{
@@ -35,7 +36,6 @@ use crate::command_handler::app::tool_middleware::{
     GrantExecutionDecision, ReconciliationPlan as ToolMiddlewareGrantPlan,
     ResolvedToolMiddlewareGrants, grant_execution_decision,
 };
-use crate::command_handler::app::version_strategy::{ResolvedAppVersionSource, compute_version};
 use crate::command_handler::component::staging::ComponentStager;
 use crate::command_handler::template::EnvVarRenderer;
 use crate::context::Context;
@@ -128,7 +128,6 @@ use tracing::debug;
 mod deploy_diff;
 mod template;
 pub(crate) mod tool_middleware;
-mod version_strategy;
 
 pub(crate) fn resolve_mcp_import_env_vars(
     import: McpImportDeployment,
@@ -1648,6 +1647,8 @@ impl AppCommandHandler {
                         tool_publications: &deploy_diff.tool_publication_plan,
                         environment_setup: deploy_diff.environment_setup.as_ref(),
                         upload_sizes: &upload_sizes,
+                        deployment_version: Some(deployment_version.0.as_str())
+                            .filter(|version| !version.is_empty()),
                     })?;
                 }
                 if deploy_diff.has_deployment_request_changes() && !deployment_version.0.is_empty()
@@ -1930,10 +1931,11 @@ impl AppCommandHandler {
             .environment_handler()
             .plugin_grants(environment)
             .await?;
-        let declarations = {
+        let (declarations, catalog) = {
             let app_ctx = self.ctx.app_context_lock().await;
             let app = app_ctx.some_or_err()?.application();
-            app.remote_tool_middleware_release_references()
+            let declarations = app
+                .remote_tool_middleware_release_references()
                 .map(|(name, reference)| {
                     Ok((
                         name.clone(),
@@ -1943,7 +1945,8 @@ impl AppCommandHandler {
                         app.resolve_tool_middleware_provision(name, None)?,
                     ))
                 })
-                .collect::<anyhow::Result<Vec<_>>>()?
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            (declarations, app.config_catalog().cloned())
         };
         let renderer = crate::command_handler::template::EnvVarRenderer::new();
         let mut result = RemoteToolMiddlewareDeploymentPlan::default();
@@ -1963,20 +1966,13 @@ impl AppCommandHandler {
                 .iter()
                 .map(|(key, value)| Ok((key.clone(), renderer.render_str(value)?)))
                 .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
-            let plugins = provision
-                .properties
-                .plugins
-                .iter()
-                .map(|plugin| {
-                    let mut plugin = plugin.clone();
-                    plugin.parameters = plugin
-                        .parameters
-                        .iter()
-                        .map(|(key, value)| Ok((key.clone(), renderer.render_str(value)?)))
-                        .collect::<anyhow::Result<_>>()?;
-                    Ok(plugin)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let plugins = super::component::resolve_plugin_parameters(
+                "tool middleware",
+                name.as_str(),
+                &provision.properties.plugins,
+                catalog.as_ref(),
+                &provision.source,
+            )?;
             let provision = ToolManifestProvisionConfig {
                 config: golem_common::model::json::NormalizedJsonValue::new(config),
                 env,

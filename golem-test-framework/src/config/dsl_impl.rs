@@ -35,8 +35,8 @@ use golem_client::api::{
     WorkerClientLive, WorkerError,
 };
 use golem_client::model::{
-    AgentKeyRequest, CompleteParameters, CreateAgentRequest, UpdateWorkerRequest,
-    WorkersMetadataRequest,
+    AgentFilesSourceKind, AgentKeyRequest, CompleteParameters, CreateAgentRequest,
+    UpdateWorkerRequest, WorkersMetadataRequest,
 };
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -63,7 +63,10 @@ use golem_common::model::deployment::{DeploymentAgentSecretDefault, DeploymentRe
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
-use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
+use golem_common::model::filesystem::FileReadSource;
+use golem_common::model::oplog::{
+    AgentLogLine, AgentLogPageEntry, OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
@@ -89,13 +92,7 @@ pub fn fixture_agent_secret_defaults(wasm_name: &str) -> Vec<DeploymentAgentSecr
     use serde_json::json;
 
     let defaults = match wasm_name {
-        "golem_it_agent_sdk_rust_release" => vec![
-            ("secret", json!("fixture")),
-            ("complex_secret", json!({"foo": "fixture", "bar": 1})),
-            ("nested.nested_secret", json!(42)),
-            ("secret_path", json!("fixture")),
-        ],
-        "golem_it_agent_sdk_ts" => vec![
+        "golem_it_agent_sdk_rust_release" | "golem_it_agent_sdk_ts" => vec![
             ("secret", json!("fixture")),
             ("complexSecret", json!({"foo": "fixture", "bar": 1})),
             ("nested.nestedSecret", json!(42)),
@@ -104,9 +101,10 @@ pub fn fixture_agent_secret_defaults(wasm_name: &str) -> Vec<DeploymentAgentSecr
         "golem_it_tool_streaming_rust_caller_release" => {
             vec![
                 ("secret", json!("fixture")),
-                ("tool_secret", json!("fixture")),
+                ("toolSecret", json!("fixture")),
             ]
         }
+        "it_agent_update_v2_release" => vec![("probe", json!(null))],
         "golem_it_external_durable_streams_release" => vec![("bearer", json!("fixture"))],
         _ => Vec::new(),
     };
@@ -449,6 +447,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     component_name,
                     component_provision_config: Default::default(),
                     agent_types,
+                    oplog_processor_config: extracted_metadata.oplog_processor_config,
                     agent_type_provision_configs,
                     tool_deployment_configs,
                     tools,
@@ -553,6 +552,9 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     agent_types: updated_wasm
                         .as_ref()
                         .map(|(_wasm, metadata)| metadata.agent_types.clone()),
+                    oplog_processor_config: updated_wasm
+                        .as_ref()
+                        .and_then(|(_wasm, metadata)| metadata.oplog_processor_config.clone()),
                     agent_type_provision_config_updates,
                     tools: updated_wasm
                         .as_ref()
@@ -584,7 +586,12 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             .await?;
 
         if self.auto_deploy_enabled {
-            self.deploy_environment(component.environment_id).await?;
+            self.deploy_environment_with(component.environment_id, |deployment| {
+                deployment.agent_secret_defaults = wasm_name
+                    .map(fixture_agent_secret_defaults)
+                    .unwrap_or_default();
+            })
+            .await?;
         }
 
         Ok(component)
@@ -852,23 +859,68 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(result)
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
+    async fn get_agent_log(&self, agent_id: &OwnedAgentId) -> anyhow::Result<Vec<AgentLogLine>> {
+        let client = self
+            .deps
+            .worker_service()
+            .worker_http_client(&self.token)
+            .await;
+
+        let mut result = Vec::new();
+        let mut cursor: Option<golem_client::model::OplogCursor> = None;
+        loop {
+            let response = client
+                .get_agent_log(
+                    &agent_id.environment_id.0,
+                    &agent_id.agent_id.0,
+                    100,
+                    cursor.as_ref(),
+                    None,
+                )
+                .await
+                .map_err(|e| anyhow!("get_agent_log failed for agent {agent_id}: {e}"))?;
+
+            for entry in response.entries {
+                match entry {
+                    AgentLogPageEntry::Line(line) => result.push(line),
+                    AgentLogPageEntry::Omitted(omitted) => {
+                        let entry = client
+                            .get_oplog_entry(
+                                &agent_id.environment_id.0,
+                                &agent_id.agent_id.0,
+                                omitted.oplog_index.as_u64(),
+                                None,
+                                None,
+                                None,
+                            )
+                            .await
+                            .map_err(|e| {
+                                anyhow!(
+                                    "get_oplog_entry failed for agent {agent_id}, oplog index {}: {e}",
+                                    omitted.oplog_index
+                                )
+                            })?;
+                        result.extend(AgentLogLine::from_oplog_entry(entry));
+                    }
+                }
+            }
+            match response.next {
+                None => break,
+                Some(next_cursor) => cursor = Some(next_cursor),
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
         client
-            .interrupt_worker(
-                &agent_id.environment_id.0,
-                &agent_id.agent_id.0,
-                Some(recover_immediately),
-                None,
-            )
+            .simulate_crash(&agent_id.environment_id.0, &agent_id.agent_id.0, None)
             .await?;
         Ok(())
     }
@@ -1095,36 +1147,63 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(invocation.state == golem_client::model::InvocationState::Cancelled)
     }
 
-    async fn get_file_system_node(
+    async fn list_files(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
         let result = client
-            .get_files(&agent_id.environment_id.0, &agent_id.agent_id.0, path, None)
+            .get_files(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                path,
+                None,
+                Some(latest),
+            )
             .await?;
-        Ok(result.nodes)
+        let source = match (result.source.kind, result.source.oplog_index) {
+            (AgentFilesSourceKind::Live, None) => FileReadSource::Live,
+            (AgentFilesSourceKind::Snapshot, Some(index)) => FileReadSource::Snapshot {
+                index: OplogIndex::from_u64(index),
+            },
+            _ => return Err(anyhow!("Invalid source of the listed files")),
+        };
+        Ok((source, result.nodes))
     }
 
-    async fn get_file_contents(
+    async fn read_file(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Bytes> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
-        let result = client
-            .get_file_content(&agent_id.environment_id.0, &agent_id.agent_id.0, path, None)
+        let (bytes, headers) = client
+            .get_file_content(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                path,
+                None,
+                Some(latest),
+            )
             .await?;
-        Ok(result)
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let source = FileReadSource::from_header_values(
+            header(FileReadSource::SOURCE_HEADER),
+            header(FileReadSource::SNAPSHOT_INDEX_HEADER),
+        )
+        .map_err(|error| anyhow!(error))?;
+        Ok((source, bytes))
     }
 
     async fn fork_worker(

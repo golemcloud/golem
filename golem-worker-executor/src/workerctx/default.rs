@@ -49,9 +49,10 @@ use crate::services::worker_proxy::WorkerProxy;
 use crate::services::{HasAll, NoAdditionalDeps, worker_enumeration};
 use crate::worker::{InvocationFailureDecision, Worker};
 use crate::workerctx::{
-    CallCountManagement, EntityInvocationManagement, ExternalOperations, FuelManagement,
-    InvocationContextManagement, InvocationHooks, InvocationManagement, PreparedInstance,
-    ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
+    CallCountManagement, EntityCallIdentity, EntityInvocationManagement, ExternalOperations,
+    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    PreparedInstance, ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx,
+    WorkerFilesystemContext,
 };
 use anyhow::Error;
 use async_trait::async_trait;
@@ -84,7 +85,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use tracing::debug;
-use wasmtime::component::{Instance, Resource, ResourceAny};
+use wasmtime::component::{Resource, ResourceAny};
 use wasmtime::{MemoryKind, ResourceLimiterAsync};
 use wasmtime_wasi::WasiView;
 
@@ -828,10 +829,9 @@ impl ExternalOperations<Context> for Context {
 
     async fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut wasmtime::Store<Self>,
+        runtime: &mut crate::worker::instance::PrimaryRuntime<Self>,
     ) -> Result<PreparedInstance, WorkerExecutorError> {
-        DurableWorkerCtx::<Context>::prepare_instance(agent_id, instance, store).await
+        DurableWorkerCtx::<Context>::prepare_instance(agent_id, runtime).await
     }
 
     async fn on_shard_assignment_changed<T: HasAll<Context> + Send + Sync + 'static>(
@@ -1236,7 +1236,7 @@ impl WorkerCtx for Context {
 impl EntityInvocationManagement for Context {
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx.set_entity_invocation_scope(scope)
     }

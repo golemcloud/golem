@@ -1332,6 +1332,10 @@ fn prepare_tool(ctx: &TestContext, sdk: Sdk) -> anyhow::Result<()> {
     if let Some(resources) = source.get("resourceDefaults") {
         yaml["resourceDefaults"] = resources.clone();
     }
+    if matches!(sdk, Sdk::Moonbit | Sdk::Scala) {
+        // These providers share a package with callers that declare the `secret` agent secret.
+        yaml["secretDefaults"] = serde_yaml::from_str("local: {secret: fixture}")?;
+    }
     std::fs::write(manifest, serde_yaml::to_string(&yaml)?)?;
     Ok(())
 }
@@ -1901,6 +1905,7 @@ fn first_call_oplog_requires_complete_network_free_evidence() {
             2,
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
                 timestamp: Timestamp::from(0),
+                invocation_id: id,
                 invocation: PublicAgentInvocation::ProcessOplogEntries(
                     ProcessOplogEntriesParameters {
                         invocation_id: id,
@@ -1941,6 +1946,7 @@ fn first_call_oplog_requires_complete_network_free_evidence() {
                 method_name: None,
                 consumed_fuel: 0,
                 component_revision: ComponentRevision::INITIAL,
+                awaits_settlement: false,
             }),
         ),
     ];

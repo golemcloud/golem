@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::workerctx::EntityCallIdentity;
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
@@ -27,10 +28,16 @@ impl PrimaryInvocationBody {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// Installs the entity invocation that this Store runs, with the identity of its call, or
+    /// removes the invocation with that identity. The caller and the tool that a middleware layer
+    /// wraps enter with the invocation, before the Store starts the component, so that code which
+    /// runs while the component starts reads the caller and calls out as the wrapped tool too. Both
+    /// leave with the invocation, so that the code of the call never runs without them.
     pub fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError> {
+        let (scope, identity) = scope.unzip();
         match (&self.runtime, &self.entity_invocation_scope, &scope) {
             (OwnerRuntime::Agent, _, Some(_)) => Err(WorkerExecutorError::runtime(
                 "Cannot install an entity invocation scope in the primary Store",
@@ -76,6 +83,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     self.state.entity_logical_key_position =
                         scope.logical_key_positions().then_some(OplogIndex::INITIAL);
                 } else {
+                    self.set_invocation_caller(None);
                     self.state.clear_current_idempotency_key();
                     self.state.entity_logical_key_position = None;
                 }
@@ -103,6 +111,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 self.state.authority_mut().invalidate();
                 self.rederive_agent_effective_surface_from_wallet();
                 self.entity_invocation_scope = scope;
+                if let Some(EntityCallIdentity {
+                    caller,
+                    middleware_wrapped_tool,
+                }) = identity
+                {
+                    self.set_invocation_caller(Some(caller));
+                    self.state
+                        .loop_invocation_state_mut()
+                        .middleware_wrapped_tool = middleware_wrapped_tool.map(Box::new);
+                }
                 Ok(())
             }
         }
@@ -136,9 +154,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.entity_tool_operation.clone()
     }
 
-    /// Installs the caller of the export call the invocation loop runs. Removing it also removes
-    /// the tool that a running middleware layer wraps.
+    /// Installs the caller of the export call the invocation loop runs, and keeps it for the tasks
+    /// of the invocation that outlive it (see [`outgoing_caller::InvocationCallers`]). Removing it
+    /// also removes the tool that a running middleware layer wraps.
     pub(crate) fn set_invocation_caller(&mut self, caller: Option<Caller>) {
+        if let Some(caller) = &caller {
+            let state = &mut self.state;
+            let key = state.invocations.loop_key();
+            if state.invocations.is_open(key) {
+                // One snapshot of the invocations with a live task group serves every kept
+                // caller, so the check does not scan the task groups once per caller.
+                let running = state.attribution.task_group_keys();
+                let invocations = &state.invocations;
+                state.invocation_callers.keep(key, caller, |kept| {
+                    invocations.is_open(kept) || running.contains(&kept)
+                });
+            }
+        }
         let state = self.state.loop_invocation_state_mut();
         if caller.is_none() {
             state.middleware_wrapped_tool = None;
@@ -146,15 +178,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         state.caller = caller;
     }
 
-    /// Installs the tool that the running middleware layer wraps, whose identity the layer's own
-    /// calls carry.
-    pub(crate) fn set_middleware_wrapped_tool(
-        &mut self,
-        binding: Option<golem_common::model::tool::CompiledToolBinding>,
-    ) {
-        self.state
-            .loop_invocation_state_mut()
-            .middleware_wrapped_tool = binding.map(Box::new);
+    /// Removes the caller of the invocation `key` when the loop ends its call, together with the
+    /// tool that a middleware layer wraps. It changes only that invocation's own state: when the
+    /// invocation settled earlier and another invocation runs now, the newer invocation keeps
+    /// its caller.
+    pub(crate) fn clear_invocation_caller(&mut self, key: attribution::InvocationKey) {
+        if let Some(state) = self.state.invocations.own_mut(Some(key)) {
+            state.caller = None;
+            state.middleware_wrapped_tool = None;
+        }
     }
 
     /// Installs the ID of the invocation the loop runs, or removes it when `running` is false.
@@ -188,14 +220,29 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    /// The caller of the running invocation. Code that runs without a recorded caller is the agent
-    /// itself in both roles.
-    pub(crate) fn invocation_caller(&self) -> Caller {
-        self.state
-            .invocation_state()
-            .caller
-            .clone()
-            .unwrap_or_else(|| Caller::entry(self.self_principal()))
+    /// The caller of the running code (see [`outgoing_caller::running_code_caller`]): the caller
+    /// of its open invocation, the caller of the settled invocation that started its task, or the
+    /// agent itself in both roles for code that no invocation started. It never answers with the
+    /// caller of another invocation that runs at the same time.
+    ///
+    /// The executor installs the caller of every invocation before the invocation's code runs, so
+    /// an open invocation without a caller is an executor error, never the agent itself.
+    pub(crate) fn invocation_caller(&self) -> anyhow::Result<Caller> {
+        outgoing_caller::running_code_caller(
+            &self.state.invocations,
+            &self.state.invocation_callers,
+            self.state.attribution.resolve(),
+            || self.self_principal(),
+        )
+        .map_err(outgoing_caller::MissingCaller::into_host_error)
+    }
+
+    /// The caller that this Store holds for the invocation that its loop runs, as the executor
+    /// installed it. Tests read it at the Store's cleanup boundary.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn installed_invocation_caller(&self) -> Option<Caller> {
+        let invocations = &self.state.invocations;
+        invocations.get(Some(invocations.loop_key())).caller.clone()
     }
 
     /// This agent as a principal.
@@ -208,8 +255,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// The caller that a call made now by the code of this Store gets: an agent call, a create,
     /// a schedule, a fork or a tool call. Compute it when the call is made, never inside a task
     /// that the call spawns, so that every retry of the call carries the same caller.
-    pub(crate) fn outgoing_caller(&self) -> Caller {
-        outgoing_caller::outgoing_caller(&self.invocation_caller(), &self.calling_code())
+    pub(crate) fn outgoing_caller(&self) -> anyhow::Result<Caller> {
+        Ok(outgoing_caller::outgoing_caller(
+            &self.invocation_caller()?,
+            &self.calling_code(),
+        ))
     }
 
     /// How the code of this Store appears to what it calls: the agent in its own Store, the tool
@@ -248,7 +298,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .worker()
                     .get_initial_worker_metadata()
                     .owner_kind
-                    == golem_common::model::agent::OwnerKind::EphemeralExternalTool;
+                    == golem_common::model::agent::OwnerKind::StandaloneTool;
                 CallingCode::Shell {
                     host: (!standalone).then(|| self.self_principal()),
                 }
@@ -301,23 +351,71 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .filter(|index| *index != OplogIndex::NONE))
     }
 
+    /// The anchor that numbers the guest calls of the running code, with the ordinals they take:
+    /// the invocation anchor and the invocation's ordinals. Work of an invocation that closed
+    /// still belongs to that invocation, so in the primary Store it continues the closed
+    /// invocation's numbering, not the numbering of whichever invocation the loop runs at the
+    /// call, which replay does not reproduce.
+    pub(crate) fn numbering_root(&self) -> Option<(OplogIndex, durability::ImportOrdinals)> {
+        if self.entity_parent_start_index().is_none()
+            && let Some((anchor, ordinals)) = self
+                .state
+                .invocations
+                .closed_numbering(self.attribution.resolve())
+        {
+            return Some((anchor, ordinals.clone()));
+        }
+        self.invocation_anchor()
+            .map(|root| (root, self.state.invocation_state().import_ordinals.clone()))
+    }
+
+    /// The anchor of [`Self::numbering_root`]: the invocation that the guest calls of the running
+    /// code record and that replay reads them under.
+    pub(crate) fn numbering_anchor(&self) -> Option<OplogIndex> {
+        self.numbering_root().map(|(anchor, _)| anchor)
+    }
+
     /// The observation of a guest read of a durable stream that this Store makes: the entity body
     /// that encloses it, or, in the primary Store, the agent invocation that makes it.
     pub fn guest_stream_observation(
         &self,
     ) -> golem_common::model::durable_stream::StreamConsumerObservation {
-        let parent_start_index = self.entity_parent_start_index();
         golem_common::model::durable_stream::StreamConsumerObservation::Guest {
-            parent_start_index,
-            invocation: parent_start_index
-                .is_none()
-                .then(|| self.invocation_anchor())
-                .flatten(),
+            parent_start_index: self.entity_parent_start_index(),
+            invocation: self.primary_invocation_anchor(),
         }
     }
 
+    /// The `AgentInvocationStarted` of the agent invocation that code of this Store with no
+    /// enclosing entity `Start` belongs to: its [`Self::numbering_anchor`], so work of an
+    /// invocation that closed names that invocation, not the invocation the loop runs. A guest
+    /// read and a log line record it next to [`Self::entity_parent_start_index`].
+    fn primary_invocation_anchor(&self) -> Option<OplogIndex> {
+        self.entity_parent_start_index()
+            .is_none()
+            .then(|| self.numbering_anchor())
+            .flatten()
+    }
+
+    /// The writer anchor that a log line of this Store records next to
+    /// [`Self::entity_parent_start_index`]: the [`Self::primary_invocation_anchor`] of code that
+    /// runs with an invocation ID, or of work of a closed invocation, which keeps that
+    /// invocation's numbering ([`Self::numbering_root`]) whichever entry the loop focuses. Other
+    /// code, such as a snapshot hook or agent-level work, records none, although its entry keeps
+    /// the start index of the invocation before it.
+    pub(crate) fn log_invocation_anchor(&self) -> Option<OplogIndex> {
+        let closed_writer = self
+            .state
+            .invocations
+            .closed_numbering(self.attribution.resolve())
+            .is_some();
+        (closed_writer || self.current_invocation_id().is_some())
+            .then(|| self.primary_invocation_anchor())
+            .flatten()
+    }
+
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
-        self.invocation_anchor()
+        self.numbering_anchor()
             .map(|anchor| replay_state::GuestReadOrder { anchor })
     }
 
@@ -333,11 +431,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 durability::UnidentifiedReason::Snapshotting,
             );
         }
-        match self.invocation_anchor() {
-            Some(root) => durability::ImportNumbering::Under {
+        match self.numbering_root() {
+            Some((root, ordinals)) => durability::ImportNumbering::Under {
                 root,
                 anchor: custom_invocation_scope.map_or(root, |scope| scope.owner_start_index),
-                ordinals: self.state.invocation_state().import_ordinals.clone(),
+                ordinals,
             },
             None => durability::ImportNumbering::Unidentified(
                 durability::UnidentifiedReason::OutsideInvocation,
@@ -363,12 +461,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if observed_by_custom_invocation {
             return Ok(None);
         }
-        let Some(root) = self.invocation_anchor() else {
+        let Some((root, ordinals)) = self.numbering_root() else {
             return Ok(None);
         };
         Ok(self
             .guest_imports
-            .store_holding_call_identity(root, &self.state.invocation_state().import_ordinals)?
+            .store_holding_call_identity(root, &ordinals)?
             .invocation_id())
     }
 

@@ -25,23 +25,28 @@ export type StreamFailure =
   | { tag: "failed"; val: TypedSchemaValue }
 
 /** A typed producer failure, separate from per-item Result values. */
-export class StreamError extends Schema.TaggedError<StreamError>()("StreamError", {
+export class StreamError extends Schema.TaggedError<
+  StreamError,
+  { readonly brand: unique symbol }
+>()("StreamError", {
   failure: Schema.Unknown,
 }) {
   declare readonly failure: StreamFailure
-  constructor(failure: StreamFailure) {
-    super({ failure })
-    this.message =
-      failure.tag === "failed" && failure.val.value.tag === "string"
-        ? failure.val.value.value
-        : "val" in failure && typeof failure.val === "string"
-          ? failure.val
-          : `agent stream ${failure.tag}`
-    this.name = failure.tag === "cancelled" ? "AbortError" : "StreamError"
+  override get message() {
+    const failure = this.failure
+    return failure.tag === "failed" && failure.val.value.tag === "string"
+      ? failure.val.value.value
+      : "val" in failure && typeof failure.val === "string"
+        ? failure.val
+        : `agent stream ${failure.tag}`
+  }
+
+  override get name() {
+    return this.failure.tag === "cancelled" ? "AbortError" : "StreamError"
   }
 
   static failed(value: TypedSchemaValue): StreamError {
-    return new StreamError({ tag: "failed", val: value })
+    return new StreamError({ failure: { tag: "failed", val: value } })
   }
 
   static from(error: unknown): StreamError {

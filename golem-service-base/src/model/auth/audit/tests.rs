@@ -218,6 +218,31 @@ async fn an_allowed_management_read_writes_one_record_before_it_answers() {
 }
 
 #[test]
+async fn an_agent_type_limit_change_requires_an_audit_record() {
+    let target = Target::AgentType(golem_common::model::authority::AgentTypeTarget {
+        environment_id: environment_id(),
+        agent_type: AgentTypeName("Support".to_string()),
+    });
+    let request = AuthorizationRequest::new(
+        account_caller(),
+        Operation::single(CatalogOperation::LimitAgentType, Resource::None, target).unwrap(),
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let authorizer = audited(Decision::Allow(grantors()), sink.clone());
+    assert!(authorizer.decide(&request, &rest()).await.is_ok());
+    let records = sink.records();
+    assert!(records.len() == 1);
+    assert!(records[0].operation == "limit-agent-type");
+    let json = serde_json::to_value(&records[0]).unwrap();
+    let target = &json["parts"][0]["target"];
+    assert!(target["kind"] == "agent-type");
+    assert!(target["id"] == "Support");
+    assert!(target["environmentId"] == environment_id().to_string());
+    let unavailable = audited(Decision::Allow(grantors()), Arc::new(FailingSink));
+    assert!(unavailable.decide(&request, &rest()).await.is_err());
+}
+
+#[test]
 async fn an_allowed_invocation_writes_no_record() {
     let sink = Arc::new(RecordingSink::default());
     let authorizer = audited(Decision::Allow(grantors()), sink.clone());
@@ -538,7 +563,7 @@ fn invocations_and_host_calls_are_recorded_only_when_denied() {
         CatalogOperation::InspectToolConfig,
         CatalogOperation::InspectToolEnvVars,
         CatalogOperation::ReadAgentOplog,
-        CatalogOperation::InterruptAgent,
+        CatalogOperation::SimulateCrash,
         CatalogOperation::ReadFile,
         CatalogOperation::ViewTool,
         CatalogOperation::ViewHostedTool,
@@ -579,4 +604,108 @@ async fn the_authorization_metrics_are_registered_with_the_golem_prefix() {
     ] {
         assert!(names.contains(expected), "missing metric {expected}");
     }
+}
+
+/// The `golem` tool, as the immediate principal of a management request that an agent makes.
+fn golem_tool_caller() -> Caller {
+    account_caller().propagate(Principal::Tool(
+        golem_common::model::caller::ToolPrincipal {
+            issuer: ISSUER.to_string(),
+            environment_id: environment_id(),
+            tool_name: ToolName::try_from("golem").unwrap(),
+        },
+    ))
+}
+
+/// The target agent deletes itself through the `golem` tool.
+fn self_delete() -> AuthorizationRequest {
+    AuthorizationRequest::new(
+        golem_tool_caller(),
+        Operation::single(
+            CatalogOperation::DeleteAgent,
+            Resource::None,
+            Target::Agent(agent_target()),
+        )
+        .unwrap(),
+    )
+    .with_invocation(golem_common::model::authority::InvocationTarget {
+        invocation_id: golem_common::model::InvocationId(Uuid::from_u128(0x1a)),
+        owner: golem_common::model::authority::InvocationOwner::Agent(agent_target()),
+    })
+}
+
+/// A caller whose cards allow nothing, so only the self-target rule can answer differently.
+fn cardless() -> AuthCtx {
+    AuthCtx::agent_with_effective_surface(
+        AccountId(Uuid::from_u128(0xa)),
+        golem_common::model::account::AccountEmail::new("a@example.com".to_string()),
+        Default::default(),
+    )
+}
+
+fn delete_checks() -> Vec<golem_common::model::card::PartChecks> {
+    vec![golem_common::model::card::PartChecks::NotCheckedToday]
+}
+
+/// The only test of this crate that makes self-target decisions through the audited funnel.
+/// `golem_authorization_decisions_total` has no surface label, so a second such test would count
+/// into the same series when the tests run in one process, and break the exact deltas below.
+/// For the same reason, no other test may lose the record of a denial on the internal surface.
+#[test]
+async fn a_self_target_refusal_is_its_own_audited_denial_even_when_its_record_is_lost() {
+    let sink = Arc::new(RecordingSink::default());
+    let decided = [("class", "agent"), ("outcome", "self-target")];
+    let lost = [("surface", "internal")];
+    let decided_before = counter("golem_authorization_decisions_total", &decided);
+    let lost_before = counter("golem_audit_records_lost_total", &lost);
+
+    let error = crate::model::auth::decide_with_todays_checks(
+        &cardless(),
+        self_delete(),
+        delete_checks(),
+        &DecisionAudit::new(sink.clone(), Duration::from_secs(5)),
+        Surface::Internal,
+    )
+    .await
+    .unwrap_err();
+
+    let_assert!(crate::model::auth::AuthorizationError::SelfTarget = error);
+    let records = sink.records();
+    assert!(records.len() == 1);
+    assert!(records[0].outcome == AuditOutcome::SelfTarget);
+    assert!(records[0].operation == "delete-agent");
+    assert!(records[0].failed_part == Some(0));
+    assert!(records[0].surface == "internal");
+    assert!(records[0].parts[0].target == AuditTarget::from(&Target::Agent(agent_target())));
+    assert!(counter("golem_authorization_decisions_total", &decided) == decided_before + 1.0);
+    assert!(counter("golem_audit_records_lost_total", &lost) == lost_before);
+
+    let error = crate::model::auth::decide_with_todays_checks(
+        &cardless(),
+        self_delete(),
+        delete_checks(),
+        &DecisionAudit::new(Arc::new(FailingSink), Duration::from_secs(5)),
+        Surface::Internal,
+    )
+    .await
+    .unwrap_err();
+
+    let_assert!(crate::model::auth::AuthorizationError::SelfTarget = error);
+    assert!(counter("golem_audit_records_lost_total", &lost) == lost_before + 1.0);
+    assert!(counter("golem_authorization_decisions_total", &decided) == decided_before + 2.0);
+}
+
+#[test]
+fn a_self_target_outcome_has_its_own_label_and_names_the_agent_part() {
+    let outcome = AuditOutcome::from(&Denial::SelfTarget);
+    assert!(outcome.label() == "self-target");
+    assert!(
+        serde_json::to_value(&outcome).unwrap() == serde_json::json!({"outcome": "selfTarget"})
+    );
+
+    // The agent part of a two-part operation, which no other denial shape can name here.
+    let operation = hosted_exec();
+    assert!(matches!(operation.parts()[0].target, Target::Agent(_)));
+    assert!(failed_part(&operation, &Denial::SelfTarget) == Some(0));
+    assert!(failed_part(&operation, &Denial::SignInRequired { scheme: None }).is_none());
 }

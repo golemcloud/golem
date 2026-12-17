@@ -61,11 +61,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             },
         };
         if result == Some(false) {
-            self.worker_service()
-                .remove_cached_status(
-                    &self.owned_agent_id,
-                    self.initial_worker_metadata.fingerprint,
-                )
+            // No flush or checkpoint writes between the removal and the next change of the
+            // status, so the archived agent keeps no cached status.
+            self.status_flusher
+                .remove_cached(self.status_checkpointer.remove_cached(
+                    self.worker_service().remove_cached_status(
+                        &self.owned_agent_id,
+                        self.initial_worker_metadata.fingerprint,
+                    ),
+                ))
                 .await?;
         }
         Ok(result)

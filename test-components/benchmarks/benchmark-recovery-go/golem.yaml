@@ -7,7 +7,7 @@ components:
     templates: go
     customCommands:
       copy:
-      - command: cp "{{ golemTempDir }}/agents/benchmark_recovery_go.wasm" "{{ appRootDir }}/../../benchmark_recovery_go.wasm"
+      - command: cp ../golem-temp/agents/benchmark_recovery_go.wasm ../../../benchmark_recovery_go.wasm
 
 environments:
   local:

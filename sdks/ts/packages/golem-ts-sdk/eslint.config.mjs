@@ -9,6 +9,7 @@ export default [
       'dist/**',
       'types/**',
       'agent-template/**',
+      'oplog-processor-template/**',
       'agent-tool-middleware-template/**',
       'tool-middleware-template/**',
     ],

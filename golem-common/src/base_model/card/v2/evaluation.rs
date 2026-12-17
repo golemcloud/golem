@@ -20,8 +20,8 @@ use super::containment::{exact_environment, places, resource_contains, resources
 use super::grant::domain_text_fits;
 use super::{
     AccountPattern, AgentPlace, Bound, Card, CardId, Condition, Directory, EntityOwner,
-    EnvironmentPlace, Grant, InvocationRef, Limit, OwnerPattern, PairPart, PairPattern, ParseError,
-    PrincipalPattern, Recipient, ResourcePattern, SourceNetwork, Token,
+    EnvironmentPlace, Grant, InvocationRef, InvocationWallet, Limit, OwnerPattern, PairPart,
+    PairPattern, ParseError, PrincipalPattern, Recipient, ResourcePattern, SourceNetwork, Token,
 };
 use crate::base_model::account::AccountId;
 use crate::base_model::account_path::AccountPath;
@@ -50,7 +50,9 @@ pub trait Observations {
         &self,
         agent_id: &AgentId,
     ) -> Result<Option<AgentFingerprint>, ObservationError>;
-    fn invocation_live(&self, invocation: &InvocationRef) -> Result<bool, ObservationError>;
+    /// Whether the invocation's final outcome, its result, failure or cancellation, is
+    /// recorded. A suspension, a crash and a cancellation request record no final outcome.
+    fn invocation_ended(&self, invocation: &InvocationRef) -> Result<bool, ObservationError>;
     fn session_valid(&self, session: &SessionRef) -> Result<bool, ObservationError>;
     /// The full ancestor list of the card.
     fn ancestors(&self, card: &CardId) -> Result<Vec<CardId>, ObservationError>;
@@ -109,6 +111,7 @@ pub enum PartTarget {
         tool_name: ToolName,
     },
     Entity(EntityIdText),
+    AgentType(AgentPlace),
 }
 
 /// One (class, verb, target) of an operation. The resource is a request: a socket address or a
@@ -125,6 +128,10 @@ pub struct Check<'a> {
     /// The authenticated principal, or `None` for an anonymous presenter.
     pub principal: Option<&'a Pair>,
     pub candidates: &'a [Candidate<'a>],
+    /// The invocation wallet of the invocation that the operation is attributed to, or `None`
+    /// when no invocation is attributed. Its cards cover only the parts that no candidate
+    /// covers.
+    pub invocation: Option<&'a InvocationWallet>,
     /// Every limit that applies to the principal. An anonymous presenter has none.
     pub limits: &'a [Limit],
     pub parts: &'a [Part],
@@ -177,8 +184,11 @@ pub enum EvaluationError {
     PartResource,
 }
 
-/// Evaluates the check. The request authority is the union of the usable candidates, each
-/// after its own `except`, intersected with every limit. An error in any step denies.
+/// Evaluates the check. The request authority is the union of the usable candidates and the
+/// usable cards of the invocation wallet, each after its own `except`, intersected with every
+/// limit. A part that a candidate covers is supported by candidates only, so an invocation
+/// wallet card supports only the parts that the candidates do not cover, and the invocation
+/// wallet is observed only when such a part exists. An error in any step denies.
 pub fn evaluate<'a>(
     check: &Check<'a>,
     directory: &dyn Directory,
@@ -208,10 +218,11 @@ fn try_evaluate<'a>(
     }
     let mut usable = Vec::new();
     for candidate in check.candidates {
-        if is_usable(candidate, check, observations)? {
-            usable.push(candidate);
+        if is_usable(candidate, None, check, observations)? {
+            usable.push(*candidate);
         }
     }
+    let mut lent: Option<Vec<Candidate<'a>>> = None;
     let recipient = match check.principal {
         Some(pair) => Recipient::Set(vec![PrincipalPattern::Pair(PairPattern {
             issuer: PairPart::Text(pair.issuer.clone()),
@@ -231,32 +242,41 @@ fn try_evaluate<'a>(
         let part = &check.parts[index];
         let request = request_grant(part, recipient.clone())?;
         let withheld = check.principal.is_none() && withheld_from_anonymous(part.verb);
-        let mut covered = false;
-        for candidate in &usable {
-            if withheld && candidate.provenance == Provenance::Courtesy {
-                continue;
-            }
-            if allowed_by(
-                &candidate.card.grants,
-                &candidate.card.except,
-                &request,
-                part,
-                directory,
-                observations,
-            )? {
-                covered = true;
-                let support = Support {
-                    card: candidate.card,
-                    token: match candidate.provenance {
-                        Provenance::Token(token) => Some(token.id),
-                        _ => None,
-                    },
-                };
-                if !supports.contains(&support) {
-                    supports.push(support);
+        let mut cover = |candidates: &[Candidate<'a>]| -> Result<bool, EvaluationError> {
+            let mut covered = false;
+            for candidate in candidates {
+                if withheld && candidate.provenance == Provenance::Courtesy {
+                    continue;
+                }
+                if allowed_by(
+                    &candidate.card.grants,
+                    &candidate.card.except,
+                    &request,
+                    part,
+                    directory,
+                    observations,
+                )? {
+                    covered = true;
+                    let support = Support {
+                        card: candidate.card,
+                        token: match candidate.provenance {
+                            Provenance::Token(token) => Some(token.id),
+                            _ => None,
+                        },
+                    };
+                    if !supports.contains(&support) {
+                        supports.push(support);
+                    }
                 }
             }
-        }
+            Ok(covered)
+        };
+        let covered = cover(&usable)? || {
+            if lent.is_none() {
+                lent = Some(usable_lent(check, observations)?);
+            }
+            cover(lent.as_deref().unwrap_or_default())?
+        };
         let mut capped = true;
         for limit in check.limits {
             capped &= allowed_by(
@@ -273,6 +293,27 @@ fn try_evaluate<'a>(
         }
     }
     Ok(Evaluation::Allow(supports))
+}
+
+/// The usable cards of the invocation wallet. A card confined to the wallet's own invocation is
+/// usable here.
+fn usable_lent<'a>(
+    check: &Check<'a>,
+    observations: &dyn Observations,
+) -> Result<Vec<Candidate<'a>>, EvaluationError> {
+    let mut lent = Vec::new();
+    if let Some(wallet) = check.invocation {
+        for card in wallet.cards() {
+            let candidate = Candidate {
+                card,
+                provenance: Provenance::Wallet,
+            };
+            if is_usable(&candidate, Some(wallet.invocation()), check, observations)? {
+                lent.push(candidate);
+            }
+        }
+    }
+    Ok(lent)
 }
 
 /// Whether the part's resource is in the form that matching assumes: the resource kind of the
@@ -378,12 +419,62 @@ impl Directory for Targets<'_> {
     }
 }
 
-/// Whether the candidate can give authority at all: no tombstone on it or its ancestors, every
-/// bound live, every condition met by the trusted source address, and a valid token. A card
-/// confined to an invocation or bound to its holder gives nothing here, because this check
-/// names no invocation and no holder lifetime.
+/// Whether a card may be used by code that runs for the attributed invocation, or by no
+/// invocation when `attributed` is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usability {
+    Usable,
+    /// A bound has ended, or the invocation that the card is confined to has its final outcome.
+    Ended,
+    /// The card is live, but it is confined to an invocation other than the attributed one.
+    ConfinedElsewhere,
+}
+
+/// The lifetime and confinement check that every use of a card passes: exercising its grants,
+/// deriving from it, attaching it, making a token from it, and carrying it in a call input or a
+/// result. Inspecting a card and revoking it under one's own authority are not uses.
+///
+/// A card ends at its first ended bound: a time bound at its instant, an agent bound when the
+/// agent has another lifetime or none, and an invocation bound at the invocation's final
+/// outcome. An unresolved `self` bound gives nothing. A confined card ends at the final outcome
+/// of its invocation, and only that invocation may use it. Every end is checked before the
+/// confinement, so [`Usability::ConfinedElsewhere`] names a card that is otherwise live.
+pub fn usable_here(
+    card: &Card,
+    attributed: Option<&InvocationRef>,
+    now: Timestamp,
+    observations: &dyn Observations,
+) -> Result<Usability, ObservationError> {
+    for bound in &card.bounds {
+        let ended = match bound {
+            Bound::Time(end) => now >= *end,
+            Bound::Agent {
+                agent_id,
+                fingerprint,
+            } => observations.agent_fingerprint(agent_id)? != Some(*fingerprint),
+            Bound::Invocation(invocation) => observations.invocation_ended(invocation)?,
+            Bound::SelfBound => true,
+        };
+        if ended {
+            return Ok(Usability::Ended);
+        }
+    }
+    Ok(match &card.confinement {
+        None => Usability::Usable,
+        Some(invocation) if observations.invocation_ended(invocation)? => Usability::Ended,
+        Some(invocation) if attributed == Some(invocation) => Usability::Usable,
+        Some(_) => Usability::ConfinedElsewhere,
+    })
+}
+
+/// Whether the candidate can give authority at all: no tombstone on it or its ancestors, usable
+/// by [`usable_here`] for `attributed`, every condition met by the trusted source address, and a
+/// valid token. A confined card gives authority only from the wallet of its invocation, which
+/// passes the invocation as `attributed`, and through a token: a token's presenter runs no code
+/// of the invocation, and the token gives authority until the card ends.
 fn is_usable(
     candidate: &Candidate<'_>,
+    attributed: Option<&InvocationRef>,
     check: &Check<'_>,
     observations: &dyn Observations,
 ) -> Result<bool, EvaluationError> {
@@ -392,7 +483,7 @@ fn is_usable(
         Mode::Request { source } => source.map(|ip| ip.to_canonical()),
         Mode::Execution => None,
     };
-    if card.revoked_at.is_some() || card.confinement.is_some() {
+    if card.revoked_at.is_some() {
         return Ok(false);
     }
     match (candidate.provenance, check.mode) {
@@ -420,19 +511,10 @@ fn is_usable(
             return Ok(false);
         }
     }
-    for bound in &card.bounds {
-        let live = match bound {
-            Bound::Time(end) => check.now < *end,
-            Bound::Agent {
-                agent_id,
-                fingerprint,
-            } => observations.agent_fingerprint(agent_id)? == Some(*fingerprint),
-            Bound::Invocation(invocation) => observations.invocation_live(invocation)?,
-            Bound::SelfBound => false,
-        };
-        if !live {
-            return Ok(false);
-        }
+    match usable_here(card, attributed, check.now, observations)? {
+        Usability::Usable => {}
+        Usability::ConfinedElsewhere if matches!(candidate.provenance, Provenance::Token(_)) => {}
+        Usability::Ended | Usability::ConfinedElsewhere => return Ok(false),
     }
     for id in std::iter::once(&card.id).chain(&card.ancestors) {
         if observations.revoked(id)? {
@@ -461,6 +543,10 @@ fn request_grant(part: &Part, recipient: Recipient) -> Result<Grant, EvaluationE
         PartTarget::Account(path) => OwnerPattern::Account(AccountPattern::Exact(path.clone())),
         PartTarget::Environment(place) => OwnerPattern::Environment(exact_environment(place)),
         PartTarget::Agent { agent_id, .. } => OwnerPattern::Agent(*agent_id),
+        PartTarget::AgentType(place) => OwnerPattern::AgentType {
+            environment: exact_environment(&place.environment),
+            agent_type: place.agent_type.clone(),
+        },
         PartTarget::Tool {
             environment,
             tool_name,

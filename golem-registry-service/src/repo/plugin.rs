@@ -5,8 +5,8 @@ use conditional_trait_gen::trait_gen;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{Pool, PoolApi};
+use golem_service_base::repo::RepoResult;
 use golem_service_base::repo::SqlDateTime;
-use golem_service_base::repo::{RepoResult, ResultExt};
 use indoc::indoc;
 use tracing::{Instrument, Span, info_span};
 use uuid::Uuid;
@@ -127,7 +127,7 @@ impl<DBP: Pool> DbPluginRepo<DBP> {
 #[golem_async_trait::region_simple]
 impl PluginRepo for DbPluginRepo<PostgresPool> {
     async fn create(&self, plugin: PluginRecord) -> RepoResult<Option<PluginRecord>> {
-        self.with_rw("create").fetch_one_as(
+        self.with_rw("create").fetch_optional_as(
             sqlx::query_as(indoc! {r#"
                 INSERT INTO plugins
                 (plugin_id, account_id, name, version,
@@ -138,6 +138,7 @@ impl PluginRepo for DbPluginRepo<PostgresPool> {
                  component_id, component_revision_id,
                  wasm_content_hash)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                ON CONFLICT DO NOTHING
                 RETURNING
                 plugin_id, account_id, name, version,
                 created_at, created_by, deleted_at, deleted_by,
@@ -163,7 +164,7 @@ impl PluginRepo for DbPluginRepo<PostgresPool> {
                 .bind(plugin.component_id)
                 .bind(plugin.component_revision_id)
                 .bind(plugin.wasm_content_hash),
-        ).await.none_on_unique_violation()
+        ).await
     }
 
     async fn delete(&self, plugin_id: Uuid, actor: Uuid) -> RepoResult<Option<PluginRecord>> {

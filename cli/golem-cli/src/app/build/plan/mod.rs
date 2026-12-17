@@ -877,6 +877,7 @@ mod tests {
                 agent_types: vec![],
                 tools: vec![],
                 tool_middlewares: vec![],
+                oplog_processor_config: None,
             },
         )]);
         let error = plan.check_selected_stage_cycles(&metadata).unwrap_err();
@@ -965,6 +966,7 @@ mod tests {
                 agent_types: Vec::new(),
                 tools: Vec::new(),
                 tool_middlewares: Vec::new(),
+                oplog_processor_config: None,
             },
         )]);
         assert_eq!(
@@ -1069,6 +1071,7 @@ mod tests {
                 agent_types: vec![],
                 tools: vec![],
                 tool_middlewares: vec![],
+                oplog_processor_config: None,
             },
         )]);
         assert_eq!(

@@ -211,7 +211,10 @@ impl OplogProcessorCallbacks {
 
     /// The installation parameters that point the processor at this server.
     pub fn plugin_parameters(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([("callback-url".to_string(), self.url())])
+        BTreeMap::from([(
+            "callback-url".to_string(),
+            serde_json::json!(self.url()).to_string(),
+        )])
     }
 
     /// The batches received so far.

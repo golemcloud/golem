@@ -45,6 +45,9 @@ async fn only_a_batch_that_read_moves_a_guest_search() {
         next_oplog_index: OplogIndex::INITIAL,
         current_component_revision: ComponentRevision::INITIAL,
         last_oplog_index: Some(idx(10)),
+        fingerprint: Some(golem_common::model::AgentFingerprint(
+            uuid::Uuid::from_u128(1),
+        )),
     };
     futures::stream::iter([
         Err(AGENT_OPERATION_PERMISSION_DENIED.to_string()),
@@ -57,6 +60,7 @@ async fn only_a_batch_that_read_moves_a_guest_search() {
         async move {
             assert!(!search.initialized);
             assert_eq!(search.last_oplog_index, None);
+            assert_eq!(search.fingerprint, None);
             assert_eq!(
                 guest_search_start(
                     at(5),
@@ -87,7 +91,17 @@ async fn only_a_batch_that_read_moves_a_guest_search() {
         next_oplog_index: idx(7),
         current_component_revision: ComponentRevision::try_from(2u64).unwrap(),
         last_oplog_index: Some(idx(10)),
+        fingerprint: Some(golem_common::model::AgentFingerprint(
+            uuid::Uuid::from_u128(1),
+        )),
     });
+    assert_eq!(
+        search.fingerprint,
+        Some(golem_common::model::AgentFingerprint(
+            uuid::Uuid::from_u128(1)
+        )),
+        "a batch that read fixes the incarnation of the search"
+    );
     assert!(search.initialized);
     assert_eq!(
         (
@@ -126,7 +140,17 @@ fn a_get_oplog_read_continues_from_a_revision_only_after_a_chunk() {
         next_oplog_index: OplogIndex::from_u64(4),
         current_component_revision: ComponentRevision::try_from(2u64).unwrap(),
         last_oplog_index: None,
+        fingerprint: Some(golem_common::model::AgentFingerprint(
+            uuid::Uuid::from_u128(1),
+        )),
     });
+    assert_eq!(
+        entry.fingerprint,
+        Some(golem_common::model::AgentFingerprint(
+            uuid::Uuid::from_u128(1)
+        )),
+        "a chunk fixes the incarnation of the read"
+    );
     assert_eq!(
         entry.continued(),
         Some(ComponentRevision::try_from(2u64).unwrap())

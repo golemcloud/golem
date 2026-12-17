@@ -1976,6 +1976,8 @@ mod tests {
             "keep_shape",
             "keep_error_text",
             "max_entry_bytes",
+            "follow_rpc",
+            "max_agents",
         ] {
             assert!(
                 properties.get(export).is_none(),

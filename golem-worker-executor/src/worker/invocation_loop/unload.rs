@@ -105,7 +105,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 true
             }
             RetryDecision::TryStop(timestamp) => {
-                if timestamp < *self.parent.last_resume_request.lock().await {
+                if self.parent.resumed_since(timestamp).await {
                     self.release_terminal_interrupt().await;
                     false
                 } else {
@@ -193,17 +193,24 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             .await;
     }
 
-    /// Stops the worker for a suspension requested at `requested_at`. A resume requested after
-    /// it, such as an RPC waiter's wake, could have found the worker still running before it
-    /// stopped, and did not start it; such a resume is repeated once the worker has stopped, with
-    /// the wake's own filter, so the worker does not wait for its next timed wake-up.
+    /// Stops the worker for a suspension requested at `requested_at`, and starts it again when a
+    /// resume published meanwhile (`restart_if_resumed_since`).
     pub(super) async fn stop_suspended(
         &self,
         requested_at: Timestamp,
         pending_live_invocations: PendingLiveInvocationDisposition,
     ) {
         self.stop_closed(None, None, pending_live_invocations).await;
-        if requested_at < *self.parent.last_resume_request.lock().await {
+        self.restart_if_resumed_since(requested_at).await;
+    }
+
+    /// Called after a stop for a suspension requested at `requested_at`. A resume published after
+    /// it, such as an RPC waiter's wake or a management resume, could have found the worker still
+    /// running before it stopped, and did not start it; such a resume is repeated once the worker
+    /// has stopped, with the wake's own filter, so the worker does not wait for its next timed
+    /// wake-up.
+    pub(super) async fn restart_if_resumed_since(&self, requested_at: Timestamp) {
+        if self.parent.resumed_since(requested_at).await {
             let deps = crate::services::UsesAllDeps::all(self.parent.as_ref()).clone();
             let waiter = crate::services::rpc_waiters::RpcWaiter {
                 owned_agent_id: self.parent.owned_agent_id.clone(),
@@ -303,17 +310,20 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Suspends the worker after the invocation loop exited
-    pub(super) async fn suspend_worker(&self, store: &Mutex<PrimaryStore<Ctx>>) {
+    pub async fn suspend_worker(&self, store: &Mutex<PrimaryRuntime<Ctx>>) {
         async {
             // Marking the worker as suspended
-            store.lock().await.data().set_suspended();
+            store.lock().await.with_data(|ctx| ctx.set_suspended());
             if self.parent.state_actor.lifecycle_is_closed() {
                 return;
             }
 
             // Making sure all pending commits are flushed
             // Make sure all pending commits are done
-            let worker = store.lock().await.data().get_public_state().worker();
+            let worker = store
+                .lock()
+                .await
+                .with_data(|ctx| ctx.get_public_state().worker());
             // A failed commit is a refused one, and gives the agent up.
             let _ = worker
                 .commit_oplog_and_update_state(CommitLevel::Always)

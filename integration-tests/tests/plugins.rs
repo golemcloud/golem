@@ -418,8 +418,15 @@ async fn assert_batches_run_as_the_installer(
                         refresh_component: false,
                         new_priority: Some(PluginPriority(1)),
                         new_parameters: Some(BTreeMap::from([
-                            ("callback-url".to_string(), callbacks.url()),
-                            ("updated".to_string(), "yes".to_string()),
+                            (
+                                "callback-url".to_string(),
+                                serde_json::json!(callbacks.url()).to_string(),
+                            ),
+                            (
+                                "settings".to_string(),
+                                serde_json::json!({"batchLimit": 9, "labels": ["updated"]})
+                                    .to_string(),
+                            ),
                         ])),
                     },
                 ))),
@@ -433,8 +440,8 @@ async fn assert_batches_run_as_the_installer(
         assert_eq!(plugins.len(), 1, "{plugins:?}");
         assert_eq!(plugins[0].priority, PluginPriority(1));
         assert_eq!(
-            plugins[0].parameters.get("updated").map(String::as_str),
-            Some("yes")
+            serde_json::from_str::<serde_json::Value>(&plugins[0].parameters["settings"])?,
+            serde_json::json!({"batchLimit": 9, "labels": ["updated"]})
         );
         assert_eq!(plugins[0].installed_by, installer.account_id);
         updated
@@ -1483,7 +1490,7 @@ async fn oplog_processor_partial_plugin_failure(
             1,
             BTreeMap::from([(
                 "callback-url".to_string(),
-                "http://127.0.0.1:1/fail".to_string(),
+                serde_json::json!("http://127.0.0.1:1/fail").to_string(),
             )]),
         )
         .store()
@@ -1905,7 +1912,8 @@ async fn a_guest_oplog_read_records_no_installation_parameters(
     let processor = OplogProcessorPlugin::register(&user, &env.id, PLUGIN_NAME).await?;
 
     let mut parameters = callbacks.plugin_parameters();
-    parameters.insert("marker".to_string(), MARKER.to_string());
+    let settings = serde_json::json!({"batchLimit": 7, "labels": [MARKER]}).to_string();
+    parameters.insert("settings".to_string(), settings.clone());
     let component = user
         .component(&env.id, "golem_it_host_api_tests_release")
         .name("golem-it:host-api-tests")
@@ -1946,7 +1954,7 @@ async fn a_guest_oplog_read_records_no_installation_parameters(
     assert!(
         create.initial_active_plugins.iter().any(|plugin| {
             plugin.plugin_name == PLUGIN_NAME
-                && plugin.parameters.get("marker").map(String::as_str) == Some(MARKER)
+                && plugin.parameters.get("settings") == Some(&settings)
         }),
         "{create:?}"
     );
@@ -2205,6 +2213,21 @@ async fn deactivating_a_processor_stops_delivery_for_one_agent_only(
     let deactivated_at = index_of(&|e| matches!(e, PublicOplogEntry::DeactivatePlugin(_)));
     let activated_at = index_of(&|e| matches!(e, PublicOplogEntry::ActivatePlugin(_)));
     assert!(deactivated_at < activated_at);
+    // Both entries name the user who sent the request, in both roles.
+    for entry in &oplog {
+        let requester = match &entry.entry {
+            PublicOplogEntry::DeactivatePlugin(params) => &params.requester,
+            PublicOplogEntry::ActivatePlugin(params) => &params.requester,
+            _ => continue,
+        };
+        assert!(
+            matches!(&requester.original,
+                golem_common::model::caller::PublicPrincipal::Account(account)
+                    if account.account_id == user.account_id),
+            "{requester:?}"
+        );
+        assert_eq!(requester.immediate, requester.original);
+    }
     let finished_during = oplog
         .iter()
         .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))

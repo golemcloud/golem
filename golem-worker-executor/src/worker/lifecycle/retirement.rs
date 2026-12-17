@@ -14,12 +14,20 @@
 
 use crate::worker::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetirementMode {
+    DrainProjections,
+    Immediate,
+}
+
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Records retirement without taking the lifecycle lock. Owner writes stop immediately;
     /// `interrupt_and_retire` carries out the shared stop after that lock is released.
     pub(crate) fn record_retirement(&self, kind: InterruptKind, reason: RetirementReason) {
         self.owner_retirement.get_or_init(|| OwnerRetirement {
             kind,
+            execution_stopped: tokio::sync::watch::channel(None).0,
+            projection_drain_cancelled: CancellationToken::new(),
             stop: tokio::sync::OnceCell::new(),
         });
         // The lost shard is known before any stop that the retirement causes, so an upload that
@@ -34,6 +42,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     None => false,
                 });
         self.owner_retirement_requested.cancel();
+        self.durable_stream_producer.close_projection_admission();
         // A requested retirement keeps the producer until its stop has let an interrupted
         // invocation record its streaming-session terminal (`quiesce_for_owner_retirement`).
         if self.retired_for_lost_shard() {
@@ -143,7 +152,37 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         interrupt: InterruptKind,
         reason: RetirementReason,
     ) -> Result<(), WorkerExecutorError> {
+        self.retire_owner(interrupt, reason, RetirementMode::Immediate)
+            .await
+    }
+
+    /// Acknowledges stopped execution while the owned retirement finishes admitted projections.
+    pub async fn interrupt_and_drain_projections(
+        self: &Arc<Self>,
+        interrupt: InterruptKind,
+    ) -> Result<(), WorkerExecutorError> {
+        self.retire_owner(
+            interrupt,
+            RetirementReason::Requested,
+            RetirementMode::DrainProjections,
+        )
+        .await
+    }
+
+    async fn retire_owner(
+        self: &Arc<Self>,
+        interrupt: InterruptKind,
+        reason: RetirementReason,
+        mode: RetirementMode,
+    ) -> Result<(), WorkerExecutorError> {
         self.record_retirement(interrupt, reason);
+        let retirement = self
+            .owner_retirement
+            .get()
+            .expect("the retirement was recorded above");
+        if mode == RetirementMode::Immediate {
+            retirement.projection_drain_cancelled.cancel();
+        }
         if matches!(interrupt, InterruptKind::ShardLost) {
             // Signalled first, so a running guest leaves wasmtime even when a deletion owns the
             // stop or this generation is no longer the cached one. The ack is not awaited: a
@@ -161,33 +200,62 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         {
             self.evict_failed_deletion().await;
         }
-        let retirement = self
-            .owner_retirement
-            .get()
-            .expect("the retirement was recorded above");
         let interrupt = retirement.kind;
-        retirement
+        let completion = retirement
             .stop
             .get_or_init(|| {
                 std::future::ready({
                     let worker = self.clone();
+                    let execution_stopped = retirement.execution_stopped.clone();
+                    let drain_cancelled = retirement.projection_drain_cancelled.clone();
                     let task = tokio::spawn(async move {
-                        let mut cleanup = worker.owner_cleanup.lock().await;
-                        if worker.deletion_owns_retirement().await {
-                            return worker.retirement_result();
+                        let outcome = async {
+                            let cleanup = worker.owner_cleanup.lock().await;
+                            if worker.deletion_owns_retirement().await
+                                || *cleanup == OwnerCleanupState::Retired
+                                || !worker.is_current_cached_owner().await
+                            {
+                                return worker.retirement_result();
+                            }
+                            worker.stop_for_owner_retirement(Some(interrupt)).await?;
+                            // Only a drain that waits for a client acknowledges early; otherwise
+                            // the acknowledgement follows the whole retirement, removal from the
+                            // active agents included.
+                            if worker.durable_stream_producer.has_open_projections() {
+                                execution_stopped.send_replace(Some(Ok(())));
+                            }
+                            drop(cleanup);
+                            // Projection may wait on transport capacity. Neither the management
+                            // acknowledgement nor destructive retirement may wait for that client.
+                            worker
+                                .durable_stream_producer
+                                .wait_for_projections(&drain_cancelled)
+                                .await;
+                            let mut cleanup = worker.owner_cleanup.lock().await;
+                            if worker.deletion_owns_retirement().await
+                                || *cleanup == OwnerCleanupState::Retired
+                                || !worker.is_current_cached_owner().await
+                            {
+                                return worker.retirement_result();
+                            }
+                            let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
+                            worker
+                                .finish_owner_retirement(forwarding.as_deref())
+                                .await?;
+                            worker.remove_from_active_agents().await;
+                            *cleanup = OwnerCleanupState::Retired;
+                            worker.retirement_result()
                         }
-                        if *cleanup == OwnerCleanupState::Retired
-                            || !worker.is_current_cached_owner().await
-                        {
-                            return worker.retirement_result();
-                        }
-                        let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
-                        worker
-                            .quiesce_for_owner_retirement(Some(interrupt), forwarding.as_deref())
-                            .await?;
-                        worker.remove_from_active_agents().await;
-                        *cleanup = OwnerCleanupState::Retired;
-                        worker.retirement_result()
+                        .await;
+                        execution_stopped.send_if_modified(|receipt| {
+                            if receipt.is_none() {
+                                *receipt = Some(outcome.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        outcome
                     });
                     async move {
                         task.await.map_err(|error| {
@@ -201,13 +269,42 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 })
             })
             .await
-            .clone()
-            .await
+            .clone();
+        if mode == RetirementMode::Immediate {
+            completion.await
+        } else {
+            let mut receipt = retirement.execution_stopped.subscribe();
+            tokio::select! {
+                result = completion => result,
+                result = async {
+                    loop {
+                        if let Some(result) = receipt.borrow_and_update().clone() {
+                            return result;
+                        }
+                        if receipt.changed().await.is_err() {
+                            // Without a receipt, the completion of the retirement decides.
+                            return std::future::pending().await;
+                        }
+                    }
+                } => {
+                    result?;
+                    self.retirement_result()
+                }
+            }
+        }
     }
     pub(in crate::worker) async fn quiesce_for_owner_retirement(
         self: &Arc<Self>,
         interrupt: Option<InterruptKind>,
         forwarding: Option<&ForwardingOplog>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.stop_for_owner_retirement(interrupt).await?;
+        self.finish_owner_retirement(forwarding).await
+    }
+
+    async fn stop_for_owner_retirement(
+        self: &Arc<Self>,
+        interrupt: Option<InterruptKind>,
     ) -> Result<(), WorkerExecutorError> {
         if let Some(interrupt) = interrupt {
             self.set_interrupting(interrupt).await?;
@@ -223,9 +320,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             PendingLiveInvocationDisposition::Fail,
         )
         .await;
-        // Retired after the stop: the interrupted invocation writes the terminal of its
-        // streaming session through this producer while the stop unwinds it.
-        let retirement = self.retire_durable_stream_producer();
         if let WorkerInstance::CleanupFailed(error) = self.instance.lock().await.state() {
             return Err(error.clone());
         }
@@ -246,6 +340,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         self.join_interrupt_establishment().await?;
         self.durable_stream_attachment_reconciler.stop().await;
+        Ok(())
+    }
+
+    async fn finish_owner_retirement(
+        &self,
+        forwarding: Option<&ForwardingOplog>,
+    ) -> Result<(), WorkerExecutorError> {
+        let retirement = self.retire_durable_stream_producer();
         let lost_shard = self.retired_for_lost_shard();
         // A lost shard's producer and lifecycle writes are refused, which changes nothing about
         // the stop that follows.

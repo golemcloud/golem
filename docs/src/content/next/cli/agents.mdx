@@ -5,7 +5,7 @@ import { Callout } from "nextra/components"
 Using `golem agent` command you can:
 
 - Start and stop agent
-- Interrupt and resume agents
+- Resume agents and simulate crashes
 - Invoke agent function
 - Get agent stdout, stderr and logs
 - Update agents
@@ -118,6 +118,18 @@ golem agent stream 'CounterAgent("my-counter")'
 
 By default, the `invoke` command streams the agent's output. Use the `--no-stream` option to disable this.
 
+## Reading recorded agent logs
+
+The oplog records the agent's stdout, stderr and log output. The `agent log` command reads this recorded output from the start of the oplog that the server still keeps, and exits. It does not load the agent, so it also shows the output of an unloaded or failed agent:
+
+```shell copy
+golem agent log 'CounterAgent("my-counter")'
+```
+
+Each line shows the invocation that wrote it. Background work that an invocation left running keeps that invocation, also when it writes after the invocation returned, while another invocation runs or while none runs. The live output of `agent stream` shows each write with the invocation that runs at that moment, or with none, so a recorded line can name a different invocation than the live stdout of the same moment.
+
+With `--page`, the command reads one page and prints the cursor of the next page; pass it back with `--cursor` to read the next page. A page can end early when the server's scan budget ends the read, so a page with a cursor can have fewer entries, or none. An entry that is too large for a page shows its oplog index; `golem agent oplog --from <index>` reads it in full.
+
 ## Agent update
 
 To update the agent to a specific component revision, use the `agent update` command:
@@ -126,14 +138,15 @@ To update the agent to a specific component revision, use the `agent update` com
 golem agent update 'CounterAgent("my-counter")' auto 2
 ```
 
-## Interrupt and resume agents
+## Resume agents
 
-If you want to interrupt and later resume a long-running agent you can use `interrupt` and `resume` commands:
+Golem interrupts an agent on its own, for example to clean up an unfinished HTTP request. An interrupted agent continues when it is next used. To continue a suspended, interrupted, or retrying agent at once, use the `resume` command:
 
 ```shell copy
-golem agent interrupt 'CounterAgent("my-counter")'
 golem agent resume 'CounterAgent("my-counter")'
 ```
+
+A running invocation cannot be stopped from the CLI. To stop all work of an agent, delete the agent.
 
 ## Testing crash recovery
 
@@ -141,6 +154,12 @@ There is a special command to simulate a crash on an agent:
 
 ```shell copy
 golem agent simulate-crash 'CounterAgent("my-counter")'
+```
+
+The command asks for confirmation first. Pass `--yes` (`-Y`) to answer it, for example in a script. A non-interactive run without `--yes` exits with an error and does not crash the agent:
+
+```shell copy
+golem agent simulate-crash 'CounterAgent("my-counter")' --yes
 ```
 
 ## Deleting agents
@@ -151,12 +170,16 @@ Idle agents are not actively consuming resources but they take storage as their 
 golem agent delete 'CounterAgent("my-counter")'
 ```
 
-This command deletes agent state.
+This command deletes agent state. It asks for confirmation first. Pass `--yes` (`-Y`) to answer it, for example in a script. A non-interactive run without `--yes` exits with an error and deletes nothing:
+
+```shell copy
+golem agent delete 'CounterAgent("my-counter")' --yes
+```
 
 Please note that a next invocation to the same agent will recreate it with fresh state:
 
 ```shell
-golem agent delete 'CounterAgent("my-counter")'
+golem agent delete 'CounterAgent("my-counter")' --yes
 golem agent invoke 'CounterAgent("my-counter")' value
 ```
 
@@ -263,16 +286,19 @@ The terms and fields are interpreted in the following way:
 | `GrowMemory`                                                 | `grow-memory`                                                                                                                                                 |
 | `CreateResource`                                             | `create-resource`                                                                                                                                             |
 | `DropResource`                                               | `drop-resource`                                                                                                                                               |
-| `Log`                                                        | `log`, match on context, match on message                                                                                                                     |
+| `Log`                                                        | `log`, match on context, match on message, match on invocation ID |
 | `Restart`                                                    | `restart`                                                                                                                                                     |
-| `Resumed`                                                    | `resumed`                                                                                                                                                     |
-| `ActivatePlugin`                                             | `activate-plugin`                                                                                                                                             |
-| `DeactivatePlugin`                                           | `deactivate-plugin`                                                                                                                                           |
-| `Revert`                                                     | `revert`                                                                                                                                                      |
-| `CancelPendingInvocation`                                    | `cancel`, `cancel-invocation`, match on idempotency key                                                                                                       |
+| `Resumed`                                                    | `resumed`, match on the requester (see below)                                                                                                                 |
+| `ActivatePlugin`                                             | `activate-plugin`, match on the requester (see below)                                                                                                         |
+| `DeactivatePlugin`                                           | `deactivate-plugin`, match on the requester (see below)                                                                                                       |
+| `Revert`                                                     | `revert`, match on the requester (see below)                                                                                                                  |
+| `SimulatedCrash`                                             | `simulated-crash`, match on the requester (see below)                                                                                                         |
+| `ResumeRequested`                                            | `resume-requested`, match on the requester (see below)                                                                                                        |
+| `CancelPendingInvocation`                                    | `cancel`, `cancel-invocation`, match on idempotency key, match on the requester (see below)                                                                   |
 | `SetRetryPolicy` / `RemoveRetryPolicy`                       | `set-retry-policy` / `remove-retry-policy`                                                                                                                    |
 | `Snapshot`                                                   | `snapshot`                                                                                                                                                    |
 | `SnapshotConfirmed`                                          | `snapshot-confirmed` |
+| `PeriodicSnapshotRejections`                                | `periodic-snapshot-rejections` |
 | `SpanClosed`                                                 | `span-closed` |
 | `RpcWaiterRegistered` / `RpcWaitersWoken`                   | `rpc-waiter-registered` / `rpc-waiters-woken`; match on the invocation ID, and on the waiter's agent ID for `rpc-waiter-registered` |
 | `OplogProcessorCheckpoint`                                   | `oplog-processor-checkpoint`                                                                                                                                  |
@@ -289,7 +315,9 @@ The cases marked with **(\*)** support paths into typed values. For host calls, 
 
 Invocation entries also match on their caller. A bare term matches the kind (`user`, `account`, `agent`, `tool` or `anonymous`), the issuer and the subject of both roles, so `account` matches every call that an account made. The fields `caller`, `original`, `immediate`, `caller.original` and `caller.immediate` restrict the match, for example `original:bob` or `caller.immediate:agent`. Claims never match.
 
-Update entries also match on their requester: a `PendingUpdate` entry, and the manual update of an `AgentInvocationStarted` or `PendingAgentInvocation` entry. A bare term and the fields `original` and `immediate` match the requester as they match a caller, so `account` also matches every update that an account requested. The fields `requester`, `requester.original` and `requester.immediate` match only the requester, for example `requester:account`. The field `caller` does not match a requester.
+Update and control entries also match on their requester, the caller of the request: a `PendingUpdate` entry, the manual update of an `AgentInvocationStarted` or `PendingAgentInvocation` entry, and the `Resumed`, `ResumeRequested`, `CancelPendingInvocation`, `SimulatedCrash`, `Revert`, `ActivatePlugin` and `DeactivatePlugin` entries. A bare term and the fields `original` and `immediate` match the requester as they match a caller, so `account` also matches every update and every control that an account requested. The fields `requester`, `requester.original` and `requester.immediate` match only the requester, for example `requester:account`. The field `caller` does not match a requester. The query `requester:/.+/` finds every control and every update request.
+
+A control writes its requester on the entry that records its effect: a resume that continues an interrupted invocation on `Resumed`, an invocation cancel on each `CancelPendingInvocation` that it writes, and a simulated crash on a `SimulatedCrash` entry before the restart. Every other accepted resume writes a `ResumeRequested` entry before it starts or wakes the agent: a resume of a suspended, idle or retrying agent, a forced resume, and a resume of an interrupted agent without running work. `ResumeRequested` changes no status. A resume that the executor does not accept writes no entry, but it can still cancel a suspension that the agent requested and has not yet carried out. A `Resumed` or `CancelPendingInvocation` entry without a requester records internal work, such as the cancel that cleans up an unfinished HTTP session. An `Interrupted` entry records only its time: only Golem interrupts an agent, for example to delete an environment or to clean up an unfinished HTTP session. A control that the agent refuses or ignores, such as a resume of a failed agent, leaves no entry.
 
 Span information belongs to host-call entries, not separate `StartSpan`, `FinishSpan`, or `SetSpanAttribute` entries:
 
@@ -348,6 +376,18 @@ golem invocation cancel --agent 'CounterAgent("my-counter")' --idempotency-key m
 ```
 
 A running invocation cannot be cancelled. An invocation that already finished keeps its result, also while the background work it started still runs.
+
+### Tracing the calls of an invocation
+
+`golem invocation trace` shows the call tree below an invocation: the agent methods that it called, awaited or with `trigger` and `schedule`, the tools that its code called, and the calls that those made in turn:
+
+```shell copy
+golem invocation trace '<agent ID>.<UUID>'
+```
+
+The trace follows the calls that each oplog records, one agent at a time. Each agent of the tree needs `oplog : read`. An agent that you may not read shows as `opaque`: the trace shows how its caller called it, and nothing below it. The trace reads the calls of an invocation up to its `AgentInvocationFinished` or `AgentInvocationFailed` entry, or, when that entry has `awaitsSettlement`, up to its `AgentInvocationSettled` entry. A node is `partial` when the scan budget of the server ran out before the trace read all of its calls, or before it read whether the callee accepted a trigger or a schedule, or when its terminal entry awaits a settlement that the oplog does not have yet. A node is also `partial` when the trace needs an oplog entry larger than the entry limit of an oplog export (16 MiB), or when it does not find the start of the invocation and early entries of the agent's oplog expired. A node is `not-started` when the invocation is pending or scheduled, when the callee did not accept the call, or when the host denied the call before it ran. An awaited call shows the callee's invocation ID only when the callee's oplog has the start of that invocation; otherwise its node is `partial` and has no ID, for example when the callee was deleted and created again after the call. A trigger or a schedule shows the invocation ID that the call recorded. When the callee was deleted and created again after the call and its oplog has no start of that invocation, the node is `partial`, not `not-started`. `--max-nodes` (default 100) limits the number of nodes in the tree; a node whose calls did not fit is `partial`.
+
+A tool that agent code calls runs in the oplog of the agent that hosts it, and shows as a node of that agent with the index of its `Start` entry.
 
 ## Shell access
 

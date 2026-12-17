@@ -3449,6 +3449,7 @@ tools:
                 agent_types: vec![],
                 tools: vec![],
                 tool_middlewares: vec![adapter],
+                oplog_processor_config: None,
             },
         );
         let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
@@ -3473,6 +3474,7 @@ tools:
                     agent_types: vec![],
                     tools: vec![],
                     tool_middlewares: vec![],
+                    oplog_processor_config: None,
                 },
             );
         }
@@ -3483,6 +3485,7 @@ tools:
                 agent_types: vec![],
                 tools: vec![],
                 tool_middlewares: vec![presenting_adapter()],
+                oplog_processor_config: None,
             },
         );
         assert!(
@@ -3579,6 +3582,7 @@ bridge:
                                 agent_types: vec![],
                                 tools: vec![],
                                 tool_middlewares: vec![],
+                                oplog_processor_config: None,
                             },
                         )
                     })
@@ -3751,6 +3755,7 @@ tools:
                 (
                     ComponentName("app:consumer".into()),
                     ExtractedComponentMetadata {
+                        oplog_processor_config: None,
                         agent_types: if owner == "agent-rpc" {
                             vec![agent_type("Consumer")]
                         } else {
@@ -3766,6 +3771,7 @@ tools:
                         agent_types: vec![],
                         tools: vec![],
                         tool_middlewares: vec![presenting_adapter()],
+                        oplog_processor_config: None,
                     },
                 ),
             ]);
@@ -3773,6 +3779,7 @@ tools:
                 extracted.insert(
                     ComponentName("app:owner".into()),
                     ExtractedComponentMetadata {
+                        oplog_processor_config: None,
                         agent_types: if owner == "nested-baseline" {
                             vec![]
                         } else {
@@ -3886,6 +3893,7 @@ agents:
                         agent_types: vec![agent_type(agent)],
                         tools: vec![],
                         tool_middlewares: vec![],
+                        oplog_processor_config: None,
                     };
                     let mut extracted = BTreeMap::from([
                         (ComponentName("app:first".into()), metadata("First")),
@@ -3896,6 +3904,7 @@ agents:
                                 agent_types: vec![],
                                 tools: vec![],
                                 tool_middlewares: vec![presenting_adapter(), transparent],
+                                oplog_processor_config: None,
                             },
                         ),
                     ]);

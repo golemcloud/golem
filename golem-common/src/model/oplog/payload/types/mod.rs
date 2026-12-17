@@ -39,11 +39,13 @@ pub use crate::base_model::tool::{
     SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
     SerializableToolRpcError,
 };
+use crate::model::agent_secret::AgentSecretRevision;
 use crate::model::component::ComponentRevision;
+use crate::model::deployment::DeploymentRevision;
 use crate::model::environment::EnvironmentId;
 use crate::model::{AgentId, AgentStatus, RdbmsPoolKey};
 use crate::schema::TypedSchemaValue;
-use crate::schema::schema_value::SchemaValue;
+use crate::schema::schema_value::{SchemaValue, SecretOwner};
 use crate::schema::tool::DiscoveredTool;
 
 #[derive(
@@ -142,6 +144,8 @@ pub enum SecretEgressError {
     DestinationRejected,
     #[error("secret stand-in is unavailable for this holder")]
     StandInUnavailable,
+    #[error("secret egress was refused: {}", .0.literal())]
+    Canonical(super::egress_auth::EgressAuthKind),
 }
 
 #[derive(
@@ -589,6 +593,65 @@ pub struct SerializableP3HttpClientSend {
     pub path_with_query: Option<String>,
     pub headers: HashMap<String, Vec<Vec<u8>>>,
     pub options: Option<SerializableP3HttpRequestOptions>,
+    pub substitutions: Vec<SecretSubstitution>,
+}
+
+/// A pinned secret reference and its use in a request, without credential material.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct SecretSubstitution {
+    pub environment_id: EnvironmentId,
+    pub owner: SecretOwner,
+    pub secret_id: Uuid,
+    pub path: Vec<String>,
+    pub revision: AgentSecretRevision,
+    pub location: SecretSubstitutionLocation,
+    pub auth: Option<SecretSubstitutionAuth>,
+    pub deployment_revision: Option<DeploymentRevision>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SecretSubstitutionLocation {
+    Header(String),
+    Path,
+    Query,
+    UserInfo,
+    BasicHeader,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SecretSubstitutionAuth {
+    Basic,
+    OAuthClientCredentials,
+    AwsSigV4,
+    GolemIdentity,
 }
 
 /// Serializable form of a p3 request `Scheme`. `http::uri::Scheme` only ever
@@ -1373,6 +1436,7 @@ pub enum SerializableWebsocketError {
     Closed(Option<SerializableWebsocketCloseInfo>),
     Other(String),
     SessionLost,
+    EgressAuth(super::egress_auth::EgressAuthKind),
 }
 
 #[derive(

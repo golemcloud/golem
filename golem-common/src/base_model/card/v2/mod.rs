@@ -56,8 +56,11 @@ macro_rules! text_codec {
 
 mod card_id;
 mod containment;
+mod defaults;
+mod delivery;
 mod evaluation;
 mod grant;
+mod invocation_wallet;
 mod owner;
 mod parsing;
 mod pattern;
@@ -65,8 +68,11 @@ mod types;
 
 pub use card_id::*;
 pub use containment::*;
+pub use defaults::*;
+pub use delivery::*;
 pub use evaluation::*;
 pub use grant::*;
+pub use invocation_wallet::*;
 pub use owner::*;
 pub use parsing::ParseError;
 pub use pattern::*;
@@ -74,6 +80,10 @@ pub use types::*;
 
 #[cfg(test)]
 mod containment_tests;
+#[cfg(test)]
+mod defaults_tests;
+#[cfg(test)]
+mod delivery_tests;
 #[cfg(test)]
 mod evaluation_tests;
 #[cfg(test)]

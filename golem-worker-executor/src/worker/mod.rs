@@ -61,13 +61,14 @@ mod durable_stream_producer;
 mod external_reads;
 mod resident_queue;
 pub use durable_stream_producer::EphemeralResponseLease;
+pub use durable_stream_producer::SessionProjectionLease;
+pub use streaming::QueuedResume;
 pub mod durable_stream_slots;
 pub use durable_stream_slots::{
     AppendStreamSlotOutcome, AppendStreamSlotPayload, AppendToStreamSlotRequest,
     AppendToStreamSlotResult, CreateStreamSessionResult, ExportStreamControlRequest,
-    ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotResult,
-    StreamSessionCreationIntent, StreamSlotItem, StreamSlotItemContent, StreamSlotProducer,
-    StreamSlotReadAdmission,
+    ExportStreamControlResult, ReadStreamSlotRequest, ReadStreamSlotResult, StreamSlotItem,
+    StreamSlotItemContent, StreamSlotProducer, StreamSlotReadAdmission,
 };
 pub mod entity_invocation;
 pub mod entity_slot;
@@ -255,7 +256,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, info, span, warn};
 use uuid::Uuid;
 use wasmtime::Store;
-use wasmtime::component::Instance;
 
 pub const PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT: &str =
     "permission card transfer payload conflict";
@@ -264,7 +264,6 @@ pub const PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH: &str = "install-recipient-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WorkerCreationMode {
     ComponentAgent,
-    EphemeralExternalTool,
     OplogProcessor,
     StandaloneTool,
 }
@@ -406,7 +405,6 @@ impl WorkerCreationMode {
     fn owner_kind(self) -> OwnerKind {
         match self {
             Self::ComponentAgent => OwnerKind::ComponentAgent,
-            Self::EphemeralExternalTool => OwnerKind::EphemeralExternalTool,
             Self::OplogProcessor => OwnerKind::OplogProcessor,
             Self::StandaloneTool => OwnerKind::StandaloneTool,
         }
@@ -791,12 +789,14 @@ pub(crate) enum RetirementReason {
 /// under the worker lifecycle lock records the reason there; the stop starts once
 /// `interrupt_and_retire` runs.
 ///
-/// The interrupt is recorded once (the first wins), but the shard can be lost after that: an API
+/// The interrupt is recorded once (the first wins), but the shard can be lost after that: an
 /// interrupt or an environment unload may already be retiring the agent when its shard moves, and
 /// its waiters must still be sent to the new owner. So the lost shard is not part of this record:
 /// it is the watch of the worker, set once and later than the rest when it has to be.
 pub(super) struct OwnerRetirement {
     kind: InterruptKind,
+    execution_stopped: tokio::sync::watch::Sender<Option<Result<(), WorkerExecutorError>>>,
+    projection_drain_cancelled: CancellationToken,
     stop: tokio::sync::OnceCell<
         futures::future::Shared<
             futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>,
@@ -831,7 +831,6 @@ struct DurableStreamAttachmentReconciler {
 
 struct WorkerDurableStreamConsumerJournal<Ctx: WorkerCtx> {
     state_actor: Arc<state_actor::WorkerStateActor<Ctx>>,
-    status: Arc<arc_swap::ArcSwap<AgentStatusRecord>>,
     worker_service: Arc<dyn WorkerService>,
     owner: OwnedAgentId,
     mode: AgentMode,
@@ -1201,8 +1200,7 @@ struct RunningAgent<Runtime, Adapter: SandboxFilesystemAdapter = SandboxFilesyst
 }
 
 struct RunningAgentRuntime<Ctx: WorkerCtx> {
-    instance: Instance,
-    store: ObservedPrimaryStore<async_lock::Mutex<instance::PrimaryStore<Ctx>>>,
+    store: ObservedPrimaryStore<async_lock::Mutex<instance::PrimaryRuntime<Ctx>>>,
 }
 
 pub(crate) struct ObservedPrimaryStore<T> {

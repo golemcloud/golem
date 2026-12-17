@@ -33,9 +33,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 .get_last_known_status()
                 .await
                 .ephemeral_execution_begun;
-        if self.parent.initial_worker_metadata.owner_kind == OwnerKind::EphemeralExternalTool
-            || begun_ephemeral
-        {
+        if begun_ephemeral {
             // Core initialization has already entered the executable Store. Losing it
             // is terminal for an ephemeral owner, just as losing its invocation body is.
             if self
@@ -80,7 +78,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     self.stop_startup_retired().await;
                     return StartupStep::Stop;
                 }
-                if ts < *self.parent.last_resume_request.lock().await {
+                if self.parent.resumed_since(ts).await {
                     debug!(
                         "Suspend during instantiation ignored because there was a resume request since it"
                     );
@@ -96,6 +94,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         ),
                     )
                     .await;
+                    self.restart_if_resumed_since(ts).await;
                     StartupStep::Stop
                 }
             }

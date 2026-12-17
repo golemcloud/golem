@@ -16,9 +16,18 @@ use crate::Tracing;
 use crate::app::{Output, TestContext, cmd, flag};
 use golem_cli::{fs, versions};
 use indoc::formatdoc;
+use serde::Deserialize;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(Tracing);
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeployPlanView {
+    #[serde(rename = "$type")]
+    kind: String,
+    deployment_version: Option<String>,
+}
 
 #[cfg(not(windows))]
 mod platform {
@@ -258,6 +267,297 @@ async fn installed_agent_calls_tools_as_the_installer() -> anyhow::Result<()> {
         !result.contains(&publisher_env.id.0.to_string()),
         "{result}"
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("15 minutes")]
+async fn installed_agent_static_config_uses_installer_layers() -> anyhow::Result<()> {
+    use golem_cli::model::invoke_result_view::InvokeResultView;
+    use golem_common::schema::FromSchema;
+    use indoc::indoc;
+    use serde_json::Value;
+    use std::path::Path;
+
+    let mut ctx = TestContext::new();
+    ctx.add_env_var("CARGO_BUILD_JOBS", "2");
+    assert!(
+        ctx.cli(["new", "config-publisher", "--template", "rust", "--yes"])
+            .await
+            .success_or_dump()
+    );
+    ctx.cd("config-publisher");
+    fs::write_str(
+        ctx.cwd_path_join("src/counter_agent.rs"),
+        indoc! {r#"
+            use golem_rust::agentic::Config;
+            use golem_rust::{agent_definition, agent_implementation, ConfigSchema};
+
+            #[derive(ConfigSchema)]
+            pub struct Settings {
+                pub instructions: String,
+                pub greeting: String,
+            }
+
+            #[agent_definition]
+            pub trait InstalledConfigAgent {
+                fn new(name: String, #[agent_config] config: Config<Settings>) -> Self;
+                fn read(&self) -> String;
+            }
+
+            struct InstalledConfigAgentImpl { config: Config<Settings> }
+
+            #[agent_implementation]
+            impl InstalledConfigAgent for InstalledConfigAgentImpl {
+                fn new(_name: String, #[agent_config] config: Config<Settings>) -> Self { Self { config } }
+                fn read(&self) -> String {
+                    let settings = self.config.get().unwrap();
+                    format!("{} / {}", settings.instructions, settings.greeting)
+                }
+            }
+        "#},
+    )?;
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+            manifestVersion: {}
+            app: config-publisher
+            package: {{ name: config-agent, version: 1.0.0 }}
+            environments:
+              local: {{ server: local, componentPresets: debug, tools: {{ defaults: [] }} }}
+            components:
+              config-publisher:rust-main: {{ dir: ., templates: rust }}
+            agents:
+              InstalledConfigAgent:
+                config:
+                  instructions: Package instructions
+                  greeting: Package greeting
+        "#, versions::sdk::MANIFEST},
+    )?;
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(
+        ctx.cli(["package", "pack", "--output", "config-agent.tar"])
+            .await
+            .success_or_dump()
+    );
+    let archive = ctx.cwd_path_join("config-agent.tar");
+
+    ctx.cd("..");
+    fs::create_dir_all(ctx.cwd_path_join("config-installer"))?;
+    ctx.cd("config-installer");
+    std::fs::copy(archive, ctx.cwd_path_join("config-agent.tar"))?;
+    let manifest = ctx.cwd_path_join("golem.yaml");
+    fs::write_str(
+        &manifest,
+        formatdoc! {r#"
+            manifestVersion: {}
+            app: config-installer
+            environments:
+              local: {{ server: local, tools: {{ defaults: [] }} }}
+              preview: {{ server: local, tools: {{ defaults: [] }} }}
+            agents:
+              InstalledConfigAgent:
+                package: config-agent
+                config:
+                  instructions: Installer instructions
+                presets:
+                  app-env:preview:
+                    config:
+                      instructions: Preview instructions
+        "#, versions::sdk::MANIFEST},
+    )?;
+    assert!(
+        ctx.cli(["--environment", "local", "install", "./config-agent.tar"])
+            .await
+            .success_or_dump()
+    );
+    ctx.start_server().await;
+
+    let original = r#"InstalledConfigAgent("reader")"#;
+    let read_config = async |environment: &str, agent: &str| -> anyhow::Result<String> {
+        let invoked = ctx
+            .cli([
+                "--environment",
+                environment,
+                "--format",
+                "json",
+                cmd::AGENT,
+                cmd::INVOKE,
+                agent,
+                "read",
+                "--no-stream",
+            ])
+            .await;
+        assert!(invoked.success_or_dump(), "{environment}: {agent}");
+        let result = invoked.stdout_json::<InvokeResultView>();
+        Ok(String::from_value(
+            result[0].result_json.as_ref().unwrap().value(),
+        )?)
+    };
+
+    for (environment, instructions, layer) in [
+        ("local", "Installer instructions", "common"),
+        ("preview", "Preview instructions", "environment-presets"),
+    ] {
+        let inspected = ctx
+            .cli([
+                "--environment",
+                environment,
+                "--format",
+                "json",
+                "--show-secrets",
+                "config",
+                "list",
+                "--agent-type",
+                "InstalledConfigAgent",
+            ])
+            .await;
+        assert!(inspected.success_or_dump());
+        let documents = inspected.stdout_json::<Value>();
+        let report = documents
+            .iter()
+            .find(|doc| doc["$type"] == "config.list")
+            .unwrap();
+        let fields = report["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 2, "{environment}: {fields:?}");
+        let field = |name| {
+            fields
+                .iter()
+                .find(|field| {
+                    field["agentType"] == "InstalledConfigAgent"
+                        && field["path"] == serde_json::json!([name])
+                })
+                .unwrap()
+        };
+        let overridden = field("instructions");
+        assert_eq!(overridden["fill"], instructions, "{environment}");
+        let origin = &overridden["sources"][0]["origin"];
+        assert_eq!(
+            origin["layer"],
+            format!("agent:InstalledConfigAgent:{layer}"),
+            "{environment}"
+        );
+        assert!(origin["package"].is_null());
+        assert!(
+            Path::new(origin["file"].as_str().unwrap()).ends_with("config-installer/golem.yaml")
+        );
+        let instructions_path = if environment == "preview" {
+            serde_json::json!([
+                "agents",
+                "InstalledConfigAgent",
+                "presets",
+                "app-env:preview",
+                "config",
+                "instructions"
+            ])
+        } else {
+            serde_json::json!(["agents", "InstalledConfigAgent", "config", "instructions"])
+        };
+        assert_eq!(origin["path"], instructions_path, "{environment}");
+
+        let untouched = field("greeting");
+        assert_eq!(untouched["fill"], "Package greeting", "{environment}");
+        let origin = &untouched["sources"][0]["origin"];
+        assert_eq!(
+            origin["layer"], "agent:InstalledConfigAgent:package",
+            "{environment}"
+        );
+        assert_eq!(origin["package"]["source"], "config-agent.tar");
+        assert_eq!(
+            origin["path"],
+            serde_json::json!(["agents", "InstalledConfigAgent", "config", "greeting"])
+        );
+
+        assert!(
+            ctx.cli(["--environment", environment, cmd::DEPLOY, flag::YES])
+                .await
+                .success_or_dump()
+        );
+        assert_eq!(
+            read_config(environment, original).await?,
+            format!("{instructions} / Package greeting"),
+            "initial deployment in {environment}"
+        );
+    }
+
+    let installed_manifest = fs::read_to_string(&manifest)?;
+    fs::write_str(
+        &manifest,
+        installed_manifest.replace(
+            "instructions: Installer instructions",
+            "instructions: Revised installer instructions",
+        ),
+    )?;
+    assert!(
+        ctx.cli(["--environment", "local", cmd::DEPLOY, flag::YES])
+            .await
+            .success_or_dump()
+    );
+    assert_eq!(
+        read_config("local", r#"InstalledConfigAgent("fresh-reader")"#).await?,
+        "Revised installer instructions / Package greeting",
+        "fresh agent after redeploy"
+    );
+    assert_eq!(
+        read_config("local", original).await?,
+        "Installer instructions / Package greeting",
+        "original agent after redeploy"
+    );
+    assert!(
+        ctx.cli([
+            "--environment",
+            "local",
+            flag::YES,
+            cmd::AGENT,
+            "update",
+            original,
+            "auto",
+            "--await",
+        ])
+        .await
+        .success_or_dump(),
+        "explicit update of the original agent"
+    );
+    assert_eq!(
+        read_config("local", original).await?,
+        "Revised installer instructions / Package greeting",
+        "original agent after explicit update"
+    );
+
+    for (environment, valid_fill, path) in [
+        ("local", "Installer instructions", "config.instructions"),
+        (
+            "preview",
+            "Preview instructions",
+            "presets.app-env:preview.config.instructions",
+        ),
+    ] {
+        let valid_entry = format!("instructions: {valid_fill}");
+        assert!(installed_manifest.contains(&valid_entry));
+        fs::write_str(
+            &manifest,
+            installed_manifest.replace(&valid_entry, "instructions: [wrong]"),
+        )?;
+        let expected = format!("agents.InstalledConfigAgent.{path}: invalid supplied config value");
+        for command in [
+            &[cmd::DEPLOY, flag::YES][..],
+            &["config", "list", "--agent-type", "InstalledConfigAgent"][..],
+        ] {
+            let rejected = ctx
+                .cli(
+                    ["--environment", environment]
+                        .into_iter()
+                        .chain(command.iter().copied()),
+                )
+                .await;
+            let output = format!("{}\n{}", rejected.stdout_text(), rejected.stderr_text());
+            assert!(!rejected.success(), "{environment} {command:?}: {output}");
+            assert!(
+                output.contains(&expected),
+                "{environment} {command:?}: {output}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -525,6 +825,7 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                         (component_name): {
                             "wasmChanged": false,
                             "packageMetadataChanged": true,
+                            "oplogProcessorConfigChanged": false,
                             "componentConfigChanged": false,
                         }
                     },
@@ -1034,6 +1335,41 @@ async fn deploy_rejects_an_existing_version_before_it_changes_the_staging_area()
     assert!(output_contains(&plan, STAGE_IS_SAME));
 
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn plan_reports_the_version_resolved_from_a_git_tag() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    deploy_app_with_api_deployments(&mut ctx, false).await;
+    // Without the API deployments, the plan has deployment changes, so it reports the version.
+    write_manifest(&ctx, r#"{ git: { tagPattern: "v*" } }"#, false, false);
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+            .args(args)
+            .current_dir(ctx.cwd_path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "commit"]);
+    git(&["tag", "v2.0.0"]);
+
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    let plan = plan
+        .stdout_json::<DeployPlanView>()
+        .into_iter()
+        .find(|document| document.kind == "deploy.plan")
+        .unwrap();
+    assert_eq!(plan.deployment_version.as_deref(), Some("v2.0.0"));
 }
 
 #[test]

@@ -1,9 +1,10 @@
 # Bash built-in tool
 
 This standalone Golem application builds the `bash` component, which the registry provisions as
-the grantable `bash@0.3.2` system tool. It exports one command, `run`, for finite shell execution. A
-call accepts a starting directory and a script, runs the script in a fresh shell, then returns
-captured stdout, captured stderr, the exit code and the directory the script ended in.
+the grantable `bash@0.4.0` system tool. It exports two commands. `run` is for finite shell
+execution: a call accepts a starting directory and a script, runs the script in a fresh shell, then
+returns captured stdout, captured stderr, the exit code and the directory the script ended in.
+`session` is an interactive shell that reads its commands from the call's input stream.
 
 ## Enable and invoke
 
@@ -52,7 +53,7 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: bash
-      version: "0.3.2"
+      version: "0.4.0"
 agents:
   MyAgent:
     tools:
@@ -157,6 +158,45 @@ runs on it once the command has finished, so its output follows the command's. A
 until the descriptor closes or the script ends. Functions, ordinary
 subshells, `$(...)` and `select` are supported.
 No tasks, permissions or pending workflows outlast a call.
+
+### Interactive session
+
+```text
+session(stdin: stream, stdout: stream, stderr: stream) -> { exit_code: u8 }
+```
+
+A `session` call runs one shell, as `bash -i` does, that reads its commands from `stdin`. The shell
+keeps its directory, variables, functions, aliases, options, traps and history from one command to
+the next. It starts in `/` and reads no startup files. It writes its output to the call's `stdout`
+and `stderr` streams, not to a result.
+
+Before the shell reads a command, it writes its prompt to stdout. The prompt is `PS1` when a command
+sets it. Otherwise it is the agent's key and the directory, such as `Report("q3"):/data$ `, with
+`HOME` shown as `~`. An agent without a key shows its type and the last 8 characters of its ID, such
+as `Report[1ab1c5c7]:/$ `. The prompt shows control characters in a key as text and shortens a long
+key to 64 characters. A command that is not complete, such as an open quote, loop or here-document,
+or a line that ends in a backslash, makes the shell write `PS2` and read the next line.
+
+A command reads the input that follows it on `stdin`: `read name` reads the next line, not the
+shell. Commands see no terminal (`test -t 0` is false). Each command's output is written when the
+command ends. History stays in memory: `history` lists it, and the shell writes no history file.
+`set +o history` stops it, and `HISTSIZE`, set to a number of 0 or more, keeps that many of the last
+commands from the next line on. `HISTSIZE` is not set at the start, so history keeps every command.
+When history drops old commands, `history` numbers the rest from 1, where bash keeps counting. There
+is no job control, no `!` history expansion and no line editing. Background jobs that still run when
+a command ends are stopped, as at the end of a `run` call.
+
+An error ends its command, not the shell, as in `bash -i`. So does `exit` with operands after its
+status, such as `exit 1 2`: it ends the command line with status 2. The shell exits on `exit`, on
+`exec` of a command, after a failure under `set -e`, or at the end of `stdin`. On `exit` and at the
+end of `stdin` it writes `exit` to stderr, as bash does. It then runs its EXIT trap, and the call
+returns the exit status. `bash session` in a script is refused with exit code 2.
+
+If `stdin` fails, the shell ends as `bash -i` does when its terminal hangs up: the command that runs
+stops, the input that the shell has not read is lost, the EXIT trap runs, and the call returns 129.
+The shell sees the failure only after the data that the caller sent before it. When more than 64 KiB
+of that data waits, a command that does not read `stdin` keeps the failure unseen until the command
+ends.
 
 ## Implementation
 
@@ -617,12 +657,13 @@ as well.
 
 The independent workspace commits its own `Cargo.lock`. Forks are pinned by git revision in the
 workspace `[patch.crates-io]`; no local dependency overrides are required. Each pinned revision of
-a `golemcloud` fork carries a release tag in that fork (`golem-v1`, `golem-v2`, …). The tag names
+a `golemcloud` fork carries a release tag in that fork (`golem-v1`, `golem-v2`, …). A tag with a
+point, such as `golem-v4.1`, names a revision that builds on the tag before the point. The tag names
 the revision, and the revision stays the pin.
 
 | Dependency | Repository | Tag | Revision |
 |---|---|---|---|
-| Brush | `golemcloud/brush` | `golem-v2` | `518bd2f0ad68e3f2ea25beee4eb17e62ce694c1a` |
+| Brush | `golemcloud/brush` | `golem-v4.1` | `67a70a517adc798d84293c788351d38862408209` |
 | Coreutils | `golemcloud/coreutils` | `golem-v2` | `a90e83807f50171501d5d8f7da29469543b42e83` |
 | sed | `golemcloud/sed` | `golem-v1` | `794cb2bc9b00ba17432fda74f1bc74d0965e46dc` |
 | jaq-json, jaq-core, jaq-std | `golemcloud/jaq` | `golem-v1` | `c26f142e19128acda39f0c6668b38a581193b388` |

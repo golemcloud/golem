@@ -9,7 +9,7 @@ components:
       release:
         customCommands:
           copy:
-          - command: cp "{{ appRootDir }}/_build/wasm/release/benchmark_recovery_moonbit.agent.wasm" "{{ appRootDir }}/../../benchmark_recovery_moonbit.wasm"
+          - command: cp ../_build/wasm/release/benchmark_recovery_moonbit.agent.wasm ../../../benchmark_recovery_moonbit.wasm
 
 environments:
   local:

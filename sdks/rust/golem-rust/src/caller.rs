@@ -48,7 +48,8 @@ macro_rules! rule_8_message {
 /// [`PrincipalRef::parse`], is `("<issuer>","<subject>")`, and the parser refuses every other
 /// spelling.
 ///
-/// As method data it is the named record `principal-ref { issuer, subject }`.
+/// As method data it is the named record `principal-ref { issuer, subject }`. With serde, as in
+/// a default snapshot, it is the object `{ "issuer": ..., "subject": ... }`.
 #[derive(
     Clone,
     Debug,
@@ -62,6 +63,10 @@ macro_rules! rule_8_message {
     IntoWire,
     FromWire,
     WireSchema,
+)]
+#[cfg_attr(
+    any(feature = "json", feature = "export_golem_agentic"),
+    derive(serde::Serialize, serde::Deserialize)
 )]
 #[schema(named = "principal-ref")]
 pub struct PrincipalRef {

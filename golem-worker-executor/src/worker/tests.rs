@@ -788,6 +788,109 @@ fn recovery_error_classification_keeps_only_transient_failures_retryable() {
 }
 
 #[test]
+fn sandbox_creation_failures_require_host_recovery_and_keep_cleanup_failures() {
+    use crate::filesystem::sandbox::FilesystemStorageError;
+    use crate::services::agent_filesystem::CreateFailure;
+    use std::io::{Error, ErrorKind};
+
+    let errors = vec![
+        Error::from(ErrorKind::PermissionDenied),
+        Error::from(ErrorKind::ReadOnlyFilesystem),
+        Error::from(ErrorKind::InvalidData),
+        Error::from(ErrorKind::TimedOut),
+    ];
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let errors = errors
+        .into_iter()
+        .chain([libc::EIO, libc::ESTALE, libc::ENODEV].map(Error::from_raw_os_error));
+
+    for error in errors {
+        for cleanup_failed in [false, true] {
+            let source = FilesystemStorageError::io(
+                "create fresh runtime directory",
+                None,
+                error
+                    .raw_os_error()
+                    .map_or_else(|| Error::from(error.kind()), Error::from_raw_os_error),
+            );
+            let source = if cleanup_failed {
+                source.during_cleanup()
+            } else {
+                source
+            };
+            let details = source.to_string();
+            let CreateWorkerInstanceError::Failed {
+                error,
+                filesystem_cleanup_failure,
+            } = CreateWorkerInstanceError::from(CreateFailure { source })
+            else {
+                panic!("sandbox creation failure must retain its error");
+            };
+            assert_eq!(error, WorkerExecutorError::recovery_required(details));
+            assert!(is_infrastructure_recovery_error(&error));
+            assert_eq!(filesystem_cleanup_failure.is_some(), cleanup_failed);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[test_r::timeout("30s")]
+async fn an_unwritable_sandbox_root_retries_creation_after_host_repair() {
+    use crate::filesystem::sandbox::{SandboxFilesystemName, SandboxFilesystemProvisioning};
+    use crate::services::agent_filesystem::CreateFailure;
+    use crate::services::golem_config::FilesystemStorageMode;
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() == 0 } {
+        return;
+    }
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("sandboxes");
+    std::fs::create_dir(&root).unwrap();
+    let provisioning = SandboxFilesystemProvisioning::new(
+        &FilesystemStorageMode::Directory {
+            root: root.clone().into(),
+        },
+        golem_common::model::RetryConfig::default(),
+    )
+    .unwrap();
+    let name = || {
+        SandboxFilesystemName::new(
+            "environment".to_string(),
+            "component".to_string(),
+            "agent".to_string(),
+        )
+        .unwrap()
+    };
+    let permissions = std::fs::metadata(&root).unwrap().permissions();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = provisioning.create_fresh(name()).await;
+    std::fs::set_permissions(&root, permissions).unwrap();
+    let source = match failed {
+        Err(error) => error,
+        Ok(_) => panic!("creation must fail on an unwritable root"),
+    };
+    assert_eq!(source.io_kind(), Some(std::io::ErrorKind::PermissionDenied));
+    let details = source.to_string();
+    let CreateWorkerInstanceError::Failed {
+        error,
+        filesystem_cleanup_failure,
+    } = CreateWorkerInstanceError::from(CreateFailure { source })
+    else {
+        panic!("sandbox creation failure must retain its error");
+    };
+    assert_eq!(error, WorkerExecutorError::recovery_required(details));
+    assert!(is_infrastructure_recovery_error(&error));
+    assert!(filesystem_cleanup_failure.is_none());
+    let filesystem = provisioning.create_fresh(name()).await.unwrap();
+    <SandboxFilesystem as SandboxFilesystemAdapter>::delete_and_verify(filesystem)
+        .await
+        .unwrap();
+}
+
+#[test]
 fn recovery_error_classification_unwraps_failed_resume() {
     let error = WorkerExecutorError::failed_to_resume_worker(
         AgentId::from_parts(7, 4),
