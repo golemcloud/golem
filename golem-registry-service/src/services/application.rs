@@ -256,7 +256,22 @@ impl ApplicationService {
         Ok(())
     }
 
+    /// The application, behind today's view check, without a decision: a caller that may not see
+    /// the application finds no application. A service reads the parent application of its own
+    /// operation with it; the application's own read is [`Self::view`].
     pub async fn get(
+        &self,
+        application_id: ApplicationId,
+        auth: &AuthCtx,
+    ) -> Result<Application, ApplicationError> {
+        let application = self.get_unchecked(application_id).await?;
+        auth.authorize_permission(&application_view_check(&application))
+            .map_err(|_| ApplicationError::ApplicationNotFound(application_id))?;
+        Ok(application)
+    }
+
+    /// The application's own read: one decision, whose refusal is "application not found".
+    pub async fn view(
         &self,
         application_id: ApplicationId,
         auth: &AuthCtx,
@@ -268,7 +283,7 @@ impl ApplicationService {
     }
 
     /// The application, without an access check. The caller's own decision checks the
-    /// application's view, as [`Self::get`] does.
+    /// application's view, as [`Self::view`] does.
     pub(crate) async fn get_unchecked(
         &self,
         application_id: ApplicationId,
@@ -352,10 +367,9 @@ impl ApplicationService {
                 .get(account_id, auth)
                 .await
                 .map_err(|err| match err {
-                    AccountError::AccountNotFound(_) => {
+                    AccountError::AccountNotFound(_) | AccountError::Unauthorized(_) => {
                         ApplicationError::ParentAccountNotFound(account_id)
                     }
-                    AccountError::Unauthorized(error) => error.into(),
                     other => other.into(),
                 })?;
             return Err(not_found());

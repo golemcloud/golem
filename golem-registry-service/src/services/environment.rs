@@ -339,6 +339,9 @@ impl EnvironmentService {
         Ok(())
     }
 
+    /// The environment, behind today's view check, without a decision: a caller that may not see
+    /// the environment finds no environment. A service reads the parent environment of its own
+    /// operation with it; the environment's own read is [`Self::view`].
     pub async fn get(
         &self,
         environment_id: EnvironmentId,
@@ -351,6 +354,18 @@ impl EnvironmentService {
             .await?
             .ok_or(EnvironmentError::EnvironmentNotFound(environment_id))?
             .try_into()?;
+        auth.authorize_permission(&environment_view_check(&environment))
+            .map_err(|_| EnvironmentError::EnvironmentNotFound(environment_id))?;
+        Ok(environment)
+    }
+
+    /// The environment's own read: one decision, whose refusal is "environment not found".
+    pub async fn view(
+        &self,
+        environment_id: EnvironmentId,
+        auth: &AuthCtx,
+    ) -> Result<Environment, EnvironmentError> {
+        let environment = self.get_unchecked(environment_id).await?;
         self.decide_on_environment(
             auth,
             CatalogOperation::ViewEnvironment,

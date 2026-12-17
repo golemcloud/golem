@@ -13,10 +13,9 @@
 // limitations under the License.
 
 use crate::services::environment::environment_view_check;
-use golem_common::model::agent::AgentTypeName;
 use golem_common::model::authority::{
-    AccountTarget, AgentTypeTarget, ApplicationTarget, CatalogOperation, ComponentTarget,
-    EnvironmentTarget, Grantors, Operation, OperationShapeError, Resource, Target,
+    AccountTarget, ApplicationTarget, CatalogOperation, ComponentTarget, EnvironmentTarget,
+    Grantors, Operation, OperationShapeError, Resource, Target,
 };
 use golem_common::model::card::{PartChecks, PermissionTarget};
 use golem_common::model::component::ComponentName;
@@ -267,14 +266,6 @@ pub fn component_target(environment: &Environment, component_name: &ComponentNam
     })
 }
 
-/// Every agent of the type `agent_type` in an environment, as the target of a part.
-pub fn agent_type_target(environment: EnvironmentTarget, agent_type: &AgentTypeName) -> Target {
-    Target::AgentType(AgentTypeTarget {
-        environment,
-        agent_type: agent_type.clone(),
-    })
-}
-
 /// An audit sink that stores nothing and never fails, for unit tests of decisions.
 #[cfg(test)]
 struct KeepsNoRecord;
@@ -305,8 +296,8 @@ pub(crate) fn test_decisions() -> Decisions {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_target, agent_type_target, application_target, component_target,
-        environment_target, environment_target_of,
+        account_target, application_target, component_target, environment_target,
+        environment_target_of,
     };
     use crate::services::{
         account, account_usage, agent_secret, application, card, component, deployment,
@@ -314,13 +305,12 @@ mod tests {
         reports, resource_definition, retry_policy, security_scheme, token,
     };
     use golem_common::model::account::{AccountEmail, AccountId};
-    use golem_common::model::agent::AgentTypeName;
     use golem_common::model::agent_secret::CanonicalAgentSecretPath;
     use golem_common::model::application::{ApplicationId, ApplicationName};
     use golem_common::model::auth::TokenId;
     use golem_common::model::authority::{
-        CatalogOperation, EnvironmentTarget, Operation, OperationPart, OperationShapeError,
-        Resource, ResourceKind, TargetKind,
+        CatalogOperation, Operation, OperationPart, OperationShapeError, Resource, ResourceKind,
+        TargetKind,
     };
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
     use golem_common::model::card::{
@@ -595,14 +585,6 @@ mod tests {
                     TargetKind::Component => {
                         component_target(environment, &ComponentName("shop".to_string()))
                     }
-                    TargetKind::AgentType => agent_type_target(
-                        EnvironmentTarget {
-                            account_id: environment.owner_account_id,
-                            application_id: environment.application_id,
-                            environment_id: environment.id,
-                        },
-                        &AgentTypeName("cart".to_string()),
-                    ),
                     other => panic!("{}: no sample target of kind {other:?}", name.name()),
                 };
                 OperationPart::new(shape.verb, resource, target)
@@ -618,14 +600,12 @@ mod tests {
         environment: &Environment,
     ) -> Vec<(&'static str, CatalogOperation, Vec<PermissionTarget>)> {
         use CatalogOperation as Op;
-        use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
         use golem_common::model::card::{
             AccountPermissionShareResourcePattern as ShareResource,
-            AccountPermissionShareVerb as Share, AccountUsageVerb as Usage, AgentResourcePattern,
-            AgentVerb, ClassPermissionTarget, ComponentResourcePattern, ComponentVerb,
-            EnvironmentHttpApiDeploymentVerb as Http, EnvironmentMcpDeploymentVerb as Mcp,
-            EnvironmentResourceDefinitionVerb as Quota, EnvironmentRetryPolicyVerb as Retry,
-            EnvironmentSecuritySchemeVerb as Scheme,
+            AccountPermissionShareVerb as Share, AccountUsageVerb as Usage,
+            ComponentResourcePattern, ComponentVerb, EnvironmentHttpApiDeploymentVerb as Http,
+            EnvironmentMcpDeploymentVerb as Mcp, EnvironmentResourceDefinitionVerb as Quota,
+            EnvironmentRetryPolicyVerb as Retry, EnvironmentSecuritySchemeVerb as Scheme,
         };
         use golem_common::model::permission_share::PermissionShareName;
         use golem_common::model::quota::ResourceName;
@@ -666,17 +646,6 @@ mod tests {
         let retry = |verb| retry_policy::retry_policy_check(owner(), Some("backoff"), verb);
         let scheme_name = SecuritySchemeName("oauth".to_string());
         let scheme = |verb| security_scheme::security_scheme_check(owner(), &scheme_name, verb);
-        let agent_type = PermissionTarget::Agent(ClassPermissionTarget {
-            owner: AgentOwnerPattern::Agent {
-                account: email.clone(),
-                application: environment.application_name.clone(),
-                environment: environment.name.clone(),
-                component: shop.clone(),
-                agent: AgentOwnerLeafPattern::AgentTypeWildcard(AgentTypeName("cart".to_string())),
-            },
-            verb: Some(AgentVerb::View),
-            resource: AgentResourcePattern::Empty,
-        });
         let env_view = env(EnvironmentVerb::View);
 
         vec![
@@ -884,11 +853,6 @@ mod tests {
                     env(EnvironmentVerb::ViewDeployment),
                     env(EnvironmentVerb::ViewTools),
                 ],
-            ),
-            (
-                "resolve an agent type by its names",
-                Op::ViewAgentType,
-                vec![agent_type],
             ),
             (
                 "get a component",

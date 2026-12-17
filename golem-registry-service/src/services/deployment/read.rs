@@ -12,23 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::authorize_environment_permission;
 use crate::repo::deployment::DeploymentRepo;
 use crate::repo::model::deployment::DeployRepoError;
 use crate::services::application::ApplicationError;
-use crate::services::decision::{
-    Decisions, agent_type_target, environment_target_of, hide_refusal, refused_check,
-};
+use crate::services::decision::{Decisions, environment_target_of, refused_check};
 use crate::services::deployment::environment_check;
 use crate::services::environment::{EnvironmentError, EnvironmentService, environment_view_check};
 use crate::services::native_tool_catalog::NativeToolCatalog;
-use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::DeployedRegisteredAgentType;
 use golem_common::model::agent::ResolvedAgentType;
-use golem_common::model::application::{ApplicationId, ApplicationName};
-use golem_common::model::authority::{
-    CatalogOperation, EnvironmentTarget, Operation, OperationShapeError, Resource,
-};
+use golem_common::model::application::ApplicationName;
+use golem_common::model::authority::{CatalogOperation, Operation, OperationShapeError, Resource};
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
 use golem_common::model::card::{
     AgentResourcePattern, AgentVerb, ClassPermissionTarget, EnvironmentVerb, PermissionTarget,
@@ -266,18 +262,7 @@ impl DeploymentService {
                 }
                 other => other.into(),
             })?;
-        // The refusal is not hidden: the environment's existence is not what this answers.
-        self.decisions
-            .decide(
-                auth,
-                Operation::single(
-                    CatalogOperation::ViewEnvironment,
-                    Resource::None,
-                    environment_target_of(&environment),
-                ),
-                environment_view_check(&environment),
-            )
-            .await?;
+        authorize_environment_permission(auth, &environment, EnvironmentVerb::View)?;
         Ok(())
     }
 
@@ -769,8 +754,8 @@ impl DeploymentService {
 
         let environment_id = EnvironmentId(record.environment_id);
 
-        // A refusal is "not found", so that a caller cannot enumerate agent types.
-        let check = PermissionTarget::Agent(ClassPermissionTarget {
+        // Map authorization failure to NotFound to prevent resource enumeration
+        auth.authorize_permission(&PermissionTarget::Agent(ClassPermissionTarget {
             owner: AgentOwnerPattern::Agent {
                 account: golem_common::model::account::AccountEmail::new(
                     record.owner_account_email.clone(),
@@ -784,28 +769,8 @@ impl DeploymentService {
             },
             verb: Some(AgentVerb::View),
             resource: AgentResourcePattern::Empty,
-        });
-        let environment = EnvironmentTarget {
-            account_id: AccountId(record.owner_account_id),
-            application_id: ApplicationId(record.application_id),
-            environment_id,
-        };
-        self.decisions
-            .decide(
-                auth,
-                Operation::single(
-                    CatalogOperation::ViewAgentType,
-                    Resource::None,
-                    agent_type_target(environment, agent_type_name),
-                ),
-                check.clone(),
-            )
-            .await
-            .map_err(|error| {
-                hide_refusal(error, &check, || {
-                    DeploymentError::AgentTypeNotFound(agent_type_name.0.clone())
-                })
-            })?;
+        }))
+        .map_err(|_| DeploymentError::AgentTypeNotFound(agent_type_name.0.clone()))?;
 
         let deployment_revision: DeploymentRevision = record
             .deployment_revision_id
@@ -839,6 +804,7 @@ fn user_invokable_agent_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_common::model::account::AccountId;
     use golem_common::model::agent::{
         AgentMode, AgentTypeName, RegisteredAgentTypeImplementer, Snapshotting,
     };

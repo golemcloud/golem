@@ -35,6 +35,7 @@ use golem_common::model::card::{
 };
 pub use golem_common::model::deployment::DeployValidationWarning;
 use golem_common::model::environment::Environment;
+use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 
 macro_rules! ok_or_continue {
     ($expr:expr, $errors:ident) => {{
@@ -48,6 +49,14 @@ macro_rules! ok_or_continue {
     }};
 }
 use ok_or_continue;
+
+pub(crate) fn authorize_environment_permission(
+    auth: &AuthCtx,
+    environment: &Environment,
+    verb: EnvironmentVerb,
+) -> Result<(), AuthorizationError> {
+    auth.authorize_permission(&environment_check(environment, verb))
+}
 
 /// Today's card check of `verb` on `environment`.
 pub(crate) fn environment_check(

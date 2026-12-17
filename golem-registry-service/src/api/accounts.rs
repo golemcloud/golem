@@ -111,7 +111,7 @@ impl AccountsApi {
         account_id: AccountId,
         auth: AuthCtx,
     ) -> ApiResult<Json<Account>> {
-        let result = self.account_service.get(account_id, &auth).await?;
+        let result = self.account_service.view(account_id, &auth).await?;
         Ok(Json(result))
     }
 

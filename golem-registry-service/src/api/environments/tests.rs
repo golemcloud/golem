@@ -15,12 +15,15 @@
 use crate::api::make_open_api_service;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
+use crate::services::deployment::DeploymentError;
 use golem_common::config::{DbConfig, DbSqliteConfig};
+use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
+use golem_common::model::card::EffectiveSurface;
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentName};
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
-use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use poem::http::StatusCode;
 use poem::test::TestClient;
 use serde_json::{Value, json};
@@ -33,7 +36,7 @@ struct Fixture {
     bearer: String,
     account_email: String,
     _tasks: JoinSet<anyhow::Result<()>>,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 async fn fixture() -> Fixture {
@@ -92,7 +95,47 @@ async fn fixture() -> Fixture {
         bearer: format!("Bearer {}", root.token.as_ref().unwrap().secret()),
         account_email: root.email.as_str().to_string(),
         _tasks: tasks,
-        _directory: directory,
+        directory,
+    }
+}
+
+impl Fixture {
+    /// The registry's database, beside the registry's own connections.
+    async fn database(&self) -> sqlx::SqlitePool {
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "sqlite://{}",
+                self.directory.path().join("registry.db").display()
+            ))
+            .await
+            .unwrap()
+    }
+
+    /// The operations of the audit records that the registry wrote since the last call, sorted.
+    async fn take_audit_operations(&self) -> Vec<String> {
+        let database = self.database().await;
+        let mut operations: Vec<String> = sqlx::query_scalar("SELECT operation FROM audit_staging")
+            .fetch_all(&database)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM audit_staging")
+            .execute(&database)
+            .await
+            .unwrap();
+        database.close().await;
+        operations.sort();
+        operations
+    }
+
+    /// Removes the table of the registry's audit sink, so that no audit record can be written.
+    async fn break_audit(&self) {
+        let database = self.database().await;
+        sqlx::query("DROP TABLE audit_staging")
+            .execute(&database)
+            .await
+            .unwrap();
+        database.close().await;
     }
 }
 
@@ -173,6 +216,94 @@ async fn unknown_tool_middleware_name_is_a_client_error_and_the_registry_keeps_s
         .await;
     list.assert_status_is_ok();
     list.assert_json(json!({ "values": [] })).await;
+}
+
+/// A request reads its parent account or environment behind today's view check, without a
+/// decision: it writes the records of its own decisions only. When no audit record can be
+/// written, a listing of tokens answers 503, not "account not found", and an empty listing of
+/// agent secrets, which decides nothing, still answers.
+#[test]
+#[timeout("120s")]
+async fn a_parent_read_writes_no_audit_record() {
+    let fixture = fixture().await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let account_id = RegistryServiceConfig::default().initial_accounts["root"].id;
+    let account = format!("/v1/accounts/{account_id}");
+    let tokens = format!("/v1/accounts/{account_id}/tokens");
+    let environment = format!("/v1/envs/{}", fixture.environment_id);
+    let secrets = format!("/v1/envs/{}/agent-secrets", fixture.environment_id);
+    fixture.take_audit_operations().await;
+
+    for (path, operations) in [
+        (&account, vec!["view-account"]),
+        (&tokens, vec!["list-api-tokens"]),
+        (&environment, vec!["view-environment"]),
+        (&secrets, vec![]),
+    ] {
+        api.get(path)
+            .header("Authorization", &fixture.bearer)
+            .send()
+            .await
+            .assert_status_is_ok();
+        assert_eq!(fixture.take_audit_operations().await, operations, "{path}");
+    }
+
+    fixture.break_audit().await;
+    for (path, status) in [
+        (&tokens, StatusCode::SERVICE_UNAVAILABLE),
+        (&environment, StatusCode::SERVICE_UNAVAILABLE),
+        (&secrets, StatusCode::OK),
+    ] {
+        let response = api
+            .get(path)
+            .header("Authorization", &fixture.bearer)
+            .send()
+            .await;
+        assert_eq!(response.0.status(), status, "{path}");
+    }
+}
+
+/// The worker service asks the registry over gRPC whether a caller may view an environment. The
+/// registry answers with today's check and makes no decision: the answer writes no record, and
+/// it does not change when no audit record can be written.
+#[test]
+#[timeout("120s")]
+async fn the_environment_check_for_the_worker_service_writes_no_audit_record() {
+    let fixture = fixture().await;
+    let root = RegistryServiceConfig::default().initial_accounts["root"].clone();
+    let owner = fixture
+        .services
+        .auth_service
+        .authenticate_token(root.token.unwrap())
+        .await
+        .unwrap();
+    let stranger = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("stranger@test.invalid"),
+        EffectiveSurface::default(),
+    );
+    let deployments = &fixture.services.deployment_service;
+    let answers = async || {
+        deployments
+            .authorize_environment(fixture.environment_id, &owner)
+            .await
+            .unwrap();
+        assert!(matches!(
+            deployments
+                .authorize_environment(fixture.environment_id, &stranger)
+                .await,
+            Err(DeploymentError::Unauthorized(
+                AuthorizationError::PermissionNotAllowed(_)
+            ))
+        ));
+    };
+    fixture.take_audit_operations().await;
+
+    answers().await;
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+
+    fixture.break_audit().await;
+    answers().await;
 }
 
 async fn body_text(response: poem::test::TestResponse) -> String {

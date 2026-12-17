@@ -356,33 +356,35 @@ impl AccountService {
         Ok(())
     }
 
+    /// The account, behind today's view check, without a decision: a caller that may not see the
+    /// account finds no account. A service reads the parent account of its own operation with
+    /// it; the account's own read is [`Self::view`].
     pub async fn get(
         &self,
         account_id: AccountId,
         auth: &AuthCtx,
     ) -> Result<Account, AccountError> {
         let account = self.get_unchecked(account_id).await?;
-        let view = account_permission_target(&account.email, AccountVerb::View);
-        self.decisions
-            .decide(
-                auth,
-                Operation::single(
-                    CatalogOperation::ViewAccount,
-                    Resource::None,
-                    account_target(account.id),
-                ),
-                view.clone(),
-            )
-            .await
-            .map_err(|error| {
-                hide_refusal(error, &view, || AccountError::AccountNotFound(account_id))
-            })?;
+        authorize_account_permission(auth, &account.email, AccountVerb::View)
+            .map_err(|_| AccountError::AccountNotFound(account_id))?;
 
         Ok(account)
     }
 
+    /// The account's own read: one decision, whose refusal is "account not found".
+    pub async fn view(
+        &self,
+        account_id: AccountId,
+        auth: &AuthCtx,
+    ) -> Result<Account, AccountError> {
+        let account = self.get_unchecked(account_id).await?;
+        self.decide_on_account(auth, CatalogOperation::ViewAccount, &account, vec![])
+            .await?;
+        Ok(account)
+    }
+
     /// The account, without an access check. The caller's own decision checks the account's
-    /// view, as [`Self::get`] does.
+    /// view, as [`Self::view`] does.
     pub(crate) async fn get_unchecked(
         &self,
         account_id: AccountId,
