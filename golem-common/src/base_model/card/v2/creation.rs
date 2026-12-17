@@ -46,8 +46,10 @@ pub enum CreationError {
     SourceEnded,
     #[error("the creation card would keep an unresolved self bound")]
     UnresolvedSelfBound,
-    #[error("the admitting cards are confined to different invocations")]
+    #[error("an admitting card is confined to an invocation that does not hold the creation card")]
     IncompatibleConfinement,
+    #[error("a session-bound token cannot admit a creation")]
+    SessionBoundToken,
     #[error("the lifetime is out of range")]
     LifetimeOutOfRange,
     #[error("a source network condition lists no network")]
@@ -74,6 +76,11 @@ impl CreationRecord {
     /// confinement that any of them has, and the token permission only where every grantor
     /// carries it. No grantor becomes an ancestor, so revoking a grantor does not revoke the
     /// creation card.
+    ///
+    /// A grantor presented through a token also gives the token's expiry as a time bound and
+    /// its source networks as one more condition. A session-bound token is refused, because a
+    /// card cannot keep a session. A confined record must name its invocation as
+    /// `creating_instance`, because no other holder can use the card.
     ///
     /// An empty `grantors` is an issuance that needs no grant, such as creating one's own
     /// promise; it carries the token permission. Admission and the freshness of the grantors
@@ -105,6 +112,27 @@ impl CreationRecord {
             }
             push_new(&mut bounds, card.bounds.iter().cloned());
             push_new(&mut conditions, card.conditions.iter().cloned());
+            if let Some(token) = support.token {
+                if token.revoked_at.is_some() || token.expires_at.is_some_and(|end| end <= now) {
+                    return Err(CreationError::SourceEnded);
+                }
+                if token.session.is_some() {
+                    return Err(CreationError::SessionBoundToken);
+                }
+                push_new(&mut bounds, token.expires_at.map(Bound::Time));
+                if !token.source_networks.is_empty() {
+                    push_new(
+                        &mut conditions,
+                        [Condition::SourceNetworks(token.source_networks.clone())],
+                    );
+                }
+            }
+        }
+        if confinement
+            .as_ref()
+            .is_some_and(|confined| request.creating_instance.as_ref() != Some(confined))
+        {
+            return Err(CreationError::IncompatibleConfinement);
         }
         if request
             .conditions

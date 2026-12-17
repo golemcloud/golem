@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::base_model::authority::EntityIdText;
+use crate::base_model::authority::{CardTokenId, EntityIdText, SessionRef};
 use crate::base_model::caller::Pair;
 use crate::base_model::entity::{AgentEntity, EntityInvocationRef};
 use crate::base_model::environment::EnvironmentId;
@@ -151,6 +151,19 @@ fn source(n: u128, bounds: Vec<Bound>, conditions: Vec<Condition>, token: bool) 
         bounds,
         token_permission: token,
         confinement: None,
+        revoked_at: None,
+    }
+}
+
+fn token_for(card: &Card) -> Token {
+    Token {
+        id: CardTokenId(Uuid::from_u128(0x70c0)),
+        value_hash: [0; 32],
+        card: card.id.clone(),
+        maker: None,
+        expires_at: None,
+        source_networks: vec![],
+        session: None,
         revoked_at: None,
     }
 }
@@ -305,33 +318,104 @@ fn creation_card_is_a_root_rebuilt_from_its_record() {
 
 #[test]
 fn creation_keeps_the_confinement_of_its_grantors() {
-    let confined_to = agent_invocation(41);
+    let confined_to = hosted_tool_invocation(59);
     let mut confined = source(1, vec![], vec![], true);
     confined.confinement = Some(confined_to.clone());
     let free = source(2, vec![], vec![], true);
-    let mut issuance = request(1, &["summary"]);
-    issuance.creating_instance = Some(hosted_tool_invocation(59));
+    let held_by = |holder: Option<InvocationRef>| {
+        let mut issuance = request(1, &["summary"]);
+        issuance.creating_instance = holder;
+        issuance
+    };
 
     let record = CreationRecord::issue(
-        issuance,
-        &supports(&[free, confined.clone(), confined.clone()]),
+        held_by(Some(confined_to.clone())),
+        &supports(&[free.clone(), confined.clone(), confined.clone()]),
         now(),
     )
     .unwrap();
-    assert_eq!(record.confinement, Some(confined_to));
-    assert_eq!(record.creating_instance, Some(hosted_tool_invocation(59)));
+    assert_eq!(record.confinement, Some(confined_to.clone()));
+    assert_eq!(record.creating_instance, Some(confined_to.clone()));
     assert_eq!(record.card().confinement, record.confinement);
+
+    // No other holder can use a confined card, so the record must name the invocation.
+    for holder in [None, Some(agent_invocation(41))] {
+        assert_eq!(
+            CreationRecord::issue(
+                held_by(holder.clone()),
+                &supports(&[free.clone(), confined.clone()]),
+                now()
+            ),
+            Err(CreationError::IncompatibleConfinement),
+            "{holder:?}"
+        );
+    }
 
     let mut elsewhere = source(3, vec![], vec![], true);
     elsewhere.confinement = Some(agent_invocation(42));
     assert_eq!(
         CreationRecord::issue(
-            request(1, &["summary"]),
+            held_by(Some(confined_to)),
             &supports(&[confined, elsewhere]),
             now()
         ),
         Err(CreationError::IncompatibleConfinement)
     );
+}
+
+#[test]
+fn a_presenting_token_restricts_the_creation_card() {
+    let card = source(
+        1,
+        vec![Bound::Time(at("2026-12-16T13:00:00Z"))],
+        vec![networks("192.0.2.0/24")],
+        true,
+    );
+    let issue_through = |token: &Token| {
+        CreationRecord::issue(
+            request(1, &["summary"]),
+            &[Support {
+                card: &card,
+                token: Some(token),
+            }],
+            now(),
+        )
+    };
+
+    let mut restricted = token_for(&card);
+    restricted.expires_at = Some(at("2026-12-16T12:00:00Z"));
+    restricted.source_networks = vec!["203.0.113.0/24".parse().unwrap()];
+    let record = issue_through(&restricted).unwrap();
+    assert_eq!(
+        record.bounds,
+        vec![
+            Bound::Time(at("2026-12-16T13:00:00Z")),
+            Bound::Time(at("2026-12-16T12:00:00Z")),
+        ]
+    );
+    // The token's networks stay their own condition, so a source address must satisfy both.
+    assert_eq!(
+        record.conditions,
+        vec![networks("192.0.2.0/24"), networks("203.0.113.0/24")]
+    );
+
+    let unrestricted = issue_through(&token_for(&card)).unwrap();
+    assert_eq!(unrestricted.bounds, card.bounds);
+    assert_eq!(unrestricted.conditions, card.conditions);
+
+    let mut ended = token_for(&card);
+    ended.expires_at = Some(now());
+    let mut revoked = token_for(&card);
+    revoked.revoked_at = Some(now());
+    let mut session_bound = token_for(&card);
+    session_bound.session = Some(SessionRef("s1".into()));
+    for (token, error) in [
+        (ended, CreationError::SourceEnded),
+        (revoked, CreationError::SourceEnded),
+        (session_bound, CreationError::SessionBoundToken),
+    ] {
+        assert_eq!(issue_through(&token), Err(error));
+    }
 }
 
 #[test]

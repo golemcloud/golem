@@ -265,7 +265,7 @@ fn support_ids(evaluation: &Evaluation<'_>) -> Vec<(CardId, Option<CardTokenId>)
     match evaluation {
         Evaluation::Allow(supports) => supports
             .iter()
-            .map(|support| (support.card.id.clone(), support.token))
+            .map(|support| (support.card.id.clone(), support.token.map(|token| token.id)))
             .collect(),
         Evaluation::Deny(refusal) => panic!("denied: {refusal:?}"),
     }
@@ -1734,7 +1734,7 @@ fn supports_carry_the_full_ancestry_and_the_presenting_token() {
         vec![
             Support {
                 card: &shared,
-                token: Some(token.id),
+                token: Some(&token),
             },
             Support {
                 card: &own,
