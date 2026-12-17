@@ -1,5 +1,321 @@
 ---
-import HomePage from "../components/home-v2/HomePage.astro";
+import { Image } from "astro:assets";
+import BaseLayout from "../layouts/BaseLayout.astro";
+import CustomerLogos from "../components/CustomerLogos.astro";
+import brand from "../assets/logo/golem-horizontal-white.png";
+import guardian from "../assets/home/guardian.png";
+import portrait from "../assets/testimonials/samuel-iyeh.jpg";
+import { customerStories } from "../data/homepage";
+import { urls } from "../data/site";
+import { navigation, hero, demo, model, uses, start } from "../data/next";
+import "../styles/next.css";
+const story = customerStories.testimonials[0];
+const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
 ---
 
-<HomePage />
+<BaseLayout preview title={hero.title} description={hero.intro}>
+  <div id="top" class="next">
+    <a href="#main" class="skip">Skip to content</a>
+    <header>
+      <div class="frame bar">
+        <a href="#top" class="brand"
+          ><Image src={brand} alt="Golem" width={132} loading="eager" /></a
+        >
+        <button id="menu" aria-label="Menu" aria-controls="nav" aria-expanded="false"
+          ><i></i><i></i></button
+        >
+        <nav id="nav" aria-label="Main">
+          {
+            navigation.map(([text, href]) => (
+              <a href={href}>
+                {text}
+                {href.startsWith("https") && <span aria-hidden="true"> ↗</span>}
+              </a>
+            ))
+          }
+        </nav>
+        <a class="source" href={urls.github} aria-label="Golem on GitHub"
+          ><svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"
+            ><path
+              d="M12 .4a12 12 0 0 0-3.79 23.38c.6.11.82-.26.82-.58v-2.25c-3.34.73-4.04-1.42-4.04-1.42-.55-1.38-1.34-1.75-1.34-1.75-1.09-.74.08-.73.08-.73 1.21.08 1.84 1.23 1.84 1.23 1.07 1.84 2.81 1.31 3.5 1 .1-.78.42-1.31.76-1.61-2.67-.31-5.47-1.34-5.47-5.94 0-1.31.47-2.38 1.24-3.22-.12-.31-.54-1.53.12-3.19 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6.01 0c2.29-1.55 3.29-1.23 3.29-1.23.66 1.66.25 2.88.12 3.19.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.93.43.37.81 1.1.81 2.23v3.31c0 .32.22.7.83.58A12 12 0 0 0 12 .4Z"
+            ></path></svg
+          ></a
+        >
+        <a href="#start" class="button small">{hero.primary}<span aria-hidden="true">→</span></a>
+      </div>
+    </header>
+    <main id="main">
+      <section class="hero frame">
+        <div class="hero-body">
+          <p class="kicker">{hero.label}</p>
+          <h1>{hero.headline[0]}<br />{hero.headline[1]}<br /><em>{hero.headline[2]}</em></h1>
+          <p class="lead">{hero.intro}</p>
+          <div class="buttons">
+            <a class="button orange" href="#start"
+              >{hero.primary}<span aria-hidden="true">→</span></a
+            >
+            <a class="button outline" href="#demo"
+              >{hero.secondary}<span aria-hidden="true">↓</span></a
+            >
+          </div>
+        </div>
+        <Image
+          class="guardian"
+          src={guardian}
+          alt={hero.alt}
+          widths={[480, 800, 1100, 1350]}
+          sizes="(max-width: 720px) 94vw, (max-width: 1300px) 50vw, 675px"
+          quality={88}
+          format="webp"
+          loading="eager"
+          fetchpriority="high"
+        />
+      </section>
+      <div class="frame proof"><CustomerLogos /></div>
+      <section id="demo" class="frame pad split">
+        <div>
+          <p class="kicker">{demo.label}</p>
+          <h2>{demo.title} <em>{demo.finish}</em></h2>
+          <p class="lead">{demo.intro}</p>
+          <div class="steps">
+            {
+              demo.states.map((state, i) => (
+                <button data-step={i} aria-pressed={i === 0} aria-controls="tracker">
+                  <span class="mono">0{i + 1}</span>
+                  {state.title}
+                  <span aria-hidden="true">→</span>
+                </button>
+              ))
+            }
+          </div>
+        </div>
+        <div id="tracker">
+          <div class="window">
+            <div class="window-top">
+              <strong><i class="mark"></i>{demo.name}</strong><span>{demo.month}</span>
+            </div>
+            <div class="account">
+              <span>{demo.total}</span>
+              <strong>${total.toLocaleString("en-US")}</strong>
+              <div class="chart">
+                {
+                  demo.categories.map(([name, value]) => (
+                    <div style={`flex:${value}`} title={name} />
+                  ))
+                }
+              </div>
+              <div class="legend">
+                {
+                  demo.categories.map(([name, value]) => (
+                    <div>
+                      <i />
+                      {name}
+                      <b>${value}</b>
+                    </div>
+                  ))
+                }
+              </div>
+            </div>
+            <div class="events" aria-live="polite">
+              {
+                demo.states.map((state, i) => (
+                  <div data-panel hidden={i !== 0}>
+                    <p class="mono">{state.label}</p>
+                    {state.lines.map(([name, result]) => (
+                      <div class="event">
+                        {name}
+                        <b>{result}</b>
+                      </div>
+                    ))}
+                    {i === 3 && (
+                      <div class="event budget">
+                        <label for="cap">{demo.cap}</label>
+                        <div>
+                          ${" "}
+                          <input
+                            id="cap"
+                            type="number"
+                            min="0"
+                            max="999999"
+                            step="1"
+                            inputmode="numeric"
+                            value="1500"
+                          />
+                        </div>
+                        <output
+                          for="cap"
+                          data-total={total}
+                          data-left={demo.remaining}
+                          data-over={demo.exceeded}
+                        />
+                      </div>
+                    )}
+                  </div>
+                ))
+              }
+            </div>
+          </div>
+          <div class="explanation" aria-live="polite">
+            {
+              demo.states.map((state, i) => (
+                <p data-note hidden={i !== 0}>
+                  {state.copy}
+                </p>
+              ))
+            }
+          </div>
+        </div>
+      </section>
+      <section id="platform" class="dark">
+        <div class="frame pad">
+          <p class="kicker">{model.label}</p><h2>{model.title}</h2><p class="lead">{model.intro}</p>
+          <div class="models">
+            {
+              model.blocks.map((item, i) => (
+                <article>
+                  <h3>{item.title}</h3>
+                  <figure>
+                    <div class="diagram" aria-hidden="true">
+                      {item.visual.map((label) => (
+                        <span>{label}</span>
+                      ))}
+                      <svg viewBox="0 0 300 62" preserveAspectRatio="none">
+                        <path
+                          d={
+                            i === 0
+                              ? "M50 0V12Q50 30 68 30H132Q150 30 150 48V62M150 0V62M250 0V12Q250 30 232 30H168Q150 30 150 48"
+                              : "M50 0V62M150 0V62M250 0V62"
+                          }
+                        />
+                      </svg>
+                      <div class="cubes">
+                        {Array.from({ length: i === 0 ? 1 : 3 }, () => (
+                          <i class="cube" />
+                        ))}
+                      </div>
+                    </div>
+                    <figcaption class="mono">{item.caption}</figcaption>
+                  </figure>
+                  <p>{item.copy}</p>
+                  <a class="more" href={model.links[i][1]}>
+                    {model.links[i][0]} ↗
+                  </a>
+                </article>
+              ))
+            }
+          </div>
+        </div>
+      </section>
+      <section id="uses" class="frame pad split">
+        <div>
+          <p class="kicker">{uses.label}</p><h2>{uses.title}</h2><p class="lead">{uses.intro}</p>
+        </div>
+        <div>
+          {
+            uses.items.map(([title, copy], i) => (
+              <article class="use">
+                <>
+                  <span class="mono">0{i + 1}</span>
+                  <div>
+                    <>
+                      <h3>{title}</h3>
+                      <p>{copy}</p>
+                    </>
+                  </div>
+                </>
+              </article>
+            ))
+          }
+        </div>
+      </section>
+      <figure class="frame quote">
+        <blockquote>“{story.quote}”</blockquote><figcaption>
+          <Image src={portrait} width={44} height={44} alt="" /><span
+            ><strong>{story.name}</strong>{story.role} · {story.company}</span
+          >
+        </figcaption>
+      </figure>
+      <section id="start" class="frame pad split">
+        <div>
+          <p class="kicker">{start.label}</p><h2>{start.title}</h2><p class="lead">{start.copy}</p>
+          <a class="more" href={urls.quickstart}>{start.quick} →</a>
+          <p class="langs mono">{start.languages.join(" · ")}</p>
+        </div>
+        <div class="prompt">
+          <h3>{start.promptLabel}</h3>
+          <p id="instruction">{start.prompt}</p>
+          <button
+            id="copy"
+            class="button orange"
+            data-done={start.copied}
+            data-error={start.fallback}>{start.copyButton}</button
+          >
+          <span id="status" role="status"></span>
+        </div>
+      </section>
+    </main>
+    <footer class="frame bar">
+      <a class="brand" href="#top"><Image src={brand} width={104} alt="Golem" /></a>{
+        start.paths.map(([name, url]) => <a href={url}>{name} ↗</a>)
+      }
+    </footer>
+  </div>
+</BaseLayout>
+<script>
+  const menu = document.querySelector<HTMLButtonElement>("#menu")!;
+  const setMenu = (open: boolean) => menu.setAttribute("aria-expanded", String(open));
+  menu.addEventListener("click", () => setMenu(menu.getAttribute("aria-expanded") !== "true"));
+  document.addEventListener("click", (e) => {
+    if (!menu.contains(e.target as Node)) setMenu(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && menu.getAttribute("aria-expanded") === "true") {
+      setMenu(false);
+      menu.focus();
+    }
+  });
+  document.addEventListener("focusin", (event) => {
+    if (!(event.target as Element).closest("#menu, #nav")) setMenu(false);
+  });
+  const tracker = document.getElementById("tracker")!;
+  const steps = document.querySelectorAll<HTMLButtonElement>("[data-step]");
+  const panels = document.querySelectorAll<HTMLElement>("[data-panel]");
+  const notes = document.querySelectorAll<HTMLElement>("[data-note]");
+  steps.forEach((step) =>
+    step.addEventListener("click", () => {
+      steps.forEach((s, i) => {
+        s.setAttribute("aria-pressed", String(s === step));
+        panels[i].hidden = notes[i].hidden = s !== step;
+      });
+      if (matchMedia("(max-width: 860px)").matches) {
+        tracker.scrollIntoView({ block: "nearest" });
+      }
+    })
+  );
+  const cap = document.querySelector<HTMLInputElement>("#cap")!;
+  const amount = document.querySelector<HTMLOutputElement>("output")!;
+  function calculate() {
+    const remaining = cap.valueAsNumber - Number(amount.dataset.total);
+    amount.value =
+      cap.value && cap.validity.valid
+        ? "$" +
+          Math.abs(remaining).toLocaleString("en-US") +
+          " " +
+          (remaining >= 0 ? amount.dataset.left : amount.dataset.over)
+        : "—";
+  }
+  cap.addEventListener("input", calculate);
+  calculate();
+  const copy = document.querySelector<HTMLButtonElement>("#copy")!;
+  const prompt = document.getElementById("instruction")!;
+  const status = document.getElementById("status")!;
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(prompt.innerText);
+      status.textContent = copy.dataset.done!;
+    } catch {
+      window.getSelection()?.selectAllChildren(prompt);
+      status.textContent = copy.dataset.error!;
+    }
+  });
+</script>
