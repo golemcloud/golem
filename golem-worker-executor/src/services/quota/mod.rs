@@ -706,10 +706,6 @@ impl GrpcQuotaService {
             } else {
                 match &mut lease {
                     TrackedLease::Bounded(b) => {
-                        state.inline_deadline.get_or_insert((
-                            now + self.inline_wait_threshold,
-                            b.enforcement_action,
-                        ));
                         if Utc::now() >= b.expires_at {
                             WaiterOutcome::Pending
                         } else if Self::try_grant(b, key, waiter.amount, b.resource_definition_id)
@@ -734,6 +730,13 @@ impl GrpcQuotaService {
                     _ => WaiterOutcome::Pending,
                 }
             };
+            if state.outcome == WaiterOutcome::Pending
+                && let TrackedLease::Bounded(b) = &lease
+            {
+                state
+                    .inline_deadline
+                    .get_or_insert((now + self.inline_wait_threshold, b.enforcement_action));
+            }
             let changed = waiter.tx.send_if_modified(|old| {
                 if *old == state {
                     false

@@ -721,6 +721,50 @@ async fn reserve_bounded_success() {
 }
 
 #[test]
+fn zero_inline_wait_allows_cold_and_warm_grants() {
+    runtime_with_paused_time().block_on(async {
+        for warm in [true, false] {
+            for amount in [31, 30] {
+                let rid = test_resource_definition_id();
+                let mock = Arc::new(
+                    MockShardManager::new()
+                        .with_acquire(Ok(bounded_lease_with_distant_expiry(rid, 1, 30, 30))),
+                );
+                let svc = GrpcQuotaService::new_inner(
+                    mock.clone(),
+                    ExecutorEndpoint::without_advertised_ip(9093),
+                    Duration::from_secs(20),
+                    Duration::ZERO,
+                );
+                let mut interest = svc
+                    .acquire(test_env_id(), test_resource_name(), 30, 0, None)
+                    .await;
+                if warm {
+                    svc.renew_all().await;
+                }
+                let before = Instant::now();
+                let result = svc.try_reserve(&mut interest, amount).await;
+                if amount == 30 {
+                    assert_matches!(result, ReserveResult::Ok(Reservation::Bounded {
+                        resource_definition_id, reserved: 30, ..
+                    }) if resource_definition_id == rid);
+                } else {
+                    assert_matches!(
+                        result,
+                        ReserveResult::InsufficientAllocation {
+                            enforcement_action: EnforcementAction::Throttle,
+                            estimated_wait_nanos: Some(1_000_000_000),
+                        }
+                    );
+                }
+                assert_eq!(Instant::now(), before);
+                assert!(mock.renewed().is_empty());
+            }
+        }
+    });
+}
+
+#[test]
 async fn reserve_unlimited() {
     let mock = MockShardManager::new().with_acquire(Ok(unlimited_lease()));
     let svc = make_service(mock);
@@ -2410,11 +2454,13 @@ fn unlimited_notification_keeps_later_bounded_deadline() {
         for poll_before_deadline in [false, true] {
             for release_before_poll in [false, true] {
                 let rid = test_resource_definition_id();
+                let refill_at = Instant::now() + Duration::from_secs(1);
                 let acquire_gate = Arc::new(tokio::sync::Semaphore::new(0));
                 let mut mock = MockShardManager::new()
                     .with_acquire(Ok(unlimited_lease()))
                     .with_renew_fn(move |_, epoch, _| {
-                        Ok(ten_per_second_lease(rid, epoch + 1, 10, 10))
+                        let amount = if Instant::now() >= refill_at { 10 } else { 0 };
+                        Ok(ten_per_second_lease(rid, epoch + 1, amount, 10))
                     });
                 mock.acquire_gate = Some(acquire_gate.clone());
                 let mock = Arc::new(mock);
@@ -2436,14 +2482,17 @@ fn unlimited_notification_keeps_later_bounded_deadline() {
                 acquire_gate.add_permits(1);
                 tokio::task::yield_now().await;
                 *mock.acquire_response.lock().unwrap() =
-                    Some(Ok(ten_per_second_lease(rid, 2, 10, 10)));
+                    Some(Ok(ten_per_second_lease(rid, 2, 0, 10)));
                 acquire_gate.add_permits(1);
                 svc.renew_all().await;
+                assert!(futures::poll!(&mut reserve).is_pending());
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::task::yield_now().await;
                 let mut lock = Some(entry.inner.lock().await);
                 if poll_before_deadline {
                     assert!(futures::poll!(&mut reserve).is_pending());
                 }
-                tokio::time::advance(Duration::from_secs(3)).await;
+                tokio::time::advance(Duration::from_secs(2)).await;
                 if release_before_poll {
                     drop(lock.take());
                 }
