@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::RetryConfig;
+use golem_service_support::config::DbSqliteConfig;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt::Write, path::PathBuf, time::Duration};
 
@@ -428,7 +428,7 @@ mod tests {
         ]
         .into_iter()
         .for_each(|(name, source, has_s3_example)| {
-            let config: BlobStorageConfig = golem_common::config::server_settings::project(
+            let config: BlobStorageConfig = golem_service_support::config::server_settings::project(
                 name,
                 &Figment::from(Toml::string(source)),
             )
@@ -448,7 +448,7 @@ mod tests {
                     .filter_map(|line| line.strip_prefix("# "))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let config: BlobStorageConfig = golem_common::config::server_settings::project(
+                let config: BlobStorageConfig = golem_service_support::config::server_settings::project(
                     name,
                     &Figment::from(Toml::string(&format!("[{prefix}]\n{section}"))),
                 )

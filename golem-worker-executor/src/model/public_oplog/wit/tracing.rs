@@ -54,7 +54,7 @@ pub(super) fn public_span_started_to_wit(value: PublicSpanStarted) -> oplog::Spa
                 trace_states: link.trace_states,
             })
             .collect(),
-        started_at: value.started_at.into(),
+        started_at: timestamp_to_instant(value.started_at),
         attributes: value
             .attributes
             .into_iter()
@@ -71,7 +71,7 @@ pub(super) fn public_span_started_to_wit(value: PublicSpanStarted) -> oplog::Spa
 pub(super) fn public_span_finished_to_wit(value: PublicSpanFinished) -> oplog::SpanFinished {
     oplog::SpanFinished {
         span_id: value.span_id.to_string(),
-        finished_at: value.finished_at.into(),
+        finished_at: timestamp_to_instant(value.finished_at),
         outcome: match value.outcome {
             PublicSpanOutcome::Completed => oplog::SpanOutcome::Completed,
             PublicSpanOutcome::Failed => oplog::SpanOutcome::Failed,
@@ -235,7 +235,7 @@ impl From<golem_common::model::oplog::SpanData> for oplog::SpanData {
                 inherited,
             } => Self::LocalSpan(oplog::LocalSpanData {
                 span_id: span_id.to_string(),
-                start: start.into(),
+                start: timestamp_to_instant(start),
                 parent: parent_id.map(|id| id.to_string()),
                 linked_context: None,
                 attributes: attributes
@@ -261,7 +261,7 @@ impl From<PublicSpanData> for oplog::SpanData {
         match value {
             PublicSpanData::LocalSpan(local_span) => Self::LocalSpan(oplog::LocalSpanData {
                 span_id: local_span.span_id.to_string(),
-                start: local_span.start.into(),
+                start: timestamp_to_instant(local_span.start),
                 parent: local_span.parent_id.map(|id| id.to_string()),
                 linked_context: local_span.linked_context,
                 attributes: local_span

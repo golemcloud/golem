@@ -37,7 +37,7 @@ impl TryFrom<&DiscoveredTool> for WitRegisteredTool {
         Ok(Self {
             lookup_name: value.lookup_name.clone(),
             definition,
-            implemented_by: value.implemented_by.into(),
+            implemented_by: golem_component_host::agent::encode_component_id(value.implemented_by),
         })
     }
 }

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::durable_host::p3::{DurableP3View, observe_function_call};
+use crate::wasi_oplog::sockets as wire;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::types::SerializableP3SocketErrorCode;
 use wasmtime_wasi::p3::bindings::sockets::types;
@@ -32,7 +33,7 @@ use dns::classify_p3_ip_name_lookup_error;
 use tcp::TcpReceiveForwardConsumer;
 
 fn serialize_socket_error(error: SocketError) -> wasmtime::Result<SerializableP3SocketErrorCode> {
-    Ok(SerializableP3SocketErrorCode::from(error.downcast()?))
+    Ok(wire::record_p3_socket_code(error.downcast()?))
 }
 
 impl<Ctx: WorkerCtx> types::Host for DurableP3View<'_, Ctx> {

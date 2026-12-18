@@ -1,6 +1,4 @@
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::account::{AccountEmail, AccountSummary};
-use golem_common::model::agent::extraction::extract_component_metadata_from_bytes;
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::component::{
     AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation, ComponentCreation, ComponentName,
@@ -14,6 +12,7 @@ use golem_common::model::tool::{
 };
 use golem_common::model::tool_middleware::ToolMiddlewareMergeMode;
 use golem_common::model::tool_release::{ToolReleaseById, ToolReleaseReference};
+use golem_component_host::extraction::extract_component_metadata_from_bytes;
 use golem_registry_service::bootstrap::Services;
 use golem_registry_service::config::{
     ComponentCompilationConfig, LoginConfig, PrecreatedAccount, RegistryServiceConfig,
@@ -23,6 +22,7 @@ use golem_registry_service::services::native_tool_catalog::NativeToolDescriptor;
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use test_r::{test, timeout};
 use tokio::task::JoinSet;

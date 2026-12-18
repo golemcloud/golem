@@ -8,7 +8,7 @@
 
 use super::{OpenApiDocument, OpenApiError, OpenApiInputs, OpenApiService};
 use crate::metrics::{record_openapi_cache, record_openapi_generation};
-use golem_common::cache::SimpleCache;
+use golem_service_support::cache::SimpleCache;
 use std::sync::Arc;
 use tokio::time::Instant;
 use tracing::Instrument;

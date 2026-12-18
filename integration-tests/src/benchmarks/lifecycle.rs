@@ -18,7 +18,6 @@ use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
 use golem_client::api::{AgentClient, RegistryServiceClient};
 use golem_client::model::{AgentInvocationMode, AgentInvocationRequest, AgentInvocationResult};
-use golem_common::config::DbConfig;
 use golem_common::model::agent::{AgentMode, OwnedAgentId, ParsedAgentKey};
 use golem_common::model::component::{AgentTypeProvisionConfigUpdate, ComponentDto};
 use golem_common::model::environment::EnvironmentId;
@@ -31,6 +30,7 @@ use golem_common::{agent_key, data_value};
 use golem_service_base::service::compiled_component::{
     CompiledComponentService, DefaultCompiledComponentService,
 };
+use golem_service_support::config::DbConfig;
 use golem_test_framework::benchmark::languages::Sdk;
 use golem_test_framework::benchmark::storage_metrics::{RecoveryCounts, StorageMetricsClient};
 use golem_test_framework::benchmark::{

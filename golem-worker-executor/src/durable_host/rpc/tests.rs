@@ -687,7 +687,7 @@ fn rejected_rpc_creation_drains_every_config_handle() {
         .into_iter()
         .enumerate()
         .map(|(index, handle)| {
-            golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue {
+            golem_component_host::bindings::golem::agent::common::TypedAgentConfigValue {
                 path: vec![format!("config-{index}")],
                 value: core_wire::TypedSchemaValue {
                     graph: core_wire::SchemaGraph {
@@ -779,13 +779,19 @@ fn ephemeral_invocation_target_is_derived_from_the_host_call_key() {
         "run",
     );
     let metadata = invocation_metadata(&invocation_id).unwrap();
-    assert_eq!(AgentId::from(metadata.agent_id), first.agent_id());
+    assert_eq!(
+        golem_component_host::agent::decode_agent_id(metadata.agent_id),
+        first.agent_id()
+    );
     let golem_schema::schema::wit::wire::InvocationOwner::Agent(owner) =
         metadata.invocation_id.owner
     else {
         panic!("RPC invocation metadata must name the target agent as the owner");
     };
-    assert_eq!(AgentId::from(owner), first.agent_id());
+    assert_eq!(
+        golem_component_host::agent::decode_agent_id(owner),
+        first.agent_id()
+    );
     let id = Uuid::from(metadata.invocation_id.id);
     assert_eq!(id, invocation_id.uuid());
     assert_ne!(id.to_string(), first_key.value);

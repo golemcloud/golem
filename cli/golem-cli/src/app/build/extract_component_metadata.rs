@@ -18,7 +18,7 @@ use crate::app::context::BuildContext;
 use crate::fs;
 use crate::log::{LogColorize, log_action, log_skipping_up_to_date};
 use anyhow::Context;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentName;
 use golem_common::schema::AgentTypeSchema;
 

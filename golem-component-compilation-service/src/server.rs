@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
-use golem_common::config::LoadOrDump;
-use golem_common::tracing::init_tracing_with_default_env_filter;
 use golem_component_compilation_service::config::{ServerConfig, make_config_loader};
+use golem_service_support::config::LoadOrDump;
+use golem_service_support::tracing::init_tracing_with_default_env_filter;
 use prometheus::Registry;
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;

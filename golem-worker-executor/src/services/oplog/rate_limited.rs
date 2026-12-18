@@ -14,6 +14,7 @@
 
 use crate::metrics::oplog::record_oplog_rate_limited;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
@@ -33,7 +34,6 @@ use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use nonzero_ext::nonzero;
@@ -749,6 +749,7 @@ impl OplogService for RateLimitedOplogService {
 mod tests {
     use super::*;
     use crate::model::ExecutionStatus;
+    use crate::read_only_lock;
     use crate::services::oplog::PrimaryOplogService;
     use crate::services::resource_limits::ResourceLimits;
     use crate::storage::indexed::memory::InMemoryIndexedStorage;
@@ -759,7 +760,6 @@ mod tests {
     use golem_common::model::{
         AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, Timestamp,
     };
-    use golem_common::read_only_lock;
     use golem_service_base::error::worker_executor::WorkerExecutorError;
     use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
     use std::sync::RwLock;

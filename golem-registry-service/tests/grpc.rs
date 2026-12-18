@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::card::{Card, CardId, CardManagedByRuntimeDerived, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::component_metadata::{ComponentMetadata, KnownExports};
@@ -41,6 +40,7 @@ use golem_service_base::clients::registry::{
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::repo::Blob;
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use jiff::Timestamp;
 use tempfile::TempDir;
 use test_r::{test, timeout};

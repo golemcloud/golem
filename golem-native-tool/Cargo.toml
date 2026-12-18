@@ -13,7 +13,7 @@ harness = false
 
 [dependencies]
 anyhow = { workspace = true }
-golem-common = { workspace = true, features = ["full"] }
+golem-common = { workspace = true, features = ["tool-digest"] }
 golem-rust-macro = { workspace = true }
 golem-schema = { workspace = true, features = ["derive", "full"] }
 golem-tool-metadata = { workspace = true }

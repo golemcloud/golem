@@ -638,7 +638,7 @@ fn memory_budget_overrides(outage: &Arc<ComponentServiceOutage>) -> TestExecutor
 /// `(memory 65536 65536 shared)`, whose initial memory is 4 GiB.
 fn shared_memory_metadata(memory_wat: &str) -> anyhow::Result<ComponentMetadata> {
     let wasm = wat::parse_str(format!("(component (core module {memory_wat}))"))?;
-    Ok(ComponentMetadata::analyse_component(
+    Ok(golem_component_analysis::analyse_component(
         &wasm,
         Vec::new(),
         Default::default(),

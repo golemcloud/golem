@@ -18,6 +18,7 @@ use golem_common::model::InvocationId;
 
 use super::*;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
 use crate::services::oplog::{CommitLevel, PrimaryOplogService};
 use arc_swap::ArcSwap;
@@ -34,7 +35,6 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{
     AgentMetadata, AgentStatusRecord, RetryConfig, Timestamp, agent::OwnerKind,
 };
-use golem_common::read_only_lock;
 use golem_schema::schema::SchemaFingerprintV1;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};

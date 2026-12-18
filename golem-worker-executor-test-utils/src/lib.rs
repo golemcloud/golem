@@ -78,7 +78,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
 };
-use golem_common::config::{DbSqliteConfig, RedisConfig};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext};
 use golem_common::model::application::ApplicationId;
@@ -106,6 +105,7 @@ use golem_common::model::oplog::{
     types::SerializableP3HttpBodyChunk, types::SerializableToolOperationTerminal,
 };
 use golem_common::model::regions::OplogRegion;
+use golem_service_support::config::{DbSqliteConfig, RedisConfig};
 mod oplog_fixture;
 use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentConfigEntryDto, AgentMetadataDto};
@@ -117,8 +117,7 @@ use golem_common::model::{
     IdempotencyKey, OplogIndex, OwnedAgentId, RdbmsPoolKey, RetryConfig, ShardAssignment,
     ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseRevision, TransactionId,
 };
-use golem_common::resource_runtime::Uri;
-use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
+use golem_common::resource_runtime::ResourceTypeId;
 use golem_common::schema::{FromSchema, IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
 use golem_service_base::clients::registry::RegistryService;
 use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
@@ -152,6 +151,7 @@ use golem_worker_executor::native_tool::{
 use golem_worker_executor::preview2::golem::agent::host::{
     HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
 };
+use golem_worker_executor::resource_runtime::{ResourceStore, Uri};
 use golem_worker_executor::services::HasWorker;
 use golem_worker_executor::services::active_agents::memory_probe::FixedProbe;
 use golem_worker_executor::services::active_agents::{ActiveAgents, InvocationLoops};

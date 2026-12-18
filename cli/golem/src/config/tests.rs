@@ -3507,7 +3507,7 @@ fn state_location_is_reported_per_store() {
         unreachable!()
     };
     external_cache_key_value.cache =
-        KeyValueStorageCacheConfig::Redis(golem_common::config::RedisConfig::default());
+        KeyValueStorageCacheConfig::Redis(golem_service_support::config::RedisConfig::default());
     assert_eq!(
         external_cache.state_outside(&clean_root),
         vec!["worker_executor.key_value_storage"]

@@ -2399,8 +2399,8 @@ mod tests {
             BlobListCursor, BlobStorage, BlobStorageNamespace, ListedBlob, fs, memory, sqlite,
         };
         use crate::db::sqlite::SqlitePool;
-        use golem_common::config::DbSqliteConfig;
         use golem_common::model::environment::EnvironmentId;
+        use golem_service_support::config::DbSqliteConfig;
 
         let root = tempfile::tempdir().unwrap();
         let memory = memory::InMemoryBlobStorage::new();
@@ -2488,8 +2488,8 @@ mod tests {
     async fn archive_chunk_reservation_orders_replacement_and_deletion() {
         use super::{BlobStorage, BlobStorageNamespace, fs, memory, sqlite};
         use crate::db::sqlite::SqlitePool;
-        use golem_common::config::DbSqliteConfig;
         use golem_common::model::{agent::AgentMode, environment::EnvironmentId};
+        use golem_service_support::config::DbSqliteConfig;
 
         let root = tempfile::tempdir().unwrap();
         let memory = memory::InMemoryBlobStorage::new();

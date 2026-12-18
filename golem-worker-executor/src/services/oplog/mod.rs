@@ -15,6 +15,7 @@
 use crate::durable_host::durable_stream::SessionError;
 use crate::metrics::oplog::record_oplog_epoch_fence;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::services::stream_session_index::StreamSessionIndexService;
 use crate::storage::indexed::{
@@ -30,7 +31,6 @@ use desert_rust::BinaryCodec;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use golem_common::base_model::InvocationAncestors;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::AgentMode;
 use golem_common::model::card::InvocationWalletPin;
 use golem_common::model::component::ComponentRevision;
@@ -50,10 +50,12 @@ use golem_common::model::{
     AgentMetadata, AgentStatusRecord, DurableStreamSessionStatus, InvocationRequestOperation,
     OwnedAgentId, ScanCursor, ShardEpoch, StoredAgentInvocationPayload, Timestamp,
 };
-use golem_common::read_only_lock;
 use golem_common::retries::get_delay;
 use golem_common::serialization::serialize;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use serde::{Deserialize, Serialize};
 
 pub use ephemeral::EphemeralOplog;

@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::config::{DbPostgresConfig, RedisConfig};
 use golem_common::model::OwnedAgentId;
 use golem_common::model::agent::AgentMode;
-use golem_common::redis::RedisPool;
+use golem_redis::RedisPool;
+use golem_service_support::config::{DbPostgresConfig, RedisConfig};
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_worker_executor::services::golem_config::{
     GolemConfig, IndexedStorageConfig, IndexedStoragePostgresConfig, KeyValueStorageCacheConfig,

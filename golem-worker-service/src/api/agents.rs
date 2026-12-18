@@ -22,13 +22,13 @@ use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, InvocationId, OwnedInvocationId,
     PageScanRequest, ScanCursor,
 };
-use golem_common::recorded_http_api_request;
 use golem_common::schema::tool::Tool;
 use golem_common::schema::{ExternalSchemaValue, ExternalTypedSchemaValue};
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::WorkersMetadataRequest;
 use golem_service_base::model::auth::surface::Surface;
 use golem_service_base::model::auth::{AuthCtx, GolemSecurityScheme};
+use golem_service_support::recorded_http_api_request;
 use poem::web::websocket::{BoxWebSocketUpgraded, WebSocket};
 use poem::{Request, RequestBody};
 use poem_openapi::param::{Header, Path, Query};

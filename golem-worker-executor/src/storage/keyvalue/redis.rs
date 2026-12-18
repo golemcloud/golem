@@ -16,8 +16,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use fred::error::ErrorKind;
 use fred::types::{Expiration, SetOptions};
-use golem_common::metrics::redis::{record_redis_deserialized_size, record_redis_serialized_size};
-use golem_common::redis::{RedisError, RedisPool};
+use golem_redis::{RedisError, RedisPool};
+use golem_service_support::metrics::redis::{
+    record_redis_deserialized_size, record_redis_serialized_size,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

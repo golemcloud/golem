@@ -76,7 +76,11 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
 
         if !handle.is_live() {
             match handle.replay_access(accessor, accessor.getter()).await? {
-                CallReplayOutcome::Replayed(response) => return Ok(response.promise_id.into()),
+                CallReplayOutcome::Replayed(response) => {
+                    return Ok(golem_component_host::agent::encode_promise_id(
+                        response.promise_id,
+                    ));
+                }
                 CallReplayOutcome::Incomplete(live) => {
                     handle = live;
                     crate::durable_host::call_coordinator::synchronize_live_agent_authority_access(
@@ -113,7 +117,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                 HostResponseGolemApiPromiseId { promise_id },
             )
             .await?;
-        Ok(result.promise_id.into())
+        Ok(golem_component_host::agent::encode_promise_id(
+            result.promise_id,
+        ))
     }
 }
 
