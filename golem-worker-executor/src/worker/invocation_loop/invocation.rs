@@ -7,7 +7,6 @@ use crate::worker::invocation::{
     Stepped, Waited, record_invocation_outcome, record_result_at_return,
     start_overlapping_invocation,
 };
-use crate::worker::lifecycle::idle_with_due_invocations;
 use golem_common::model::{InvocationId, InvocationOwner, OwnedInvocationId};
 use std::future::Future;
 use std::pin::Pin;

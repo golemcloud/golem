@@ -3874,8 +3874,9 @@ for `Running`. Taken after `Started`, it reaches the guest at its next epoch che
 invocation ends `Interrupted`. Taken before, the loop stops without starting it. Whichever side
 claims the terminal stop writes `Interrupted` for an idle agent with due pending invocations and
 fails their waiters with the interrupt, as an interrupt of a running agent does: the loop in
-`record_retry_interrupt_failure`, or `commit_pending_terminal_stop` for an agent stopped without a
-loop, such as one waiting for its permit. A durable agent keeps the pending invocations, and a
+`record_retry_interrupt_failure`; the loop of an agent without a Store, such as one waiting for its
+permit, in `handle_unloaded_interrupt` or `interrupted_before_instance`; or
+`commit_pending_terminal_stop` in the retiring owner when no loop claimed it. A durable agent keeps the pending invocations, and a
 resume runs them. An ephemeral agent is fail-stop, so the interrupt is terminal for it even before
 its first execution: `never_started_ephemeral_admission` refuses an `Interrupted` agent, and its
 pending invocations never run (`tests/api/interruption/lifecycle/windows/pickup.rs`).

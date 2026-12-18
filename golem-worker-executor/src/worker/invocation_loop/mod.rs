@@ -45,6 +45,7 @@ use crate::worker::interrupt::Interrupts;
 use crate::worker::invocation::{
     InvokeResult, LoweredInvocation, invocation_uses_streams, invoke_primary_live, lower_invocation,
 };
+use crate::worker::lifecycle::idle_with_due_invocations;
 use crate::worker::monthly_limits::ExecutionWindow;
 use crate::worker::resident_queue::ResidentQueue;
 use crate::worker::status_checkpointer;

@@ -250,8 +250,10 @@ async fn cancel_then_interrupt_during_hydration_keeps_the_taken_invocation_from_
 }
 
 /// The other order of the router's cleanup: the interrupt is accepted while the invocation loop
-/// hydrates the invocation it took, and the cancellation of that invocation arrives while the
-/// stop is still outstanding. The cancelled invocation must never start.
+/// hydrates the invocation it took, and the cancellation of that invocation follows it. A
+/// cancellation that arrives while the stop is outstanding waits for the stop
+/// (`lock_non_stopping_worker`), so it always finds the agent stopped. The interrupt alone keeps
+/// the taken invocation pending without starting it, and the cancellation then withdraws it.
 #[test]
 #[timeout("60s")]
 async fn interrupt_then_cancel_during_hydration_keeps_the_taken_invocation_from_running(
@@ -277,24 +279,30 @@ async fn interrupt_then_cancel_during_hydration_keeps_the_taken_invocation_from_
         .await?;
 
     let interrupt = interrupt_queued(&executor, &id).await?;
-    let cancel = tokio::spawn({
-        let executor = executor.clone();
-        let id = id.clone();
-        async move { executor.cancel_invocation(&id, &invocation_id).await }
-    });
+    assert!(
+        !interrupt.is_finished(),
+        "the interrupt returned before its stop of the held invocation loop"
+    );
     drop(release);
     tokio::time::timeout(Duration::from_secs(10), interrupt)
         .await
         .context("the interrupt did not complete")???;
-    tokio::time::timeout(Duration::from_secs(10), cancel)
-        .await
-        .context("the cancellation did not complete")???;
+    executor
+        .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
+        .await?;
+    assert_interrupted(invocation, "the taken invocation").await?;
+    assert_eq!(
+        executor
+            .get_worker_metadata(&id)
+            .await?
+            .pending_invocation_count,
+        1,
+        "the interrupt keeps the taken invocation pending"
+    );
+
     assert!(
-        tokio::time::timeout(Duration::from_secs(10), invocation)
-            .await
-            .context("the waiter of the cancelled invocation was not told")??
-            .is_err(),
-        "the cancelled invocation completed"
+        executor.cancel_invocation(&id, &invocation_id).await?,
+        "the cancellation did not withdraw the taken invocation"
     );
     assert_eq!(
         executor
