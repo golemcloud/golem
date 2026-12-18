@@ -15,9 +15,9 @@ export const meta = {
 };
 export const hero = {
   eyebrow: "Golem Cloud",
-  heading: "A secure cloud",
-  finish: "for untrusted apps.",
-  lead: "Run software written by you or your AI. You set the permissions. Golem enforces them, recovers interrupted work and scales idle compute to zero. We run the servers.",
+  heading: "Build on Golem.",
+  finish: "We run the servers.",
+  lead: "Deploy apps written by you or your AI. You set the permissions. Golem enforces them, resumes interrupted work and scales idle compute to zero.",
   guide,
 };
 export const lifecycle = [
@@ -49,16 +49,16 @@ export const lifecycle = [
 
 export const benefits = [
   {
-    title: "Scale by account.",
-    body: "Give each account its own actor. Busy accounts can run in parallel while quiet ones release their compute. Each keeps its own memory and files, often enough to skip a separate database.",
-    label: "See the programming model",
-    href: `${learn}/what-is-golem`,
-  },
-  {
     title: "Control access.",
     body: "Give an AI-written importer access to one invoice. Deny outbound HTTP before you run it. Even if the code tries to send a copy elsewhere, the runtime blocks the request.",
     label: "Set permissions",
     href: `${learn}/concepts/permissions`,
+  },
+  {
+    title: "Scale by account.",
+    body: "Give each account its own actor. Busy accounts can run in parallel while quiet ones release their compute. Each keeps its own memory and files, often enough to skip a separate database.",
+    label: "See the programming model",
+    href: `${learn}/what-is-golem`,
   },
   {
     title: "Resume after a crash.",
