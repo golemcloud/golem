@@ -202,26 +202,28 @@ async fn interrupt_after_pickup_before_started_stops_the_invocation(
         }
         let mut interrupt =
             interrupt_queued(&executor, context.default_environment_id, &id).await?;
-        let cancel = matches!(order, CleanupOrder::InterruptThenCancel).then(|| {
-            tokio::spawn({
-                let executor = executor.clone();
-                let id = id.clone();
-                let key = key.clone();
-                async move { executor.cancel_invocation(&id, &key).await }
-            })
-        });
+        if matches!(order, CleanupOrder::InterruptThenCancel) {
+            assert!(
+                !interrupt.is_finished(),
+                "the interrupt returned before its stop of the held invocation loop"
+            );
+        }
         drop(started);
         if !interrupt.is_finished() {
             tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
                 .await
                 .context("the interrupt did not complete")???;
         }
-        // The held loop is past its last check before `Started`, so the invocation starts and
-        // the interrupt stops it; a cancellation of a running invocation finds nothing pending.
-        if let Some(cancel) = cancel {
-            let _ = tokio::time::timeout(Duration::from_secs(10), cancel)
-                .await
-                .context("the cancellation did not complete")??;
+        // A cancellation that arrives while the stop is outstanding waits for the stop
+        // (`lock_non_stopping_worker`), so it runs after the interrupt. The held loop was past its
+        // last check before `Started`, so the invocation started and the interrupt stopped it:
+        // the cancellation finds nothing pending to withdraw.
+        if matches!(order, CleanupOrder::InterruptThenCancel) {
+            let cancelled = executor.cancel_invocation(&id, &key).await;
+            assert!(
+                !matches!(cancelled, Ok(true)),
+                "the cancellation withdrew an invocation that the interrupt stopped"
+            );
         }
 
         let result = tokio::time::timeout(Duration::from_secs(10), invocation)
