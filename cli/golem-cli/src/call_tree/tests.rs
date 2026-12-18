@@ -41,11 +41,12 @@ use golem_common::model::oplog::public_oplog_entry::{
     StartParams,
 };
 use golem_common::model::oplog::{
-    AgentInvocationOutputParameters, AgentMethodInvocationParameters, DurableInvocationId,
-    ExternalToolInvocationParameters, HostRequest, HostRequestGolemRpcInvoke, HostResponse,
-    HostResponseGolemRpcInvocationAccepted, OmittedOplogEntry, OplogScan, PublicAgentEntity,
-    PublicAgentInvocationResult, PublicDurableFunctionType, PublicEntityCallMode,
-    PublicEntityInvocation, PublicEntityInvocationContext,
+    AgentInitializationParameters, AgentInvocationOutputParameters,
+    AgentMethodInvocationParameters, DurableInvocationId, ExternalToolInvocationParameters,
+    HostRequest, HostRequestGolemRpcInvoke, HostResponse, HostResponseGolemRpcInvocationAccepted,
+    OmittedOplogEntry, OplogScan, PublicAgentEntity, PublicAgentInvocationResult,
+    PublicDurableFunctionType, PublicEntityCallMode, PublicEntityInvocation,
+    PublicEntityInvocationContext,
 };
 use golem_common::model::{
     IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
@@ -479,7 +480,6 @@ fn method_invocation(
 struct Chain {
     chat: AgentId,
     billing: AgentId,
-    receipt: AgentId,
     i1: OwnedInvocationId,
     i2: OwnedInvocationId,
     s4: OwnedInvocationId,
@@ -529,7 +529,6 @@ impl Chain {
         Self {
             chat,
             billing,
-            receipt,
             i1,
             i2,
             s4,
@@ -2411,5 +2410,70 @@ async fn from_root_that_reaches_the_node_limit_is_incomplete() {
     assert_eq!(
         ids(&tree.root),
         vec![(Some(ib.to_string()), false), (Some(ic.to_string()), true)]
+    );
+}
+
+#[test]
+async fn from_root_stops_at_a_constructor_whose_create_the_walk_down_does_not_show() {
+    let (a, b, c) = (agent(1), agent(2), agent(3));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let constructor = OwnedInvocationId::new(
+        b,
+        InvocationId::constructor(AgentFingerprint(fingerprint(b))),
+    );
+    let ic = awaited_id(c, "run", 0x21);
+    let mut a_oplog = Oplog::new(a);
+    a_oplog.started(ia.uuid(), "run");
+    a_oplog.settled(ia.uuid());
+    let mut b_oplog = Oplog::new(b);
+    let started = b_oplog.started_invocation(
+        constructor.uuid(),
+        PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
+            invocation_id: constructor.id(),
+            constructor_parameters: empty_input(),
+            trace_id: TraceId::generate(),
+            trace_states: vec![],
+            invocation_context: vec![],
+            caller: anonymous(),
+            parent_invocation: Some(PublicParentInvocation::from(&ParentInvocation::Invocation(
+                ia.clone(),
+            ))),
+        }),
+    );
+    b_oplog.awaited_call(Owner::Anchor(started), c, "run", 0x21);
+    b_oplog.settled(constructor.uuid());
+    let mut c_oplog = Oplog::new(c);
+    c_oplog.started_by(
+        ic.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(constructor.clone())),
+    );
+    c_oplog.settled(ic.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog), (c, c_oplog)]);
+    let stop = Some(CallTreeStop {
+        agent_id: Some(a),
+        invocation_id: Some(ia.to_string()),
+        reason: CallTreeStopReason::Partial,
+    });
+
+    let tree = server.trace_from_root(&ic, 10).await;
+    assert_eq!(tree.stopped_at, stop);
+    assert_eq!(
+        ids(&tree.root),
+        vec![
+            (Some(constructor.to_string()), false),
+            (Some(ic.to_string()), true)
+        ],
+        "the tree starts at the constructor of B and shows the call to C"
+    );
+
+    let tree = server.trace_from_root(&constructor, 10).await;
+    assert_eq!(tree.stopped_at, stop);
+    assert_eq!(
+        ids(&tree.root),
+        vec![
+            (Some(constructor.to_string()), true),
+            (Some(ic.to_string()), false)
+        ]
     );
 }

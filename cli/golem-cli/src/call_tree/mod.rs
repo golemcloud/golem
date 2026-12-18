@@ -87,8 +87,9 @@ pub enum CallTreeStopReason {
     /// The reader may not read the oplog of the node's agent, or the agent does not exist.
     Opaque,
     /// The walk did not find the start or the pending entry of the invocation, for one of the
-    /// reasons that leave a node `partial`; or the climb reached `--max-nodes`, or an invocation
-    /// that it already passed.
+    /// reasons that leave a node `partial`; the climb reached `--max-nodes`, or an invocation
+    /// that it already passed; or the root is a constructor, and the walk down does not show the
+    /// create that started it.
     Partial,
     /// A snapshot save, a snapshot load or one of their hooks made the call. It is no invocation.
     AgentWork,
@@ -245,6 +246,9 @@ struct Search {
 struct Link {
     fingerprint: AgentFingerprint,
     parent: Option<ParentInvocation>,
+    /// The invocation is the agent's constructor. The walk down does not show the create that
+    /// started it, so the climb does not pass it.
+    constructor: bool,
 }
 
 impl<C: WorkerClient> CallTreeWalk<'_, C> {
@@ -293,7 +297,10 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 // The tree has no room for the path, `current` and `parent`.
                 at_limit = true;
                 Some(CallTreeStopReason::Partial)
-            } else if parent == current || path.iter().any(|(id, _)| *id == parent) {
+            } else if link.constructor
+                || parent == current
+                || path.iter().any(|(id, _)| *id == parent)
+            {
                 Some(CallTreeStopReason::Partial)
             } else {
                 None
@@ -753,6 +760,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         Ok(Ok(Link {
             fingerprint,
             parent,
+            constructor: matches!(invocation, PublicAgentInvocation::AgentInitialization(_)),
         }))
     }
 

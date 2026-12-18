@@ -402,7 +402,7 @@ A tool that agent code calls runs in the oplog of the agent that hosts it, and s
 golem invocation trace '<agent ID>.<UUID>' --from-root
 ```
 
-The climb reads the oplog of each parent, and it stops below a parent that it cannot read. The tree then starts at the highest invocation that it read, and `stoppedAt` names the parent where the climb stopped, with the reason: `opaque` when you may not read the oplog of its agent, `partial` when the trace did not find its start or pending entry, or when the climb reached `--max-nodes` or an invocation that it already passed, `agent-work` when a snapshot save or load made the call, and `standalone-tool` when a standalone tool invocation made it. The trace shows no node of an agent whose oplog you may not read. The nodes of the path from the root to the traced invocation count toward `--max-nodes`, and the trace keeps room for them.
+The climb reads the oplog of each parent, and it stops below a parent that it cannot read. The tree then starts at the highest invocation that it read, and `stoppedAt` names the parent where the climb stopped, with the reason: `opaque` when you may not read the oplog of its agent, `partial` when the trace did not find its start or pending entry, when the climb reached `--max-nodes` or an invocation that it already passed, or when the parent created the agent and the tree starts at the agent's constructor, because the trace does not show creates, `agent-work` when a snapshot save or load made the call, and `standalone-tool` when a standalone tool invocation made it. The trace shows no node of an agent whose oplog you may not read. The nodes of the path from the root to the traced invocation count toward `--max-nodes`, and the trace keeps room for them.
 
 ## Shell access
 

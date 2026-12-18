@@ -2926,7 +2926,8 @@ pub mod invocation {
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
             /// Start the tree at the root above the invocation: the invocation that no other
-            /// invocation called, or the highest one whose oplog you may read
+            /// invocation called, or the highest one that the trace can show; `stoppedAt` says
+            /// why the climb stopped there
             #[arg(long)]
             from_root: bool,
         },
