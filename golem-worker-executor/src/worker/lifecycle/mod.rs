@@ -63,6 +63,21 @@ enum UpdateDecision {
     QueueAndRestart,
 }
 
+/// Whether `status` is `Idle` with due pending invocations. The status says `Idle` until the
+/// invocation loop commits the `AgentInvocationStarted` of the invocation it took, and that
+/// invocation stays among the pending invocations until then: `start_pending_invocation` rechecks
+/// it and commits `Started` under the instance lock that a cancellation also takes. Both inputs
+/// come from one status snapshot, because `Started` moves the status to `Running` and removes the
+/// pending entry in the same fold.
+pub(in crate::worker) fn idle_with_due_invocations(status: &AgentStatusRecord) -> bool {
+    let now = Timestamp::now_utc();
+    status.status == AgentStatus::Idle
+        && status
+            .pending_invocations
+            .iter()
+            .any(|pending| pending.is_due(now))
+}
+
 /// `has_work` is whether an `Idle` agent has due pending invocations, including one the
 /// invocation loop has taken but not yet started.
 fn interrupt_decision(
@@ -254,16 +269,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
-        // The status says `Idle` until the invocation loop commits the `AgentInvocationStarted`
-        // of the invocation it took, and the invocation stays among the pending invocations until
-        // then: `start_pending_invocation` rechecks it and commits `Started` under the instance
-        // lock that a cancellation also takes. A start that replays the history of an idle agent
-        // without due invocations is not such work and stays ignored.
-        let idle_with_work = metadata.last_known_status.status == AgentStatus::Idle
-            && worker.has_due_invocations().await;
+        // A start that replays the history of an idle agent without due invocations is not
+        // such work and stays ignored.
         let decision = interrupt_decision(
             &metadata.last_known_status.status,
-            idle_with_work,
+            idle_with_due_invocations(&metadata.last_known_status),
             recover_immediately,
         );
         if decision == InterruptDecision::Ignore {

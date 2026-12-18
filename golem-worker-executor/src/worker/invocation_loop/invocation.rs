@@ -7,6 +7,7 @@ use crate::worker::invocation::{
     Stepped, Waited, record_invocation_outcome, record_result_at_return,
     start_overlapping_invocation,
 };
+use crate::worker::lifecycle::idle_with_due_invocations;
 use golem_common::model::{InvocationId, InvocationOwner, OwnedInvocationId};
 use std::future::Future;
 use std::pin::Pin;
@@ -243,19 +244,22 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         let status = self.parent.get_last_known_status().await;
         // An interrupt can stop an idle agent after this loop took a pending invocation but
         // before its `AgentInvocationStarted`. The invocation stays pending; the `Interrupted`
-        // entry keeps it from running before a resume.
-        if status.status == AgentStatus::Idle
-            && matches!(kind, InterruptKind::Interrupt(_))
-            && self.parent.has_due_invocations().await
-        {
-            if let Err(error) = self
+        // entry keeps it from running before a resume, and its waiters are told as for an
+        // interrupt of a running agent.
+        if matches!(kind, InterruptKind::Interrupt(_)) && idle_with_due_invocations(&status) {
+            match self
                 .parent
                 .add_and_commit_oplog(OplogEntry::interrupted(
                     self.parent.interrupt_requester(kind),
                 ))
                 .await
             {
-                self.parent.terminal_write_failed(error).await;
+                Ok(_) => {
+                    self.parent
+                        .store_queued_invocation_failures(None, &TrapType::Interrupt(kind))
+                        .await
+                }
+                Err(error) => self.parent.terminal_write_failed(error).await,
             }
             return;
         }
