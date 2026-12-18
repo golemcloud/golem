@@ -146,8 +146,12 @@ invocation for its wait (`Worker::hold_invocation`), as the creating path of `up
 (`upsert_access`), so a call back from that agent is refused and not left to hang.
 `reentrant-call` is permanent. Every call that requests an invocation (an awaited call, a trigger,
 a schedule and a create) also names its parent: `outgoing_parent_invocation()`, the invocation
-that the host call is attributed to (for a tool body its owner invocation, the same that
-`current_invocation_id()` gives), or `AgentWork` of the own agent. A schedule names it too,
+whose numbering the call's `Start` takes (the attributed invocation, also a settled one whose task
+still runs), or `AgentWork` of the own agent. A tool body keeps the parent that its calling Store
+gave when the tool invocation started (`EntityInvocationScope::outgoing_parent_invocation`). For a
+tool that a task of a settled invocation started, that is the settled invocation, while
+`current_invocation_id()` gives the newer invocation that encloses the tool; do not derive the
+parent from `current_invocation_id()`. A schedule names it too,
 although its tree is empty. The target records it as `parent_invocation` in the invocation's
 payload; admission never reads it. It is computed when the call is made, like the caller, so
 replay and repair send the same parent. Only a trusted internal caller can set it.
