@@ -475,6 +475,9 @@ pub(crate) enum NativeSessions {
     HoldUntilReleased,
     /// The executor rejects the start: it selected the tool from another deployment revision.
     RejectDeploymentRevision,
+    /// The session is refused before it opens, because the tool lookup after authorization
+    /// found another deployment revision.
+    RefuseDeploymentRevision,
 }
 
 /// The invocation sessions that the recording worker client received.
@@ -1043,6 +1046,16 @@ impl WorkerClient for RecordingWorkerClient {
                 return Err(WorkerServiceError::Internal(
                     "invocation session refused".to_string(),
                 ));
+            }
+            NativeSessions::RefuseDeploymentRevision => {
+                log.opened.send_modify(|opened| *opened += 1);
+                return Err(golem_service_base::error::worker_executor::WorkerExecutorError::DeploymentRevisionMismatch {
+                    expected: golem_common::model::deployment::DeploymentRevision::INITIAL,
+                    actual: golem_common::model::deployment::DeploymentRevision::INITIAL
+                        .next()
+                        .unwrap(),
+                }
+                .into());
             }
             NativeSessions::Hold => {
                 log.tails.push_back(tail);

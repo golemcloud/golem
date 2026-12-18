@@ -594,6 +594,27 @@ mod tests {
             );
         }
 
+        /// The worker service can find the other revision before it opens the session. The
+        /// client gets the same answer, also when the lookup cannot refresh.
+        #[test]
+        async fn a_deployment_revision_refusal_before_the_session_gives_the_tool_set_changed_error()
+        {
+            let harness = InvocationHarness::with_run_method(AgentMode::Durable);
+            harness.answer_native_sessions(NativeSessions::RefuseDeploymentRevision);
+            let refused = messages(
+                &endpoint(&harness, Lookup::default()),
+                post(call(1, "native"), stateless(&harness, true)),
+            )
+            .await;
+            assert_eq!(harness.native_session_keys().len(), 1);
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert_eq!(refused[0]["error"]["code"], -32602);
+            assert_eq!(
+                refused[0]["error"]["message"],
+                "tool set changed; list tools again"
+            );
+        }
+
         #[test]
         async fn a_call_without_a_key_keeps_todays_freshness() {
             let harness = InvocationHarness::with_run_method(AgentMode::Ephemeral);
