@@ -39,6 +39,48 @@ impl MemoryAccounting {
             .await
     }
 
+    /// Runs [`Self::reconcile`] on an owned task that the runtime append fence of the calling
+    /// Store tracks.
+    ///
+    /// Replaying accessor futures reconcile when they publish the replay tail, and recovery
+    /// reconciles while it holds the Store. The commit mutex of a tracker generation is fair:
+    /// queued on it directly, an accessor future can be granted the mutex while the Store
+    /// holder that blocks its event loop waits for the same mutex. The owned task always runs
+    /// to completion, also when the caller is cancelled. It can therefore outlive its Store,
+    /// so it holds a registration of `append_tasks`: the next Store seals that fence and waits
+    /// for the task before it commits the oplog and fixes its replay horizon, and a late
+    /// absolute baseline cannot replace the baseline of the next Store.
+    pub(super) async fn reconcile_on_owned_task(
+        self: &Arc<Self>,
+        append_tasks: &tasks::RuntimeAppendTasks,
+        tracker: &LinearMemoryTracker,
+        reset: bool,
+        enqueue: impl FnOnce(u64) -> tokio::sync::oneshot::Receiver<Result<(), WorkerExecutorError>>
+        + Send
+        + 'static,
+    ) -> Result<(), WorkerExecutorError> {
+        let recording = append_tasks
+            .register()
+            .ok_or(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Restart,
+            })?;
+        let accounting = self.clone();
+        let tracker = tracker.clone();
+        let reconcile = tokio::spawn(async move {
+            let _recording = recording;
+            accounting.reconcile(&tracker, reset, enqueue).await
+        });
+        match reconcile.await {
+            Ok(result) => result,
+            Err(join_error) => match join_error.try_into_panic() {
+                Ok(panic_payload) => std::panic::resume_unwind(panic_payload),
+                Err(join_error) => Err(WorkerExecutorError::runtime(format!(
+                    "memory reconciliation task was cancelled: {join_error}"
+                ))),
+            },
+        }
+    }
+
     pub(super) async fn finalize_instantiation(
         &self,
         tracker: &LinearMemoryTracker,
@@ -706,39 +748,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
     /// Orders the baseline before subsequent growth and joins its generation's storage barrier.
-    ///
-    /// The transition runs on an owned task. Replaying accessor futures reach this method when
-    /// they publish the replay tail, and recovery reaches it while it holds the Store. The
-    /// generation's commit mutex is fair: queued on it directly, an accessor future can be
-    /// granted the mutex while the Store holder that blocks its event loop waits for the same
-    /// mutex. The owned task always runs to completion, also when the caller is cancelled.
+    /// See [`MemoryAccounting::reconcile_on_owned_task`] for why it runs on an owned task.
     pub(crate) async fn reconcile_memory_accounting(
         self: &Arc<Self>,
         tracker: &LinearMemoryTracker,
         reset: bool,
     ) -> Result<(), WorkerExecutorError> {
         let worker = self.clone();
-        let tracker = tracker.clone();
-        let reconcile = tokio::spawn(async move {
-            worker
-                .memory_accounting
-                .reconcile(&tracker, reset, |bytes| {
-                    let mut growth = worker.memory_growth.lock().unwrap();
-                    *growth = Arc::new(PendingMemoryGrowth::default());
-                    worker.state_actor.reconcile_memory(worker.clone(), bytes)
-                })
-                .await
-        });
-        match reconcile.await {
-            Ok(result) => result,
-            Err(join_error) => match join_error.try_into_panic() {
-                Ok(panic_payload) => std::panic::resume_unwind(panic_payload),
-                Err(join_error) => Err(WorkerExecutorError::runtime(format!(
-                    "memory reconciliation task for {} was cancelled: {join_error}",
-                    self.owned_agent_id
-                ))),
-            },
-        }
+        self.memory_accounting
+            .reconcile_on_owned_task(&self.runtime_append_tasks(), tracker, reset, move |bytes| {
+                let mut growth = worker.memory_growth.lock().unwrap();
+                *growth = Arc::new(PendingMemoryGrowth::default());
+                worker.state_actor.reconcile_memory(worker.clone(), bytes)
+            })
+            .await
     }
 
     pub(crate) async fn finalize_instantiation_memory(
