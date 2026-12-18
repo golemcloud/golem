@@ -37,10 +37,10 @@ use golem_api_grpc::proto::golem::worker::v1::{
 use golem_api_grpc::proto::golem::worker::{
     CompleteParameters, InvocationRequest, InvocationResponse, UpdateMode,
 };
-use golem_common::base_model::InvocationAncestors;
 use golem_common::base_model::durable_stream::{
     DurableStreamReadRequest, StreamAttachmentControlRequest,
 };
+use golem_common::base_model::{InvocationAncestors, ParentInvocation};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition};
@@ -156,6 +156,7 @@ pub trait WorkerProxy: Send + Sync {
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
@@ -171,6 +172,7 @@ pub trait WorkerProxy: Send + Sync {
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError>;
@@ -191,6 +193,7 @@ pub trait WorkerProxy: Send + Sync {
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -520,6 +523,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
@@ -527,6 +531,8 @@ impl WorkerProxy for RemoteWorkerProxy {
         debug!(owned_agent_id=%target.owned_agent_id, "Preparing remote worker");
         let (component_id, constructor, unkeyed_id) = launch_target(target)?;
         let ancestors = golem_api_grpc::proto::golem::worker::InvocationAncestors::from(ancestors);
+        let parent_invocation =
+            golem_api_grpc::proto::golem::worker::ParentInvocation::from(parent_invocation);
 
         let first_dispatch = AtomicBool::new(true);
         let response: LaunchNewWorkerResponse = self
@@ -556,6 +562,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     invocation: invocation.clone(),
                     idempotency_key: idempotency_key.clone().map(Into::into),
                     ancestors: Some(ancestors.clone()),
+                    parent_invocation: Some(parent_invocation.clone()),
                     freshness_disposition: match freshness_disposition {
                         InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
                         InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
@@ -591,12 +598,15 @@ impl WorkerProxy for RemoteWorkerProxy {
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
         debug!(owned_agent_id=%target.owned_agent_id, "Creating remote worker");
         let (component_id, constructor, unkeyed_id) = launch_target(target)?;
         let ancestors = golem_api_grpc::proto::golem::worker::InvocationAncestors::from(ancestors);
+        let parent_invocation =
+            golem_api_grpc::proto::golem::worker::ParentInvocation::from(parent_invocation);
 
         let response: LaunchNewWorkerResponse = self
             .worker_service_client
@@ -620,6 +630,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     invocation: None,
                     idempotency_key: idempotency_key.clone().map(Into::into),
                     ancestors: Some(ancestors.clone()),
+                    parent_invocation: Some(parent_invocation.clone()),
                     freshness_disposition: 0,
                 }))
             })
@@ -658,6 +669,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -693,6 +705,8 @@ impl WorkerProxy for RemoteWorkerProxy {
             .map(InvocationRequestKey::Internal)
             .unwrap_or_else(|| InvocationRequestKey::external(None, None));
         let ancestors = golem_api_grpc::proto::golem::worker::InvocationAncestors::from(ancestors);
+        let parent_invocation =
+            golem_api_grpc::proto::golem::worker::ParentInvocation::from(parent_invocation);
         let first_dispatch = AtomicBool::new(true);
 
         let response: InvokeAgentResponse = self
@@ -738,6 +752,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     expected_callee_fingerprint: expected_callee_fingerprint
                         .map(|fingerprint| fingerprint.0.into()),
                     ancestors: Some(ancestors.clone()),
+                    parent_invocation: Some(parent_invocation.clone()),
                 }))
             })
             .await?
@@ -1280,6 +1295,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     scope_card: None,
                     expected_callee_fingerprint: None,
                     ancestors: None,
+                    parent_invocation: None,
                 }))
             })
             .await?
@@ -1496,6 +1512,8 @@ mod tests {
         dispositions: Arc<Mutex<Vec<i32>>>,
         expected_callee_fingerprints:
             Arc<Mutex<Vec<Option<golem_schema::proto::golem::common::Uuid>>>>,
+        parent_invocations:
+            Arc<Mutex<Vec<Option<golem_api_grpc::proto::golem::worker::ParentInvocation>>>>,
         streaming_requests: Arc<Mutex<Vec<InvocationRequest>>>,
         require_takeover: bool,
         reject_takeover: bool,
@@ -1823,6 +1841,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(request.expected_callee_fingerprint);
+            self.parent_invocations
+                .lock()
+                .unwrap()
+                .push(request.parent_invocation.clone());
             if let Some(scope_card) = request.scope_card {
                 self.scope_card_payloads
                     .lock()
@@ -2015,6 +2037,9 @@ mod tests {
                     vec![],
                     Caller::anonymous(),
                     &Default::default(),
+                    &golem_common::base_model::ParentInvocation::AgentWork(
+                        golem_common::model::AgentId::from_parts(1, 1),
+                    ),
                     &AuthCtx::System,
                     Some(key.clone()),
                 )
@@ -2093,6 +2118,9 @@ mod tests {
                     vec![],
                     Caller::anonymous(),
                     &Default::default(),
+                    &golem_common::base_model::ParentInvocation::AgentWork(
+                        golem_common::model::AgentId::from_parts(1, 1)
+                    ),
                     &AuthCtx::System,
                     Some(key.clone()),
                     InvocationFreshnessDisposition::KnownFresh,
@@ -2525,6 +2553,9 @@ mod tests {
                 vec![],
                 Caller::anonymous(),
                 &Default::default(),
+                &golem_common::base_model::ParentInvocation::AgentWork(
+                    golem_common::model::AgentId::from_parts(1, 1),
+                ),
                 environment_id,
                 &AuthCtx::System,
                 Some(ScopeCard {
@@ -2556,9 +2587,10 @@ mod tests {
     }
 
     #[test]
-    async fn remote_rpc_sends_the_expected_callee_fingerprint_on_every_attempt() {
+    async fn remote_rpc_sends_the_expected_callee_fingerprint_and_the_parent_on_every_attempt() {
         let service = FlakyWorkerService::default();
         let expected_callee_fingerprints = service.expected_callee_fingerprints.clone();
+        let parent_invocations = service.parent_invocations.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -2586,6 +2618,12 @@ mod tests {
         let callee = AgentId::from_parts(7, 4);
         let caller = AgentId::from_parts(7, 5);
         let fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
+        let parent = golem_common::base_model::ParentInvocation::Invocation(
+            golem_common::model::OwnedInvocationId::new(
+                golem_common::model::InvocationOwner::Agent(caller),
+                golem_common::model::InvocationId(uuid::Uuid::new_v4()),
+            ),
+        );
 
         // The first attempt fails as unavailable, so the fire-and-forget call is sent twice.
         rpc.invoke(
@@ -2601,6 +2639,7 @@ mod tests {
             InvocationContextStack::fresh(),
             &golem_common::model::caller::Caller::anonymous(),
             &Default::default(),
+            &parent,
             vec![],
             &AuthCtx::System,
         )
@@ -2619,6 +2658,7 @@ mod tests {
             InvocationContextStack::fresh(),
             &golem_common::model::caller::Caller::anonymous(),
             &Default::default(),
+            &parent,
             vec![],
             &AuthCtx::System,
             None,
@@ -2630,6 +2670,11 @@ mod tests {
         assert_eq!(
             *expected_callee_fingerprints.lock().unwrap(),
             vec![Some(fingerprint.0.into()); 3]
+        );
+        assert_eq!(
+            *parent_invocations.lock().unwrap(),
+            vec![Some((&parent).into()); 3],
+            "every attempt names the invocation that made the call"
         );
     }
 
@@ -2708,6 +2753,7 @@ mod tests {
                     stack.clone(),
                     &Caller::anonymous(),
                     &Default::default(),
+                    &ParentInvocation::AgentWork(caller),
                     vec![],
                     &AuthCtx::System,
                     None,
@@ -2880,6 +2926,9 @@ mod tests {
                 InvocationContextStack::fresh(),
                 &golem_common::model::caller::Caller::anonymous(),
                 &Default::default(),
+                &golem_common::base_model::ParentInvocation::AgentWork(
+                    golem_common::model::AgentId::from_parts(1, 1),
+                ),
                 Vec::new(),
                 &AuthCtx::System,
                 None,

@@ -53,11 +53,12 @@ use golem_common::model::oplog::payload::HostRequestGolemRpcInvoke;
 use golem_common::model::oplog::payload::HostResponseGolemRpcResolvedAgentType;
 use golem_common::model::oplog::{
     AwaitedRpcRecord, HostResponse, OplogEntry, OplogIndex, PublicAgentInvocation,
-    PublicOplogEntry, PublicOplogEntryWithIndex, PublicSpanOutcome,
+    PublicOplogEntry, PublicOplogEntryWithIndex, PublicParentInvocation, PublicParentInvocationId,
+    PublicSpanOutcome,
 };
 use golem_common::model::{
     AgentEvent, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId,
-    InvocationRequestKey, OwnedAgentId, PromiseId,
+    InvocationRequestKey, OwnedAgentId, OwnedInvocationId, PromiseId,
 };
 use golem_common::schema::schema_value::ResultValuePayload;
 use golem_common::schema::{FromSchema, IntoSchema, SchemaValue, TypedSchemaValue};
@@ -10134,6 +10135,61 @@ async fn awaited_scalar_and_streaming_rpc_proofs_cross_the_wire(
             .await?
             .into_typed::<u64>()?,
         1
+    );
+
+    // The target names the caller's invocation as the parent of the scalar call that crossed the
+    // wire, and no parent for the call from outside Golem.
+    let caller_oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let call = caller_oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.method_name == "call_stream_free" =>
+                {
+                    Some(method.invocation_id)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or_else(|| anyhow!("the caller started call_stream_free"))?;
+    let mut targets = Vec::new();
+    for entry in executor.stored_oplog(&caller.agent_id).await {
+        if let OplogEntry::AwaitedRpc { record, .. } = entry
+            && let AwaitedRpcRecord::Bound { binding } =
+                executor.stored_payload(&caller.agent_id, record).await?
+        {
+            targets.push(binding.target);
+        }
+    }
+    let target_oplog = executor.get_oplog(&targets[0], OplogIndex::INITIAL).await?;
+    let parents: Vec<_> = target_oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method) => {
+                    Some((method.method_name.clone(), method.parent_invocation.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        parents,
+        vec![
+            (
+                "increment_scalar".to_string(),
+                Some(PublicParentInvocation::Invocation(
+                    PublicParentInvocationId {
+                        invocation_id: OwnedInvocationId::new(caller.agent_id, call).to_string(),
+                    }
+                ))
+            ),
+            ("scalar_value".to_string(), None),
+        ],
+        "the scalar call records the invocation that made it"
     );
     Ok(())
 }

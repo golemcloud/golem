@@ -729,6 +729,7 @@ async fn durable_websocket_timed_receive_timeout_before_quota_stop(
             AgentMode::Durable,
             CreateIntent::Create {
                 ancestors: Default::default(),
+                parent_invocation: None,
                 owner: NewOwner::keyed(component.id, name.clone()),
                 idempotency_key: None,
                 exclusive: false,

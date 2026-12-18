@@ -67,6 +67,9 @@ message InvocationStart {
   // The committed source binding of an executor-authored awaited dispatch. A receiver checks
   // the source's shard epoch and its own reservation; the proof grants no invocation authority.
   AwaitedRpcProof awaited_rpc_proof = 28;
+  // The invocation whose code made the call. Accepted only from trusted internal callers; the
+  // worker service clears it for any other caller.
+  optional golem.worker.ParentInvocation parent_invocation = 29;
 }
 
 // The `AwaitedRpcBinding` that the source committed at `binding_index` before it sent the call.

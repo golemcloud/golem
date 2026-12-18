@@ -153,7 +153,17 @@ would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous
 stays. An import that keeps the calling invocation waiting for another agent must hold the calling
 invocation for its wait (`ResidentWork::hold`), as the creating path of `upsert` does
 (`upsert_access`), so a call back from that agent is refused and not left to hang.
-`reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
+`reentrant-call` is permanent. Every call that requests an invocation (an awaited call, a trigger,
+a schedule and a create) also names its parent: `outgoing_parent_invocation()`, the invocation
+that `current_invocation_id()` gives, or `AgentWork` of the own agent. That is the invocation that
+the host call is attributed to, also a settled invocation whose task still runs, because the
+attributed lookup reads its retained record; for a tool body it is the owner invocation. A
+schedule names it too, although its tree is empty. The target records it as `parent_invocation`
+in the invocation's payload. No reentrancy or authority decision reads it, but it is part of the
+payload that an awaited call's reservation holds, so the dispatch and the repair of a reserved
+call give the parent of the committed binding. It is computed when the call is made, like the
+caller, so replay and repair send the same parent. Only a trusted internal caller can set it.
+A target's `PendingBoundFull` is transient with a floor:
 `rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the
 inline, durable-wait or trap choice, on every retry path of invoke-and-await (streaming ones with
 `TaskRetry::AdmissionOnly`, which also covers `AwaitedRpcReservationLost`) and trigger. Guests see

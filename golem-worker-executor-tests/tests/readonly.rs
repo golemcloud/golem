@@ -2607,6 +2607,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
                 },
             )
             .await?;
+        let parent = golem_common::base_model::ParentInvocation::AgentWork(source.agent_id);
         let binding = Box::new(AwaitedRpcBinding {
             source: AwaitedRpcSource {
                 owner: source.clone(),
@@ -2621,6 +2622,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
                 input: input.clone().try_into().unwrap(),
                 allow_streams: false,
                 caller: caller.clone(),
+                parent_invocation: Some(parent.clone()),
                 scope_card: None,
             },
             source_request_digest: AwaitedRpcBinding::request_digest(&request).unwrap(),
@@ -2651,6 +2653,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
             let rpc = rpc.clone();
             let target = target.clone();
             let caller = caller.clone();
+            let parent = parent.clone();
             let stack = stack.clone();
             let input = input.clone();
             let account = context.account_id;
@@ -2669,6 +2672,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
                     stack,
                     &caller,
                     &Default::default(),
+                    &parent,
                     vec![],
                     &AuthCtx::System,
                     None,
@@ -2850,6 +2854,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
                 stack,
                 &caller,
                 &Default::default(),
+                &parent,
                 vec![],
                 &AuthCtx::System,
                 None,

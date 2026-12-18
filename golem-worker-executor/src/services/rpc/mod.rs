@@ -57,10 +57,10 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess,
 };
-use golem_common::base_model::InvocationAncestors;
 use golem_common::base_model::durable_stream::{
     DurableStreamReadRequest, StreamAttachmentControlRequest,
 };
+use golem_common::base_model::{InvocationAncestors, ParentInvocation};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::{
@@ -249,6 +249,7 @@ pub trait Rpc: Send + Sync {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -265,6 +266,7 @@ pub trait Rpc: Send + Sync {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -289,12 +291,14 @@ pub trait Rpc: Send + Sync {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
         awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_and_await_streaming(
         &self,
         _target: ResolvedTarget,
@@ -312,6 +316,7 @@ pub trait Rpc: Send + Sync {
         _self_stack: InvocationContextStack,
         _caller: &Caller,
         _ancestors: &InvocationAncestors,
+        _parent_invocation: &ParentInvocation,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
@@ -366,6 +371,7 @@ pub trait Rpc: Send + Sync {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &InvocationAncestors,
+        parent_invocation: &ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError>;

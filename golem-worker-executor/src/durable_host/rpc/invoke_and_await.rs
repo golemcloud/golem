@@ -352,7 +352,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     .await?;
 
     let prepared = call.prepared();
-    let (worker, source, caller, shard_service, source_mode) =
+    let (worker, source, caller, parent_invocation, shard_service, source_mode) =
         with_import_access(accessor, |mut access| {
             let ctx = access.get();
             let worker = ctx.public_state.worker();
@@ -365,25 +365,33 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                 worker,
                 source,
                 ctx.outgoing_caller(),
+                ctx.outgoing_parent_invocation(),
                 ctx.state.shard_service.clone(),
                 ctx.agent_mode(),
             )
         });
     let caller = caller.map_err(|error| handle.trap(error))?;
-    // A repair sends the caller and scope card of the committed binding, and every retry of the
-    // call carries the same ones.
-    let (caller, scope_card) = match &existing {
+    // A repair sends the caller, scope card and parent invocation of the committed binding, and
+    // every retry of the call carries the same ones.
+    let (caller, scope_card, parent_invocation) = match &existing {
         Some((_, binding)) => match &binding.payload {
             StoredAgentInvocationPayload::AgentMethod {
-                caller, scope_card, ..
-            } => (caller.clone(), scope_card.clone()),
+                caller,
+                scope_card,
+                parent_invocation: Some(parent_invocation),
+                ..
+            } => (
+                caller.clone(),
+                scope_card.clone(),
+                parent_invocation.clone(),
+            ),
             _ => {
-                return Err(
-                    handle.trap(anyhow::anyhow!("awaited RPC binding has no method payload"))
-                );
+                return Err(handle.trap(anyhow::anyhow!(
+                    "awaited RPC binding has no method payload with a parent invocation"
+                )));
             }
         },
-        None => (caller, scope_card),
+        None => (caller, scope_card, parent_invocation),
     };
     // Ephemeral sources have no retained durable authority. Their calls still use ordinary
     // authorization and exact-target pinning; a durable source never falls back to this path.
@@ -413,6 +421,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                 input,
                 allow_streams: streaming.is_some(),
                 caller: caller.clone(),
+                parent_invocation: Some(parent_invocation.clone()),
                 scope_card: scope_card.clone(),
             },
             source_request_digest: request_digest,
@@ -477,6 +486,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     caller.clone(),
                     wake_target,
                     call.ancestors().clone(),
+                    parent_invocation.clone(),
                     proof.clone(),
                 ),
                 None => spawn_invoke_and_await_task(
@@ -499,6 +509,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     caller.clone(),
                     wake_target,
                     call.ancestors().clone(),
+                    parent_invocation.clone(),
                     proof.clone(),
                 ),
             }

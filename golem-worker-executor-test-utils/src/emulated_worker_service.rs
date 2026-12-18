@@ -488,6 +488,7 @@ impl Handler {
             .map_err(internal_error)?;
         let request = executor::CreateWorkerRequest {
             ancestors: request.ancestors,
+            parent_invocation: request.parent_invocation,
             constructor: request.constructor,
             unkeyed_id: request.unkeyed_id,
             invocation: request.invocation,
