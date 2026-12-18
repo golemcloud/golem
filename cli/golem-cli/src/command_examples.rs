@@ -480,7 +480,10 @@ pub const INVOCATION_TRACE: &str = "Examples:
   golem-cli invocation trace '<agent ID>.<UUID>'
 
   # Read at most 20 invocations of the tree
-  golem-cli invocation trace '<agent ID>.<UUID>' --max-nodes 20";
+  golem-cli invocation trace '<agent ID>.<UUID>' --max-nodes 20
+
+  # Show the whole tree that the invocation is part of, from its root
+  golem-cli invocation trace '<agent ID>.<UUID>' --from-root";
 
 pub const AGENT_FILES: &str = "Examples:
   # List the agent's root filesystem
