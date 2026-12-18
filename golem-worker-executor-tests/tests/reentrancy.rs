@@ -670,14 +670,16 @@ async fn a_call_from_a_triggered_descendant_is_refused_only_while_its_ancestor_o
     Ok(())
 }
 
-/// A non-serial agent that triggers itself 100 times in a chain while outside calls read it:
-/// every call is accepted and runs, and each persisted request lists every chain invocation
-/// before it on the agent. An outside call that ends after the next step began leaves that
+/// An agent that triggers itself 100 times in a chain while outside calls read it: every call is
+/// accepted and runs, and each persisted request lists its direct predecessor and only earlier
+/// chain invocations on the agent. A step drops the steps that ended before it made its call, so
+/// on a serial agent, where a step starts only after the one before it ended, each request lists
+/// exactly its predecessor. An outside call that ends after the next step began leaves that
 /// step's ancestry alone.
 #[test]
 #[timeout("300s")]
 #[tracing::instrument]
-async fn a_self_trigger_chain_runs_and_persists_its_full_ancestry(
+async fn a_self_trigger_chain_runs_and_lists_only_the_steps_that_have_not_ended(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
@@ -689,47 +691,66 @@ async fn a_self_trigger_chain_runs_and_persists_its_full_ancestry(
         .component_dep(&context.default_environment_id, agent_sdk_rust)
         .store()
         .await?;
-    let a = HopAgent::start(&executor, &component, &context, "a", true).await?;
 
-    let first: u64 = invoke(&executor, &component, &a, "chain", data_value!(100u64)).await?;
-    assert!(first >= 1);
-    // Reading the total while the chain runs interleaves outside invocations with its steps.
-    eventually(
-        "the chain ends",
-        || total(&executor, &component, &a),
-        |total| *total == 101,
-    )
-    .await?;
-    assert_eq!(
-        outcomes(&executor, &component, &a).await?,
-        Vec::<String>::new()
-    );
+    for shared in [true, false] {
+        let a = HopAgent::start(
+            &executor,
+            &component,
+            &context,
+            &format!("a-{shared}"),
+            shared,
+        )
+        .await?;
 
-    let oplog = executor.get_oplog(&a.id, OplogIndex::INITIAL).await?;
-    let mut chain_ids = Vec::new();
-    let mut listed = Vec::new();
-    for entry in &oplog {
-        if let PublicOplogEntry::PendingAgentInvocation(params) = &entry.entry
-            && let PublicAgentInvocation::AgentMethodInvocation(call) = &params.invocation
-            && call.method_name == "chain"
-        {
-            chain_ids.push(call.invocation_id.to_string());
-            let here: Vec<_> = params
-                .ancestors
-                .iter()
-                .filter(|ancestors| ancestors.agent_id == a.id.agent_id)
-                .flat_map(|ancestors| ancestors.invocation_ids.iter().map(ToString::to_string))
-                .collect();
-            listed.push(here);
+        let first: u64 = invoke(&executor, &component, &a, "chain", data_value!(100u64)).await?;
+        assert!(first >= 1);
+        // Reading the total while the chain runs interleaves outside invocations with its steps.
+        eventually(
+            "the chain ends",
+            || total(&executor, &component, &a),
+            |total| *total == 101,
+        )
+        .await?;
+        assert_eq!(
+            outcomes(&executor, &component, &a).await?,
+            Vec::<String>::new()
+        );
+
+        let oplog = executor.get_oplog(&a.id, OplogIndex::INITIAL).await?;
+        let mut chain_ids = Vec::new();
+        let mut listed = Vec::new();
+        for entry in &oplog {
+            if let PublicOplogEntry::PendingAgentInvocation(params) = &entry.entry
+                && let PublicAgentInvocation::AgentMethodInvocation(call) = &params.invocation
+                && call.method_name == "chain"
+            {
+                chain_ids.push(call.invocation_id.to_string());
+                let here: Vec<_> = params
+                    .ancestors
+                    .iter()
+                    .filter(|ancestors| ancestors.agent_id == a.id.agent_id)
+                    .flat_map(|ancestors| ancestors.invocation_ids.iter().map(ToString::to_string))
+                    .collect();
+                listed.push(here);
+            }
         }
-    }
-    assert_eq!(chain_ids.len(), 101);
-    for (step, here) in listed.iter().enumerate() {
-        let mut here = here.clone();
-        let mut expected = chain_ids[..step].to_vec();
-        here.sort();
-        expected.sort();
-        assert_eq!(here, expected, "chain step {step}");
+        assert_eq!(chain_ids.len(), 101, "shared {shared}");
+        assert!(listed[0].is_empty(), "shared {shared}");
+        for (step, here) in listed.iter().enumerate().skip(1) {
+            let predecessor = &chain_ids[step - 1];
+            if shared {
+                assert!(
+                    here.contains(predecessor),
+                    "shared chain step {step} lists {here:?}"
+                );
+                assert!(
+                    here.iter().all(|id| chain_ids[..step].contains(id)),
+                    "shared chain step {step} lists {here:?}"
+                );
+            } else {
+                assert_eq!(here, &vec![predecessor.clone()], "serial chain step {step}");
+            }
+        }
     }
 
     drop(executor);

@@ -1675,6 +1675,13 @@ impl AgentStatusRecord {
         self.running.is_executing(key)
     }
 
+    /// Whether the invocation `key` ended for good: its result is recorded, and it neither runs
+    /// nor settles. A later status says the same unless a revert removes the result, so an older
+    /// status can only miss an end.
+    pub fn has_ended(&self, key: &InvocationId) -> bool {
+        self.invocation_results.contains_key(key) && self.running.get(key).is_none()
+    }
+
     /// Whether a start of the agent may run. A never-live agent runs only to replay its history
     /// for a pending update; every other agent may run.
     pub fn may_start(&self) -> bool {

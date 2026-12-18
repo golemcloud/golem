@@ -1281,8 +1281,16 @@ pub enum AncestorInvocation {
 /// the invocation descends from through awaited calls, `trigger` and creation.
 ///
 /// The host asserts it; the guest never writes it. A `schedule`, an outside request and a
-/// webhook delivery start with an empty map. A finished ancestor stays listed, so `trigger`
-/// chains grow; the map has no cap.
+/// webhook delivery start with an empty map.
+///
+/// Admission reads two things from the map: whether it lists an agent at all (a serial agent
+/// refuses every awaited call its call tree lists), and which listed invocations still run on the
+/// agent (an agent that is not serial refuses only a call that would wait for one of them). A
+/// call therefore drops, from its own agent's entry, the invocations that ended there
+/// ([`Self::outgoing`]): an ended invocation never runs again, and the calling invocation keeps
+/// the agent listed. A chain of calls that returns to an agent, such as a `trigger` loop, so
+/// lists for each agent only the invocations that had not ended when that agent last made a call
+/// along the chain. The map has no cap: it lists every agent the chain passed through.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 pub struct InvocationAncestors {
@@ -1318,16 +1326,26 @@ impl FromIterator<AncestorInvocation> for LocalAncestors {
 }
 
 impl InvocationAncestors {
-    /// The map of a call that `invocation` on `agent` makes, when this is its own map.
-    pub fn extended_with(&self, agent: AgentId, invocation: AncestorInvocation) -> Self {
-        let mut extended = self.clone();
-        extended
-            .by_agent
-            .entry(agent)
-            .or_default()
-            .0
-            .insert(invocation);
-        extended
+    /// The map of a call that `own`, running on `agent`, makes, when this is its own map.
+    ///
+    /// The call drops from `agent`'s entry each listed invocation that `ended` reports: one that
+    /// will never run or settle on `agent` again. Agent work stays listed: it has no invocation
+    /// to look up. Other agents' entries are copied unchanged; each agent trims its own entry
+    /// when a call leaves it.
+    pub fn outgoing(
+        &self,
+        agent: AgentId,
+        own: AncestorInvocation,
+        ended: impl Fn(&InvocationId) -> bool,
+    ) -> Self {
+        let mut outgoing = self.clone();
+        let entry = outgoing.by_agent.entry(agent).or_default();
+        entry.0.retain(|ancestor| match ancestor {
+            AncestorInvocation::Invocation(id) => !ended(id),
+            AncestorInvocation::AgentWork => true,
+        });
+        entry.0.insert(own);
+        outgoing
     }
 
     /// The listed invocations on `agent`, empty when the map does not list it.
