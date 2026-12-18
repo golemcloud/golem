@@ -76,16 +76,16 @@ golem component list
 
 To update a component just run the `golem deploy` command again.
 
-To update existing actors after deployment, pass an explicit update mode, for example `golem deploy --update-agents auto`. This is mutually exclusive with `--redeploy-agents` and `--reset`.
+To update existing actors after deployment, pass an explicit update mode, for example `golem deploy --update-actors auto`. This is mutually exclusive with `--redeploy-actors` and `--reset`.
 
 ## Updating actors
 
-Use `component update-agents` to update durable actors that use an older revision than the selected component's currently deployed revision.
+Use `component update-actors` to update durable actors that use an older revision than the selected component's currently deployed revision.
 
 It triggers updates one by one for the eligible actors:
 
 ```shell copy
-golem component update-agents example:component
+golem component update-actors example:component
 ```
 
 By default, update requests are enqueued and processed asynchronously. Pass `--await` to wait for completion, or `--disable-wakeup` to leave suspended actors asleep until they next wake.
@@ -103,10 +103,10 @@ During development, it is often useful to deploy new component code and then res
 
 This is different from updating actors because they lose their state, but it can speed up the feedback loop during development.
 
-This workflow is supported by the `component redeploy-agents` command:
+This workflow is supported by the `component redeploy-actors` command:
 
 ```shell copy
-golem component redeploy-agents example:component
+golem component redeploy-actors example:component
 ```
 
 This command does not build or deploy code. It deletes and recreates **all** actors of the selected component using the currently deployed revision. Actor IDs, environment variables, and configuration are preserved, but actor state is lost.

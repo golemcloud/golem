@@ -124,8 +124,8 @@ Standalone middleware components remain supported. Import their authoring APIs f
 
 ```typescript
 import {
-    toolDefinition,
-    universalToolMiddleware,
+    functionDefinition,
+    universalFunctionMiddleware,
 } from '@golemcloud/golem-ts-sdk/middleware';
 ```
 
@@ -138,13 +138,13 @@ Defining Golem actors is done using the Golem SDK, which is included in all the 
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
-An actor is declared with `defineAgent(...)` and given its behaviour with `.implement(...)`:
+An actor is declared with `defineActor(...)` and given its behaviour with `.implement(...)`:
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
     name: 'MyAgent',
     id: { /* constructor parameters — see below */ },
     methods: {
@@ -161,13 +161,13 @@ export const MyAgentImpl = MyAgent.implement({
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-An Effect actor is declared with `defineAgent(...)` and registered with `.implement(...)`. Methods return Effects:
+An Effect actor is declared with `defineActor(...)` and registered with `.implement(...)`. Methods return Effects:
 
 ```typescript
 import { Effect, Schema } from "effect"
-import { defineAgent, method } from "@golemcloud/effect-golem"
+import { defineActor, method } from "@golemcloud/effect-golem"
 
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: "MyAgent",
   id: {},
   methods: {
@@ -182,12 +182,12 @@ MyAgent.implement({
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-An actor is defined by a **trait** annotated as `#[agent_definition]` and a `struct` implementing it, annotated as `#[agent_implementation]`:
+An actor is defined by a **trait** annotated as `#[actor_definition]` and a `struct` implementing it, annotated as `#[actor_implementation]`:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 
-#[agent_definition]
+#[actor_definition]
 pub trait MyAgent {
     fn new() -> Self;
     // ...
@@ -195,7 +195,7 @@ pub trait MyAgent {
 
 struct MyAgentImpl;
 
-#[agent_implementation]
+#[actor_implementation]
 impl MyAgent for MyAgentImpl {
     fn new() -> Self {
         Self
@@ -208,29 +208,29 @@ impl MyAgent for MyAgentImpl {
 
     </Tabs.Tab>
     <Tabs.Tab>
-An actor is defined by a **trait** extending `BaseAgent`, annotated as `@agentDefinition()`, and an implementation class annotated as `@agentImplementation()`:
+An actor is defined by a **trait** extending `BaseActor`, annotated as `@actorDefinition()`, and an implementation class annotated as `@actorImplementation()`:
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
-import golem.BaseAgent
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
+import golem.BaseActor
 
-@agentDefinition()
-trait MyAgent extends BaseAgent {
+@actorDefinition()
+trait MyAgent extends BaseActor {
   class Id()
   // ...
 }
 
-@agentImplementation()
+@actorImplementation()
 final class MyAgentImpl() extends MyAgent {
   // ...
 }
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-An actor is defined by a `struct` annotated as `#derive.agent` and a `::new` constructor:
+An actor is defined by a `struct` annotated as `#derive.actor` and a `::new` constructor:
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct MyAgent {
   name : String
 }
@@ -241,7 +241,7 @@ fn MyAgent::new(name : String) -> MyAgent {
 ```
     </Tabs.Tab>
     <Tabs.Tab>
-An actor is declared in a **definition** package with `golem.DefineAgent(...)` and given its behaviour in a nested `impl` package with `Agent.Implement(...)` and one `Handle` per method:
+An actor is declared in a **definition** package with `golem.DefineActor(...)` and given its behaviour in a nested `impl` package with `Agent.Implement(...)` and one `Handle` per method:
 
 ```go
 // agents/myagent/myagent.go
@@ -251,7 +251,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ /* constructor parameters — see below */ }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "MyAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "MyAgent"})
 
 var (
 	// Method descriptors: Agent.Method[In, Out]("name", ...)
@@ -289,9 +289,9 @@ For example, an actor working on a particular user's particular request could be
     <Tabs.Tab>
 ```typescript
 import { z } from 'zod';
-import { defineAgent } from '@golemcloud/golem-ts-sdk';
+import { defineActor } from '@golemcloud/golem-ts-sdk';
 
-export const RequestHandler = defineAgent({
+export const RequestHandler = defineActor({
     name: 'RequestHandler',
     id: { userId: z.string(), requestId: z.string() },
     methods: {
@@ -303,9 +303,9 @@ export const RequestHandler = defineAgent({
     <Tabs.Tab>
 ```typescript
 import { Schema } from "effect"
-import { defineAgent } from "@golemcloud/effect-golem"
+import { defineActor } from "@golemcloud/effect-golem"
 
-export const RequestHandler = defineAgent({
+export const RequestHandler = defineActor({
   name: "RequestHandler",
   id: { userId: Schema.String, requestId: Schema.String },
   methods: {
@@ -316,7 +316,7 @@ export const RequestHandler = defineAgent({
     </Tabs.Tab>
     <Tabs.Tab>
 ```rust
-#[agent_definition]
+#[actor_definition]
 pub trait RequestHandler {
     fn new(user_id: String, request_id: String) -> Self;
 }
@@ -324,15 +324,15 @@ pub trait RequestHandler {
     </Tabs.Tab>
     <Tabs.Tab>
 ```scala
-@agentDefinition()
-trait RequestHandler extends BaseAgent {
+@actorDefinition()
+trait RequestHandler extends BaseActor {
   class Id(val userId: String, val requestId: String)
 }
 ```
     </Tabs.Tab>
     <Tabs.Tab>
 ```moonbit
-#derive.agent
+#derive.actor
 struct RequestHandler {
   user_id : String
   request_id : String
@@ -352,7 +352,7 @@ type ID struct {
 	RequestID string
 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "RequestHandler"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "RequestHandler"})
 ```
     </Tabs.Tab>
 </Tabs>
@@ -375,7 +375,7 @@ The following example shows the use of how to attach these metadata to simple ac
     <Tabs.Tab>
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
 const TaskDetails = z.object({ description: z.string(), priority: z.number() });
 const RequestHandlerStatus = z.object({
@@ -383,7 +383,7 @@ const RequestHandlerStatus = z.object({
     summary: z.string(),
 });
 
-export const RequestHandler = defineAgent({
+export const RequestHandler = defineActor({
     name: 'RequestHandler',
     id: { userId: z.string(), requestId: z.string() },
     methods: {
@@ -402,7 +402,7 @@ export const RequestHandler = defineAgent({
     <Tabs.Tab>
 ```typescript
 import { Schema } from "effect"
-import { defineAgent, method } from "@golemcloud/effect-golem"
+import { defineActor, method } from "@golemcloud/effect-golem"
 
 const TaskDetails = Schema.Struct({
   description: Schema.String,
@@ -413,7 +413,7 @@ const RequestHandlerStatus = Schema.Struct({
   summary: Schema.String,
 })
 
-export const RequestHandler = defineAgent({
+export const RequestHandler = defineActor({
   name: "RequestHandler",
   id: { userId: Schema.String, requestId: Schema.String },
   methods: {
@@ -430,7 +430,7 @@ export const RequestHandler = defineAgent({
 
     <Tabs.Tab>
 ```rust
-use golem_rust::{Schema, agent_definition, prompt, description};
+use golem_rust::{Schema, actor_definition, prompt, description};
 
 #[derive(Schema)]
 pub struct TaskDetails {
@@ -444,7 +444,7 @@ pub enum RequestHandlerStatus {
     Failure(String),
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait RequestHandler {
     async fn new(name: String) -> Self;
 
@@ -457,8 +457,8 @@ pub trait RequestHandler {
 
     <Tabs.Tab>
 ```scala
-import golem.runtime.annotations.{agentDefinition, description, prompt}
-import golem.BaseAgent
+import golem.runtime.annotations.{actorDefinition, description, prompt}
+import golem.BaseActor
 import zio.blocks.schema.Schema
 
 import scala.concurrent.Future
@@ -466,8 +466,8 @@ import scala.concurrent.Future
 final case class TaskDetails(description: String, priority: Int) derives Schema
 final case class RequestHandlerStatus(summary: String, successful: Boolean) derives Schema
 
-@agentDefinition()
-trait RequestHandler extends BaseAgent {
+@actorDefinition()
+trait RequestHandler extends BaseActor {
   class Id(val name: String)
 
   @prompt("Enter new details about the task")
@@ -494,7 +494,7 @@ pub(all) struct RequestHandlerStatus {
 }
 
 ///|
-#derive.agent
+#derive.actor
 struct RequestHandler {
   name : String
 }
@@ -541,7 +541,7 @@ type ID struct{ Name string }
 
 type AddDetailsIn struct{ Details TaskDetails }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "RequestHandler"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "RequestHandler"})
 
 var AddDetails = Agent.Method[AddDetailsIn, RequestHandlerStatus]("addDetails",
 	golem.Description("Adds some more details to the request handler about the task being performed. The result is an update of the current status."),
@@ -566,7 +566,7 @@ The SDK supports a large variety of data types in actor constructors and actor m
     </Tabs.Tab>
 
     <Tabs.Tab>
-    In Rust, any data type that implements the `golem_rust::agentic::Schema` trait can be used as a constructor parameter or as a parameter or return type of an actor method. For user-defined types, `#[derive(Schema)]` is usually enough to derive the implementation automatically. See the [page about data type mapping](/v1.6/type-mapping) for more details about the supported built-in types.
+    In Rust, any data type that implements the `golem_rust::actor::Schema` trait can be used as a constructor parameter or as a parameter or return type of an actor method. For user-defined types, `#[derive(Schema)]` is usually enough to derive the implementation automatically. See the [page about data type mapping](/v1.6/type-mapping) for more details about the supported built-in types.
 
     Note that parameters must be passed by value to actor methods, not as references (`Schema` is not implemented for `&T`).
     </Tabs.Tab>
@@ -618,7 +618,7 @@ By default every actor is **durable**. To define an **ephemeral actor**, overrid
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
     ```typescript
-    export const EphemeralAgent = defineAgent({
+    export const EphemeralAgent = defineActor({
       name: 'EphemeralAgent',
       mode: 'ephemeral',
       id: { name: z.string() },
@@ -631,7 +631,7 @@ By default every actor is **durable**. To define an **ephemeral actor**, overrid
 
     <Tabs.Tab>
     ```typescript
-    export const EphemeralAgent = defineAgent({
+    export const EphemeralAgent = defineActor({
       name: "EphemeralAgent",
       mode: "ephemeral",
       id: { name: Schema.String },
@@ -644,7 +644,7 @@ By default every actor is **durable**. To define an **ephemeral actor**, overrid
 
     <Tabs.Tab>
     ```rust
-    #[agent_definition(ephemeral)]
+    #[actor_definition(ephemeral)]
     trait EphemeralAgent {
       fn new() -> Self;
       // ...
@@ -654,8 +654,8 @@ By default every actor is **durable**. To define an **ephemeral actor**, overrid
 
     <Tabs.Tab>
     ```scala
-    @agentDefinition(mode = DurabilityMode.Ephemeral)
-    trait EphemeralAgent extends BaseAgent {
+    @actorDefinition(mode = DurabilityMode.Ephemeral)
+    trait EphemeralAgent extends BaseActor {
       class Id()
       // ...
     }
@@ -665,7 +665,7 @@ By default every actor is **durable**. To define an **ephemeral actor**, overrid
     <Tabs.Tab>
     ```moonbit
     ///|
-    #derive.agent("ephemeral")
+    #derive.actor("ephemeral")
     struct EphemeralAgent {
       value : Int
     }
@@ -679,7 +679,7 @@ By default every actor is **durable**. To define an **ephemeral actor**, overrid
 
     <Tabs.Tab>
     ```go
-    var EphemeralAgent = golem.DefineAgent[ID](golem.Spec{
+    var EphemeralAgent = golem.DefineActor[ID](golem.Spec{
         Name: "EphemeralAgent",
         Mode: golem.Ephemeral,
     })

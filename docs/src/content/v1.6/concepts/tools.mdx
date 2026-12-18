@@ -49,10 +49,10 @@ A tool is defined like a command-line program with types: commands, positional a
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```typescript
-import { ok, toolDefinition } from "@golemcloud/golem-ts-sdk";
+import { ok, functionDefinition } from "@golemcloud/golem-ts-sdk";
 import { z } from "zod";
 
-export const echo = toolDefinition("echo")
+export const echo = functionDefinition("echo")
   .version("1.0.0")
   .body((body) => body.positional("value", z.string()).returns(z.string()));
 
@@ -64,9 +64,9 @@ echo.implement({
   <Tabs.Tab>
 ```typescript
 import { Effect, Schema } from "effect";
-import { Tool } from "@golemcloud/effect-golem";
+import { Function as GolemFunction } from "@golemcloud/effect-golem";
 
-export const echo = Tool.toolDefinition("echo", { version: "1.0.0" })
+export const echo = GolemFunction.functionDefinition("echo", { version: "1.0.0" })
   .body((body) => body.positional("value", Schema.String).returns(Schema.String));
 
 echo.implement({
@@ -76,9 +76,9 @@ echo.implement({
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
-use golem_rust::{tool_definition, tool_implementation};
+use golem_rust::{function_definition, function_implementation};
 
-#[tool_definition(version = "1.0.0")]
+#[function_definition(version = "1.0.0")]
 pub trait Echo {
     #[arg(value = "positional")]
     async fn echo(&self, value: String) -> String;
@@ -86,7 +86,7 @@ pub trait Echo {
 
 struct EchoImpl;
 
-#[tool_implementation]
+#[function_implementation]
 impl Echo for EchoImpl {
     async fn echo(&self, value: String) -> String {
         value
@@ -96,14 +96,14 @@ impl Echo for EchoImpl {
   </Tabs.Tab>
   <Tabs.Tab>
 ```scala
-import golem.runtime.annotations.{toolDefinition, toolImplementation}
+import golem.runtime.annotations.{functionDefinition, functionImplementation}
 
-@toolDefinition(name = "echo", version = "1.0.0")
+@functionDefinition(name = "echo", version = "1.0.0")
 trait Echo {
   def echo(value: String): String
 }
 
-@toolImplementation()
+@functionImplementation()
 final class EchoImpl extends Echo {
   override def echo(value: String): String = value
 }
@@ -111,7 +111,7 @@ final class EchoImpl extends Echo {
   </Tabs.Tab>
   <Tabs.Tab>
 ```moonbit
-#derive.tool("echo", version="1.0.0")
+#derive.function("echo", version="1.0.0")
 struct Echo {}
 
 #derive.arg("value", scope="positional")
@@ -122,19 +122,19 @@ pub fn Echo::echo(value : String) -> String {
   </Tabs.Tab>
   <Tabs.Tab>
 ```go
-import "github.com/golemcloud/golem/sdks/go/golem/tool"
+import "github.com/golemcloud/golem/sdks/go/golem/function"
 
 type EchoTool struct{}
 
-var Echo = tool.DefineTool[EchoTool]("echo", tool.Spec{Version: "1.0.0"})
+var Echo = function.DefineFunction[EchoTool]("echo", function.Spec{Version: "1.0.0"})
 
 type EchoArgs struct{ Value string }
 
-var EchoBody = Echo.Body[EchoArgs, string](func(a *EchoArgs, s *tool.CommandSpec) {
+var EchoBody = Echo.Body[EchoArgs, string](func(a *EchoArgs, s *function.CommandSpec) {
 	s.Positional(&a.Value)
 })
 
-var _ = EchoBody.Handle(func(_ *tool.Context, a EchoArgs) (string, error) {
+var _ = EchoBody.Handle(func(_ *function.Context, a EchoArgs) (string, error) {
 	return a.Value, nil
 })
 ```
@@ -146,18 +146,18 @@ Actor code calls a tool through its typed client. This is what a harness runs wh
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```typescript
-import { toolClientDefinition } from "@golemcloud/golem-ts-sdk";
+import { functionClientDefinition } from "@golemcloud/golem-ts-sdk";
 
-const client = toolClientDefinition(echo).client("echo");
+const client = functionClientDefinition(echo).client("echo");
 const value = await client.echo({ value: "hello" });
 ```
   </Tabs.Tab>
   <Tabs.Tab>
 ```typescript
 import { Effect } from "effect";
-import { Tool } from "@golemcloud/effect-golem";
+import { Function as GolemFunction } from "@golemcloud/effect-golem";
 
-const client = Tool.client(echo);
+const client = GolemFunction.client(echo);
 
 const program = Effect.gen(function* () {
   const value = yield* client({ value: "hello" });
@@ -243,7 +243,7 @@ For example, suppose the environment wraps `search` with an adapter that present
 - **MCP import:** tools from an existing MCP server can be bound and called like Golem tools, with typed clients. Each call runs on the upstream server; Golem records the call and its result in the actor's oplog.
 - **MCP export:** an application can expose its tools as an MCP server for other clients.
 - **Publishing:** a tool can be published as a versioned release that other environments and accounts can use.
-- **From the CLI:** `golem tool invoke` calls a tool as a given actor, and `golem ssh` opens a prompt where each line runs as a `bash` tool call under that actor's permissions.
+- **From the CLI:** `golem function invoke` calls a tool as a given actor, and `golem ssh` opens a prompt where each line runs as a `bash` tool call under that actor's permissions.
 
 ## Next
 

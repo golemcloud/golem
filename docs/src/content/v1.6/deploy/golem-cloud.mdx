@@ -35,8 +35,8 @@ golem -C component list
 Use the domain printed in the deployment output. For the sample subdomain the counter’s read endpoint is `https://my-example-counter.apps.golem.cloud/counters/demo/value`. Open it and inspect the invocation in the same environment.
 
 ```shell copy
-golem -C agent get 'CounterAgent("demo")'
-golem -C agent oplog 'CounterAgent("demo")'
+golem -C actor get 'CounterAgent("demo")'
+golem -C actor oplog 'CounterAgent("demo")'
 ```
 
 ## Take the route offline

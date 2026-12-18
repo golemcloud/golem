@@ -206,7 +206,7 @@ tools:
         allowedPrefix: /documents
 ```
 
-As with tools, `release: { releaseId: "..." }` is the exact-ID alternative to the `account`, `name`, and `version` coordinates. A remote declaration causes deployment to reconcile an automatically managed grant for the selected environment. Administrators can manage grants independently with `golem tool middleware grant create`, `list`, `get`, `delete`, and `restore`. Release lifecycle commands are under `golem tool middleware release`. Consumers can read the granted middleware descriptor but not the publisher's component identity, configuration, environment, files, or plugins.
+As with tools, `release: { releaseId: "..." }` is the exact-ID alternative to the `account`, `name`, and `version` coordinates. A remote declaration causes deployment to reconcile an automatically managed grant for the selected environment. Administrators can manage grants independently with `golem function middleware grant create`, `list`, `get`, `delete`, and `restore`. Release lifecycle commands are under `golem function middleware release`. Consumers can read the granted middleware descriptor but not the publisher's component identity, configuration, environment, files, or plugins.
 
 Publish a local middleware from an environment deployment with `toolMiddlewareReleases`:
 
@@ -321,7 +321,7 @@ agents:
 
 Registry subjects can use `releaseId` instead of the `account`, `name`, and `version` coordinate. A release ID remains pinned to that release. A coordinate-following grant moves to a replacement release published at the same coordinate when the publisher environment has `versionCheck` disabled; an ID-pinned grant stays on the previous release. Environments with `versionCheck` enabled accept only immutable releases and prevent mutable coordinate replacement while an active coordinate-following grant exists. Deployment planning shows the automatic grant changes implied by registry-backed tool declarations. Deployment creates missing grants before reading registry metadata or building bridge clients, and removes obsolete automatically managed grants. Protected system grants and grants created separately by an administrator are retained. The deploy actor must have permission to make the planned grant changes.
 
-`toolReleases` is additive. Removing a name from the manifest does not de-publish its release, and rolling a deployment back does not undo publication. Manage lifecycle explicitly with `golem tool release list`, `get`, `de-publish`, and `restore`. De-publishing makes a release unavailable to new deployments but retains its grants; those grants become available again when the same release is restored. A deployment cannot restore or replace a de-published coordinate—you must restore it explicitly first. Superseded releases cannot be de-published or restored.
+`toolReleases` is additive. Removing a name from the manifest does not de-publish its release, and rolling a deployment back does not undo publication. Manage lifecycle explicitly with `golem function release list`, `get`, `de-publish`, and `restore`. De-publishing makes a release unavailable to new deployments but retains its grants; those grants become available again when the same release is restored. A deployment cannot restore or replace a de-published coordinate—you must restore it explicitly first. Superseded releases cannot be de-published or restored.
 
 Tool publication changes are planned separately from staged deployment state. The CLI's staged/current `SAME` or `DIFFERENT` comparison excludes tool publications; check the tool publication section of the deployment plan for those changes.
 
@@ -469,7 +469,7 @@ An ambient native tool of the server with the name of a default tool takes the p
 
 The grant for a default tool is a part of the environment tool grant plan, as for every other registry release. A normal `golem deploy` shows the plan, asks for confirmation (`--yes` gives it) and makes the grant before it builds the deployment. `golem deploy --plan` and `golem deploy --stage` make no grant: on an environment that has no grant for the tool yet, `--plan` shows the grant plan and stops there, and `--stage` is refused. One normal deployment makes the grant. If the server does not have the release, the deployment stops and removes no grant; to deploy without the tool, leave it out of `tools.defaults`.
 
-An actor that exists already gets a default tool on its next call after the deployment, as long as the deployment contains the actor's component revision. An actor on an older component revision gets it when the actor is updated, for example with `golem deploy --update-agents auto`.
+An actor that exists already gets a default tool on its next call after the deployment, as long as the deployment contains the actor's component revision. An actor on an older component revision gets it when the actor is updated, for example with `golem deploy --update-actors auto`.
 
 A build does not select deployment default tools. `bridge.<language>.internal.tools: "*"` includes application tools and the selected environment's visible ambient native and MCP imported tools, not registry releases added only by deployment defaults. To generate a client for the default registry release of `bash`, declare `tools.bash` and select it for generation. An explicit declaration replaces the default, so also supply the consumer's binding. See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) for a complete example.
 
@@ -950,7 +950,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "environments.<environment-name>.cli.redeployAgents",
     since: Release.R_1_4_0
   }}>
-    ***Optional boolean*** which when set enables *redeploy-agents* flag by default.
+    ***Optional boolean*** which when set enables *redeploy-actors* flag by default.
   </Field>
 
   <Field meta={{
@@ -996,7 +996,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "toolReleases.<environment-name>",
   }}>
-    ***Optional additive map of local tool names*** to publish as grantable releases when this environment is deployed. Each value is an empty object. Publication records the exact source and metadata of the deployed local tool and follows the environment's `deployment.versionCheck` policy. Removing a name does not de-publish an existing release; use `golem tool release de-publish <release-id>` for that explicit lifecycle action.
+    ***Optional additive map of local tool names*** to publish as grantable releases when this environment is deployed. Each value is an empty object. Publication records the exact source and metadata of the deployed local tool and follows the environment's `deployment.versionCheck` policy. Removing a name does not de-publish an existing release; use `golem function release de-publish <release-id>` for that explicit lifecycle action.
   </Field>
 
   <Field meta={{

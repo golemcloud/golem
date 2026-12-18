@@ -44,7 +44,7 @@ export GOLEM__WORKER_EXECUTOR__FILESYSTEM_SNAPSHOTS__TYPE=Enabled
 golem server run --data-dir .golem/data
 ```
 
-The `--agent-filesystem-root` option changes the root and overrides both the file and environment variables. When you select a storage mode in the file or environment, set `root` with `type`: the new mode does not retain the replaced mode's root.
+The `--actor-filesystem-root` option changes the root and overrides both the file and environment variables. When you select a storage mode in the file or environment, set `root` with `type`: the new mode does not retain the replaced mode's root.
 
 There is no second switch for local filesystem snapshots. The macOS local server sets `filesystem_snapshots` to `Enabled`. A standalone executor must configure it explicitly; see [configuration](/v1.6/operate/filesystem_snapshots/configuration).
 

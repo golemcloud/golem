@@ -30,10 +30,10 @@ These counters use the default JSON implementation, without custom byte encoding
         Provide a state schema in the snapshotting configuration and **do not** provide a custom `snapshot: { save, load }` block. The SDK serializes and restores the schema-defined state as JSON:
 
         ```typescript
-        import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+        import { defineActor, method } from '@golemcloud/golem-ts-sdk';
         import { z } from 'zod';
 
-        const Counter = defineAgent({
+        const Counter = defineActor({
           name: 'Counter',
           id: { name: z.string() },
           snapshotting: {
@@ -63,9 +63,9 @@ These counters use the default JSON implementation, without custom byte encoding
 
         ```typescript
         import { Effect, Ref, Schema } from "effect";
-        import { defineAgent, method, Snapshot } from "@golemcloud/effect-golem";
+        import { defineActor, method, Snapshot } from "@golemcloud/effect-golem";
 
-        const Counter = defineAgent({
+        const Counter = defineActor({
           name: "Counter",
           id: { name: Schema.String },
           snapshotting: Snapshot.define({
@@ -94,10 +94,10 @@ These counters use the default JSON implementation, without custom byte encoding
         If your actor struct implements `Serialize` and `DeserializeOwned` (from [serde](https://serde.rs/)), **do not** override the `save_snapshot` and `load_snapshot` methods. The SDK will use a default JSON-based implementation. Ordinary owned structs commonly satisfy these bounds by deriving `Serialize` and `Deserialize`.
 
         ```rust
-        use golem_rust::{agent_definition, agent_implementation};
+        use golem_rust::{actor_definition, actor_implementation};
         use golem_rust::serde::{Deserialize, Serialize};
 
-        #[agent_definition(snapshotting = "every(1)")]
+        #[actor_definition(snapshotting = "every(1)")]
         trait Counter {
             fn new(name: String) -> Self;
             fn increment(&mut self) -> u32;
@@ -109,7 +109,7 @@ These counters use the default JSON implementation, without custom byte encoding
             value: u32,
         }
 
-        #[agent_implementation]
+        #[actor_implementation]
         impl Counter for CounterImpl {
             fn new(name: String) -> Self {
                 Self { name, value: 0 }
@@ -128,21 +128,21 @@ These counters use the default JSON implementation, without custom byte encoding
         Mix `Snapshotted[S]` into the implementation and provide a `Schema[S]` (from [zio-blocks-schema](https://github.com/zio/zio-blocks)). The SDK handles JSON, while a companion `loadSnapshot(state, context)` factory constructs the complete implementation instance.
 
         ```scala
-        import golem.{BaseAgent, Snapshotted}
+        import golem.{BaseActor, Snapshotted}
         import golem.runtime.SnapshotRestoreContext
-        import golem.runtime.annotations.{agentDefinition, agentImplementation}
+        import golem.runtime.annotations.{actorDefinition, actorImplementation}
         import zio.blocks.schema.Schema
         import scala.concurrent.Future
 
-        @agentDefinition(snapshotting = "every(1)")
-        trait Counter extends BaseAgent {
+        @actorDefinition(snapshotting = "every(1)")
+        trait Counter extends BaseActor {
           class Id(val value: String)
           def increment(): Future[Int]
         }
 
         final case class CounterState(value: Int) derives Schema
 
-        @agentImplementation()
+        @actorImplementation()
         final class CounterImpl(private val name: String)
             extends Counter with Snapshotted[CounterState] {
           var state: CounterState = CounterState(0)
@@ -171,7 +171,7 @@ These counters use the default JSON implementation, without custom byte encoding
         If your actor struct derives `ToJson` and `@json.FromJson`, the SDK auto-generates JSON saving and a restoration factory.
 
         ```moonbit
-        #derive.agent(snapshotting="every_n(1)")
+        #derive.actor(snapshotting="every_n(1)")
         pub(all) struct Counter {
           name : String
           mut value : Int
@@ -203,7 +203,7 @@ These counters use the default JSON implementation, without custom byte encoding
             Value int64 `json:"value"`
         }
 
-        var Agent = golem.DefineAgent[ID](golem.Spec{
+        var Agent = golem.DefineActor[ID](golem.Spec{
             Name: "Counter",
             Snapshot: golem.SnapshotEveryN(1),
         })
@@ -287,7 +287,7 @@ For a rename or type change, the loader must accept the earlier representation a
 If decoding fails during a manual update, the update fails and the actor stays on its source revision. Inspect the update history:
 
 ```shell copy
-golem agent get <AGENT_ID>
+golem actor get <AGENT_ID>
 ```
 
 The history shows `Failed update to ...` with details such as `Manual update failed to load snapshot: ...` followed by the loader error. A typed TypeScript schema mismatch includes `snapshot state does not match its declared schema`. Fix the loader or schema in a new revision, deploy it, and request the update again. See [Updating actors](/v1.6/develop/updating#manual-snapshot-based-update).
@@ -304,9 +304,9 @@ You can implement custom saving and restoration to control exactly how actor sta
 
         ```typescript
         import { z } from 'zod';
-        import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+        import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-        export const Counter = defineAgent({
+        export const Counter = defineActor({
             name: 'Counter',
             id: { name: z.string() },
             snapshotting: { everyNInvocations: 1 },
@@ -348,7 +348,7 @@ You can implement custom saving and restoration to control exactly how actor sta
         import { Effect, Ref } from "effect"
         import { Snapshot } from "@golemcloud/effect-golem"
 
-        // In defineAgent({ ... }):
+        // In defineActor({ ... }):
         snapshotting: Snapshot.custom({
           policy: Snapshot.policy.everyN(1),
         })
@@ -375,10 +375,10 @@ You can implement custom saving and restoration to control exactly how actor sta
         Define instance `save_snapshot` and an associated `load_snapshot` factory. The factory returns `Self`; it does not receive `&mut self`:
 
         ```rust
-        use golem_rust::{agent_definition, agent_implementation};
-        use golem_rust::agentic::SnapshotRestoreContext;
+        use golem_rust::{actor_definition, actor_implementation};
+        use golem_rust::actor::SnapshotRestoreContext;
 
-        #[agent_definition(snapshotting = "every(1)")]
+        #[actor_definition(snapshotting = "every(1)")]
         trait Counter {
             fn new(name: String) -> Self;
             fn increment(&mut self) -> u32;
@@ -386,7 +386,7 @@ You can implement custom saving and restoration to control exactly how actor sta
 
         struct CounterImpl { value: u32 }
 
-        #[agent_implementation]
+        #[actor_implementation]
         impl Counter for CounterImpl {
             fn new(_name: String) -> Self {
                 Self { value: 0 }
@@ -417,18 +417,18 @@ You can implement custom saving and restoration to control exactly how actor sta
         Define `saveSnapshot()` on the implementation and `loadSnapshot(...)` on its companion object:
 
         ```scala
-        import golem.BaseAgent
+        import golem.BaseActor
         import golem.runtime.SnapshotRestoreContext
-        import golem.runtime.annotations.{agentDefinition, agentImplementation}
+        import golem.runtime.annotations.{actorDefinition, actorImplementation}
         import scala.concurrent.Future
 
-        @agentDefinition(snapshotting = "every(1)")
-        trait Counter extends BaseAgent {
+        @actorDefinition(snapshotting = "every(1)")
+        trait Counter extends BaseActor {
           class Id(val value: String)
           def increment(): Future[Int]
         }
 
-        @agentImplementation()
+        @actorImplementation()
         final class CounterImpl(name: String) extends Counter {
           private var value: Int = 0
 
@@ -528,7 +528,7 @@ These examples save a revision counter and an in-memory binary index. The loader
         ```typescript
         import { Snapshot } from '@golemcloud/golem-ts-sdk';
 
-        // In defineAgent({ ... }):
+        // In defineActor({ ... }):
         snapshotting: {
           multipart: { state: z.object({ revision: z.number() }) },
           policy: { everyNInvocations: 10 },
@@ -559,7 +559,7 @@ These examples save a revision counter and an in-memory binary index. The loader
         `Snapshot.multipart` requires an explicit strategy. Effect Schema encodes the saved state and decodes it before restoration.
 
         ```typescript
-        // In defineAgent({ ... }):
+        // In defineActor({ ... }):
         snapshotting: Snapshot.multipart({
           schema: Schema.Struct({ revision: Schema.Number }),
           policy: Snapshot.policy.everyN(10),
@@ -587,15 +587,15 @@ These examples save a revision counter and an in-memory binary index. The loader
         Use scoped acquisitions for cleanup if restoration fails. Raw handles and `SqliteClient.fromDatabase` wrappers are externally owned unless you register a finalizer or set `closeOnScopeClose: true`. Filesystem snapshot availability is host-controlled: there is no fallback application capture of file contents when it is disabled. Without filesystem snapshots, changed files prevent periodic snapshots and snapshot-based manual updates.
     </Tabs.Tab>
     <Tabs.Tab>
-        Define both async hooks inside the `#[agent_implementation]` block. The live implementation does not need Serde; only the saved projection does.
+        Define both async hooks inside the `#[actor_implementation]` block. The live implementation does not need Serde; only the saved projection does.
 
         ```rust
-        use golem_rust::{agent_definition, agent_implementation};
-        use golem_rust::agentic::{
+        use golem_rust::{actor_definition, actor_implementation};
+        use golem_rust::actor::{
             MultipartSnapshot, SnapshotPart, SnapshotRestoreContext,
         };
 
-        #[agent_definition(snapshotting = "every(10)")]
+        #[actor_definition(snapshotting = "every(10)")]
         trait Index {
             fn new(name: String) -> Self;
             fn advance(&mut self) -> u32;
@@ -609,7 +609,7 @@ These examples save a revision counter and an in-memory binary index. The loader
             index: Vec<u8>,
         }
 
-        #[agent_implementation]
+        #[actor_implementation]
         impl Index for IndexImpl {
             fn new(_name: String) -> Self {
                 Self { revision: 0, index: Vec::new() }
@@ -654,23 +654,23 @@ These examples save a revision counter and an in-memory binary index. The loader
         Add the instance saver and companion loader without a new mixin. `Schema` is needed for the saved projection, not the live instance.
 
         ```scala
-        import golem.BaseAgent
+        import golem.BaseActor
         import golem.runtime.{
           MultipartSnapshot, SnapshotPart, SnapshotRestoreContext
         }
-        import golem.runtime.annotations.{agentDefinition, agentImplementation}
+        import golem.runtime.annotations.{actorDefinition, actorImplementation}
         import zio.blocks.schema.Schema
         import scala.concurrent.Future
 
-        @agentDefinition(snapshotting = "every(10)")
-        trait Index extends BaseAgent {
+        @actorDefinition(snapshotting = "every(10)")
+        trait Index extends BaseActor {
           class Id(val name: String)
           def advance(): Future[Int]
         }
 
         final case class SavedState(revision: Int) derives Schema
 
-        @agentImplementation()
+        @actorImplementation()
         final class IndexImpl(name: String) extends Index {
           private var revision: Int = 0
           private var index: Array[Byte] = Array.emptyByteArray
@@ -734,7 +734,7 @@ These examples save a revision counter and an in-memory binary index. The loader
         }
         ```
 
-        Keep `#derive.agent` and the normal snapshot policy. Merely deriving JSON traits on the live instance does not conflict with the explicit multipart pair.
+        Keep `#derive.actor` and the normal snapshot policy. Merely deriving JSON traits on the live instance does not conflict with the explicit multipart pair.
     </Tabs.Tab>
     <Tabs.Tab>
         Implement `golem.MultipartSnapshotter` on the state type. `LoadParts` runs on the zero state, as `Load` does, and the `OnRestore` hook runs after it. Only the saved projection goes through JSON.
@@ -812,10 +812,10 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
-        Pass the `snapshotting` option to `defineAgent(...)`:
+        Pass the `snapshotting` option to `defineActor(...)`:
 
         ```typescript
-        export const Counter = defineAgent({
+        export const Counter = defineActor({
             name: 'Counter',
             id: { name: z.string() },
             snapshotting: {
@@ -859,10 +859,10 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | `Snapshot.policy.periodic("5 seconds")` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. |
     </Tabs.Tab>
     <Tabs.Tab>
-        Set `snapshotting` on `#[agent_definition]`:
+        Set `snapshotting` on `#[actor_definition]`:
 
         ```rust
-        #[agent_definition(snapshotting = "periodic(5s)")]
+        #[actor_definition(snapshotting = "periodic(5s)")]
         ```
 
         | Attribute value | Behavior |
@@ -873,10 +873,10 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | `"periodic(5s)"` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. Durations also accept units such as `1m`. |
     </Tabs.Tab>
     <Tabs.Tab>
-        Set `snapshotting` on `@agentDefinition`:
+        Set `snapshotting` on `@actorDefinition`:
 
         ```scala
-        @agentDefinition(snapshotting = "periodic(5 seconds)")
+        @actorDefinition(snapshotting = "periodic(5 seconds)")
         ```
 
         | Annotation value | Behavior |
@@ -887,10 +887,10 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         | `"periodic(5 seconds)"` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. Use a finite Scala duration, such as `500 millis` or `1 minute`. |
     </Tabs.Tab>
     <Tabs.Tab>
-        Set `snapshotting` on `#derive.agent`:
+        Set `snapshotting` on `#derive.actor`:
 
         ```moonbit
-        #derive.agent(snapshotting="every_n(5)")
+        #derive.actor(snapshotting="every_n(5)")
         ```
 
         | Attribute value | Behavior |
@@ -904,7 +904,7 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
         Set `Snapshot` on the actor's `Spec` to one of `golem.SnapshotDisabled`, `golem.SnapshotDefault`, `golem.SnapshotEveryN(n)` or `golem.SnapshotPeriodic(d)`:
 
         ```go
-        var Agent = golem.DefineAgent[ID](golem.Spec{
+        var Agent = golem.DefineActor[ID](golem.Spec{
             Name:     "Counter",
             Snapshot: golem.SnapshotPeriodic(5 * time.Second),
         })

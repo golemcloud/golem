@@ -86,7 +86,7 @@ Finally, `mcp.deployments.local[].tools.file-tools` exports the selected executa
 
 For a remote release, put its exact `release` reference in the top-level declaration instead of `component`. The target environment must have a grant for that release. An application deployment plans and automatically reconciles grants derived from its remote declarations when the deploy actor has permission; separately managed grants are not removed.
 
-Each call creates a fresh **ephemeral owner** using that component's configuration, permissions, files, and tool bindings. It instantiates the deployed component, including its core initializers, but does not select an actor type or call an actor constructor. Tool and middleware bodies run through native invocation queueing and permission checks. Accepted execution is not restarted after owner loss, including interruption during core initialization. To invoke a tool on an existing real actor, use the native REST API or `golem tool invoke --agent`, not MCP.
+Each call creates a fresh **ephemeral owner** using that component's configuration, permissions, files, and tool bindings. It instantiates the deployed component, including its core initializers, but does not select an actor type or call an actor constructor. Tool and middleware bodies run through native invocation queueing and permission checks. Accepted execution is not restarted after owner loss, including interruption during core initialization. To invoke a tool on an existing real actor, use the native REST API or `golem function invoke --actor`, not MCP.
 
 ### Commands and schemas
 
@@ -128,9 +128,9 @@ Method descriptions and prompt hints become MCP tool and resource metadata, help
 <Tabs.Tab>
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: 'CounterAgent',
   id: { name: z.string() },
   methods: {
@@ -157,9 +157,9 @@ export const CounterAgentImpl = CounterAgent.implement({
 <Tabs.Tab>
 ```typescript
 import { Effect, Ref, Schema } from "effect"
-import { defineAgent, method } from "@golemcloud/effect-golem"
+import { defineActor, method } from "@golemcloud/effect-golem"
 
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   mode: "durable",
   id: { name: Schema.String },
@@ -181,7 +181,7 @@ export const CounterAgent = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-#[agent_definition]
+#[actor_definition]
 pub trait CounterAgent {
     #[prompt("Increments the counter by the given value and returns the new count")]
     #[description("Add a value to the current counter")]
@@ -191,8 +191,8 @@ pub trait CounterAgent {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-@agentDefinition
-trait CounterAgent extends BaseAgent {
+@actorDefinition
+trait CounterAgent extends BaseActor {
   @prompt("Increments the counter by the given value and returns the new count")
   @description("Add a value to the current counter")
   def incrementBy(value: Int): Future[Int]
@@ -202,7 +202,7 @@ trait CounterAgent extends BaseAgent {
 <Tabs.Tab>
 ```moonbit
 /// Add a value to the current counter
-#derive.agent
+#derive.actor
 #derive.prompt_hint("Increments the counter by the given value and returns the new count")
 pub fn CounterAgent::increment_by(self : Self, value : UInt64) -> UInt64 {
   // ...
@@ -221,7 +221,7 @@ type ID struct{ Name string }
 
 type IncrementByIn struct{ Value uint64 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "CounterAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "CounterAgent"})
 
 var IncrementBy = Agent.Method[IncrementByIn, uint64]("incrementBy",
     golem.Description("Add a value to the current counter"),

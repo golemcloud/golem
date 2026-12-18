@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { defineAgent, defineHttpRouter, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, defineHttpRouter, method } from '@golemcloud/golem-ts-sdk';
 import { z } from 'zod';
 
-const Household = defineAgent({
+const Household = defineActor({
   name: 'Household',
   id: { name: z.string() },
   methods: {

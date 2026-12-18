@@ -91,7 +91,7 @@ response `FormData`, non-`Uint8Array` raw bodies, or WebSocket upgrades.
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-use golem_rust::agentic::{Config, HttpRequest, HttpResponse, HttpRouter};
+use golem_rust::actor::{Config, HttpRequest, HttpResponse, HttpRouter};
 use golem_rust::http_router;
 
 struct EchoRouter;
@@ -116,17 +116,17 @@ impl HttpRouter for EchoRouter {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-import golem.{BaseAgent, UShort}
+import golem.{BaseActor, UShort}
 import golem.runtime.annotations.*
 import golem.runtime.http.*
 import scala.concurrent.Future
 
 @httpRouter(typeName = "EchoRouter", mount = "/echo")
-trait EchoRouter extends BaseAgent {
+trait EchoRouter extends BaseActor {
   @httpHandler def serve(request: HttpRequest): Future[HttpResponse]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class EchoRouterImpl extends EchoRouter {
   def serve(request: HttpRequest): Future[HttpResponse] =
     Future.successful(HttpResponse(UShort(200), Nil, request.body))
@@ -282,7 +282,7 @@ subsequent cloning can lose the metadata. Use `HttpRouter.request` for original
 request field occurrences that normalized Effect headers cannot represent.
 </Tabs.Tab>
 <Tabs.Tab>
-Import `Header` from `golem_rust::agentic`, then replace the response's `headers`:
+Import `Header` from `golem_rust::actor`, then replace the response's `headers`:
 
 ```rust
 headers: vec![
@@ -381,7 +381,7 @@ adds a handler. Static mappings are served by Golem, not an Effect filesystem la
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-use golem_rust::agentic::{Config, HttpRouter};
+use golem_rust::actor::{Config, HttpRouter};
 use golem_rust::http_router;
 
 struct StaticRouter;
@@ -398,7 +398,7 @@ impl HttpRouter for StaticRouter {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-import golem.BaseAgent
+import golem.BaseActor
 import golem.runtime.annotations.*
 
 @httpRouter(
@@ -409,9 +409,9 @@ import golem.runtime.annotations.*
     ("/assets/*", "/public/assets/$1")
   )
 )
-trait StaticRouter extends BaseAgent
+trait StaticRouter extends BaseActor
 
-@agentImplementation()
+@actorImplementation()
 final class StaticRouterImpl extends StaticRouter
 ```
 </Tabs.Tab>
@@ -504,11 +504,11 @@ constructor parameters in the mount and expose only the desired files. This
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
 ```typescript
-import { defineAgent, http, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, http, method } from '@golemcloud/golem-ts-sdk';
 import * as fs from 'node:fs';
 import { z } from 'zod';
 
-export const FileOwner = defineAgent({
+export const FileOwner = defineActor({
   name: 'FileOwner',
   id: { name: z.string() },
   http: http.mount('/files/{name}', {
@@ -534,10 +534,10 @@ export const FileOwnerImpl = FileOwner.implement({
 <Tabs.Tab>
 ```typescript
 import { Effect, Schema } from "effect"
-import { defineAgent, Http, method } from "@golemcloud/effect-golem"
+import { defineActor, Http, method } from "@golemcloud/effect-golem"
 import * as fs from "node:fs"
 
-export const FileOwner = defineAgent({
+export const FileOwner = defineActor({
   name: "FileOwner",
   id: { name: Schema.String },
   http: Http.mount("/files/{name}", {
@@ -561,9 +561,9 @@ FileOwner.implement({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 
-#[agent_definition(mount = "/files/{name}", filesystem_bindings = [
+#[actor_definition(mount = "/files/{name}", filesystem_bindings = [
     ("/value", "/value.txt"),
 ])]
 pub trait FileOwner {
@@ -573,7 +573,7 @@ pub trait FileOwner {
 
 struct FileOwnerImpl;
 
-#[agent_implementation]
+#[actor_implementation]
 impl FileOwner for FileOwnerImpl {
     fn new(name: String) -> Self {
         std::fs::write("/value.txt", format!("initial:{name}")).unwrap();
@@ -589,22 +589,22 @@ impl FileOwner for FileOwnerImpl {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-import golem.BaseAgent
+import golem.BaseActor
 import golem.runtime.annotations.*
 import scala.concurrent.Future
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
 
-@agentDefinition(
+@actorDefinition(
   mount = "/files/{name}",
   exposeFiles = Array(("/value", "/value.txt"))
 )
-trait FileOwner extends BaseAgent {
+trait FileOwner extends BaseActor {
   class Id(val name: String)
   def update(): Future[String]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class FileOwnerImpl(name: String) extends FileOwner {
   FileOwnerFs.writeFileSync("/value.txt", s"initial:$name")
 
@@ -624,7 +624,7 @@ private object FileOwnerFs extends js.Object {
 <Tabs.Tab>
 ```moonbit
 ///|
-#derive.agent
+#derive.actor
 #derive.mount("/files/{name}")
 #derive.expose_files("/value", "/value.txt")
 struct FileOwner {}
@@ -656,7 +656,7 @@ import (
 
 type FileOwnerID struct{ Name string }
 
-var FileOwner = golem.DefineAgent[FileOwnerID](golem.Spec{
+var FileOwner = golem.DefineActor[FileOwnerID](golem.Spec{
 	Name: "FileOwner",
 	HTTP: &golem.Mount{
 		Path:        "/files/{name}",
@@ -694,7 +694,7 @@ Add `FileOwner: {}` beside the routers in the deployment's `agents` map, then:
 ```shell
 golem deploy -L -Y
 curl http://localhost:9006/files/alice/value
-golem agent invoke -L 'FileOwner("alice")' update
+golem actor invoke -L 'FileOwner("alice")' update
 curl http://localhost:9006/files/alice/value
 ```
 

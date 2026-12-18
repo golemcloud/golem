@@ -22,9 +22,9 @@ In the following example, we have two actors defined; a weather actor with a con
 
         ```typescript
         import { z } from 'zod';
-        import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+        import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-        export const WeatherAgent = defineAgent({
+        export const WeatherAgent = defineActor({
             name: 'WeatherAgent',
             id: { location: z.string() },
             methods: {
@@ -45,7 +45,7 @@ In the following example, we have two actors defined; a weather actor with a con
             },
         });
 
-        export const ExampleAgent = defineAgent({
+        export const ExampleAgent = defineActor({
             name: 'ExampleAgent',
             id: {},
             methods: {
@@ -72,9 +72,9 @@ In Effect TypeScript, the definition's typed client returns scoped Effects:
 
 ```typescript
 import { Effect, Schema } from "effect"
-import { defineAgent, method } from "@golemcloud/effect-golem"
+import { defineActor, method } from "@golemcloud/effect-golem"
 
-export const WeatherAgent = defineAgent({
+export const WeatherAgent = defineActor({
   name: "WeatherAgent",
   mode: "durable",
   id: { location: Schema.String },
@@ -90,7 +90,7 @@ export const WeatherAgentImpl = WeatherAgent.implement({
   }),
 })
 
-export const ExampleAgent = defineAgent({
+export const ExampleAgent = defineActor({
   name: "ExampleAgent",
   mode: "durable",
   id: {},
@@ -113,9 +113,9 @@ The scope releases the client after the call. The client exposes each actor meth
 In the following example, we have two actors defined; a weather actor with a constructor parameter identifying a location, and another example actor creating and calling this weather actor.
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 
-#[agent_definition]
+#[actor_definition]
 pub trait WeatherAgent {
     fn new(location: String) -> Self;
     async fn current_weather(&self) -> String;
@@ -125,7 +125,7 @@ struct WeatherAgentImpl {
     location: String,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl WeatherAgent for WeatherAgentImpl {
     fn new(location: String) -> Self {
         Self { location }
@@ -136,7 +136,7 @@ impl WeatherAgent for WeatherAgentImpl {
     }
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait ExampleAgent {
     fn new() -> Self;
     async fn run(&self) -> String;
@@ -144,7 +144,7 @@ pub trait ExampleAgent {
 
 struct ExampleAgentImpl;
 
-#[agent_implementation]
+#[actor_implementation]
 impl ExampleAgent for ExampleAgentImpl {
     fn new() -> Self {
         ExampleAgentImpl
@@ -166,34 +166,34 @@ Here `weather_in_london` is the client for calling a remote `WeatherAgent` - it 
 In the following example, we have two actors defined; a weather actor with a constructor parameter identifying a location, and another example actor creating and calling this weather actor.
 
 ```scala
-import golem.BaseAgent
-import golem.runtime.annotations.{agentDefinition, agentImplementation, description}
+import golem.BaseActor
+import golem.runtime.annotations.{actorDefinition, actorImplementation, description}
 
 import scala.concurrent.Future
 
-@agentDefinition()
-trait WeatherAgent extends BaseAgent {
+@actorDefinition()
+trait WeatherAgent extends BaseActor {
   class Id(val location: String)
 
   @description("Gets the current weather")
   def currentWeather(): Future[String]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class WeatherAgentImpl(private val location: String) extends WeatherAgent {
   override def currentWeather(): Future[String] = {
     Future.successful(s"$location: sunny, 18°C")
   }
 }
 
-@agentDefinition()
-trait ExampleAgent extends BaseAgent {
+@actorDefinition()
+trait ExampleAgent extends BaseActor {
   class Id()
 
   def run(): Future[String]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class ExampleAgentImpl() extends ExampleAgent {
   override def run(): Future[String] = {
     val weatherInLondon = WeatherAgentClient.get("London")
@@ -211,7 +211,7 @@ Here `weatherInLondon` is the client for calling a remote `WeatherAgent` - it ex
 In the following example, we have two actors defined; a weather actor with a constructor parameter identifying a location, and another example actor creating and calling this weather actor.
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct WeatherAgent {
   location : String
 }
@@ -225,7 +225,7 @@ pub fn WeatherAgent::current_weather(self : Self) -> String {
   "\{self.location}: sunny, 18°C"
 }
 
-#derive.agent
+#derive.actor
 struct ExampleAgent {
   mut last_weather : String
 }
@@ -260,7 +260,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Location string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "WeatherAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "WeatherAgent"})
 
 var CurrentWeather = Agent.Method[golem.Unit, string]("currentWeather", golem.Description("Gets the current weather"))
 ```
@@ -292,7 +292,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{}
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "ExampleAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "ExampleAgent"})
 
 var Run = Agent.Method[golem.Unit, string]("run")
 ```
@@ -526,7 +526,7 @@ import {
 The caller can now use the generated typed client without importing the provider component or duplicating its actor definition:
 
 ```moonbit filename="caller/example_agent.mbt"
-#derive.agent
+#derive.actor
 struct ExampleAgent {}
 
 fn ExampleAgent::new() -> ExampleAgent {

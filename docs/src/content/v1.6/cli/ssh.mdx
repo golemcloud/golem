@@ -2,7 +2,7 @@ import { Callout } from "nextra/components"
 
 # Actor Shell Access
 
-Use `golem ssh` to run shell commands on an actor through its built-in Bash tool. Each submitted command invokes the tool's `run` operation, just like `golem tool invoke --agent <AGENT> bash -- run`. This is a tool session, not an operating-system SSH login.
+Use `golem ssh` to run shell commands on an actor through its built-in Bash tool. Each submitted command invokes the tool's `run` operation, just like `golem function invoke --actor <ACTOR> bash -- run`. This is a tool session, not an operating-system SSH login.
 
 ## Open a session
 
@@ -16,7 +16,7 @@ golem ssh 'MyAgent("m1")'
 | --- | --- |
 | `--cwd DIR` | Start in `DIR` instead of the actor's starting directory. |
 | `--timeout SECONDS` | Limit how long each command can run. Without this option, the tool's limit applies. |
-| `--tool NAME` | Use a different tool binding whose `run` operation matches Bash's contract. The default is `bash`. |
+| `--function NAME` | Use a different tool binding whose `run` operation matches Bash's contract. The default is `bash`. |
 
 ### Control access
 
@@ -115,7 +115,7 @@ A command still queued behind another invocation is cancelled before it starts. 
 | `-c` | Display its output and exit with its status, normally 130. |
 | Piped commands | Display its output, skip the remaining commands, and exit with 130. |
 
-If no result arrives within five seconds, or you press Ctrl+C again, the CLI **stops waiting**. It prints a `golem tool invoke --lookup` command to retrieve the result later. The interactive session returns to the prompt with status 130; `-c` and piped sessions exit with 130. Stopping the wait does not confirm that the command stopped.
+If no result arrives within five seconds, or you press Ctrl+C again, the CLI **stops waiting**. It prints a `golem tool invoke` command with `--lookup` to retrieve the result later. You can also use `golem function invoke` with the same arguments. The interactive session returns to the prompt with status 130; `-c` and piped sessions exit with 130. Stopping the wait does not confirm that the command stopped.
 
 With a tool that has no optional input stream, including Bash 0.2.x, Ctrl+C only stops waiting and requests cancellation of a queued call. A command that has started continues until it finishes or reaches its time limit. The next command waits behind it, and the CLI prints the lookup command for its result.
 

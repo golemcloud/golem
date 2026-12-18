@@ -166,13 +166,13 @@ You can customize the webhook URL suffix using the `webhookSuffix` annotation on
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
-        In the TypeScript SDK the suffix is passed as the `webhookSuffix` option of `http.mount(...)` on `defineAgent(...)`:
+        In the TypeScript SDK the suffix is passed as the `webhookSuffix` option of `http.mount(...)` on `defineActor(...)`:
 
         ```typescript
         import { z } from "zod"
-        import { defineAgent, method, http } from "@golemcloud/golem-ts-sdk"
+        import { defineActor, method, http } from "@golemcloud/golem-ts-sdk"
 
-        export const WorkflowAgent = defineAgent({
+        export const WorkflowAgent = defineActor({
           name: "WorkflowAgent",
           id: { id: z.string() },
           http: http.mount("/workflow/{id}", { webhookSuffix: "/workflow-hooks" }),
@@ -187,9 +187,9 @@ You can customize the webhook URL suffix using the `webhookSuffix` annotation on
 
         ```typescript
         import { Schema } from "effect"
-        import { defineAgent, Http } from "@golemcloud/effect-golem"
+        import { defineActor, Http } from "@golemcloud/effect-golem"
 
-        export const WorkflowAgent = defineAgent({
+        export const WorkflowAgent = defineActor({
           name: "WorkflowAgent",
           id: { id: Schema.String },
           http: Http.mount("/workflow/{id}", {
@@ -203,12 +203,12 @@ You can customize the webhook URL suffix using the `webhookSuffix` annotation on
     </Tabs.Tab>
     <Tabs.Tab>
         ```rust
-        #[agent_definition(mount = "/workflow/{id}", webhook_suffix = "/workflow-hooks")]
+        #[actor_definition(mount = "/workflow/{id}", webhook_suffix = "/workflow-hooks")]
         ```
     </Tabs.Tab>
     <Tabs.Tab>
         ```scala
-        @agentDefinition(mount = "/workflow/{id}", webhookSuffix = "/workflow-hooks")
+        @actorDefinition(mount = "/workflow/{id}", webhookSuffix = "/workflow-hooks")
         ```
     </Tabs.Tab>
     <Tabs.Tab>
@@ -223,7 +223,7 @@ You can customize the webhook URL suffix using the `webhookSuffix` annotation on
         ```go
         type ID struct{ ID string }
 
-        var Agent = golem.DefineAgent[ID](golem.Spec{
+        var Agent = golem.DefineActor[ID](golem.Spec{
             Name: "WorkflowAgent",
             HTTP: &golem.Mount{Path: "/workflow/{id}", WebhookSuffix: "/workflow-hooks"},
         })

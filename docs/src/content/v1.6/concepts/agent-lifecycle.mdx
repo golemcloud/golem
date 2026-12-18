@@ -12,7 +12,7 @@ While an actor processes calls, it is loaded in memory. Calls that arrive while 
 
 When Golem unloads the actor, its VM uses zero CPU and RAM. This is how app compute can **scale to zero** between visits. Files and history still occupy storage. Your server and any shared database can still cost money. See [resource metering](/v1.6/operate/resource_metering).
 
-In the [spending tracker](/v1.6/spending-tracker), one actor remembers the statements you imported for a household. If Golem unloads that actor between visits, the next request restores the data. Deleting the actor with `golem agent delete` removes its files and execution log.
+In the [spending tracker](/v1.6/spending-tracker), one actor remembers the statements you imported for a household. If Golem unloads that actor between visits, the next request restores the data. Deleting the actor with `golem actor delete` removes its files and execution log.
 
 ## Recovered after failures
 
@@ -23,8 +23,8 @@ After a failure, Golem rebuilds the actor from its oplog on the same server afte
 `golem deploy` uploads new code but leaves existing actors on the version they started with. You move actors to new code explicitly, during a deployment or one actor at a time:
 
 ```shell
-golem deploy --yes --update-agents auto
-golem agent update 'OrderAgent("order-42")' auto --await
+golem deploy --yes --update-actors auto
+golem actor update 'OrderAgent("order-42")' auto --await
 ```
 
 | Update mode | How it works | Use it when |
@@ -42,12 +42,12 @@ An automatic update can use an [eligible snapshot](/v1.6/develop/updating#the-sn
 
 | Command | What it does |
 |---|---|
-| `golem agent get` | Shows an actor's status, pending calls, and update history |
-| `golem agent stream` | Follows an actor's output and logs |
-| `golem agent oplog` | Prints the actor's oplog; `--query` searches it |
-| `golem agent interrupt` / `resume` | Stops a running actor and continues it later |
-| `golem agent simulate-crash` | Requests recovery during active or suspended work. An idle actor ignores the request. |
-| `golem agent revert` | Removes recent history and returns the actor's state to an earlier point. External effects, such as a payment, are not undone. |
+| `golem actor get` | Shows an actor's status, pending calls, and update history |
+| `golem actor stream` | Follows an actor's output and logs |
+| `golem actor oplog` | Prints the actor's oplog; `--query` searches it |
+| `golem actor interrupt` / `resume` | Stops a running actor and continues it later |
+| `golem actor simulate-crash` | Requests recovery during active or suspended work. An idle actor ignores the request. |
+| `golem actor revert` | Removes recent history and returns the actor's state to an earlier point. External effects, such as a payment, are not undone. |
 
 An actor can also **fork**: split into a second actor that continues from the same point, for example to explore an alternative or divide work.
 

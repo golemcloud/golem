@@ -153,9 +153,9 @@ The following code snippet demonstrates calling `fork` and continuing on two dif
   <Tabs.Tab>
   ```typescript
   import { z } from 'zod';
-  import { defineAgent, method, fork, type ForkResult } from '@golemcloud/golem-ts-sdk';
+  import { defineActor, method, fork, type ForkResult } from '@golemcloud/golem-ts-sdk';
 
-  export const ExampleAgent = defineAgent({
+  export const ExampleAgent = defineActor({
     name: 'ExampleAgent',
     id: { name: z.string() },
     methods: {
@@ -205,9 +205,9 @@ The following code snippet demonstrates calling `fork` and continuing on two dif
   </Tabs.Tab>
   <Tabs.Tab>
   ```rust
-use golem_rust::{agent_definition, agent_implementation, fork, ForkResult};
+use golem_rust::{actor_definition, actor_implementation, fork, ForkResult};
 
-#[agent_definition]
+#[actor_definition]
 pub trait ExampleAgent {
     fn new(name: String) -> Self;
     fn run(&self) -> Result<(), String>;
@@ -217,7 +217,7 @@ struct ExampleAgentImpl {
     _name: String,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl ExampleAgent for ExampleAgentImpl {
     fn new(name: String) -> Self {
         Self { _name: name }
@@ -242,19 +242,19 @@ impl ExampleAgent for ExampleAgentImpl {
   ```scala
 import golem.HostApi
 import golem.HostApi.ForkResult
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
-import golem.BaseAgent
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
+import golem.BaseActor
 
 import scala.annotation.unused
 
-@agentDefinition()
-trait ExampleAgent extends BaseAgent {
+@actorDefinition()
+trait ExampleAgent extends BaseActor {
   class Id(val name: String)
 
   def run(): Unit
 }
 
-@agentImplementation()
+@actorImplementation()
 final class ExampleAgentImpl(@unused private val name: String) extends ExampleAgent {
   override def run(): Unit =
     HostApi.fork() match {
@@ -268,7 +268,7 @@ final class ExampleAgentImpl(@unused private val name: String) extends ExampleAg
   </Tabs.Tab>
   <Tabs.Tab>
   ```moonbit
-#derive.agent
+#derive.actor
 struct ExampleAgent {
   name : String
 }
@@ -296,7 +296,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "ExampleAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "ExampleAgent"})
 
 var Run = Agent.Method[golem.Unit, golem.Unit]("run")
   ```
@@ -349,7 +349,7 @@ Each example below creates a promise before forking. The original actor prepares
   import { z } from 'zod';
   import {
     PromiseId,
-    defineAgent,
+    defineActor,
     method,
     awaitPromise,
     completePromise,
@@ -361,7 +361,7 @@ Each example below creates a promise before forking. The original actor prepares
     message: string;
   };
 
-  export const ExampleAgent = defineAgent({
+  export const ExampleAgent = defineActor({
     name: 'ExampleAgent',
     id: { name: z.string() },
     methods: {
@@ -412,13 +412,13 @@ Each example below creates a promise before forking. The original actor prepares
   <Tabs.Tab>
   ```typescript
   import { Effect, Schema } from "effect"
-  import { Agents, defineAgent, method } from "@golemcloud/effect-golem"
+  import { Agents, defineActor, method } from "@golemcloud/effect-golem"
 
   type RunResult = {
     message: string
   }
 
-  export const ExampleAgent = defineAgent({
+  export const ExampleAgent = defineActor({
     name: "ExampleAgent",
     id: { name: Schema.String },
     methods: {
@@ -461,7 +461,7 @@ Each example below creates a promise before forking. The original actor prepares
   <Tabs.Tab>
   ```rust
 use golem_rust::{
-    ForkResult, agent_definition, agent_implementation, await_promise_json,
+    ForkResult, actor_definition, actor_implementation, await_promise_json,
     complete_promise_json, create_promise, fork,
 };
 use serde::{Deserialize, Serialize};
@@ -475,13 +475,13 @@ struct RunResult {
     message: String,
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait ExampleAgent {
     fn new(name: String) -> Self;
     async fn run(&self) -> Result<(), String>;
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl ExampleAgent for ExampleAgentImpl {
     fn new(name: String) -> Self {
         ExampleAgentImpl { name }
@@ -525,16 +525,16 @@ impl ExampleAgent for ExampleAgentImpl {
   ```scala
 import golem.HostApi
 import golem.HostApi.ForkResult
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
-import golem.BaseAgent
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
+import golem.BaseActor
 import zio.blocks.schema.Schema
 
 import scala.annotation.unused
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 
-@agentDefinition()
-trait ExampleAgent extends BaseAgent {
+@actorDefinition()
+trait ExampleAgent extends BaseActor {
   class Id(val name: String)
 
   def run(): Future[Unit]
@@ -542,7 +542,7 @@ trait ExampleAgent extends BaseAgent {
 
 final case class RunResult(message: String) derives Schema
 
-@agentImplementation()
+@actorImplementation()
 final class ExampleAgentImpl(@unused private val name: String) extends ExampleAgent {
   override def run(): Future[Unit] = {
     val promiseId = HostApi.createPromise()
@@ -571,7 +571,7 @@ final class ExampleAgentImpl(@unused private val name: String) extends ExampleAg
   Import `moonbitlang/core/encoding/utf8` as `@utf8` in `moon.pkg`, alongside the SDK, JSON, and logging imports.
 
   ```moonbit
-#derive.agent
+#derive.actor
 struct ExampleAgent {
   name : String
 }

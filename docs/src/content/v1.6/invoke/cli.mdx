@@ -4,27 +4,27 @@ import { Tabs } from "@/components/tabs"
 
 The `golem` command line interface exposes actor and native tool invocations:
 
-- `golem agent invoke` triggers a function invocation on an actor and awaits its result
-- `golem agent invoke --trigger` (or `-t`) fire-and-forget mode — triggers the invocation without waiting for the result
-- `golem agent invoke --trigger --schedule-at <DATETIME>` schedules the invocation at a specific time (ISO 8601 format; requires `--trigger`)
-- `golem tool invoke` invokes a deployed tool using its declared command-line interface, as described below
+- `golem actor invoke` calls an actor method and waits for its result
+- `golem actor invoke --trigger` (or `-t`) fire-and-forget mode — triggers the invocation without waiting for the result
+- `golem actor invoke --trigger --schedule-at <DATETIME>` schedules the invocation at a specific time (ISO 8601 format; requires `--trigger`)
+- `golem function invoke` invokes a deployed tool using its declared command-line interface, as described below
 
 ## Specifying what to invoke
 
-The command requires specifying which actor to invoke, and the name of the function.
+Pass the actor ID and the method name to `golem actor invoke`.
 
 There are multiple options for selecting the actor:
 
-- `AgentType(agent-parameters)`
-- `environment/AgentType(agent-parameters)`
-- `application/environment/AgentType(agent-parameters)`
-- `account/application/environment/AgentType(agent-parameters)`
+- `ActorType(constructor-arguments)`
+- `environment/ActorType(constructor-arguments)`
+- `application/environment/ActorType(constructor-arguments)`
+- `account/application/environment/ActorType(constructor-arguments)`
 
-Note that `AgentType(agent-parameters)` is the _agent ID_. The actor type name uses the casing of the actor's source language, matching the name in the source code.
+The _actor ID_ combines the actor type and its constructor arguments. The actor type name uses the casing of the actor's source language, matching the name in the source code.
 
 The account, application and environment prefixes can be omitted when they can be inferred from the context, i.e. from the `--environment`/`--local`/`--cloud` flags, the selected profile, or the application manifest found from the current directory.
 
-The function to be invoked is selected by the second parameter. Read the [page about name mapping](/v1.6/name-mapping) for more information about the possible function names.
+See [name mapping](/v1.6/name-mapping) for the method names the CLI accepts.
 
 ## Encoding parameters
 
@@ -34,7 +34,7 @@ Do not supply a `Principal` value or placeholder. Effect SDK clients also omit e
 
 Do not wrap all method inputs in one JSON object. A parameter whose value is an object or struct still takes just one argument. A method with no user-supplied parameters takes no arguments, not `'{}'`. Awaited, triggered, and scheduled invocations share the same CLI argument parser and input rules.
 
-The following examples show method declarations and the corresponding CLI method names and arguments. Prefix each command fragment with `golem agent invoke '<agent-id>'`.
+The following examples show method declarations and the corresponding CLI method names and arguments. Prefix each command fragment with `golem actor invoke '<actor-id>'`.
 
 <Tabs items={["TypeScript", "Effect", "Rust", "Scala", "MoonBit", "Go"]}>
 <Tabs.Tab>
@@ -130,7 +130,7 @@ Use `-` for exactly one direct stream input. The default `value` stdin format pa
 ```shell
 # JSON/value stdin and stdout for stream<string>.
 printf '"first"\n"second"\n' |
-  golem agent invoke 'MediaAgent("studio-a")' index_words - \
+  golem actor invoke 'MediaAgent("studio-a")' index_words - \
     --stdin-format value --stdout-format value --format json
 ```
 
@@ -138,11 +138,11 @@ Raw mode is restricted to one direct `stream<u8>` or `stream<binary>` input or o
 
 ```shell
 # Raw binary stdin to a direct stream<binary> parameter.
-golem agent invoke 'MediaAgent("studio-a")' upload_video - \
+golem actor invoke 'MediaAgent("studio-a")' upload_video - \
   --stdin-format raw < recording.mp4
 
 # Raw binary stdout from one direct stream<u8> or stream<binary> result.
-golem agent invoke 'MediaAgent("studio-a")' render_audio \
+golem actor invoke 'MediaAgent("studio-a")' render_audio \
   --stdout-format raw > soundtrack.aac
 ```
 
@@ -154,15 +154,15 @@ For `stream<binary>`, raw stdin forms fixed 64 KiB logical items except for the 
 
 ```shell
 # Start and continuously checkpoint.
-golem agent invoke 'MediaAgent("studio-a")' render_audio \
+golem actor invoke 'MediaAgent("studio-a")' render_audio \
   --stdout-format raw --save-session render-session.json > soundtrack.aac
 
 # Resume only after the previous transport detached.
-golem agent invoke 'MediaAgent("studio-a")' render_audio \
+golem actor invoke 'MediaAgent("studio-a")' render_audio \
   --stdout-format raw --resume-session render-session.json >> soundtrack.aac
 
 # Or explicitly fence a transport that may still be attached.
-golem agent invoke 'MediaAgent("studio-a")' render_audio \
+golem actor invoke 'MediaAgent("studio-a")' render_audio \
   --stdout-format raw --takeover-session render-session.json >> soundtrack.aac
 ```
 
@@ -174,7 +174,7 @@ See the [checkpoint format](/v1.6/stream-session-public-protocol-v1#13-checkpoin
 
 ## Logs
 
-By default, `agent invoke` streams the actor's standard output, standard error, and log channels live during the invocation. This works the same as running a separate `golem agent stream` command during the invocation. Use `--no-stream` (or `-n`) to disable this behavior.
+By default, `actor invoke` streams the actor's standard output, standard error, and log channels live during the invocation. This works the same as running a separate `golem actor stream` command during the invocation. Use `--no-stream` (or `-n`) to disable this behavior.
 
 The streaming output can be customized with the following parameters:
 
@@ -184,22 +184,22 @@ The streaming output can be customized with the following parameters:
 
 ## Cancelling pending invocations
 
-As invocations are executed sequentially, it is possible to cancel a pending invocation before it starts executing. This can be done using the command line interface by running the `agent cancel-invocation` subcommand:
+As invocations are executed sequentially, it is possible to cancel a pending invocation before it starts executing. This can be done using the command line interface by running the `actor cancel-invocation` subcommand:
 
 ```shell copy
-golem agent cancel-invocation <agent-id> <idempotency-key>
+golem actor cancel-invocation <actor-id> <idempotency-key>
 ```
 
 ## Invoking native tools
 
-Tool arguments follow the tool's declared CLI interface, regardless of its implementation language. Select exactly one owner with `--agent` (an existing actor) or `--component` (a fresh ephemeral owner), then supply the tool name. Put the tool's subcommands, positional arguments, and flags **after `--`**. Golem options stay before that separator.
+Tool arguments follow the tool's declared CLI interface, regardless of its implementation language. Select exactly one owner with `--actor` (an existing actor) or `--component` (a fresh ephemeral owner), then supply the tool name. Put the tool's subcommands, positional arguments, and flags **after `--`**. Golem options stay before that separator.
 
 For example, if `search` declares a `query` command with a string positional argument and a `--limit` option:
 
 ```shell copy
-golem tool invoke --component my-app:tool-owner search -- \
+golem function invoke --component my-app:tool-owner search -- \
   query "durable streams" --limit 10
-golem tool invoke --agent 'Assistant("alice")' search -- \
+golem function invoke --actor 'Assistant("alice")' search -- \
   query "durable streams" --limit 10
 ```
 
@@ -208,9 +208,9 @@ The owner must have a binding for the tool; a top-level implementation declarati
 ### Tool help and argument values
 
 ```shell copy
-golem tool invoke --help
-golem tool invoke --component my-app:tool-owner search -- --help
-golem tool invoke --component my-app:tool-owner search -- query --help
+golem function invoke --help
+golem function invoke --component my-app:tool-owner search -- --help
+golem function invoke --component my-app:tool-owner search -- query --help
 ```
 
 The first command shows Golem's invocation options; the others show the bound tool's root or command help without invoking it. Help and parsing use the owner's effective deployed definition, including middleware, and require view permission on the selected actor or component's actors in addition to invocation permission. A tool that declares its own `help` or `-h` option retains that option instead of generated help.
@@ -222,12 +222,12 @@ Strings are ordinary shell arguments; quote spaces using your shell. Numbers, bo
 Raw stream attachments are separate from structured tool arguments:
 
 ```shell copy
-golem tool invoke --component my-app:tool-owner \
+golem function invoke --component my-app:tool-owner \
   --stdin input.bin --stdout file-tools -- transform >output.bin
-golem tool invoke --component my-app:tool-owner \
+golem function invoke --component my-app:tool-owner \
   --stdin - --stdout --output output.bin \
   --stderr --stderr-output warnings.txt file-tools -- transform
-golem tool invoke --component my-app:tool-owner \
+golem function invoke --component my-app:tool-owner \
   --stdout --stderr file-tools -- transform >output.bin 2>warnings.txt
 ```
 

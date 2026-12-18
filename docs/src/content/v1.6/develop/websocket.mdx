@@ -14,9 +14,9 @@ Golem provides a dedicated WebSocket client API (`golem:websocket@1.5.0`) that c
 
     ```typescript
     import { z } from "zod";
-    import { defineAgent, method, connectWebsocket, WebsocketError } from "@golemcloud/golem-ts-sdk";
+    import { defineActor, method, connectWebsocket, WebsocketError } from "@golemcloud/golem-ts-sdk";
 
-    export const ExampleAgent = defineAgent({
+    export const ExampleAgent = defineActor({
       name: "ExampleAgent",
       id: { name: z.string() },
       methods: {
@@ -176,7 +176,7 @@ Golem provides a dedicated WebSocket client API (`golem:websocket@1.5.0`) that c
 
     type ID struct{ Name string }
 
-    var Agent = golem.DefineAgent[ID](golem.Spec{Name: "ExampleAgent"})
+    var Agent = golem.DefineActor[ID](golem.Spec{Name: "ExampleAgent"})
 
     var Run = Agent.Method[golem.Unit, golem.Unit]("run")
     ```

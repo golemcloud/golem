@@ -61,12 +61,12 @@ Once the security scheme is registered, enable authentication using the `auth` o
 <Tabs.Tab>
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, Principal } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, Principal } from '@golemcloud/golem-ts-sdk';
 
 const Profile = z.object({ email: z.string().optional(), name: z.string().optional() });
 type Profile = z.infer<typeof Profile>;
 
-export const SecureAgent = defineAgent({
+export const SecureAgent = defineActor({
   name: 'SecureAgent',
   id: { name: z.string() },
   http: http.mount('/secure/{name}', { auth: true }), // all endpoints require authentication
@@ -93,7 +93,7 @@ export const SecureAgentImpl = SecureAgent.implement({
 ```typescript
 import { Effect, Schema } from "effect"
 import {
-  defineAgent,
+  defineActor,
   Http,
   method,
   Principal,
@@ -104,7 +104,7 @@ const Profile = Schema.Struct({
   name: Schema.optional(Schema.String),
 })
 
-export const SecureAgent = defineAgent({
+export const SecureAgent = defineActor({
   name: "SecureAgent",
   mode: "durable",
   id: { name: Schema.String },
@@ -135,7 +135,7 @@ export const SecureAgent = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-#[agent_definition(mount = "/secure/{name}", auth = true)]
+#[actor_definition(mount = "/secure/{name}", auth = true)]
 pub trait SecureAgent {
     fn new(name: String) -> Self;
 
@@ -147,8 +147,8 @@ pub trait SecureAgent {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-@agentDefinition(mount = "/secure/{name}", auth = true)
-trait SecureAgent extends BaseAgent {
+@actorDefinition(mount = "/secure/{name}", auth = true)
+trait SecureAgent extends BaseActor {
   class Id(val name: String)
 
   @endpoint(method = "GET", path = "/whoami")
@@ -158,7 +158,7 @@ trait SecureAgent extends BaseAgent {
 </Tabs.Tab>
 <Tabs.Tab>
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/secure/{name}")
 #derive.mount_auth(true)
 struct SecureAgent {
@@ -189,7 +189,7 @@ type GetProfileIn struct {
 	Principal golem.Principal // filled by the host from the authentication context
 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "SecureAgent",
 	HTTP: &golem.Mount{Path: "/secure/{name}", Auth: true}, // all endpoints require authentication
 })

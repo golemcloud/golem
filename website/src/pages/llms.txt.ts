@@ -11,7 +11,7 @@ export const GET: APIRoute = ({ site }) => {
 
 Use an actor for state that must survive restarts, such as a household budget or a conversation. Use a function for an independent job, such as handling an HTTP request. Put work that must recover in a durable actor method. Golem enforces permissions outside the application. Set explicit grants and review default shell bindings before running untrusted code.
 
-These guides target Golem 1.6.x. Check the installed CLI and SDK versions before generating code. In the 1.6.4 examples, \`golem agent\` and \`defineAgent\` refer to actors.
+These guides target Golem 1.6.5. Use \`golem actor\` and \`golem function\` for the commands listed as \`agent\` and \`tool\` in help. In TypeScript SDK 2.0.5 use \`defineActor\` and \`functionDefinition\`. Check an existing project's SDK version first. Keep declared actor names and manifest keys such as \`agents\` and \`tools\` unchanged.
 
 ## Start here
 

@@ -9,15 +9,15 @@ In the [spending tracker](/v1.6/spending-tracker), three requests import three m
 
 ## Defining an actor type
 
-An actor type declares its constructor parameters, methods and state. The [1.6.4 SDKs](/v1.6/terminology) use the name `agent` for an actor. For example, TypeScript’s `defineAgent` defines an actor type. This counter keeps a count and exposes two methods.
+An actor type declares its constructor parameters, methods and state. In TypeScript, `defineActor` declares the type. The [1.6.5 templates](/v1.6/terminology) can also use the equivalent `defineAgent` spelling. This counter keeps a count and exposes two methods.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```typescript
 import { z } from "zod";
-import { defineAgent, method } from "@golemcloud/golem-ts-sdk";
+import { defineActor, method } from "@golemcloud/golem-ts-sdk";
 
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   id: { name: z.string() },
   methods: {
@@ -43,9 +43,9 @@ export const CounterAgentImpl = CounterAgent.implement({
   <Tabs.Tab>
 ```typescript
 import { Effect, Ref, Schema } from "effect";
-import { defineAgent, method } from "@golemcloud/effect-golem";
+import { defineActor, method } from "@golemcloud/effect-golem";
 
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   mode: "durable",
   id: { name: Schema.String },
@@ -67,9 +67,9 @@ export const CounterAgent = defineAgent({
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
-use golem_rust::{agent_definition, agent_implementation, read_only};
+use golem_rust::{actor_definition, actor_implementation, read_only};
 
-#[agent_definition]
+#[actor_definition]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -84,7 +84,7 @@ struct CounterAgentImpl {
     count: u32,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl CounterAgent for CounterAgentImpl {
     fn new(name: String) -> Self {
         Self { _name: name, count: 0 }
@@ -103,13 +103,13 @@ impl CounterAgent for CounterAgentImpl {
   </Tabs.Tab>
   <Tabs.Tab>
 ```scala
-import golem.BaseAgent
-import golem.runtime.annotations.{agentDefinition, agentImplementation, readOnly}
+import golem.BaseActor
+import golem.runtime.annotations.{actorDefinition, actorImplementation, readOnly}
 
 import scala.concurrent.Future
 
-@agentDefinition()
-trait CounterAgent extends BaseAgent {
+@actorDefinition()
+trait CounterAgent extends BaseActor {
   class Id(val name: String)
 
   def increment(): Future[Int]
@@ -118,7 +118,7 @@ trait CounterAgent extends BaseAgent {
   def getCount(): Future[Int]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class CounterAgentImpl(private val name: String) extends CounterAgent {
   private var count: Int = 0
 
@@ -135,7 +135,7 @@ final class CounterAgentImpl(private val name: String) extends CounterAgent {
   </Tabs.Tab>
   <Tabs.Tab>
 ```moonbit
-#derive.agent
+#derive.actor
 struct CounterAgent {
   name : String
   mut count : UInt64
@@ -165,7 +165,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "CounterAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "CounterAgent"})
 
 var (
 	Increment = Agent.Method[golem.Unit, int64]("increment")
@@ -216,7 +216,7 @@ Every call to `CounterAgent("alice")` reaches the same actor, whether it comes f
 From the command line:
 
 ```shell
-golem agent invoke 'CounterAgent("alice")' increment
+golem actor invoke 'CounterAgent("alice")' increment
 ```
 
 Choose constructor parameters to match the thing the actor represents. One actor per user keeps a user's state in one place; one actor per conversation gives each conversation its own state. In a multi-tenant application, include the tenant in the constructor parameters, as in `ReportAgent("acme", "q3")`, so each tenant's actors have separate memory and files.

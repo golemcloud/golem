@@ -59,16 +59,16 @@ MultiAgent(z([application/json]"SGVsbG8gd29ybGQh"),x(101)) // multimodal with tw
 Actor method names use the **source language's native casing** — `camelCase` for TypeScript and Scala, `snake_case` for Rust and MoonBit.
 
 ### Method calls from the CLI or the REST APIs
-When calling actor methods using `golem agent invoke`, simply use the method name as written in the source code. The CLI resolves the correct export automatically.
+When calling actor methods using `golem actor invoke`, simply use the method name as written in the source code. The CLI resolves the correct export automatically.
 
 For example, for a TypeScript actor with method `processOrder`, invoke it with:
 
 ```shell
-golem agent invoke 'MyAgent("user-1")' processOrder '"order-123"'
+golem actor invoke 'MyAgent("user-1")' processOrder '"order-123"'
 ```
 
 For a Rust actor with method `process_order`:
 
 ```shell
-golem agent invoke 'MyAgent("user-1")' process_order '"order-123"'
+golem actor invoke 'MyAgent("user-1")' process_order '"order-123"'
 ```

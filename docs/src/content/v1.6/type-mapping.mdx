@@ -384,7 +384,7 @@ Guest values use `_tag`, not `tag`: `{_tag:"inline", val:"hi", languageCode:"en"
 <Tabs.Tab>
 
 ```rust
-use golem_rust::agentic::{UnstructuredText, UnstructuredBinary};
+use golem_rust::actor::{UnstructuredText, UnstructuredBinary};
 use golem_rust::AllowedLanguages;
 
 #[derive(Debug, Clone, AllowedLanguages)]
@@ -502,7 +502,7 @@ Guest arrays use `{_tag: caseName, value}`. This example's canonical JSON is `[{
 <Tabs.Tab>
 
 ```rust
-use golem_rust::agentic::MultimodalAdvanced;
+use golem_rust::actor::MultimodalAdvanced;
 use golem_rust::MultimodalSchema;
 
 #[derive(MultimodalSchema)]

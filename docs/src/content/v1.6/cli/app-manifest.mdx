@@ -43,9 +43,9 @@ myapp/
 The generated Rust source uses the current `golem-rust` macros:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation, endpoint};
+use golem_rust::{actor_definition, actor_implementation, endpoint};
 
-#[agent_definition(mount = "/counters/{name}")]
+#[actor_definition(mount = "/counters/{name}")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -63,7 +63,7 @@ golem new . --template ts --component-name myapp:frontend
 
 When a second component is added to an application whose first component lives at the root, the CLI proposes a multi-component layout upgrade. For Rust, it moves that component's `Cargo.toml`, `src`, and existing `target` directory into the component directory before generating the new component. In this example the original component moves under `counter/`. Review and confirm the plan before the files are moved.
 
-The default Rust and TypeScript templates both declare `CounterAgent`, and duplicate agent-type names across components are rejected. Before building this two-component example, rename the Rust type in `counter/src/counter_agent.rs` by updating the trait and its implementation together:
+The default Rust and TypeScript templates both declare `CounterAgent`, and duplicate actor type names across components are rejected. Before building this two-component example, rename the Rust type in `counter/src/counter_agent.rs` by updating the trait and its implementation together:
 
 ```diff
 -pub trait CounterAgent {
@@ -128,16 +128,16 @@ A normal deployment does not move existing actors to the latest component revisi
 
 ```shell copy
 # Attempt a durable update using the selected mode
-golem deploy --update-agents auto
+golem deploy --update-actors auto
 
-# Delete and recreate existing agents; state is lost
-golem deploy --redeploy-agents
+# Delete and recreate existing actors; state is lost
+golem deploy --redeploy-actors
 
-# Deploy, then delete existing agents of the deployed components; their state is lost
+# Deploy, then delete existing actors of the deployed components; their state is lost
 golem deploy --reset
 ```
 
-Both `--redeploy-agents` and `--reset` are destructive. Review the selected environment before confirming them.
+Both `--redeploy-actors` and `--reset` are destructive. Review the selected environment before confirming them.
 
 `--reset` retains the environment. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources. Reset also permits incompatible component configuration changes and replacement of incompatible actor secrets. After deletion, actors are created again on invocation rather than recreated by the command.
 

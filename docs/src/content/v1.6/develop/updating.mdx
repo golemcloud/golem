@@ -7,7 +7,7 @@ Each actor runs a particular revision of its component. Deploying a new revision
 An automatic update replays the actor’s history against the new code. The replay must reproduce the recorded method results and sequence of durable calls. Replace `<AGENT_ID>` with the actor’s ID.
 
 ```shell copy
-golem agent update <AGENT_ID> auto --await
+golem actor update <AGENT_ID> auto --await
 ```
 
 Golem restarts the actor at once. When the actor is loaded and an upload of its newest automatic snapshot is in progress, the actor first waits for that upload, for at most a limit that the operator sets, 60 seconds by default. A stop or an interrupt of the actor ends the wait earlier. Then the update can use that snapshot. When the update gets to the head of the update queue, Golem selects the strategy of the update and writes it into the oplog before the update runs. After that, the strategy does not change. A restart or a retry of the update uses the same strategy.
@@ -61,13 +61,13 @@ See [Snapshotting](/v1.6/develop/snapshotting) for the default and custom snapsh
 After making a change that requires a manual update, you need to build and deploy the updated component. Then, to update a specific actor, run the following command:
 
 ```shell copy
-golem agent update <AGENT_ID> manual
+golem actor update <AGENT_ID> manual
 ```
 
 Alternatively, you can update all actors when deploying the updated component:
 
 ```shell copy
-golem deploy --update-agents manual
+golem deploy --update-actors manual
 ```
 
 ### When a manual update fails
@@ -78,7 +78,7 @@ When an interrupt stops the load, for example a suspension of the actor or a mov
 
 ## Failure codes
 
-When an update fails, Golem writes a `FailedUpdate` entry. For the causes below, the details of the entry start with a code. The cause of the failure follows the code and its text. `golem agent get <AGENT_ID>` shows the details in the update history of the actor, and `golem agent oplog <AGENT_ID>` shows them as the error of the `FAILED UPDATE` entry. In each case, the actor stays on its source revision.
+When an update fails, Golem writes a `FailedUpdate` entry. For the causes below, the details of the entry start with a code. The cause of the failure follows the code and its text. `golem actor get <AGENT_ID>` shows the details in the update history of the actor, and `golem actor oplog <AGENT_ID>` shows them as the error of the `FAILED UPDATE` entry. In each case, the actor stays on its source revision.
 
 | Code | Update mode | Cause | What to do |
 | --- | --- | --- | --- |

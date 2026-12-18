@@ -21,7 +21,7 @@ An actor type can declare an HTTP mount path, and its methods can declare endpoi
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```typescript
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   id: { name: z.string() },
   http: http.mount("/counters/{name}"),
@@ -37,7 +37,7 @@ export const CounterAgent = defineAgent({
   </Tabs.Tab>
   <Tabs.Tab>
 ```typescript
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   mode: "durable",
   id: { name: Schema.String },
@@ -54,7 +54,7 @@ export const CounterAgent = defineAgent({
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
-#[agent_definition(mount = "/counters/{name}")]
+#[actor_definition(mount = "/counters/{name}")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -65,8 +65,8 @@ pub trait CounterAgent {
   </Tabs.Tab>
   <Tabs.Tab>
 ```scala
-@agentDefinition(mount = "/counters/{name}")
-trait CounterAgent extends BaseAgent {
+@actorDefinition(mount = "/counters/{name}")
+trait CounterAgent extends BaseActor {
   class Id(val name: String)
 
   @endpoint(method = "POST", path = "/increment")
@@ -76,7 +76,7 @@ trait CounterAgent extends BaseAgent {
   </Tabs.Tab>
   <Tabs.Tab>
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/counters/{name}")
 struct CounterAgent {
   name : String
@@ -98,7 +98,7 @@ pub fn CounterAgent::increment(self : Self) -> UInt64 {
 ```go
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "CounterAgent",
 	HTTP: &golem.Mount{Path: "/counters/{name}"},
 })
@@ -155,11 +155,11 @@ impl HttpRouter for EchoRouter {
   <Tabs.Tab>
 ```scala
 @httpRouter(typeName = "EchoRouter", mount = "/echo")
-trait EchoRouter extends BaseAgent {
+trait EchoRouter extends BaseActor {
   @httpHandler def serve(request: HttpRequest): Future[HttpResponse]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class EchoRouterImpl extends EchoRouter {
   def serve(request: HttpRequest): Future[HttpResponse] =
     Future.successful(HttpResponse(UShort(200), Nil, request.body))

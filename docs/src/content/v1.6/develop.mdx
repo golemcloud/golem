@@ -75,9 +75,9 @@ By default, `golem deploy` activates the new component revisions and leaves exis
 
 | Flag | Effect on existing actors | Typical use |
 |------|---------------------------|-------------|
-| `--update-agents auto` | Updates actors in place. Golem starts from the latest eligible periodic snapshot, or replays retained history when none is available. State is preserved. | Compatible code changes in shared or production environments |
-| `--update-agents manual` | Updates actors in place through a snapshot-based migration that your code implements. State is preserved. | Breaking changes with a migration |
-| `--redeploy-agents` | Deletes every actor and recreates it with the same name, environment variables, and configuration on the new revision. State is lost. | Development, when the actor list matters but state does not |
+| `--update-actors auto` | Updates actors in place. Golem starts from the latest eligible periodic snapshot, or replays retained history when none is available. State is preserved. | Compatible code changes in shared or production environments |
+| `--update-actors manual` | Updates actors in place through a snapshot-based migration that your code implements. State is preserved. | Breaking changes with a migration |
+| `--redeploy-actors` | Deletes every actor and recreates it with the same name, environment variables, and configuration on the new revision. State is lost. | Development, when the actor list matters but state does not |
 | `--reset` | Deploys, then deletes existing actors of the deployed components. Their state is lost, and actors are not recreated until invoked. The environment is retained. | Clear actor state in local development or CI |
 
 `--reset` does not clear domains, HTTP and MCP deployments, secrets, retry policies, or plugins. The deployment still reconciles the manifest and can update these resources. Reset also permits incompatible component configuration changes and replacement of incompatible actor secrets; it is not a new environment or a reset of component revision history.

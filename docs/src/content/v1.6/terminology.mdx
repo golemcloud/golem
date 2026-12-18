@@ -1,16 +1,36 @@
 # Names in Golem 1.6.x
 
-When you see `golem agent invoke`, you are calling an actor method. The CLI, generated projects and wire formats use some names that predate this guide. Examples use the published 1.6.4 toolchain.
+Use `golem actor` to manage actors and `golem function` to manage tools. Golem 1.6.5 also accepts the original command names that appear in help and generated projects.
 
-| In the guide | In the CLI, TypeScript SDK or manifest |
+| In these guides | In CLI help |
 | --- | --- |
-| Actor | `golem agent`, `defineAgent`, `agents`, `GOLEM_AGENT_ID` |
-| Method | An operation declared with `method`. An invocation is one call to it. |
-| Request handler | A function attached to a router with `defineHttpRouter`. |
-| CLI tool | A function with a command interface, declared with `toolDefinition` and bound through `tools`. |
-| Harness | Your code that calls a model and dispatches tools. An AI agent can use a harness inside an actor. |
+| `golem actor invoke` | `golem agent invoke` |
+| `golem actor get` | `golem agent get` |
+| `golem function list` | `golem tool list` |
+| `golem function invoke` | `golem tool invoke` |
 
-Some later 1.6.x builds also accept `golem actor`, `golem function`, `defineActor` and `functionDefinition`. On those builds, `golem actor invoke` and `golem agent invoke` call the same operation. Check `golem --version`, `golem actor --help` and your installed SDK exports before using the aliases. Keep manifest keys and generated identifiers exactly as declared.
+A [function](/v1.6/concepts/tools) can handle an HTTP request or expose a command. Call a request handler through its HTTP route. Use `golem actor invoke` for a method on an actor and [`golem function invoke`](/v1.6/invoke/cli#invoking-native-tools) for a native external tool. A [harness](/v1.6/concepts/harnesses) calls a model and dispatches tools.
+
+## SDK names
+
+Run `golem --version` before creating a project. Golem 1.6.5 generates projects with these SDK versions. For an existing project, check its dependencies separately. Installing a new CLI leaves the project’s SDK version unchanged.
+
+| SDK | Version | Define an actor | Define a command-line function |
+| --- | --- | --- | --- |
+| TypeScript | 2.0.5 | `defineActor` | `functionDefinition` |
+| Effect | 2.0.5 | `defineActor` | `Function.functionDefinition` |
+| Rust | 3.0.5 | `#[actor_definition]` | `#[function_definition]` |
+| Scala | 2.0.5 | `@actorDefinition` | `@functionDefinition` |
+| MoonBit | 0.6.5 | `#derive.actor` | `#derive.function` |
+| Go | 0.1.5 | `golem.DefineActor` | `function.DefineFunction` |
+
+For example, TypeScript’s `defineActor` and `defineAgent` are the same export under two names. Likewise, `functionDefinition` and `toolDefinition` are interchangeable. See [actor definitions](/v1.6/develop/defining-components) and [function examples](/v1.6/concepts/tools).
+
+## Names to keep
+
+- Keep declared names such as `CounterAgent`. The quickstart calls `golem actor invoke 'CounterAgent("my-counter")' increment`.
+- Keep manifest keys such as `agents` and `tools`, environment variables such as `GOLEM_AGENT_ID`, and field names in API requests and responses.
+- Use the terms defined by external protocols, such as MCP tools.
 
 ## When you see a different instance mode
 

@@ -9,7 +9,7 @@ In this quickstart you run Golem on your machine, deploy a small counter actor, 
 
 It takes about ten minutes once the prerequisites are installed.
 
-The 1.6.4 templates use `CounterAgent` for the counter actor. Keep that name and the `golem agent` command when you copy these examples. See [names in 1.6.x](/v1.6/terminology).
+Use Golem 1.6.5 for this guide. The templates name the actor type `CounterAgent`. Keep that name when you call it with `golem actor invoke`. The CLI may display `golem agent invoke` in help and logs. [Both commands work](/v1.6/terminology).
 
 <ExecutionPath steps={[
   ["Start", "Increment to 1, then 2"],
@@ -25,11 +25,11 @@ The `golem` binary contains the command-line interface and a complete Golem serv
 
 | Platform | Binary |
 | -------- | ------ |
-| macOS ARM64 | <ArtifactLink artifact="golem" platform="mac-arm64" version="v1.6.4" /> |
-| macOS x86_64 | <ArtifactLink artifact="golem" platform="mac-x64" version="v1.6.4" /> |
-| Linux ARM64 | <ArtifactLink artifact="golem" platform="linux-arm64" version="v1.6.4" /> |
-| Linux x86_64 | <ArtifactLink artifact="golem" platform="linux-x64" version="v1.6.4" /> |
-| Windows x86_64 | <ArtifactLink artifact="golem" platform="windows-x64" version="v1.6.4" /> |
+| macOS ARM64 | <ArtifactLink artifact="golem" platform="mac-arm64" version="v1.6.5" /> |
+| macOS x86_64 | <ArtifactLink artifact="golem" platform="mac-x64" version="v1.6.5" /> |
+| Linux ARM64 | <ArtifactLink artifact="golem" platform="linux-arm64" version="v1.6.5" /> |
+| Linux x86_64 | <ArtifactLink artifact="golem" platform="linux-x64" version="v1.6.5" /> |
+| Windows x86_64 | <ArtifactLink artifact="golem" platform="windows-x64" version="v1.6.5" /> |
 
 Rename the downloaded file to `golem`, make it executable (`chmod +x golem` on macOS and Linux), and move it to a directory on your `PATH`. Some systems block downloaded binaries until you allow them in the system settings. Check the installation:
 
@@ -59,50 +59,50 @@ The first start downloads and provisions Golem's built-in plugins and tools, so 
 
 ## Create and deploy a counter
 
-In **Terminal 2**, generate an application named `agent-examples` from your language's default template. The default template defines a counter actor type with an `increment` method, so there is no code to write.
+In **Terminal 2**, generate an application named `counter-example` from your language's default template. The default template defines a counter actor type with an `increment` method, so there is no code to write.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```shell copy
-golem new --template ts --yes agent-examples
+golem new --template ts --yes counter-example
 ```
   </Tabs.Tab>
   <Tabs.Tab>
 ```shell copy
-golem new --template effect --yes agent-examples
+golem new --template effect --yes counter-example
 ```
   </Tabs.Tab>
   <Tabs.Tab>
 ```shell copy
-golem new --template rust --yes agent-examples
+golem new --template rust --yes counter-example
 ```
   </Tabs.Tab>
   <Tabs.Tab>
 ```shell copy
-golem new --template scala --yes agent-examples
+golem new --template scala --yes counter-example
 ```
   </Tabs.Tab>
   <Tabs.Tab>
 ```shell copy
-golem new --template moonbit --yes agent-examples
+golem new --template moonbit --yes counter-example
 ```
   </Tabs.Tab>
   <Tabs.Tab>
 ```shell copy
-golem new --template go --yes agent-examples
+golem new --template go --yes counter-example
 ```
 
 `golem build` installs the Golem Go toolchain on first use. Go builds also require `wasm-tools`.
   </Tabs.Tab>
 </Tabs>
 
-The generated actor is ordinary code. Its state is a field, and `increment` changes it:
+These excerpts use the actor names available in the SDKs that ship with Golem 1.6.5. The generated files can use the equivalent agent names. Run the project as generated. The counter stores its state in a field and changes it in `increment`.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```typescript
 // src/counter-agent.ts (excerpt)
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   id: { name: z.string() },
   methods: {
@@ -124,7 +124,7 @@ export const CounterAgentImpl = CounterAgent.implement({
   <Tabs.Tab>
 ```typescript
 // src/counter-agent.ts (excerpt)
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   mode: "durable",
   id: { name: Schema.String },
@@ -156,7 +156,7 @@ export const CounterAgent = defineAgent({
   <Tabs.Tab>
 ```rust
 // src/counter_agent.rs (excerpt)
-#[agent_definition]
+#[actor_definition]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -168,7 +168,7 @@ struct CounterImpl {
     count: u32,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl CounterAgent for CounterImpl {
     fn new(name: String) -> Self {
         Self {
@@ -187,8 +187,8 @@ impl CounterAgent for CounterImpl {
   <Tabs.Tab>
 ```scala
 // src/main/scala/component_name/CounterAgent.scala (excerpt)
-@agentDefinition()
-trait CounterAgent extends BaseAgent {
+@actorDefinition()
+trait CounterAgent extends BaseActor {
 
   class Id(val name: String)
 
@@ -198,7 +198,7 @@ trait CounterAgent extends BaseAgent {
 }
 
 // src/main/scala/component_name/CounterAgentImpl.scala (excerpt)
-@agentImplementation()
+@actorImplementation()
 final class CounterAgentImpl(@unused private val name: String) extends CounterAgent {
   private var count: Int = 0
 
@@ -213,7 +213,7 @@ final class CounterAgentImpl(@unused private val name: String) extends CounterAg
   <Tabs.Tab>
 ```moonbit
 // <component>/counter.mbt (excerpt)
-#derive.agent
+#derive.actor
 struct CounterAgent {
   name : String
   mut value : UInt64
@@ -234,7 +234,7 @@ pub fn CounterAgent::increment(self : Self) -> UInt64 {
 // agents/counter/counter.go (excerpt)
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name:        "CounterAgent",
 	Description: "A simple durable counter",
 })
@@ -261,22 +261,22 @@ func init() {
 The project also contains an `AGENTS.md` file and skill files with Golem-specific instructions for AI coding tools. `golem templates` lists every available template. Build the application and deploy it to the local server:
 
 ```shell copy
-cd agent-examples
+cd counter-example
 golem build
 golem deploy --yes
 ```
 
 `--yes` confirms the deployment plan that `golem deploy` prints. Deploying makes the actor type available; it does not start any actor.
 
-Keep Terminal 2 in the `agent-examples` directory for the remaining commands.
+Keep Terminal 2 in the `counter-example` directory for the remaining commands.
 
 ## Call the same actor twice
 
-An actor is addressed by its actor type and its constructor parameters. `CounterAgent("my-counter")` names one actor; Golem creates it on the first call. In **Terminal 2**, from the `agent-examples` directory:
+An actor is addressed by its actor type and its constructor parameters. `CounterAgent("my-counter")` names one actor; Golem creates it on the first call. In **Terminal 2**, from the `counter-example` directory:
 
 ```shell copy
-golem agent invoke 'CounterAgent("my-counter")' increment
-golem agent invoke 'CounterAgent("my-counter")' increment
+golem actor invoke 'CounterAgent("my-counter")' increment
+golem actor invoke 'CounterAgent("my-counter")' increment
 ```
 
 Each command ends with the method's result. The first call prints `1` and the second prints `2`. Excerpt of the second call's output (the label names the component's language):
@@ -293,7 +293,7 @@ A different name, such as `CounterAgent("other")`, addresses a different actor w
 Call the same actor a third time. Expect `3`.
 
 ```shell copy
-golem agent invoke 'CounterAgent("my-counter")' increment
+golem actor invoke 'CounterAgent("my-counter")' increment
 ```
 
 The counter is now idle. The CLI can acknowledge `simulate-crash` on an idle actor without restarting it. Restart the server below to verify recovery, or [interrupt a running report](/v1.6/spending-tracker#optional-exercise--interrupt-a-report) to see recovery during a method.
@@ -311,7 +311,7 @@ golem server run
 When the server is running again, call the actor from **Terminal 2**:
 
 ```shell copy
-golem agent invoke 'CounterAgent("my-counter")' increment
+golem actor invoke 'CounterAgent("my-counter")' increment
 ```
 
 The invocation prints `4`.
@@ -319,7 +319,7 @@ The invocation prints `4`.
 Optionally, in **Terminal 2**, inspect the actor's recorded invocations:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")'
+golem actor oplog 'CounterAgent("my-counter")'
 ```
 
 ## What the counter showed
@@ -335,11 +335,11 @@ golem agent oplog 'CounterAgent("my-counter")'
 
 The counter's state survived between calls. This second example shows Golem recovering a method that is still running. A `WorkflowAgent` starts a workflow, asks a `HumanAgent` for approval, and then waits inside its `start` method until the human decides. You restart the server while it waits, approve the workflow afterwards, and the method continues from the line where it stopped.
 
-The example uses the `human-in-the-loop` template. The waiting is ordinary code: the method creates a promise, sends its ID to the human actor, and awaits it. In **Terminal 2**, start in the `agent-examples` directory. The first command in each tab takes you to its parent. If you skipped the counter, start in an empty working directory with the [server running](/v1.6/quickstart#start-golem-locally) and skip `cd ..`. The constructor parameter `report-q3` names the workflow actor. The idempotency key `report-q3` identifies the waiting invocation, so you can ask for its result later.
+The example uses the `human-in-the-loop` template. The waiting is ordinary code: the method creates a promise, sends its ID to the human actor, and awaits it. In **Terminal 2**, start in the `counter-example` directory. The first command in each tab takes you to its parent. If you skipped the counter, start in an empty working directory with the [server running](/v1.6/quickstart#start-golem-locally) and skip `cd ..`. The constructor parameter `report-q3` names the workflow actor. The idempotency key `report-q3` identifies the waiting invocation, so you can ask for its result later.
 
 `--trigger` returns before the workflow finishes registering its request. If the pending list is
 empty, repeat the list command. Restart only after the list contains the workflow ID and
-`golem agent get` reports `Suspended`. Always restart without `--clean`.
+`golem actor get` reports `Suspended`. Always restart without `--clean`.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -353,7 +353,7 @@ async start({ approver }) {
     promiseId: encodePromiseId(approvalPromiseId),
   });
 
-  // The agent is suspended here until the promise is completed.
+  // The actor waits here until the promise is completed.
   const decision = new TextDecoder().decode(await awaitPromise(approvalPromiseId));
 
   return decision === "approved"
@@ -368,9 +368,9 @@ golem new --template ts/human-in-the-loop --yes approvals
 cd approvals
 golem build
 golem deploy --yes
-golem agent invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
-golem agent invoke 'HumanAgent("alice")' listPendingApprovals
-golem agent get 'WorkflowAgent("report-q3")'
+golem actor invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' listPendingApprovals
+golem actor get 'WorkflowAgent("report-q3")'
 ```
 
 ```text
@@ -383,8 +383,8 @@ Invocation result in TypeScript syntax:
 In **Terminal 1**, stop the server with `Ctrl+C` and start it again with `golem server run`. Then, in **Terminal 2**, approve the workflow, using the ID from the previous output, and ask for the result of the original invocation by repeating it with the same idempotency key:
 
 ```shell copy
-golem agent invoke 'HumanAgent("alice")' decideApproval '"report-q3"' '"approved"'
-golem agent invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' decideApproval '"report-q3"' '"approved"'
+golem actor invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
 ```
 
 ```text
@@ -415,9 +415,9 @@ golem new --template effect/human-in-the-loop --yes approvals
 cd approvals
 golem build
 golem deploy --yes
-golem agent invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
-golem agent invoke 'HumanAgent("alice")' listPendingApprovals
-golem agent get 'WorkflowAgent("report-q3")'
+golem actor invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' listPendingApprovals
+golem actor get 'WorkflowAgent("report-q3")'
 ```
 
 Wait for `listPendingApprovals` to contain `report-q3` and for the workflow status to be
@@ -425,8 +425,8 @@ Wait for `listPendingApprovals` to contain `report-q3` and for the workflow stat
 `golem server run` (without `--clean`). In **Terminal 2**:
 
 ```shell copy
-golem agent invoke 'HumanAgent("alice")' decideApproval '"report-q3"' '"approved"'
-golem agent invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' decideApproval '"report-q3"' '"approved"'
+golem actor invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
 ```
 
 The original invocation returns `"Workflow report-q3 was approved"`.
@@ -442,7 +442,7 @@ async fn start(&mut self, approver: String) -> String {
         .request_approval(self.id.clone(), approval_promise_id.clone())
         .await;
 
-    // The agent is suspended here until the promise is completed.
+    // The actor waits here until the promise is completed.
     let result: Decision = await_promise_json(&approval_promise_id)
         .await
         .expect("Invalid promise payload");
@@ -461,9 +461,9 @@ golem new --template rust/human-in-the-loop --yes approvals
 cd approvals
 golem build
 golem deploy --yes
-golem agent invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
-golem agent invoke 'HumanAgent("alice")' list_pending_approvals
-golem agent get 'WorkflowAgent("report-q3")'
+golem actor invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' list_pending_approvals
+golem actor get 'WorkflowAgent("report-q3")'
 ```
 
 ```text
@@ -476,8 +476,8 @@ Invocation result in Rust syntax:
 In **Terminal 1**, stop the server with `Ctrl+C` and start it again with `golem server run`. Then, in **Terminal 2**, approve the workflow, using the ID from the previous output, and ask for the result of the original invocation by repeating it with the same idempotency key:
 
 ```shell copy
-golem agent invoke 'HumanAgent("alice")' decide_approval '"report-q3"' '"approved"'
-golem agent invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' decide_approval '"report-q3"' '"approved"'
+golem actor invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
 ```
 
 ```text
@@ -496,9 +496,9 @@ golem new --template scala/human-in-the-loop --yes approvals
 cd approvals
 golem build
 golem deploy --yes
-golem agent invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
-golem agent invoke 'HumanAgent("alice")' listPendingApprovals
-golem agent get 'WorkflowAgent("report-q3")'
+golem actor invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' listPendingApprovals
+golem actor get 'WorkflowAgent("report-q3")'
 ```
 
 Wait for the pending list to contain `report-q3` and the workflow status to be `Suspended`.
@@ -506,8 +506,8 @@ In **Terminal 1**, stop the server with `Ctrl+C` and restart it with `golem serv
 (without `--clean`). In **Terminal 2**, complete the promise and retrieve the original result:
 
 ```shell copy
-golem agent invoke 'HumanAgent("alice")' decideApproval '"report-q3"' '"approved"'
-golem agent invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' decideApproval '"report-q3"' '"approved"'
+golem actor invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
 ```
 
 The original invocation returns `"Workflow report-q3 was approved ✅"`.
@@ -523,9 +523,9 @@ golem new --template moonbit/human-in-the-loop --yes approvals
 cd approvals
 golem build
 golem deploy --yes
-golem agent invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
-golem agent invoke 'HumanAgent("alice")' list_pending_approvals
-golem agent get 'WorkflowAgent("report-q3")'
+golem actor invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' list_pending_approvals
+golem actor get 'WorkflowAgent("report-q3")'
 ```
 
 Wait for the pending list to contain `report-q3` and the workflow status to be `Suspended`.
@@ -533,8 +533,8 @@ In **Terminal 1**, stop the server with `Ctrl+C` and restart it with `golem serv
 (without `--clean`). In **Terminal 2**:
 
 ```shell copy
-golem agent invoke 'HumanAgent("alice")' decide_approval '"report-q3"' '"approved"'
-golem agent invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' decide_approval '"report-q3"' '"approved"'
+golem actor invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
 ```
 
 The original invocation returns `"Workflow report-q3 was approved ✅"`.
@@ -551,7 +551,7 @@ agent.Handle(workflow.Start, func(ctx *golem.Context[state], in workflow.StartIn
 		PromiseID:  approval.ID(),
 	})
 
-	// The agent is suspended here until the promise is completed.
+	// The actor waits here until the promise is completed.
 	decision := approval.MustAwait()
 
 	if decision == "approved" {
@@ -567,9 +567,9 @@ golem new --template go/human-in-the-loop --yes approvals
 cd approvals
 golem build
 golem deploy --yes
-golem agent invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
-golem agent invoke 'HumanAgent("alice")' listPendingApprovals
-golem agent get 'WorkflowAgent("report-q3")'
+golem actor invoke --trigger --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' listPendingApprovals
+golem actor get 'WorkflowAgent("report-q3")'
 ```
 
 ```text
@@ -582,8 +582,8 @@ Invocation result in Go syntax:
 In **Terminal 1**, stop the server with `Ctrl+C` and start it again with `golem server run`. Then, in **Terminal 2**, approve the workflow, using the ID from the previous output, and ask for the result of the original invocation by repeating it with the same idempotency key:
 
 ```shell copy
-golem agent invoke 'HumanAgent("alice")' decideApproval '"report-q3"' '"approved"'
-golem agent invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
+golem actor invoke 'HumanAgent("alice")' decideApproval '"report-q3"' '"approved"'
+golem actor invoke --idempotency-key report-q3 'WorkflowAgent("report-q3")' start '"alice"'
 ```
 
 ```text

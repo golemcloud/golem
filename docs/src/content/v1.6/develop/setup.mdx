@@ -98,7 +98,7 @@ Developing **Golem actors** in **MoonBit** requires the MoonBit toolchain and `w
 
 #### Installing MoonBit
 
-For Golem 1.6.4, use the MoonBit toolchain and core version `0.10.11+6ff76a5f9` from the [release build](https://github.com/golemcloud/golem/blob/v1.6.4/.github/workflows/ci.yaml). The template runs `moon install` without arguments. Newer versions that require a source argument cannot build this template. See the [installation instructions](https://docs.moonbitlang.com/).
+Use the MoonBit RC1 toolchain and matching core version `1.0.0-rc1+3c0520448` from the [Golem 1.6.5 release build](https://github.com/golemcloud/golem/blob/v1.6.5/.github/workflows/ci.yaml). Run `moon version` and check for `0.1.20261126` or newer. See the [MoonBit installation instructions](https://docs.moonbitlang.com/).
 
 #### Installing `wasm-tools`
 
@@ -110,7 +110,7 @@ Once `moon` and `wasm-tools` are installed, `golem build` will install the requi
 <Tabs.Tab>
 ### Setup Go
 
-Golem 1.6 ships Go SDK 0.1.0. Go actors are compiled to WebAssembly components with `componentize-go`, which each generated component pins through a `tool` directive in its `go.mod`.
+Golem 1.6.5 generates projects with Go SDK 0.1.5. Go actors are compiled to WebAssembly components with `componentize-go`, which each generated component pins through a `tool` directive in its `go.mod`.
 
 #### The Golem Go toolchain
 

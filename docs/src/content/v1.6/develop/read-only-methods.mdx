@@ -113,9 +113,9 @@ also reject it earlier.
 
         ```typescript
         import { z } from "zod"
-        import { defineAgent, method } from "@golemcloud/golem-ts-sdk"
+        import { defineActor, method } from "@golemcloud/golem-ts-sdk"
 
-        export const CounterAgent = defineAgent({
+        export const CounterAgent = defineActor({
           name: "CounterAgent",
           id: { name: z.string() },
           methods: {
@@ -171,9 +171,9 @@ also reject it earlier.
 
         ```typescript
         import { Effect, Ref, Schema } from "effect"
-        import { defineAgent, method } from "@golemcloud/effect-golem"
+        import { defineActor, method } from "@golemcloud/effect-golem"
 
-        export const CounterAgent = defineAgent({
+        export const CounterAgent = defineActor({
           name: "CounterAgent",
           id: { name: Schema.String },
           methods: {
@@ -217,9 +217,9 @@ also reject it earlier.
         Use the `#[read_only]` attribute on the method:
 
         ```rust
-        use golem_rust::{agent_definition, agent_implementation, read_only};
+        use golem_rust::{actor_definition, actor_implementation, read_only};
 
-        #[agent_definition]
+        #[actor_definition]
         pub trait CounterAgent {
             fn new(name: String) -> Self;
 
@@ -236,7 +236,7 @@ also reject it earlier.
         `Principal` parameter:
 
         ```rust
-        use golem_rust::agentic::Principal;
+        use golem_rust::actor::Principal;
 
         #[read_only(cache = "ttl", ttl = "30s")]
         fn recent_summary(&self) -> Summary;
@@ -253,13 +253,13 @@ also reject it earlier.
         Use the `@readOnly` annotation on the method:
 
         ```scala
-        import golem.runtime.annotations.{agentDefinition, readOnly}
-        import golem.BaseAgent
+        import golem.runtime.annotations.{actorDefinition, readOnly}
+        import golem.BaseActor
 
         import scala.concurrent.Future
 
-        @agentDefinition()
-        trait CounterAgent extends BaseAgent {
+        @actorDefinition()
+        trait CounterAgent extends BaseActor {
           class Id(val name: String)
 
           // Non-read-only: writes shared state
@@ -293,7 +293,7 @@ also reject it earlier.
         Use the `#derive.read_only` attribute, placed before the method (the same place as `#derive.prompt_hint`):
 
         ```moonbit
-        #derive.agent
+        #derive.actor
         struct CounterAgent {
           name: String
           mut count: UInt64
@@ -343,7 +343,7 @@ also reject it earlier.
 
         type ID struct{ Name string }
 
-        var Agent = golem.DefineAgent[ID](golem.Spec{Name: "CounterAgent"})
+        var Agent = golem.DefineActor[ID](golem.Spec{Name: "CounterAgent"})
 
         var (
             // Non-read-only: writes shared state

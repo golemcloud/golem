@@ -231,17 +231,17 @@ A full client describes the type name, constructor, lifecycle, and methods using
   <Tabs.Tab>
 
 ```typescript
-import { defineAgentClient, method } from "@golemcloud/golem-ts-sdk"
+import { defineActorClient, method } from "@golemcloud/golem-ts-sdk"
 import { z } from "zod"
 
-export const Counter = defineAgentClient({
+export const Counter = defineActorClient({
   name: "CounterAgent",
   id: { name: z.string() },
   methods: {
     add: method({ input: { by: z.int32() }, returns: z.int32() }),
   },
 })
-export const CounterMethods = defineAgentClient({ methods: Counter.methods })
+export const CounterMethods = defineActorClient({ methods: Counter.methods })
 
 export async function callCounter() {
   const id = Counter.agentId({ name: "main" })
@@ -255,16 +255,16 @@ export async function callCounter() {
 
 ```typescript
 import { Effect, Schema } from "effect"
-import { defineAgentClient, method, WitTypes } from "@golemcloud/effect-golem"
+import { defineActorClient, method, WitTypes } from "@golemcloud/effect-golem"
 
-export const Counter = defineAgentClient({
+export const Counter = defineActorClient({
   name: "CounterAgent",
   id: { name: Schema.String },
   methods: {
     add: method({ input: { by: WitTypes.Int32 }, success: WitTypes.Int32 }),
   },
 })
-export const CounterMethods = defineAgentClient({ methods: Counter.methods })
+export const CounterMethods = defineActorClient({ methods: Counter.methods })
 
 export const callCounter = Effect.gen(function* () {
   const id = yield* Counter.agentId({ name: "main" })
@@ -370,7 +370,7 @@ var (
         "CounterAgent", golem.AgentClientSpec{},
     )
     Add = Counter.Method[AddInput, int32]("add")
-    Methods = golem.DefineAgentClient[CounterMethods]()
+    Methods = golem.DefineActorClient[CounterMethods]()
     MethodAdd = Methods.Method[AddInput, int32]("add")
 )
 
