@@ -298,7 +298,7 @@ impl<'a> BuildContext<'a> {
 }
 
 pub struct ToolsWithEnsuredCommonDeps {
-    tools_with_ensured_common_deps: tokio::sync::RwLock<HashMap<String, bool>>,
+    tools_with_ensured_common_deps: tokio::sync::RwLock<HashMap<String, (String, bool)>>,
 }
 
 impl Default for ToolsWithEnsuredCommonDeps {
@@ -317,21 +317,28 @@ impl ToolsWithEnsuredCommonDeps {
     pub async fn ensure_common_deps_for_tool_once(
         &self,
         tool: &str,
+        input_identity: impl Fn() -> anyhow::Result<String>,
         ensure: impl AsyncFnOnce() -> anyhow::Result<bool>,
     ) -> anyhow::Result<bool> {
-        if let Some(changed) = self.tools_with_ensured_common_deps.read().await.get(tool) {
+        let identity = input_identity()?;
+        if let Some((prepared, changed)) =
+            self.tools_with_ensured_common_deps.read().await.get(tool)
+            && *prepared == identity
+        {
             return Ok(*changed);
         }
 
         let mut lock = self.tools_with_ensured_common_deps.write().await;
-        if let Some(changed) = lock.get(tool) {
+        if let Some((prepared, changed)) = lock.get(tool)
+            && *prepared == identity
+        {
             return Ok(*changed);
         }
 
         let result = ensure().await;
 
         if let Ok(changed) = &result {
-            lock.insert(tool.to_string(), *changed);
+            lock.insert(tool.to_string(), (input_identity()?, *changed));
         }
 
         result
@@ -359,6 +366,7 @@ pub struct ApplicationContext {
     prepared_packages: Option<std::sync::Arc<crate::package::PreparedPackages>>,
     calling_working_dir: PathBuf,
     selected_component_names: BTreeSet<ComponentName>,
+    whole_application_selected: bool,
     builtin_local_url: url::Url,
     tools_with_ensured_common_deps: ToolsWithEnsuredCommonDeps,
 }
@@ -386,6 +394,7 @@ impl ApplicationContext {
         Self {
             calling_working_dir: application.app_root_dir().to_path_buf(),
             selected_component_names: application.component_names().cloned().collect(),
+            whole_application_selected: true,
             js_compilation_cache_dir: application
                 .app_root_dir()
                 .join(".golem/js-compilation-cache"),
@@ -422,6 +431,19 @@ impl ApplicationContext {
         app_root: &Path,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<std::fs::File> {
+        let temp_dir = Application::operation_lock_path_for(app_root)
+            .parent()
+            .expect("application lock directory")
+            .to_path_buf();
+        match std::fs::symlink_metadata(&temp_dir) {
+            Ok(metadata) => ensure!(
+                !metadata.file_type().is_symlink(),
+                "Application temporary directory must not be a symlink: {}",
+                temp_dir.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         fs::lock_file(
             &Application::operation_lock_path_for(app_root),
             cancellation,
@@ -577,7 +599,18 @@ impl ApplicationContext {
         let mut package_tool_sources = Vec::new();
         let (publisher_package, expanded, package_preparation) = match &mut source_mode {
             ApplicationSourceMode::Preloaded(loaded) if inspect_packages => {
-                let (publisher_package, pins, lock) = package_pins(loaded)?;
+                let (publisher_package, pins) = package_pins(loaded)?;
+                let lock = crate::package::load_lock(&loaded.app_root_dir)?;
+                if let Some(root) = package_root(loaded) {
+                    for (name, entry) in &root.packages {
+                        ensure!(
+                            !matches!(entry, crate::package::PackageEntry::Path { .. })
+                                || !lock.contains_key(name),
+                            "Development package {name:?} must not have a lock entry; remove packages.{name} from golem.lock"
+                        );
+                    }
+                }
+                golem_package::check_lock(&pins, &lock)?;
                 has_development_packages = package_root(loaded).is_some_and(|root| {
                     root.packages
                         .values()
@@ -656,7 +689,7 @@ impl ApplicationContext {
             }
             _ => (None, Default::default(), None),
         };
-        if let ApplicationSourceMode::Preloaded(loaded) = &source_mode {
+        if inspect_packages && let ApplicationSourceMode::Preloaded(loaded) = &source_mode {
             validate_agent_package_selectors(&loaded.raw_apps, &expanded.agent_packages)?;
         }
         let Some(app_and_calling_working_dir) = load_app(
@@ -779,6 +812,7 @@ impl ApplicationContext {
                 prepared_packages: None,
                 calling_working_dir,
                 selected_component_names: BTreeSet::new(),
+                whole_application_selected: false,
                 builtin_local_url,
                 tools_with_ensured_common_deps,
             }
@@ -793,6 +827,8 @@ impl ApplicationContext {
         let _indent = LogIndent::new();
 
         let current_dir = fs::current_dir_lexical()?;
+        let mut whole_application_selected =
+            matches!(component_select_mode, ApplicationComponentSelectMode::All);
 
         let selected_component_names: ValidatedResult<BTreeSet<ComponentName>> =
             match component_select_mode {
@@ -809,6 +845,7 @@ impl ApplicationContext {
                     let called_from_project_root =
                         fs::path_eq_normalized(&self.calling_working_dir, &current_dir);
                     if called_from_project_root {
+                        whole_application_selected = true;
                         all_components()
                     } else {
                         let components_by_dir = self
@@ -826,6 +863,7 @@ impl ApplicationContext {
                             .collect::<BTreeSet<_>>();
 
                         if components_by_dir.is_empty() {
+                            whole_application_selected = true;
                             all_components()
                         } else {
                             ValidatedResult::Ok(components_by_dir)
@@ -905,12 +943,17 @@ impl ApplicationContext {
         }
 
         self.selected_component_names = selected_component_names;
+        self.whole_application_selected = whole_application_selected;
 
         Ok(())
     }
 
     pub fn selected_component_names(&self) -> &BTreeSet<ComponentName> {
         &self.selected_component_names
+    }
+
+    pub fn whole_application_selected(&self) -> bool {
+        self.whole_application_selected
     }
 
     pub(crate) fn ensure_component_npm_common(&self, name: &ComponentName) -> anyhow::Result<()> {
@@ -1373,11 +1416,7 @@ fn package_tool_selections(
 
 fn package_pins(
     loaded: &LoadedRawApps,
-) -> anyhow::Result<(
-    Option<golem_package::PackageIdentity>,
-    golem_package::Pins,
-    golem_package::Pins,
-)> {
+) -> anyhow::Result<(Option<golem_package::PackageIdentity>, golem_package::Pins)> {
     let mut publisher = None;
     let mut pins = golem_package::Pins::new();
     for app in &loaded.raw_apps {
@@ -1410,18 +1449,7 @@ fn package_pins(
     if let Some(identity) = &publisher {
         golem_package::validate_identity(identity)?;
     }
-    let lock = crate::package::load_lock(&loaded.app_root_dir)?;
-    if let Some(root) = package_root(loaded) {
-        for (name, entry) in &root.packages {
-            ensure!(
-                !matches!(entry, crate::package::PackageEntry::Path { .. })
-                    || !lock.contains_key(name),
-                "Development package {name:?} must not have a lock entry; remove packages.{name} from golem.lock"
-            );
-        }
-    }
-    golem_package::check_lock(&pins, &lock)?;
-    Ok((publisher, pins, lock))
+    Ok((publisher, pins))
 }
 
 fn package_root(loaded: &LoadedRawApps) -> Option<&app_raw::Application> {
@@ -2098,7 +2126,7 @@ mod tests {
             },
         )]);
         let mut effects = crate::package::LocalEffects::new(app.path(), app.path().join("cache"))
-            .with_cache_population(&tokio_util::sync::CancellationToken::new());
+            .with_cancellation(&tokio_util::sync::CancellationToken::new());
         let expanded = expand(&pins, &pins, &BTreeMap::new(), &unpack, &mut effects)
             .await
             .unwrap();

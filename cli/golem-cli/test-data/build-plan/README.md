@@ -25,9 +25,11 @@ applying them. It checks the CLI's known toolchain and preparation requirements,
 but does not resolve ordinary external command programs, install dependencies
 or create the Claude skills symlink, even with `--yes`. If repairs
 remain, check reports that it did not construct an executable plan. Otherwise it
-checks the same immutable inventory that execution consumes. Internal inventory
-details are available in debug logs only. Check does not
-run recipes or extract future component metadata.
+checks the known requirements, including declared dependency candidates. Adding
+Check does not add recipes to the requested build steps. A real build can discover
+more dependencies in component metadata and validates them before the next stage.
+Internal inventory details are available in debug logs only. Check does not run
+recipes or extract future component metadata.
 
 A build checks its known requirements before it applies dependency repairs
 or enters grant preparation. This inspection follows any confirmed startup
@@ -86,8 +88,9 @@ requiring unrelated artifacts. When a metadata result activates a candidate,
 execution checks its artifact before the next stage.
 
 Installed packages use the same verified declaration projection during check and
-build. Inspection reads the pins, lock and package bytes but does not allocate an
-unpack root, replace cache entries or write a generated manifest. Package origins
+build. Inspection reads the pins, lock and package bytes and saves verified
+downloads in the shared cache. It does not allocate an unpack root or write a
+generated manifest in the application. Package origins
 are declaration sources, not editable user manifests. Relative asset defaults
 remain anchored to their package declaration source.
 
@@ -107,11 +110,11 @@ declarations, package-tool selectors and locked package identities under the
 application operation lock. Comments and schema references do not change these inputs.
 The command releases the lock but retains the prepared outputs for subsequent invocations.
 Task markers bind the inputs and CLI version; every reuse also verifies output
-paths, regular file types, sizes and modification times. This check compares
-each output with its recorded metadata, not with the age of the input archive.
-Missing or changed outputs invalidate readiness. Archive digest and identity
-verification remain separate from this cheap extraction freshness check. Edits
-that preserve both file size and modification time are not detected.
+paths, regular file types, sizes, modification times and file digests against
+the verified package projection. This check compares each output with its recorded
+metadata and verified contents, not with the age of the input archive. Missing or
+changed outputs trigger extraction from the verified archive again, including
+edits that preserve both file size and modification time.
 
 Loading each command or reloading the application verifies package archives.
 Materialization verifies archives again before consuming them. A valid extraction
@@ -179,8 +182,8 @@ Package archives have separate per-digest cache locks because different applicat
 can share the cache. Verified warm reads do not acquire a population lock. On a
 miss, population acquires the digest lock, rechecks, fetches and verifies before
 atomic publication. It holds at most one digest lock and releases it before
-extracting assets. Read-only inspection never populates the cache or creates a
-cache lock. These locks do not coordinate arbitrary editors, external programs
+extracting assets. Requirement inspection can populate this shared cache without
+changing the application. These locks do not coordinate arbitrary editors, external programs
 or different applications that deliberately share output paths.
 
 Pack, publish dry-run and deployment without a build call the same preparation
@@ -188,9 +191,10 @@ operation without running component recipes. Installed metadata does not execute
 the component to rediscover declarations already verified in the package. Install
 uses the shared output policy, including structured success and quiet diagnostics;
 project-relative persisted package locators use Unix separators.
-Install reads the root manifest under its own application lock, without loading
-the effective application. This lets a repeated install repair a mismatch between
-the manifest and lockfile instead of rejecting that mismatch during preload.
+Install uses ordinary context initialization, then reads the root manifest under
+its own application lock. Full application loading validates package locks;
+preload does not. A repeated install can therefore repair a mismatch between
+the manifest and lockfile before the application is loaded.
 
 Managed Go inspection accepts either the installed toolchain or the pinned
 download on a supported platform. Check does not download or install it. A cold

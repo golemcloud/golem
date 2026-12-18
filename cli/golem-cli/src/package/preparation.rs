@@ -5,6 +5,7 @@ use super::{LocalEffects, PackageInspection};
 use crate::app::build::task_result_marker::TaskResultMarker;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
@@ -14,6 +15,23 @@ use std::time::SystemTime;
 
 const MAX_PREPARATION_OUTPUTS: usize = 16_384;
 const OUTPUT_INVENTORY: &str = "package-outputs.json";
+
+fn check_output_paths<'a>(paths: impl Iterator<Item = &'a Path>) -> anyhow::Result<()> {
+    let mut outputs = BTreeSet::from([Path::new("package-manifest.json")]);
+    for path in paths {
+        for ancestor in path
+            .ancestors()
+            .take_while(|path| !path.as_os_str().is_empty())
+        {
+            outputs.insert(ancestor);
+            ensure!(
+                outputs.len() <= MAX_PREPARATION_OUTPUTS,
+                "Package output inventory limit exceeded"
+            );
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct OutputMetadata {
@@ -134,10 +152,7 @@ impl PackagePreparation {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
-        ensure!(
-            2 + pins.len() + inspection.assets().len() + cleanup.len() <= MAX_PREPARATION_OUTPUTS,
-            "Package output inventory limit exceeded"
-        );
+        check_output_paths(inspection.assets().keys().map(PathBuf::as_path))?;
         ensure!(
             serde_json::to_vec(inspection.declarations())?.len() as u64 <= super::MAX_PACKAGE_BYTES,
             "Package declaration snapshot limit exceeded"
@@ -244,7 +259,7 @@ impl PackagePreparation {
                 .run_async(async || {
                     fs::create_dir(&self.root)?;
                     let mut effects = LocalEffects::new(&self.app_root, self.cache_root.clone())
-                        .with_cache_population(cancellation);
+                        .with_cancellation(cancellation);
                     golem_package::materialize(&self.inspection, &self.root, &mut effects).await?;
                     File::create_new(self.manifest())?
                         .write_all(&serde_json::to_vec(self.inspection.declarations())?)?;
@@ -255,7 +270,7 @@ impl PackagePreparation {
                 .await?;
         } else {
             let mut effects = LocalEffects::new(&self.app_root, self.cache_root.clone())
-                .with_cache_population(cancellation);
+                .with_cancellation(cancellation);
             golem_package::populate_cache(&self.inspection, &mut effects).await?;
         }
         Ok((Arc::new(PreparedPackages), reused))
@@ -279,6 +294,23 @@ impl PackagePreparation {
         ensure!(
             !expected.is_empty() && output_inventory(&self.root)? == expected,
             "Package outputs are incomplete or changed"
+        );
+        for (path, asset) in self.inspection.assets() {
+            if let golem_package::PackageAsset::File { digest, size, .. } = asset {
+                let mut file = File::open(self.root.join(path))?;
+                let mut hasher = Sha256::new();
+                let bytes = std::io::copy(&mut file, &mut hasher)?;
+                ensure!(
+                    bytes == *size && format!("sha256:{:x}", hasher.finalize()) == *digest,
+                    "Package output content changed: {}",
+                    path.display()
+                );
+            }
+        }
+        ensure!(
+            super::read_regular(&self.manifest(), super::MAX_PACKAGE_BYTES)?
+                == serde_json::to_vec(self.inspection.declarations())?,
+            "Package manifest output changed"
         );
         Ok(())
     }
@@ -315,6 +347,17 @@ mod tests {
     use test_r::test;
 
     #[test]
+    fn projected_outputs_count_shared_ancestors_once_at_the_limit() {
+        let mut paths = (0..MAX_PREPARATION_OUTPUTS - 2)
+            .map(|index| PathBuf::from(format!("shared/{index}")))
+            .collect::<Vec<_>>();
+        check_output_paths(paths.iter().map(PathBuf::as_path)).unwrap();
+        paths.push(PathBuf::from("shared/extra"));
+        assert!(check_output_paths(paths.iter().map(PathBuf::as_path)).is_err());
+        check_output_paths(std::iter::empty()).unwrap();
+    }
+
+    #[test]
     async fn package_preparation_repairs_damage_and_interrupted_completion() {
         let directory = tempfile::tempdir().unwrap();
         let manifest = directory.path().join("application.yaml");
@@ -334,9 +377,30 @@ mod tests {
         let original = fs::read(preparation.manifest()).unwrap();
         assert!(preparation.execute(&cancellation).await.unwrap().1);
 
-        for damage in ["modified", "metadata", "extra", "missing"] {
+        for damage in [
+            "modified",
+            "preserved-metadata",
+            "metadata",
+            "extra",
+            "missing",
+        ] {
             match damage {
                 "modified" => fs::write(preparation.manifest(), b"modified").unwrap(),
+                "preserved-metadata" => {
+                    let modified = fs::metadata(preparation.manifest())
+                        .unwrap()
+                        .modified()
+                        .unwrap();
+                    let mut changed = original.clone();
+                    changed[0] ^= 1;
+                    fs::write(preparation.manifest(), changed).unwrap();
+                    File::options()
+                        .write(true)
+                        .open(preparation.manifest())
+                        .unwrap()
+                        .set_modified(modified)
+                        .unwrap();
+                }
                 "metadata" => {
                     let file = File::options()
                         .write(true)

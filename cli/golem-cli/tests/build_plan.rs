@@ -1297,6 +1297,38 @@ async fn manifest_loading_locks_only_pending_writes() {
     assert!(root.join(Application::on_demand_common_dir()).is_dir());
 }
 
+#[cfg(unix)]
+#[test]
+fn application_writes_reject_a_linked_temporary_directory() {
+    let project = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("golem.yaml"),
+        "manifestVersion: 2.0.0\napp: linked-temp\nenvironments:\n  local: {server: local}\n",
+    )
+    .unwrap();
+    std::fs::write(destination.path().join("keep"), "unchanged").unwrap();
+    std::os::unix::fs::symlink(destination.path(), project.path().join("golem-temp")).unwrap();
+    let before = snapshot(destination.path());
+    let output = cli_command()
+        .current_dir(project.path())
+        .arg("--config-dir")
+        .arg(config.path())
+        .arg("--yes")
+        .arg("clean")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success());
+    assert!(text.contains("must not be a symlink"), "{text}");
+    assert_eq!(snapshot(destination.path()), before);
+}
+
 #[test]
 #[test_r::timeout("15s")]
 async fn reload_rejects_a_changed_root_before_preparing_commons() {
@@ -1500,6 +1532,37 @@ fn component_directory_clean_preserves_siblings_and_common_outputs() {
             .open(root.join("golem-temp/operation.lock"))
             .unwrap();
         lock.try_lock().unwrap();
+    }
+
+    std::fs::write(root.join("golem.yaml"),
+        "manifestVersion: 2.0.0\napp: scoped-clean\nenvironments:\n  local: {server: local}\nclean: [common.bin]\ncomponents:\n  app:left:\n    dir: left\n    componentWasm: component.wasm\n"
+    ).unwrap();
+    for (dir, args) in [
+        (root.to_path_buf(), vec!["clean", "app:left"]),
+        (root.join("left"), vec!["clean"]),
+        (root.to_path_buf(), vec!["clean"]),
+    ] {
+        for path in ["left/component.wasm", "common.bin", "golem-temp/keep.txt"] {
+            std::fs::write(root.join(path), "keep unless selected").unwrap();
+        }
+        let full_cleanup = dir == root && args.len() == 1;
+        let output = cli_command()
+            .current_dir(dir)
+            .arg("--config-dir")
+            .arg(config.path())
+            .arg("--yes")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!root.join("left/component.wasm").exists());
+        for path in ["common.bin", "golem-temp/keep.txt"] {
+            assert_eq!(root.join(path).exists(), !full_cleanup, "{path}");
+        }
     }
 }
 
@@ -1982,7 +2045,7 @@ fn npm_preparation_records_its_lock_but_not_later_recipe_input_changes() {
         let config = tempfile::tempdir().unwrap();
         let root = project.path();
         std::fs::write(root.join("golem.yaml"),
-            "manifestVersion: 2.0.0\napp: npm-final-inputs\nenvironments:\n  local: {server: local}\ncomponents:\n  app:main:\n    componentWasm: component.wasm\n    build:\n      - command: node build.cjs\n        sources: [build.cjs, seed.wasm]\n        targets: [component.wasm]\n"
+            "manifestVersion: 2.0.0\napp: npm-final-inputs\nenvironments:\n  local: {server: local}\ncomponents:\n  app:main:\n    componentWasm: component.wasm\n    build:\n      - command: node build.cjs\n        sources: [build.cjs, seed.wasm]\n        targets: [component.wasm]\n      - command: node consumer.cjs\n"
         ).unwrap();
         std::fs::write(
             root.join("package.json"),
@@ -2010,6 +2073,9 @@ fs.appendFileSync('trace', 'X');
             ),
         )
         .unwrap();
+        std::fs::write(root.join("consumer.cjs"),
+            "const fs = require('node:fs'); fs.writeFileSync('prepared-version', JSON.parse(fs.readFileSync('package-lock.json')).version);"
+        ).unwrap();
         let seed = wat::parse_str(include_str!(
             "../../../test-components/size-analysis/retention.wat"
         ))
@@ -2029,6 +2095,10 @@ fs.appendFileSync('trace', 'X');
                 String::from_utf8_lossy(&result.stderr)
             );
             assert!(root.join("package-lock.json").is_file());
+            assert_eq!(
+                std::fs::read_to_string(root.join("prepared-version")).unwrap(),
+                if changes_manifest { "2.0.0" } else { "1.0.0" }
+            );
             assert_eq!(std::fs::read(root.join("component.wasm")).unwrap(), seed);
             assert_eq!(
                 std::fs::read_to_string(root.join("trace")).unwrap(),
@@ -2135,6 +2205,49 @@ components:
         ]
     );
     assert_eq!(snapshot(root), before);
+}
+
+#[test]
+fn directory_recreation_reselects_moon_dependency_preparation() {
+    for ancestor_module in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/moon.mod"), "name = \"example/nested\"\n").unwrap();
+        if ancestor_module {
+            std::fs::write(root.join("moon.mod"), "name = \"example/root\"\n").unwrap();
+        }
+        std::fs::write(root.join("golem.yaml"), format!(
+            "manifestVersion: 2.0.0\napp: recreated-module\nenvironments:\n  local: {{server: local}}\ncomponents:\n  app:main:\n    componentWasm: component.wasm\n    build:\n      - command: moon version\n        dir: nested\n        rmdirs: ['{directory}']\n        mkdirs: ['{directory}']\n",
+            directory = root.join("nested").display(),
+        )
+        ).unwrap();
+        let seed = wat::parse_str(include_str!(
+            "../../../test-components/size-analysis/retention.wat"
+        ))
+        .unwrap();
+        std::fs::write(root.join("component.wasm"), seed).unwrap();
+        let result = cli_command()
+            .current_dir(root)
+            .arg("--config-dir")
+            .arg(config.path())
+            .args(["--yes", "build", "--step", "build"])
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.status.success(), "{ancestor_module}: {text}");
+        assert!(!root.join("nested/moon.mod").exists());
+        assert_eq!(
+            text.contains("moon tree --package --target wasm"),
+            ancestor_module,
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -2257,6 +2370,35 @@ if (step === 'second') fs.copyFileSync('seed.wasm', `${name}/component.wasm`);
                 );
             }
             assert!(!text.contains("checked host build stages"), "{text}");
+            let manifest = project.path().join("golem.yaml");
+            let mut value: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+            value["components"]["app:b"]["dependencies"] =
+                serde_yaml::from_str("agents: ['app:a/Producer']").unwrap();
+            std::fs::write(&manifest, serde_yaml::to_string(&value).unwrap()).unwrap();
+            for steps in [
+                vec!["--step", "build"],
+                vec!["--step", "check", "--step", "build"],
+            ] {
+                std::fs::write(project.path().join("trace"), "").unwrap();
+                let result = cli_command()
+                    .current_dir(project.path())
+                    .arg("--config-dir")
+                    .arg(config.path())
+                    .args(["--yes", "build", "app:b"])
+                    .args(steps)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(
+                    std::fs::read_to_string(project.path().join("trace")).unwrap(),
+                    "b:first\nb:second\n"
+                );
+            }
         }
     }
 }

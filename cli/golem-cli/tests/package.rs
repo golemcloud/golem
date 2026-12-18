@@ -66,7 +66,7 @@ async fn install_oci_refuses_authentication_over_loopback_http() -> anyhow::Resu
     fs::write(
         root.join("golem.yaml"),
         format!(
-            "manifestVersion: {}\napp: installer\n",
+            "manifestVersion: {}\napp: installer\nenvironments:\n  local: {{ server: local }}\n",
             versions::sdk::MANIFEST
         ),
     )?;
@@ -116,6 +116,8 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
     .unwrap();
     let archive = root.join("package.tar");
     let digest = write_install_fixture(&archive, "remote", wat::parse_str("(component)").unwrap());
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_requests = requests.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/package.tar", listener.local_addr().unwrap());
     assert_cli_error(
@@ -130,7 +132,11 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
             "/package.tar",
             axum::routing::get(move || {
                 let archive = archive.clone();
-                async move { fs::read(archive).unwrap() }
+                let requests = server_requests.clone();
+                async move {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    fs::read(archive).unwrap()
+                }
             }),
         );
         async move { axum::serve(listener, serve).await.unwrap() }
@@ -151,7 +157,19 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
         pins["packages"]["remote"]["digest"].as_str(),
         Some(digest.as_str())
     );
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let cache = root.join("isolated-config/package-cache");
+    if cache.exists() {
+        fs::remove_dir_all(&cache).unwrap();
+    }
+    let manifest = fs::read(root.join("golem.yaml")).unwrap();
+    cli(root, &["build", "--step", "check"]).await;
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), manifest);
+    assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+    assert!(!root.join("golem-temp/package-unpack").exists());
     assert_eq!(cli(root, &["build"]).await["built"], true);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
 
     let replacement = write_install_fixture(
         &root.join("package.tar"),
@@ -160,11 +178,10 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
     );
     assert_ne!(digest, replacement);
     assert_eq!(cli(root, &["build"]).await["built"], true);
-    let cache = root.join("isolated-config/package-cache");
     fs::remove_dir_all(&cache).unwrap();
     assert_cli_error(root, &["build"], "Package digest mismatch").await;
     assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
-    assert!(!cache.exists());
+    assert!(!cache.join(digest.strip_prefix("sha256:").unwrap()).exists());
     server.abort();
 }
 
@@ -382,7 +399,7 @@ async fn install_oci_reports_signers_without_changing_the_lock() -> anyhow::Resu
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let manifest = format!(
-        "manifestVersion: {}\napp: installer\n",
+        "manifestVersion: {}\napp: installer\nenvironments:\n  local: {{ server: local }}\n",
         versions::sdk::MANIFEST
     );
     let unverifiable =
@@ -513,18 +530,27 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
     );
     fs::write(root.join("golem.yaml"), &manifest).unwrap();
     fs::create_dir(root.join("packages")).unwrap();
+    let invocation_dir = root.join("invocation");
+    fs::create_dir(&invocation_dir).unwrap();
     for (name, instruction) in [("traps", "unreachable"), ("loops", "(loop br 0)")] {
         let wasm = wat::parse_str(format!(
             "(component (core module $m (func $start {instruction}) (start $start)) (core instance (instantiate $m)))"
         )).unwrap();
         let tar = format!("packages/{name}.tar");
         let digest = write_install_fixture(&root.join(&tar), name, wasm);
-        let result = run_cli(root, &["install", &format!("./{tar}")]).await;
+        let source = format!("../{tar}");
+        let args = if name == "traps" {
+            vec!["--app-manifest-path", "../golem.yaml", "install", &source]
+        } else {
+            vec!["install", &source]
+        };
+        let result = run_cli(&invocation_dir, &args).await;
         assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        assert!(!invocation_dir.join("golem.lock").exists());
         let installed: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(
             installed,
@@ -560,7 +586,10 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
                 manifest
             );
             assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
-            assert_eq!(cli(root, &["install", &tar]).await, installed);
+            assert_eq!(
+                cli(root, &["--environment", "local", "install", &tar]).await,
+                installed
+            );
         }
     }
     let lock = fs::read(root.join("golem.lock")).unwrap();
@@ -674,6 +703,17 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
         prepared.exists(),
         "Prepared outputs persist beyond the command"
     );
+    let mut changed_wasm = original_wasm.clone();
+    changed_wasm[0] ^= 1;
+    fs::write(&wasm, changed_wasm).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&wasm)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(cli(root, &["build"]).await["built"], true);
+    assert_eq!(fs::read(&wasm).unwrap(), original_wasm);
     fs::write(&wasm, b"corrupt").unwrap();
     let check = run_cli(root, &["--yes", "build", "--step", "check"]).await;
     assert!(check.status.success());
@@ -820,6 +860,40 @@ fs.copyFileSync('seed.wasm', 'a.wasm');
     }
 }
 
+#[test]
+#[timeout("45s")]
+async fn bridge_only_build_accepts_prebuilt_dependency_cycles() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let fixtures = crate::workspace_path().join("test-components");
+    fs::write(
+        root.join("golem.yaml"),
+        format!(
+            "manifestVersion: 2.0.0\napp: prebuilt-cycle\nenvironments:\n  local: {{server: local}}\ncomponents:\n  app:first:\n    componentWasm: '{}'\n    dependencies: {{tools: ['app:second/chain-probe']}}\n  app:second:\n    componentWasm: '{}'\n    dependencies: {{agents: ['app:first/Counter']}}\nbridge:\n  rust:\n    internal:\n      agents: [Counter]\n      outputDir: clients\n",
+            fixtures.join("it_agent_counters_release.wasm").display(),
+            fixtures.join("golem_it_tool_runtime_bypass_provider_release.wasm").display(),
+        ),
+    )
+    .unwrap();
+    for step in ["check", "build"] {
+        assert_cli_error(
+            root,
+            &["--yes", "build", "--step", step, "--step", "gen-bridge"],
+            "cycle",
+        )
+        .await;
+        assert!(!root.join("clients").exists());
+    }
+    assert_eq!(
+        cli(root, &["--yes", "build", "--step", "gen-bridge"]).await["built"],
+        true
+    );
+    assert!(
+        root.join("clients/counter-guest-client/Cargo.toml")
+            .is_file()
+    );
+}
+
 async fn assert_cli_error(dir: &Path, args: &[&str], expected: &str) {
     let result = run_cli(dir, args).await;
     let output = format!(
@@ -885,6 +959,14 @@ const deadline = setTimeout(() => { throw new Error('Timed out waiting for relea
         "{}",
         String::from_utf8_lossy(&help.stderr)
     );
+    let trace = cli(root, &["component", "manifest-trace", "local:hold"]).await;
+    assert_eq!(trace["manifestOnly"], true);
+    assert_cli_error(
+        root,
+        &["component", "manifest-trace", "--build"],
+        "operation lock",
+    )
+    .await;
     drop(lock);
     let mut children = Vec::new();
     for slot in ["first", "second"] {
@@ -970,6 +1052,10 @@ const deadline = setTimeout(() => { throw new Error('Timed out waiting for relea
     }
     fs::remove_file(root.join("installed.tar")).unwrap();
     fs::remove_dir_all(root.join("isolated-config/package-cache")).unwrap();
+    fs::write(root.join("golem-temp/keep.txt"), b"common output").unwrap();
+    assert_eq!(cli(root, &["clean", "local:hold"]).await["cleaned"], true);
+    assert!(root.join(&shared).exists());
+    assert!(root.join("golem-temp/keep.txt").exists());
     assert_eq!(cli(root, &["clean"]).await["cleaned"], true);
     assert!(!root.join(&shared).exists());
 }
@@ -1604,6 +1690,14 @@ async fn installed_component_config_keeps_package_origins_without_agent_provisio
     assert_eq!(
         local["origin"]["path"],
         json!(["agents", "BarAgent", "config", "settings", "overridden"])
+    );
+    fs::remove_file(root.join("remote.tar")).unwrap();
+    fs::remove_dir_all(root.join("isolated-config/package-cache")).unwrap();
+    let clean = run_cli(root, &["clean"]).await;
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
     );
 }
 

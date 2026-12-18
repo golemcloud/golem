@@ -358,10 +358,11 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     source,
                     trust_store,
                 } => {
-                    ctx.get_or_init_with_application_source(ApplicationSourceMode::None)
+                    let calling_working_dir = crate::fs::current_dir_lexical()?;
+                    ctx.get_or_init()
                         .await?
                         .app_handler()
-                        .cmd_install(&ctx.global_flags, &source, trust_store.as_deref())
+                        .cmd_install(&calling_working_dir, &source, trust_store.as_deref())
                         .await
                 }
                 GolemCliSubcommand::Package {
@@ -749,20 +750,12 @@ impl<Hooks: CommandHandlerHooks + 'static> LazyContext<Hooks> {
     // Context-free commands such as `output-schema` and `completion` must not
     // call this; all contextual command arms initialize through this method.
     async fn get_or_init(&mut self) -> anyhow::Result<Arc<Context>> {
-        let source = application_source_from_global_flags(&self.global_flags);
-        self.get_or_init_with_application_source(source).await
-    }
-
-    async fn get_or_init_with_application_source(
-        &mut self,
-        source: ApplicationSourceMode,
-    ) -> anyhow::Result<Arc<Context>> {
         if self.ctx.is_none() {
             self.ctx = Some(
                 CommandHandler::<Hooks>::new_context_with_init_hint_error_handler(
                     self.global_flags.clone(),
                     None,
-                    source,
+                    application_source_from_global_flags(&self.global_flags),
                 )
                 .await?,
             );

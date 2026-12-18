@@ -103,6 +103,10 @@ pub struct BuildAction {
 
 impl BuildAction {
     pub fn command(directory: &std::path::Path, command: &BuildCommand) -> anyhow::Result<Self> {
+        if let BuildCommand::External(command) = command {
+            crate::fs::validate_globs(directory, &command.sources)?;
+            crate::fs::validate_globs(directory, &command.targets)?;
+        }
         let mut action = Self {
             inputs: Vec::new(),
             outputs: command
@@ -177,9 +181,10 @@ impl BuildAction {
                 NativeBuildBackend::QuickJsInjection
             }
             BuildCommand::PreinitializeJs(command) => {
-                action
-                    .inputs
-                    .push(directory.join(&command.preinitialize_js));
+                action.inputs = vec![
+                    directory.join(&command.preinitialize_js),
+                    directory.join(&command.module),
+                ];
                 action.effects.insert(BuildEffect::ExecuteUserComponent);
                 NativeBuildBackend::ComponentPreinitialization
             }
@@ -311,6 +316,7 @@ pub struct BuildPlan {
     output_claims: Vec<super::OutputDirClaim>,
     bridge_dependencies: bridge_dependencies::BridgeDependencyPlan,
     limits: BuildPlanLimits,
+    requires_build_order: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -349,6 +355,7 @@ impl BuildPlan {
                 .collect(),
             stages: indexed,
             limits,
+            requires_build_order: true,
         };
         plan.validate(0, 0)?;
         Ok(plan)
@@ -527,7 +534,7 @@ impl BuildPlan {
     ) -> impl Iterator<Item = &'a BuildStage> {
         self.stages.values().filter(move |stage| {
             !progress.completed.contains(&stage.component)
-                && stage.dependencies.is_subset(&progress.completed)
+                && (!self.requires_build_order || stage.dependencies.is_subset(&progress.completed))
                 && stage.inputs.is_subset(values)
         })
     }
@@ -540,7 +547,8 @@ impl BuildPlan {
     ) -> anyhow::Result<()> {
         let stage = self.stage(component)?;
         ensure!(
-            stage.dependencies.is_subset(&progress.completed) && stage.inputs.is_subset(values),
+            (!self.requires_build_order || stage.dependencies.is_subset(&progress.completed))
+                && stage.inputs.is_subset(values),
             "Build stage '{component}' has incomplete dependencies"
         );
         ensure!(
@@ -619,6 +627,9 @@ impl BuildPlan {
             golem_common::model::agent::extraction::ExtractedComponentMetadata,
         >,
     ) -> anyhow::Result<()> {
+        if !self.requires_build_order {
+            return Ok(());
+        }
         let selected = self.selected_components(metadata);
         let mut dependents = BTreeMap::<&ComponentName, Vec<&ComponentName>>::new();
         let mut remaining = BTreeMap::new();
@@ -801,6 +812,57 @@ mod tests {
             .iter()
             .map(|name| ComponentName((*name).into()))
             .collect()
+    }
+
+    #[test]
+    fn command_planning_records_module_and_rejects_invalid_globs() {
+        let directory = std::path::Path::new("component");
+        let command = BuildCommand::PreinitializeJs(crate::model::app_raw::PreinitializeJs {
+            preinitialize_js: "template.wasm".into(),
+            module: "module.js".into(),
+            into: "output.wasm".into(),
+        });
+        let action = BuildAction::command(directory, &command).unwrap();
+        assert_eq!(
+            action.inputs,
+            vec![directory.join("template.wasm"), directory.join("module.js")]
+        );
+        for field in ["sources", "targets"] {
+            let command = serde_json::from_value(serde_json::json!({
+                "command": "node build.js", field: ["["]
+            }))
+            .unwrap();
+            assert!(BuildAction::command(directory, &command).is_err());
+        }
+    }
+
+    #[test]
+    fn bridge_only_cycles_still_require_values_but_not_compilation_order() {
+        let mut first = stage("a", &["b"]);
+        let metadata = BuildValue::SubjectMetadata {
+            dependency: crate::model::app::ComponentDependency::Agent {
+                component_name: ComponentName("b".into()),
+                agent_type_name: golem_common::model::agent::AgentTypeName("B".into()),
+            },
+        };
+        first.inputs.insert(metadata.clone());
+        let mut plan =
+            BuildPlan::new(vec![first, stage("b", &["a"])], BuildPlanLimits::default()).unwrap();
+        assert!(plan.check_selected_stage_cycles(&BTreeMap::new()).is_err());
+        plan.requires_build_order = false;
+        plan.check_selected_stage_cycles(&BTreeMap::new()).unwrap();
+        let mut values = BTreeSet::new();
+        let mut progress = BuildProgress::default();
+        assert_eq!(plan.ready(&progress, &values), names(&["b"]));
+        assert!(
+            plan.complete(&mut progress, &ComponentName("a".into()), &values)
+                .is_err()
+        );
+        values.insert(metadata);
+        assert_eq!(plan.ready(&progress, &values), names(&["a", "b"]));
+        plan.complete(&mut progress, &ComponentName("a".into()), &values)
+            .unwrap();
+        assert_eq!(plan.ready(&progress, &values), names(&["b"]));
     }
 
     #[test]

@@ -1,9 +1,8 @@
 // Copyright 2024-2026 Golem Cloud
 // SPDX-License-Identifier: LicenseRef-Golem-Source-License-1.1
 
-use crate::app::context::{ApplicationContext, find_main_source_from};
+use crate::app::context::ApplicationContext;
 use crate::app::edit::golem_yaml::set_package_pin;
-use crate::command::GolemCliGlobalFlags;
 use crate::model::app_raw;
 use anyhow::{Context, ensure};
 pub use golem_package::*;
@@ -170,20 +169,12 @@ fn read_lock(root: &Path) -> anyhow::Result<(Lock, Option<Vec<u8>>)> {
 }
 
 pub(crate) async fn install(
-    flags: &GolemCliGlobalFlags,
+    manifest_path: &Path,
+    calling_working_dir: &Path,
     source: &str,
     trust_store: Option<&Path>,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<PackageInstallResult> {
-    ensure!(
-        !flags.disable_app_manifest_discovery,
-        "Installing a package requires an application manifest"
-    );
-    let cwd = crate::fs::current_dir_lexical()?;
-    let manifest_path = match &flags.app_manifest_path {
-        Some(path) => crate::fs::absolute_lexical_path_from_base_dir(path, &cwd),
-        None => find_main_source_from(&cwd).context("No application manifest found")?,
-    };
     let root = manifest_path
         .parent()
         .context("Manifest has no parent directory")?;
@@ -191,11 +182,16 @@ pub(crate) async fn install(
         ApplicationContext::lock_application_for_writes_for(root, cancellation).await?;
     let source = match PackageSource::parse(source) {
         PackageSource::File(file) => {
-            let path = crate::fs::absolute_lexical_path_from_base_dir(Path::new(file), &cwd);
+            let path = crate::fs::absolute_lexical_path_from_base_dir(
+                Path::new(file),
+                calling_working_dir,
+            );
             crate::fs::path_to_str(path.strip_prefix(root).unwrap_or(&path))?.to_owned()
         }
         _ => source.to_owned(),
     };
+    let trust_store = trust_store
+        .map(|path| crate::fs::absolute_lexical_path_from_base_dir(path, calling_working_dir));
     let (bytes, registry) = match PackageSource::parse(&source) {
         PackageSource::Oci(reference) => {
             let (bytes, registry) =
@@ -229,7 +225,7 @@ pub(crate) async fn install(
         ),
     );
 
-    let manifest = fs::read_to_string(&manifest_path)?;
+    let manifest = fs::read_to_string(manifest_path)?;
     let mut expected = app_raw::Application::from_yaml_str(&manifest)?.packages;
     ensure!(
         !matches!(
@@ -268,14 +264,14 @@ pub(crate) async fn install(
         "golem.lock exceeds size limit"
     );
     save_install(
-        &manifest_path,
+        manifest_path,
         updated.as_bytes(),
         &root.join(LOCK_NAME),
         lock_bytes.as_bytes(),
         previous_lock.as_deref(),
     )?;
     if let Some(registry) = registry {
-        signatures::report(&registry, package.digest(), trust_store).await;
+        signatures::report(&registry, package.digest(), trust_store.as_deref()).await;
     } else if trust_store.is_some() {
         crate::log::eprint_line("Package signer trust store is only used for OCI registry sources");
     }
@@ -313,7 +309,6 @@ fn save_install(
 pub(crate) struct LocalEffects<'a> {
     app_root: &'a Path,
     cache_root: PathBuf,
-    populate_cache: bool,
     cache_lock: Option<(String, File)>,
     cancellation: tokio_util::sync::CancellationToken,
 }
@@ -323,17 +318,15 @@ impl<'a> LocalEffects<'a> {
         Self {
             app_root,
             cache_root,
-            populate_cache: false,
             cache_lock: None,
             cancellation: tokio_util::sync::CancellationToken::new(),
         }
     }
 
-    pub(crate) fn with_cache_population(
+    pub(crate) fn with_cancellation(
         mut self,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Self {
-        self.populate_cache = true;
         self.cancellation = cancellation.clone();
         self
     }
@@ -370,7 +363,7 @@ impl PackageReader for LocalEffects<'_> {
             self.cache_lock = None;
         }
         let cached = self.verified_cached(digest, limit);
-        if cached.is_some() || !self.populate_cache {
+        if cached.is_some() {
             self.cache_lock = None;
             return Ok(cached);
         }
@@ -394,21 +387,16 @@ impl PackageReader for LocalEffects<'_> {
     async fn fetch(&mut self, pin: &FilePin, limit: u64) -> anyhow::Result<Vec<u8>> {
         fetch_source(self.app_root, &pin.source, Some(&pin.digest), limit).await
     }
-}
-
-#[async_trait::async_trait]
-impl PackageEffects for LocalEffects<'_> {
     async fn cache(&mut self, digest: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        ensure!(
-            self.populate_cache,
-            "Read-only package inspection cannot populate the cache"
-        );
         fs::create_dir_all(&self.cache_root)?;
         write_package(&self.cache_path(digest), bytes)?;
         self.cache_lock = None;
         Ok(())
     }
+}
 
+#[async_trait::async_trait]
+impl PackageEffects for LocalEffects<'_> {
     async fn create_dir(&mut self, root: &Path, relative: &Path) -> anyhow::Result<()> {
         Ok(fs::create_dir_all(root.join(relative))?)
     }
@@ -529,19 +517,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            !cache.exists(),
-            "Inspection must not allocate the cache or its locks"
-        );
         let cancellation = tokio_util::sync::CancellationToken::new();
         let destination = cache.join(digest.strip_prefix("sha256:").unwrap());
+        assert_eq!(fs::read(&destination).unwrap(), bytes);
+        fs::remove_file(&destination).unwrap();
         let held = crate::fs::lock_file(&destination.with_extension("lock"), &cancellation)
             .await
             .unwrap();
         let root = app.path().join("outputs");
         fs::create_dir(&root).unwrap();
         let mut effects =
-            LocalEffects::new(app.path(), cache.clone()).with_cache_population(&cancellation);
+            LocalEffects::new(app.path(), cache.clone()).with_cancellation(&cancellation);
         let error = materialize(&inspection, &root, &mut effects)
             .await
             .unwrap_err();
@@ -551,7 +537,7 @@ mod tests {
         fs::remove_file(&source).unwrap();
         drop(held);
         let mut effects =
-            LocalEffects::new(app.path(), cache.clone()).with_cache_population(&cancellation);
+            LocalEffects::new(app.path(), cache.clone()).with_cancellation(&cancellation);
         materialize(&inspection, &root, &mut effects).await.unwrap();
         assert_eq!(fs::read(&destination).unwrap(), bytes);
 
@@ -559,7 +545,7 @@ mod tests {
             .await
             .unwrap();
         let mut warm =
-            LocalEffects::new(app.path(), cache.clone()).with_cache_population(&cancellation);
+            LocalEffects::new(app.path(), cache.clone()).with_cancellation(&cancellation);
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             materialize(&inspection, &app.path().join("warm"), &mut warm),
@@ -570,7 +556,7 @@ mod tests {
         drop(held);
         fs::write(&source, &bytes).unwrap();
         fs::write(&destination, b"partial archive").unwrap();
-        let mut repair = LocalEffects::new(app.path(), cache).with_cache_population(&cancellation);
+        let mut repair = LocalEffects::new(app.path(), cache).with_cancellation(&cancellation);
         materialize(&inspection, &app.path().join("repair"), &mut repair)
             .await
             .unwrap();

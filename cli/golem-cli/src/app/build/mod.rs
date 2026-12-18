@@ -304,7 +304,12 @@ pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Resul
     for (request, action) in requirements.bridges() {
         tracing::debug!(?request, inputs = ?action.inputs, outputs = ?action.outputs, effects = ?action.effects, "Checked build bridge");
     }
-    Ok(requirements)
+    // Check inspects dependency candidates without adding their recipes to execution.
+    if ctx.should_run_step(AppBuildStep::Check) && !ctx.should_run_step(AppBuildStep::GenBridge) {
+        plan::plan_build(ctx, false)
+    } else {
+        Ok(requirements)
+    }
 }
 
 pub async fn build_app(

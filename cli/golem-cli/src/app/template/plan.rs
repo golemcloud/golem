@@ -104,6 +104,28 @@ pub fn plan_manifest_updates(
             );
         }
         let mut document = document;
+        if section == "httpApi" {
+            let mut http_api: crate::model::app_raw::HttpApi =
+                serde_yaml::from_value(entries.clone())?;
+            let mut changed = false;
+            for (environment, deployments) in &mut http_api.deployments {
+                for deployment in deployments {
+                    if let Some(existing) = application.http_api_deployment_for(
+                        environment,
+                        deployment,
+                        &destination,
+                    )? {
+                        deployment.scheme = existing.scheme;
+                        deployment.webhook_url = existing.webhook_url;
+                        deployment.openapi_endpoint = existing.openapi_endpoint;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                document = serde_yaml::to_string(&BTreeMap::from([("httpApi", http_api)]))?;
+            }
+        }
         let destination_dir = fs::parent_or_err(&destination)?;
         if !fs::path_eq_normalized(generated_from, destination_dir) {
             if section == "components"
@@ -933,6 +955,7 @@ mod tests {
         let raw = sources
             .into_iter()
             .map(|(source, contents)| {
+                write(&root.join(source), contents);
                 ApplicationWithSource::from_yaml_string(root.join(source), contents).unwrap()
             })
             .collect::<Vec<_>>();
@@ -1040,7 +1063,172 @@ mod tests {
                 assert!(value["mcp"]["deployments"]["local"][0]["agents"]["Added"].is_mapping());
             }
         }
-        assert!(std::fs::read_dir(root).unwrap().next().is_none());
+        for (source, contents) in sources {
+            assert_eq!(std::fs::read_to_string(root.join(source)).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn template_agents_keep_existing_http_deployment_settings() {
+        use crate::model::app::{Application, ComponentPresetSelector};
+        use crate::model::app_raw::ApplicationWithSource;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let manifest = root.join("golem.yaml");
+        let original = "app: demo\nenvironments:\n  local: {server: local}\nlocalServer: {customRequestPort: 9823}\nhttpApi:\n  deployments:\n    local:\n      - subdomain: demo\n        openapiEndpoint: /custom-openapi\n        webhookUrl: /custom-hooks\n        agents: {Existing: {}}\n";
+        write(&manifest, original);
+        let load = |raw: Vec<ApplicationWithSource>, environment: &str| {
+            let preload = Application::preload_from_raw_apps(&raw)
+                .into_product()
+                .0
+                .unwrap();
+            let (application, _, errors) = Application::from_raw_apps(
+                root.to_path_buf(),
+                preload.application_name,
+                preload.environments,
+                preload.local_server,
+                ComponentPresetSelector {
+                    environment: environment.parse().unwrap(),
+                    presets: vec![],
+                },
+                raw,
+            )
+            .into_product();
+            assert!(errors.is_empty(), "{errors:?}");
+            application.unwrap()
+        };
+        let application = load(
+            vec![ApplicationWithSource::from_yaml_string(manifest.clone(), original).unwrap()],
+            "local",
+        );
+        let updates = super::plan_manifest_updates(
+            Some(&application), &manifest, None, root,
+            "httpApi:\n  deployments:\n    local:\n      - subdomain: demo\n        agents: {Added: {}}\n",
+        ).unwrap();
+        let merged =
+            crate::app::edit::golem_yaml::merge_documents(original, &updates[0].value).unwrap();
+        let merged = load(
+            vec![ApplicationWithSource::from_yaml_string(manifest.clone(), &merged).unwrap()],
+            "local",
+        );
+        let deployment = &merged
+            .http_api_deployments(&"local".parse().unwrap())
+            .unwrap()
+            [&golem_common::model::domain_registration::Domain("demo.localhost:9823".into())]
+            .value;
+        assert_eq!(deployment.openapi_prefix, "/custom-openapi/");
+        assert_eq!(deployment.webhooks_prefix, "/custom-hooks/");
+        assert_eq!(
+            deployment
+                .agents
+                .keys()
+                .map(|name| name.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Added", "Existing"]
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+
+        let original = "app: demo\nenvironments:\n  staging: {server: local}\n";
+        write(&manifest, original);
+        let application = load(
+            vec![ApplicationWithSource::from_yaml_string(manifest.clone(), original).unwrap()],
+            "staging",
+        );
+        let updates = super::plan_manifest_updates(
+            Some(&application), &manifest, None, root,
+            "environments:\n  local: {server: local}\n  cloud: {server: cloud}\nhttpApi:\n  deployments:\n    local:\n      - subdomain: demo\n        agents: {Added: {}}\n",
+        ).unwrap();
+        let mut merged = original.to_owned();
+        for update in updates {
+            assert_eq!(update.source, manifest);
+            merged = crate::app::edit::golem_yaml::merge_documents(&merged, &update.value).unwrap();
+        }
+        let merged = load(
+            vec![ApplicationWithSource::from_yaml_string(manifest.clone(), &merged).unwrap()],
+            "local",
+        );
+        let deployments = merged
+            .http_api_deployments(&"local".parse().unwrap())
+            .unwrap();
+        assert_eq!(deployments.len(), 1);
+        assert!(
+            deployments
+                .values()
+                .next()
+                .unwrap()
+                .value
+                .agents
+                .contains_key(&"Added".parse().unwrap())
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+
+        let included = root.join("api.yaml");
+        let original = "app: demo\nenvironments:\n  local: {server: local}\nlocalServer: {customRequestPort: 9823}\nincludes: [api.yaml]\n";
+        for (settings, scheme, webhook, openapi) in [
+            ("", None, None, None),
+            (
+                "\n        scheme: http\n        webhookUrl: /webhooks/\n        openapiEndpoint: /",
+                Some("http"),
+                Some("/webhooks/"),
+                Some("/"),
+            ),
+            (
+                "\n        scheme: https\n        webhookUrl: /custom-hooks\n        openapiEndpoint: /custom-openapi",
+                Some("https"),
+                Some("/custom-hooks"),
+                Some("/custom-openapi"),
+            ),
+        ] {
+            let declarations = format!(
+                "httpApi:\n  deployments:\n    local:\n      - domain: unrelated.localhost:9823\n        agents: {{}}\n      - domain: demo.localhost:9823{settings}\n        agents: {{Existing: {{}}}}\n"
+            );
+            write(&manifest, original);
+            write(&included, &declarations);
+            let application = load(
+                vec![
+                    ApplicationWithSource::from_yaml_file(&manifest).unwrap(),
+                    ApplicationWithSource::from_yaml_file(&included).unwrap(),
+                ],
+                "local",
+            );
+            let updates = super::plan_manifest_updates(
+                Some(&application), &manifest, None, root,
+                "httpApi:\n  deployments:\n    local:\n      - subdomain: demo\n        agents: {Added: {}}\n",
+            ).unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].source, manifest);
+            let generated: serde_yaml::Value = serde_yaml::from_str(&updates[0].value).unwrap();
+            let deployment = &generated["httpApi"]["deployments"]["local"][0];
+            assert_eq!(deployment["scheme"].as_str(), scheme);
+            assert_eq!(deployment["webhookUrl"].as_str(), webhook);
+            assert_eq!(deployment["openapiEndpoint"].as_str(), openapi);
+
+            let merged =
+                crate::app::edit::golem_yaml::merge_documents(original, &updates[0].value).unwrap();
+            let merged = load(
+                vec![
+                    ApplicationWithSource::from_yaml_string(manifest.clone(), &merged).unwrap(),
+                    ApplicationWithSource::from_yaml_file(&included).unwrap(),
+                ],
+                "local",
+            );
+            let deployment = &merged
+                .http_api_deployments(&"local".parse().unwrap())
+                .unwrap()
+                [&golem_common::model::domain_registration::Domain("demo.localhost:9823".into())]
+                .value;
+            assert_eq!(
+                deployment
+                    .agents
+                    .keys()
+                    .map(|name| name.0.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["Added", "Existing"],
+            );
+            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&included).unwrap(), declarations);
+        }
     }
 
     #[test]

@@ -611,6 +611,10 @@ struct CompiledGlob {
     original_pattern: String,
 }
 
+pub fn validate_globs(directory: &Path, globs: &[String]) -> Result<(), Error> {
+    compile_globs(directory, directory, globs).map(|_| ())
+}
+
 fn compile_globs(
     root_dir_for_absolute_globs: &Path,
     root_dir_for_relative_globs: &Path,

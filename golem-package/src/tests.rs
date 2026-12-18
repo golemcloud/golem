@@ -164,14 +164,14 @@ impl PackageReader for MemoryEffects {
     async fn fetch(&mut self, _: &FilePin, _: u64) -> anyhow::Result<Vec<u8>> {
         self.source.clone().context("Source is unavailable")
     }
-}
-
-#[async_trait::async_trait]
-impl PackageEffects for MemoryEffects {
     async fn cache(&mut self, digest: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.cache.insert(digest.into(), bytes.into());
         Ok(())
     }
+}
+
+#[async_trait::async_trait]
+impl PackageEffects for MemoryEffects {
     async fn create_dir(&mut self, root: &Path, relative: &Path) -> anyhow::Result<()> {
         assert_eq!(root, Path::new("unpack"));
         assert!(
@@ -279,13 +279,14 @@ async fn expansion_verifies_cache_and_materializes_ordinary_declarations() {
         .await
         .unwrap();
     assert!(effects.files.is_empty());
-    assert_eq!(effects.cache[&digest], wrong);
+    assert_eq!(effects.cache[&digest], bytes);
     let repeated = inspect(&pins, &pins, &BTreeMap::new(), &mut effects)
         .await
         .unwrap();
     assert_eq!(inspection.identity().unwrap(), repeated.identity().unwrap());
     assert_eq!(inspection.assets(), repeated.assets());
 
+    effects.cache.insert(digest.clone(), wrong.clone());
     effects.source = Some(wrong.clone());
     assert!(materialize(&inspection, root, &mut effects).await.is_err());
     assert!(effects.files.is_empty());

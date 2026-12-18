@@ -466,13 +466,22 @@ impl AppCommandHandler {
 
     pub async fn cmd_install(
         &self,
-        flags: &crate::command::GolemCliGlobalFlags,
+        calling_working_dir: &Path,
         source: &str,
         trust_store: Option<&Path>,
     ) -> anyhow::Result<()> {
-        let installed =
-            crate::package::install(flags, source, trust_store, self.ctx.cancellation().token())
-                .await?;
+        let manifest = self
+            .ctx
+            .application_root_manifest()
+            .context("Installing a package requires an application manifest")?;
+        let installed = crate::package::install(
+            manifest,
+            calling_working_dir,
+            source,
+            trust_store,
+            self.ctx.cancellation().token(),
+        )
+        .await?;
         self.ctx.log_handler().log_output(installed)
     }
 
@@ -4466,31 +4475,16 @@ impl AppCommandHandler {
         let _application_lock = self.ctx.lock_application_for_writes().await?;
         self.ctx.initialize_for_clean().await;
         let result = async {
-            let any_component_requested = !component_names.is_empty();
-
             self.must_select_components(component_names, default_component_select_mode)
                 .await?;
 
             let app_ctx = self.ctx.app_context_lock().await;
             let app_ctx = app_ctx.some_or_err()?;
 
-            let all_selected =
-                app_ctx.selected_component_names().len() == app_ctx.application().component_count();
-
-            let clean_mode = {
-                if all_selected {
-                    CleanMode::All
-                } else if any_component_requested {
-                    CleanMode::SelectedComponentsOnly
-                } else {
-                    match &default_component_select_mode {
-                        ApplicationComponentSelectMode::CurrentDir
-                        | ApplicationComponentSelectMode::Explicit(_) => {
-                            CleanMode::SelectedComponentsOnly
-                        }
-                        ApplicationComponentSelectMode::All => CleanMode::All,
-                    }
-                }
+            let clean_mode = if app_ctx.whole_application_selected() {
+                CleanMode::All
+            } else {
+                CleanMode::SelectedComponentsOnly
             };
 
             app_ctx.clean(&BuildConfig::new(), clean_mode)

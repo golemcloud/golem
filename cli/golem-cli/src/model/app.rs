@@ -887,6 +887,7 @@ pub struct Application {
     application_name: WithSource<ApplicationName>,
     environments: BTreeMap<EnvironmentName, app_raw::Environment>,
     environment_sources: BTreeMap<EnvironmentName, PathBuf>,
+    deployment_domain_local_server: Option<WithSource<app_raw::LocalServer>>,
     component_preset_selector: ComponentPresetSelector,
     all_sources: BTreeSet<PathBuf>,
     declaration_sources: BTreeMap<Vec<String>, PathBuf>,
@@ -2216,6 +2217,51 @@ impl Application {
         environment: &EnvironmentName,
     ) -> Option<&BTreeMap<Domain, WithSource<HttpApiDeploymentDeployProperties>>> {
         self.http_api_deployments.get(environment)
+    }
+
+    pub(crate) fn http_api_deployment_for(
+        &self,
+        environment: &EnvironmentName,
+        deployment: &app_raw::HttpApiDeployment,
+        source: &Path,
+    ) -> anyhow::Result<Option<app_raw::HttpApiDeployment>> {
+        let Some(deployments) = self.http_api_deployments(environment) else {
+            return Ok(None);
+        };
+        let resolve_domain = |declaration: &app_raw::HttpApiDeployment, source: &Path| {
+            app_builder::resolve_http_api_domain(
+                &mut ValidationBuilder::new(),
+                declaration,
+                environment,
+                self.environments.get(environment),
+                self.deployment_domain_local_server.as_ref(),
+                source,
+            )
+            .context("Cannot resolve template HTTP deployment domain")
+        };
+        let domain = resolve_domain(deployment, source)?;
+        let Some(existing) = deployments.get(&domain) else {
+            return Ok(None);
+        };
+
+        let raw = app_raw::ApplicationWithSource::from_yaml_file(&existing.source)?;
+        for declaration in raw
+            .application
+            .http_api
+            .into_iter()
+            .flat_map(|mut api| api.deployments.shift_remove(environment))
+            .flatten()
+        {
+            if resolve_domain(&declaration, &existing.source)? == domain {
+                return Ok(Some(declaration));
+            }
+        }
+
+        Err(anyhow!(
+            "Cannot find HTTP deployment {} in {}",
+            domain.0,
+            existing.source.display()
+        ))
     }
 
     pub fn mcp_deployments(
@@ -4785,7 +4831,7 @@ mod app_builder {
         }
     }
 
-    fn resolve_http_api_domain(
+    pub(super) fn resolve_http_api_domain(
         validation: &mut ValidationBuilder,
         deployment: &app_raw::HttpApiDeployment,
         environment_name: &EnvironmentName,
@@ -5138,6 +5184,9 @@ mod app_builder {
                 development_roots: builder.development_roots,
                 environments,
                 environment_sources: builder.environment_sources,
+                deployment_domain_local_server: builder
+                    .deployment_domain_local_server
+                    .or(builder.local_server),
                 component_preset_selector: component_presets,
                 application_name,
                 all_sources: builder.all_sources,

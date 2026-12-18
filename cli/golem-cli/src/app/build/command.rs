@@ -409,25 +409,6 @@ async fn execute_external_command(
         .ok_or_else(|| anyhow!("Failed to parse external command: {}", command.command))?;
     let program = command_tokens.first().context("Empty command!")?;
     let preparation = common_dependencies_for_tool(program, &build_dir, go_component, build_root)?;
-    if let Some(preparation) = &preparation {
-        if let Some(checked) = requirements {
-            anyhow::ensure!(
-                checked.iter().any(|requirement| matches!(
-                    requirement,
-                    BuildRequirement::Preparation { preparation: candidate } if candidate == preparation
-                )),
-                "Build command requires unchecked dependency preparation {preparation:?}"
-            );
-        }
-        if requirements.is_none() {
-            super::check::check_requirement(
-                &super::plan::BuildRequirement::Preparation {
-                    preparation: preparation.clone(),
-                },
-                ctx.application_config(),
-            )?;
-        }
-    }
     let (sources, targets) = {
         if !command.sources.is_empty() && !command.targets.is_empty() {
             (
@@ -501,7 +482,24 @@ async fn execute_external_command(
                     }
                 }
 
+                let preparation = common_dependencies_for_tool(
+                    program, &build_dir, go_component, build_root,
+                )?;
                 if let Some(preparation) = &preparation {
+                    if let Some(checked) = requirements {
+                        anyhow::ensure!(
+                            checked.iter().any(|requirement| matches!(
+                                requirement,
+                                BuildRequirement::Preparation { preparation: candidate } if candidate == preparation
+                            )),
+                            "Build command requires unchecked dependency preparation {preparation:?}"
+                        );
+                    } else {
+                        super::check::check_requirement(
+                            &BuildRequirement::Preparation { preparation: preparation.clone() },
+                            ctx.application_config(),
+                        )?;
+                    }
                     ensure_common_dependencies(ctx, preparation).await?;
                 }
                 if let Some(CommonDependencies::Npm(root)) = &preparation {
@@ -644,28 +642,36 @@ async fn ensure_common_dependencies(
         CommonDependencies::Npm(root) => {
             let ensure_key = format!("node:{}", root.display());
             ctx.tools_with_ensured_common_deps()
-                .ensure_common_deps_for_tool_once(&ensure_key, || async {
-                    ensure_npm_dependencies(ctx, root).await
-                })
+                .ensure_common_deps_for_tool_once(
+                    &ensure_key,
+                    || Ok(serde_json::to_string(&npm_dependency_inputs(root)?)?),
+                    || async { ensure_npm_dependencies(ctx, root).await },
+                )
                 .await
         }
         CommonDependencies::Moon(root) => {
             let ensure_key = format!("moon:{}", root.display());
             ctx.tools_with_ensured_common_deps()
-                .ensure_common_deps_for_tool_once(&ensure_key, || async {
-                    ensure_moon_dependencies(ctx, root).await.map(|_| false)
-                })
+                .ensure_common_deps_for_tool_once(
+                    &ensure_key,
+                    || Ok(String::new()),
+                    || async { ensure_moon_dependencies(ctx, root).await.map(|_| false) },
+                )
                 .await
         }
         CommonDependencies::Go(root) => {
             let toolchain = ensure_go_toolchain(ctx.application_config()).await?;
             let ensure_key = format!("go:{}", root.display());
             ctx.tools_with_ensured_common_deps()
-                .ensure_common_deps_for_tool_once(&ensure_key, || async {
-                    ensure_go_dependencies(ctx, root, &toolchain)
-                        .await
-                        .map(|_| false)
-                })
+                .ensure_common_deps_for_tool_once(
+                    &ensure_key,
+                    || Ok(String::new()),
+                    || async {
+                        ensure_go_dependencies(ctx, root, &toolchain)
+                            .await
+                            .map(|_| false)
+                    },
+                )
                 .await
         }
     }

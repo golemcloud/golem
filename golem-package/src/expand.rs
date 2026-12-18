@@ -131,11 +131,11 @@ pub trait PackageReader: Send {
     // Return at most `limit` bytes, or an error. Invalid cache bytes are treated as a miss.
     async fn cached(&mut self, digest: &str, limit: u64) -> anyhow::Result<Option<Vec<u8>>>;
     async fn fetch(&mut self, pin: &FilePin, limit: u64) -> anyhow::Result<Vec<u8>>;
+    async fn cache(&mut self, digest: &str, verified: &[u8]) -> anyhow::Result<()>;
 }
 
 #[async_trait::async_trait]
 pub trait PackageEffects: PackageReader {
-    async fn cache(&mut self, digest: &str, verified: &[u8]) -> anyhow::Result<()>;
     // Paths are relative to `root` and contain only normal components. The caller must
     // use a fresh root or a confined filesystem view that does not follow symlinks.
     async fn create_dir(&mut self, root: &Path, relative: &Path) -> anyhow::Result<()>;
@@ -279,7 +279,7 @@ pub async fn inspect(
         let (package, uncached) = verified_source(name, pin, reader)
             .await
             .map_err(|cause| entry_error(name, pin, cause))?;
-        if uncached.is_some() {
+        if uncached {
             inspection.cache_repairs.insert(name.clone());
         }
         project_one(
@@ -310,10 +310,7 @@ pub async fn populate_cache(
     for name in &inspection.cache_repairs {
         let pin = &inspection.pins[name];
         let result = async {
-            let (_, uncached) = verified_source(name, pin, effects).await?;
-            if let Some(bytes) = uncached {
-                effects.cache(&pin.digest, &bytes).await?;
-            }
+            verified_source(name, pin, effects).await?;
             Ok(())
         }
         .await;
@@ -338,10 +335,7 @@ pub async fn materialize(
     .await?;
     for (name, pin) in &inspection.pins {
         let result = async {
-            let (package, uncached) = verified_source(name, pin, effects).await?;
-            if let Some(bytes) = uncached {
-                effects.cache(&pin.digest, &bytes).await?;
-            }
+            let (package, _) = verified_source(name, pin, effects).await?;
             let mut archives = BTreeMap::new();
             for (path, asset) in inspection
                 .assets
@@ -388,7 +382,7 @@ async fn verified_source(
     name: &str,
     pin: &FilePin,
     reader: &mut impl PackageReader,
-) -> anyhow::Result<(ValidatedPackage, Option<Vec<u8>>)> {
+) -> anyhow::Result<(ValidatedPackage, bool)> {
     let verify = |bytes: &[u8]| {
         ensure!(
             bytes.len() as u64 <= MAX_PACKAGE_BYTES,
@@ -414,12 +408,13 @@ async fn verified_source(
     let cached = reader.cached(&pin.digest, MAX_PACKAGE_BYTES).await?;
     let cached = cached.and_then(|bytes| verify(&bytes).ok());
     match cached {
-        Some(package) => Ok((package, None)),
+        Some(package) => Ok((package, false)),
         None => {
             let bytes = reader.fetch(pin, MAX_PACKAGE_BYTES).await?;
             let package = verify(&bytes)
                 .context("Could not verify the source package digest and identity")?;
-            Ok((package, Some(bytes)))
+            reader.cache(&pin.digest, &bytes).await?;
+            Ok((package, true))
         }
     }
 }

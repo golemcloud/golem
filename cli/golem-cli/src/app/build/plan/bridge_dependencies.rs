@@ -327,8 +327,6 @@ impl BridgeDependencyPlan {
                 selected.insert(BridgeDependencyId::EnvironmentTools);
                 if matcher != "*" {
                     tools.insert(matcher.clone());
-                    environment_names
-                        .insert(ToolName::try_from(matcher.as_str()).map_err(anyhow::Error::msg)?);
                 }
             }
         }
@@ -592,7 +590,7 @@ mcp:
 
     #[test]
     fn bridge_dependency_inputs_select_fixed_releases_and_late_environment_scope() {
-        let (plan, _directory) = inventory();
+        let (mut plan, _directory) = inventory();
         let limits = BuildPlanLimits::default();
         let early = ComponentName("app:early".into());
         let remote = BridgeDependencyId::Tool("search".try_into().unwrap());
@@ -747,6 +745,26 @@ mcp:
                 .unwrap_err()
                 .to_string()
                 .contains("outside its checked import scope")
+        );
+        let component = ComponentName("app:late".into());
+        plan.dependencies.insert(component.clone(), BTreeSet::new());
+        plan.manifest_components.insert(component.clone());
+        plan.manifest_tools.insert("native-echo".into());
+        let metadata = BTreeMap::from([(
+            component,
+            ExtractedComponentMetadata {
+                tools: vec![definition("native-echo")],
+                agent_types: vec![],
+                tool_middlewares: vec![],
+                oplog_processor_config: None,
+            },
+        )]);
+        result.ambient_tools.clear();
+        result.mcp_tools.clear();
+        assert_eq!(
+            plan.selected(&late, &metadata, Some(&result), limits)
+                .unwrap(),
+            BTreeSet::from([BridgeDependencyId::EnvironmentTools])
         );
     }
 
