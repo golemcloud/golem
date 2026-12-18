@@ -432,6 +432,7 @@ async fn invoke_with_non_existing_function(
         input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     };
     let worker = executor.active_agent(&worker_id).await.unwrap().primary();

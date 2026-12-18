@@ -2162,6 +2162,7 @@ fn create_request_to_proto(
         kind,
         idempotency_key,
         caller,
+        parent_invocation,
         trace_id,
         trace_states,
         invocation_context,
@@ -2183,6 +2184,7 @@ fn create_request_to_proto(
             .map(span_data_to_proto)
             .collect(),
         ancestors: Some((&ancestors).into()),
+        parent_invocation: parent_invocation.as_ref().map(Into::into),
     }
 }
 
@@ -2206,6 +2208,7 @@ fn create_request_from_proto(
             .caller
             .ok_or("Missing create request caller")?
             .try_into()?,
+        parent_invocation: value.parent_invocation.map(TryInto::try_into).transpose()?,
         trace_id: TraceId::from_string(value.trace_id)?,
         trace_states: value.trace_states,
         invocation_context: value

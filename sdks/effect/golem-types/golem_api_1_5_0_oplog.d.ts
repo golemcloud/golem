@@ -601,6 +601,22 @@ declare module 'golem:api/oplog@1.5.0' {
     neverLive: boolean;
     standaloneTool?: StandaloneToolInvocation;
   };
+  /**
+   * The invocation whose code made the call that requested an invocation: an awaited call, a
+   * `trigger`, a `schedule` or a create. A call from a tool body names the invocation that
+   * called the tool.
+   */
+  export type ParentInvocation =
+  /** `<agent ID>.<UUID>`, or `<tool name>.<UUID>` for a standalone tool invocation. */
+  {
+    tag: 'invocation'
+    val: string
+  } |
+  /** A snapshot save, a snapshot load or one of their hooks of the agent. */
+  {
+    tag: 'agent-work'
+    val: AgentId
+  };
   export type AgentInitializationParameters = {
     invocationId: Uuid;
     constructorParameters: TypedSchemaValue;
@@ -608,6 +624,8 @@ declare module 'golem:api/oplog@1.5.0' {
     traceStates: string[];
     invocationContext: SpanData[][];
     caller: PublicCaller;
+    /** The invocation whose code made the call; none for a request from outside Golem. */
+    parentInvocation?: ParentInvocation;
   };
   export type AgentMethodInvocationParameters = {
     invocationId: Uuid;
@@ -622,6 +640,8 @@ declare module 'golem:api/oplog@1.5.0' {
     traceStates: string[];
     invocationContext: SpanData[][];
     caller: PublicCaller;
+    /** The invocation whose code made the call; none for a request from outside Golem. */
+    parentInvocation?: ParentInvocation;
   };
   export type SaveSnapshotParameters = {
     caller: PublicCaller;
@@ -644,6 +664,8 @@ declare module 'golem:api/oplog@1.5.0' {
     traceStates: string[];
     invocationContext: SpanData[][];
     caller: PublicCaller;
+    /** The invocation whose code made the call; none for a request from outside Golem. */
+    parentInvocation?: ParentInvocation;
   };
   /**
    * A header of a request that a webhook accepted

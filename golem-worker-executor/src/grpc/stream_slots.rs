@@ -385,6 +385,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             invocation_context: from_proto_invocation_context(&request.context)
                 .limit_depth(worker.config().limits.max_invocation_context_stack_depth),
             caller: request.caller()?,
+            parent_invocation: None,
             scope_card: request
                 .scope_card
                 .clone()

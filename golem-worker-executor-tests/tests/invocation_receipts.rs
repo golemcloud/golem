@@ -51,6 +51,7 @@ fn increment(idempotency_key: InvocationId) -> AgentInvocation {
         input: data_value!().value().clone().try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: callers::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     }
 }

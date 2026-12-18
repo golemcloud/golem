@@ -304,6 +304,7 @@ pub(super) async fn schedule_from(
                 input: data_value!(amount).into_parts().1.try_into().unwrap(),
                 allow_streams: false,
                 invocation_context: InvocationContextStack::fresh(),
+                parent_invocation: None,
                 caller: callers::agent_in(
                     starter.agent_id,
                     AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -800,6 +801,7 @@ async fn complete_with_an_external_result(
             input: data_value!(19u64).into_parts().1.try_into().unwrap(),
             allow_streams: false,
             invocation_context: InvocationContextStack::fresh(),
+            parent_invocation: None,
             caller: callers::agent_in(
                 target.agent_id,
                 AgentTypeName("ScheduledInvocationServer".to_string()),
@@ -862,6 +864,7 @@ async fn invocations_are_read_by_id_and_listed_in_pages(
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
+        parent_invocation: None,
         caller: callers::agent(
             owner.agent_id,
             AgentTypeName("ScheduledInvocationClient".to_string()),

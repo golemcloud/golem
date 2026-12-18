@@ -2480,6 +2480,7 @@ fn agent_invocation_payload_round_trip_preserves_scope_card() {
         .unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: sample_caller(),
+        parent_invocation: None,
         scope_card: Some(scope_card.clone()),
         ancestors: Default::default(),
     };

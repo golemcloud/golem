@@ -3166,6 +3166,7 @@ async fn prepare_session(
         input: data_value!().value().clone().try_into().unwrap(),
         allow_streams: false,
         caller: callers::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     }));
     let context = InvocationContextStack::fresh();
@@ -3319,6 +3320,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
         input: data_value!().value().clone().try_into().unwrap(),
         allow_streams: false,
         caller: callers::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     }));
     let context = InvocationContextStack::fresh();
@@ -3506,6 +3508,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
                 input: data_value!().value().clone().try_into().unwrap(),
                 allow_streams: false,
                 caller: callers::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
             })),
             invocation_context: context.to_oplog_data(),
@@ -3676,6 +3679,7 @@ async fn revert_projection_finishes_without_its_producer(
                         input: data_value!().value().clone().try_into().unwrap(),
                         allow_streams: false,
                         caller: callers::anonymous(),
+                        parent_invocation: None,
                         scope_card: None,
                     },
                 )),

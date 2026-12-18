@@ -478,6 +478,7 @@ message PublicExternalToolInvocation {
   repeated string trace_states = 6;
   repeated golem.worker.InvocationSpan invocation_context = 7;
   golem.component.PublicCaller caller = 8;
+  optional ParentInvocation parent_invocation = 9;
 }
 
 message PublicAgentInitializationInvocation {
@@ -487,6 +488,7 @@ message PublicAgentInitializationInvocation {
   repeated string trace_states = 4;
   repeated golem.worker.InvocationSpan invocation_context = 5;
   golem.component.PublicCaller caller = 6;
+  optional ParentInvocation parent_invocation = 7;
 }
 
 message PublicAgentMethodInvocation {
@@ -500,6 +502,7 @@ message PublicAgentMethodInvocation {
   repeated string trace_states = 5;
   repeated golem.worker.InvocationSpan invocation_context = 6;
   golem.component.PublicCaller caller = 7;
+  optional ParentInvocation parent_invocation = 8;
 }
 
 message SaveSnapshotInvocationParameters {

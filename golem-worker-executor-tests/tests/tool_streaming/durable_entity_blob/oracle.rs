@@ -71,6 +71,7 @@ fn oracle_fixture() -> OplogSnapshot {
     let payload = AgentInvocationPayload::AgentInitialization {
         input: input.value().clone(),
         caller: callers::anonymous(),
+        parent_invocation: None,
     };
     let key = InvocationId(uuid::Uuid::from_u128(1));
     let token = WalletVersionToken {
@@ -146,6 +147,7 @@ fn oracle_fixture() -> OplogSnapshot {
                 trace_states: Vec::new(),
                 invocation_context: encode_span_data(&context),
                 caller: PublicCaller::new(&callers::anonymous(), ClaimVisibility::Hidden),
+                parent_invocation: None,
             }),
             wallet_pin: PublicInvocationWalletPin {
                 wallet_token: token,

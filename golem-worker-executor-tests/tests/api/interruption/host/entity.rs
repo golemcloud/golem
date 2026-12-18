@@ -278,6 +278,7 @@ impl ScopedEntityStop {
                     input: parsed.parameters.value().clone(),
                     invocation_context: InvocationContextStack::fresh(),
                     caller: caller.clone(),
+                    parent_invocation: None,
                 };
                 // Entity execution bypasses primary pending admission. The entity scope remains Live.
                 let result = invoke_observed_and_traced(
@@ -313,6 +314,7 @@ impl ScopedEntityStop {
                     input: data_value!(entity_port).value().clone().try_into().unwrap(),
                     invocation_context: InvocationContextStack::fresh(),
                     caller,
+                    parent_invocation: None,
                     scope_card: None,
                 };
                 invoke_observed_and_traced(

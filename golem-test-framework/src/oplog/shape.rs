@@ -631,6 +631,7 @@ mod tests {
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
                 caller: PublicCaller::new(&Caller::anonymous(), ClaimVisibility::Hidden),
+                parent_invocation: None,
             });
         PublicOplogEntry::AgentInvocationStarted(params)
     }

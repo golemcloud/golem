@@ -527,6 +527,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ancestors,
             invocation_context,
             caller,
+            parent_invocation: None,
             scope_card,
             env_overlay,
         };

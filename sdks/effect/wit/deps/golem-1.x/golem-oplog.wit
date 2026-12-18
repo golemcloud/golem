@@ -557,6 +557,16 @@ interface oplog {
         tokens: list<public-token-provenance>,
     }
 
+    /// The invocation whose code made the call that requested an invocation: an awaited call, a
+    /// `trigger`, a `schedule` or a create. A call from a tool body names the invocation that
+    /// called the tool.
+    variant parent-invocation {
+        /// `<agent ID>.<UUID>`, or `<tool name>.<UUID>` for a standalone tool invocation.
+        invocation(string),
+        /// A snapshot save, a snapshot load or one of their hooks of the agent.
+        agent-work(agent-id),
+    }
+
     record agent-initialization-parameters {
         invocation-id: uuid,
         constructor-parameters: typed-schema-value,
@@ -564,6 +574,8 @@ interface oplog {
         trace-states: list<string>,
         invocation-context: list<list<span-data>>,
         caller: public-caller,
+        /// The invocation whose code made the call; none for a request from outside Golem.
+        parent-invocation: option<parent-invocation>,
     }
 
     record agent-method-invocation-parameters {
@@ -577,6 +589,8 @@ interface oplog {
         trace-states: list<string>,
         invocation-context: list<list<span-data>>,
         caller: public-caller,
+        /// The invocation whose code made the call; none for a request from outside Golem.
+        parent-invocation: option<parent-invocation>,
     }
 
     record save-snapshot-parameters {
@@ -608,6 +622,8 @@ interface oplog {
         trace-states: list<string>,
         invocation-context: list<list<span-data>>,
         caller: public-caller,
+        /// The invocation whose code made the call; none for a request from outside Golem.
+        parent-invocation: option<parent-invocation>,
     }
 
     /// A header of a request that a webhook accepted
