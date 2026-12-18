@@ -82,6 +82,7 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
 
 pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
     AgentStatusRecord {
+        agent_id: status.agent_id,
         status: status.status,
         last_error_kind: status.last_error_kind,
         terminal_failure_at: status.terminal_failure_at,
@@ -125,6 +126,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         authoritative_snapshot: status.authoritative_snapshot.clone(),
         last_automatic_snapshot: status.last_automatic_snapshot.clone(),
         previous_usable_automatic_snapshot: status.previous_usable_automatic_snapshot.clone(),
+        rejected_periodic_snapshots: status.rejected_periodic_snapshots.clone(),
         invocations_since_snapshot: status.invocations_since_snapshot,
         agent_mode: status.agent_mode,
         export_fork_admissions: status.export_fork_admissions.clone(),

@@ -17,9 +17,9 @@ use crate::db::{DBValue, PoolApi};
 use crate::repo::RepoError;
 use crate::repo::SqlDateTime;
 use crate::storage::blob::{
-    BLOB_STREAM_CHUNK_SIZE, BlobMetadata, BlobRangeStream, BlobStorageBackend,
-    BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent,
-    agent_path_segment, blob_child_path, validate_range,
+    BLOB_STREAM_CHUNK_SIZE, BlobListCursor, BlobListPage, BlobMetadata, BlobRangeStream,
+    BlobStorageBackend, BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath,
+    PutIfAbsent, agent_path_segment, blob_child_path, validate_range,
 };
 use anyhow::{Error, anyhow};
 use async_trait::async_trait;
@@ -160,6 +160,13 @@ impl SqliteBlobStorage {
                 "CREATE INDEX IF NOT EXISTS blob_storage_directories ON blob_storage (namespace, parent, name) WHERE is_directory = TRUE;",
             ))
             .await?;
+        self.pool
+            .with_rw("blob_storage", "init")
+            .execute(sqlx::query(&format!(
+                "CREATE INDEX IF NOT EXISTS blob_storage_page ON blob_storage
+                 (namespace, ({BLOB_KEY}), size) WHERE is_directory = FALSE;"
+            )))
+            .await?;
         Ok(())
     }
 
@@ -209,6 +216,69 @@ impl SqliteBlobStorage {
 
 #[async_trait]
 impl BlobStorageBackend for SqliteBlobStorage {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        let outcome = self
+            .put_raw_if_absent_at(
+                "oplog_archive",
+                "reserve",
+                namespace.clone(),
+                path,
+                reservation,
+            )
+            .await?;
+        anyhow::ensure!(
+            outcome == PutIfAbsent::Written,
+            "Archive chunk key already exists"
+        );
+        Ok(hex::encode(reservation))
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        let query = sqlx::query(
+            "UPDATE blob_storage SET value = ?, size = ?, last_modified_at = CURRENT_TIMESTAMP
+             WHERE namespace = ? AND parent = ? AND name = ? AND is_directory = FALSE AND value = ?",
+        )
+        .bind(chunk)
+        .bind(i64::try_from(chunk.len())?)
+        .bind(Self::namespace(namespace.clone()))
+        .bind(path.parent_text()?)
+        .bind(path.file_name_text()?)
+        .bind(hex::decode(validator)?);
+        Ok(self
+            .pool
+            .with_rw("oplog_archive", "replace_reservation")
+            .execute(query)
+            .await?
+            .rows_affected()
+            == 1)
+    }
+
+    /// The validator of a local backend is the hex form of the bytes it compares.
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        Ok(self
+            .get_raw_at("oplog_archive", "read_chunk", namespace.clone(), path)
+            .await?
+            .map(|bytes| {
+                let validator = hex::encode(&bytes);
+                (bytes, validator)
+            }))
+    }
+
     async fn put_published_file_if_absent_at(
         &self,
         path: &NormalizedBlobPath<'_>,
@@ -655,6 +725,51 @@ impl BlobStorageBackend for SqliteBlobStorage {
             .collect()
     }
 
+    async fn list_page_at(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        prefix: &NormalizedBlobPath<'_>,
+        start_after: Option<&BlobListCursor>,
+        max_keys: u32,
+    ) -> Result<BlobListPage, Error> {
+        let prefix = prefix.text()?;
+        let mut lower = start_after.map_or("", |cursor| cursor.0.as_str());
+        let first;
+        let upper = if prefix.is_empty() {
+            None
+        } else {
+            let (start, end) = descendant_bounds(&prefix);
+            first = start;
+            // No blob has the key `dir/`, so both lower bounds can be exclusive.
+            lower = lower.max(&first);
+            Some(end)
+        };
+        let sql = list_page_sql(upper.is_some());
+        let mut query = sqlx::query_as::<_, (String, i64)>(&sql)
+            .bind(Self::namespace(namespace))
+            .bind(lower)
+            .bind(i64::from(max_keys) + 1);
+        if let Some(upper) = upper {
+            query = query.bind(upper);
+        }
+        let blobs = self
+            .pool
+            .with_ro(target_label, op_label)
+            .fetch_all_as::<(String, i64), _>(query)
+            .await?
+            .into_iter()
+            .map(|(path, size)| {
+                Ok(ListedBlob {
+                    path: PathBuf::from(path).into_boxed_path(),
+                    size: u64::try_from(size)?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        BlobListPage::from_sorted_blobs(blobs, max_keys)
+    }
+
     async fn delete_dir_at(
         &self,
         target_label: &'static str,
@@ -771,6 +886,18 @@ const LIST_ROOT_DIR: &str = r#"SELECT parent, name FROM blob_storage WHERE names
 UNION
 SELECT parent, name FROM blob_storage WHERE namespace = ?1 AND is_directory = TRUE;"#;
 
+// The full key order can interleave siblings with descendants; (parent, name) order cannot.
+const BLOB_KEY: &str = "CASE WHEN parent = '' THEN name ELSE parent || '/' || name END";
+
+fn list_page_sql(has_upper_bound: bool) -> String {
+    let upper = if has_upper_bound { "AND key < ?4" } else { "" };
+    format!(
+        "SELECT {BLOB_KEY} AS key, size FROM blob_storage
+         WHERE namespace = ?1 AND is_directory = FALSE AND key > ?2 {upper}
+         ORDER BY key LIMIT ?3;"
+    )
+}
+
 /// Gives the bounds of the `parent` of each row below the directory `dir`, at any depth. The
 /// first bound is in the range and the second is not.
 ///
@@ -801,7 +928,7 @@ impl DBMetadata {
 
 #[cfg(test)]
 mod tests {
-    use super::{LIST_DIR, LIST_ROOT_DIR, SqliteBlobStorage};
+    use super::{LIST_DIR, LIST_ROOT_DIR, SqliteBlobStorage, list_page_sql};
     use crate::db::PoolApi;
     use crate::db::sqlite::SqlitePool;
     use golem_common::config::DbSqliteConfig;
@@ -821,6 +948,35 @@ mod tests {
             .into_iter()
             .map(|(_, _, _, detail)| detail)
             .collect()
+    }
+
+    #[test]
+    async fn list_page_seeks_the_key_index_without_sorting() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::configured(&DbSqliteConfig {
+            database: root.path().join("blobs.db").to_string_lossy().into_owned(),
+            max_connections: 1,
+            foreign_keys: false,
+        })
+        .await
+        .unwrap();
+        SqliteBlobStorage::new(pool.clone()).await.unwrap();
+
+        for (upper, arguments, key_range) in [
+            (false, &["namespace", "tree/a", "2"][..], "<expr>>?"),
+            (
+                true,
+                &["namespace", "tree/a", "2", "tree0"][..],
+                "<expr>>? AND <expr><?",
+            ),
+        ] {
+            let reads = plan(&pool, &list_page_sql(upper), arguments).await;
+            assert!(
+                matches!(reads.as_slice(), [detail] if detail.starts_with("SEARCH blob_storage USING INDEX blob_storage_page")
+                && detail.contains("namespace=?") && detail.contains(key_range)),
+                "{reads:?}"
+            );
+        }
     }
 
     /// Each read of the table in a listing searches the key range of the parent, or the index of

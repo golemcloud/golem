@@ -87,6 +87,7 @@ func TestAcceptedToolDecodesEverySharedRPCError(t *testing.T) {
 		{types.MakeRpcErrorCancelled("cancelled"), CallCancelled},
 		{types.MakeRpcErrorCannotCancelRunning("running"), CallCannotCancelRunning},
 		{types.MakeRpcErrorResourceExhausted("quota"), CallResourceExhausted},
+		{types.MakeRpcErrorReentrantCall("self"), CallReentrantCall},
 	} {
 		t.Run(tc.kind.String(), func(t *testing.T) {
 			inv := accepted[golem.Unit](command.ce, "accepted-errors", link.InvocationOps{

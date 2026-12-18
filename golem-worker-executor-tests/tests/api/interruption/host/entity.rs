@@ -253,11 +253,11 @@ impl ScopedEntityStop {
         let hosted = within(
             GATE_TIMEOUT,
             "entity Store instantiation",
-            host.instantiate_entity_scoped(&scope),
+            host.instantiate_entity_scoped(&scope, caller.clone()),
         )
         .await??;
         let expected_scope = scope.clone();
-        let mut entity = tokio::spawn(hosted.invoke_scoped(scope, move |instance, store| {
+        let scoped_body = hosted.invoke_scoped(scope, caller.clone(), move |instance, store| {
             Box::pin(async move {
                 assert_eq!(
                     store.data().entity_invocation_scope(),
@@ -272,6 +272,7 @@ impl ScopedEntityStop {
                     .set_current_invocation_context(InvocationContextStack::fresh())
                     .await?;
                 let init = AgentInvocation::AgentInitialization {
+                    ancestors: Default::default(),
                     idempotency_key: init_key,
                     input: parsed.parameters.value().clone(),
                     invocation_context: InvocationContextStack::fresh(),
@@ -304,6 +305,7 @@ impl ScopedEntityStop {
                     .set_current_idempotency_key(method_key)
                     .await;
                 let method = AgentInvocation::AgentMethod {
+                    ancestors: Default::default(),
                     idempotency_key: method_key,
                     method_name: "tcp_collect_p3".to_string(),
                     allow_streams: false,
@@ -326,7 +328,8 @@ impl ScopedEntityStop {
                 )
                 .await
             })
-        }));
+        });
+        let mut entity = tokio::spawn(scoped_body);
         let entity_listener = &self.entity_listener;
         let (socket, _) = within(GATE_TIMEOUT, "scoped entity guest TCP connection", async {
             tokio::select! {

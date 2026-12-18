@@ -10,6 +10,7 @@ use super::support::{
 };
 use super::*;
 use golem_api_grpc::proto::golem::worker::{ExternalToolInvocation, InvocationAccepted};
+use golem_common::base_model::InvocationAncestors;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::rpc::{Rpc, RpcError};
 use golem_worker_executor::services::{HasShardService, UsesAllDeps};
@@ -118,7 +119,7 @@ async fn remote_tool_trigger_stdin_detaches_at_acceptance_and_preserves_bytes(
         gate.arrived.notified(),
     )
     .await?;
-    {
+    let expected_ancestors = {
         let requests = admission.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
@@ -128,7 +129,13 @@ async fn remote_tool_trigger_stdin_detaches_at_acceptance_and_preserves_bytes(
         assert!(!request.durable_input_mappings.is_empty());
         assert!(request.requires_own_record);
         assert_eq!(request.mode, ProtoInvocationMode::Schedule as i32);
-    }
+        let ancestors: InvocationAncestors = request.ancestors.clone().unwrap().try_into().unwrap();
+        assert!(
+            ancestors.lists(&owner.agent_id),
+            "the trigger retains its caller's call tree"
+        );
+        ancestors.to_public()
+    };
     assert!(
         service
             .session_evidence()
@@ -141,6 +148,15 @@ async fn remote_tool_trigger_stdin_detaches_at_acceptance_and_preserves_bytes(
         .executor
         .get_oplog(&owner, OplogIndex::INITIAL)
         .await?;
+    let accepted = pending.iter().find_map(|entry| match &entry.entry {
+        PublicOplogEntry::PendingAgentInvocation(pending)
+            if matches!(&pending.invocation, PublicAgentInvocation::ExternalTool(tool) if tool.invocation_id == owned.id()) => Some(pending),
+        _ => None,
+    }).expect("the remote tool acceptance is persisted");
+    assert_eq!(
+        accepted.ancestors, expected_ancestors,
+        "remote admission must persist the caller's call tree"
+    );
     assert_eq!(pending.invocation(&owned.id()).started.len(), 1);
     assert!(
         pending.invocation(&owned.id()).terminals.is_empty(),

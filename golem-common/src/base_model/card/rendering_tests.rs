@@ -457,7 +457,7 @@ fn agent_permission() -> BoxedStrategy<PolymorphicPermissionPattern> {
         .prop_map(|resource| (Some(AgentVerb::View), resource)),
         prop_oneof![
             Just(AgentVerb::Delete),
-            Just(AgentVerb::Interrupt),
+            Just(AgentVerb::SimulateCrash),
             Just(AgentVerb::Resume),
             Just(AgentVerb::UpdateRevision),
             Just(AgentVerb::Fork),

@@ -624,7 +624,7 @@ render_verb!(EnvVerb { Read => "read" });
 render_verb!(OplogVerb { Read => "read" });
 render_verb!(ConfigVerb { Read => "read" });
 render_verb!(SecretVerb { Hold => "hold", Mint => "mint", Reveal => "reveal" });
-render_verb!(AgentVerb { Invoke => "invoke", View => "view", Delete => "delete", Interrupt => "interrupt", Resume => "resume", UpdateRevision => "update-revision", Fork => "fork", Revert => "revert", CancelInvocation => "cancel-invocation", ActivatePlugin => "activate-plugin", DeactivatePlugin => "deactivate-plugin" });
+render_verb!(AgentVerb { Invoke => "invoke", View => "view", Delete => "delete", SimulateCrash => "simulate-crash", Resume => "resume", UpdateRevision => "update-revision", Fork => "fork", Revert => "revert", CancelInvocation => "cancel-invocation", ActivatePlugin => "activate-plugin", DeactivatePlugin => "deactivate-plugin" });
 render_verb!(ToolVerb { Invoke => "invoke" });
 render_verb!(KvVerb { Read => "read", Write => "write", Delete => "delete", List => "list" });
 render_verb!(BlobVerb { Read => "read", Write => "write", Delete => "delete", List => "list" });

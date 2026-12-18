@@ -57,6 +57,7 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess,
 };
+use golem_common::base_model::InvocationAncestors;
 use golem_common::base_model::durable_stream::{
     DurableStreamReadRequest, StreamAttachmentControlRequest,
 };
@@ -189,6 +190,7 @@ pub trait Rpc: Send + Sync {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError>;
@@ -230,6 +232,7 @@ pub trait Rpc: Send + Sync {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -245,6 +248,7 @@ pub trait Rpc: Send + Sync {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -268,6 +272,7 @@ pub trait Rpc: Send + Sync {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -289,6 +294,7 @@ pub trait Rpc: Send + Sync {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
@@ -341,6 +347,7 @@ pub trait Rpc: Send + Sync {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError>;
@@ -458,6 +465,17 @@ pub enum RpcError {
     CannotCancelRunning {
         details: String,
     },
+    /// The call would wait for an invocation of its target that it descends from.
+    ReentrantCall {
+        details: String,
+    },
+    /// The target holds as many pending invocations as it allows. Transient: the caller sends
+    /// the call again with the same key, no sooner than `retry_after`. Guests and recorded
+    /// results see it as a remote internal error.
+    PendingBoundFull {
+        details: String,
+        retry_after: std::time::Duration,
+    },
 }
 
 impl From<SerializableRpcError> for RpcError {
@@ -479,6 +497,7 @@ impl From<SerializableRpcError> for RpcError {
             SerializableRpcError::CannotCancelRunning { details } => {
                 Self::CannotCancelRunning { details }
             }
+            SerializableRpcError::ReentrantCall { details } => Self::ReentrantCall { details },
         }
     }
 }
@@ -489,7 +508,8 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::ProtocolError { details } => SerializableRpcError::ProtocolError { details },
             RpcError::Denied { details } => SerializableRpcError::Denied { details },
             RpcError::NotFound { details } => SerializableRpcError::NotFound { details },
-            RpcError::RemoteInternalError { details } => {
+            RpcError::RemoteInternalError { details }
+            | RpcError::PendingBoundFull { details, .. } => {
                 SerializableRpcError::RemoteInternalError { details }
             }
             RpcError::RemoteAgentError { error } => {
@@ -504,6 +524,7 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::CannotCancelRunning { details } => {
                 SerializableRpcError::CannotCancelRunning { details }
             }
+            RpcError::ReentrantCall { details } => SerializableRpcError::ReentrantCall { details },
         }
     }
 }
@@ -514,7 +535,8 @@ impl Display for RpcError {
             RpcError::ProtocolError { details } => write!(f, "Protocol error: {details}"),
             RpcError::Denied { details } => write!(f, "Denied: {details}"),
             RpcError::NotFound { details } => write!(f, "Not found: {details}"),
-            RpcError::RemoteInternalError { details } => {
+            RpcError::RemoteInternalError { details }
+            | RpcError::PendingBoundFull { details, .. } => {
                 write!(f, "Remote internal error: {details}")
             }
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
@@ -525,6 +547,7 @@ impl Display for RpcError {
             RpcError::CannotCancelRunning { details } => {
                 write!(f, "Cannot cancel a running invocation: {details}")
             }
+            RpcError::ReentrantCall { details } => write!(f, "Reentrant call: {details}"),
         }
     }
 }
@@ -581,6 +604,14 @@ impl From<WorkerExecutorError> for RpcError {
                     details: error.to_string(),
                 }
             }
+            WorkerExecutorError::ReentrantCall { details } => RpcError::ReentrantCall { details },
+            error @ WorkerExecutorError::PendingBoundFull {
+                retry_after_seconds,
+                ..
+            } => RpcError::PendingBoundFull {
+                details: error.to_string(),
+                retry_after: std::time::Duration::from_secs(retry_after_seconds),
+            },
             WorkerExecutorError::InvalidRequest { details } => RpcError::RemoteAgentError {
                 error: Box::new(ModelAgentError::InvalidInput(details)),
             },
@@ -637,10 +668,14 @@ impl RpcError {
             RpcError::ProtocolError { details } => WitRpcError::ProtocolError(details),
             RpcError::Denied { details } => WitRpcError::Denied(details),
             RpcError::NotFound { details } => WitRpcError::NotFound(details),
-            RpcError::RemoteInternalError { details } => WitRpcError::RemoteInternalError(details),
+            RpcError::RemoteInternalError { details }
+            | RpcError::PendingBoundFull { details, .. } => {
+                WitRpcError::RemoteInternalError(details)
+            }
             RpcError::Conflict { details } => WitRpcError::Conflict(details),
             RpcError::Cancelled { details } => WitRpcError::Cancelled(details),
             RpcError::CannotCancelRunning { details } => WitRpcError::CannotCancelRunning(details),
+            RpcError::ReentrantCall { details } => WitRpcError::ReentrantCall(details),
             RpcError::ResourceExhausted { details } => WitRpcError::ResourceExhausted(details),
             RpcError::RemoteToolError { error } => {
                 crate::durable_host::tool::project_tool_error(*error, ctx)

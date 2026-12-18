@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess,
 };
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
@@ -96,11 +97,12 @@ pub trait RpcDecorator: Send + Sync + 'static {
         inner: &dyn Rpc,
         invocation_id: &OwnedInvocationId,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 
@@ -138,6 +140,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -151,6 +154,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -169,6 +173,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -184,6 +189,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -206,6 +212,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -223,6 +230,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 scope_card,
@@ -244,6 +252,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -260,6 +269,7 @@ pub trait RpcDecorator: Send + Sync + 'static {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
             )
@@ -327,11 +337,19 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
         &self,
         invocation_id: &OwnedInvocationId,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         self.decorator
-            .invocation_handle(&*self.inner, invocation_id, caller, operation, auth)
+            .invocation_handle(
+                &*self.inner,
+                invocation_id,
+                caller,
+                ancestors,
+                operation,
+                auth,
+            )
             .await
     }
 
@@ -368,6 +386,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -382,6 +401,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -399,6 +419,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -415,6 +436,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -436,6 +458,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -454,6 +477,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 scope_card,
@@ -474,6 +498,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -491,6 +516,7 @@ impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
             )

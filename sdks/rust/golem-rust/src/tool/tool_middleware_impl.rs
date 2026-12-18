@@ -157,6 +157,7 @@ async fn encode_invocation_error(error: ToolInvokeError<RawCustomToolError>) -> 
         ToolInvokeError::CannotCancelRunning(message) => {
             wire::ToolError::ConstraintViolation(message)
         }
+        ToolInvokeError::ReentrantCall(message) => wire::ToolError::ConstraintViolation(message),
         ToolInvokeError::RemoteAgent(error) => {
             wire::ToolError::InvalidResult(format!("remote agent error: {error}"))
         }

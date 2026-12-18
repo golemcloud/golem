@@ -208,6 +208,7 @@ private def scheduleNext(delaySecs: Int): Future[Unit] = {
 ## Key Points
 
 - The agent is durable — if it crashes, the pending scheduled invocation still fires and the agent recovers
+- Use schedule, not `.trigger`, for a self-loop, even to run the next step at once: every step of a trigger chain carries the full list of its predecessors in its call tree, so the list grows with every step, while a scheduled invocation starts a new call tree
 - Invocations are sequential — no concurrent executions of `poll` on the same agent
 - Return or compose each `.scheduleAt` future so the current invocation waits for the target's acceptance, not for the future tick's result
 - Use a state flag to stop the loop gracefully

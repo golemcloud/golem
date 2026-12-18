@@ -427,6 +427,11 @@ where
             caller,
             scope_card,
             env_overlay,
+            if request.schedule_at.is_some() {
+                Default::default()
+            } else {
+                crate::grpc::extract_ancestors(&request.ancestors)?
+            },
         )
         .await?;
     let existing = worker.lookup_invocation_result(&key).await?;

@@ -556,6 +556,7 @@ fn rpc_error(error: RpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &
         | RpcError::RemoteInternalError(message)
         | RpcError::Conflict(message)
         | RpcError::CannotCancelRunning(message)
+        | RpcError::ReentrantCall(message)
         | RpcError::ResourceExhausted(message) => (1, message, "rpc-error"),
         RpcError::RemoteAgentError(_)
         | RpcError::RemoteToolError(
@@ -862,6 +863,12 @@ mod tests {
                 RpcError::CannotCancelRunning("running".into()),
                 1,
                 "running",
+                "rpc-error",
+            ),
+            (
+                RpcError::ReentrantCall("self call".into()),
+                1,
+                "self call",
                 "rpc-error",
             ),
             (

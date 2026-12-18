@@ -231,6 +231,7 @@ pub(all) enum RpcError {
   Conflict(String)
   Cancelled(String)
   CannotCancelRunning(String)
+  ReentrantCall(String)
   ResourceExhausted(String)
 }
 pub fn RpcError::equal(Self, Self) -> Bool

@@ -127,7 +127,11 @@ pub use invocation::RecoveredInvocation;
 pub use startup::{EphemeralStart, ephemeral_inspection_may_start, ephemeral_start_decision};
 mod unload;
 
-use admission::{Admission, AdmissionPolicy, Occupancy};
+use admission::{Admission, Occupancy};
+pub(crate) use admission::{
+    AdmissionPolicy, AppendCheck, AppendRequest, AwaitedInvocations, Awaiting, HeldInvocation,
+    HeldInvocations, occupies, pending_bound_full,
+};
 use busy_period::BusyPeriod;
 use commands::apply_delayed_retry_commands_after_unload;
 use commands::coalesce_delayed_retry_prefix;
@@ -1199,7 +1203,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     break;
                 }
                 Some(RetryDecision::TryStop(ts)) => {
-                    if ts < *self.parent.last_resume_request.lock().await {
+                    if self.parent.resumed_since(ts).await {
                         debug!(
                             %agent_id,
                             "Suspend request ignored because there was a resume request since it"
@@ -1309,7 +1313,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                             break 'outer;
                                         }
                                         RetryDecision::TryStop(timestamp) => {
-                                            if timestamp < *self.parent.last_resume_request.lock().await {
+                                            if self.parent.resumed_since(timestamp).await {
                                                 Self::defer_wakeup(&mut deferred_wakeups, command);
                                                 continue 'outer;
                                             }

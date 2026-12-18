@@ -39,6 +39,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         target: &OwnedAgentId,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -60,7 +61,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
             .await?
         {
             HandleAccess::Owner(worker) => {
-                let result = answer(&worker, target, key, caller, operation).await;
+                let result = answer(&worker, target, key, caller, ancestors, operation).await;
                 answer_after_deletion(&worker, result).await
             }
             HandleAccess::NotFound => Ok(not_found()),
@@ -173,6 +174,7 @@ async fn answer<Ctx: WorkerCtx>(
     target: &OwnedAgentId,
     key: InvocationId,
     caller: &Caller,
+    ancestors: &golem_common::base_model::InvocationAncestors,
     operation: InvocationHandleOperation,
 ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
     let result = match worker.get_invocation(&key).await? {
@@ -181,8 +183,12 @@ async fn answer<Ctx: WorkerCtx>(
             InvocationHandleOperation::Status => invocation_handle_success::Result::Status(
                 InvocationLifecycleState::from(entry.state) as i32,
             ),
-            InvocationHandleOperation::Await => awaited(worker, target, key).await?,
-            InvocationHandleOperation::Cancel => cancelled(worker, key, entry.state).await?,
+            InvocationHandleOperation::Await => {
+                awaited(worker, target, key, entry.state, ancestors).await?
+            }
+            InvocationHandleOperation::Cancel => {
+                cancelled(worker, key, entry.state, caller).await?
+            }
             InvocationHandleOperation::RegisterWaiter => {
                 registered_waiter(worker, key, caller).await?
             }
@@ -194,19 +200,42 @@ async fn answer<Ctx: WorkerCtx>(
     })
 }
 
-/// Waits for the invocation's result.
+/// Waits for the invocation's result. An invocation that has not started is refused with
+/// `reentrant-call` when its wait would wait for an invocation of the awaiter's call tree, so it
+/// would never end; a started one is awaited whatever the call tree. The await is marked with its
+/// call tree before the check, so when the invocation starts to wait for that call tree after the
+/// check, the invocation loop refuses this await. The invocation stays pending for its other
+/// awaiters.
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
     key: InvocationId,
+    state: InvocationState,
+    ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
+    let mut awaiting = worker.await_invocation(key, ancestors);
+    let reentrant_call = || {
+        invocation_handle_success::Result::InvocationFailure(
+            WorkerExecutorError::reentrant_call(&target.agent_id).into(),
+        )
+    };
+    if matches!(state, InvocationState::Pending | InvocationState::Scheduled)
+        && worker.await_reenters(&key, ancestors).await?
+    {
+        return Ok(reentrant_call());
+    }
     let base = golem_api_grpc::proto::golem::worker::InvocationSessionResult {
         agent_id: Some(target.agent_id.into()),
         idempotency_key: Some(key.into()),
         agent_fingerprint: Some(worker.get_initial_worker_metadata().fingerprint.0.into()),
         ..Default::default()
     };
-    Ok(match worker.observe_invocation_result(&key).await? {
+    let observed = tokio::select! {
+        biased;
+        observed = worker.observe_invocation_result(&key) => observed?,
+        () = awaiting.refused() => return Ok(reentrant_call()),
+    };
+    Ok(match observed {
         Err(error) => invocation_handle_success::Result::InvocationFailure(error.into()),
         Ok(ObservedInvocationResult::NotFound) => not_found_result(),
         Ok(ObservedInvocationResult::Invocation(output)) => {
@@ -314,19 +343,20 @@ fn tool_output(
     ))
 }
 
-/// Withdraws an invocation that has not started. A finished invocation is not cancelled, and a
-/// running one refuses the cancellation.
+/// Withdraws an invocation that has not started, with `caller` as the requester of the cancel. A
+/// finished invocation is not cancelled, and a running one refuses the cancellation.
 async fn cancelled<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     key: InvocationId,
     state: InvocationState,
+    caller: &Caller,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
     let cancelled = match state {
         InvocationState::Completed
         | InvocationState::Failed
         | InvocationState::Cancelled
         | InvocationState::BackgroundFailed => Ok(false),
-        _ => match worker.cancel_invocation(key).await? {
+        _ => match worker.cancel_invocation(key, Some(caller)).await? {
             CancelInvocationOutcome::Withdrawn => Ok(true),
             CancelInvocationOutcome::NotPending => Ok(false),
             CancelInvocationOutcome::Running => {

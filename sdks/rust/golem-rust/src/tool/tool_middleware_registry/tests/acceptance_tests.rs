@@ -452,6 +452,7 @@ fn transparent_dispatch_preserves_all_five_protocol_errors_exactly(
                 | ToolInvokeError::NotFound(_)
                 | ToolInvokeError::Conflict(_)
                 | ToolInvokeError::CannotCancelRunning(_)
+                | ToolInvokeError::ReentrantCall(_)
                 | ToolInvokeError::RemoteAgent(_)
                 | ToolInvokeError::InternalError(_)
                 | ToolInvokeError::Cancelled

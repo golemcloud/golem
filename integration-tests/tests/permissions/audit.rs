@@ -142,9 +142,10 @@ impl FileAgent {
                 &self.agent_id.agent_id.0,
                 FILE,
                 None,
+                None,
             )
             .await
-            .map(|bytes| bytes.to_vec())
+            .map(|(bytes, _)| bytes.to_vec())
     }
 
     async fn read_oplog(&self) -> Result<usize, golem_client::Error<WorkerError>> {
@@ -167,13 +168,12 @@ impl FileAgent {
             .map(|page| page.entries.len())
     }
 
-    async fn interrupt(&self) -> Result<(), golem_client::Error<WorkerError>> {
+    async fn simulate_crash(&self) -> Result<(), golem_client::Error<WorkerError>> {
         self.client(&self.owner)
             .await
-            .interrupt_worker(
+            .simulate_crash(
                 &self.agent_id.environment_id.0,
                 &self.agent_id.agent_id.0,
-                Some(false),
                 None,
             )
             .await
@@ -286,7 +286,7 @@ async fn a_read_a_denied_read_a_control_and_a_file_read_each_write_one_record(
         .await?;
     let (denied, denied_records) = agent.records_of(|| agent.read_metadata(&stranger)).await?;
     let (file, file_records) = agent.records_of(|| agent.read_file()).await?;
-    let (control, control_records) = agent.records_of(|| agent.interrupt()).await?;
+    let (control, control_records) = agent.records_of(|| agent.simulate_crash()).await?;
 
     // Each access writes one record, and only one.
     read?;
@@ -331,7 +331,7 @@ async fn a_read_a_denied_read_a_control_and_a_file_read_each_write_one_record(
 
     // A control names its own operation.
     let control = &control_records[0];
-    assert_eq!(control.operation, CatalogOperation::InterruptAgent.name());
+    assert_eq!(control.operation, CatalogOperation::SimulateCrash.name());
     assert_eq!(control.outcome, AuditOutcome::Allowed);
     assert_caller(control, agent.owner.account_id);
     assert_targets_agent(control, &agent.agent_id);

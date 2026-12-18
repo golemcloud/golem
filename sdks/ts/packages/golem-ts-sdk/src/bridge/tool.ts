@@ -497,6 +497,7 @@ export function isRpcError(value: unknown): value is RpcError {
     case 'cancelled':
     case 'conflict':
     case 'cannot-cancel-running':
+    case 'reentrant-call':
     case 'protocol-error':
     case 'denied':
     case 'not-found':

@@ -67,7 +67,7 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// reflection.go canonicalFields: bool and count flags.
 		{"golem_tool_common", "FlagShape", "reflection.go canonicalFields", 2},
 		// toolcall.go toolCallErrorFromWit, outer switch.
-		{"golem_core_types", "RpcError", "toolcall.go toolCallErrorFromWit", 10},
+		{"golem_core_types", "RpcError", "toolcall.go toolCallErrorFromWit", 11},
 		// toolcall.go toolCallErrorFromWit, remote tool error.
 		{"golem_core_types", "ToolError", "toolcall.go toolCallErrorFromWit", 6},
 		// toolerror.go toolErrorToGo, without the optional tool package.
@@ -75,7 +75,7 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// client.go agentErrorToGo.
 		{"golem_core_types", "AgentError", "client.go agentErrorToGo", 5},
 		// rpc.go rpcErrorToGo.
-		{"golem_core_types", "RpcError", "rpc.go rpcErrorToGo", 10},
+		{"golem_core_types", "RpcError", "rpc.go rpcErrorToGo", 11},
 		// invocation_handle.go invocationStatusFromWit.
 		{"golem_agent_host", "InvocationStatus", "invocation_handle.go invocationStatusFromWit", 10},
 		// caller.go principalFromWit: an unknown principal must never pass as anonymous.
@@ -85,7 +85,7 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// promise.go webhookErrorToGo.
 		{"golem_agent_host", "WebhookError", "promise.go webhookErrorToGo", 2},
 		// oplog/oplog_wasm.go readErrorFromWit.
-		{"golem_api_oplog", "OplogReadError", "oplog readErrorFromWit", 2},
+		{"golem_api_oplog", "OplogReadError", "oplog readErrorFromWit", 3},
 		// websocket/websocket.go wsError.
 		{"golem_websocket_client", "Error", "websocket wsError", 8},
 		// durablestreams/reader.go errorFromWire converts the kind by position.

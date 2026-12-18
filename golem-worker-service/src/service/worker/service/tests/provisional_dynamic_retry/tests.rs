@@ -8,7 +8,6 @@ use golem_mcp_import::tool::{Limits, ProjectedTool};
 use golem_service_base::model::auth::AuthorizationError;
 use golem_service_base::model::auth::audit::AuditOutcome;
 use golem_service_base::model::mcp_import::McpImportObservation;
-use std::sync::atomic::Ordering;
 use test_r::test;
 
 #[test]
@@ -295,7 +294,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
         let key = RestHarness::tool_key();
         let mut request = harness.tool_request();
         request.command_path = if named { vec!["now".into()] } else { vec![] };
-        let decisions = || harness.worker_service.decisions.load(Ordering::SeqCst);
+        let decisions = || harness.worker_service.decisions.lock().unwrap().len();
         let before = decisions();
         harness
             .worker_service
@@ -756,7 +755,7 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
     request.command_path.clear();
     request.mode = NativeToolInvocationMode::Schedule;
     let key = RestHarness::tool_key();
-    let decisions = || harness.worker_service.decisions.load(Ordering::SeqCst);
+    let decisions = || harness.worker_service.decisions.lock().unwrap().len();
     let before = decisions();
     harness
         .worker_service

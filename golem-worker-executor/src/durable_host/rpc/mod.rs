@@ -191,6 +191,9 @@ mod values;
 use call::*;
 use ephemeral::*;
 use execution::*;
+pub(super) use execution::{
+    add_rpc_error_retry_properties, classify_rpc_error, permanent_refusal, rpc_retry_floor,
+};
 use remote_call::*;
 use spans::*;
 use target::*;

@@ -269,6 +269,7 @@ fn invocation_started_for(
     wallet_pin: InvocationWalletPin,
 ) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id,
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),
@@ -3064,6 +3065,7 @@ async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
 fn stdout_log(message: &str) -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation: None,
         parent_start_index: None,
         level: LogLevel::Stdout,
         context: "stdout".to_string(),
@@ -8288,7 +8290,11 @@ async fn reverted_completion_marker_can_be_replaced_and_reconstructed() {
                 };
                 let suffix = [
                     old_marker.clone(),
-                    OplogEntry::revert(dropped_region.clone(), ComponentRevision::INITIAL),
+                    OplogEntry::revert(
+                        dropped_region.clone(),
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    ),
                     if delivered {
                         delivered_for(2)
                     } else {
@@ -10948,6 +10954,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
 fn log_entry() -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation: None,
         parent_start_index: None,
         level: LogLevel::Info,
         context: "ctx".to_string(),

@@ -83,6 +83,32 @@ use uuid::Uuid;
 
 pub type AgentsPage = (Option<ScanCursor>, Vec<AgentMetadataForGuests>);
 
+/// The exact RPC lookup selection. The schema comes from the immutable component revision;
+/// ownership fields remain recorded because registry lookups can return mutable account data.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+pub struct RpcAgentTypeReference {
+    pub agent_type_name: AgentTypeName,
+    pub type_id: crate::model::type_id::TypeId,
+    pub implemented_by: crate::model::agent::RegisteredAgentTypeImplementer,
+}
+
+impl From<&crate::model::agent::RegisteredAgentType> for RpcAgentTypeReference {
+    fn from(registered: &crate::model::agent::RegisteredAgentType) -> Self {
+        Self {
+            agent_type_name: registered.agent_type.type_name.clone(),
+            type_id: registered.type_id,
+            implemented_by: registered.implemented_by.clone(),
+        }
+    }
+}
+
 oplog_payload! {
     HostRequest => {
         NoInput {},
@@ -195,6 +221,10 @@ oplog_payload! {
             remote_agent_parameters: Option<TypedSchemaValue>, // enriched field, only filled when exposed as public oplog entry
             #[schema(skip)]
             scope_card: Option<ScopeCard>,
+            /// The call-tree ancestry that the call carries to its target. Empty for a call that
+            /// creates no invocation, such as a lookup.
+            #[schema(skip)]
+            ancestors: crate::base_model::InvocationAncestors,
         },
         GolemRpcScheduledInvocation {
             remote_agent_id: AgentId,
@@ -445,6 +475,8 @@ oplog_payload! {
             args: Vec<String>,
             input: TypedSchemaValue,
             has_stdin: bool,
+            #[schema(skip)]
+            ancestors: crate::base_model::InvocationAncestors,
         },
         GolemToolSchedule {
             invocation: HostRequestGolemToolInvoke,
@@ -747,8 +779,7 @@ oplog_payload! {
             result: Result<(AgentId, AgentFingerprint), SerializableRpcError>,
             /// The deployed agent type that the live call looked up, so replay binds the client
             /// to the same type without a registry lookup.
-            agent_type: Option<RegisteredAgentTypeSchema>,
-            type_id: Option<crate::model::type_id::TypeId>,
+            agent_type: Option<RpcAgentTypeReference>,
             target_environment_id: EnvironmentId
         },
         P3KeyvalueIncomingValueStream {
@@ -830,6 +861,9 @@ oplog_payload! {
             /// The last entry that a guest search reads. The first page of the search fixes it
             /// and replay restores it. `None` for a `get-oplog` read.
             last_oplog_index: Option<OplogIndex>,
+            /// The incarnation of the agent that the read reads. The first batch fixes it and
+            /// replay restores it. A later batch of another incarnation fails as not found.
+            fingerprint: Option<AgentFingerprint>,
         },
         GolemApiOplogEntries {
             result: Result<Vec<u8>, String>
@@ -924,7 +958,7 @@ oplog_payload! {
             result: Result<Vec<u8>, SerializableToolRpcError>
         },
         GolemToolInvocationAccepted {
-            result: Result<OwnedInvocationId, SerializableToolRpcError>
+            result: Result<OwnedInvocationId, SerializableRpcError>
         },
         GolemApiAgents {
             result: Result<AgentsPage, String>
@@ -961,6 +995,9 @@ oplog_payload! {
         },
         GolemRpcPrepareInvocation {
             result: Result<AgentFingerprint, SerializableRpcError>,
+        },
+        GolemRpcResolvedAgentType {
+            result: Result<Option<RpcAgentTypeReference>, String>
         },
     }
 }
@@ -1226,7 +1263,8 @@ pub mod host_functions {
         (SocketsUdpCheckSend => "sockets::udp", "check_send", NoInput, SocketsUdpCheckSend),
         (SocketsUdpSend => "sockets::udp", "send", SocketsUdpSend, SocketsUdpSend),
         (GolemPermissionsSelfWallet => "golem::permissions::wallet", "self-wallet", NoInput, PermissionWallet),
-        (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion)
+        (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion),
+        (GolemRpcResolveAgentType => "golem::rpc::wasm-rpc", "resolve-agent-type", GolemAgentGetAgentType, GolemRpcResolvedAgentType)
     }
 }
 

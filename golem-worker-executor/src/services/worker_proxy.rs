@@ -37,6 +37,7 @@ use golem_api_grpc::proto::golem::worker::v1::{
 use golem_api_grpc::proto::golem::worker::{
     CompleteParameters, InvocationRequest, InvocationResponse, UpdateMode,
 };
+use golem_common::base_model::InvocationAncestors;
 use golem_common::base_model::durable_stream::{
     DurableStreamReadRequest, StreamAttachmentControlRequest,
 };
@@ -145,6 +146,7 @@ pub trait WorkerProxy: Send + Sync {
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
+        ancestors: &InvocationAncestors,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
@@ -159,6 +161,7 @@ pub trait WorkerProxy: Send + Sync {
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
+        ancestors: &InvocationAncestors,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError>;
@@ -178,6 +181,7 @@ pub trait WorkerProxy: Send + Sync {
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
+        ancestors: &InvocationAncestors,
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -242,10 +246,13 @@ pub trait WorkerProxy: Send + Sync {
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
+    /// Asks the worker service to resume an agent. `caller` is who asked for the resume; the
+    /// target records it.
     async fn resume(
         &self,
         owned_agent_id: &OwnedAgentId,
         force: bool,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
@@ -266,11 +273,14 @@ pub trait WorkerProxy: Send + Sync {
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
+    /// Asks the worker service to revert an agent. `caller` is who asked for the revert; the
+    /// target records it.
     async fn revert(
         &self,
         owned_agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
@@ -282,10 +292,13 @@ pub trait WorkerProxy: Send + Sync {
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError>;
 
+    /// Asks the worker service to cancel a pending invocation. `caller` is who asked for the
+    /// cancel; the target records it.
     async fn cancel_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,
         idempotency_key: InvocationId,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError>;
 
@@ -305,7 +318,7 @@ pub trait WorkerProxy: Send + Sync {
         component_revision: ComponentRevision,
         idempotency_key: InvocationId,
         account_id: AccountId,
-        config: Vec<(String, String)>,
+        config: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
@@ -469,12 +482,14 @@ impl WorkerProxy for RemoteWorkerProxy {
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
+        ancestors: &InvocationAncestors,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
         debug!(owned_agent_id=%target.owned_agent_id, "Preparing remote worker");
         let (component_id, constructor, unkeyed_id) = launch_target(target)?;
+        let ancestors = golem_api_grpc::proto::golem::worker::InvocationAncestors::from(ancestors);
 
         let first_dispatch = AtomicBool::new(true);
         let response: LaunchNewWorkerResponse = self
@@ -503,6 +518,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     method_name: Some(method_name.to_string()),
                     invocation: invocation.clone(),
                     idempotency_key: idempotency_key.clone().map(Into::into),
+                    ancestors: Some(ancestors.clone()),
                     freshness_disposition: match freshness_disposition {
                         InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
                         InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
@@ -537,11 +553,13 @@ impl WorkerProxy for RemoteWorkerProxy {
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
+        ancestors: &InvocationAncestors,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
         debug!(owned_agent_id=%target.owned_agent_id, "Creating remote worker");
         let (component_id, constructor, unkeyed_id) = launch_target(target)?;
+        let ancestors = golem_api_grpc::proto::golem::worker::InvocationAncestors::from(ancestors);
 
         let response: LaunchNewWorkerResponse = self
             .worker_service_client
@@ -564,6 +582,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     method_name: None,
                     invocation: None,
                     idempotency_key: idempotency_key.clone().map(Into::into),
+                    ancestors: Some(ancestors.clone()),
                     freshness_disposition: 0,
                 }))
             })
@@ -601,6 +620,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
         caller: Caller,
+        ancestors: &InvocationAncestors,
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -635,6 +655,7 @@ impl WorkerProxy for RemoteWorkerProxy {
             .clone()
             .map(InvocationRequestKey::Internal)
             .unwrap_or_else(|| InvocationRequestKey::external(None, None));
+        let ancestors = golem_api_grpc::proto::golem::worker::InvocationAncestors::from(ancestors);
         let first_dispatch = AtomicBool::new(true);
 
         let response: InvokeAgentResponse = self
@@ -679,6 +700,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     scope_card: proto_scope_card.clone(),
                     expected_callee_fingerprint: expected_callee_fingerprint
                         .map(|fingerprint| fingerprint.0.into()),
+                    ancestors: Some(ancestors.clone()),
                 }))
             })
             .await?
@@ -983,6 +1005,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         &self,
         owned_agent_id: &OwnedAgentId,
         force: bool,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         debug!("Resuming remote worker");
@@ -995,6 +1018,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     force: Some(force),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     environment_id: Some(owned_agent_id.environment_id.into()),
+                    caller: Some(caller.clone().into()),
                     expected_fingerprint: None,
                     wake: false,
                 }))
@@ -1026,6 +1050,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     environment_id: Some(owned_agent_id.environment_id.into()),
                     expected_fingerprint: Some(fingerprint.0.into()),
                     wake: true,
+                    caller: None,
                 }))
             })
             .await?
@@ -1081,6 +1106,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         owned_agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         let response: RevertWorkerResponse = self
@@ -1096,6 +1122,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                             last_oplog_index: resolved.last_oplog_index.as_u64(),
                         }
                     }),
+                    caller: Some(caller.clone().into()),
                 }))
             })
             .await?
@@ -1147,6 +1174,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         &self,
         owned_agent_id: &OwnedAgentId,
         idempotency_key: InvocationId,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         debug!(agent_id=%owned_agent_id, idempotency_key=%idempotency_key, "Cancelling invocation on remote agent");
@@ -1159,6 +1187,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     idempotency_key: Some(idempotency_key.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     environment_id: Some(owned_agent_id.environment_id.into()),
+                    caller: Some(caller.clone().into()),
                 }))
             })
             .await?
@@ -1213,6 +1242,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     config: Vec::new(),
                     scope_card: None,
                     expected_callee_fingerprint: None,
+                    ancestors: None,
                 }))
             })
             .await?
@@ -1242,7 +1272,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         component_revision: ComponentRevision,
         idempotency_key: InvocationId,
         account_id: AccountId,
-        config: Vec<(String, String)>,
+        config: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
@@ -1260,7 +1290,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                     component_revision: component_revision.into(),
                     idempotency_key: Some(idempotency_key.into()),
                     account_id: Some(account_id.into()),
-                    config: config.clone().into_iter().collect(),
+                    config: config.clone(),
                     metadata: Some(metadata.clone()),
                     first_entry_index: first_entry_index.into(),
                     entries: entries.clone(),
@@ -1816,6 +1846,7 @@ mod tests {
                 caller: None,
                 auth_ctx: Some(AuthCtx::System.into()),
                 operation: operation as i32,
+                ancestors: None,
             };
             let error = proxy.invocation_handle(request.clone()).await.unwrap_err();
             if routing_error {
@@ -1928,6 +1959,7 @@ mod tests {
                     InvocationContextStack::fresh(),
                     vec![],
                     Caller::anonymous(),
+                    &Default::default(),
                     &AuthCtx::System,
                     Some(key.clone()),
                 )
@@ -2005,6 +2037,7 @@ mod tests {
                     InvocationContextStack::fresh(),
                     vec![],
                     Caller::anonymous(),
+                    &Default::default(),
                     &AuthCtx::System,
                     Some(key.clone()),
                     InvocationFreshnessDisposition::KnownFresh,
@@ -2436,6 +2469,7 @@ mod tests {
                 InvocationContextStack::fresh(),
                 vec![],
                 Caller::anonymous(),
+                &Default::default(),
                 environment_id,
                 &AuthCtx::System,
                 Some(ScopeCard {
@@ -2511,6 +2545,7 @@ mod tests {
             &[],
             InvocationContextStack::fresh(),
             &golem_common::model::caller::Caller::anonymous(),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
         )
@@ -2528,6 +2563,7 @@ mod tests {
             &[],
             InvocationContextStack::fresh(),
             &golem_common::model::caller::Caller::anonymous(),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             None,
@@ -2664,6 +2700,7 @@ mod tests {
                 &[],
                 InvocationContextStack::fresh(),
                 &golem_common::model::caller::Caller::anonymous(),
+                &Default::default(),
                 Vec::new(),
                 &AuthCtx::System,
                 None,

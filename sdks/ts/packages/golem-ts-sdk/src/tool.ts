@@ -2594,6 +2594,7 @@ function formatToolInvokeError(cause: ToolInvokeErrorCause<unknown>): string {
     case 'not-found':
     case 'conflict':
     case 'cannot-cancel-running':
+    case 'reentrant-call':
       return `${cause.tag}: ${cause.val}`;
     case 'remote-agent-error':
       return `remote agent error: ${cause.val.tag}`;

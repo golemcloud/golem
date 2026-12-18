@@ -7,6 +7,7 @@
 use super::support::{RustProviderFixture, set_tool_filesystem_access};
 use super::*;
 use golem_api_grpc::proto::golem::worker::InvocationAccepted;
+use golem_common::model::oplog::payload::types::SerializableRpcError;
 use golem_common::model::oplog::{
     HostRequestGolemToolSchedule, HostResponseGolemToolInvocationAccepted,
     HostResponseGolemToolStartPreparation,
@@ -65,6 +66,10 @@ fn assert_pending(history: &[PublicOplogEntryWithIndex], id: InvocationId, due: 
         _ => None,
     }).collect::<Vec<_>>();
     assert_eq!(pending.len(), 1, "exactly one durable target admission");
+    assert!(
+        pending[0].ancestors.is_empty(),
+        "a schedule starts an independent call tree"
+    );
     // The target rounds up to the oplog's millisecond precision, never before due.
     let deadline_millis = (due.as_nanosecond() + 999_999) / 1_000_000;
     assert_eq!(
@@ -449,11 +454,11 @@ impl Rejection {
             Self::InvalidCommand => "invalid-command-path",
         }
     }
-    fn matches(self, error: &SerializableToolRpcError) -> bool {
+    fn matches(self, error: &SerializableRpcError) -> bool {
         match (self, error) {
-            (Self::NotRegistered, SerializableToolRpcError::NotFound(_))
-            | (Self::NotBound | Self::DeniedArgument, SerializableToolRpcError::Denied(_)) => true,
-            (Self::InvalidCommand, SerializableToolRpcError::RemoteToolError(error)) => {
+            (Self::NotRegistered, SerializableRpcError::NotFound { .. })
+            | (Self::NotBound | Self::DeniedArgument, SerializableRpcError::Denied { .. }) => true,
+            (Self::InvalidCommand, SerializableRpcError::RemoteToolError { error }) => {
                 matches!(error.as_ref(), SerializableToolError::InvalidCommandPath(path) if path == &["missing-command"])
             }
             _ => false,
@@ -981,7 +986,7 @@ async fn invalid_schedule_time(
     assert!(matches!(
         call.end_response::<HostResponseGolemToolInvocationAccepted>()?
             .result,
-        Err(SerializableToolRpcError::ProtocolError(_))
+        Err(SerializableRpcError::ProtocolError { .. })
     ));
     assert_eq!(
         call.deliveries.len(),

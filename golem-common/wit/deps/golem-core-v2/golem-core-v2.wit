@@ -728,6 +728,9 @@ interface types {
         cancelled(string),
         /// Cancellation found an accepted invocation already running.
         cannot-cancel-running(string),
+        /// The call would wait for an invocation of its target that it descends
+        /// from. The call was refused or ended before it started.
+        reentrant-call(string),
         /// A filesystem-capable input or output attachment exceeded the
         /// configured per-direction retained-byte limit.
         resource-exhausted(string),

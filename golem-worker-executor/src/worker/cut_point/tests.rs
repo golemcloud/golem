@@ -325,6 +325,7 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
         (
             idx(2),
             OplogEntry::PendingAgentInvocation {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 not_before: None,
                 invocation_id: InvocationId(Uuid::new_v4()),
@@ -341,6 +342,7 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
                 trace_id: golem_common::model::invocation_context::TraceId::generate(),
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
+                caller_waits: true,
             },
         ),
         (
@@ -369,6 +371,7 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
 fn a_manual_admission_does_not_change_the_boundaries_of_a_snapshot_based_update() {
     let update = snapshot_update(2);
     let admission = OplogEntry::PendingAgentInvocation {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         invocation_id: InvocationId(Uuid::new_v4()),
@@ -385,6 +388,7 @@ fn a_manual_admission_does_not_change_the_boundaries_of_a_snapshot_based_update(
         trace_id: golem_common::model::invocation_context::TraceId::generate(),
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
+        caller_waits: true,
     };
     let without = BTreeMap::from([
         (
@@ -797,7 +801,11 @@ async fn the_revert_walk_counts_invocations_back_to_the_retained_start() {
         (4, invocation_started()),
         (
             6,
-            OplogEntry::revert(OplogRegion::from_range(2..=5), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(2..=5),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
     ]
     .into_iter()
@@ -811,7 +819,11 @@ async fn the_revert_walk_counts_invocations_back_to_the_retained_start() {
         (4, invocation_started()),
         (
             6,
-            OplogEntry::revert(OplogRegion::from_range(5..=5), ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                OplogRegion::from_range(5..=5),
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
     ]
     .into_iter()

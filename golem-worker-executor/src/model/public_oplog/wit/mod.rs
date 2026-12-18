@@ -25,7 +25,8 @@ mod values;
 
 use cards::{
     card_id_from_wit, card_id_to_wit, card_install_failure_from_wit, card_install_failure_to_wit,
-    invocation_wallet_pin_from_wit, invocation_wallet_pin_to_wit,
+    invocation_ancestors_from_wit, invocation_ancestors_to_wit, invocation_wallet_pin_from_wit,
+    invocation_wallet_pin_to_wit, public_agent_ancestors_to_wit,
     public_invocation_wallet_pin_to_wit, queued_card_event_to_wit, raw_queued_card_event_from_wit,
     raw_queued_card_event_to_wit,
 };
@@ -39,8 +40,9 @@ use tracing::{
 pub(crate) use values::reject_quota_handles_in_oplog_entries;
 use values::{
     decode_untyped_schema_value, encode_public_typed_schema_value, encode_untyped_schema_value,
-    oplog_payload_from_wit, oplog_payload_to_wit, replay_divergence_from_wit,
-    replay_divergence_to_wit, requester_from_wit, requester_to_wit, update_failure_class_from_wit,
+    oplog_payload_from_wit, oplog_payload_to_wit, optional_requester_from_wit,
+    optional_requester_to_wit, replay_divergence_from_wit, replay_divergence_to_wit,
+    requester_from_wit, requester_to_wit, update_failure_class_from_wit,
     update_failure_class_to_wit,
 };
 
@@ -69,13 +71,14 @@ use golem_common::model::oplog::public_oplog_entry::{
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
     HostStreamFrameParams, InterruptedParams, LogParams, ManualUpdateParameters,
     MemorySizeReconciledParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
-    PendingUpdateParams, PluginInstallationDescription, PreCommitRemoteTransactionParams,
-    PreRollbackRemoteTransactionParams, PublicAgentInvocation, PublicAgentInvocationResult,
-    PublicAttribute, PublicAttributeValue, PublicDurableFunctionType, PublicExternalToolResult,
-    PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanOutcome,
-    PublicSpanStarted, RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams,
-    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams,
-    RpcWaitersWokenParams, SecretStandInCreatedParams, SetRetryPolicyParams,
+    PendingUpdateParams, PeriodicSnapshotRejectionsParams, PluginInstallationDescription,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PublicAgentInvocation,
+    PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
+    PublicExternalToolResult, PublicSpanAttributes, PublicSpanData, PublicSpanFinished,
+    PublicSpanKind, PublicSpanOutcome, PublicSpanStarted, RecoverySucceededParams,
+    RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    SecretStandInCreatedParams, SetRetryPolicyParams, SimulatedCrashParams,
     SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
     StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, StringAttributeValue,
     SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams, ToolAttachmentReadParams,
@@ -475,6 +478,7 @@ impl From<golem_common::model::oplog::AgentError> for oplog::WorkerError {
                 })
             }
             AgentError::PermissionDenied(message) => Self::PermanentError(message),
+            AgentError::ReentrantCall(message) => Self::PermanentError(message),
         }
     }
 }

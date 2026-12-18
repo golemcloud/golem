@@ -74,6 +74,7 @@ pub(all) enum AgentRpcError {
   Conflict(String)
   Cancelled(String)
   CannotCancelRunning(String)
+  ReentrantCall(String)
 }
 
 #derive(Eq, @debug.Debug)

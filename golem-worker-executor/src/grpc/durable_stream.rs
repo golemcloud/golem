@@ -59,13 +59,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 )
                 .into());
             }
-            let result =
-                match Worker::<Ctx>::find_durable_stream_worker(self, &owned_agent_id).await? {
-                    Some((worker, _response_lease)) => {
-                        worker.control_export_stream(control.into()).await?
-                    }
-                    None => DomainExportResult::NotFound,
-                };
+            let control = control.try_into()?;
+            let result = match Worker::<Ctx>::find_durable_stream_worker(self, &owned_agent_id)
+                .await?
+            {
+                Some((worker, _response_lease)) => worker.control_export_stream(control).await?,
+                None => DomainExportResult::NotFound,
+            };
             let result = golem::workerexecutor::v1::ExportStreamControlResult::from(result);
             return Ok(
                 durable_stream_attachment_control_response::Result::ExportResult(result.into()),

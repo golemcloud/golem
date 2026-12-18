@@ -9,6 +9,7 @@ pub(all) enum RpcError {
   Conflict(String)
   Cancelled(String)
   CannotCancelRunning(String)
+  ReentrantCall(String)
   ResourceExhausted(String)
 }
 
@@ -918,6 +919,8 @@ fn[E] map_rpc_error(
       ToolError::Rpc(RpcError::Cancelled(message))
     @types.RpcError::CannotCancelRunning(message) =>
       ToolError::Rpc(RpcError::CannotCancelRunning(message))
+    @types.RpcError::ReentrantCall(message) =>
+      ToolError::Rpc(RpcError::ReentrantCall(message))
     @types.RpcError::ResourceExhausted(message) =>
       ToolError::Rpc(RpcError::ResourceExhausted(message))
     @types.RpcError::RemoteToolError(error) =>

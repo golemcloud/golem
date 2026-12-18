@@ -85,6 +85,8 @@ const (
 	CallCannotCancelRunning
 	// CallRemoteAgentError means the remote returned an agent error; see Cause.
 	CallRemoteAgentError
+	// CallReentrantCall means the call would wait for its own ancestor.
+	CallReentrantCall
 )
 
 func (k CallErrorKind) String() string {
@@ -117,6 +119,8 @@ func (k CallErrorKind) String() string {
 		return "cannot cancel running"
 	case CallRemoteAgentError:
 		return "remote agent error"
+	case CallReentrantCall:
+		return "reentrant call"
 	}
 	return "failed"
 }
@@ -227,6 +231,8 @@ func toolCallErrorFromWit(tool string, path []string, e types.RpcError) *CallErr
 		out.Kind, out.Message = CallConflict, e.Conflict()
 	case types.RpcErrorCannotCancelRunning:
 		out.Kind, out.Message = CallCannotCancelRunning, e.CannotCancelRunning()
+	case types.RpcErrorReentrantCall:
+		out.Kind, out.Message = CallReentrantCall, e.ReentrantCall()
 	case types.RpcErrorRemoteAgentError:
 		out.Kind, out.Cause = CallRemoteAgentError, link.AgentError(e.RemoteAgentError())
 		out.Message = out.Cause.Error()

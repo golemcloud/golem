@@ -7,6 +7,7 @@ import { argumentsFor, loadCases, oracleFingerprint } from "./conformance.ts"
 import {
   baselineChanges,
   type Case,
+  caseHash,
   Corpus,
   credited,
   decodeBytes,
@@ -18,6 +19,7 @@ import {
   hash,
   type Outcome,
   redundantFixture,
+  sessionStderr,
   splitCalls,
   ValidationError,
   wasmStatus
@@ -125,11 +127,20 @@ test("corpus validation requires reasons and typed options", () => {
       { expected: { ...result } },
       { oracleRace: "" },
       { options: { timeout: 0 } },
+      { options: { session: "yes" } },
       { expectedStderr: { value: { text: "x" } } }
     ]
   ) {
     expect(() => decode({ ...valid, cases: [{ ...valid.cases[0], ...extra }] })).toThrow()
   }
+})
+
+test("a session case is its own golden, and its oracle's terminal notes are dropped", () => {
+  expect(caseHash({ ...c, options: { session: true } })).not.toBe(caseHash(c))
+  expect(caseHash(c)).toBe(hash(c.script))
+  const notes = "bash: cannot set terminal process group (-1): Not a tty\nbash: no job control in this shell\n"
+  expect(sessionStderr(Buffer.from(`${notes}bash: x: unset\nexit\n`)).toString()).toBe("bash: x: unset\nexit\n")
+  expect(() => sessionStderr(Buffer.from("bash: no job control in this shell\nexit\n"))).toThrow(ValidationError)
 })
 
 test("call markers need their own line and carry only the declared oracle cwd", () => {

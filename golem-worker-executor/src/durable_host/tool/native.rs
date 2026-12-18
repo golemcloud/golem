@@ -32,6 +32,7 @@ use super::{
     tool_rpc_for_current_owner, validate_native_tool_output,
 };
 use crate::durable_host::stream_transport::accounted_relay_stream_pair;
+use crate::workerctx::EntityCallIdentity;
 
 /// Runs an accepted external tool invocation against the actual primary context. The caller
 /// retains the context and its reconstruction task owner and drives their lifecycle.
@@ -174,7 +175,12 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
     };
     if let Err(error) = registration
         .attach_linear_memory(ctx.durable_ctx().linear_memory_tracker())
-        .and_then(|_| ctx.set_entity_invocation_scope(Some(scope.clone())))
+        .and_then(|_| {
+            ctx.set_entity_invocation_scope(Some((
+                scope.clone(),
+                EntityCallIdentity::new(invocation.caller.clone()),
+            )))
+        })
         .and_then(|_| {
             ctx.durable_ctx_mut()
                 .set_entity_tool_operation(operation.clone())
@@ -193,8 +199,6 @@ pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
         drain.close_and_drain().await;
         return (Err(error), None);
     }
-    ctx.durable_ctx_mut()
-        .set_invocation_caller(Some(invocation.caller.clone()));
     let tasks = match crate::worker::tasks::NativeReconstructionTasks::new(&worker.tasks) {
         Ok(tasks) => tasks,
         Err(error) => {

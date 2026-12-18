@@ -223,6 +223,7 @@ private[golem] object ToolHostApi {
       variantTag(thrown) match {
         case Some("conflict")              => golem.tool.RpcError.Conflict(detail)
         case Some("cannot-cancel-running") => golem.tool.RpcError.CannotCancelRunning(detail)
+        case Some("reentrant-call")        => golem.tool.RpcError.ReentrantCall(detail)
         case Some("remote-agent-error")    =>
           val agent = variantValue(thrown).get
           val kind  = variantTag(agent).getOrElse("unknown")
@@ -254,7 +255,7 @@ private[golem] object ToolHostApi {
 
     if (js.typeOf(rawTag) == "string") {
       rawTag.asInstanceOf[String] match {
-        case "conflict" | "cannot-cancel-running" | "remote-agent-error" =>
+        case "conflict" | "cannot-cancel-running" | "reentrant-call" | "remote-agent-error" =>
           ToolRpcFailure.Shared(sharedFailure(thrown))
         case "protocol-error" =>
           ToolRpcFailure.ProtocolError(thrown.asInstanceOf[JsRpcErrorString].value)
@@ -292,7 +293,7 @@ private[golem] object ToolHostApi {
   def decodeWireRpcFailure(thrown: Any): WireToolRpcFailure = {
     val rawTag = variantTag(thrown)
     rawTag match {
-      case Some("conflict" | "cannot-cancel-running" | "remote-agent-error") =>
+      case Some("conflict" | "cannot-cancel-running" | "reentrant-call" | "remote-agent-error") =>
         WireToolRpcFailure.Shared(sharedFailure(thrown))
       case Some("protocol-error")        => WireToolRpcFailure.ProtocolError(String.valueOf(variantValue(thrown).orNull))
       case Some("denied")                => WireToolRpcFailure.Denied(String.valueOf(variantValue(thrown).orNull))

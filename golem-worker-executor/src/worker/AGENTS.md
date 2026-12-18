@@ -21,6 +21,32 @@ rewinding a cursor.
   returns the existing invocation). Same invocation ID = same invocation, never new work. The
   same raw idempotency key from another caller scope or for another operation is a different
   invocation.
+- The append job (`state_actor`, `AppendAdmission`) decides admission after the dedupe, against
+  the folded status, for a new method or tool invocation of a durable agent without `not_before`
+  (`AdmissionPolicy::check_append` in `invocation_loop/admission.rs`). A request whose call tree
+  (`InvocationAncestors`, persisted as `ancestors_here` in the fold) lists this agent and whose
+  caller does not wait (`caller_waits` false: a trigger, `requires_own_record`) is appended on
+  every agent and waits for its turn; it counts against the pending bound only when no listed
+  invocation occupies the agent or is held. Any other such request is a `reentrant-call` on a
+  serial agent. A request that lists an invocation held in a synchronous import
+  (`HeldInvocations`, held by the creating `upsert` while the target's constructor runs) is also
+  a `reentrant-call`.
+  On an agent that is not serial it is a `reentrant-call` only when a listed invocation runs or
+  settles here, or listed agent work runs (`agent_work_window`), and `would_wait` holds it behind
+  the due entries ahead; otherwise it is appended and never counts against the pending bound.
+  Every other request gets `PendingBoundFull` when the due pending invocations reach
+  `limits.max_pending_invocations_per_agent`; a schedule is never refused and accepted work is
+  never removed. `Worker::await_reenters` applies the same rule to `await()` on a pending handle.
+  The decision is made once, live, and stored as a refusal or an entry; replay never makes it
+  again. The selection-time guard (`end_reentrant_pending_invocations`) ends a due entry that the
+  loop finds still occupied when it selects `Idle`, with the `CancelPendingInvocation` and
+  rejection `Error` pair, only when its own caller waits for it (the persisted `caller_waits` of
+  the entry). An `await()` on its handle is a cycle only through the awaiter's call tree: the
+  await is marked with that call tree before its own check (`AwaitedInvocations`), and the guard
+  refuses that awaiter alone with `reentrant-call`, leaving the entry for its other awaiters. The
+  call tree, `caller_waits`, `AgentWorkWindow`, `HeldInvocations` and the marked awaits with
+  their call trees are the only inputs; do not add another resident input or decide admission
+  elsewhere.
 - Successful completion appends `AgentInvocationFinished`, then waits for the state actor's commit
   receipt before notifying waiters (`on_agent_invocation_success`; failures go through
   `on_invocation_failure`). Durable agents use `CommitLevel::Always`, so the receipt follows
@@ -167,7 +193,11 @@ succeeds without writing.
 
 A never-live agent (`AgentStatusRecord::never_live`) starts only for a pending update and never
 publishes Live. Do not add a start, wake or recovery path that skips `may_start()` or
-`Worker::stop_marked_unless_update_pending`. A never-live agent executes a durable call only if
+`Worker::stop_marked_unless_update_pending`. No management read starts a never-live agent, also
+while an update is pending: a file read and a listing read the filesystem snapshot that
+`filesystem_snapshot_of_start` selects (`grpc/filesystem.rs::without_start`), and
+`get_existing_running` refuses wallet reads and `Live` file reads and listings with
+`AgentNeverLive` before `start_if_needed`. A never-live agent executes a durable call only if
 its function type is `ReadLocal` and it is not `Custom` (`durable_host/never_live/mod.rs::admits`);
 give a new function `ReadLocal` only if it writes nothing and reaches no peer. Every new guest import or host-side effect that has no durable call is
 either a native peer boundary, which calls `refuse_native_peer_effect` before the native call,

@@ -94,7 +94,7 @@ steps:
   - id: "simulate-crash"
     shell:
       command: "golem"
-      args: ["agent", "simulate-crash", 'CounterAgent("c1")']
+      args: ["agent", "simulate-crash", 'CounterAgent("c1")', "--yes"]
       cwd: "test-app"
     expect:
       exit_code: 0

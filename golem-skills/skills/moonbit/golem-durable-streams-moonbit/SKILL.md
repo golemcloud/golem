@@ -43,6 +43,7 @@ Paths are `<base>`, `<base>/invocations/<session>`, and
 `<base>/invocations/<session>/streams/<slot>`; fork paths insert `/forks/<fork>`. PUT
 creates/ensures, GET/HEAD reads, POST appends to writable inputs, and DELETE cooperatively cancels.
 Create a session first if any non-stream method argument is not path/query-bound.
+A `<session>` ID is a canonical lowercase UUID; a creating PUT with any other ID returns 400.
 
 ## Protocol Rules
 

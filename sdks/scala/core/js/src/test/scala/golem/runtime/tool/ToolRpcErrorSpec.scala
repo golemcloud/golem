@@ -64,6 +64,10 @@ object ToolRpcErrorSpec extends ZIOSpecDefault {
           ToolRpcFailure.Shared(golem.tool.RpcError.Conflict("duplicate")),
         ToolHostApi.decodeWireRpcFailure(variant("cannot-cancel-running", "running")) ==
           WireToolRpcFailure.Shared(golem.tool.RpcError.CannotCancelRunning("running")),
+        ToolHostApi.decodeRpcFailure(variant("reentrant-call", "self")) ==
+          ToolRpcFailure.Shared(golem.tool.RpcError.ReentrantCall("self")),
+        ToolHostApi.decodeWireRpcFailure(variant("reentrant-call", "self")) ==
+          WireToolRpcFailure.Shared(golem.tool.RpcError.ReentrantCall("self")),
         ToolHostApi.decodeRpcFailure(remote) == ToolRpcFailure.Shared(expected),
         ToolHostApi.decodeWireRpcFailure(remote) == WireToolRpcFailure.Shared(expected),
         ToolHostApi.decodeRpcFailure(variant("cancelled", "withdrawn")) == ToolRpcFailure.Cancelled("withdrawn"),
@@ -79,7 +83,11 @@ object ToolRpcErrorSpec extends ZIOSpecDefault {
         ToolHostApi.decodeRpcFailure(variant("not-found", "missing")) ==
           ToolRpcFailure.NotFound("missing"),
         ToolHostApi.decodeRpcFailure(variant("remote-internal-error", "boom")) ==
-          ToolRpcFailure.RemoteInternalError("boom")
+          ToolRpcFailure.RemoteInternalError("boom"),
+        ToolHostApi.decodeRpcFailure(variant("resource-exhausted", "quota")) ==
+          ToolRpcFailure.ResourceExhausted("quota"),
+        ToolHostApi.decodeWireRpcFailure(variant("resource-exhausted", "quota")) ==
+          WireToolRpcFailure.ResourceExhausted("quota")
       )
     },
     test("decodes remote-tool-error preserving the custom-error payload") {

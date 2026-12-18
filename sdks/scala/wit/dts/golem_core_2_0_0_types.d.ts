@@ -1027,6 +1027,14 @@ declare module 'golem:core/types@2.0.0' {
     val: string
   } |
   /**
+   * The call would wait for an invocation of its target that it descends
+   * from. The call was refused or ended before it started.
+   */
+  {
+    tag: 'reentrant-call'
+    val: string
+  } |
+  /**
    * A filesystem-capable input or output attachment exceeded the
    * configured per-direction retained-byte limit.
    */

@@ -18,11 +18,11 @@ import { DurabilityLive } from "../src/host/DurabilityClient.js"
 import { CustomInvocationContextLive } from "../src/host/CustomInvocationContextClient.js"
 import * as Host from "./mocks/golem-durability.js"
 
-const wire = <A>(schema: Schema.Schema<A>, value: A) => {
+const wire = <A>(schema: Schema.Codec<A, unknown>, value: A) => {
   const codec = Effect.runSync(compile(schema))
   return {
     graph: codec.schemaGraph,
-    value: Effect.runSync(codec.encode(value) as Effect.Effect<any, any>),
+    value: Effect.runSync(codec.encode(value)),
   }
 }
 
@@ -902,6 +902,54 @@ describe("typed tool middleware", () => {
     await result.completion
     expect(dispose).toHaveBeenCalledOnce()
     expect(cancel).not.toHaveBeenCalled()
+  })
+
+  it("preserves a reentrant underlying failure and exports it as an invalid result", async () => {
+    const failure = { tag: "reentrant-call", val: "self" } as const
+    universal({
+      name: "reentrant-underlying",
+      parameters: Schema.Struct({}),
+      handler: (_invocation, underlying) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const started = yield* underlying.start([], wire(Schema.Void, undefined))
+            yield* started.get.pipe(
+              Effect.tapError((error) => Effect.sync(() => expect(error.cause).toEqual(failure))),
+            )
+            return {}
+          }),
+        ),
+    })
+    const dispose = vi.fn()
+    const result = startMiddleware(
+      toolMiddlewareGuest.invokeToolMiddleware,
+      "reentrant-underlying",
+      "target",
+      metadata,
+      wire(Schema.Struct({}), {}),
+      [],
+      wire(Schema.Void, undefined),
+      undefined,
+      undefined,
+      {
+        invoke: async () => [
+          {
+            get: async () => {
+              throw failure
+            },
+            cancel: vi.fn(),
+            [Symbol.dispose]: dispose,
+          },
+          undefined,
+          undefined,
+        ],
+      } as never,
+    )
+    await expect(result.completion).rejects.toEqual({
+      tag: "invalid-result",
+      val: "reentrant-call: self",
+    })
+    expect(dispose).toHaveBeenCalledOnce()
   })
 
   it("does not call a released raw observer through escaped effects", async () => {

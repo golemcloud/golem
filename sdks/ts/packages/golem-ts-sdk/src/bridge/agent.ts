@@ -4,8 +4,8 @@
 import { Invocation as HostInvocation, WasmRpc } from 'golem:agent/host@2.0.0';
 import * as wasiEnv from 'wasi:cli/environment@0.3.0';
 import { withSignal } from 'wasm-rquickjs:import-abort';
-import type { SchemaValueTree } from 'golem:core/types@2.0.0';
-import type { Datetime, RpcError } from 'golem:agent/host@2.0.0';
+import type { RpcError, SchemaValueTree } from 'golem:core/types@2.0.0';
+import type { Datetime } from 'golem:agent/host@2.0.0';
 import { throwIfAborted } from '../internal/pollableUtils';
 import {
   SchemaEncodeError,
@@ -56,7 +56,12 @@ export type RemoteCallErrorCause<Value = TypedSchemaValue> =
   /** The awaited invocation was cancelled before it started. */
   | { readonly tag: 'cancelled'; readonly details: string }
   /** A cancellation found the invocation already running. */
-  | { readonly tag: 'cannot-cancel-running'; readonly details: string };
+  | { readonly tag: 'cannot-cancel-running'; readonly details: string }
+  /**
+   * The call would wait for an invocation of its target that the call itself descends from, so
+   * it would never run.
+   */
+  | { readonly tag: 'reentrant-call'; readonly details: string };
 
 export class RemoteCallError<Value = TypedSchemaValue> extends Error {
   readonly _tag = 'RemoteCallError';
@@ -104,7 +109,7 @@ export type InvocationStatus =
   | 'waiting'
   /** Started and waiting to retry after a failure */
   | 'retrying'
-  /** Started, and its agent was interrupted by an operator */
+  /** Started, and Golem interrupted its agent, for example to clean up an unfinished HTTP request */
   | 'interrupted'
   /** Finished with a result */
   | 'completed'
@@ -456,6 +461,7 @@ function isRpcError(error: unknown): error is RpcError {
     case 'cannot-cancel-running':
     case 'remote-tool-error':
     case 'resource-exhausted':
+    case 'reentrant-call':
       return true;
     default:
       return false;
@@ -479,6 +485,7 @@ function mapRemoteCallErrorCause<Value>(
     case 'cancelled':
     case 'cannot-cancel-running':
     case 'resource-exhausted':
+    case 'reentrant-call':
       return { tag: error.tag, details: error.val };
     case 'remote-agent-error':
       return { tag: error.tag, error: mapRemoteAgentError(error.val, decode) };
@@ -499,6 +506,7 @@ function isRemoteCallErrorCause(cause: unknown): cause is RemoteCallErrorCause {
     case 'cancelled':
     case 'cannot-cancel-running':
     case 'resource-exhausted':
+    case 'reentrant-call':
       return typeof tagged.details === 'string';
     case 'remote-tool-error':
       return typeof tagged.error === 'object' && tagged.error !== null && 'tag' in tagged.error;

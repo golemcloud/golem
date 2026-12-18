@@ -267,7 +267,13 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
             ];
             for handle in &handles {
                 let observed = rpc
-                    .invocation_handle(handle, &observer, Operation::Await, &AuthCtx::System)
+                    .invocation_handle(
+                        handle,
+                        &observer,
+                        &Default::default(),
+                        Operation::Await,
+                        &AuthCtx::System,
+                    )
                     .await?;
                 let Some(invocation_handle_success::Result::Output(output)) = observed.result
                 else {
@@ -277,7 +283,13 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
             }
             management.store(false, Ordering::SeqCst);
             let denied = rpc
-                .invocation_handle(&expected, &observer, Operation::Status, &AuthCtx::System)
+                .invocation_handle(
+                    &expected,
+                    &observer,
+                    &Default::default(),
+                    Operation::Status,
+                    &AuthCtx::System,
+                )
                 .await
                 .unwrap_err();
             assert!(
@@ -290,7 +302,13 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                     expected.id(),
                 );
                 let absent_denied = rpc
-                    .invocation_handle(&absent, &observer, Operation::Status, &AuthCtx::System)
+                    .invocation_handle(
+                        &absent,
+                        &observer,
+                        &Default::default(),
+                        Operation::Status,
+                        &AuthCtx::System,
+                    )
                     .await
                     .unwrap_err();
                 assert_eq!(absent_denied.to_string(), denied.to_string());
@@ -439,6 +457,7 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
             .clone()
             .invocation_handle(
                 golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest {
+                    ancestors: Default::default(),
                     agent_id: Some(owned.agent_id.into()),
                     environment_id: Some(owned.environment_id.into()),
                     invocation_id: Some(call.invocation_id.0.into()),
@@ -1256,6 +1275,7 @@ struct RetentionOwners {
     fingerprint: AgentFingerprint,
     suspended_owner: OwnedAgentId,
     timer_crash_owner: OwnedAgentId,
+    timer_crash_fingerprint: AgentFingerprint,
     timer_crash: InvocationStart,
 }
 
@@ -1300,13 +1320,15 @@ async fn commit_terminal_before_retention_timer_insert(
     )
     .await?;
     // Terminal persisted, timer insertion lost → cold load must repair deletion.
+    let oplog = executor.stored_oplog(&timer_crash_owner.agent_id).await;
     assert!(
-        executor
-            .stored_oplog(&timer_crash_owner.agent_id)
-            .await
+        oplog
             .iter()
             .any(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
     );
+    let Some(OplogEntry::Create { parameters, .. }) = oplog.first() else {
+        anyhow::bail!("retention timer owner has no Create entry");
+    };
     assert!(
         storage
             .get_action(&ScheduleId::for_finished_invocation(&timer_crash_owner))
@@ -1319,6 +1341,7 @@ async fn commit_terminal_before_retention_timer_insert(
         fingerprint: metadata.fingerprint,
         suspended_owner,
         timer_crash_owner,
+        timer_crash_fingerprint: AgentFingerprint(parameters.instance_id),
         timer_crash,
     })
 }
@@ -1333,6 +1356,7 @@ async fn repair_retention_timers_after_restart(
         request,
         suspended_owner,
         timer_crash_owner,
+        timer_crash_fingerprint,
         timer_crash,
         ..
     } = owners;
@@ -1386,6 +1410,7 @@ async fn repair_retention_timers_after_restart(
                 account_id: context.account_id,
                 owned_agent_id: timer_crash_owner.clone(),
                 agent_mode: AgentMode::Durable,
+                target_worker_fingerprint: *timer_crash_fingerprint,
                 last_oplog_index: ARCHIVE_LAST_INDEX,
                 next_after: Duration::from_secs(1),
             })

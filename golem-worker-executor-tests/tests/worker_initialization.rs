@@ -230,8 +230,8 @@ mod create_config_admission;
 #[path = "invocation_receipts.rs"]
 mod invocation_receipts;
 
-/// A constructor that calls its own agent through RPC is rejected, and it records no method
-/// invocation.
+/// A constructor that calls its own agent through RPC is refused with `reentrant-call`, and it
+/// records no method invocation.
 #[test]
 #[timeout("3m")]
 async fn constructor_self_call_is_rejected(
@@ -267,10 +267,8 @@ async fn constructor_self_call_is_rejected(
     .await??
     .expect_err("a constructor that calls its own agent must fail the create");
     assert!(
-        error
-            .to_string()
-            .contains("RPC calls to the same agent are not supported"),
-        "{error}"
+        error.to_string().contains("RpcError::ReentrantCall"),
+        "a self-call from the constructor waits for the constructor, so it is refused: {error}"
     );
 
     let history = executor.stored_oplog(&id.agent_id).await;
@@ -509,6 +507,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
             &[],
             InvocationContextStack::fresh(),
             &callers::anonymous(),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key.clone()),
@@ -541,6 +540,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key.clone()),
@@ -580,6 +580,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key),
@@ -721,6 +722,7 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(child_key),
@@ -1643,12 +1645,8 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let InitializationTest {
-        executor,
-        seed,
-        faults,
-        ..
-    } = InitializationTest::start(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     for (scenario, first_exclusive, second_exclusive, keyed, identical) in [
         ("exclusive-exclusive", true, true, false, false),
         ("keyed-retry", true, true, true, true),
@@ -1683,10 +1681,10 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
             };
 
             // Both creates wait at the first storage read, before anything is recorded.
-            let gate = faults.pause_next("read_cached_agent_mode");
+            let (entered, release) = executor.gate_identity_read_after(&id, AgentMode::Durable, 0);
             let mut first = Box::pin(create(first_value, first_exclusive, first_caller.clone()));
             assert!(poll!(&mut first).is_pending());
-            gate.entered().await;
+            within(GATE_TIMEOUT, "the first creator's identity read", entered).await??;
             assert!(executor.stored_oplog(&id.agent_id).await.is_empty());
             let second_caller = if identical {
                 first_caller.clone()
@@ -1704,7 +1702,7 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
             let mut second = Box::pin(create(second_value, second_exclusive, second_caller));
             assert!(poll!(&mut second).is_pending());
             assert!(executor.stored_oplog(&id.agent_id).await.is_empty());
-            gate.release();
+            let _ = release.send(());
 
             // Observe the follower before the construction leader's response.
             let second = second.await;
@@ -2126,6 +2124,7 @@ impl std::ops::Deref for Target {
 impl Target {
     fn invocation(&self) -> CreateIntent {
         CreateIntent::Invocation {
+            ancestors: Default::default(),
             owner: self.owner.clone(),
             idempotency_key: None,
             invocation: Some(Box::new(increment_invocation())),
@@ -2134,6 +2133,7 @@ impl Target {
 
     fn create(&self, exclusive: bool, idempotency_key: Option<IdempotencyKey>) -> CreateIntent {
         CreateIntent::Create {
+            ancestors: Default::default(),
             owner: self.owner.clone(),
             exclusive,
             idempotency_key,
@@ -2211,12 +2211,8 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let InitializationTest {
-        executor,
-        seed,
-        faults,
-        ..
-    } = InitializationTest::start(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     for (invalid_first, cancel_first) in [(true, false), (false, false), (true, true)] {
         let id = target(
             &seed,
@@ -2241,6 +2237,7 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
                     callers::anonymous(),
                     InvocationFreshnessDisposition::MayExist,
                     CreateIntent::Invocation {
+                        ancestors: Default::default(),
                         owner: id.owner.clone(),
                         idempotency_key: None,
                         invocation: Some(Box::new(invocation)),
@@ -2249,19 +2246,24 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
                 .await
             }
         };
-        let gate = faults.pause_next("read_cached_agent_mode");
+        let (entered, release) = executor.gate_identity_read_after(&id, AgentMode::Durable, 0);
         let mut first = Box::pin(acquire(invalid_first));
         assert!(poll!(&mut first).is_pending());
-        gate.entered().await;
+        within(
+            GATE_TIMEOUT,
+            "the first initializer's identity read",
+            entered,
+        )
+        .await??;
         let mut second = Box::pin(acquire(!invalid_first));
         assert!(poll!(&mut second).is_pending());
         assert!(executor.stored_oplog(&id.agent_id).await.is_empty());
         if cancel_first {
             drop(first);
-            gate.release();
+            let _ = release.send(());
             second.await?;
         } else {
-            gate.release();
+            let _ = release.send(());
             let second = second.await?;
             if invalid_first {
                 assert!(matches!(
@@ -2553,11 +2555,7 @@ async fn partial_creation_reloads_identity_and_original_initialization(
         } else {
             unkeyed_target(&seed, agent_type, "partial-creation")
         };
-        faults.fail(
-            "read_cached_agent_mode",
-            1,
-            KeyValueStorageError::Other("before creation outage".into()),
-        );
+        executor.fail_identity_read_after(&id, AgentMode::Durable, 0, "before creation outage");
         assert!(
             acquire(&seed, &id)
                 .await
@@ -2755,7 +2753,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
     for loader in loaders {
         let id = target(&seed, &format!("restart-creator-{loader}"));
         if loader == "existing-only" {
-            Worker::interrupt(seed.all(), &id, false, None).await?;
+            Worker::interrupt(seed.all(), &id, None).await?;
         }
         let worker = acquire(&seed, &id).await?;
         let entries = worker
@@ -2826,6 +2824,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
             )),
             payload.clone(),
             creator_context.clone(),
+            Default::default(),
         );
         assert!(
             invocation.scope_card().is_none(),
@@ -2859,7 +2858,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
         InitializationTest::start(last_unique_id, deps, component).await?;
     let id = target(&seed, "cancelled-creator");
     let all = seed.all().clone();
-    Worker::interrupt(&all, &id, false, None).await?;
+    Worker::interrupt(&all, &id, None).await?;
     assert!(!executor.worker_is_cached(&id).await);
     assert!(
         !seed
@@ -2909,7 +2908,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
     .expect("creator must reach the initialization enqueue");
     creating.abort();
     assert!(creating.await.err().unwrap().is_cancelled());
-    let mut existing = Box::pin(Worker::interrupt(&all, &id, false, None));
+    let mut existing = Box::pin(Worker::interrupt(&all, &id, None));
     let mut competing = Box::pin(acquire(&seed, &id));
     assert!(poll!(&mut existing).is_pending());
     assert!(poll!(&mut competing).is_pending());
@@ -3215,6 +3214,8 @@ async fn prepare_session(
                 trace_id.clone(),
                 trace_states.clone(),
                 invocation_context.clone(),
+                Default::default(),
+                true,
             ))
             .await?,
         pending_index
@@ -3244,6 +3245,7 @@ async fn prepare_session(
     if completed {
         worker
             .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 operation: Box::new(operation),
@@ -3320,11 +3322,14 @@ async fn completion_receipt_precedes_fifo_status_fold(
             context.trace_id.clone(),
             context.trace_states.clone(),
             invocation_context.clone(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
     worker
         .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: idempotency_key,
             operation: Box::new(operation),
@@ -3475,10 +3480,12 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
                 end: invalidated_prefix,
             },
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ))
         .await?;
     worker
         .add_to_oplog(OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
             operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -3647,6 +3654,7 @@ async fn revert_projection_finishes_without_its_producer(
         let context = InvocationContextStack::fresh();
         let started = worker
             .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: key,
                 operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -3682,6 +3690,7 @@ async fn revert_projection_finishes_without_its_producer(
                     end: revert_index.previous(),
                 },
                 ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ))
             .await?;
         // The checkpoint lookup is inside actor-owned reconstruction, after the commit receipt.
@@ -3823,6 +3832,7 @@ async fn failure_handler_status_read_follows_concurrent_revert(
                         end: error_index,
                     },
                     ComponentRevision::INITIAL,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
                 ))
                 .await?;
             // Polling enqueues this commit while the failure handler is still waiting on its

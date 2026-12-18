@@ -1904,7 +1904,9 @@ fn first_call_oplog_requires_complete_network_free_evidence() {
         wrap(
             2,
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                ancestors: Default::default(),
                 timestamp: Timestamp::from(0),
+                invocation_id: id,
                 invocation: PublicAgentInvocation::ProcessOplogEntries(
                     ProcessOplogEntriesParameters {
                         invocation_id: id,
@@ -1945,6 +1947,7 @@ fn first_call_oplog_requires_complete_network_free_evidence() {
                 method_name: None,
                 consumed_fuel: 0,
                 component_revision: ComponentRevision::INITIAL,
+                awaits_settlement: false,
             }),
         ),
     ];

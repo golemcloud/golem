@@ -21,7 +21,7 @@ use crate::base_model::oplog::PublicOplogEntry;
 use crate::base_model::oplog::public_oplog_entry::{Deserialize, Serialize};
 use crate::base_model::retry_policy::{ApiPredicate, ApiRetryPolicy};
 use crate::base_model::tool::{SerializableToolInvocationResult, SerializableToolRpcError};
-use crate::base_model::{InvocationId, OplogIndex, Timestamp};
+use crate::base_model::{AgentFingerprint, InvocationId, OplogIndex, Timestamp};
 use crate::schema::TypedSchemaValue;
 use crate::{declare_structs, declare_unions};
 use golem_schema::Empty;
@@ -356,6 +356,7 @@ mod host_managed_redaction_tests {
             method_name: None,
             consumed_fuel: 0,
             component_revision: ComponentRevision::INITIAL,
+            awaits_settlement: false,
         });
 
         entry.redact_host_managed_values_for_external();
@@ -399,24 +400,31 @@ impl TryFrom<PublicTypedAgentConfigEntry> for crate::base_model::worker::Untyped
 pub struct OplogCursor {
     pub next_oplog_index: u64,
     pub current_component_revision: u64,
-    /// The hash of the search query of the pages that gave the cursor, or empty for the pages of
-    /// an oplog read without a query. A read refuses a cursor of another query.
+    /// The hash of the incarnation of the agent and of the search query of the pages that gave
+    /// the cursor. A read refuses a cursor of another query or of another incarnation.
     pub query_hash: String,
 }
 
 impl OplogCursor {
-    /// The query hash of the pages of `query`: the first 8 bytes of the SHA-256 of the query as
-    /// the caller sent it, in lowercase hex, or empty for a read without a query.
-    pub fn query_hash(query: Option<&str>) -> String {
+    /// The query hash of the pages of `query` of the incarnation `fingerprint`: the first 8 bytes
+    /// of the SHA-256 of the fingerprint, followed by the query as the caller sent it, in
+    /// lowercase hex. A marker byte before the query keeps a read without a query apart from a
+    /// search of the empty query.
+    pub fn query_hash(fingerprint: AgentFingerprint, query: Option<&str>) -> String {
         use sha2::Digest as _;
-        query
-            .map(|query| {
-                sha2::Sha256::digest(query.as_bytes())[..8]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut hash = sha2::Sha256::new();
+        hash.update(fingerprint.0.as_bytes());
+        match query {
+            None => hash.update([0]),
+            Some(query) => {
+                hash.update([1]);
+                hash.update(query.as_bytes());
+            }
+        }
+        hash.finalize()[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 }
 
@@ -580,6 +588,70 @@ declare_unions! {
 
     pub enum PublicEntityInvocationOperation {
         Tool(PublicToolInvocationOperation),
+    }
+
+    /// An item of a page of an agent's recorded output: a line, or a line that the page leaves
+    /// out because its `Log` oplog entry is too large.
+    pub enum AgentLogPageEntry {
+        Line(AgentLogLine),
+        Omitted(OmittedAgentLogLine),
+    }
+}
+
+declare_structs! {
+    /// A write of an agent to stdout, stderr or `wasi:logging`, from one `Log` oplog entry. It has
+    /// the output and the invocation that wrote it, and not the attribution or the trace context
+    /// of the oplog entry, which need an oplog read.
+    pub struct AgentLogLine {
+        pub oplog_index: OplogIndex,
+        pub timestamp: Timestamp,
+        pub invocation_id: Option<InvocationId>,
+        pub level: LogLevel,
+        pub context: String,
+        pub message: String,
+    }
+
+    /// A line that a page of recorded output leaves out because its encoded `Log` oplog entry is
+    /// larger than the limit of the server.
+    pub struct OmittedAgentLogLine {
+        pub oplog_index: OplogIndex,
+        pub timestamp: Timestamp,
+        /// The size of the encoded entry in bytes.
+        pub size: u64,
+    }
+}
+
+impl AgentLogLine {
+    /// The line of a `Log` oplog entry; `None` for another entry.
+    pub fn from_oplog_entry(entry: PublicOplogEntryWithIndex) -> Option<Self> {
+        let PublicOplogEntry::Log(log) = entry.entry else {
+            return None;
+        };
+        Some(Self {
+            oplog_index: entry.oplog_index,
+            timestamp: log.timestamp,
+            invocation_id: log.invocation_id,
+            level: log.level,
+            context: log.context,
+            message: log.message,
+        })
+    }
+}
+
+impl AgentLogPageEntry {
+    /// The output of an item of an oplog page of `Log` entries; `None` for an included entry
+    /// that is not a `Log` entry.
+    pub fn from_oplog_page_entry(entry: PublicOplogPageEntry) -> Option<Self> {
+        match entry {
+            PublicOplogPageEntry::Included(entry) => {
+                AgentLogLine::from_oplog_entry(entry).map(Self::Line)
+            }
+            PublicOplogPageEntry::Omitted(entry) => Some(Self::Omitted(OmittedAgentLogLine {
+                oplog_index: entry.oplog_index,
+                timestamp: entry.timestamp,
+                size: entry.size,
+            })),
+        }
     }
 }
 
@@ -946,6 +1018,50 @@ pub struct ExternalToolInvocationParameters {
     pub trace_states: Vec<String>,
     pub invocation_context: Vec<Vec<PublicSpanData>>,
     pub caller: PublicCaller,
+}
+
+/// The invocations on one agent that an invocation descends from: one agent of its call-tree
+/// ancestry.
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicAgentAncestors {
+    pub agent_id: crate::base_model::AgentId,
+    pub invocation_ids: Vec<InvocationId>,
+    /// A snapshot save, a snapshot load or one of their hooks of the agent is listed.
+    pub agent_work: bool,
+}
+
+/// `<agent id>: <invocation id>, ..., agent work`.
+impl std::fmt::Display for PublicAgentAncestors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let invocations = self
+            .invocation_ids
+            .iter()
+            .map(ToString::to_string)
+            .chain(self.agent_work.then(|| "agent work".to_string()))
+            .collect::<Vec<_>>();
+        write!(f, "{}: {}", self.agent_id, invocations.join(", "))
+    }
+}
+
+impl crate::base_model::InvocationAncestors {
+    pub fn to_public(&self) -> Vec<PublicAgentAncestors> {
+        self.iter()
+            .map(|(agent_id, invocations)| PublicAgentAncestors {
+                agent_id: *agent_id,
+                invocation_ids: invocations
+                    .iter()
+                    .filter_map(|invocation| match invocation {
+                        crate::base_model::AncestorInvocation::Invocation(id) => Some(*id),
+                        crate::base_model::AncestorInvocation::AgentWork => None,
+                    })
+                    .collect(),
+                agent_work: invocations.contains(&crate::base_model::AncestorInvocation::AgentWork),
+            })
+            .collect()
+    }
 }
 
 /// What a reader of an oplog asks to include beyond the default public form.

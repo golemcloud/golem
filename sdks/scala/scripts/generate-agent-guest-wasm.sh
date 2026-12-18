@@ -43,24 +43,6 @@ if ! command -v node &>/dev/null; then
 fi
 
 tool_process_template="$sdk_root/../javascript/tool-process-template.mjs"
-# The user slot, the tool-process JavaScript modules, and the shared generator arguments
-# (the native bridge module and the forked wit-bindgen), one argument per line. The user
-# slot comes first: wasm-rquickjs takes the guest exports from the first module.
-template_args=()
-while IFS= read -r argument; do
-  template_args+=("$argument")
-done < <(
-  node --input-type=module -e '
-    const { templateGeneratorArgs, toolProcessModules } = await import(process.argv[1]);
-    console.log("--js-modules\nuser=@slot");
-    for (const [name, source] of toolProcessModules) console.log(`--js-modules\n${name}=${source}`);
-    for (const argument of templateGeneratorArgs) console.log(argument);
-  ' "$tool_process_template"
-)
-if (( ${#template_args[@]} == 0 )); then
-  echo "[agent-guest] ERROR: no template arguments from $tool_process_template" >&2
-  exit 1
-fi
 
 wit_dir="$sdk_root/wit"
 gen_dir="$sdk_root/.generated"
@@ -98,6 +80,7 @@ fi
 
 roles=(
   "agent-guest|golem:agent-guest/agent-guest|agent_guest.wasm"
+  "oplog-processor-guest|golem:agent-guest/oplog-processor-guest|oplog_processor_guest.wasm"
 )
 
 for role_spec in "${roles[@]}"; do
@@ -105,6 +88,25 @@ for role_spec in "${roles[@]}"; do
   wit_root="$gen_dir/$role-wit-root"
   dts_dir="$gen_dir/$role-dts"
   wrapper_dir="$gen_dir/$role-wrapper"
+
+  # The user slot must come first: wasm-rquickjs takes the exports from the first module.
+  args="$(node --input-type=module -e '
+    const { templateGeneratorArgs, toolProcessModules } = await import(process.argv[1]);
+    console.log("--js-modules\nuser=@slot");
+    if (process.argv[2] === "agent-guest") {
+      for (const [name, source] of toolProcessModules) console.log(`--js-modules\n${name}=${source}`);
+      for (const argument of templateGeneratorArgs) console.log(argument);
+    } else {
+      const witBindgen = templateGeneratorArgs.find(argument => argument.startsWith("wit-bindgen-p3="));
+      if (!witBindgen) throw new Error("Missing Preview 3 wit-bindgen override");
+      console.log(`--dependency\n${witBindgen}`);
+      console.log("--drain-before-return\ngolem:api/oplog-processor");
+    }
+  ' "$tool_process_template" "$role")"
+  template_args=()
+  while IFS= read -r argument; do
+    template_args+=("$argument")
+  done <<<"$args"
 
   echo "[agent-guest] Staging WIT package for $world..." >&2
   rm -rf "$wit_root" "$dts_dir" "$wrapper_dir"
@@ -142,6 +144,11 @@ for role_spec in "${roles[@]}"; do
   out_wasm="$target_dir/wasm32-wasip2/release/$artifact"
   rm -f "$out_wasm"
 
+  # The Golem diagnostics module imports the Preview 2 context ABI.
+  golem_features=websocket
+  if [[ "$role" == agent-guest ]]; then
+    golem_features=golem
+  fi
   echo "[agent-guest] Building $role guest runtime..." >&2
   (
     cd "$wrapper_dir"
@@ -150,7 +157,7 @@ for role_spec in "${roles[@]}"; do
       --target-dir "$target_dir" \
       --release \
       --no-default-features \
-      --features full-p3,golem,typescript-transform-runtime,post-return-drain
+      --features "full-p3,$golem_features,typescript-transform-runtime,post-return-drain"
   )
   if [[ ! -f "$out_wasm" ]]; then
     echo "[agent-guest] ERROR: build did not produce $out_wasm" >&2
@@ -163,8 +170,12 @@ for role_spec in "${roles[@]}"; do
   install -m 0644 "$out_wasm" "$sdk_root/mill/resources/golem/wasm/$artifact"
 
   echo "[agent-guest] Copying TypeScript d.ts definitions to wit/dts/..." >&2
-  rm -rf "$sdk_root/wit/dts"
-  cp -r "$dts_dir" "$sdk_root/wit/dts"
+  if [[ "$role" == agent-guest ]]; then
+    rm -rf "$sdk_root/wit/dts"
+    cp -r "$dts_dir" "$sdk_root/wit/dts"
+  else
+    cp "$dts_dir/exports.d.ts" "$sdk_root/wit/dts/oplog-processor-exports.d.ts"
+  fi
 done
 
 "$sdk_root/scripts/test-agent-guest-export-contract.sh"

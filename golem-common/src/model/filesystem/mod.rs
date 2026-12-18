@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::base_model::path::{CanonicalFilePath, unescape_file_path};
+use crate::model::oplog::OplogIndex;
 use golem_api_grpc::proto::golem::worker as proto;
-use golem_schema::http::valid_decoded_segment;
 use jiff::Timestamp as JiffTimestamp;
 
 #[cfg(test)]
@@ -21,18 +22,37 @@ mod selection_tests;
 
 pub const FILE_READ_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Rejects noncanonical raw filesystem text before any path normalization. No URI decoding.
+/// Rejects a noncanonical raw path before any path normalization: a relative path, an empty
+/// segment, a `.` or `..` segment, a NUL, and a segment that holds a native path separator, such
+/// as a backslash on Windows. No URI decoding. A file name can hold every other character, such
+/// as a control character or, on POSIX, a backslash, which its escaped form names.
 pub fn validate_file_read_path(path: &str) -> Result<(), FileReadError> {
     if !path.starts_with('/')
-        || path.chars().any(char::is_control)
+        || path.contains('\0')
         || (path != "/"
-            && path[1..]
-                .split('/')
-                .any(|part| !valid_decoded_segment(part)))
+            && path[1..].split('/').any(|part| {
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part.contains(std::path::is_separator)
+            }))
     {
         return Err(FileReadError::InvalidTarget);
     }
     Ok(())
+}
+
+/// The raw path that the escaped path `escaped` of a read or a listing names
+/// ([`unescape_file_path`]), checked as a read checks it. A path that no raw path escapes to, a
+/// raw path that is not UTF-8 and a raw path that a read refuses give `InvalidTarget`.
+pub fn unescape_file_read_path(
+    escaped: &CanonicalFilePath,
+) -> Result<CanonicalFilePath, FileReadError> {
+    let raw = unescape_file_path(escaped.as_abs_str())
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .ok_or(FileReadError::InvalidTarget)?;
+    validate_file_read_path(&raw)?;
+    CanonicalFilePath::from_abs_str(&raw).map_err(|_| FileReadError::InvalidTarget)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +82,15 @@ pub enum FileReadError {
     Storage,
     #[error("Invalid filesystem read response")]
     InvalidResponse,
+    /// The agent cannot run, and no filesystem snapshot holds its files.
+    #[error(
+        "The files of the agent are not reconstructible: the agent cannot run, and no filesystem snapshot holds its files"
+    )]
+    FilesNotReconstructible,
+    /// The executor runs as many reads from filesystem snapshots as it allows. A new try can
+    /// succeed.
+    #[error("The executor runs as many file reads from filesystem snapshots as it allows")]
+    Busy,
 }
 
 impl crate::metrics::api::ApiErrorDetails for FileReadError {
@@ -72,11 +101,19 @@ impl crate::metrics::api::ApiErrorDetails for FileReadError {
             Self::Lifecycle => "Lifecycle",
             Self::Storage => "Storage",
             Self::InvalidResponse => "InvalidResponse",
+            Self::FilesNotReconstructible => "FilesNotReconstructible",
+            Self::Busy => "Busy",
         }
     }
 
     fn is_expected(&self) -> bool {
-        matches!(self, Self::InvalidTarget | Self::InvalidSelection)
+        matches!(
+            self,
+            Self::InvalidTarget
+                | Self::InvalidSelection
+                | Self::FilesNotReconstructible
+                | Self::Busy
+        )
     }
 
     fn take_cause(&mut self) -> Option<anyhow::Error> {
@@ -92,6 +129,8 @@ impl From<FileReadError> for proto::FileReadError {
             FileReadError::Lifecycle => Self::Lifecycle,
             FileReadError::Storage => Self::Storage,
             FileReadError::InvalidResponse => Self::InvalidResponse,
+            FileReadError::FilesNotReconstructible => Self::FilesNotReconstructible,
+            FileReadError::Busy => Self::Busy,
         }
     }
 }
@@ -106,6 +145,8 @@ impl TryFrom<i32> for FileReadError {
             Ok(proto::FileReadError::Lifecycle) => Ok(Self::Lifecycle),
             Ok(proto::FileReadError::Storage) => Ok(Self::Storage),
             Ok(proto::FileReadError::InvalidResponse) => Ok(Self::InvalidResponse),
+            Ok(proto::FileReadError::FilesNotReconstructible) => Ok(Self::FilesNotReconstructible),
+            Ok(proto::FileReadError::Busy) => Ok(Self::Busy),
             _ => Err(Self::InvalidResponse),
         }
     }
@@ -163,6 +204,126 @@ impl FileReadMetadata {
             return Err(FileReadError::InvalidResponse);
         }
         Ok(())
+    }
+}
+
+/// Which files a read gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileReadMode {
+    /// The live files of a loaded agent that can run. The newest filesystem snapshot of an
+    /// unloaded agent or of an agent that cannot run, as its capture saved them, without the
+    /// initial files of the target revision of an update. An agent cannot run when it failed,
+    /// exited or is never-live. Without a snapshot, the live files of an unloaded agent, which the
+    /// read loads; an agent that cannot run gives `FilesNotReconstructible`.
+    NewestSnapshot,
+    /// The live files of an agent that can run, which the read loads when it is unloaded. The
+    /// newest filesystem snapshot of an agent that cannot run, or `FilesNotReconstructible`
+    /// without one.
+    Latest,
+    /// The live files, which the read loads, as a file route reads them.
+    Live,
+}
+
+impl From<FileReadMode> for proto::FileReadMode {
+    fn from(value: FileReadMode) -> Self {
+        match value {
+            FileReadMode::NewestSnapshot => Self::NewestSnapshot,
+            FileReadMode::Latest => Self::Latest,
+            FileReadMode::Live => Self::Live,
+        }
+    }
+}
+
+impl TryFrom<i32> for FileReadMode {
+    type Error = String;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match proto::FileReadMode::try_from(value) {
+            Ok(proto::FileReadMode::NewestSnapshot) => Ok(Self::NewestSnapshot),
+            Ok(proto::FileReadMode::Latest) => Ok(Self::Latest),
+            Ok(proto::FileReadMode::Live) => Ok(Self::Live),
+            _ => Err(format!("Invalid file read mode: {value}")),
+        }
+    }
+}
+
+/// Where a read found the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileReadSource {
+    /// The live filesystem of the agent.
+    Live,
+    /// The filesystem snapshot whose record is at this oplog index.
+    Snapshot { index: OplogIndex },
+}
+
+impl FileReadSource {
+    /// The response header of a file read that names the source: `live` or `snapshot`.
+    pub const SOURCE_HEADER: &'static str = "Golem-File-Source";
+    /// The response header of a file read from a filesystem snapshot that holds the oplog index of
+    /// the snapshot.
+    pub const SNAPSHOT_INDEX_HEADER: &'static str = "Golem-File-Snapshot-Index";
+
+    /// The value of [`Self::SOURCE_HEADER`], and the value of [`Self::SNAPSHOT_INDEX_HEADER`] for a
+    /// snapshot.
+    pub fn header_values(self) -> (&'static str, Option<u64>) {
+        match self {
+            Self::Live => ("live", None),
+            Self::Snapshot { index } => ("snapshot", Some(index.as_u64())),
+        }
+    }
+
+    /// The source that the values of [`Self::SOURCE_HEADER`] and [`Self::SNAPSHOT_INDEX_HEADER`]
+    /// name.
+    pub fn from_header_values(source: Option<&str>, index: Option<&str>) -> Result<Self, String> {
+        match (source, index) {
+            (Some("live"), None) => Ok(Self::Live),
+            (Some("snapshot"), Some(index)) => index
+                .parse::<u64>()
+                .map(|index| Self::Snapshot {
+                    index: OplogIndex::from_u64(index),
+                })
+                .map_err(|_| format!("Invalid {} header: {index}", Self::SNAPSHOT_INDEX_HEADER)),
+            _ => Err(format!(
+                "Invalid {} and {} headers",
+                Self::SOURCE_HEADER,
+                Self::SNAPSHOT_INDEX_HEADER
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for FileReadSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Live => write!(f, "live"),
+            Self::Snapshot { index } => write!(f, "snapshot at oplog index {index}"),
+        }
+    }
+}
+
+impl From<FileReadSource> for proto::FileReadSource {
+    fn from(value: FileReadSource) -> Self {
+        use proto::file_read_source::Source;
+        Self {
+            source: Some(match value {
+                FileReadSource::Live => Source::Live(Default::default()),
+                FileReadSource::Snapshot { index } => Source::SnapshotIndex(index.as_u64()),
+            }),
+        }
+    }
+}
+
+impl TryFrom<proto::FileReadSource> for FileReadSource {
+    type Error = FileReadError;
+
+    fn try_from(value: proto::FileReadSource) -> Result<Self, Self::Error> {
+        use proto::file_read_source::Source;
+        match value.source.ok_or(FileReadError::InvalidResponse)? {
+            Source::Live(_) => Ok(Self::Live),
+            Source::SnapshotIndex(index) => Ok(Self::Snapshot {
+                index: OplogIndex::from_u64(index),
+            }),
+        }
     }
 }
 
@@ -298,6 +459,7 @@ impl From<FileReadHead> for proto::FileReadHead {
         };
         Self {
             outcome: Some(outcome),
+            source: None,
         }
     }
 }
@@ -310,8 +472,7 @@ mod tests {
     #[test]
     fn file_read_path_rejects_noncanonical_paths_before_normalization() {
         for path in [
-            "", "relative", "//", "/a/", "/a//b", "/./a", "/a/../b", "/a\\b", "/a\0b", "/a\nb",
-            "/a\u{7f}", "/a\u{85}",
+            "", "relative", "//", "/a/", "/a//b", "/./a", "/a/../b", "/a/.", "/a\0b",
         ] {
             assert_eq!(
                 validate_file_read_path(path),
@@ -327,8 +488,28 @@ mod tests {
             "/",
             "/public/sub/file",
             "/public/%2e%2e/%2f/$1/café+e\u{301}",
+            "/a\nb/c\td",
+            "/a\u{7f}\u{85}",
+            "/a*b/*/**",
+            "/...",
         ] {
             assert_eq!(validate_file_read_path(path), Ok(()), "{path:?}");
         }
+    }
+
+    #[test]
+    fn file_read_path_rejects_a_native_separator_inside_a_segment() {
+        // A snapshot read opens the raw path as a native path. On Windows a backslash separates
+        // components there, so `child\secret.txt` would name a file one level below what a grant
+        // on `/public/*` checked. On POSIX it is literal file name text.
+        let expected = if cfg!(windows) {
+            Err(FileReadError::InvalidTarget)
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            validate_file_read_path("/public/child\\secret.txt"),
+            expected
+        );
     }
 }

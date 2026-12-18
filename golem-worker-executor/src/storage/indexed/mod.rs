@@ -352,6 +352,50 @@ pub trait IndexedStorage: Debug + Sync {
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError>;
 
+    /// Changes one entry only if its bytes match the observation made by the caller. `None`
+    /// means absence on either side; with both `None` it only answers whether the entry is absent. This is for archive write claims, not for oplog entries.
+    /// Use a fresh identity in the bytes on every logical acquisition. Do not retry an uncertain
+    /// write without first observing the stored claim.
+    ///
+    /// Absence can recur after a release, and a delete of the primary oplog removes the claim
+    /// with it. A claim taken against absence or over another claim guards only what its holder
+    /// reads after taking it. If `expected_epoch` is given, assert the existing primary oplog
+    /// fence in the same transaction as the claim mutation. A missing epoch refuses the mutation.
+    async fn compare_and_swap_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        expected: Option<&[u8]>,
+        replacement: Option<&[u8]>,
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<bool, IndexedStorageError>;
+
+    /// Appends `pairs` as `append_many` does, only while the archive write claim of the agent
+    /// whose oplog layer `namespace` is holds exactly `claim`. Answers `false`, writing nothing,
+    /// when the claim is absent or different. The claim check, the epoch check and the insert are
+    /// one atomic step, so a request that arrives after the claim changed writes nothing.
+    async fn append_if_archive_claim(
+        &self,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        pairs: Arc<[(u64, Bytes)]>,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError>;
+
+    /// Trims as `drop_prefix` does, only while the archive write claim of the agent whose oplog
+    /// layer `namespace` is holds exactly `claim`. Answers `false`, removing nothing, when the
+    /// claim is absent or different. The claim check, the epoch check and the trim are one atomic
+    /// step.
+    async fn drop_prefix_if_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        last_dropped_id: u64,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError>;
+
     /// Atomically moves a stopped source index to a previously absent target index. The source
     /// must contain exactly ids 1..=expected_last_id. Returns false without mutation if the target
     /// exists. An invalid source remains unchanged.
@@ -447,7 +491,7 @@ pub trait IndexedStorage: Debug + Sync {
     /// Deletes the entry with the closest id to the given id in the index of the given key,
     /// in a way that `last_dropped_id` is greater to the id of the deleted entries.
     /// Primary oplog keys remain present even when every entry is removed, preserving the creation
-    /// fence. Archive level keys (compressed chunks and blob manifests) are removed atomically
+    /// fence. Compressed archive level keys are removed atomically
     /// when trimming leaves them empty, so a later retry may append the same final chunk id; their
     /// epoch record stays. Missing keys stay missing.
     ///
@@ -497,7 +541,8 @@ pub trait IndexedStorage: Debug + Sync {
     ) -> Result<(), IndexedStorageError>;
 
     /// Deletes the index of the given key, as [`Self::delete`] does, together with the writer
-    /// generation recorded for it, in one step.
+    /// generation recorded for it, in one step. The delete of an `OpLog` key also removes the
+    /// agent's `ArchiveWriteClaim` in the same step, so no claim outlives the oplog.
     async fn delete_with_epoch(
         &self,
         svc_name: &'static str,
@@ -1062,18 +1107,76 @@ pub enum IndexedStorageNamespace {
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
     },
+    ArchiveWriteClaim {
+        owned_agent_id: OwnedAgentId,
+        agent_mode: AgentMode,
+    },
     CompressedOpLog {
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
         level: usize,
     },
-    /// The chunks a blob archive level holds for an agent: the chunk bytes live in blob storage,
-    /// and only the chunks listed here are part of the oplog.
-    BlobOplogManifest {
+    /// The writer generation of a blob archive level for an agent. It holds no entries: the
+    /// chunks live in blob storage, and a writer checks this record before it publishes one.
+    BlobOplogFence {
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
         level: usize,
     },
+}
+
+impl IndexedStorageNamespace {
+    /// The archive write claim of the agent whose oplog layer this namespace is, for the agent's
+    /// canonical key.
+    fn archive_claim_of_layer(&self, key: &str) -> Result<Self, IndexedStorageError> {
+        match self {
+            Self::OpLog {
+                owned_agent_id,
+                agent_mode,
+            }
+            | Self::CompressedOpLog {
+                owned_agent_id,
+                agent_mode,
+                ..
+            } if owned_agent_id.storage_key() == key => Ok(Self::ArchiveWriteClaim {
+                owned_agent_id: owned_agent_id.clone(),
+                agent_mode: *agent_mode,
+            }),
+            _ => Err(IndexedStorageError::Other(
+                "expected an oplog layer namespace and its canonical agent key".into(),
+            )),
+        }
+    }
+
+    /// The archive write claim that a delete of this primary oplog removes with it, so that no
+    /// claim outlives the agent's oplog.
+    fn archive_claim_of_oplog(&self) -> Option<Self> {
+        match self {
+            Self::OpLog {
+                owned_agent_id,
+                agent_mode,
+            } => Some(Self::ArchiveWriteClaim {
+                owned_agent_id: owned_agent_id.clone(),
+                agent_mode: *agent_mode,
+            }),
+            _ => None,
+        }
+    }
+
+    fn archive_claim_fence(&self, key: &str) -> Result<Self, IndexedStorageError> {
+        match self {
+            Self::ArchiveWriteClaim {
+                owned_agent_id,
+                agent_mode,
+            } if owned_agent_id.storage_key() == key => Ok(Self::OpLog {
+                owned_agent_id: owned_agent_id.clone(),
+                agent_mode: *agent_mode,
+            }),
+            _ => Err(IndexedStorageError::Other(
+                "expected the archive claim namespace and its canonical agent key".into(),
+            )),
+        }
+    }
 }
 
 /// Various namespaces for operations working on multiple indexed storage namespaces such as scan
@@ -1081,7 +1184,6 @@ pub enum IndexedStorageNamespace {
 pub enum IndexedStorageMetaNamespace {
     Oplog { agent_mode: AgentMode },
     CompressedOplog { agent_mode: AgentMode, level: usize },
-    BlobOplogManifest { agent_mode: AgentMode, level: usize },
 }
 
 /// The resume token for a page of an ordered walk: the last key handed back, or `None` once a

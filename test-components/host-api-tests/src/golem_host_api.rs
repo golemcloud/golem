@@ -234,6 +234,16 @@ pub trait GolemHostApi {
     /// Reads the kept search until it ends, and gives the indexes of the entries that it found.
     /// Fails when the search has not ended after `max_batches` batches.
     fn continue_kept_oplog_search(&self, max_batches: u64) -> Result<Vec<u64>, String>;
+    /// Opens a search of the oplog of `agent_id` for `query`, reads its first batch, and keeps the
+    /// search for `continue_kept_oplog_search`.
+    fn open_kept_oplog_search_of(&mut self, agent_id: AgentId, query: String)
+    -> Result<(), String>;
+    /// Opens a read of the oplog of `agent_id` from `start`, reads its first batch, and keeps the
+    /// read for `continue_kept_oplog_read`.
+    fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String>;
+    /// Reads the kept read until it ends, and gives the number of entries that it read. Fails
+    /// when the read has not ended after `max_batches` batches.
+    fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String>;
     fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String>;
     /// Reads the first batch of the agent's oplog from `start`, and gives the number of its
     /// entries.
@@ -286,6 +296,40 @@ pub trait GolemHostApi {
         entry_index: u64,
         divergence_index: Option<u64>,
     ) -> Result<(), String>;
+    /// Enriches a forged raw failed update at `entry_index` of the oplog of `agent_id`, whose
+    /// divergence names `divergence_index` with an expected host call of unknown request.
+    fn enrich_forged_failed_update_of(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        divergence_index: u64,
+    ) -> Result<(), String>;
+    /// Enriches a forged raw `AgentInvocationFinished` at `entry_index` of the oplog of
+    /// `agent_id`, whose result refers to the `AgentInvocationReturned` at `returned_index`.
+    fn enrich_forged_finished_result(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        returned_index: u64,
+    ) -> Result<(), String>;
+    /// Enriches a forged raw `End` at `entry_index` of the oplog of `agent_id`, whose call starts
+    /// at `start_index` and whose inline response holds the serialized `response`.
+    fn enrich_forged_end(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        start_index: u64,
+        response: Vec<u8>,
+    ) -> Result<(), String>;
+    /// Enriches a forged raw `Log` at `entry_index` of the oplog of `agent_id`, whose writer is
+    /// the agent invocation that starts at `invocation_index`, and gives the invocation ID that
+    /// the enriched line names.
+    fn enrich_forged_log(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        invocation_index: u64,
+    ) -> Result<Option<String>, String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
     fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
     fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
@@ -346,6 +390,7 @@ pub struct GolemHostApiImpl {
     recorded_tools: Option<Vec<ToolSummary>>,
     kept_rpc: Option<WasmRpc>,
     kept_search: Option<SearchOplog>,
+    kept_read: Option<GetOplog>,
 }
 
 impl GolemHostApiImpl {
@@ -408,6 +453,7 @@ impl GolemHostApi for GolemHostApiImpl {
             recorded_tools: None,
             kept_rpc: None,
             kept_search: None,
+            kept_read: None,
         }
     }
 
@@ -903,6 +949,7 @@ impl GolemHostApi for GolemHostApiImpl {
             .map(|_| ())
             .map_err(|error| match error {
                 OplogReadError::PermissionDenied => "permission denied".to_string(),
+                OplogReadError::AgentNotFound => "agent not found".to_string(),
                 OplogReadError::InternalError(message) => message,
             })
     }
@@ -967,6 +1014,39 @@ impl GolemHostApi for GolemHostApiImpl {
         Err(format!(
             "the search did not end after {max_batches} batches"
         ))
+    }
+
+    fn open_kept_oplog_search_of(
+        &mut self,
+        agent_id: AgentId,
+        query: String,
+    ) -> Result<(), String> {
+        let search = SearchOplog::new(wire_agent_id(agent_id), &query);
+        search.get_next().map_err(|error| format!("{error:?}"))?;
+        self.kept_search = Some(search);
+        Ok(())
+    }
+
+    fn open_kept_oplog_read(&mut self, agent_id: AgentId, start: u64) -> Result<(), String> {
+        let read = GetOplog::new(wire_agent_id(agent_id), start);
+        read.get_next().map_err(|error| format!("{error:?}"))?;
+        self.kept_read = Some(read);
+        Ok(())
+    }
+
+    fn continue_kept_oplog_read(&self, max_batches: u64) -> Result<u64, String> {
+        let read = self
+            .kept_read
+            .as_ref()
+            .ok_or("open_kept_oplog_read must be called first")?;
+        let mut entries = 0;
+        for _ in 0..max_batches {
+            match read.get_next().map_err(|error| format!("{error:?}"))? {
+                Some(batch) => entries += batch.len() as u64,
+                None => return Ok(entries),
+            }
+        }
+        Err(format!("the read did not end after {max_batches} batches"))
     }
 
     fn read_oplog_result(&self, agent_id: AgentId) -> Result<(), String> {
@@ -1178,6 +1258,149 @@ impl GolemHostApi for GolemHostApiImpl {
             metadata.component_revision,
         )
         .map(|_| ())
+    }
+
+    fn enrich_forged_failed_update_of(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        divergence_index: u64,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::FailedUpdate(oplog::FailedUpdateParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            target_revision: metadata.component_revision,
+            details: None,
+            snapshot_assisted_details: None,
+            update_attempt_index: None,
+            failure_class: oplog::UpdateFailureClass::Divergence,
+            divergence: Some(oplog::ReplayDivergence {
+                oplog_index: divergence_index,
+                expected: oplog::ReplayStep::HostCall(oplog::ReplayHostCall {
+                    function_name: "golem::api::get_self_metadata".to_string(),
+                    durable_function_type: oplog::WrappedFunctionType::ReadLocal,
+                    parent_start_index: None,
+                    invocation_id: None,
+                    observational_owner: None,
+                    carries_request: true,
+                    request: None,
+                }),
+                actual: oplog::ReplayStep::EndOfHistory,
+                mismatched: vec![],
+                replay_start: None,
+            }),
+        });
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_finished_result(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        returned_index: u64,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::AgentInvocationFinished(
+            oplog::RawAgentInvocationFinishedParameters {
+                timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+                invocation_id: oplog::Uuid {
+                    high_bits: 0x2244,
+                    low_bits: 0x2244,
+                },
+                result: oplog::FinishedResult::Returned(returned_index),
+                method_name: None,
+                consumed_fuel: 0,
+                component_revision: metadata.component_revision,
+                awaits_settlement: false,
+            },
+        );
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_end(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        start_index: u64,
+        response: Vec<u8>,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::End(oplog::RawEndParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            start_index,
+            response: Some(oplog::OplogPayload::Inline(response)),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        });
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_log(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        invocation_index: u64,
+    ) -> Result<Option<String>, String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::Log(oplog::RawLogParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            parent_start_index: None,
+            invocation: Some(invocation_index),
+            level: oplog::LogLevel::Info,
+            context: String::new(),
+            message: "forged line".to_string(),
+            trace_context: None,
+        });
+        let enriched = oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )?;
+        match enriched.into_iter().next().map(|enriched| enriched.entry) {
+            Some(oplog::PublicOplogEntry::Log(log)) => Ok(log.invocation_id.map(|id| {
+                let hex = format!(
+                    "{:032x}",
+                    (u128::from(id.high_bits) << 64) | u128::from(id.low_bits)
+                );
+                format!(
+                    "{}-{}-{}-{}-{}",
+                    &hex[0..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..32]
+                )
+            })),
+            other => Err(format!("the enrichment gave {other:?}, not a log line")),
+        }
     }
 
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String> {

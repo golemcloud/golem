@@ -31,6 +31,7 @@ use std::io::{Read, Write};
 use streaming_tool_guest_client::{StreamSummary, StreamingClient, StreamingRunError};
 use typed_output_stream_tool_guest_client::TypedOutputStreamClient;
 
+mod call_tree;
 mod nested_call;
 mod wallet_recovery;
 use nested_call::{NestedCall, NestedRpc, Rpc as ToolRpc};

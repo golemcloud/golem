@@ -52,6 +52,7 @@ pub enum RpcCallOutcome {
     Conflict { details: String },
     Cancelled { details: String },
     CannotCancelRunning { details: String },
+    ReentrantCall { details: String },
 }
 
 #[derive(Debug, Clone, PartialEq, FromSchema)]
@@ -414,6 +415,7 @@ impl RpcDecorator for ToolHandleTerminal {
         inner: &dyn golem_worker_executor::services::rpc::Rpc,
         id: &OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -423,7 +425,9 @@ impl RpcDecorator for ToolHandleTerminal {
         use golem_api_grpc::proto::golem::workerexecutor::v1::{
             InvocationHandleOperation, invocation_handle_success,
         };
-        let mut result = inner.invocation_handle(id, caller, operation, auth).await?;
+        let mut result = inner
+            .invocation_handle(id, caller, ancestors, operation, auth)
+            .await?;
         if operation == InvocationHandleOperation::Await
             && self.target.lock().unwrap().as_ref() == Some(id)
         {

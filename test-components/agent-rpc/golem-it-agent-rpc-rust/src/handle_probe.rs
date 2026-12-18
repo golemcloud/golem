@@ -169,6 +169,7 @@ fn failure(error: GolemReflectError) -> HandleAnswer {
                 details: error.to_string(),
             };
         }
+        GolemReflectError::ReentrantCall(details) => RpcCallOutcome::ReentrantCall { details },
         other => RpcCallOutcome::RemoteInternalError {
             details: format!("{other:?}"),
         },

@@ -206,6 +206,7 @@ fn[E] map_wire_rpc_error(
     @types.Conflict(message) => Rpc(Conflict(message))
     @types.Cancelled(message) => Rpc(Cancelled(message))
     @types.CannotCancelRunning(message) => Rpc(CannotCancelRunning(message))
+    @types.ReentrantCall(message) => Rpc(ReentrantCall(message))
     @types.ResourceExhausted(message) => Rpc(ResourceExhausted(message))
     @types.RemoteToolError(@types.CustomError(error)) =>
       match decode_error(error.name, error.payload) {

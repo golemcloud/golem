@@ -11,11 +11,17 @@ use super::*;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, AccessorContext, DeferredCallReplayOutcome,
 };
-use crate::durable_host::rpc::InvocationEntry;
+use crate::durable_host::rpc::{
+    InvocationEntry, add_rpc_error_retry_properties, classify_rpc_error, permanent_refusal,
+    rpc_retry_floor,
+};
+use crate::durable_host::with_import_access;
+use crate::services::rpc::RpcError;
 use crate::workerctx::InvocationContextManagement;
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode, ExternalToolInvocation, InvocationStart,
 };
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::oplog::host_functions::{
     GolemToolRpcSchedule, GolemToolRpcTrigger, GolemToolStartPreparation,
 };
@@ -46,6 +52,7 @@ pub(super) async fn trigger<U: Send + 'static, Ctx: WorkerCtx>(
         stdin,
         None,
         |request| request,
+        |request| &request.ancestors,
     )
     .await
 }
@@ -69,6 +76,7 @@ pub(super) async fn schedule<U: Send + 'static, Ctx: WorkerCtx>(
             invocation,
             scheduled_time,
         },
+        |request| &request.invocation.ancestors,
     )
     .await
 }
@@ -81,9 +89,11 @@ async fn start<U: Send + 'static, Ctx: WorkerCtx, Pair>(
     stdin: Option<Resource<ToolStdinEntry>>,
     scheduled_time: Option<SerializableDateTime>,
     request: impl FnOnce(HostRequestGolemToolInvoke) -> Pair::Req + Send,
+    request_ancestors: fn(&Pair::Req) -> &InvocationAncestors,
 ) -> anyhow::Result<Result<Resource<InvocationEntry>, WitRpcError>>
 where
     Pair: HostPayloadPair<Resp = HostResponseGolemToolInvocationAccepted>,
+    Pair::Req: TryFrom<golem_common::model::oplog::HostRequest, Error = String>,
 {
     reserve_invocation_id_before_await(accessor, accessor.getter())?;
     let rpc = tool_rpc_resource(accessor, &this)?;
@@ -144,18 +154,27 @@ where
         Err(_) => Vec::new(),
     };
     let (permission_check, decision) = AccessPermissionCheck::new(Ok(targets));
+    let ancestors = with_import_access(accessor, |mut access| {
+        if scheduled_time.is_some() {
+            InvocationAncestors::default()
+        } else {
+            access.get().outgoing_ancestors()
+        }
+    });
     let request = request(HostRequestGolemToolInvoke {
         tool_name: rpc.tool_name.to_string(),
         command_path: command_path.clone(),
         args: Vec::new(),
         input: input.clone(),
         has_stdin,
+        ancestors: ancestors.clone(),
     });
     let mut handle = DurableCallSession::<Pair, Cancellable>::start_access_with_agent_authority_and_indexed_request(
         accessor, accessor.getter(), DurableFunctionType::WriteRemote,
         AccessClaimOptions { permission_check: Some(permission_check), ..Default::default() },
         move |_, _| Ok::<_, WorkerExecutorError>((request, None)),
     ).await?;
+    let started_live = handle.is_live();
     let denial = decision.await.ok().flatten().and_then(Result::err);
     let key = accessor.with(|mut access| {
         handle
@@ -183,28 +202,37 @@ where
             }
         }
         let result = if let Err(error) = prepared {
-            Err(error)
+            Err(RpcError::from(error))
         } else if let Some(denial) = denial {
-            Err(SerializableToolRpcError::Denied(denial))
+            Err(RpcError::Denied { details: denial })
         } else if let Err(error) = deadline {
-            Err(error)
+            Err(RpcError::from(error))
         } else {
             let (activation, type_id, _) = prepared.unwrap();
-            let mut request = accessor
-                .with(|mut access| {
-                    let ctx = access.get();
-                    start_request(
-                        ctx,
-                        &rpc.tool_name,
-                        type_id,
-                        key.clone(),
-                        command_path.clone(),
-                        &input,
-                        &activation,
-                        handle.agent_auth_ctx(),
-                    )
-                })
-                .map_err(|error| handle.trap(error))?;
+            let ancestors = if started_live {
+                ancestors
+            } else {
+                let recorded = handle
+                    .recorded_request_access(accessor, accessor.getter())
+                    .await
+                    .map_err(|error| handle.trap(error))?;
+                request_ancestors(&recorded).clone()
+            };
+            let mut request = with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                start_request(
+                    ctx,
+                    &rpc.tool_name,
+                    type_id,
+                    key.clone(),
+                    command_path.clone(),
+                    &input,
+                    &activation,
+                    handle.agent_auth_ctx(),
+                    &ancestors,
+                )
+            })
+            .map_err(|error| handle.trap(error))?;
             if let Some(stdin) = stdin.take() {
                 let (origin, mappings) =
                     super::start_input::materialize(accessor, stdin, &input, &key)
@@ -231,13 +259,18 @@ where
             let result = loop {
                 let rpc_service = accessor.with(|mut access| access.get().rpc());
                 let result = rpc_service.admit_external_tool(request.clone()).await;
+                let mut properties = golem_common::model::RetryProperties::default();
+                if let Err(error) = &result {
+                    add_rpc_error_retry_properties(error, &mut properties);
+                    handle.raise_next_retry_delay_to(rpc_retry_floor(error));
+                }
                 match handle
                     .try_trigger_retry_or_loop_context(
                         accessor,
                         accessor.getter(),
                         &result,
-                        classify_start_error,
-                        Default::default(),
+                        classify_rpc_error,
+                        properties,
                     )
                     .await?
                 {
@@ -245,11 +278,8 @@ where
                     InternalRetryResult::Persist => break result,
                 }
             };
-            match result {
-                Err(crate::services::rpc::RpcError::RemoteInternalError { details }) => {
-                    return Err(handle.trap(anyhow!(details)));
-                }
-                Err(error) => Err(start_error(error)),
+            match permanent_refusal(&mut handle, result)? {
+                Err(error) => Err(error),
                 Ok(accepted) => {
                     let target = accepted
                         .agent_id
@@ -310,7 +340,9 @@ where
             .complete_access(
                 accessor,
                 accessor.getter(),
-                HostResponseGolemToolInvocationAccepted { result },
+                HostResponseGolemToolInvocationAccepted {
+                    result: result.map_err(Into::into),
+                },
             )
             .await?
     };
@@ -319,7 +351,7 @@ where
     }
     accessor.with(|mut access| match response.result {
         Ok(id) => Ok(Ok(access.get().table().push(InvocationEntry { id })?)),
-        Err(error) => Ok(Err(response::project_tool_rpc_error(error, access.get()))),
+        Err(error) => Ok(Err(RpcError::from(error).into_wit(access.get()))),
     })
 }
 
@@ -404,6 +436,7 @@ fn start_request<Ctx: WorkerCtx>(
     input: &ModelTypedSchemaValue,
     activation: &ToolActivationSnapshot,
     auth: &golem_service_base::model::auth::AuthCtx,
+    ancestors: &InvocationAncestors,
 ) -> anyhow::Result<InvocationStart> {
     let environment = ctx.state.owned_agent_id.environment_id;
     let request_key = InvocationRequestKey::Internal(key.clone());
@@ -444,7 +477,8 @@ fn start_request<Ctx: WorkerCtx>(
         }),
         mode: AgentInvocationMode::Schedule as i32,
         component_owner_account_id: Some(ctx.created_by().into()),
-        caller: Some(ctx.outgoing_caller().into()),
+        caller: Some(ctx.outgoing_caller()?.into()),
+        ancestors: Some(ancestors.into()),
         auth_ctx: Some(auth.clone().into()),
         context: Some(golem_api_grpc::proto::golem::worker::InvocationContext {
             parent: Some((*ctx.agent_id()).into()),
@@ -465,41 +499,11 @@ fn start_request<Ctx: WorkerCtx>(
     })
 }
 
-fn classify_start_error(error: &crate::services::rpc::RpcError) -> HostFailureKind {
-    match error {
-        crate::services::rpc::RpcError::RemoteInternalError { .. } => HostFailureKind::Transient,
-        _ => HostFailureKind::Permanent,
-    }
-}
-
-fn start_error(error: crate::services::rpc::RpcError) -> SerializableToolRpcError {
-    use crate::services::rpc::RpcError;
-    match error {
-        RpcError::ProtocolError { details } => SerializableToolRpcError::ProtocolError(details),
-        RpcError::Denied { details } => SerializableToolRpcError::Denied(details),
-        RpcError::NotFound { details } => SerializableToolRpcError::NotFound(details),
-        RpcError::RemoteInternalError { details } => {
-            SerializableToolRpcError::RemoteInternalError(details)
-        }
-        RpcError::RemoteToolError { error } => SerializableToolRpcError::RemoteToolError(error),
-        RpcError::ResourceExhausted { details } => {
-            SerializableToolRpcError::ResourceExhausted(details)
-        }
-        RpcError::Cancelled { .. } => SerializableToolRpcError::Cancelled,
-        error @ (RpcError::RemoteAgentError { .. }
-        | RpcError::Conflict { .. }
-        | RpcError::CannotCancelRunning { .. }) => {
-            SerializableToolRpcError::ProtocolError(error.to_string())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::start_error;
     use crate::services::rpc::RpcError;
     use golem_common::model::oplog::payload::types::{
-        SerializableCustomToolError, SerializableToolError, SerializableToolRpcError,
+        SerializableCustomToolError, SerializableRpcError, SerializableToolError,
     };
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
     use test_r::test;
@@ -512,39 +516,59 @@ mod tests {
                 RpcError::ProtocolError {
                     details: details.clone(),
                 },
-                SerializableToolRpcError::ProtocolError(details.clone()),
+                SerializableRpcError::ProtocolError {
+                    details: details.clone(),
+                },
             ),
             (
                 RpcError::Denied {
                     details: details.clone(),
                 },
-                SerializableToolRpcError::Denied(details.clone()),
+                SerializableRpcError::Denied {
+                    details: details.clone(),
+                },
             ),
             (
                 RpcError::NotFound {
                     details: details.clone(),
                 },
-                SerializableToolRpcError::NotFound(details.clone()),
+                SerializableRpcError::NotFound {
+                    details: details.clone(),
+                },
             ),
             (
                 RpcError::RemoteInternalError {
                     details: details.clone(),
                 },
-                SerializableToolRpcError::RemoteInternalError(details.clone()),
+                SerializableRpcError::RemoteInternalError {
+                    details: details.clone(),
+                },
             ),
             (
                 RpcError::ResourceExhausted {
                     details: details.clone(),
                 },
-                SerializableToolRpcError::ResourceExhausted(details.clone()),
+                SerializableRpcError::ResourceExhausted {
+                    details: details.clone(),
+                },
             ),
             (
-                RpcError::Cancelled { details },
-                SerializableToolRpcError::Cancelled,
+                RpcError::ReentrantCall {
+                    details: details.clone(),
+                },
+                SerializableRpcError::ReentrantCall {
+                    details: details.clone(),
+                },
+            ),
+            (
+                RpcError::Cancelled {
+                    details: details.clone(),
+                },
+                SerializableRpcError::Cancelled { details },
             ),
         ];
         for (error, expected) in cases {
-            assert_eq!(start_error(error), expected);
+            assert_eq!(SerializableRpcError::from(error), expected);
         }
     }
 
@@ -566,16 +590,18 @@ mod tests {
         ];
         for error in errors {
             assert_eq!(
-                start_error(RpcError::RemoteToolError {
+                SerializableRpcError::from(RpcError::RemoteToolError {
                     error: Box::new(error.clone())
                 }),
-                SerializableToolRpcError::RemoteToolError(Box::new(error)),
+                SerializableRpcError::RemoteToolError {
+                    error: Box::new(error)
+                },
             );
         }
     }
 
     #[test]
-    fn tool_start_rejects_invocation_only_errors_as_protocol_errors() {
+    fn tool_start_keeps_shared_invocation_errors() {
         for error in [
             RpcError::RemoteAgentError {
                 error: Box::new(golem_common::model::agent::AgentError::InvalidInput(
@@ -591,8 +617,8 @@ mod tests {
         ] {
             let details = error.to_string();
             assert_eq!(
-                start_error(error),
-                SerializableToolRpcError::ProtocolError(details)
+                RpcError::from(SerializableRpcError::from(error)).to_string(),
+                details
             );
         }
     }

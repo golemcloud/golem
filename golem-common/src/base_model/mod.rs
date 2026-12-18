@@ -24,6 +24,7 @@ pub mod api;
 pub mod application;
 pub mod auth;
 pub mod authority;
+pub mod base62;
 pub mod base64;
 pub mod caller;
 pub mod card;
@@ -61,6 +62,7 @@ pub mod quota;
 pub mod regions;
 pub mod reports;
 pub mod retry_policy;
+pub mod sealed_id;
 pub mod security_scheme;
 pub mod shard_lease;
 pub mod tool;
@@ -75,8 +77,8 @@ pub mod worker_filter;
 pub use durable_stream::*;
 pub use interrupt::InterruptKind;
 pub use invocation_id::{
-    IdempotencyScope, InvocationOwner, InvocationRequestKey, OwnedInvocationId,
-    StandaloneToolInvocation,
+    AncestorInvocation, IdempotencyScope, InvocationAncestors, InvocationOwner,
+    InvocationRequestKey, OwnedInvocationId, StandaloneToolInvocation,
 };
 pub use worker_filter::*;
 

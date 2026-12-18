@@ -27,6 +27,8 @@ pub mod error_code {
     pub const AUTH_UNAUTHORIZED: &str = "AUTH_UNAUTHORIZED";
     /// The audit record of an allowed management read or control cannot be written; retry later.
     pub const AUDIT_UNAVAILABLE: &str = "AUDIT_UNAVAILABLE";
+    /// An agent asked to delete, revert or crash itself through a management surface.
+    pub const SELF_TARGET: &str = "SELF_TARGET";
     pub const BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED: &str =
         "BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED";
     pub const FEATURE_DISABLED: &str = "FEATURE_DISABLED";
@@ -91,9 +93,12 @@ pub mod error_code {
     pub const AGENT_ALREADY_EXISTS: &str = "AGENT_ALREADY_EXISTS";
     pub const AGENT_KEY_COLLISION: &str = "AGENT_KEY_COLLISION";
     pub const AGENT_NEVER_LIVE: &str = "AGENT_NEVER_LIVE";
+    pub const AGENT_FILES_NOT_RECONSTRUCTIBLE: &str = "AGENT_FILES_NOT_RECONSTRUCTIBLE";
+    pub const AGENT_FILE_READS_BUSY: &str = "AGENT_FILE_READS_BUSY";
     pub const CREATE_IDEMPOTENCY_KEY_CONFLICT: &str = "CREATE_IDEMPOTENCY_KEY_CONFLICT";
     pub const INVOCATION_CANCELLED: &str = "INVOCATION_CANCELLED";
     pub const CANNOT_CANCEL_RUNNING_INVOCATION: &str = "CANNOT_CANCEL_RUNNING_INVOCATION";
+    pub const TOO_MANY_PENDING_INVOCATIONS: &str = "TOO_MANY_PENDING_INVOCATIONS";
     pub const NOT_AN_AGENT: &str = "NOT_AN_AGENT";
     pub const AGENT_CONFIG_DUPLICATE_VALUE: &str = "AGENT_CONFIG_DUPLICATE_VALUE";
     pub const AGENT_CONFIG_NOT_DECLARED: &str = "AGENT_CONFIG_NOT_DECLARED";
@@ -291,7 +296,8 @@ pub mod error_code {
     pub const RETRY_POLICY_INVALID_PREDICATE_JSON: &str = "RETRY_POLICY_INVALID_PREDICATE_JSON";
     pub const RESOURCE_LIMIT_TYPE_IMMUTABLE: &str = "RESOURCE_LIMIT_TYPE_IMMUTABLE";
     /// An oplog read refuses its cursor: the cursor points past the end of the agent's oplog, or
-    /// it came from the pages of another query. The caller starts again without a cursor.
+    /// it came from the pages of another query or of another incarnation of the agent. The caller
+    /// starts again without a cursor.
     pub const STALE_CURSOR: &str = "STALE_CURSOR";
     /// An oplog read reaches below the retained start of the agent's oplog, and the oplog keeps no
     /// entry before that start. The error names where the oplog starts.

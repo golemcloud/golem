@@ -50,6 +50,7 @@ pub enum RpcError {
     RemoteAgent(super::reflection::RemoteAgentError),
     Conflict(String),
     CannotCancelRunning(String),
+    ReentrantCall(String),
     Cancelled,
     ResourceExhausted(String),
 }
@@ -64,6 +65,7 @@ impl Display for RpcError {
             RpcError::RemoteAgent(error) => write!(f, "remote agent error: {error}"),
             RpcError::Conflict(message) => write!(f, "conflict: {message}"),
             RpcError::CannotCancelRunning(message) => write!(f, "cannot cancel running: {message}"),
+            RpcError::ReentrantCall(message) => write!(f, "reentrant call: {message}"),
             RpcError::Cancelled => write!(f, "cancelled"),
             RpcError::ResourceExhausted(message) => {
                 write!(f, "resource exhausted: {message}")
@@ -1201,6 +1203,7 @@ pub(crate) fn map_rpc_error<E>(
         WitRpcError::CannotCancelRunning(message) => {
             ToolError::Rpc(RpcError::CannotCancelRunning(message))
         }
+        WitRpcError::ReentrantCall(message) => ToolError::Rpc(RpcError::ReentrantCall(message)),
         WitRpcError::Cancelled(_) => ToolError::Rpc(RpcError::Cancelled),
         WitRpcError::ResourceExhausted(message) => {
             ToolError::Rpc(RpcError::ResourceExhausted(message))

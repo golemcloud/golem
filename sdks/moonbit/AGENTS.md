@@ -204,7 +204,7 @@ the generated source even though it is ignored by Git: `golem_sdk/.moonignore` d
 `.gitignore` for `moon package` and `moon publish`.
 
 The regeneration script preserves hand-maintained `stub.mbt` files under `gen/interface/`.
-These implement the full world's exports with empty/error defaults. Generated `golem_exports.mbt`
+These implement guest exports with empty/error defaults. Generated `golem_exports.mbt`
 installs handlers only for categories found in source: `agent-exports` (including snapshots),
 `tool-exports`, and `tool-middleware-exports`. Keep full runtime imports out of the stubs so
 whole-program DCE can remove absent categories. Empty/error handlers must still release incoming
@@ -442,8 +442,16 @@ Generates, from source annotations:
    `MultimodalModality` impls for `#derive.multimodal` enums.
 3. **`golem_clients.mbt`** — RPC client stubs for agent-to-agent calls.
 4. **`golem_exports.mbt`** — source-derived runtime hooks for the full agent/tool/middleware world.
-   Both subcommands are required, including for empty and tool-only components. There is no role
-   argument or role-specific world. Generated imports are removed when a category disappears.
+   Both subcommands are required, including for empty and tool-only components. Generated imports
+   are removed when a category disappears.
+
+Oplog processors use `reexports <sdk-path> <target-dir> --oplog-processor` and embed the
+`oplog-processor-guest` world instead of `agent-guest`. Use `agents` to generate `#derive.config`
+and `#derive.golem_schema` implementations as usual. Register the handler in `fn init` with
+`@processor.register`, passing the config type tag and an async function that takes a `Batch`.
+Read the installation's values with `@config.load_config` inside the batch handler. Discovery
+uses the type declarations and defaults only; there is no host config read at discovery time.
+Installation config fields must be static, not `Secret` fields.
 
 Each `<Name>Client` connects through `upsert(params)` (the keyed agent, created when missing; the
 only entry point of an ephemeral agent). A durable client also has `get_by_id(agent_id)` (never

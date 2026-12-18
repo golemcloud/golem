@@ -80,6 +80,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
         _: InvocationFreshnessDisposition,
@@ -95,6 +96,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
@@ -115,6 +117,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: EnvironmentId,
         _: &AuthCtx,
         _: Option<ScopeCard>,
@@ -176,7 +179,13 @@ impl WorkerProxy for ScheduleSession {
     ) -> Result<(), WorkerProxyError> {
         unimplemented!()
     }
-    async fn resume(&self, _: &OwnedAgentId, _: bool, _: &AuthCtx) -> Result<(), WorkerProxyError> {
+    async fn resume(
+        &self,
+        _: &OwnedAgentId,
+        _: bool,
+        _: Caller,
+        _: &AuthCtx,
+    ) -> Result<(), WorkerProxyError> {
         unimplemented!()
     }
     async fn fork_worker(
@@ -194,6 +203,7 @@ impl WorkerProxy for ScheduleSession {
         _: &OwnedAgentId,
         _: RevertWorkerTarget,
         _: Option<ResolvedRevert>,
+        _: Caller,
         _: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         unimplemented!()
@@ -211,6 +221,7 @@ impl WorkerProxy for ScheduleSession {
         &self,
         _: &OwnedAgentId,
         _: InvocationId,
+        _: Caller,
         _: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         unimplemented!()
@@ -232,7 +243,7 @@ impl WorkerProxy for ScheduleSession {
         _: ComponentRevision,
         _: InvocationId,
         _: AccountId,
-        _: Vec<(String, String)>,
+        _: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         _: golem_api_grpc::proto::golem::worker::AgentMetadata,
         _: OplogIndex,
         _: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
@@ -263,6 +274,7 @@ async fn remote_schedule(
         fingerprint,
         request_key,
         AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: final_id.id(),
             method_name: "increment".to_string(),
             input: SchemaValue::Tuple {

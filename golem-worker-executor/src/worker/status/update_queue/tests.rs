@@ -60,6 +60,7 @@ fn strategy(target: u64, admission: u64, snapshot: u64) -> OplogEntry {
 
 fn manual_invocation(target: u64) -> OplogEntry {
     OplogEntry::PendingAgentInvocation {
+        ancestors: Default::default(),
         timestamp: Timestamp::from(1_000),
         not_before: None,
         invocation_id: InvocationId(Uuid::new_v4()),
@@ -72,6 +73,7 @@ fn manual_invocation(target: u64) -> OplogEntry {
         trace_id: golem_common::model::invocation_context::TraceId::generate(),
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
+        caller_waits: true,
     }
 }
 
@@ -345,20 +347,24 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
         pending_updates: [head.clone()].into(),
         pending_invocations: vec![
             PendingInvocationRef {
+                ancestors_here: Default::default(),
                 timestamp: Timestamp::from(1_000),
                 not_before: None,
                 oplog_index: idx(6),
                 idempotency_key: Some(InvocationId(Uuid::new_v4())),
                 manual_update_target_revision: None,
                 operation: None,
+                caller_waits: true,
             },
             PendingInvocationRef {
+                ancestors_here: Default::default(),
                 timestamp: Timestamp::from(1_000),
                 not_before: None,
                 oplog_index: idx(7),
                 idempotency_key: None,
                 manual_update_target_revision: Some(revision(4)),
                 operation: None,
+                caller_waits: true,
             },
         ],
         ..AgentStatusRecord::default()

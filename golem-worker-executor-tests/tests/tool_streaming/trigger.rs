@@ -16,6 +16,7 @@ use super::support::{NativeOrderEffectGate, RustProviderFixture, set_tool_filesy
 use super::*;
 use golem_api_grpc::proto::golem::worker::InvocationAccepted;
 use golem_common::model::card::parse_polymorphic_permission;
+use golem_common::model::oplog::payload::types::SerializableRpcError;
 use golem_common::model::oplog::{
     HostResponseGolemToolInvocationAccepted, HostResponseGolemToolStartPreparation,
 };
@@ -28,6 +29,7 @@ const TRIGGER_FN: &str = "golem::tool::host::tool-rpc::trigger";
 const PREPARE_TRIGGER_FN: &str = "golem::tool::internal::prepare-start";
 
 mod input;
+mod retries;
 
 #[derive(Clone, Copy)]
 enum TriggerRejection {
@@ -84,7 +86,14 @@ fn assert_trigger_rejection_boundary(
     let trigger = history.call(triggers[0].oplog_index);
     assert_eq!(trigger.terminal_count(), 1);
     let response = trigger.end_response::<HostResponseGolemToolInvocationAccepted>()?;
-    assert!(rejection.matches_error(&response.result.unwrap_err()));
+    let error = response.result.unwrap_err();
+    assert!(match (rejection, error) {
+        (TriggerRejection::NotRegistered, SerializableRpcError::NotFound { .. })
+        | (TriggerRejection::NotBound, SerializableRpcError::Denied { .. }) => true,
+        (TriggerRejection::InvalidCommand, SerializableRpcError::RemoteToolError { error }) =>
+            matches!(error.as_ref(), SerializableToolError::InvalidCommandPath(path) if path == &["missing-command"]),
+        _ => false,
+    });
     assert_eq!(trigger.deliveries.len(), 1, "the typed error is delivered");
     assert!(trigger.discards.is_empty());
     assert!(preparation.ends[0].oplog_index < triggers[0].oplog_index);
@@ -711,6 +720,13 @@ async fn repair_pending_acceptance(
         );
         assert_eq!(requests[0].0.request_key, requests[1].0.request_key);
         assert_eq!(requests[0].0.idempotency_key, requests[1].0.idempotency_key);
+        assert_eq!(
+            requests[0].0.ancestors, requests[1].0.ancestors,
+            "repair retains the original call tree"
+        );
+        let ancestors: golem_common::base_model::InvocationAncestors =
+            requests[0].0.ancestors.clone().unwrap().try_into().unwrap();
+        assert!(ancestors.lists(&owner.agent_id));
         assert_eq!(
             requests[0].0.external_tool, requests[1].0.external_tool,
             "repair retains the prepared activation and input"

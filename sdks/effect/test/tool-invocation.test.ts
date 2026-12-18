@@ -37,6 +37,7 @@ describe("accepted tool invocations", () => {
     "conflict",
     "cancelled",
     "cannot-cancel-running",
+    "reentrant-call",
     "resource-exhausted",
   ] as const)("dispatches the outer %s terminal through the tool client", async (tag) => {
     const error = { tag, val: "terminal details" }

@@ -462,7 +462,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             accessor, stdin_rep, stdout_rep, stderr_rep,
         )?;
         // The next layer gets the middleware's own caller: no middleware changes the roles.
-        let caller = accessor.with(|mut access| access.get().invocation_caller());
+        let caller = accessor.with(|mut access| access.get().invocation_caller())?;
         let dispatch = dispatch_tool_attempt(
             accessor,
             attempt,

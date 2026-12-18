@@ -52,3 +52,14 @@ world agent-guest {
   export golem:api/save-snapshot@1.5.0;
   export golem:api/load-snapshot@1.5.0;
 }
+
+world oplog-processor-guest {
+  import golem:api/host@1.5.0;
+  import golem:api/oplog@1.5.0;
+  import golem:agent/host@2.0.0;
+  import golem:durability/durability@1.6.0;
+  import golem:secrets/reveal@0.1.0;
+  import wasi:logging/logging;
+
+  export golem:api/oplog-processor@1.5.0;
+}

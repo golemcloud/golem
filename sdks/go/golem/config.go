@@ -308,19 +308,28 @@ func flattenConfigStruct(d *definitions, e *agentEntry, agentName string, cfgTyp
 		if len(e.configs) == 0 || !pathsEqual(e.configs[len(e.configs)-1].path, lf.path) {
 			continue
 		}
-		if lf.tag != "" {
-			r, err := engine.ParseRestrictionTag(lf.tag)
-			if err == nil {
-				err = d.CheckRestriction(d.Compile(lf.typ), r)
-			}
-			if err != nil {
-				d.RecordErr(agentName, "", "config %v: %v", lf.path, err)
-				continue
-			}
-			e.configs[len(e.configs)-1].restrict = r
+		r, err := configRestriction(d, lf)
+		if err != nil {
+			d.RecordErr(agentName, "", "%v", err)
+			continue
 		}
+		e.configs[len(e.configs)-1].restrict = r
 		e.configs[len(e.configs)-1].defaultJSON = lf.defaultJSON
 	}
+}
+
+func configRestriction(d *definitions, lf configLeaf) (*engine.Restriction, error) {
+	if lf.tag == "" {
+		return nil, nil
+	}
+	r, err := engine.ParseRestrictionTag(lf.tag)
+	if err == nil {
+		err = d.CheckRestriction(d.Compile(lf.typ), r)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("config %v: %w", lf.path, err)
+	}
+	return r, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -464,8 +473,8 @@ func (d *definitions) buildConfigDecls(g *engine.GraphBuilder, cds []configDecl)
 
 // prepareConfigMetadata validates static data and decodes source defaults through the
 // owning schema. It never supplies a runtime value: the host resolves defaults.
-func (d *definitions) prepareConfigMetadata(at *common.AgentType, sources []configDecl) error {
-	if len(at.Config) == 0 {
+func (d *definitions) prepareConfigMetadata(graph types.SchemaGraph, decls []common.AgentConfigDeclaration, sources []configDecl) error {
+	if len(decls) == 0 {
 		return nil
 	}
 	for _, source := range sources {
@@ -473,12 +482,12 @@ func (d *definitions) prepareConfigMetadata(at *common.AgentType, sources []conf
 			return err
 		}
 	}
-	converted, err := witschema.GraphToCore(at.Schema)
+	converted, err := witschema.GraphToCore(graph)
 	if err != nil {
 		return err
 	}
-	for i := range at.Config {
-		decl := &at.Config[i]
+	for i := range decls {
+		decl := &decls[i]
 		ref, err := converted.Ref(decl.ValueType)
 		if err != nil {
 			return err

@@ -419,7 +419,11 @@ const typedHandler =
               ),
             )
           })
-      const result = yield* (commandHandler as any)(input, {
+      const handler = commandHandler as (
+        input: unknown,
+        context: unknown,
+      ) => Effect.Effect<unknown, unknown, any>
+      const result = yield* handler(input, {
         get caller() {
           return invocation.caller
         },
@@ -429,14 +433,12 @@ const typedHandler =
         stderr: body.model.stderr ? captureOutput("stderr") : undefined,
         underlying: buildUnderlying(expected, rawUnderlying),
       }).pipe(
-        Effect.catchIf(
-          (_cause: unknown): _cause is unknown => true,
-          (cause: unknown) =>
-            isFailure(cause)
-              ? Effect.succeed(cause)
-              : cause instanceof MiddlewareError
-                ? Effect.fail(cause)
-                : Effect.die(cause),
+        Effect.catch((cause: unknown) =>
+          isFailure(cause)
+            ? Effect.succeed(cause)
+            : cause instanceof MiddlewareError
+              ? Effect.fail(cause)
+              : Effect.die(cause),
         ),
       )
       const outputFailure = outputFailures.stdout ?? outputFailures.stderr
@@ -504,7 +506,7 @@ const typedHandler =
         stdout: projectedStdout,
         stderr: projectedStderr,
       }
-    }) as Effect.Effect<Common.InvocationResult, MiddlewareError, any>
+    })
 
 const isFailure = (value: unknown): value is ToolFailure<string, unknown> =>
   typeof value === "object" &&
@@ -936,6 +938,7 @@ const underlyingError = (cause: unknown): MiddlewareError => {
     case "not-found":
     case "conflict":
     case "cannot-cancel-running":
+    case "reentrant-call":
     case "cancelled":
     case "resource-exhausted":
       return new MiddlewareError(error)
@@ -958,6 +961,7 @@ const exportMiddlewareError = (cause: MiddlewareErrorCause): Common.ToolError =>
     case "not-found":
     case "conflict":
     case "cannot-cancel-running":
+    case "reentrant-call":
       return { tag: "invalid-result", val: `${cause.tag}: ${cause.val}` }
     case "remote-agent-error":
       return { tag: "invalid-result", val: `remote agent error: ${cause.val.tag}` }

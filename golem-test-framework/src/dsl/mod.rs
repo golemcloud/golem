@@ -50,6 +50,7 @@ use golem_common::model::component::{
     ComponentRevision, ComponentUpdate, PluginComponentSource, PluginGrantSource,
     PluginInstallation, PluginInstallationSource, PluginPriority,
 };
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
 };
@@ -275,6 +276,7 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
         package_metadata: None,
         component_provision_config: None,
         agent_types: None,
+        oplog_processor_config: None,
         agent_type_provision_config_updates: None,
         tools: None,
         tool_deployment_config_updates: None,
@@ -813,6 +815,13 @@ pub trait TestDsl {
         query: &str,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
 
+    /// Reads every page of the agent's recorded output, its lines in oplog order. A line that a
+    /// page omits is read in full from the oplog.
+    async fn get_agent_log(
+        &self,
+        agent_id: &OwnedAgentId,
+    ) -> anyhow::Result<Vec<golem_common::model::oplog::AgentLogLine>>;
+
     async fn check_oplog_is_queryable(&self, agent_id: &OwnedAgentId) -> crate::Result<()> {
         let entries = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;
 
@@ -843,19 +852,7 @@ pub trait TestDsl {
             .unwrap_or(OplogIndex::INITIAL))
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()>;
-
-    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, false).await
-    }
-
-    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, true).await
-    }
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()>;
 
     async fn resume(&self, agent_id: &OwnedAgentId, force: bool) -> anyhow::Result<()>;
 
@@ -1249,14 +1246,42 @@ pub trait TestDsl {
         idempotency_key: &golem_common::model::InvocationId,
     ) -> anyhow::Result<bool>;
 
+    /// Lists the node at `path` of the agent and gives where the listing found the files. Without
+    /// `latest`, an unloaded or failed agent lists its newest filesystem snapshot; with `latest`,
+    /// an agent that can run is loaded and lists its live files.
+    async fn list_files(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)>;
+
     async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>>;
+    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
+        Ok(self.list_files(agent_id, path, false).await?.1)
+    }
 
-    async fn get_file_contents(&self, agent_id: &OwnedAgentId, path: &str)
-    -> anyhow::Result<Bytes>;
+    /// Reads the file at `path` of the agent and gives where the read found it. Without `latest`,
+    /// an unloaded agent gives the file of its newest filesystem snapshot; with `latest`, an agent
+    /// that can run is loaded and gives its live file. An agent that cannot run (failed, exited or
+    /// never-live) gives the file of its newest filesystem snapshot in both modes.
+    async fn read_file(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)>;
+
+    async fn get_file_contents(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+    ) -> anyhow::Result<Bytes> {
+        Ok(self.read_file(agent_id, path, false).await?.1)
+    }
 
     /// Forks the agent at `oplog_index` into a new agent of the same type and environment.
     /// Golem issues the ID of the new agent.
@@ -2010,7 +2035,9 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
         } => format!("Agent {agent_id} has another key than the requested {requested_key}"),
         WorkerExecutorError::ShardingNotReady => "Sharing not ready".to_string(),
         error @ (WorkerExecutorError::InvocationCancelled
-        | WorkerExecutorError::CannotCancelRunningInvocation) => error.to_string(),
+        | WorkerExecutorError::CannotCancelRunningInvocation
+        | WorkerExecutorError::PendingBoundFull { .. }
+        | WorkerExecutorError::ReentrantCall { .. }) => error.to_string(),
         WorkerExecutorError::FileSystemError { reason, .. } => {
             format!("File system error: {}", reason)
         }

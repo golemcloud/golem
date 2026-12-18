@@ -17,10 +17,10 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::stream_session_expiry_poli
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AppendToStreamSlotRequest, CreateStreamSessionRequest, CreateStreamSessionSuccess,
     ExternalStreamProducer, ForkStreamSlotRequest, ForkStreamSlotResponse, ForkStreamSlotSuccess,
-    ReadStreamSlotRequest, ReadStreamSlotSuccess, StreamSessionCreationIntent,
-    StreamSessionExpiryPolicy, StreamSlotReadAdmission, TypedStreamSlotItems,
-    append_to_stream_slot_request, append_to_stream_slot_response, create_stream_session_response,
-    fork_stream_slot_response, read_stream_slot_response, stream_slot_item,
+    ReadStreamSlotRequest, ReadStreamSlotSuccess, StreamSessionExpiryPolicy,
+    StreamSlotReadAdmission, TypedStreamSlotItems, append_to_stream_slot_request,
+    append_to_stream_slot_response, create_stream_session_response, fork_stream_slot_response,
+    read_stream_slot_response, stream_slot_item,
 };
 use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
@@ -260,6 +260,7 @@ impl Rpc for StreamingRemoteRpc {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &golem_common::model::caller::Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -267,7 +268,7 @@ impl Rpc for StreamingRemoteRpc {
         golem_service_base::error::worker_executor::WorkerExecutorError,
     > {
         self.inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 
@@ -280,6 +281,7 @@ impl Rpc for StreamingRemoteRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -293,6 +295,7 @@ impl Rpc for StreamingRemoteRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -333,6 +336,7 @@ impl Rpc for StreamingRemoteRpc {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         key: Option<IdempotencyKey>,
@@ -348,6 +352,7 @@ impl Rpc for StreamingRemoteRpc {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 key,
@@ -369,6 +374,7 @@ impl Rpc for StreamingRemoteRpc {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
@@ -386,6 +392,7 @@ impl Rpc for StreamingRemoteRpc {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 card,
@@ -409,6 +416,7 @@ impl Rpc for StreamingRemoteRpc {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
@@ -431,6 +439,7 @@ impl Rpc for StreamingRemoteRpc {
                     env,
                     stack,
                     callee_caller,
+                    ancestors,
                     config,
                     auth,
                     card,
@@ -453,6 +462,7 @@ impl Rpc for StreamingRemoteRpc {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 card,
@@ -494,6 +504,7 @@ impl Rpc for StreamingRemoteRpc {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -510,6 +521,7 @@ impl Rpc for StreamingRemoteRpc {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
             )
@@ -597,9 +609,20 @@ impl SlotSession {
             route_scope: ROUTE_SCOPE.into(),
             public_session_id: self.session.clone(),
             expiry_policy: expiry.map(|kind| StreamSessionExpiryPolicy { kind: Some(kind) }),
-            creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(start),
         })
+    }
+
+    /// A read of the `input` slot that refreshes the session's expiry, decided on the
+    /// invocation `invocation_key`.
+    fn touching_read(
+        &self,
+        invocation_key: Option<golem_schema::proto::golem::common::Uuid>,
+    ) -> ReadStreamSlotRequest {
+        ReadStreamSlotRequest {
+            invocation_key,
+            ..self.read(StreamSlotReadAdmission::TouchingOriginGet)
+        }
     }
 
     /// A read of the `input` slot with `admission`, which returns no items.
@@ -895,11 +918,7 @@ async fn create_and_read_phase(
         ));
     }
     tokio::time::sleep(CLOCK_TICK).await;
-    let touched = read_success(
-        executor,
-        slot.read(StreamSlotReadAdmission::TouchingOriginGet),
-    )
-    .await?;
+    let touched = read_success(executor, slot.touching_read(created.invocation_key)).await?;
     let touched_deadline = touched.expiry_deadline_millis.unwrap();
     assert_eq!(touched_deadline, initial_deadline);
     tokio::time::sleep(CLOCK_TICK).await;
@@ -1374,8 +1393,9 @@ async fn fork_limit_phase(executor: &TestWorkerExecutor, fork: &ExportFork) -> a
     Ok(())
 }
 
-/// A session queued behind the open session of the source expires without starting, and a
-/// scheduled expiry that is due while the executor is down is committed after the restart.
+/// A session queued behind the open session of the source expires without starting and is not
+/// created again, and a scheduled expiry that is due while the executor is down is committed
+/// after the restart.
 async fn expiry_phases(
     executor: TestWorkerExecutor,
     deps: &WorkerExecutorTestDependencies,
@@ -1458,8 +1478,26 @@ async fn expiry_phases(
         expired,
         read_stream_slot_response::Result::NotFound(_)
     ));
-    let recreated = create_session(&executor, expired_request).await?;
-    assert_ne!(recreated.invocation_key, first.invocation_key);
+    // An expired session stays expired: a creating request answers as for an unknown session.
+    let recreated = executor
+        .client
+        .clone()
+        .create_stream_session(expired_request)
+        .await?
+        .into_inner()
+        .result;
+    assert!(
+        matches!(
+            &recreated,
+            Some(create_stream_session_response::Result::Failure(failure))
+                if matches!(
+                    &failure.error,
+                    Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvalidRequest(error))
+                        if error.details.starts_with("NotFound:")
+                )
+        ),
+        "an expired session was created again: {recreated:?}"
+    );
 
     let restart_slot = SlotSession {
         session: Uuid::new_v4().to_string(),
@@ -1751,18 +1789,23 @@ async fn sliding_expiry_refreshes_are_coalesced(
         assert_eq!(response.expiry_deadline_millis, Some(initial_deadline));
     }
 
-    let touched = read_success(
-        &executor,
-        slot.read(StreamSlotReadAdmission::TouchingOriginGet),
-    )
-    .await?;
+    // A touching read decided on another invocation finds nothing and refreshes nothing.
+    let stale = slot.touching_read(Some(Uuid::new_v4().into()));
+    assert!(matches!(
+        read_slot(&executor, stale).await?,
+        read_stream_slot_response::Result::NotFound(_)
+    ));
+    let head = read_success(&executor, slot.read(StreamSlotReadAdmission::Head)).await?;
+    assert_eq!(
+        head.expiry_deadline_millis,
+        Some(initial_deadline),
+        "a touching read of another invocation must not refresh the session"
+    );
+
+    let touched = read_success(&executor, slot.touching_read(created.invocation_key)).await?;
     let touched_deadline = touched.expiry_deadline_millis.unwrap();
     assert!(touched_deadline > initial_deadline);
-    let suppressed = read_success(
-        &executor,
-        slot.read(StreamSlotReadAdmission::TouchingOriginGet),
-    )
-    .await?;
+    let suppressed = read_success(&executor, slot.touching_read(created.invocation_key)).await?;
     assert_eq!(suppressed.expiry_deadline_millis, Some(touched_deadline));
 
     let append = slot.append("refresh", 0)?;
@@ -2316,6 +2359,194 @@ async fn expiry_after_start_cancels_session_streams(
         }),
         "the expiry of a started session did not cancel its input stream"
     );
+    Ok(())
+}
+
+/// A head read is the lookup before the caller's access decision: it answers a due session as
+/// not found and writes nothing. A touching read decided on another invocation also writes
+/// nothing, while a touching read decided on the session's invocation commits the expiry.
+#[test]
+#[timeout("120s")]
+async fn only_a_decided_read_commits_a_due_expiry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The scheduler does not run during the test, so only a read can commit the expiry.
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.scheduler.refresh_interval = Duration::from_secs(3600);
+        })),
+        ..local_resume(WorkerServiceOptions::default()).await?
+    };
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, component, overrides).await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "head-read-of-due-session"),
+        )
+        .await?;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    let created = create_session(
+        &executor,
+        slot.create(
+            &executor,
+            &component,
+            Some(ExpiryKind::TtlSeconds(EXPIRED_TTL_SECONDS)),
+        )?,
+    )
+    .await?;
+    let key: InvocationId = created.invocation_key.unwrap().into();
+    let expiry_records = |records: Vec<StreamSessionRecord>| {
+        records
+            .into_iter()
+            .filter(|record| {
+                matches!(record, StreamSessionRecord::Expired(record) if record.session_key == key)
+                    || matches!(record, StreamSessionRecord::CancelRequested(record)
+                        if record.session_key.idempotency_key() == &key)
+            })
+            .count()
+    };
+
+    for name in ["input", ""] {
+        let head = read_slot(
+            &executor,
+            ReadStreamSlotRequest {
+                slot: name.into(),
+                ..slot.read(StreamSlotReadAdmission::Head)
+            },
+        )
+        .await?;
+        assert!(
+            matches!(head, read_stream_slot_response::Result::NotFound(_)),
+            "{name}: {head:?}"
+        );
+    }
+    assert_eq!(
+        expiry_records(executor.stream_session_records(&agent).await?),
+        0
+    );
+
+    let stale = read_slot(&executor, slot.touching_read(Some(Uuid::new_v4().into()))).await?;
+    assert!(
+        matches!(stale, read_stream_slot_response::Result::NotFound(_)),
+        "{stale:?}"
+    );
+    assert_eq!(
+        expiry_records(executor.stream_session_records(&agent).await?),
+        0,
+        "a read decided on another invocation committed the expiry"
+    );
+
+    let touched = read_slot(&executor, slot.touching_read(created.invocation_key)).await?;
+    assert!(
+        matches!(touched, read_stream_slot_response::Result::NotFound(_)),
+        "{touched:?}"
+    );
+    wait_session_expired(&executor, &agent, key).await?;
+    Ok(())
+}
+
+/// A creation that names an agent fingerprint creates the session only on that incarnation: a
+/// missing agent or another incarnation fails as not found and creates nothing.
+#[test]
+#[timeout("120s")]
+async fn session_creation_with_an_expected_fingerprint_requires_that_incarnation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        local_resume(WorkerServiceOptions::default()).await?,
+    )
+    .await?;
+    let refused = |request: CreateStreamSessionRequest| {
+        let executor = &executor;
+        async move {
+            let result = executor
+                .client
+                .clone()
+                .create_stream_session(request)
+                .await?
+                .into_inner()
+                .result;
+            anyhow::ensure!(
+                matches!(
+                    result,
+                    Some(create_stream_session_response::Result::Failure(_))
+                ) && format!("{result:?}").contains("AgentNotFound"),
+                "{result:?}"
+            );
+            Ok(())
+        }
+    };
+    let with_fingerprint = |mut request: CreateStreamSessionRequest, fingerprint: Uuid| {
+        request
+            .invocation
+            .as_mut()
+            .unwrap()
+            .expected_callee_fingerprint = Some(fingerprint.into());
+        request
+    };
+
+    let missing = executor.keyed_agent_id(
+        component.environment_id,
+        &agent_key!("DurableStreamAgent", "expected-fingerprint-missing"),
+    )?;
+    let slot = SlotSession {
+        agent: missing.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    refused(with_fingerprint(
+        slot.create(&executor, &component, None)?,
+        Uuid::new_v4(),
+    ))
+    .await?;
+    assert_eq!(executor.get_worker_metadata_opt(&missing).await?, None);
+
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "expected-fingerprint-existing"),
+        )
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&agent).await?.fingerprint;
+    let slot = SlotSession {
+        agent: agent.agent_id,
+        environment_id: component.environment_id,
+        session: Uuid::new_v4().to_string(),
+    };
+    refused(with_fingerprint(
+        slot.create(&executor, &component, None)?,
+        Uuid::new_v4(),
+    ))
+    .await?;
+    assert!(executor.stream_session_records(&agent).await?.is_empty());
+
+    create_session(
+        &executor,
+        with_fingerprint(slot.create(&executor, &component, None)?, fingerprint.0),
+    )
+    .await?;
+    assert!(!executor.stream_session_records(&agent).await?.is_empty());
     Ok(())
 }
 

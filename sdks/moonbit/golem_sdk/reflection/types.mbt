@@ -36,6 +36,9 @@ pub(all) enum AgentRpcError {
   Cancelled(String)
   /// A cancellation found the invocation already running.
   CannotCancelRunning(String)
+  /// The call would wait for an invocation of its target that the call itself
+  /// descends from, so it would never run.
+  ReentrantCall(String)
 }
 
 ///|
@@ -87,6 +90,7 @@ fn rpc_error(error : @types.RpcError) -> ReflectError {
       Cancelled(message) => AgentRpcError::Cancelled(message)
       CannotCancelRunning(message) =>
         AgentRpcError::CannotCancelRunning(message)
+      ReentrantCall(message) => AgentRpcError::ReentrantCall(message)
       RemoteAgentError(error) =>
         match @model.sanitize_agent_error(error) {
           InvalidInput(message) => AgentRpcError::InvalidInput(message)

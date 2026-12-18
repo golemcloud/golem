@@ -417,6 +417,9 @@ const (
 	RemoteToolError
 	// RemoteResourceExhausted means a quota or limit stopped the call.
 	RemoteResourceExhausted
+	// RemoteReentrantCall means the call would wait for an invocation of its
+	// target that the call itself descends from, so it would never run.
+	RemoteReentrantCall
 )
 
 func (k RemoteCallErrorKind) String() string {
@@ -425,6 +428,8 @@ func (k RemoteCallErrorKind) String() string {
 		return "cancelled"
 	case RemoteCannotCancelRunning:
 		return "cannot cancel running"
+	case RemoteReentrantCall:
+		return "reentrant call"
 	case RemoteDenied:
 		return "denied"
 	case RemoteNotFound:
@@ -500,6 +505,8 @@ func rpcErrorToGo(target, method string, e types.RpcError) error {
 			err.Cause = toolErrorToGo(e.RemoteToolError())
 		}
 		err.Message = err.Cause.Error()
+	case types.RpcErrorReentrantCall:
+		err.Kind, err.Message = RemoteReentrantCall, e.ReentrantCall()
 	default:
 		panic(fmt.Sprintf("golem: unhandled rpc-error case %d", e.Tag()))
 	}

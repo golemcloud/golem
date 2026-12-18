@@ -67,6 +67,9 @@
       "$ref": "#/definitions/invocation.list"
     },
     {
+      "$ref": "#/definitions/invocation.trace"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -85,9 +88,6 @@
       "$ref": "#/definitions/agent.get"
     },
     {
-      "$ref": "#/definitions/agent.interrupt"
-    },
-    {
       "$ref": "#/definitions/agent.invoke"
     },
     {
@@ -97,6 +97,12 @@
       "$ref": "#/definitions/agent.list"
     },
     {
+      "$ref": "#/definitions/agent.log"
+    },
+    {
+      "$ref": "#/definitions/agent.log-page"
+    },
+    {
       "$ref": "#/definitions/agent.oplog"
     },
     {
@@ -104,6 +110,12 @@
     },
     {
       "$ref": "#/definitions/agent.oplog-export-header"
+    },
+    {
+      "$ref": "#/definitions/agent.oplog-export-agent"
+    },
+    {
+      "$ref": "#/definitions/agent.oplog-export-link"
     },
     {
       "$ref": "#/definitions/agent.oplog-export-entry"
@@ -1914,6 +1926,19 @@
       },
       "additionalProperties": false
     },
+    "invocation.trace": {
+      "type": "object",
+      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation trace",
+      "required": ["$type", "root", "complete"],
+      "properties": {
+        "$type": { "const": "invocation.trace" },
+        "root": { "$ref": "#/definitions/CallTreeNode" },
+        "complete": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
     "agent.create": {
       "type": "object",
       "description": "Single structured output document emitted by `golem agent create`: the ID and fingerprint of the created agent.",
@@ -2015,7 +2040,8 @@
         "agentId",
         "path",
         "outputPath",
-        "bytes"
+        "bytes",
+        "source"
       ],
       "properties": {
         "$type": {
@@ -2037,6 +2063,9 @@
         "bytes": {
           "type": "integer",
           "minimum": 0
+        },
+        "source": {
+          "$ref": "#/definitions/AgentFileSource"
         }
       },
       "additionalProperties": false
@@ -2048,11 +2077,15 @@
       "x-golem-command": "agent files",
       "required": [
         "$type",
+        "source",
         "nodes"
       ],
       "properties": {
         "$type": {
           "const": "agent.files"
+        },
+        "source": {
+          "$ref": "#/definitions/AgentFileSource"
         },
         "nodes": {
           "type": "array",
@@ -2082,30 +2115,6 @@
         },
         "precise": {
           "type": "boolean"
-        }
-      },
-      "additionalProperties": false
-    },
-    "agent.interrupt": {
-      "type": "object",
-      "description": "Single structured output document emitted by `golem agent interrupt`.",
-      "x-golem-output-mode": "single",
-      "x-golem-command": "agent interrupt",
-      "required": [
-        "$type",
-        "interrupted",
-        "agentId"
-      ],
-      "properties": {
-        "$type": {
-          "const": "agent.interrupt"
-        },
-        "interrupted": {
-          "type": "boolean"
-        },
-        "agentId": {
-          "type": "string",
-          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -2208,6 +2217,81 @@
       },
       "additionalProperties": false
     },
+    "agent.log": {
+      "type": "object",
+      "description": "One document emitted per recorded output entry by `golem agent log` in structured formats: one write to stdout or stderr, or one `wasi:logging` record, as the agent's oplog recorded it. Parse stdout as a sequence of documents, not as one array or object.",
+      "x-golem-output-mode": "stream",
+      "x-golem-command": "agent log",
+      "required": [
+        "$type",
+        "oplogIndex",
+        "timestamp",
+        "kind",
+        "level",
+        "context",
+        "message"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.log"
+        },
+        "oplogIndex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timestamp": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/AgentLogEntryKind"
+        },
+        "invocationId": {
+          "type": "string",
+          "description": "The invocation that wrote the entry; absent for output written outside any invocation, and for an omitted entry."
+        },
+        "level": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The size in bytes of an entry that the page omitted because it is larger than the server limit. Present only for the `omitted` kind; `golem agent oplog --from <oplogIndex>` reads the entry."
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.log-page": {
+      "type": "object",
+      "description": "One page of an agent's recorded output, emitted by `golem agent log --page`. Each entry is the `agent.log` document that `golem agent log` streams for it. A page can be empty and still have a cursor, when the server's scan budget ended the read before an entry.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent log",
+      "required": [
+        "$type",
+        "entries"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.log-page"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/agent.log"
+          }
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when the oplog has entries after this page. Pass it back unchanged as `--cursor`."
+        }
+      },
+      "additionalProperties": false
+    },
     "agent.list": {
       "type": "object",
       "description": "Single structured output document emitted by `golem agent list`.",
@@ -2302,7 +2386,7 @@
     },
     "agent.oplog-export-header": {
       "type": "object",
-      "description": "The header of an obfuscated oplog export by `golem agent oplog --obfuscate` in structured formats: the keep flags, whether a query filtered the entries, and the root agent reference. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
+      "description": "The header of an obfuscated oplog export by `golem agent oplog --obfuscate` in structured formats: the keep flags, whether a query filtered the entries, and the root agent reference. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A graph export walks depth first: it writes an `agent.oplog-export-agent` document before the entries of each agent, and an `agent.oplog-export-link` document after the entry that records each link. After the link of a followed call come the agent document of the callee, the entries of the invocation that the call started and then the agent document of the caller again. A graph export writes the coverage document also when a read failed for an unexpected reason, and then exits with an error. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
       "x-golem-output-mode": "multi-document",
       "x-golem-command": "agent oplog",
       "required": [
@@ -2349,7 +2433,7 @@
     },
     "agent.oplog-export-entry": {
       "type": "object",
-      "description": "One oplog entry of an obfuscated oplog export by `golem agent oplog --obfuscate`: either a rendered `body` or an `omitted` marker. `attribution` is present only for an entry attributed to an entity. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
+      "description": "One oplog entry of an obfuscated oplog export by `golem agent oplog --obfuscate`: either a rendered `body` or an `omitted` marker. `attribution` is present only for an entry attributed to an entity. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A graph export walks depth first: it writes an `agent.oplog-export-agent` document before the entries of each agent, and an `agent.oplog-export-link` document after the entry that records each link. After the link of a followed call come the agent document of the callee, the entries of the invocation that the call started and then the agent document of the caller again. A graph export writes the coverage document also when a read failed for an unexpected reason, and then exits with an error. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
       "oneOf": [
         {
           "required": [
@@ -2396,9 +2480,74 @@
       },
       "additionalProperties": false
     },
+    "agent.oplog-export-agent": {
+      "type": "object",
+      "description": "The agent of the `agent.oplog-export-entry` documents that follow in a graph export of `golem agent oplog`, up to the next agent document: the agent, the depth of its invocation from the root and the call that started the invocation. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A graph export walks depth first: it writes an `agent.oplog-export-agent` document before the entries of each agent, and an `agent.oplog-export-link` document after the entry that records each link. After the link of a followed call come the agent document of the callee, the entries of the invocation that the call started and then the agent document of the caller again. A graph export writes the coverage document also when a read failed for an unexpected reason, and then exits with an error. Parse stdout as a sequence of documents, not as one array or object.",
+      "x-golem-output-mode": "multi-document",
+      "x-golem-command": "agent oplog",
+      "required": [
+        "$type",
+        "agent",
+        "depth"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.oplog-export-agent"
+        },
+        "agent": {
+          "$ref": "#/definitions/ReportAgentRef"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The number of calls from the root to the invocation along the walk."
+        },
+        "call": {
+          "$ref": "#/definitions/OplogExportCallRef"
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.oplog-export-link": {
+      "type": "object",
+      "description": "A link that an entry of the agent of the current `agent.oplog-export-agent` document records to another agent, or to the agent itself, in a graph export of `golem agent oplog`. It follows the entry that records it; the link of a trigger or a schedule follows the `End` of the call. `notExported` is absent when the report holds the callee invocation, and for a link that starts no invocation. Only `rpcInvoke` and `rpcScheduled` links have `pairing`. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A graph export walks depth first: it writes an `agent.oplog-export-agent` document before the entries of each agent, and an `agent.oplog-export-link` document after the entry that records each link. After the link of a followed call come the agent document of the callee, the entries of the invocation that the call started and then the agent document of the caller again. A graph export writes the coverage document also when a read failed for an unexpected reason, and then exits with an error. Parse stdout as a sequence of documents, not as one array or object.",
+      "x-golem-output-mode": "multi-document",
+      "x-golem-command": "agent oplog",
+      "required": [
+        "$type",
+        "target",
+        "oplogIndex",
+        "kind"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.oplog-export-link"
+        },
+        "target": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent ID of the target, in clear and without its agent type."
+        },
+        "oplogIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The index of the entry that records the target: the `Start` of a call."
+        },
+        "kind": {
+          "$ref": "#/definitions/OplogExportLinkKind"
+        },
+        "notExported": {
+          "$ref": "#/definitions/OplogExportNotExportedReason"
+        },
+        "pairing": {
+          "$ref": "#/definitions/OplogExportPairing"
+        }
+      },
+      "additionalProperties": false
+    },
     "agent.oplog-export-coverage": {
       "type": "object",
-      "description": "The coverage of an obfuscated oplog export by `golem agent oplog --obfuscate`: the entries and values that the report does not show in full. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
+      "description": "The coverage of an obfuscated oplog export by `golem agent oplog --obfuscate`: the entries and values that the report does not show in full. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A graph export walks depth first: it writes an `agent.oplog-export-agent` document before the entries of each agent, and an `agent.oplog-export-link` document after the entry that records each link. After the link of a followed call come the agent document of the callee, the entries of the invocation that the call started and then the agent document of the caller again. A graph export writes the coverage document also when a read failed for an unexpected reason, and then exits with an error. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
       "x-golem-output-mode": "multi-document",
       "x-golem-command": "agent oplog",
       "required": [
@@ -2434,6 +2583,23 @@
           "items": {
             "type": "string"
           }
+        },
+        "followRpc": {
+          "$ref": "#/definitions/OplogExportFollowRpc"
+        },
+        "truncatedAgents": {
+          "$ref": "#/definitions/OplogExportTruncatedAgentList"
+        },
+        "notExported": {
+          "$ref": "#/definitions/OplogExportNotExportedLinkList",
+          "description": "A capped summary of the links with `notExported`; the `agent.oplog-export-link` documents carry the outcome of every link."
+        },
+        "linksUnknown": {
+          "$ref": "#/definitions/OplogExportLinksUnknownRefList"
+        },
+        "notPaired": {
+          "$ref": "#/definitions/OplogExportNotPairedCallList",
+          "description": "A capped summary of the call links that have no paired callee invocation; the `agent.oplog-export-link` documents carry the pairing of every link."
         }
       },
       "additionalProperties": false
@@ -2696,8 +2862,7 @@
         {
           "type": "object",
           "required": [
-            "kind",
-            "token"
+            "kind"
           ],
           "properties": {
             "kind": {
@@ -2722,8 +2887,7 @@
         {
           "type": "object",
           "required": [
-            "kind",
-            "token"
+            "kind"
           ],
           "properties": {
             "kind": {
@@ -2748,8 +2912,7 @@
         {
           "type": "object",
           "required": [
-            "kind",
-            "token"
+            "kind"
           ],
           "properties": {
             "kind": {
@@ -2758,6 +2921,14 @@
             "length": {
               "type": "integer",
               "minimum": 0
+            },
+            "elements": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              }
             },
             "token": {
               "$ref": "#/definitions/ReportToken"
@@ -2769,8 +2940,7 @@
           "type": "object",
           "required": [
             "kind",
-            "scalarKind",
-            "token"
+            "scalarKind"
           ],
           "properties": {
             "kind": {
@@ -2802,8 +2972,7 @@
         {
           "type": "object",
           "required": [
-            "kind",
-            "token"
+            "kind"
           ],
           "properties": {
             "kind": {
@@ -3136,12 +3305,18 @@
     "OplogExportOmittedEntryRef": {
       "type": "object",
       "required": [
+        "agentId",
         "index",
         "kind",
         "size",
         "reason"
       ],
       "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent whose entry the item names, in clear and without its agent type."
+        },
         "index": {
           "type": "integer",
           "minimum": 0
@@ -3162,10 +3337,16 @@
     "OplogExportStartUnknownRef": {
       "type": "object",
       "required": [
+        "agentId",
         "index",
         "startIndex"
       ],
       "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent whose entry the item names, in clear and without its agent type."
+        },
         "index": {
           "type": "integer",
           "minimum": 0
@@ -3180,10 +3361,16 @@
     "OplogExportSchemaLessRpcValueRef": {
       "type": "object",
       "required": [
+        "agentId",
         "index",
         "path"
       ],
       "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent whose entry the item names, in clear and without its agent type."
+        },
         "index": {
           "type": "integer",
           "minimum": 0
@@ -3198,10 +3385,16 @@
       "type": "object",
       "description": "A payload of a known host function whose type differs from the type that the CLI expects. The whole payload is tokens.",
       "required": [
+        "agentId",
         "index",
         "direction"
       ],
       "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent whose entry the item names, in clear and without its agent type."
+        },
         "index": {
           "type": "integer",
           "minimum": 0
@@ -3212,6 +3405,313 @@
             "request",
             "response"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportLinkKind": {
+      "type": "string",
+      "description": "How an entry links its agent to another agent: an awaited or triggered call (`rpcInvoke`), a scheduled call (`rpcScheduled`), a call that the host denied before it ran (`rpcRejected`), a client that creates its target (`rpcCreate`), a client that binds to an existing incarnation (`rpcActivate`), one side of a fork (`fork`), or the agent that created the agent or called the invocation (`parent`).",
+      "enum": [
+        "rpcInvoke",
+        "rpcScheduled",
+        "rpcRejected",
+        "rpcCreate",
+        "rpcActivate",
+        "fork",
+        "parent"
+      ]
+    },
+    "OplogExportNotExportedReason": {
+      "type": "string",
+      "description": "Why the report does not hold the callee invocation of a link. A `rpcCreate`, `rpcActivate`, `fork` or `rpcRejected` link starts no invocation and has no reason. `depth`: the call is at the requested depth. `unavailable`: the user may not read the target, or the target does not exist; the two look the same. `limit`: the export reached the largest number of agents. `replaced`: the target's current incarnation, which the user may read, is not the incarnation that the call reached: its fingerprint is not the one that the caller's history recorded before the call, or it does not derive the invocation ID that the callee accepted. `notFollowed`: a `parent` link; an oplog records the calling agent, but not the calling invocation, so the export does not follow it. `tooLarge`: the `Create` entry of the target is larger than `--max-entry-bytes`. `readFailed`: a read of the target failed for another reason, and the export exits with an error.",
+      "enum": [
+        "depth",
+        "unavailable",
+        "limit",
+        "replaced",
+        "notFollowed",
+        "tooLarge",
+        "readFailed"
+      ]
+    },
+    "OplogExportNotPairedReason": {
+      "type": "string",
+      "description": "Why a call link has no paired callee invocation. `notExported`: the link has `notExported`. `incomplete`: the export cannot tell which invocation the call started: it did not read the `End` of a trigger or a schedule, the caller's history recorded no fingerprint of the callee before an awaited call whose invocation the callee does not hold, or an entry that the export needed stays omitted. `noMatch`: the callee holds no start of the invocation of the call: it is pending or scheduled, or it never arrived.",
+      "enum": [
+        "notExported",
+        "incomplete",
+        "noMatch"
+      ]
+    },
+    "OplogExportTruncationReason": {
+      "type": "string",
+      "description": "Why the export stopped reading an agent. `changed`: the agent was deleted and created again during the export. `unavailable`: a later read found no agent, because the agent was deleted or the user may no longer read it. `readFailed`: a later read failed for another reason, and the export exits with an error.",
+      "enum": [
+        "changed",
+        "unavailable",
+        "readFailed"
+      ]
+    },
+    "OplogExportPairing": {
+      "description": "The callee invocation of an `rpcInvoke` or `rpcScheduled` link. `paired`: the callee invocation follows the link. The report makes no revision verdict.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "calleeIndex"
+          ],
+          "properties": {
+            "kind": {
+              "const": "paired"
+            },
+            "calleeIndex": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The index of the callee's `AgentInvocationStarted` entry."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "notPaired"
+            },
+            "reason": {
+              "$ref": "#/definitions/OplogExportNotPairedReason"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "OplogExportCallRef": {
+      "type": "object",
+      "description": "The entry of a call in the history of the caller.",
+      "required": [
+        "callerAgentId",
+        "callerIndex"
+      ],
+      "properties": {
+        "callerAgentId": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The agent ID of the caller, in clear and without its agent type."
+        },
+        "callerIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The index of the call's `Start` entry."
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportFollowRpc": {
+      "type": "object",
+      "required": [
+        "requested",
+        "reached"
+      ],
+      "properties": {
+        "requested": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The depth that the export was asked to follow."
+        },
+        "reached": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The largest depth of an exported invocation."
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportTruncatedAgent": {
+      "type": "object",
+      "description": "An exported agent whose history, or whose callee invocation, the report holds only up to `lastExportedIndex`.",
+      "required": [
+        "agentId",
+        "reason"
+      ],
+      "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "lastExportedIndex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "$ref": "#/definitions/OplogExportTruncationReason"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportNotExportedLink": {
+      "type": "object",
+      "required": [
+        "sourceAgentId",
+        "oplogIndex",
+        "target",
+        "kind",
+        "reason"
+      ],
+      "properties": {
+        "sourceAgentId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "oplogIndex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "target": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "kind": {
+          "$ref": "#/definitions/OplogExportLinkKind"
+        },
+        "reason": {
+          "$ref": "#/definitions/OplogExportNotExportedReason"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportLinksUnknownRef": {
+      "type": "object",
+      "description": "An entry that stayed omitted, or whose links did not decode, and that can hold a link that the export could not read.",
+      "required": [
+        "agentId",
+        "index",
+        "kind"
+      ],
+      "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "description": "The entry type of the entry."
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportNotPairedCall": {
+      "type": "object",
+      "required": [
+        "callerAgentId",
+        "callerIndex",
+        "reason"
+      ],
+      "properties": {
+        "callerAgentId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "callerIndex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "$ref": "#/definitions/OplogExportNotPairedReason"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportTruncatedAgentList": {
+      "type": "object",
+      "description": "The first 100 items of a coverage list; `discovered` counts every item.",
+      "required": [
+        "shown",
+        "discovered"
+      ],
+      "properties": {
+        "shown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportTruncatedAgent"
+          }
+        },
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportNotExportedLinkList": {
+      "type": "object",
+      "description": "The first 100 items of a coverage list; `discovered` counts every item.",
+      "required": [
+        "shown",
+        "discovered"
+      ],
+      "properties": {
+        "shown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportNotExportedLink"
+          }
+        },
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportLinksUnknownRefList": {
+      "type": "object",
+      "description": "The first 100 items of a coverage list; `discovered` counts every item.",
+      "required": [
+        "shown",
+        "discovered"
+      ],
+      "properties": {
+        "shown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportLinksUnknownRef"
+          }
+        },
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportNotPairedCallList": {
+      "type": "object",
+      "description": "The first 100 items of a coverage list; `discovered` counts every item.",
+      "required": [
+        "shown",
+        "discovered"
+      ],
+      "properties": {
+        "shown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportNotPairedCall"
+          }
+        },
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -4633,6 +5133,7 @@
       "required": [
         "$type",
         "deploymentDiff",
+        "deploymentVersion",
         "environmentSetup",
         "toolPublications",
         "uploadSizes"
@@ -4649,6 +5150,10 @@
         },
         "uploadSizes": {
           "$ref": "#/definitions/UploadSizes"
+        },
+        "deploymentVersion": {
+          "description": "The version that the manifest's version source resolves to, or null when the manifest has no version source or the source resolves to an empty version, such as an empty Git staticFallback.",
+          "type": ["string", "null"]
         },
         "environmentSetup": {
           "oneOf": [
@@ -4761,6 +5266,7 @@
         "environmentId",
         "exports",
         "agentTypes",
+        "oplogProcessorConfig",
         "agentTypeProvisionConfigs",
         "tools",
         "toolMiddlewares",
@@ -4800,6 +5306,7 @@
           "type": "array",
           "items": { "$ref": "#/definitions/AgentType" }
         },
+        "oplogProcessorConfig": { "oneOf": [{ "$ref": "#/definitions/OplogProcessorConfigDeclaration" }, { "type": "null" }] },
         "agentTypeProvisionConfigs": {
           "type": "object",
           "additionalProperties": {
@@ -6620,7 +7127,10 @@
         "name": { "type": "string" },
         "version": { "type": "string" },
         "component": { "type": "string" },
-        "parameters": { "$ref": "#/definitions/StringMap" }
+        "parameters": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/JsonValue" }
+        }
       },
       "additionalProperties": false
     },
@@ -6680,6 +7190,7 @@
         "environmentId",
         "exports",
         "agentTypes",
+        "oplogProcessorConfig",
         "agentTypeProvisionConfigs",
         "tools",
         "toolMiddlewares",
@@ -6694,6 +7205,7 @@
         "environmentId": { "type": "string" },
         "exports": { "type": "array", "items": { "type": "string" } },
         "agentTypes": { "type": "array", "items": { "$ref": "#/definitions/AgentType" } },
+        "oplogProcessorConfig": { "oneOf": [{ "$ref": "#/definitions/OplogProcessorConfigDeclaration" }, { "type": "null" }] },
         "agentTypeProvisionConfigs": { "type": "object", "additionalProperties": { "$ref": "#/definitions/AgentTypeProvisionConfig" } },
         "tools": {
           "type": "object",
@@ -6704,6 +7216,15 @@
           "additionalProperties": { "$ref": "#/definitions/ToolMiddlewareDeploymentMetadata" }
         },
         "files": { "type": "array", "items": { "$ref": "#/definitions/InitialAgentFile" } }
+      },
+      "additionalProperties": false
+    },
+    "OplogProcessorConfigDeclaration": {
+      "type": "object",
+      "required": ["schema", "fields"],
+      "properties": {
+        "schema": { "$ref": "#/definitions/SchemaGraph" },
+        "fields": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclarationSchema" } }
       },
       "additionalProperties": false
     },
@@ -7463,6 +7984,40 @@
       "type": "string",
       "enum": ["read-only", "read-write"]
     },
+    "AgentFileSource": {
+      "description": "Where a file read or a file listing found the files: the live files of the agent, or the filesystem snapshot whose record is at `oplogIndex`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "live"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "oplogIndex"
+          ],
+          "properties": {
+            "kind": {
+              "const": "snapshot"
+            },
+            "oplogIndex": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
     "CardId": {
       "type": "string",
       "format": "uuid"
@@ -7478,6 +8033,16 @@
           "items": { "type": "integer", "minimum": 0, "maximum": 255 }
         },
         "generation": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "PublicAgentAncestors": {
+      "type": "object",
+      "required": ["agentId", "invocationIds", "agentWork"],
+      "properties": {
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "invocationIds": { "type": "array", "items": { "type": "string" } },
+        "agentWork": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -7952,6 +8517,7 @@
         { "$ref": "#/definitions/PublicOplogEntryRolledBackRemoteTransaction" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshot" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntryPeriodicSnapshotRejections" },
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
         { "$ref": "#/definitions/PublicOplogEntryRpcWaiterRegistered" },
         { "$ref": "#/definitions/PublicOplogEntryRpcWaitersWoken" },
@@ -7968,7 +8534,9 @@
         { "$ref": "#/definitions/PublicOplogEntryCardTransferStarted" },
         { "$ref": "#/definitions/PublicOplogEntryCardTransferred" },
         { "$ref": "#/definitions/PublicOplogEntryCardRevokedCascade" },
-        { "$ref": "#/definitions/PublicOplogEntryCardTransferConfirmed" }
+        { "$ref": "#/definitions/PublicOplogEntryCardTransferConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntrySimulatedCrash" },
+        { "$ref": "#/definitions/PublicOplogEntryResumeRequested" }
       ]
     },
     "AgentId": {
@@ -8087,18 +8655,20 @@
     },
     "PublicOplogEntryAgentInvocationStarted": {
       "type": "object",
-      "required": ["type", "timestamp", "invocation", "walletPin"],
+      "required": ["type", "timestamp", "invocationId", "invocation", "walletPin", "ancestors"],
       "properties": {
         "type": { "const": "AgentInvocationStarted" },
         "timestamp": { "type": "string" },
+        "invocationId": { "type": "string" },
         "invocation": { "$ref": "#/definitions/PublicAgentInvocation" },
-        "walletPin": { "$ref": "#/definitions/PublicInvocationWalletPin" }
+        "walletPin": { "$ref": "#/definitions/PublicInvocationWalletPin" },
+        "ancestors": { "type": "array", "items": { "$ref": "#/definitions/PublicAgentAncestors" } }
       },
       "additionalProperties": false
     },
     "PublicOplogEntryAgentInvocationFinished": {
       "type": "object",
-      "required": ["type", "timestamp", "invocationId", "result", "consumedFuel", "componentRevision"],
+      "required": ["type", "timestamp", "invocationId", "result", "consumedFuel", "componentRevision", "awaitsSettlement"],
       "properties": {
         "type": { "const": "AgentInvocationFinished" },
         "timestamp": { "type": "string" },
@@ -8106,19 +8676,21 @@
         "result": { "$ref": "#/definitions/PublicAgentInvocationResult" },
         "methodName": { "type": ["string", "null"] },
         "consumedFuel": { "type": "integer" },
-        "componentRevision": { "type": "integer", "minimum": 0 }
+        "componentRevision": { "type": "integer", "minimum": 0 },
+        "awaitsSettlement": { "type": "boolean" }
       },
       "additionalProperties": false
     },
     "PublicOplogEntryAgentInvocationFailed": {
       "type": "object",
-      "required": ["type", "timestamp", "invocationId", "error", "startIndex"],
+      "required": ["type", "timestamp", "invocationId", "error", "startIndex", "awaitsSettlement"],
       "properties": {
         "type": { "const": "AgentInvocationFailed" },
         "timestamp": { "type": "string" },
         "invocationId": { "type": "string" },
         "error": { "type": "string" },
-        "startIndex": { "type": "integer", "minimum": 0 }
+        "startIndex": { "type": "integer", "minimum": 0 },
+        "awaitsSettlement": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -8158,7 +8730,12 @@
     "PublicOplogEntryInterrupted": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Interrupted" } } }] },
     "PublicOplogEntryExited": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Exited" } } }] },
     "PublicOplogEntryRestart": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Restart" } } }] },
-    "PublicOplogEntryResumed": { "allOf": [{ "$ref": "#/definitions/PublicOplogTimestampOnlyEntry" }, { "properties": { "type": { "const": "Resumed" } } }] },
+    "PublicOplogEntryResumed": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester"],
+      "properties": { "type": { "const": "Resumed" }, "timestamp": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] } },
+      "additionalProperties": false
+    },
     "PublicOplogEntryError": {
       "type": "object",
       "required": ["type", "timestamp", "kind", "error", "retryFrom"],
@@ -8177,8 +8754,8 @@
     },
     "PublicOplogEntryPendingAgentInvocation": {
       "type": "object",
-      "required": ["type", "timestamp", "invocation"],
-      "properties": { "type": { "const": "PendingAgentInvocation" }, "timestamp": { "type": "string" }, "invocation": { "$ref": "#/definitions/PublicAgentInvocation" }, "notBefore": { "type": ["string", "null"] } },
+      "required": ["type", "timestamp", "invocation", "ancestors"],
+      "properties": { "type": { "const": "PendingAgentInvocation" }, "timestamp": { "type": "string" }, "invocation": { "$ref": "#/definitions/PublicAgentInvocation" }, "notBefore": { "type": ["string", "null"] }, "ancestors": { "type": "array", "items": { "$ref": "#/definitions/PublicAgentAncestors" } } },
       "additionalProperties": false
     },
     "PublicOplogEntryPendingUpdate": {
@@ -8273,8 +8850,8 @@
     },
     "PublicOplogEntryLog": {
       "type": "object",
-      "required": ["type", "timestamp", "level", "context", "message", "traceContext"],
-      "properties": { "type": { "const": "Log" }, "timestamp": { "type": "string" }, "level": { "$ref": "#/definitions/LogLevel" }, "context": { "type": "string" }, "message": { "type": "string" }, "traceContext": { "oneOf": [{ "$ref": "#/definitions/LogTraceContext" }, { "type": "null" }] } },
+      "required": ["type", "timestamp", "invocationId", "level", "context", "message", "traceContext"],
+      "properties": { "type": { "const": "Log" }, "timestamp": { "type": "string" }, "invocationId": { "type": ["string", "null"] }, "level": { "$ref": "#/definitions/LogLevel" }, "context": { "type": "string" }, "message": { "type": "string" }, "traceContext": { "oneOf": [{ "$ref": "#/definitions/LogTraceContext" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "LogTraceContext": {
@@ -8288,26 +8865,38 @@
     },
     "PublicOplogEntryActivatePlugin": {
       "type": "object",
-      "required": ["type", "timestamp", "plugin"],
-      "properties": { "type": { "const": "ActivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" } },
+      "required": ["type", "timestamp", "plugin", "requester"],
+      "properties": { "type": { "const": "ActivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryDeactivatePlugin": {
       "type": "object",
-      "required": ["type", "timestamp", "plugin"],
-      "properties": { "type": { "const": "DeactivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" } },
+      "required": ["type", "timestamp", "plugin", "requester"],
+      "properties": { "type": { "const": "DeactivatePlugin" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryRevert": {
       "type": "object",
-      "required": ["type", "timestamp", "droppedRegion", "restoredRevision"],
-      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" }, "restoredRevision": { "type": "integer", "minimum": 0 } },
+      "required": ["type", "timestamp", "droppedRegion", "restoredRevision", "requester"],
+      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" }, "restoredRevision": { "type": "integer", "minimum": 0 }, "requester": { "$ref": "#/definitions/PublicCaller" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntrySimulatedCrash": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester"],
+      "properties": { "type": { "const": "SimulatedCrash" }, "timestamp": { "type": "string" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryResumeRequested": {
+      "type": "object",
+      "required": ["type", "timestamp", "requester"],
+      "properties": { "type": { "const": "ResumeRequested" }, "timestamp": { "type": "string" }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntryCancelPendingInvocation": {
       "type": "object",
-      "required": ["type", "timestamp", "invocationId"],
-      "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
+      "required": ["type", "timestamp", "invocationId", "requester"],
+      "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "requester": { "oneOf": [{ "$ref": "#/definitions/PublicCaller" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicOplogEntryBeginRemoteTransaction": {
@@ -8375,6 +8964,12 @@
       "type": "object",
       "required": ["type", "timestamp", "filesystemSnapshot"],
       "properties": { "type": { "const": "SnapshotConfirmed" }, "timestamp": { "type": "string" }, "filesystemSnapshot": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryPeriodicSnapshotRejections": {
+      "type": "object",
+      "required": ["type", "timestamp", "indexes"],
+      "properties": { "type": { "const": "PeriodicSnapshotRejections" }, "timestamp": { "type": "string" }, "indexes": { "type": "array", "items": { "type": "integer", "minimum": 0 } } },
       "additionalProperties": false
     },
     "PublicOplogEntrySpanClosed": {
@@ -8765,6 +9360,15 @@
         { "type": "object", "required": ["type", "first", "second"], "properties": { "type": { "const": "Pair" }, "first": { "$ref": "#/definitions/PublicRetryPolicyState" }, "second": { "$ref": "#/definitions/PublicRetryPolicyState" } }, "additionalProperties": false }
       ]
     },
+    "AgentLogEntryKind": {
+      "type": "string",
+      "enum": [
+        "stdout",
+        "stderr",
+        "log",
+        "omitted"
+      ]
+    },
     "AgentStreamEventKind": {
       "type": "string",
       "enum": [
@@ -8909,7 +9513,17 @@
         "ownerAccountEmail": { "type": "string" },
         "metadataVersion": { "type": "string" },
         "metadataDigest": { "type": "string" },
-        "provision": { "$ref": "#/definitions/ToolProvisionConfig" },
+        "provision": {
+          "type": "object",
+          "required": ["config", "env", "plugins", "files"],
+          "properties": {
+            "config": { "$ref": "#/definitions/JsonValue" },
+            "env": { "$ref": "#/definitions/StringMap" },
+            "plugins": { "type": "array", "items": { "$ref": "#/definitions/DeploymentPluginInstallation" } },
+            "files": { "type": "array", "items": { "$ref": "#/definitions/InitialAgentFile" } }
+          },
+          "additionalProperties": false
+        },
         "componentBindings": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/EffectiveToolBindingDiffPayload" }
@@ -8927,6 +9541,19 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/ToolMiddlewareBindingInput" }
         }
+      },
+      "additionalProperties": false
+    },
+    "DeploymentPluginInstallation": {
+      "type": "object",
+      "required": ["installationName", "priority", "name", "version", "grantId", "parameters"],
+      "properties": {
+        "installationName": { "type": "string" },
+        "priority": { "type": "integer" },
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "grantId": { "type": ["string", "null"], "format": "uuid" },
+        "parameters": { "$ref": "#/definitions/StringMap" }
       },
       "additionalProperties": false
     },
@@ -8990,10 +9617,11 @@
     },
     "ComponentDiffPayload": {
       "type": "object",
-      "required": ["wasmChanged", "packageMetadataChanged", "componentConfigChanged"],
+      "required": ["wasmChanged", "packageMetadataChanged", "oplogProcessorConfigChanged", "componentConfigChanged"],
       "properties": {
         "wasmChanged": { "type": "boolean" },
         "packageMetadataChanged": { "type": "boolean" },
+        "oplogProcessorConfigChanged": { "type": "boolean" },
         "agentTypeChanges": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/AgentTypeDiffMapValue" }
@@ -10147,6 +10775,26 @@
         "changedAt": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "CallTreeNode": {
+      "type": "object",
+      "required": ["call", "agentId", "invocationId", "operation", "startIndex", "state", "children"],
+      "properties": {
+        "call": { "oneOf": [{ "$ref": "#/definitions/CallTreeCall" }, { "type": "null" }] },
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "invocationId": { "type": ["string", "null"] },
+        "operation": { "type": ["string", "null"] },
+        "startIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "state": { "$ref": "#/definitions/CallTreeNodeState" },
+        "children": { "type": "array", "items": { "$ref": "#/definitions/CallTreeNode" } }
+      },
+      "additionalProperties": false
+    },
+    "CallTreeCall": {
+      "enum": ["await", "trigger", "schedule", "tool", "tool-middleware"]
+    },
+    "CallTreeNodeState": {
+      "enum": ["read", "partial", "opaque", "not-started"]
     },
     "InvocationState": {
       "enum": ["scheduled", "pending", "running", "waiting", "retrying", "interrupted", "completed", "background-failed", "failed", "cancelled"]
@@ -12378,6 +13026,10 @@
       "rustType": "InvocationListView"
     },
     {
+      "type": "invocation.trace",
+      "rustType": "InvocationTraceView"
+    },
+    {
       "type": "agent.create",
       "rustType": "AgentCreateView"
     },
@@ -12402,10 +13054,6 @@
       "rustType": "AgentGetView"
     },
     {
-      "type": "agent.interrupt",
-      "rustType": "AgentInterruptResult"
-    },
-    {
       "type": "agent.invoke",
       "rustType": "InvokeResultView"
     },
@@ -12418,6 +13066,14 @@
       "rustType": "AgentsMetadataResponseView"
     },
     {
+      "type": "agent.log",
+      "rustType": "AgentLogEntryView"
+    },
+    {
+      "type": "agent.log-page",
+      "rustType": "AgentLogPageView"
+    },
+    {
       "type": "agent.oplog",
       "rustType": "AgentOplogEntryView"
     },
@@ -12428,6 +13084,14 @@
     {
       "type": "agent.oplog-export-header",
       "rustType": "AgentOplogExportHeaderView"
+    },
+    {
+      "type": "agent.oplog-export-agent",
+      "rustType": "AgentOplogExportAgentView"
+    },
+    {
+      "type": "agent.oplog-export-link",
+      "rustType": "AgentOplogExportLinkView"
     },
     {
       "type": "agent.oplog-export-entry",

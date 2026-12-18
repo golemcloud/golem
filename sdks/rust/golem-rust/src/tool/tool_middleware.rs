@@ -140,6 +140,7 @@ pub enum ToolInvokeError<E> {
     NotFound(String),
     Conflict(String),
     CannotCancelRunning(String),
+    ReentrantCall(String),
     #[cfg(feature = "export_golem_agentic")]
     RemoteAgent(crate::agentic::reflection::RemoteAgentError),
     InternalError(String),
@@ -166,6 +167,7 @@ impl<E> ToolInvokeError<E> {
             Self::NotFound(message) => ToolInvokeError::NotFound(message),
             Self::Conflict(message) => ToolInvokeError::Conflict(message),
             Self::CannotCancelRunning(message) => ToolInvokeError::CannotCancelRunning(message),
+            Self::ReentrantCall(message) => ToolInvokeError::ReentrantCall(message),
             #[cfg(feature = "export_golem_agentic")]
             Self::RemoteAgent(error) => ToolInvokeError::RemoteAgent(error),
             Self::InternalError(message) => ToolInvokeError::InternalError(message),
@@ -200,6 +202,7 @@ impl<E: Display> Display for ToolInvokeError<E> {
             Self::NotFound(message) => write!(f, "not found: {message}"),
             Self::Conflict(message) => write!(f, "conflict: {message}"),
             Self::CannotCancelRunning(message) => write!(f, "cannot cancel running: {message}"),
+            Self::ReentrantCall(message) => write!(f, "reentrant call: {message}"),
             #[cfg(feature = "export_golem_agentic")]
             Self::RemoteAgent(error) => write!(f, "remote agent error: {error}"),
             Self::InternalError(message) => write!(f, "internal error: {message}"),
@@ -736,6 +739,7 @@ fn decode_underlying_error<E>(
         RpcError::NotFound(message) => ToolInvokeError::NotFound(message),
         RpcError::Conflict(message) => ToolInvokeError::Conflict(message),
         RpcError::CannotCancelRunning(message) => ToolInvokeError::CannotCancelRunning(message),
+        RpcError::ReentrantCall(message) => ToolInvokeError::ReentrantCall(message),
         RpcError::RemoteAgentError(error) => {
             ToolInvokeError::RemoteAgent(crate::agentic::reflection::remote_agent_error(error))
         }
@@ -1045,6 +1049,7 @@ mod tests {
                 | ToolInvokeError::NotFound(_)
                 | ToolInvokeError::Conflict(_)
                 | ToolInvokeError::CannotCancelRunning(_)
+                | ToolInvokeError::ReentrantCall(_)
                 | ToolInvokeError::InternalError(_)
                 | ToolInvokeError::Cancelled
                 | ToolInvokeError::ResourceExhausted(_) => {
