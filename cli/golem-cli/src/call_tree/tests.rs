@@ -2477,3 +2477,64 @@ async fn from_root_stops_at_a_constructor_whose_create_the_walk_down_does_not_sh
         ]
     );
 }
+
+#[test]
+async fn from_root_reads_past_the_settlement_of_a_parent_whose_late_task_made_the_call() {
+    let (a, b, c) = (agent(1), agent(2), agent(3));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    a_oplog.finished(ia.uuid(), true);
+    a_oplog.settled(ia.uuid());
+    // A task that the invocation left running calls B after the settlement, and the next
+    // invocation of A calls C.
+    a_oplog.awaited_call(Owner::Anchor(started), b, "run", 0x21);
+    let next = a_oplog.started(Uuid::from_u128(0x11), "next");
+    a_oplog.awaited_call(Owner::Anchor(next), c, "run", 0x31);
+    let mut b_oplog = Oplog::new(b);
+    b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.settled(ib.uuid());
+    let server = FakeServer::new([
+        (a, a_oplog),
+        (b, b_oplog),
+        (c, callee_oplog(c, "run", 0x31)),
+    ]);
+
+    let tree = server.trace_from_root(&ib, 10).await;
+    assert_eq!(tree.stopped_at, None);
+    assert!(tree.complete);
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(
+        ids(&tree.root),
+        vec![(Some(ia.to_string()), false), (Some(ib.to_string()), true)],
+        "the late call is below the invocation that left the task, and no call of the next \
+         invocation is"
+    );
+
+    // The oplog of A does not have the call that B names as its parent's.
+    let mut a_oplog = Oplog::new(a);
+    a_oplog.started(ia.uuid(), "run");
+    a_oplog.finished(ia.uuid(), true);
+    a_oplog.settled(ia.uuid());
+    let mut b_oplog = Oplog::new(b);
+    b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.settled(ib.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog)]);
+
+    let tree = server.trace_from_root(&ib, 10).await;
+    assert_eq!(
+        tree.root.state,
+        CallTreeNodeState::Partial,
+        "the walk did not find the call on the path"
+    );
+    assert_eq!(ids(&tree.root), vec![(Some(ia.to_string()), false)]);
+}
