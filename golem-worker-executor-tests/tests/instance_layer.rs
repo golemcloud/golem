@@ -2841,6 +2841,135 @@ async fn gol838_retained_entity_roots_survive_body_cleanup_and_detached_settleme
 
 #[test]
 #[timeout("120s")]
+async fn cancelled_memory_eviction_reopens_entities_after_lock_contention(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let owner = EntityOwner::start(
+        &executor,
+        &component,
+        agent_key!("Clock", "cancelled-memory-eviction"),
+        "healthcheck",
+    )
+    .await?;
+    let worker = owner.active.primary();
+    let mut started = executor
+        .gate_next_invocation_started_append(&owner.id.agent_id)
+        .await;
+    let invocation = {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = owner.agent.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, "healthcheck", data_value!())
+                .await
+        })
+    };
+    within(
+        GATE_TIMEOUT,
+        "the Started append holding the lifecycle lock",
+        started.entered(),
+    )
+    .await?;
+    let mut finished = executor
+        .gate_next_invocation_finished_append(&owner.id.agent_id)
+        .await;
+    let mut eviction = Box::pin(worker.stop_if_evictable(EvictionClass::LoadedIdle));
+    assert!(futures::poll!(eviction.as_mut()).is_pending());
+    within(
+        GATE_TIMEOUT,
+        "memory eviction to fence entity admission",
+        async {
+            while owner.active.entity_metadata().accepting_entities {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    // Started still holds the real lifecycle mutex. Cancelling this caller must leave an
+    // independent owner for revalidation and for reopening this exact entity generation.
+    drop(eviction);
+    drop(started);
+    within(
+        GATE_TIMEOUT,
+        "the invocation to reach its Finished append",
+        finished.entered(),
+    )
+    .await?;
+    within(
+        GATE_TIMEOUT,
+        "failed eviction revalidation to reopen entities",
+        async {
+            while !owner.active.entity_metadata().accepting_entities {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    assert!(worker.is_loaded().await);
+    drop(finished);
+    invocation.await??;
+    within(GATE_TIMEOUT, "the primary invocation to settle", async {
+        while worker.eviction_class().await != Some(EvictionClass::LoadedIdle) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    let activation = Arc::new(
+        ToolActivation::new(
+            ExecutableTarget::new(component.id, component.revision),
+            "test:cancelled-memory-eviction",
+            owner.agent.agent_type.clone(),
+            ToolName::try_from("eviction-probe").unwrap(),
+            context.account_id,
+        )
+        .build(),
+    );
+    let root_start = owner
+        .active
+        .execution()
+        .oplog()
+        .current_oplog_index()
+        .await
+        .next();
+    let root_id = OwnerInvocationId::Agent(root_start);
+    let root = owner.active.execution().lane().enter_primary(root_start)?;
+    let scope = owner.scope(
+        &activation.entity(),
+        root_start.next(),
+        root_start,
+        activation.clone(),
+        InvocationExecutionMode::Live,
+        LIVE_IDS,
+    );
+    let entity = owner.active.start_entity_invocation(
+        root_id.clone(),
+        scope,
+        owner.metadata.clone(),
+        EntityCallMode::Synchronous,
+        |_, _| Box::pin(async { Ok(()) }),
+        std::future::ready,
+    )?;
+    entity.await_result(&root_id).await?;
+    drop(root);
+    executor
+        .invoke_and_await_agent(&component, &owner.agent, "healthcheck", data_value!())
+        .await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 #[tracing::instrument]
 async fn transient_entity_store_uses_owner_execution_and_scoped_cleanup(
     last_unique_id: &LastUniqueId,

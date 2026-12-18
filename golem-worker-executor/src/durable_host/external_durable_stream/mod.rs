@@ -797,7 +797,14 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         // The codec owns the allocation estimate; the host holds admission through durable handoff.
         let reservation = reservation
             .ok_or_else(|| anyhow::anyhow!("External durable stream batch limit is too large"))?;
-        let memory = match active_agents.try_acquire(reservation).await {
+        let memory = active_agents.try_acquire(reservation).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Err(DurableStreamError::new(
+                DurableStreamErrorKind::Timeout,
+                "Durable stream attempt timed out",
+            )));
+        }
+        let memory = match memory {
             Some(memory) => memory,
             None => {
                 return Ok(Err(DurableStreamError::new(

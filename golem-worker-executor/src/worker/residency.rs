@@ -544,13 +544,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Re-checks the eviction classification under the worker lifecycle lock to avoid
     /// races. Returns `true` if the worker was actually stopped.
     pub async fn stop_if_evictable(self: &Arc<Self>, target_class: EvictionClass) -> bool {
-        self.stop_if_evictable_with_outcome(
-            target_class,
-            None,
-            UnloadRequest::ordinary(UnloadReason::MemoryPressure),
-        )
-        .await
-            != EvictionStopOutcome::Ineligible
+        let worker = self.clone();
+        // Admission can be cancelled while the victim is fenced or stopping. Keep the
+        // whole transaction outside the victim's tasks, which stopping it drains.
+        let eviction = tokio::spawn(async move {
+            worker
+                .stop_if_evictable_with_outcome(
+                    target_class,
+                    None,
+                    UnloadRequest::ordinary(UnloadReason::MemoryPressure),
+                )
+                .await
+        });
+        match eviction.await {
+            Ok(outcome) => outcome != EvictionStopOutcome::Ineligible,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => panic!("Memory eviction task was cancelled: {error}"),
+        }
     }
     pub(crate) async fn stop_if_evictable_with_outcome(
         self: &Arc<Self>,
