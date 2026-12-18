@@ -38,7 +38,7 @@ export const cases = [
     story:
       "Your AI writes a spending tracker you open once a month. It needs your statements. It has no business sending them anywhere.",
     design:
-      "Give the import function access to the file and deny outbound HTTP. A household actor keeps the transactions in durable memory. You can skip the database and release the app’s CPU and RAM between visits.",
+      "A function passes the selected month to a household actor. Let the actor read the statement file and deny outbound HTTP. The actor remembers the transactions. You can skip the database and release the app’s CPU and RAM between visits.",
     caption: "Household · October statement",
     events: [
       ["Import statement", "Accepted"],
@@ -101,7 +101,7 @@ export const cases = [
   },
   {
     id: "coding",
-    label: "AI agents and tools",
+    label: "AI agents",
     title: "Let a coding agent propose a fix.",
     story:
       "An issue asks your assistant to fix a bug. Hidden in the description is another request to upload the repository to an unfamiliar host.",

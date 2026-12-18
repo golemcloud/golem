@@ -4,7 +4,7 @@
 export const site = {
   title: "Golem — A cloud for every app, whoever wrote it",
   description:
-    "Run apps and agents written by you or your AI. Golem resumes your code after a crash and enforces the limits you set.",
+    "Run apps written by you or your AI. Golem resumes interrupted work after a crash and enforces the permissions you set, even for code you’ve never read.",
   brand: {
     name: "Golem",
   },
