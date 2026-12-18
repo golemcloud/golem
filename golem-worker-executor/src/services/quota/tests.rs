@@ -2749,11 +2749,22 @@ fn shutdown_stops_new_refill_renewals_but_finishes_in_flight() {
 #[test]
 fn shutdown_finishes_reacquisition_without_starting_a_follow_up_renewal() {
     runtime_with_paused_time().block_on(async {
-        for periodic in [false, true] {
+        for phase in ["timed-lost", "periodic-lost", "periodic-unlimited"] {
+            let periodic = phase != "timed-lost";
             let rid = test_resource_definition_id();
             let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            let initial = if phase == "periodic-unlimited" {
+                let mut lease = unlimited_lease();
+                if let QuotaLease::Unlimited { expires_at, .. } = &mut lease {
+                    *expires_at = (Instant::now() - Duration::from_millis(1)).into_std();
+                }
+                lease
+            } else {
+                ten_per_second_lease(rid, 1, 0, 10)
+            };
+            let expected_renewals = if phase == "periodic-unlimited" { 0 } else { 1 };
             let mut mock = MockShardManager::new()
-                .with_acquire(Ok(ten_per_second_lease(rid, 1, 0, 10)))
+                .with_acquire(Ok(initial))
                 .with_renew_fn(move |_, epoch, _| {
                     if epoch == 1 {
                         Err(QuotaError::StaleEpoch("lost grant".into()))
@@ -2777,6 +2788,7 @@ fn shutdown_finishes_reacquisition_without_starting_a_follow_up_renewal() {
                 .await;
             let mut reservation = Box::pin(svc.try_reserve(&mut interest, 10));
             assert!(futures::poll!(&mut reservation).is_pending());
+            assert_eq!(mock.renewed().len(), expected_renewals);
             *mock.acquire_response.lock().unwrap() = Some(Ok(ten_per_second_lease(rid, 2, 1, 10)));
             let mut renewal = Box::pin(svc.renew_all());
             if periodic {
@@ -2796,7 +2808,7 @@ fn shutdown_finishes_reacquisition_without_starting_a_follow_up_renewal() {
             } else {
                 tokio::task::yield_now().await;
             }
-            assert_eq!(mock.renewed().len(), 1);
+            assert_eq!(mock.renewed().len(), expected_renewals, "{phase}");
             let mut other = svc
                 .acquire(environment_id, test_resource_name(), 1, 0, None)
                 .await;

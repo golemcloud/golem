@@ -1159,6 +1159,7 @@ impl GrpcQuotaService {
                             slot.lease = Self::from_quota_lease(&new_lease);
                             self.process_waiters(&mut slot, key);
                             if slot.waiters.iter().any(Waiter::awaits_allocation)
+                                && !self.shutdown_token.is_cancelled()
                                 && matches!(&slot.lease, TrackedLease::Bounded(lease)
                                     if can_grant_reservation(Instant::now(), lease.expires_at))
                             {
