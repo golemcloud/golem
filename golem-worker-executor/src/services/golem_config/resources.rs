@@ -215,8 +215,8 @@ pub struct QuotaServiceConfig {
     #[serde(with = "humantime_serde")]
     pub renewal_threshold: Duration,
     /// The `inline_wait_threshold` timer starts at the first `Pending` arbitration
-    /// on a `Bounded` lease. Initial lease acquisition and claim-lock waits before
-    /// the deadline starts are excluded.
+    /// on a live `Bounded` lease. Initial lease acquisition, refresh of an expired
+    /// lease, and claim-lock waits before the deadline starts are excluded.
     ///
     /// Immediately available reservations are granted even with a zero threshold.
     /// Once started, the deadline survives notifications and lease changes.
