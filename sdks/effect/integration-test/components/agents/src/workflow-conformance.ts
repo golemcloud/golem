@@ -1062,19 +1062,26 @@ GolemWorkflow.implement(ManyCallersWorkflow, () =>
 )
 
 // ---------------------------------------------------------------------------
-// Golem: an activity that completes a deferred of its own execution, across a crash
+// Golem: crash scenarios. Each workflow marks `activity-done` and then waits for the harness to
+// set `release`, so the harness can crash the workflow agent while the run still runs.
 // ---------------------------------------------------------------------------
 
+const waitForRelease = (id: string) =>
+  flagsOf(id)
+    .set("activity-done", true)
+    .pipe(Effect.andThen(Effect.orDie(waitFlag(id, "release", 300))))
+
+/** A workflow of the crash scenarios: a string ID payload and a string result. */
+const crashWorkflow = (tag: string) =>
+  Workflow.make(tag, {
+    payload: { id: Schema.String },
+    success: Schema.String,
+    idempotencyKey: ({ id }) => id,
+  })
+
+// An activity that completes a deferred of its own execution.
 const SelfReady = DurableDeferred.make("SelfReady", { success: Schema.String })
-
-const SelfDeferredWorkflow = Workflow.make("ConfSelfDeferred", {
-  payload: { id: Schema.String },
-  success: Schema.String,
-  idempotencyKey: ({ id }) => id,
-})
-
-// The run waits for the harness to set the `release` flag after the activity completed, so the
-// harness can crash the workflow agent between the activity and the await of its deferred.
+const SelfDeferredWorkflow = crashWorkflow("ConfSelfDeferred")
 GolemWorkflow.implement(SelfDeferredWorkflow, ({ id }) =>
   Effect.gen(function* () {
     yield* Activity.make({
@@ -1084,11 +1091,130 @@ GolemWorkflow.implement(SelfDeferredWorkflow, ({ id }) =>
         yield* DurableDeferred.succeed(SelfReady, { token, value: "ready" })
       }),
     })
-    yield* flagsOf(id).set("activity-done", true)
-    yield* Effect.orDie(waitFlag(id, "release", 300))
+    yield* waitForRelease(id)
     return yield* DurableDeferred.await(SelfReady)
   }),
 )
+
+// A nested activity that completes a deferred of its own execution.
+const NestedReady = DurableDeferred.make("NestedReady", { success: Schema.String })
+const NestedDeferredWorkflow = crashWorkflow("ConfNestedDeferred")
+GolemWorkflow.implement(NestedDeferredWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    yield* Activity.make({
+      name: "outer",
+      execute: Activity.make({
+        name: "inner",
+        execute: Effect.gen(function* () {
+          const token = yield* DurableDeferred.token(NestedReady)
+          yield* DurableDeferred.succeed(NestedReady, { token, value: "nested" })
+        }),
+      }),
+    })
+    yield* waitForRelease(id)
+    return yield* DurableDeferred.await(NestedReady)
+  }),
+)
+
+// An activity that completes a deferred of its own execution and awaits it.
+const OwnAwaitReady = DurableDeferred.make("OwnAwaitReady", { success: Schema.String })
+const OwnAwaitWorkflow = crashWorkflow("ConfOwnAwait")
+GolemWorkflow.implement(OwnAwaitWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const value = yield* Activity.make({
+      name: "complete-and-await",
+      success: Schema.String,
+      execute: Effect.gen(function* () {
+        const token = yield* DurableDeferred.token(OwnAwaitReady)
+        yield* DurableDeferred.succeed(OwnAwaitReady, { token, value: "own" })
+        return yield* DurableDeferred.await(OwnAwaitReady)
+      }),
+    })
+    yield* waitForRelease(id)
+    return value
+  }),
+)
+
+// An activity that interrupts its own execution; the run then waits for a deferred that never
+// completes, and the interrupt ends it.
+const NeverGate = DurableDeferred.make("SelfInterruptNever")
+const SelfInterruptWorkflow = crashWorkflow("ConfSelfInterrupt")
+GolemWorkflow.implement(SelfInterruptWorkflow, ({ id }, executionId) =>
+  Effect.gen(function* () {
+    yield* Activity.make({
+      name: "interrupt-self",
+      execute: SelfInterruptWorkflow.interrupt(executionId),
+    })
+    yield* waitForRelease(id)
+    yield* DurableDeferred.await(NeverGate)
+    return "not interrupted"
+  }),
+)
+
+// A nested activity whose name and attempt the run executes again outside its outer activity.
+const NestedMemoWorkflow = crashWorkflow("ConfNestedMemo")
+GolemWorkflow.implement(NestedMemoWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const inner = Activity.make({
+      name: "inner",
+      success: Schema.Number,
+      execute: Effect.as(flagsOf(id).increment("inner-runs"), 7),
+    })
+    const outer = yield* Activity.make({ name: "outer", success: Schema.Number, execute: inner })
+    const again = yield* inner
+    yield* waitForRelease(id)
+    return `${outer} ${again}`
+  }),
+)
+
+// An activity race whose loser is interrupted while it makes host calls.
+const RaceLoserWorkflow = crashWorkflow("ConfRaceLoser")
+GolemWorkflow.implement(RaceLoserWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const winner = yield* Activity.raceAll("race", [
+      Activity.make({
+        name: "fast",
+        success: Schema.String,
+        execute: Effect.as(Effect.sleep("2 seconds"), "fast"),
+      }),
+      Activity.make({
+        name: "slow",
+        success: Schema.String,
+        execute: Effect.as(Effect.orDie(waitFlag(id, "never", 300)), "slow"),
+      }),
+    ])
+    yield* waitForRelease(id)
+    return winner
+  }),
+)
+
+// Two callers wait for one execution; the harness deletes one of them before it completes.
+const DeletedCallerGate = DurableDeferred.make("DeletedCallerGate")
+const DeletedCallerWorkflow = crashWorkflow("ConfDeletedCaller")
+GolemWorkflow.implement(DeletedCallerWorkflow, () =>
+  Effect.as(DurableDeferred.await(DeletedCallerGate), "done"),
+)
+
+const ConfWaiter = defineAgent({
+  name: "ConfWaiter",
+  description: "Executes a workflow and records its result",
+  mode: "durable",
+  id: { name: Schema.String },
+  methods: {
+    wait: method({ input: { id: Schema.String }, success: Schema.Void }),
+  },
+})
+ConfWaiter.implement({
+  init: ({ name }) => Effect.succeed(name),
+  methods: (name) => ({
+    wait: ({ id }) =>
+      DeletedCallerWorkflow.execute({ id }).pipe(
+        Effect.flatMap((result) => flagsOf(id).set(`result-${name}`, result)),
+        Effect.orDie,
+        Effect.provide(GolemWorkflow.layer),
+      ),
+  }),
+})
 
 // ---------------------------------------------------------------------------
 // WorkflowProxy: the workflows as an Effect HttpApi group, served by a Golem HTTP router
@@ -1182,6 +1308,21 @@ const waitFlagValue = (scope: string, key: string, expected: string, seconds = 9
     }
     if (value !== expected)
       return yield* Effect.fail(`flag ${key} of ${scope} is ${value}, expected ${expected}`)
+  })
+
+/** Starts a crash scenario's execution, and returns once its activities are done. */
+const crashStart = (workflow: ReturnType<typeof crashWorkflow>, id: string) =>
+  Effect.gen(function* () {
+    const executionId = yield* workflow.execute({ id }, { discard: true })
+    yield* waitFlag(id, "activity-done")
+    return executionId
+  })
+
+/** Lets a crash scenario's run continue after the crash, and returns its result. */
+const crashCheck = (workflow: ReturnType<typeof crashWorkflow>, id: string) =>
+  Effect.gen(function* () {
+    yield* flagsOf(id).set("release", true)
+    return yield* pollUntil(workflow, yield* workflow.executionId({ id }), "Complete", 60)
   })
 
 const succeedGate = (
@@ -1727,8 +1868,8 @@ const scenarios = {
     }),
 
   // Golem: 40 callers execute one waiting execution, more than the agent's default bound of 32
-  // running invocations. They wait outside the workflow agent, so the deferred still completes
-  // the execution, and every caller gets its result.
+  // running invocations. At most a few of them wait in the workflow agent at a time, so the
+  // deferred still completes the execution, and every caller gets its result.
   "many-callers": (id: string) =>
     Effect.gen(function* () {
       const executionId = yield* ManyCallersWorkflow.execute({ id }, { discard: true })
@@ -1771,53 +1912,99 @@ const scenarios = {
       "effect/workflow is not the embedded GolemWorkflow namespace",
     ),
 
-  // Golem: starts three concurrent activities and returns once all of them run. They wait for
-  // the `release` flag, so the harness can crash the workflow agent in the middle of them.
+  // Golem: starts three concurrent activities, returns once all of them run, and polls the
+  // execution while they run. They wait for the `release` flag, so the harness can crash the
+  // workflow agent in the middle of them.
   "fan-out-start": (id: string) =>
     Effect.gen(function* () {
       const executionId = yield* FanOutWorkflow.execute({ id }, { discard: true })
       for (const index of [0, 1, 2]) yield* waitFlag(id, `start-${index}`)
+      for (let i = 0; i < 3; i++) yield* FanOutWorkflow.poll(executionId)
       return executionId
     }),
 
-  // Golem: starts an execution whose activity completes the execution's own deferred, and
-  // returns once the activity completed.
-  "self-deferred-start": (id: string) =>
-    Effect.gen(function* () {
-      const executionId = yield* SelfDeferredWorkflow.execute({ id }, { discard: true })
-      yield* waitFlag(id, "activity-done")
-      return executionId
-    }),
-
-  // Golem: lets the run await the deferred, after the harness crashed the workflow agent. The
-  // replay returns the activity's recorded result without running its body, and the deferred is
-  // complete because Golem replays the `deferredDone` invocation that the activity scheduled.
-  "self-deferred-check": (id: string) =>
-    Effect.gen(function* () {
-      yield* flagsOf(id).set("release", true)
-      const executionId = yield* SelfDeferredWorkflow.executionId({ id })
-      yield* expectComplete(
-        yield* pollUntil(SelfDeferredWorkflow, executionId, "Complete", 60),
-        "ready",
-      )
-    }),
-
-  // Golem: lets the fan-out activities finish, after the harness crashed the workflow agent.
-  "fan-out-release": (id: string) => flagsOf(id).set("release", true),
-
-  // Golem: after the crash, the run completes with the results of all three activities. Each
-  // activity runs in `Durability.wrap`, and Golem runs an unfinished region again after a crash,
-  // as Effect's engines run an unfinished activity again: the `start` of each activity happened
-  // twice, its `end` once.
+  // Golem: after the crash, the run completes with the results of all three activities. Golem
+  // replays each activity body with its recorded host calls, so the `start` and the `end` of
+  // each activity happened once.
   "fan-out-check": (id: string) =>
     Effect.gen(function* () {
+      const flags = flagsOf(id)
+      yield* flags.set("release", true)
       const executionId = yield* FanOutWorkflow.executionId({ id })
       yield* expectComplete(yield* pollUntil(FanOutWorkflow, executionId, "Complete"), [0, 10, 20])
-      const flags = flagsOf(id)
       for (const index of [0, 1, 2]) {
-        yield* expectEqual(yield* flags.get(`start-${index}`), "2", `start-${index}`)
+        yield* expectEqual(yield* flags.get(`start-${index}`), "1", `start-${index}`)
         yield* expectEqual(yield* flags.get(`end-${index}`), "1", `end-${index}`)
       }
+    }),
+
+  // Golem: the activity's completion of its own deferred comes back with the replay.
+  "self-deferred-start": (id: string) => crashStart(SelfDeferredWorkflow, id),
+  "self-deferred-check": (id: string) =>
+    Effect.flatMap(crashCheck(SelfDeferredWorkflow, id), (result) =>
+      expectComplete(result, "ready"),
+    ),
+
+  // Golem: a nested activity's completion of its own deferred comes back with the replay.
+  "nested-deferred-start": (id: string) => crashStart(NestedDeferredWorkflow, id),
+  "nested-deferred-check": (id: string) =>
+    Effect.flatMap(crashCheck(NestedDeferredWorkflow, id), (result) =>
+      expectComplete(result, "nested"),
+    ),
+
+  // Golem: an activity reads a deferred that it completed, live and in the replay.
+  "own-await-start": (id: string) => crashStart(OwnAwaitWorkflow, id),
+  "own-await-check": (id: string) =>
+    Effect.flatMap(crashCheck(OwnAwaitWorkflow, id), (result) => expectComplete(result, "own")),
+
+  // Golem: an activity's interrupt of its own execution comes back with the replay.
+  "self-interrupt-start": (id: string) => crashStart(SelfInterruptWorkflow, id),
+  "self-interrupt-check": (id: string) =>
+    Effect.flatMap(crashCheck(SelfInterruptWorkflow, id), expectInterrupted),
+
+  // Golem: the replay of `outer` keeps the result of its nested `inner`, so the later `inner`
+  // with the same name and attempt does not run its body again.
+  "nested-memo-start": (id: string) => crashStart(NestedMemoWorkflow, id),
+  "nested-memo-check": (id: string) =>
+    Effect.gen(function* () {
+      yield* expectComplete(yield* crashCheck(NestedMemoWorkflow, id), "7 7")
+      yield* expectEqual(yield* flagsOf(id).get("inner-runs"), "1", "inner runs")
+    }),
+
+  // Golem: the replay interrupts the losing activity of a race where the live run did.
+  "race-loser-start": (id: string) => crashStart(RaceLoserWorkflow, id),
+  "race-loser-check": (id: string) =>
+    Effect.flatMap(crashCheck(RaceLoserWorkflow, id), (result) => expectComplete(result, "fast")),
+
+  // Golem: two callers wait for one execution, `<id>-a` and `<id>-b`. The harness deletes
+  // `<id>-a` before the execution completes, and `<id>-b` still gets the result.
+  "deleted-caller-start": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* DeletedCallerWorkflow.execute({ id }, { discard: true })
+      for (const name of [`${id}-a`, `${id}-b`])
+        yield* Effect.scoped(
+          Effect.flatMap(ConfWaiter.client.upsert({ name }), (waiter) =>
+            waiter.wait.trigger({ id }),
+          ),
+        ).pipe(Effect.orDie)
+      yield* Effect.sleep("3 seconds")
+      return executionId
+    }),
+  "deleted-caller-check": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* DeletedCallerWorkflow.executionId({ id })
+      yield* DurableDeferred.succeed(DeletedCallerGate, {
+        token: DurableDeferred.tokenFromExecutionId(DeletedCallerGate, {
+          workflow: DeletedCallerWorkflow,
+          executionId,
+        }),
+        value: void 0,
+      })
+      yield* expectComplete(
+        yield* pollUntil(DeletedCallerWorkflow, executionId, "Complete"),
+        "done",
+      )
+      yield* waitFlagValue(id, `result-${id}-b`, "done", 60)
     }),
 
   // processes queued items and resumes the workflow
@@ -1871,9 +2058,8 @@ defineAgent({
   methods: () => ({
     scenarios: () =>
       Effect.succeed(
-        Object.keys(scenarios).filter(
-          (name) => !name.startsWith("fan-out-") && !name.startsWith("self-deferred-"),
-        ),
+        // The harness runs the `-start` and `-check` steps of the crash scenarios itself.
+        Object.keys(scenarios).filter((name) => !/-(start|check)$/.test(name)),
       ),
     run: ({ scenario, id }) => {
       const body = (scenarios as Record<string, (typeof scenarios)[keyof typeof scenarios]>)[
