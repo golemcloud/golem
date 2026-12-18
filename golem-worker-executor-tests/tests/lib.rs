@@ -98,6 +98,7 @@ pub mod scheduled_ephemeral;
 pub mod scheduler_storage;
 mod scheduler_waits;
 pub mod scope_cards;
+mod snapshot_save_logs;
 pub mod socket_replay;
 pub mod stale_writer;
 pub mod suspension_races;
@@ -248,6 +249,7 @@ fn test_observer_filter(
 fn test_observer_layers()
 -> Vec<Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>> {
     vec![
+        snapshot_save_logs::layer(),
         invocation_timings::layer(),
         invocation_waits::layer(),
         scheduler_waits::layer(),
