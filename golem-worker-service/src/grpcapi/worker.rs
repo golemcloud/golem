@@ -64,13 +64,11 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
 
-/// The call-tree ancestry of a request. Only a trusted internal caller names the calls that a
-/// request descends from; a request from any other client descends from no running call.
-fn trusted_ancestors(
-    ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
-    trusted_internal_caller: bool,
-) -> Option<golem_api_grpc::proto::golem::worker::InvocationAncestors> {
-    ancestors.filter(|_| trusted_internal_caller)
+/// A field that only a trusted internal caller sets: the call-tree ancestry of a request, or the
+/// invocation whose code made it. A request from any other client descends from no running call
+/// and has no parent invocation.
+fn trusted_only<T>(value: Option<T>, trusted_internal_caller: bool) -> Option<T> {
+    value.filter(|_| trusted_internal_caller)
 }
 
 /// The key of a request. A trusted internal caller keeps the request key that it prepared.
@@ -602,8 +600,9 @@ impl GrpcWorkerService for WorkerGrpcApi {
                 if !trusted_internal_caller {
                     start.origin_invocation = None;
                 }
-                start.ancestors =
-                    trusted_ancestors(start.ancestors.take(), trusted_internal_caller);
+                start.ancestors = trusted_only(start.ancestors.take(), trusted_internal_caller);
+                start.parent_invocation =
+                    trusted_only(start.parent_invocation.take(), trusted_internal_caller);
                 let request_key = prepare_request_key(
                     self.worker_service.rest_idempotency_scope(&auth),
                     start.idempotency_key.as_ref(),
@@ -920,7 +919,8 @@ impl WorkerGrpcApi {
                 request
                     .caller
                     .ok_or_else(|| bad_request_error("caller is missing"))?,
-                trusted_ancestors(request.ancestors, trusted_internal_caller),
+                trusted_only(request.ancestors, trusted_internal_caller),
+                trusted_only(request.parent_invocation, trusted_internal_caller),
                 request.idempotency_key.map(Into::into),
                 freshness_disposition,
                 request.invocation,
@@ -1221,7 +1221,8 @@ impl WorkerGrpcApi {
                     config,
                     auth,
                     caller,
-                    trusted_ancestors(request.ancestors, trusted_internal_caller),
+                    trusted_only(request.ancestors, trusted_internal_caller),
+                    trusted_only(request.parent_invocation, trusted_internal_caller),
                     request.scope_card,
                     request
                         .expected_callee_fingerprint
@@ -1509,9 +1510,7 @@ impl WorkerGrpcApi {
 
 #[cfg(test)]
 mod freshness_tests {
-    use super::{
-        prepare_request_key, sanitize_invocation_freshness_disposition, trusted_ancestors,
-    };
+    use super::{prepare_request_key, sanitize_invocation_freshness_disposition, trusted_only};
     use golem_common::model::agent::InvocationFreshnessDisposition;
     use golem_common::model::{IdempotencyKey, IdempotencyScope, InvocationRequestKey};
     use test_r::test;
@@ -1620,19 +1619,25 @@ mod freshness_tests {
     }
 
     #[test]
-    fn only_trusted_callers_carry_ancestry() {
+    fn only_trusted_callers_carry_ancestry_and_parent_invocation() {
+        let agent_id = golem_common::model::AgentId::from_parts(3, 1);
         let ancestors: golem_common::base_model::InvocationAncestors = [(
-            golem_common::model::AgentId::from_parts(3, 1),
+            agent_id,
             golem_common::base_model::AncestorInvocation::AgentWork,
         )]
         .into_iter()
         .collect();
         let wire = golem_api_grpc::proto::golem::worker::InvocationAncestors::from(&ancestors);
-        assert_eq!(
-            trusted_ancestors(Some(wire.clone()), true),
-            Some(wire.clone())
+        assert_eq!(trusted_only(Some(wire.clone()), true), Some(wire.clone()));
+        assert_eq!(trusted_only(Some(wire), false), None);
+        let parent = golem_api_grpc::proto::golem::worker::ParentInvocation::from(
+            &golem_common::base_model::ParentInvocation::AgentWork(agent_id),
         );
-        assert_eq!(trusted_ancestors(Some(wire), false), None);
+        assert_eq!(
+            trusted_only(Some(parent.clone()), true),
+            Some(parent.clone())
+        );
+        assert_eq!(trusted_only(Some(parent), false), None);
     }
 
     #[test]

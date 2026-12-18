@@ -81,6 +81,7 @@ impl WorkerProxy for ScheduleSession {
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
         _: &golem_common::base_model::InvocationAncestors,
+        _: &golem_common::base_model::ParentInvocation,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
         _: InvocationFreshnessDisposition,
@@ -97,6 +98,7 @@ impl WorkerProxy for ScheduleSession {
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
         _: &golem_common::base_model::InvocationAncestors,
+        _: &golem_common::base_model::ParentInvocation,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
@@ -118,6 +120,7 @@ impl WorkerProxy for ScheduleSession {
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
         _: &golem_common::base_model::InvocationAncestors,
+        _: &golem_common::base_model::ParentInvocation,
         _: EnvironmentId,
         _: &AuthCtx,
         _: Option<ScopeCard>,

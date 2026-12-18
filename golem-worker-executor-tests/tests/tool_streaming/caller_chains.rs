@@ -38,7 +38,8 @@ use golem_common::model::oplog::host_functions::{
     GolemApiFork, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
 };
 use golem_common::model::oplog::{
-    HostPayloadPair, HostRequestGolemRpcInvoke, HostResponseGolemApiFork,
+    HostPayloadPair, HostRequestGolemRpcInvoke, HostResponseGolemApiFork, PublicParentInvocation,
+    PublicParentInvocationId,
 };
 use golem_common::model::{AgentId, AgentInvocation, OwnedInvocationId};
 use golem_common::schema::NamedFieldType;
@@ -403,6 +404,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -417,6 +419,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_stack,
                 caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -435,6 +438,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -451,6 +455,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_stack,
                 caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -473,6 +478,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -497,6 +503,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_stack,
                 caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth_ctx,
                 scope_card,
@@ -523,6 +530,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -540,6 +548,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_stack,
                 caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth_ctx,
             )
@@ -594,7 +603,58 @@ async fn a_chain_keeps_the_original_caller(
     for (name, recorded) in recorded {
         assert_eq!(recorded, agent_caller, "{name}");
     }
+
+    // The tool body runs in the `collect` invocation of A that called the tool, so B's
+    // invocations name that invocation as their parent, not the tool.
+    let a_oplog = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
+    let calling = started_parents(&a_oplog)
+        .into_iter()
+        .filter(|(operation, _, _)| operation == "collect")
+        .map(|(_, invocation_id, _)| invocation_id)
+        .next_back()
+        .expect("A started collect");
+    let expected = Some(PublicParentInvocation::Invocation(
+        PublicParentInvocationId {
+            invocation_id: format!("{}.{calling}", a.agent_id),
+        },
+    ));
+    let b_starts = started_parents(&harness.executor.get_oplog(&b, OplogIndex::INITIAL).await?);
+    assert!(
+        b_starts
+            .iter()
+            .any(|(operation, _, _)| operation == "report"),
+        "{b_starts:?}"
+    );
+    for (operation, _, parent) in b_starts {
+        assert_eq!(parent, expected, "{operation}");
+    }
     Ok(())
+}
+
+/// The operation, the invocation ID and the recorded parent of each agent invocation that
+/// `oplog` starts; `constructor` for an agent initialization.
+fn started_parents(
+    oplog: &[PublicOplogEntryWithIndex],
+) -> Vec<(String, InvocationId, Option<PublicParentInvocation>)> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
+                PublicAgentInvocation::AgentInitialization(init) => Some((
+                    "constructor".to_string(),
+                    init.invocation_id,
+                    init.parent_invocation.clone(),
+                )),
+                PublicAgentInvocation::AgentMethodInvocation(method) => Some((
+                    method.method_name.clone(),
+                    method.invocation_id,
+                    method.parent_invocation.clone(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// A tool's start-up code runs while the tool's Store starts the component, under the tool's

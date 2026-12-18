@@ -253,6 +253,7 @@ impl WorkerService {
             context: None,
             auth_ctx: Some(auth.into()),
             caller: Some(caller),
+            parent_invocation: None,
             environment_id: Some(environment_id.into()),
             config: Vec::new(),
             component_owner_account_id: Some(identity.account_id.into()),

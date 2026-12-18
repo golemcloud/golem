@@ -279,7 +279,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     ancestors: crate::grpc::extract_ancestors(&request.ancestors)?,
                     invocation_context,
                     caller,
-                    parent_invocation: None,
+                    parent_invocation: crate::grpc::extract_parent_invocation(
+                        &request.parent_invocation,
+                    )?,
                     scope_card,
                 };
                 let retained_origin = if request.allow_streams
@@ -650,7 +652,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     ancestors: crate::grpc::extract_ancestors(&request.ancestors)?,
                     invocation_context,
                     caller,
-                    parent_invocation: None,
+                    parent_invocation: crate::grpc::extract_parent_invocation(
+                        &request.parent_invocation,
+                    )?,
                     scope_card,
                 };
 

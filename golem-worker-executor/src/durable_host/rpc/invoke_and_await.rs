@@ -280,9 +280,14 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     let prepared = call.prepared();
     let remote_target = call.dispatch_target();
     let retry_properties = call.retry_properties();
-    // The caller is read once, when the call is made, so that every retry of the call carries it.
-    let caller = with_import_access(accessor, |mut access| access.get().outgoing_caller())
-        .map_err(|error| handle.trap(error))?;
+    // The caller and the parent are read once, when the call is made, so that every retry of the
+    // call carries them.
+    let (caller, parent_invocation) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        ctx.outgoing_caller()
+            .map(|caller| (caller, ctx.outgoing_parent_invocation()))
+    })
+    .map_err(|error| handle.trap(error))?;
     let spawn = |handle: &InvokeAndAwaitCall| {
         with_import_access(accessor, |mut access| {
             let ctx = access.get();
@@ -305,6 +310,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     caller.clone(),
                     wake_target,
                     call.ancestors().clone(),
+                    parent_invocation.clone(),
                 ),
                 None => spawn_invoke_and_await_task(
                     ctx,
@@ -326,6 +332,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     caller.clone(),
                     wake_target,
                     call.ancestors().clone(),
+                    parent_invocation.clone(),
                 ),
             }
         })

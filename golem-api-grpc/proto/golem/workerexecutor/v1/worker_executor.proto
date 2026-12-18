@@ -193,6 +193,8 @@ message CreateWorkerRequest {
   optional golem.worker.InvocationStart invocation = 15;
   // The call-tree ancestry of the creating call, which the constructor runs with.
   golem.worker.InvocationAncestors ancestors = 16;
+  // The invocation whose code made the creating call, which the constructor records.
+  optional golem.worker.ParentInvocation parent_invocation = 17;
 }
 
 message CreateWorkerSuccessResponse {
