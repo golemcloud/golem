@@ -5,6 +5,7 @@
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
 use super::*;
+use golem_common::model::Timestamp;
 use golem_common::model::durable_stream::{
     AttachedStreamSegmentRequest, DurableStreamReadRequest, SessionStreamRole,
     StreamAttachmentControlOperation, StreamAttachmentControlRequest, StreamItemsRecord,
