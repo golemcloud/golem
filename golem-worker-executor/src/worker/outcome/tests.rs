@@ -1120,6 +1120,36 @@ impl ResidentWorker {
         commands
     }
 
+    async fn record_retry(&self, key: InvocationId, history_entries: usize) -> OplogIndex {
+        let mut started = crate::services::oplog::retention::test_oplog::invocation_started();
+        let OplogEntry::AgentInvocationStarted { invocation_id, .. } = &mut started else {
+            unreachable!()
+        };
+        *invocation_id = key;
+        let start = self.oplog.add(started).await.unwrap();
+        for _ in 0..history_entries {
+            self.oplog.add(OplogEntry::grow_memory(0)).await.unwrap();
+        }
+        self.oplog
+            .add(OplogEntry::error(
+                None,
+                OplogErrorKind::Invocation,
+                Some(key),
+                AgentError::TransientError("in-function retry".to_string()),
+                start,
+                None,
+                Some(Timestamp::now_utc()),
+                Some(start),
+            ))
+            .await
+            .unwrap();
+        self.worker
+            .commit_oplog_and_update_state(crate::services::oplog::CommitLevel::Always)
+            .await
+            .unwrap();
+        start
+    }
+
     async fn stop(self) {
         self.worker
             .state_actor
@@ -2979,4 +3009,214 @@ async fn prepared_streaming_tool_retries_must_match_the_accepted_overlay() {
     );
     assert_eq!(resident.oplog.current_oplog_index().await, tail);
     resident.stop().await;
+}
+#[test]
+#[test_r::timeout("60s")]
+async fn a_retry_marker_cached_after_the_status_was_read_stays_pending() {
+    use crate::model::LookupResult;
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let key = InvocationId(uuid::Uuid::from_u128(0x1628_0404));
+
+    let read_before_start = worker.try_get_repaired_status().await.unwrap();
+    resident.record_retry(key, 0).await;
+
+    // The concurrent lookup sees the folded marker as pending.
+    assert_eq!(
+        worker.try_lookup_invocation_result(&key).await.unwrap(),
+        LookupResult::Pending
+    );
+    // The waiter's lookup, with the status it read before the start. The status has no pending
+    // entry in this fixture, so `New` is allowed; the marker must never appear as a failure.
+    let waiter = worker
+        .lookup_invocation_result_in(read_before_start, &key)
+        .await
+        .unwrap();
+    assert!(
+        matches!(waiter, LookupResult::New | LookupResult::Pending),
+        "a stale status read the retry marker as the result: {waiter:?}"
+    );
+    resident.stop().await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn an_indexed_retry_marker_newer_than_the_status_stays_pending() {
+    let resident = ResidentWorker::start_with(|config| {
+        config.invocation_results.recent_capacity = 1;
+        config.invocation_results.bloom_bits = 128;
+        config.invocation_results.bloom_hashes = 3;
+    })
+    .await;
+    let worker = &resident.worker;
+    for n in 1..=3 {
+        resident
+            .oplog
+            .add(OplogEntry::CancelPendingInvocation {
+                timestamp: Timestamp::now_utc(),
+                invocation_id: InvocationId(uuid::Uuid::from_u128(n)),
+                requester: None,
+            })
+            .await
+            .unwrap();
+    }
+    worker
+        .commit_oplog_and_update_state(crate::services::oplog::CommitLevel::Always)
+        .await
+        .unwrap();
+    let read_before_start = worker.try_get_repaired_status().await.unwrap();
+    assert!(!read_before_start.invocation_results.is_exact_complete());
+    let key = (1000..100_000)
+        .map(|n| InvocationId(uuid::Uuid::from_u128(n)))
+        .find(|key| read_before_start.invocation_results.might_contain(key))
+        .expect("an absent key that the Bloom filter does not rule out");
+    assert!(
+        read_before_start
+            .invocation_results
+            .position(&key)
+            .is_none()
+    );
+
+    resident.record_retry(key, 0).await;
+    let current = worker.try_get_repaired_status().await.unwrap();
+    worker
+        .deps
+        .worker_service()
+        .catch_up_invocation_result_index(
+            &worker.owned_agent_id,
+            worker.agent_mode(),
+            worker.initial_worker_metadata.fingerprint,
+            &current,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        worker
+            .lookup_invocation_result_in(read_before_start, &key)
+            .await
+            .unwrap(),
+        LookupResult::Pending,
+        "the persisted index can be newer than the waiter's status"
+    );
+    resident.stop().await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn stopping_a_retrying_invocation_notifies_waiters_and_allows_a_later_success() {
+    for actor_loss_cleanup in [false, true] {
+        let resident = ResidentWorker::start().await;
+        let worker = &resident.worker;
+        let key = InvocationId(uuid::Uuid::from_u128(0x1628_0405));
+        resident.record_retry(key, 0).await;
+        assert_eq!(
+            worker.try_lookup_invocation_result(&key).await.unwrap(),
+            LookupResult::Pending
+        );
+        let subscription = worker.events().subscribe();
+        let stop_error = WorkerExecutorError::runtime("retry stopped");
+        worker
+            .fail_pending_invocations_for_stop(stop_error.clone(), actor_loss_cleanup)
+            .await;
+        assert_eq!(
+            within_five_seconds(
+                "stop must notify the retrying invocation's waiter",
+                worker.wait_for_invocation_result(&key, subscription)
+            )
+            .await
+            .unwrap(),
+            LookupResult::Complete(Err(stop_error)),
+            "actor_loss_cleanup={actor_loss_cleanup}"
+        );
+
+        worker.store_invocation_resuming(&key).await;
+        assert_eq!(
+            worker.try_lookup_invocation_result(&key).await.unwrap(),
+            LookupResult::Pending
+        );
+        let output = cached_output(37);
+        let finished = resident
+            .oplog
+            .add(OplogEntry::AgentInvocationFinished {
+                timestamp: Timestamp::now_utc(),
+                invocation_id: key,
+                result: golem_common::model::oplog::FinishedResult::Payload(
+                    OplogPayload::SerializedInline {
+                        bytes: golem_common::serialization::serialize(&output.result).unwrap(),
+                        cached: None,
+                    },
+                ),
+                method_name: Some("count".into()),
+                consumed_fuel: 0,
+                component_revision: ComponentRevision::INITIAL,
+                awaits_settlement: false,
+            })
+            .await
+            .unwrap();
+        worker
+            .commit_oplog_and_update_state(crate::services::oplog::CommitLevel::Always)
+            .await
+            .unwrap();
+        worker
+            .store_invocation_success(
+                &key,
+                AgentInvocationOutput {
+                    oplog_index: Some(finished),
+                    ..output.clone()
+                },
+            )
+            .await;
+        assert!(
+            matches!(worker.try_lookup_invocation_result(&key).await.unwrap(),
+                LookupResult::Complete(Ok(actual)) if actual.result == output.result)
+        );
+        resident.stop().await;
+    }
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn pending_retry_lookups_do_not_read_error_history() {
+    for history_entries in [64, 8192] {
+        let resident = ResidentWorker::start().await;
+        let worker = &resident.worker;
+        let key = InvocationId(uuid::Uuid::from_u128(0x1628_0406));
+        let start = resident.record_retry(key, history_entries).await;
+        resident.indexed.reset();
+        for _ in 0..10 {
+            assert_eq!(
+                worker.try_lookup_invocation_result(&key).await.unwrap(),
+                LookupResult::Pending
+            );
+        }
+        let reads = resident.indexed.reads();
+        assert_eq!(reads, 0, "history_entries={history_entries}");
+
+        resident
+            .oplog
+            .add(OplogEntry::error(
+                None,
+                OplogErrorKind::Invocation,
+                Some(key),
+                AgentError::TransientError("retry exhausted".to_string()),
+                start,
+                Some(golem_common::model::retry_policy::RetryPolicyState::Terminal),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        worker
+            .commit_oplog_and_update_state(crate::services::oplog::CommitLevel::Always)
+            .await
+            .unwrap();
+        assert!(matches!(
+            worker.try_lookup_invocation_result(&key).await.unwrap(),
+            LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed {
+                error: AgentError::TransientError(message), ..
+            })) if message == "retry exhausted"
+        ));
+        resident.stop().await;
+    }
 }

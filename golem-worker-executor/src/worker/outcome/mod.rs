@@ -1043,6 +1043,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
             .get_valid(key, &status)
             .map(|(result, oplog_idx)| (result.clone(), oplog_idx));
+        // A retry marker is pending while its invocation runs and final once the agent gives up,
+        // so only the status read with it says which. It is not cached: a lookup with an older or
+        // a newer status would read it as the final failure of a running or finished invocation.
+        let mut at_retry_marker = false;
         let maybe_result = if cached.is_some() {
             crate::metrics::workers::record_invocation_result_resolution("memory_exact");
             cached
@@ -1064,6 +1068,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 position.clone()
             };
+            at_retry_marker = position.end == InvocationEnd::Retrying;
             Some(InvocationResult::lazy(&position))
         } else if status.invocation_results.is_exact_complete() {
             crate::metrics::workers::record_invocation_result_resolution("memory_exact_miss");
@@ -1075,9 +1080,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             // An oplog that does not read is not a miss: the key may well have a result there.
             self.resolve_old_invocation_result_index(&status, key)
                 .await?
-                .map(|position| InvocationResult::lazy(&position))
+                .map(|position| {
+                    at_retry_marker = position.end == InvocationEnd::Retrying;
+                    InvocationResult::lazy(&position)
+                })
         };
-        let result = if let Some((mut result, result_oplog_idx)) = maybe_result {
+        // The persisted index may have advanced beyond this status. A newer retry marker
+        // cannot prove a failure, and a known pending marker needs no error-history read.
+        let pending_retry = at_retry_marker
+            && maybe_result.as_ref().is_some_and(|(_, index)| {
+                *index > status.oplog_idx || invocation_error_is_pending(&status, key)
+            });
+        let result = if pending_retry {
+            LookupResult::Pending
+        } else if let Some((mut result, result_oplog_idx)) = maybe_result {
             if matches!(result.as_ref(), InvocationResult::Lazy { .. }) {
                 Arc::make_mut(&mut result)
                     .cache(
@@ -1088,12 +1104,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     )
                     .await?;
             }
-            self.hydrated_invocation_results.write().await.insert(
-                *key,
-                result.clone(),
-                status.invocation_results.revert_generation(),
-                result_oplog_idx,
-            );
+            if !at_retry_marker {
+                self.hydrated_invocation_results.write().await.insert(
+                    *key,
+                    result.clone(),
+                    status.invocation_results.revert_generation(),
+                    result_oplog_idx,
+                );
+            }
             lookup_result_from_cached_result(&status, key, Arc::unwrap_or_clone(result))
         } else {
             let is_pending = status
@@ -1288,6 +1306,13 @@ pub(in crate::worker) fn is_infrastructure_recovery_error(error: &WorkerExecutor
     }
 }
 
+fn invocation_error_is_pending(status: &AgentStatusRecord, key: &InvocationId) -> bool {
+    status.is_executing(key)
+        && (status.status != AgentStatus::Failed
+            || status.last_error_kind == Some(OplogErrorKind::Recovery))
+        && status.status != AgentStatus::Exited
+}
+
 pub(in crate::worker) fn lookup_result_from_cached_result(
     status: &AgentStatusRecord,
     key: &InvocationId,
@@ -1314,13 +1339,7 @@ pub(in crate::worker) fn lookup_result_from_cached_result(
                     trap_type: TrapType::Error { .. },
                     ..
                 }),
-        } if status.is_executing(key)
-            && (status.status != AgentStatus::Failed
-                || status.last_error_kind == Some(OplogErrorKind::Recovery))
-            && status.status != AgentStatus::Exited =>
-        {
-            LookupResult::Pending
-        }
+        } if invocation_error_is_pending(status, key) => LookupResult::Pending,
         InvocationResult::Cached {
             result:
                 Err(FailedInvocationResult::Trap {

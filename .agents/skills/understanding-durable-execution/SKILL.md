@@ -3138,6 +3138,8 @@ status write clear it in one storage call (`clear_invocation_result_index`); mis
 as `Incomplete`, never as `New`, so dedupe stays correct, and catch-up rebuilds the index from the
 oplog. A field that does not decode resets it.
 
+`InvocationEnd::Retrying` is not a terminal result while the invocation can retry. Result lookup keeps these markers out of `hydrated_invocation_results` and answers known pending markers without reading their error history. The persisted index can advance beyond a caller's status: a retry marker newer than that status is pending too. Invocation listing reports such a newer marker as retrying even if the status still describes a previous failure. Real committed completions newer than the status remain readable from the hydrated cache. Stop cleanup notifies retrying waiters; resuming clears its synthetic cached failure.
+
 `Worker::list_invocations`, `get_invocation` and `lookup_invocations` (`worker/invocations.rs`)
 merge the recent results, the persisted index (or, while it is incomplete, a fold of the oplog),
 the pending invocations and the running one, and keep the entry with the latest change per key.
