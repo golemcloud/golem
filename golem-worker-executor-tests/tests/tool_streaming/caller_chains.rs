@@ -627,6 +627,120 @@ async fn a_chain_keeps_the_original_caller(
     Ok(())
 }
 
+/// An invocation of A leaves a task and settles. Another invocation of A wakes the task and
+/// stays open while the task calls tool T, and T calls agent B. B names the invocation that left
+/// the task as its parent, the invocation whose numbering the tool call takes, not the open
+/// invocation that woke the task.
+#[test]
+#[timeout("3m")]
+async fn a_late_tasks_tool_call_names_the_settled_invocation_as_the_parent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let user = callers::account(AccountId::new());
+    let a = harness.agent("late-tool-a");
+    let key = agent_key!(CALLER_AGENT_TYPE, "late-tool-a");
+
+    let left: String = harness
+        .executor
+        .invoke_and_await_agent_as_caller(
+            &harness.caller_component,
+            &key,
+            user.clone(),
+            "leave_tool_call_until_woken",
+            data_value!("call-agent:late-tool-b"),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(left, "left");
+    let leaving = poll_until(
+        SETTLE_TIMEOUT,
+        SCHEDULED_CALL_POLL_INTERVAL,
+        "the invocation that left the task to settle",
+        || async {
+            let oplog = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
+            let leaving = started_parents(&oplog)
+                .into_iter()
+                .find(|(operation, _, _)| operation == "leave_tool_call_until_woken")
+                .map(|(_, invocation_id, _)| invocation_id);
+            let settled = leaving.filter(|invocation_id| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
+                        if settled.invocation_id == *invocation_id)
+                })
+            });
+            Ok(settled.ok_or_else(|| format!("{leaving:?}")))
+        },
+    )
+    .await?;
+
+    let release = harness
+        .executor
+        .invoke_and_await_agent(
+            &harness.caller_component,
+            &key,
+            "native_veto_gate",
+            data_value!(),
+        )
+        .await?
+        .into_return_value()
+        .expect("a promise");
+    let release_id = PromiseId::from_value(&release)?;
+    // The waking invocation waits for `release`, so it is open while the task calls the tool.
+    let waking = harness.executor.invoke_and_await_agent_as_caller(
+        &harness.caller_component,
+        &key,
+        user,
+        "wake_late_tool_calls_and_wait",
+        crate::raw_params(vec![release]),
+    );
+    let b = harness.report_agent("late-tool-b");
+    let reported = async {
+        let b_starts = poll_until(
+            SETTLE_TIMEOUT,
+            SCHEDULED_CALL_POLL_INTERVAL,
+            "the late task's tool to call B",
+            || async {
+                // B does not exist until the tool calls it.
+                let oplog = match harness.executor.get_oplog(&b, OplogIndex::INITIAL).await {
+                    Ok(oplog) => oplog,
+                    Err(error) => return Ok(Err(error.to_string())),
+                };
+                let starts = started_parents(&oplog);
+                if starts.iter().any(|(operation, _, _)| operation == "report") {
+                    Ok(Ok(starts))
+                } else {
+                    Ok(Err(format!("{starts:?}")))
+                }
+            },
+        )
+        .await;
+        harness
+            .executor
+            .complete_promise(&harness.context.default_environment_id, &release_id, vec![])
+            .await?;
+        b_starts
+    };
+    let (woken, b_starts) = tokio::join!(waking, reported);
+    let woken: u32 = woken?.into_typed()?;
+    assert_eq!(woken, 1);
+    let b_starts = b_starts?;
+    let expected = Some(PublicParentInvocation::Invocation(
+        PublicParentInvocationId {
+            invocation_id: format!("{}.{leaving}", a.agent_id),
+        },
+    ));
+    for (operation, _, parent) in b_starts {
+        assert_eq!(parent, expected, "{operation}");
+    }
+    Ok(())
+}
+
 /// The operation, the invocation ID and the recorded parent of each agent invocation that
 /// `oplog` starts; `constructor` for an agent initialization.
 fn started_parents(

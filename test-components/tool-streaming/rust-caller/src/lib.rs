@@ -827,6 +827,13 @@ pub trait ToolStreamingCaller {
         chunk_size: u32,
     ) -> StreamingBenchmarkResult;
     async fn collect(&self, mode: String, input: Vec<u8>, fragment_size: u32) -> StreamEvidence;
+    /// Leaves a task that, once `wake_late_tool_calls_and_wait` wakes it, runs the streaming
+    /// tool in `mode`. The invocation returns at once, so it settles before the task calls the
+    /// tool.
+    async fn leave_tool_call_until_woken(&self, mode: String) -> String;
+    /// Wakes the tasks of `leave_tool_call_until_woken`, then waits for `release`, so that this
+    /// invocation is open while they call the tool. Returns how many tasks it woke.
+    async fn wake_late_tool_calls_and_wait(&self, release: golem_rust::PromiseId) -> u32;
     async fn rust_proxy_generated_parity(&self) -> Vec<String>;
     async fn rust_reflected_generated_parity(&self, capable_path: String) -> Vec<String>;
     async fn rust_provider_terminal_rows(&self) -> Vec<String>;
@@ -970,6 +977,36 @@ pub trait ToolStreamingCaller {
 struct ToolStreamingCallerImpl {
     retained_output: std::cell::RefCell<Option<InputStream>>,
     retained_stdin_closed: std::cell::RefCell<Option<tool_host::ToolStdinClosed>>,
+}
+
+thread_local! {
+    /// The wakers of the tasks of `leave_tool_call_until_woken` that wait, and whether
+    /// `wake_late_tool_calls_and_wait` woke them.
+    static LATE_TOOL_CALLS: std::cell::RefCell<(bool, Vec<std::task::Waker>)> =
+        const { std::cell::RefCell::new((false, Vec::new())) };
+}
+
+/// Waits until `wake_late_tool_calls_and_wait` runs. It waits in the guest, with no host call,
+/// so the invocation that leaves the task can settle.
+struct LateToolCallWake;
+
+impl std::future::Future for LateToolCallWake {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        LATE_TOOL_CALLS.with(|calls| {
+            let mut calls = calls.borrow_mut();
+            if calls.0 {
+                std::task::Poll::Ready(())
+            } else {
+                calls.1.push(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+    }
 }
 
 #[agent_definition]
@@ -2538,6 +2575,31 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             Err(error) => return stream_failure_evidence(error),
         };
         evidence(collected.result, output)
+    }
+
+    async fn leave_tool_call_until_woken(&self, mode: String) -> String {
+        spawn_local(async move {
+            LateToolCallWake.await;
+            let _ = StreamingClient::default()
+                .run(mode, input_stream(chunks(Vec::new(), 1)))
+                .await
+                .expect("start streaming tool")
+                .collect()
+                .await;
+        });
+        "left".to_string()
+    }
+
+    async fn wake_late_tool_calls_and_wait(&self, release: golem_rust::PromiseId) -> u32 {
+        let wakers = LATE_TOOL_CALLS.with(|calls| {
+            let mut calls = calls.borrow_mut();
+            calls.0 = true;
+            std::mem::take(&mut calls.1)
+        });
+        let woken = wakers.len() as u32;
+        wakers.into_iter().for_each(std::task::Waker::wake);
+        golem_rust::await_promise(&release).await;
+        woken
     }
 
     async fn result_before_stdout(&self, mode: String) -> StreamEvidence {
