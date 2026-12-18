@@ -1214,3 +1214,114 @@ async fn admission_that_finishes_after_the_deadline_times_out_without_charging_q
     assert_eq!(server.peer.reads.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[test]
+#[timeout("120s")]
+async fn cancelled_admission_does_not_cancel_the_victim_stop(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let usage = Arc::new(LaggingUsage::default());
+    // `paused` holds the victim's status write; `reached` sits below it and counts the writes that
+    // the hold let through to storage.
+    let paused = KeyValueStorageFaults::default();
+    let reached = KeyValueStorageFaults::default();
+    let overrides = TestExecutorOverrides {
+        // Only lifecycle stops write the status cache, so the held write is the victim's.
+        configure: Some(Arc::new(|config| {
+            config.memory.system_memory_override = Some(64 * 1024 * 1024 * 1024);
+            config.agent_status_flush.interval = Duration::from_secs(3600);
+        })),
+        wrap_key_value_storage: Some(Arc::new({
+            let paused = paused.clone();
+            let reached = reached.clone();
+            move |inner| {
+                Arc::new(FaultInjectingKeyValueStorage::new(
+                    Arc::new(FaultInjectingKeyValueStorage::new(inner, reached.clone())),
+                    paused.clone(),
+                ))
+            }
+        })),
+        ..lagging_probe_overrides(&usage)
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_id!("ExternalDurableStreams", "cancelled-eviction");
+    executor.start_agent(&component.id, agent.clone()).await?;
+    let victim = idle_victim(&executor, &component, "victim", &server.url).await?;
+
+    // Admission evicts the victim, whose stop holds its lifecycle lock while it writes its status.
+    // The attempt deadline passes during that write and cancels the admission.
+    let gate = paused.pause_next("update_status");
+    usage.press();
+    let (result, ()) = tokio::join!(
+        read_once(&executor, &component, &agent, &server.url, 2_000),
+        async {
+            tokio::time::timeout(EVICTION_SETTLE_TIMEOUT, gate.entered())
+                .await
+                .expect("admission did not stop the victim");
+        }
+    );
+    assert_eq!(result?, Err(ReadFailure::Timeout));
+    assert_eq!(
+        executor
+            .active_entity_metadata(&victim)
+            .await
+            .map(|metadata| metadata.accepting_entities),
+        Some(false),
+        "the stop fences the victim's entity admission"
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            executor.worker_is_loaded(&victim)
+        )
+        .await
+        .is_err(),
+        "the cancelled admission must leave the victim's stop running"
+    );
+
+    let writes = reached.calls("update_status");
+    usage.relieve();
+    gate.release();
+    tokio::time::timeout(EVICTION_SETTLE_TIMEOUT, async {
+        while executor.worker_is_loaded(&victim).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the victim did not finish unloading");
+    assert!(
+        reached.calls("update_status") > writes,
+        "the stop must finish the status write it started"
+    );
+
+    // The next invocation starts the victim again and reopens its entity admission.
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id!("ExternalDurableStreams", "victim"),
+            "consume_json",
+            data_value!(server.url.clone(), "-1", "catch-up", 0u32),
+        )
+        .await?;
+    assert_eq!(
+        executor
+            .active_entity_metadata(&victim)
+            .await
+            .map(|metadata| metadata.accepting_entities),
+        Some(true)
+    );
+    Ok(())
+}
