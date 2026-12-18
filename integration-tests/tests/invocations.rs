@@ -52,7 +52,6 @@ use golem_common::schema::{
 };
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
-use golem_test_framework::components::registry_service::RegistryService;
 use golem_test_framework::components::worker_service::{
     WorkerService, restartable::RestartableWorkerService,
 };
