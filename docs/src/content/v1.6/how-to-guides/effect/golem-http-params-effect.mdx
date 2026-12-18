@@ -5,7 +5,7 @@ method parameter and result with Effect Schema. The Golem host performs the HTTP
 response rendering; handlers receive typed values and return `Effect` values rather than reading
 or constructing raw HTTP requests and responses.
 
-Load [`golem-add-http-endpoint-effect`](/v1.6/how-to-guides/effect/golem-add-http-endpoint-effect) when the agent still needs a mount, endpoint declarations,
+See [Adding HTTP Endpoints to an Effect Golem Actor](/v1.6/how-to-guides/effect/golem-add-http-endpoint-effect) when the actor still needs a mount, endpoint declarations,
 an implementation import in `src/main.ts`, or an `httpApi` deployment.
 
 ## Path Variables
@@ -35,8 +35,8 @@ export const TaskAgent = defineAgent({
 });
 ```
 
-Every agent id field must appear in the mount path. This Effect SDK has no API for binding
-a mount header to a agent id field. Mount paths also cannot contain query parameters or
+Every actor id field must appear in the mount path. This Effect SDK has no API for binding
+a mount header to an actor id field. Mount paths also cannot contain query parameters or
 catch-all variables.
 
 An endpoint catch-all captures the remaining path and must be its final segment:
@@ -262,7 +262,7 @@ const download = method({
 });
 ```
 
-Load [`golem-add-http-endpoint-effect`](/v1.6/how-to-guides/effect/golem-add-http-endpoint-effect) for complete value and handler examples.
+See [Adding HTTP Endpoints to an Effect Golem Actor](/v1.6/how-to-guides/effect/golem-add-http-endpoint-effect) for complete value and handler examples.
 
 ## Malformed Bound Input
 

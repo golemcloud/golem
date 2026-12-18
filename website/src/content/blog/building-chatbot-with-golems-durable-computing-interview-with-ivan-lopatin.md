@@ -1,5 +1,6 @@
 ---
 title: "Building a Chatbot with Golem's Durable Computing"
+description: "Ivan Lopatin explains how his Telegram chatbot, Media Tracker, keeps track of conversations with durable computing."
 author: "Golem Cloud"
 slug: "building-chatbot-with-golems-durable-computing-interview-with-ivan-lopatin"
 originalUrl: "https://golem.cloud/post/building-chatbot-with-golems-durable-computing-interview-with-ivan-lopatin"

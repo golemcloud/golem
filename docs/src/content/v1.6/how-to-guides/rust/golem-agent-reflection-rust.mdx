@@ -1,4 +1,4 @@
-# Calling Agents with Runtime Reflection (Rust)
+# Calling Actors with Runtime Reflection (Rust)
 
 Choose the narrowest of four client approaches:
 
@@ -9,10 +9,10 @@ Choose the narrowest of four client approaches:
 | Discovered clients | The environment's immutable metadata snapshot | Types or methods are selected at runtime and need validation or JSON projection |
 | Fully dynamic clients | Manually packed `SchemaValue` / `TypedSchemaValue` | Infrastructure deliberately retains no schema authority |
 
-A method-only agent client binds an existing durable identity and never creates
+A method-only actor client binds an existing durable identity and never creates
 or discovers one. A full client declares the type, constructor, lifecycle, and
 optional config, so it owns durable, phantom, and ephemeral creation. Dynamic
-agent clients start from an existing durable identity; the explicit ephemeral
+actor clients start from an existing durable identity; the explicit ephemeral
 constructor is a one-shot invocation address whose final identity comes from
 invocation metadata. Tool namespaces are discoverable but only nodes
 with command bodies are callable.
@@ -50,9 +50,9 @@ Capabilities, futures, and streams cannot be packed or unpacked as reflected
 JSON. Their reflection JSON Schema projection is unsatisfiable; use
 schema-native value APIs for those leaves.
 
-## Discover Agent Types
+## Discover Actor Types
 
-Discover the agent types registered in the current environment:
+Discover the actor types registered in the current environment:
 
 ```rust
 use golem_rust::{get_agent_type, get_all_agent_types};
@@ -66,7 +66,7 @@ for method in counter_type.methods() {
 }
 ```
 
-Agent type names are environment-unique. `AgentType` exposes the current
+Actor type names are environment-unique. `AgentType` exposes the current
 implementation component, lifecycle mode, constructor schema, and method
 schemas. Discovery is authoritative for reflected calls; it does not modify a
 caller-owned definition or retry a call after schema changes. Rust lookup helpers
@@ -211,7 +211,7 @@ let logical = ephemeral.new_phantom(&constructor)?;
 let known_ephemeral = ephemeral.get_phantom(phantom_id, &constructor)?;
 ```
 
-Only fully defined durable clients expose `bind`. It checks the declared agent
+Only fully defined durable clients expose `bind`. It checks the declared actor
 name and validates the parsed constructor value against `CounterId`; an ID
 with a different constructor shape is rejected before transport creation.
 Config-aware factories exist only after `.config::<C>()`, and accept
@@ -223,7 +223,7 @@ keep their established call signatures. Malformed declared remote outputs,
 including unexpected unit values on awaited or pending calls, report
 `GolemReflectError::MalformedRemoteOutput`.
 
-## Construct and Bind Agent IDs
+## Construct and Bind Actor IDs
 
 When reflected metadata is available, let the reflected constructor schema
 validate the identity:
@@ -237,7 +237,7 @@ let typed = CounterApiClient::bind(&agent_id)?;
 ```
 
 `get_agent_type_for(&agent_id)` resolves the currently registered type for an
-existing identity. It does not create the agent.
+existing identity. It does not create the actor.
 
 For fully dynamic infrastructure, construct an environment-scoped ID from a type
 name, manually packed constructor record, and optional phantom UUID:
@@ -278,7 +278,7 @@ let result = agent_id
 Dynamic methods also support `trigger_value`, `pending_value`, and
 `schedule_value`. They never use caller-authored or reflected schemas.
 
-## Discovery to a Fully Dynamic Agent
+## Discovery to a Fully Dynamic Actor
 
 Keep the discovered schemas beside the dynamic client and apply their policy
 explicitly. Moving a packed value into `DynamicAgentClient` does not make that
@@ -343,7 +343,7 @@ before converting a node to a `ToolCommand`:
 Rust deliberately keeps metadata-only `ToolNode` separate from callable
 `ToolCommand`. Tool reflection uses `ToolReflectionError` so metadata and local
 input failures remain distinct from the nested transport and remote `ToolError`;
-agent schema helpers continue to use `GolemReflectError`.
+actor schema helpers continue to use `GolemReflectError`.
 
 ```rust
 use golem_rust::{SchemaValue, get_tool_type};
@@ -417,10 +417,10 @@ discover the remote tool. Use `DynamicToolClient` only for already packed
 ## Phantom and Ephemeral Lifecycles
 
 Reflected durable factories support normal lookup, known phantom UUIDs, and
-new phantom UUIDs. A new durable phantom returns its client, reusable agent ID,
+new phantom UUIDs. A new durable phantom returns its client, reusable actor ID,
 and phantom UUID together.
 
-Create ephemeral agents through a full reflected or caller-owned client. A
+Create ephemeral actors through a full reflected or caller-owned client. A
 reflected factory returns a one-shot client without a reusable pre-invocation
 identity:
 

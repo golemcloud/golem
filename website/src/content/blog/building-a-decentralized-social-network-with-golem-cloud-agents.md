@@ -1,5 +1,6 @@
 ---
 title: "Building a Decentralized Social Network with Golem Cloud Agents"
+description: "Design a decentralized social network on Golem Cloud and trace how independent components communicate across the system."
 date: "2026-06-19"
 author: "Peter Kotula"
 tags: ["Industry Articles"]

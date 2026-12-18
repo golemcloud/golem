@@ -53,9 +53,9 @@ A **fallible transaction** deals with domain errors. Successful steps register c
 ### Infallible transactions
 
 After each failed, fully compensated infallible attempt, the SDK resolves a host policy with verb
-`saga`, noun the agent URN, and `attempt`/`error-kind` properties. The host's `next-retry-delay`
+`saga`, noun the actor URN, and `attempt`/`error-kind` properties. The host's `next-retry-delay`
 uses the existing evaluator and an opaque binary continuation. SDKs carry that state unchanged
-and use durable clocks and timers. No matching policy selects the agent default. Unbounded
+and use durable clocks and timers. No matching policy selects the actor default. Unbounded
 policies are rejected rather than silently capped. Count/time/never exhaustion returns a typed
 guest failure; selector/evaluator errors retain the original failure too.
 

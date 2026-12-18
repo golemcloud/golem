@@ -1,5 +1,6 @@
 ---
 title: "NEW: Golem 1.3 Release"
+description: "Explore the JavaScript engine, TypeScript interfaces and application manifest changes introduced in Golem 1.3."
 date: "2025-10-15"
 author: "John A. De Goes"
 tags: ["Announcements"]

@@ -1,5 +1,6 @@
 ---
 title: "Building a Durable RAG System with Golem and Rust"
+description: "Build a retrieval-augmented generation system in Rust and see how Golem coordinates the steps of a durable RAG pipeline."
 date: "2026-07-07"
 author: "Peter Kotula"
 tags: ["Industry Articles"]

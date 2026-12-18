@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 14: OpenTelemetry"
+description: "Follow execution log events through a processor plugin and learn to install and configure OpenTelemetry support in Golem 1.5."
 date: "2026-04-22T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

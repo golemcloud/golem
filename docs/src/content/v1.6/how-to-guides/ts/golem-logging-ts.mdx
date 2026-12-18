@@ -1,6 +1,6 @@
-# Logging from a TypeScript Agent
+# Logging from a TypeScript Actor
 
-TypeScript agents log using the standard `console` API. Golem captures stdout and stderr and streams them to `golem agent stream` and `golem agent invoke` output.
+TypeScript actors log using the standard `console` API. Golem captures stdout and stderr and streams them to `golem agent stream` and `golem agent invoke` output.
 
 ## Quick Start
 
@@ -46,7 +46,7 @@ console.info(`[${agentName}] counter incremented to ${this.count}`);
 
 ## Viewing Logs
 
-Stream live agent output (stdout and stderr):
+Stream live actor output (stdout and stderr):
 
 ```shell
 golem agent stream '<agent-id>'

@@ -2,13 +2,13 @@
 
 ## Call an existing tool through a generated client
 
-Load [`golem-generating-tool-clients`](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or MCP import,
+See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or MCP import,
 add it to the consumer's `dependencies.tools`, and configure its runtime binding.
 `golem build` automatically generates the TypeScript client without an explicit
 bridge selection. Wire the generated package into the consumer. Do not copy the
 existing tool's schema into `toolDefinition`.
 
-For the built-in `bash` release `0.2.1`, call from an agent method:
+For the built-in `bash` release `0.2.1`, call from an actor method:
 
 ```typescript
 import { BashClient } from 'bash-tool-guest-client';

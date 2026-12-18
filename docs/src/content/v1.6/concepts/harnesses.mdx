@@ -1,0 +1,210 @@
+import { Callout } from "nextra/components"
+import { Tabs } from "@/components/tabs"
+
+# Build an AI harness
+
+A harness runs a model loop. It selects tools, sends their schemas and conversation context to a model, and handles the model’s requests. Put the harness inside an actor to keep the conversation across failures. The loop runs on Golem even when the client that started it disconnects.
+
+Consider a research assistant that drafts a report. Give each conversation its own actor.
+
+| Part | Responsibility |
+| --- | --- |
+| Model | Suggest a tool call or draft a reply. |
+| Harness | Choose which tools to offer, check arguments and feed results back to the model. |
+| Bound tool | Perform a specific operation, such as reading a draft from the actor’s files. |
+| Golem runtime | Check the actor’s permissions, run the tool in isolation and recover interrupted work. |
+
+Allow reads under the project directory and network access to the model provider. A malicious instruction inside a document might trick the model into requesting an upload to another host. Golem can block that connection. Data sent in a prompt still reaches the allowed provider, so select the content you send.
+
+<Callout type="info">
+  Agent frameworks use the word "tool" for any function that the model may call. Your harness
+  can offer the model three kinds:
+
+  - **Golem tools**, described on this page: components that Golem runs in a sandbox, with
+    permissions and middleware applied.
+  - **Imported MCP tools**: tools of an external MCP server, which Golem calls on the actor's behalf.
+    The server runs them.
+  - **Functions in your own actor code**: ordinary actor code, durable like the rest of the actor,
+    as described in [Durable execution](/v1.6/concepts/durable-execution).
+</Callout>
+
+## How a harness uses tools
+
+1. The harness lists the Golem tools bound to the actor, which the SDK exposes with their JSON schemas, and sends the schemas to the model together with the prompt.
+2. The model requests a tool call, for example a read of `/workspace/reports/draft.txt`.
+3. The loop calls the tool through its generated client. Golem checks the actor's permissions, runs any middleware, and runs the tool in a fresh sandbox on the actor's filesystem.
+4. The result goes back to the loop, which sends it to the model and continues.
+
+To see how to connect the loop, start with the [echo tool](/v1.6/concepts/tools#writing-a-tool). It returns its input, so you can test dispatch without giving the tool access to files. In this TypeScript excerpt, `echoClient` is the [generated client](/v1.6/how-to-guides/common/golem-generating-tool-clients) for the bound tool. The Vercel AI SDK calls it from `execute`.
+
+```typescript
+// Excerpt: the Vercel AI SDK inside a Golem actor method
+const result = await generateText({
+  model: openai("gpt-4.1"),
+  prompt: question,
+  tools: {
+    echo: tool({
+      description: "Repeat a value",
+      inputSchema: z.object({ value: z.string() }),
+      execute: async ({ value }) => echoClient.echo({ value }),
+    }),
+  },
+  stopWhen: stepCountIs(12),
+});
+```
+
+The model calls are HTTP requests and the tool calls are Golem tool calls, so both are recorded in the actor's oplog without any changes to the framework code. Files that tools write stay in the actor's filesystem. The actor can serve them, for example as a web page, as described in [Apps, APIs, files and streams](/v1.6/concepts/artifacts).
+
+## Recover a conversation
+
+These excerpts show the loop inside an actor method. Supply the model adapter, message types and tool schema for your provider. Keep the conversation in actor state and cap the loop at twelve steps so a model cannot call tools indefinitely.
+
+<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
+  <Tabs.Tab>
+```typescript
+// Excerpt: a harness in a method of ReportAgent
+async ask({ question }) {
+  this.messages.push({ role: "user", content: question });
+  for (let step = 0; step < 12; step++) {
+    // Your own function: an HTTP request to a model API
+    const reply = await callModel(this.messages, [echoToolSchema]);
+    this.messages.push(reply.message);
+    if (!reply.toolCall) return reply.message.content;
+
+    // A Golem tool call, through the tool's typed client
+    const output = await echoClient.echo({ value: reply.toolCall.arguments.value });
+    this.messages.push({ role: "tool", content: output });
+  }
+  return "Step limit reached";
+},
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```typescript
+// Excerpt: a harness in a method of ReportAgent (state is a Ref)
+// echoClient = Tool.client(echo); callModel, echoToolSchema and Message are your own application code
+ask: ({ question }) =>
+  Effect.gen(function* () {
+    const push = (message: Message) =>
+      Ref.update(state, (s) => ({ ...s, messages: [...s.messages, message] }));
+    yield* push({ role: "user", content: question });
+    for (let step = 0; step < 12; step++) {
+      // Your own Effect: an HTTP request to a model API
+      const { messages } = yield* Ref.get(state);
+      const reply = yield* callModel(messages, [echoToolSchema]);
+      yield* push(reply.message);
+      if (!reply.toolCall) return reply.message.content;
+
+      // A Golem tool call, through the tool's typed client
+      const output = yield* echoClient({ value: reply.toolCall.arguments.value });
+      yield* push({ role: "tool", content: output });
+    }
+    return "Step limit reached";
+  }).pipe(Effect.orDie),
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```rust
+// Excerpt: a harness in a method of ReportAgent
+// call_model, echo_tool_schema, Message and Reply are your own application code
+async fn ask(&mut self, question: String) -> String {
+    self.messages.push(Message { role: "user".to_string(), content: question });
+    for _ in 0..12 {
+        // Your own function: an HTTP request to a model API
+        let reply = call_model(&self.messages, &[echo_tool_schema()]).await;
+        self.messages.push(reply.message.clone());
+        let Some(tool_call) = reply.tool_call else { return reply.message.content };
+
+        // A Golem tool call, through the tool's typed client
+        let output = EchoClient::default().echo(tool_call.arguments.value).await.unwrap();
+        self.messages.push(Message { role: "tool".to_string(), content: output });
+    }
+    "Step limit reached".to_string()
+}
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```scala
+// Excerpt: a harness in a method of ReportAgentImpl (private var messages: List[Message])
+// callModel, echoToolSchema, Message and Reply are your own application code
+override def ask(question: String): Future[String] = {
+  messages :+= Message("user", question)
+  def loop(step: Int): Future[String] =
+    if (step == 12) Future.successful("Step limit reached")
+    else
+      // Your own function: an HTTP request to a model API
+      callModel(messages, List(echoToolSchema)).flatMap { reply =>
+        messages :+= reply.message
+        reply.toolCall match {
+          case None => Future.successful(reply.message.content)
+          case Some(call) =>
+            // A Golem tool call, through the tool's typed client
+            EchoClient().echo(call.arguments.value).flatMap {
+              case Right(output) =>
+                messages :+= Message("tool", output)
+                loop(step + 1)
+              case Left(error) => Future.failed(new IllegalStateException(error.toString))
+            }
+        }
+      }
+  loop(0)
+}
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```moonbit
+// Excerpt: a harness in a method of ReportAgent (field messages : Array[Message])
+// call_model, echo_tool_schema, Message and Reply are your own application code
+pub async fn ReportAgent::ask(self : Self, question : String) -> String {
+  self.messages.push({ role: "user", content: question })
+  let echo = EchoClient::new()
+  defer echo.drop()
+  for _ in 0..<12 {
+    // Your own function: an HTTP request to a model API
+    let reply = call_model(self.messages, [echo_tool_schema])
+    self.messages.push(reply.message)
+    guard reply.tool_call is Some(call) else { return reply.message.content }
+
+    // A Golem tool call, through the tool's typed client
+    let output = echo.echo(call.value).unwrap()
+    self.messages.push({ role: "tool", content: output })
+  }
+  "Step limit reached"
+}
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```go
+// Excerpt: a harness in the ask handler of ReportAgent (state has messages []Message)
+// callModel, echoToolSchema, Message and ToolSchema are your own application code
+agent.Handle(report.Ask, func(ctx *golem.Context[state], in report.AskIn) string {
+	ctx.State.messages = append(ctx.State.messages, Message{Role: "user", Content: in.Question})
+	for step := 0; step < 12; step++ {
+		// Your own function: an HTTP request to a model API
+		reply := callModel(ctx.State.messages, []ToolSchema{echoToolSchema})
+		ctx.State.messages = append(ctx.State.messages, reply.Message)
+		if reply.ToolCall == nil {
+			return reply.Message.Content
+		}
+
+		// A Golem tool call, through the tool's typed client
+		output := golem.Must(EchoBody.Call(func(a *EchoArgs) { a.Value = reply.ToolCall.Arguments.Value }))
+		ctx.State.messages = append(ctx.State.messages, Message{Role: "tool", Content: output})
+	}
+	return "Step limit reached"
+})
+```
+  </Tabs.Tab>
+</Tabs>
+
+Golem records completed model calls and bound tool results in the actor’s [operation log (oplog)](/v1.6/concepts/durable-execution#the-oplog). If the server fails during the third model call, recovery re-runs the loop: the first two model calls and the tool calls between them return their recorded results, `this.messages` is rebuilt along the way, an unrecorded third request can be sent again, and the loop continues.
+
+## Test a denied action
+
+Replace echo with the [bound file reader](/v1.6/develop/tool-security). Set an explicit [permission card](/v1.6/concepts/permissions) for the conversation actor. Allow reads under `/workspace/reports/`. Read `/workspace/reports/draft.txt`, then try to read a test file outside the grant. Check the denied operation in the [execution log](/v1.6/debug). Catch the failure in the harness, record it as a tool result and let the user choose whether to continue. A model’s choice of arguments cannot expand the wallet.
+
+For a reproducible network denial without a model key, [run the tracker](/v1.6/spending-tracker#prove-golem-blocks-the-upload). See [AI providers](/v1.6/develop/ai) to connect a model and [MCP](/v1.6/invoke/mcp) to make operations available to another client.
+
+## Next
+
+[Compare Golem](/v1.6/comparison) with other runtimes and see how it works with application and AI frameworks.

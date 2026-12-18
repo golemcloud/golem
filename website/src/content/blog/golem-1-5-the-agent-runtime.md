@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5: The Agent Runtime"
+description: "Explore Scala and MoonBit support, changes to the TypeScript and Rust SDKs and new ways to expose services in Golem 1.5."
 date: "2026-05-08"
 author: "John A. De Goes"
 tags: ["Announcements", "Product Updates"]

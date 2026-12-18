@@ -1,6 +1,6 @@
 # Golem CLI Plugins
 
-Plugins extend component and agent behavior. The `golem plugin` command manages the account-level plugin registry; plugin installation on components is declarative in `golem.yaml`.
+Plugins extend component and actor behavior. The `golem plugin` command manages the account-level plugin registry; plugin installation on components is declarative in `golem.yaml`.
 
 See [Oplog processor plugins](/v1.6/operate/plugins) for the underlying concepts.
 
@@ -58,7 +58,7 @@ The manifest has these fields:
 | `homepage` | Yes | Plugin homepage URL |
 | `specs` | Yes | Type-specific plugin definition |
 
-The registry currently accepts oplog-processor plugins. Their `specs` object identifies the component and revision that process agent oplog entries:
+The registry currently accepts oplog-processor plugins. Their `specs` object identifies the component and revision that process actor oplog entries:
 
 ```yaml
 name: my-oplog-processor
@@ -85,7 +85,7 @@ Account scope is valid only with the name/version form. The CLI resolves that na
 
 ## Install plugins through the app manifest
 
-Declare plugins on a component or agent in `golem.yaml`:
+Declare plugins on a component or actor in `golem.yaml`:
 
 ```yaml
 components:

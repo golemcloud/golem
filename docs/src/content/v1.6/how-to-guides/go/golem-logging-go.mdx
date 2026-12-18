@@ -1,10 +1,10 @@
-# Logging from a Go Agent
+# Logging from a Go Actor
 
 ## Overview
 
 Golem routes Go logging through the host's structured logging channel (`wasi:logging`), so each record carries a typed **level** and a **context** (category) string and shows up in worker logs and the oplog with the right severity. Unlike writing to stdout/stderr — which the host records as raw bytes with no level — this gives you filterable, leveled logs.
 
-The runtime installs the SDK's handler as the **default `log/slog` handler on agent startup**, so ordinary standard-library structured logging just works with **no setup code**. You only reach for the SDK's `logging` package (`github.com/golemcloud/golem/sdks/go/golem/logging`) when you want to customize the level or category, or build a handler yourself.
+The runtime installs the SDK's handler as the **default `log/slog` handler on actor startup**, so ordinary standard-library structured logging just works with **no setup code**. You only reach for the SDK's `logging` package (`github.com/golemcloud/golem/sdks/go/golem/logging`) when you want to customize the level or category, or build a handler yourself.
 
 ## Steps
 
@@ -92,7 +92,7 @@ logging.Log(logging.Warn, "startup", "cache warm skipped")
 
 ## Viewing Logs
 
-Stream live agent output (stdout, stderr, and the log channel):
+Stream live actor output (stdout, stderr, and the log channel):
 
 ```shell
 golem agent stream '<agent-id>'
@@ -116,4 +116,4 @@ golem agent invoke '<agent-id>' '<method>' [args]
 | Guide | Description |
 |-------|--------------|
 | [`golem-enable-otlp-go`](/v1.6/how-to-guides/go/golem-enable-otlp-go) | Forward logs (and traces/metrics) to an OTLP collector |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the agent whose handlers emit these logs |
+| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor whose handlers emit these logs |

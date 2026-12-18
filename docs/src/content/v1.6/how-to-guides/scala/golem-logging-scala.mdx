@@ -1,4 +1,4 @@
-# Logging from a Scala Agent
+# Logging from a Scala Actor
 
 The Scala SDK provides `golem.wasi.Logging` — a typed facade over `wasi:logging/logging` with convenience methods for each log level and an optional context parameter.
 
@@ -55,7 +55,7 @@ These appear in `golem agent stream` output but lack log levels and context. Pre
 
 ## Viewing Logs
 
-Stream live agent output:
+Stream live actor output:
 
 ```shell
 golem agent stream '<agent-id>'

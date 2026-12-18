@@ -1,4 +1,4 @@
-# Invoking a Golem Agent with `golem agent invoke`
+# Invoking a Golem Actor with `golem agent invoke`
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
@@ -8,7 +8,7 @@ Both `golem` and `golem-cli` can be used — all commands below work with either
 golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 ```
 
-This invokes a method on a deployed agent and **waits for the result**. The agent is automatically created on first invocation if it does not exist yet. Standard output, error, and log streams from the agent are streamed live to the terminal by default.
+This invokes a method on a deployed actor and **waits for the result**. The actor is automatically created on first invocation if it does not exist yet. Standard output, error, and log streams from the actor are streamed live to the terminal by default.
 
 ## Encoding Parameters
 
@@ -25,7 +25,7 @@ Skip host-injected `Principal` fields and retain the order of the user-supplied 
 
 For a method with no user-supplied parameters, omit arguments; `history '{}'` supplies an extra argument. Quote each native literal as one shell argument. For a string parameter, if native literal parsing fails, the CLI uses the argument as raw text. Passing `'{"text": "hello"}'` to `prompt` therefore passes that entire JSON text as the string; it does not extract `text`.
 
-Custom HTTP endpoints use a different rule: structured JSON bodies contain named body parameters, even for one parameter. The `submit` signature above needs `{"request": {"text": "hello"}}` over HTTP when `request` is a body parameter. Path/query/header parameters are not body fields; unstructured text and binary parameters use raw bodies. Load [`golem-http-params-moonbit`](/v1.6/how-to-guides/moonbit/golem-http-params-moonbit) for HTTP mapping.
+Custom HTTP endpoints use a different rule: structured JSON bodies contain named body parameters, even for one parameter. The `submit` signature above needs `{"request": {"text": "hello"}}` over HTTP when `request` is a body parameter. Path/query/header parameters are not body fields; unstructured text and binary parameters use raw bodies. See [HTTP Request and Response Parameter Mapping (MoonBit)](/v1.6/how-to-guides/moonbit/golem-http-params-moonbit) for HTTP mapping.
 
 `--format json` selects output formatting, not input encoding. Triggered and scheduled CLI invocations use the same positional arguments.
 
@@ -53,29 +53,29 @@ golem agent invoke 'MyAgent()' produce_bytes --stdout-format raw > output.bin
 
 In structured CLI formats, invocation output is a sequence of lifecycle documents rather than one object or array. Streaming invocation is durable: disconnecting or pressing Ctrl-C detaches the current transport without cancelling the invocation. The CLI does not retry automatically. Use `--save-session <PATH>` on the initial invocation, then `--resume-session <PATH>` after a detach or `--takeover-session <PATH>` to fence an attached transport explicitly.
 
-## Agent ID Format
+## Actor ID Format
 
-The agent ID identifies the agent type and its constructor parameters:
+The actor ID identifies the actor type and its constructor parameters:
 
 ```
 AgentTypeName(param1, param2, ...)
 ```
 
-The agent ID can optionally be prefixed with environment or application paths:
+The actor ID can optionally be prefixed with environment or application paths:
 
 | Format | Description |
 |--------|-------------|
-| `AgentTypeName(params)` | Standalone agent name |
+| `AgentTypeName(params)` | Standalone actor name |
 | `env/AgentTypeName(params)` | Environment-specific |
 | `app/env/AgentTypeName(params)` | Application and environment-specific |
 | `account/app/env/AgentTypeName(params)` | Account, application, and environment-specific |
 
-For agents with no constructor parameters, use empty parentheses: `AgentTypeName()`.
+For actors with no constructor parameters, use empty parentheses: `AgentTypeName()`.
 
 ## MoonBit-Specific Notes
 
 - Method names use `snake_case` — the same as written in the MoonBit source code
-- Agent type names use `PascalCase` — the struct name from the MoonBit source
+- Actor type names use `PascalCase` — the struct name from the MoonBit source
 
 ## Examples
 
@@ -91,7 +91,7 @@ golem agent invoke 'MyAgent()' get_status
 golem agent invoke 'MyAgent("user-123")' process_order '"order-456"' 42
 ```
 
-### Invoke with an agent that has constructor parameters
+### Invoke with an actor that has constructor parameters
 
 ```shell
 golem agent invoke 'ChatRoom("general")' send_message '"Hello, world!"'
@@ -109,7 +109,7 @@ golem agent invoke 'staging/MyAgent("user-123")' get_status
 |--------|-------------|
 | `-t, --trigger` | Only trigger the invocation without waiting for the result (fire-and-forget) |
 | `-i, --idempotency-key <KEY>` | Set a specific idempotency key; use `"-"` for auto-generated |
-| `--no-stream` | Disable live streaming of agent stdout/stderr/log |
+| `--no-stream` | Disable live streaming of actor stdout/stderr/log |
 | `--stdin-format value\|raw` | Select stdin stream framing; defaults to `value` |
 | `--stdout-format value\|raw` | Select stream result rendering; defaults to `value` |
 | `--schedule-at <DATETIME>` | Schedule the invocation at a specific time (requires `--trigger`; ISO 8601 format) |
@@ -124,11 +124,11 @@ golem agent invoke -i my-unique-key 'MyAgent()' do_work
 
 ## Auto-Deploy
 
-If the agent's component has not been deployed yet and the CLI is run from an application directory, `golem agent invoke` will automatically build and deploy the component before invoking.
+If the actor's component has not been deployed yet and the CLI is run from an application directory, `golem agent invoke` will automatically build and deploy the component before invoking.
 
 ## Value Syntax
 
-The agent ID parameters and method arguments use **MoonBit syntax**:
+The actor ID parameters and method arguments use **MoonBit syntax**:
 
 - Field names use `snake_case`
 - Options: `Some(value)` / `None`

@@ -1,5 +1,6 @@
 ---
 title: "Golem Prepares for Major Refocus on Agentic Applications"
+description: "The Golem team explains the decision to focus on agentic applications and the role WebAssembly played in that shift."
 date: "2025-05-14"
 # date sourced from site-deploy timestamp "Wed May 14 2025" embedded in first wayback snapshot of post (web.archive.org/web/20250521164900/https://www.golem.cloud/post/golem-prepares-for-major-refocus-on-agentic-applications)
 author: "John A. De Goes"

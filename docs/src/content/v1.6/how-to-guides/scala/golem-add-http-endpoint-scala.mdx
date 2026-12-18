@@ -1,8 +1,8 @@
-# Adding HTTP Endpoints to a Scala Golem Agent
+# Adding HTTP Endpoints to a Scala Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
 1. Adding a `mount` parameter to `@agentDefinition`
 2. Annotating methods with `@endpoint`
 3. Adding an `httpApi` deployment section to `golem.yaml` (See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
@@ -11,7 +11,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 | Guide | Description |
 |---|---|
 | [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) | Path/query/header variable mapping, body mapping, supported types, response mapping |
-| [`golem-make-http-request-scala`](/v1.6/how-to-guides/scala/golem-make-http-request-scala) | Making outgoing HTTP requests from agent code, especially when calling other Golem agent endpoints (required for correct JSON body formatting) |
+| [`golem-make-http-request-scala`](/v1.6/how-to-guides/scala/golem-make-http-request-scala) | Making outgoing HTTP requests from actor code, especially when calling other Golem actor endpoints (required for correct JSON body formatting) |
 | [`golem-add-http-auth-scala`](/v1.6/how-to-guides/scala/golem-add-http-auth-scala) | Enabling authentication |
 | [`golem-add-cors-scala`](/v1.6/how-to-guides/scala/golem-add-cors-scala) | Configuring CORS allowed origins |
 | [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
@@ -99,7 +99,7 @@ def deleteItem(id: String): Future[Unit]
 
 Endpoint paths are relative to the mount path. Supported HTTP methods: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, `CONNECT`, `TRACE`, or any custom string.
 
-For details on how path variables, query parameters, headers, and request bodies map to method parameters, See the [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) guide.
+For details on how path variables, query parameters, headers, and request bodies map to method parameters, see the [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) guide.
 
 ## Durable Stream Route Customization
 
@@ -135,9 +135,9 @@ Import `durableStreamSlot` and `durableStreams` from `golem.runtime.annotations`
 - Omit either numeric argument to use the worker-service default. An explicit live-reader limit must be 1 through 16 and applies to long-poll and SSE. An explicit append limit must be positive and cannot be set when external writes are disabled. A route-local limit rejection is `429` with `Retry-After: 1`.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
-## Phantom Agents
+## Phantom Actors
 
-Set `phantomAgent = true` to create a new agent instance for each HTTP request, enabling fully parallel processing:
+Set `phantomAgent = true` to create a new actor instance for each HTTP request, enabling fully parallel processing:
 
 ```scala
 @agentDefinition(
@@ -204,9 +204,9 @@ override def download(name: String): Future[Either[String, Option[UnstructuredBi
   })
 ```
 
-Generated RPC clients copy method signatures but not the imports of the agent trait's file, so use
+Generated RPC clients copy method signatures but not the imports of the actor trait's file, so use
 the fully qualified `golem.schema.UnstructuredBinary` / `golem.schema.UnstructuredText` names in the
-agent trait. Load [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) for unstructured request bodies.
+actor trait. See [HTTP Request and Response Parameter Mapping (Scala)](/v1.6/how-to-guides/scala/golem-http-params-scala) for unstructured request bodies.
 
 ## Complete Example
 

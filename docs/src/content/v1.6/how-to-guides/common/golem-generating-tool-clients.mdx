@@ -3,7 +3,7 @@
 Use a generated client to call an existing tool without copying its schema into the
 consumer. Add the tool to the consumer's `dependencies.tools` in `golem.yaml`.
 `golem build` automatically generates its client in the consumer's language, like
-an agent client selected through `dependencies.agents`. Import that client into
+an actor client selected through `dependencies.agents`. Import that client into
 the consumer and configure its tool binding separately.
 
 ## Dependencies and tool bindings
@@ -20,7 +20,7 @@ These manifest entries have different roles:
 |-------|------|
 | Top-level `tools.<name>` | Selects a registry release or local implementing component; MCP imported and ambient native names need no declaration |
 | `components.<consumer>.dependencies.tools` | Requests automatic client generation during `golem build`; local providers build before their consumers |
-| `components.<consumer>.tools` or an agent's `tools` | Binds the tool for runtime invocation; a binding alone does not request generation |
+| `components.<consumer>.tools` or an actor's `tools` | Binds the tool for runtime invocation; a binding alone does not request generation |
 
 A dependency does not add a runtime binding. A binding does not generate a client
 or wire a generated package into the consumer's compiler configuration. Neither
@@ -80,9 +80,9 @@ components:
 ```
 
 The dependency automatically generates the TypeScript client. The component
-binding exposes `bash` to its agents and permits filesystem access. Use an agent
-binding instead when only one agent needs the tool. Bindings do not replace the
-calling agent's runtime permissions or the deployer's authority.
+binding exposes `bash` to its actors and permits filesystem access. Use an actor
+binding instead when only one actor needs the tool. Bindings do not replace the
+calling actor's runtime permissions or the deployer's authority.
 
 The release declaration selects the registry metadata used for generation. A build
 can create the environment grant needed to read that metadata; the CLI shows the
@@ -126,7 +126,7 @@ For a consumer in `consumer/`, merge this source alias and include pattern into
 }
 ```
 
-Call the generated client inside an agent method:
+Call the generated client inside an actor method:
 
 ```typescript
 import { BashClient } from 'bash-tool-guest-client';
@@ -187,7 +187,7 @@ current manifest's imports through that environment before generating clients,
 not through an older deployment. The server needs access to the MCP endpoint and
 usable metadata. The endpoint must accept the supported MCP import protocol
 described in the MCP imports reference; reachability alone is not enough.
-The calling agent also needs network permission for that endpoint
+The calling actor also needs network permission for that endpoint
 and, for OAuth refresh, the token endpoint.
 
 For an OAuth-protected import, configure its `securityScheme`, create the selected
@@ -219,7 +219,7 @@ Run `golem build --yes` before adding the new consumer import. The generated sou
 is `golem-temp/bridge-sdk/ts/internal/catalog-lookup-tool-guest-client/catalog-lookup-tool-guest-client.ts`.
 Wire it into `consumer/tsconfig.json` as above, replacing the package and file name.
 
-For this upstream schema, call the generated client from an agent method:
+For this upstream schema, call the generated client from an actor method:
 
 ```typescript
 import { CatalogLookupClient } from 'catalog-lookup-tool-guest-client';
@@ -305,7 +305,7 @@ edit the generated client or copy a stale schema to bypass discovery. Use
 | MCP metadata or consent is missing | Make the endpoint reachable and complete OAuth consent for the exact manifest target |
 | Unsupported protocol version | Check that the upstream endpoint accepts the supported MCP import protocol; discovery fails before client generation |
 | The compiler cannot resolve the client package | Check the generated directory and consumer source alias or local dependency |
-| Generation works but invocation is denied | Deploy the tool binding and check the agent's tool/resource permissions separately |
+| Generation works but invocation is denied | Deploy the tool binding and check the actor's tool/resource permissions separately |
 
 ### Related Guides
 - [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest) for manifest configuration
@@ -314,7 +314,7 @@ edit the generated client or copy a stale schema to bypass discovery. Use
 
 ## Reference
 
-- [Application manifest](https://learn.golem.cloud/v1.6/app-manifest) for release declarations, bindings, default tools, and bridge selectors
-- [MCP imports](https://learn.golem.cloud/v1.6/invoke/mcp#importing-tools-from-another-mcp-server) for discovery, consent, authentication, and metadata refresh
-- [Tool authoring](https://learn.golem.cloud/v1.6/develop/tool-authoring#drain-output-attachments-concurrently) for independent output channels
-- [Tool security](https://learn.golem.cloud/v1.6/develop/tool-security) for tool and resource permissions
+- [Application manifest](/v1.6/app-manifest) for release declarations, bindings, default tools, and bridge selectors
+- [MCP imports](/v1.6/invoke/mcp#importing-tools-from-another-mcp-server) for discovery, consent, authentication, and metadata refresh
+- [Tool authoring](/v1.6/develop/tool-authoring#drain-output-attachments-concurrently) for independent output channels
+- [Tool security](/v1.6/develop/tool-security) for tool and resource permissions

@@ -1,8 +1,8 @@
 import { Callout } from "nextra/components"
 
-# Agent Shell Access
+# Actor Shell Access
 
-Use `golem ssh` to run shell commands on an agent through its built-in Bash tool. Each submitted command invokes the tool's `run` operation, just like `golem tool invoke --agent <AGENT> bash -- run`. This is a tool session, not an operating-system SSH login.
+Use `golem ssh` to run shell commands on an actor through its built-in Bash tool. Each submitted command invokes the tool's `run` operation, just like `golem function invoke --actor <ACTOR> bash -- run`. This is a tool session, not an operating-system SSH login.
 
 ## Open a session
 
@@ -10,29 +10,29 @@ Use `golem ssh` to run shell commands on an agent through its built-in Bash tool
 golem ssh 'MyAgent("m1")'
 ```
 
-`golem deploy` binds the Bash tool to every agent type by default, with access to the agent's files. An existing agent gets the binding on its next call, or when it is updated if the deployment also changes its component. See [Default tools](/v1.6/app-manifest#default-tools).
+`golem deploy` binds the Bash tool to every actor type by default, with access to the actor's files. An existing actor gets the binding on its next call, or when it is updated if the deployment also changes its component. See [Default tools](/v1.6/app-manifest#default-tools).
 
 | Option | Purpose |
 | --- | --- |
-| `--cwd DIR` | Start in `DIR` instead of the agent's starting directory. |
+| `--cwd DIR` | Start in `DIR` instead of the actor's starting directory. |
 | `--timeout SECONDS` | Limit how long each command can run. Without this option, the tool's limit applies. |
-| `--tool NAME` | Use a different tool binding whose `run` operation matches Bash's contract. The default is `bash`. |
+| `--function NAME` | Use a different tool binding whose `run` operation matches Bash's contract. The default is `bash`. |
 
 ### Control access
 
 <Callout type="warning">
-  With default tools enabled, anyone who can invoke an agent in the environment
-  can run shell commands on it. Commands can read and change agent files and read
-  agent environment variables, including secrets stored in those variables.
+  With default tools enabled, anyone who can invoke an actor in the environment
+  can run shell commands on it. Commands can read and change actor files and read
+  actor environment variables, including secrets stored in those variables.
 </Callout>
 
 To disable default tools for an environment, set `tools.defaults: []` in the application manifest. `golem ssh` then reports that `bash` is not bound, unless you bind it explicitly. To retain shell access without file access, bind `bash` with `filesystemAccess: denied` at the environment or agent-type level. Denying file access does not hide environment variables. See [Default tools](/v1.6/app-manifest#default-tools) for the manifest settings.
 
 ## Work in the shell
 
-Each command runs in a **fresh shell**. Only its final working directory carries over to the next command. Variables, functions, aliases, shell options, and `$?` do not persist between commands. Store persistent data in agent files; for reusable shell definitions, write a file and `source` it in each command that needs it.
+Each command runs in a **fresh shell**. Only its final working directory carries over to the next command. Variables, functions, aliases, shell options, and `$?` do not persist between commands. Store persistent data in actor files; for reusable shell definitions, write a file and `source` it in each command that needs it.
 
-The session does not hold an invocation open while it waits for input. Other agent methods and tools can run between commands. If the current directory is removed, the next command is refused before execution and the interactive session resets to its starting directory.
+The session does not hold an invocation open while it waits for input. Other actor methods and tools can run between commands. If the current directory is removed, the next command is refused before execution and the interactive session resets to its starting directory.
 
 Tools called from Bash are not child programs. A tool that declares a working-directory option receives the session directory: after `cd repo`, `git status` uses `repo`. A tool without such an option uses its own default directory.
 
@@ -40,23 +40,23 @@ Tools called from Bash are not child programs. A tool that declares a working-di
 
 | Key or input | Action |
 | --- | --- |
-| Tab | Complete command names, bound tools, and paths on the agent. |
-| Up / Down | Recall commands from this agent's history. |
+| Tab | Complete command names, bound tools, and paths on the actor. |
+| Up / Down | Recall commands from this actor's history. |
 | Ctrl+R | Search history. |
 | Ctrl+C at the prompt | Clear the current input, including unfinished multiline input. |
 | Ctrl+D, `exit`, or `exit N` | End the session. `exit N` selects its exit status. |
 
 Open quotes, here-documents, trailing operators, and unfinished shell blocks continue on another line. The continuation marker is `┃`, or `·` without colours. Input that the CLI cannot classify is sent to Bash for validation.
 
-History is stored per agent in `ssh-history/` under the CLI configuration directory, readable only by your user. Lines beginning with a space are not saved. The editor also offers history suggestions and highlights command names in red when the agent does not recognize them.
+History is stored per actor in `ssh-history/` under the CLI configuration directory, readable only by your user. Lines beginning with a space are not saved. The editor also offers history suggestions and highlights command names in red when the actor does not recognize them.
 
-In an interactive terminal, `help` describes the session and `tools` lists the agent's bound tools. `help NAME`, `builtin help`, and `command tools` are passed to Bash. With piped input, all of these commands are passed to Bash.
+In an interactive terminal, `help` describes the session and `tools` lists the actor's bound tools. `help NAME`, `builtin help`, and `command tools` are passed to Bash. With piped input, all of these commands are passed to Bash.
 
 ### Prompt and command output
 
-The prompt shows the agent identity, current directory, and Git branch when the Git tool is bound. Its status indicator is a snapshot taken when the prompt is drawn:
+The prompt shows the actor identity, current directory, and Git branch when the Git tool is bound. Its status indicator is a snapshot taken when the prompt is drawn:
 
-| Indicator | Agent status |
+| Indicator | Actor status |
 | --- | --- |
 | Green | Idle. |
 | Yellow | Running or waiting; a submitted command will queue. |
@@ -67,7 +67,7 @@ When space permits, the prompt also shows the last non-zero exit status, queued 
 
 While a command runs, a progress indicator shows elapsed time and whether Ctrl+C stops the command or only stops waiting for it. Output appears when the command finishes; interactive sessions dim standard error. Without colours, the prompt and progress message use plain text.
 
-Completion and Git-branch lookup run short helper commands on the agent, so they appear in its invocation history. Command names are fetched when the session opens. Uncached completions can make another call; if the agent does not answer within about three seconds, completion pauses until a command returns. Git-branch lookup runs only with colours enabled, after a command changes directory or runs `git`. Branch changes made another way are not immediately reflected in the prompt.
+Completion and Git-branch lookup run short helper commands on the actor, so they appear in its invocation history. Command names are fetched when the session opens. Uncached completions can make another call; if the actor does not answer within about three seconds, completion pauses until a command returns. Git-branch lookup runs only with colours enabled, after a command changes directory or runs `git`. Branch changes made another way are not immediately reflected in the prompt.
 
 ### Terminal settings
 
@@ -89,7 +89,7 @@ Use `-c` to run one script and exit with its status:
 golem ssh 'MyAgent("m1")' -c 'ls -l /data'
 ```
 
-Standard output and standard error carry the script's output without prompt decoration. The tool returns text, not arbitrary binary data: invalid UTF-8 bytes become `�`. Use the agent's file APIs to transfer binary files.
+Standard output and standard error carry the script's output without prompt decoration. The tool returns text, not arbitrary binary data: invalid UTF-8 bytes become `�`. Use the actor's file APIs to transfer binary files.
 
 ### Read commands from standard input
 
@@ -115,7 +115,7 @@ A command still queued behind another invocation is cancelled before it starts. 
 | `-c` | Display its output and exit with its status, normally 130. |
 | Piped commands | Display its output, skip the remaining commands, and exit with 130. |
 
-If no result arrives within five seconds, or you press Ctrl+C again, the CLI **stops waiting**. It prints a `golem tool invoke --lookup` command to retrieve the result later. The interactive session returns to the prompt with status 130; `-c` and piped sessions exit with 130. Stopping the wait does not confirm that the command stopped.
+If no result arrives within five seconds, or you press Ctrl+C again, the CLI **stops waiting**. It prints a `golem tool invoke` command with `--lookup` to retrieve the result later. You can also use `golem function invoke` with the same arguments. The interactive session returns to the prompt with status 130; `-c` and piped sessions exit with 130. Stopping the wait does not confirm that the command stopped.
 
 With a tool that has no optional input stream, including Bash 0.2.x, Ctrl+C only stops waiting and requests cancellation of a queued call. A command that has started continues until it finishes or reaches its time limit. The next command waits behind it, and the CLI prints the lookup command for its result.
 
@@ -123,7 +123,7 @@ With a tool that has no optional input stream, including Bash 0.2.x, Ctrl+C only
 
 For tools that support cancellation, commands use a live invocation session. Opening the session has a ten-second limit. If an established connection drops, the client attempts to reconnect and retrieve the result; Ctrl+C can interrupt the wait. Tools without this support use a scalar call, which reports a connection failure without reconnecting.
 
-If the call fails before a result arrives, the command might already have run. Use the printed lookup command before retrying a command with side effects. The session exits with 255 because it no longer knows the working directory. If the agent itself has failed, recover or recreate it before running more commands.
+If the call fails before a result arrives, the command might already have run. Use the printed lookup command before retrying a command with side effects. The session exits with 255 because it no longer knows the working directory. If the actor itself has failed, recover or recreate it before running more commands.
 
 ## Exit statuses
 

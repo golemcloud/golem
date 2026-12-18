@@ -1,17 +1,17 @@
-# Using Webhooks in a Rust Golem Agent
+# Using Webhooks in a Rust Golem Actor
 
 ## Overview
 
-Golem webhooks let an agent generate a temporary public URL that, when POSTed to by an external system, delivers the request body to the agent. Under the hood, a webhook is backed by a Golem promise — the agent is durably suspended while waiting for the callback, consuming no resources.
+Golem webhooks let an actor generate a temporary public URL that, when POSTed to by an external system, delivers the request body to the actor. Under the hood, a webhook is backed by a Golem promise — the actor is durably suspended while waiting for the callback, consuming no resources.
 
 This is useful for:
 - Integrating with webhook-driven APIs (payment gateways, CI/CD, GitHub, Stripe, etc.)
 - Receiving asynchronous callbacks from external services
-- Building event-driven workflows where an external system notifies the agent
+- Building event-driven workflows where an external system notifies the actor
 
 ### Prerequisites
 
-The agent type **must** be deployed via an HTTP API mount (`mount = "/..."` on `#[agent_definition]` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
+The actor type **must** be deployed via an HTTP API mount (`mount = "/..."` on `#[agent_definition]` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
 
 ### Related Guides
 | Guide | Description |
@@ -57,12 +57,12 @@ https://<domain>/<prefix>/<suffix>/<id>
         agents:
           OrderAgent: {}
   ```
-- **`<suffix>`** — defaults to the agent type name in `kebab-case` (e.g., `OrderAgent` → `order-agent`), customizable via `webhook_suffix`
+- **`<suffix>`** — defaults to the actor type name in `kebab-case` (e.g., `OrderAgent` → `order-agent`), customizable via `webhook_suffix`
 - **`<id>`** — a unique identifier for the specific webhook instance
 
 ## Webhook Suffix
 
-You can configure a `webhook_suffix` on the `#[agent_definition]` to override the default kebab-case agent name in the webhook URL:
+You can configure a `webhook_suffix` on the `#[agent_definition]` to override the default kebab-case actor name in the webhook URL:
 
 ```rust
 #[agent_definition(mount = "/api/orders/{id}", webhook_suffix = "/workflow-hooks")]
@@ -180,8 +180,8 @@ impl IntegrationAgent for IntegrationAgentImpl {
 
 ## Key Constraints
 
-- The agent **must** have an HTTP mount (`mount = "..."` on `#[agent_definition]`) and be deployed via `httpApi` in `golem.yaml`
+- The actor **must** have an HTTP mount (`mount = "..."` on `#[agent_definition]`) and be deployed via `httpApi` in `golem.yaml`
 - The webhook URL is a one-time-use URL — once POSTed to, the promise is completed and the URL becomes invalid
 - Only `POST` requests to the webhook URL will complete the promise
 - `WebhookHandler` implements `IntoFuture`, so use `.await` to wait for the callback
-- The agent is durably suspended while waiting — it survives failures, restarts, and updates
+- The actor is durably suspended while waiting — it survives failures, restarts, and updates

@@ -1,12 +1,12 @@
-# Calling Another Agent (MoonBit)
+# Calling Another Actor (MoonBit)
 
 ## Overview
 
-The `#derive.agent` code generation tool auto-generates a `<AgentName>Client` struct for each agent, enabling agent-to-agent communication via RPC. An awaited call blocks the calling agent until the target agent returns a result.
+The `#derive.agent` code generation tool auto-generates a `<AgentName>Client` struct for each actor, enabling actor-to-actor communication via RPC. An awaited call blocks the calling actor until the target actor returns a result.
 
 ## Getting a Client (Scoped)
 
-Use `<AgentName>Client::scoped(...)` with the target agent's constructor parameters and an async
+Use `<AgentName>Client::scoped(...)` with the target actor's constructor parameters and an async
 callback. Call it from an `async fn`; MoonBit has no `await` keyword. The client is automatically
 dropped when the callback returns:
 
@@ -21,7 +21,7 @@ CounterClient::scoped("my-counter", async fn(counter) {
 
 This is the **recommended** pattern — it ensures the client resource is cleaned up automatically.
 
-Note: agents with no constructor parameters omit the parameter from `scoped` / `get`.
+Note: actors with no constructor parameters omit the parameter from `scoped` / `get`.
 
 ## Getting a Client (Manual)
 
@@ -34,7 +34,7 @@ let value = counter.get_value()
 counter.drop()  // must call drop when done
 ```
 
-This does **not** create the agent — the agent is created implicitly on its first invocation. If it already exists, you get a handle to the existing instance.
+This does **not** create the actor — the actor is created implicitly on its first invocation. If it already exists, you get a handle to the existing instance.
 
 ## Awaited Call
 
@@ -48,18 +48,18 @@ CounterClient::scoped("my-counter", async fn(counter) {
 })
 ```
 
-The calling agent **blocks** until the target agent processes the request and returns. This is the standard RPC pattern.
+The calling actor **blocks** until the target actor processes the request and returns. This is the standard RPC pattern.
 
 ## Passing Complex Types
 
-Agent methods accept custom types defined in your agent code:
+Actor methods accept custom types defined in your actor code:
 
 ```moonbit
 TaskManagerClient::scoped(async fn(tm) {
   let count = tm.add_task({
     title: "Build RPC support",
     priority: High,
-    description: Some("Implement agent-to-agent communication"),
+    description: Some("Implement actor-to-actor communication"),
   })
   let high_tasks = tm.get_by_priority(High)
   let _ = high_tasks
@@ -67,13 +67,13 @@ TaskManagerClient::scoped(async fn(tm) {
 })
 ```
 
-## Phantom Agents
+## Phantom Actors
 
-To create multiple distinct instances with the same constructor parameters, use phantom agents. See the [`golem-multi-instance-agent-moonbit`](/v1.6/how-to-guides/moonbit/golem-multi-instance-agent-moonbit) guide.
+To create multiple distinct instances with the same constructor parameters, use phantom actors. See the [`golem-multi-instance-agent-moonbit`](/v1.6/how-to-guides/moonbit/golem-multi-instance-agent-moonbit) guide.
 
 ## Cross-Component RPC
 
-MoonBit does **not** currently support putting an agent definition in a shared package and importing its generated client from two separate components. `#derive.agent` describes the concrete implementation type, and `golem_sdk_tools agents` emits the registration, dispatch, and client code together in the component package.
+MoonBit does **not** currently support putting an actor definition in a shared package and importing its generated client from two separate components. `#derive.agent` describes the concrete implementation type, and `golem_sdk_tools agents` emits the registration, dispatch, and client code together in the component package.
 
 Use an internal guest bridge instead. Given a provider component `example:weather` containing `WeatherAgent`, declare the caller's dependency in `golem.yaml`:
 
@@ -127,4 +127,4 @@ This client is generated from the built provider's discovered schema before the 
 
 ## Avoiding Deadlocks
 
-**Never create RPC cycles** where A awaits B and B awaits A — this deadlocks both agents. Use `trigger_` (fire-and-forget) to break cycles. See the [`golem-fire-and-forget-moonbit`](/v1.6/how-to-guides/moonbit/golem-fire-and-forget-moonbit) guide.
+**Never create RPC cycles** where A awaits B and B awaits A — this deadlocks both actors. Use `trigger_` (fire-and-forget) to break cycles. See the [`golem-fire-and-forget-moonbit`](/v1.6/how-to-guides/moonbit/golem-fire-and-forget-moonbit) guide.

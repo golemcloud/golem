@@ -7,7 +7,7 @@ Integration tests for a Golem application typically need:
 - **non-interactive deploys** so the test harness can drive `golem deploy` without prompts
 - **predictable or discoverable ports** so the test runner knows where to send HTTP / MCP / gRPC requests
 
-This skill describes the recommended way to wire all of this together.
+The example below keeps the test server and its data separate from your development server.
 
 ## Recommended Layout
 
@@ -62,11 +62,11 @@ environments:
 Key choices:
 
 - **`server: local`** — tests run against a local server you start and stop yourself, never against `cloud`.
-- **`cli.autoConfirm: true` and `cli.reset: true`** — every `golem -E test deploy` becomes equivalent to `golem deploy --yes --reset`, deleting any leftover agents from a previous test run before redeploying.
+- **`cli.autoConfirm: true` and `cli.reset: true`** — every `golem -E test deploy` becomes equivalent to `golem deploy --yes --reset`, deleting any leftover actors from a previous test run before redeploying.
 - **`cli.format: json`** — lets the test harness parse CLI output reliably.
 - **`deployment.compatibilityCheck: false` / `versionCheck: false`** — these checks are valuable in production but slow down rapid test iteration on a throwaway server.
 
-## 2. Add a `test` Preset to Components and Agents
+## 2. Add a `test` Preset to Components and Actors
 
 Use a component/agent preset to inject test-only configuration: shorter timeouts, in-memory fakes, test API keys, debug logging, etc. The `componentPresets: test` line in the environment activates it.
 
@@ -192,13 +192,13 @@ From the application root, target the test environment by name:
 golem -E test deploy
 ```
 
-Because the environment sets `cli.autoConfirm: true` and `cli.reset: true`, this is equivalent to `golem deploy --yes --reset` — every test run gets a freshly redeployed application with no agents carried over from earlier runs.
+Because the environment sets `cli.autoConfirm: true` and `cli.reset: true`, this is equivalent to `golem deploy --yes --reset` — every test run gets a freshly redeployed application with no actors carried over from earlier runs.
 
-For faster iteration during test development, reuse the same server process across multiple deploys. `--reset` deploys, then deletes existing agents of the deployed components; it does not delete the environment or restart the server. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources, including replacement of incompatible agent secrets.
+For faster iteration during test development, reuse the same server process across multiple deploys. `--reset` deploys, then deletes existing actors of the deployed components; it does not delete the environment or restart the server. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources, including replacement of incompatible actor secrets.
 
 ## 6. Send Requests From Tests
 
-Inside the test code, invoke agents either via the CLI or by calling the HTTP / MCP endpoints directly:
+Inside the test code, invoke actors either via the CLI or by calling the HTTP / MCP endpoints directly:
 
 - **Management / invocation API** — `http://localhost:<routerPort>` (also where `golem -E test agent invoke ...` connects).
 - **HTTP API endpoints** — `http://<deployment-subdomain>.localhost:<customRequestPort>/<your-route>`, for example `http://test-api.localhost:<customRequestPort>/<your-route>`.
@@ -256,14 +256,14 @@ Pseudocode for a typical test harness:
 
 - **Sharing state with local dev** — forgetting `--data-dir` makes tests delete or pollute the developer's default data directory. Always pass `--data-dir` for tests.
 - **Race against startup** — sending requests before the server is ready. Use the `--ports-file` as the readiness signal; do not just `sleep`.
-- **Forgetting `cli.reset: true` (or `--reset`)** — old agents survive across test runs and silently serve stale code.
+- **Forgetting `cli.reset: true` (or `--reset`)** — old actors survive across test runs and silently serve stale code.
 - **Hard-coded ports in CI** — two test jobs on the same runner collide. Always bind to port `0` and read `ports.json`.
-- **Missing test preset** — without activating a `test` preset, agents run with production environment variables and external endpoints.
+- **Missing test preset** — without activating a `test` preset, actors run with production environment variables and external endpoints.
 - **Pointing `server:` at `cloud`** — never set the test environment to `cloud`. Tests should run against an isolated local server only.
 
 ### Related Guides
-- Load [`golem-local-dev-server`](/v1.6/how-to-guides/common/golem-local-dev-server) for the full reference of `golem server` flags and the data directory layout
-- Load [`golem-profiles-and-environments`](/v1.6/how-to-guides/common/golem-profiles-and-environments) for how environments, presets, and profiles interact
-- Load [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest) for the complete `golem.yaml` field reference
-- Load [`golem-deploy`](/v1.6/how-to-guides/common/golem-deploy) for deployment command details and flags
-- Load [`golem-test-crash-recovery`](/v1.6/how-to-guides/common/golem-test-crash-recovery) for testing durable execution and crash recovery
+- See [Local Golem Development Server (`golem server`)](/v1.6/how-to-guides/common/golem-local-dev-server) for the full reference of `golem server` flags and the data directory layout
+- See [Profiles, Environments, and Presets](/v1.6/how-to-guides/common/golem-profiles-and-environments) for how environments, presets, and profiles interact
+- See [Editing the Golem Application Manifest (golem.yaml)](/v1.6/how-to-guides/common/golem-edit-manifest) for the complete `golem.yaml` field reference
+- See [Deploying a Golem Application with `golem deploy`](/v1.6/how-to-guides/common/golem-deploy) for deployment command details and flags
+- See [Testing Crash Recovery](/v1.6/how-to-guides/common/golem-test-crash-recovery) for testing durable execution and crash recovery

@@ -4,7 +4,9 @@ import { GolemIcon } from "@/components/golem-logo"
 
 # Golem documentation
 
-Golem is an open-source runtime for AI agents. Each agent is a long-lived, isolated instance with its own memory and filesystem that survives crashes, restarts, and deployments without repeating finished work. The same deployment runs the agents' tools, such as a shell, Node.js, npm, and the TypeScript compiler, and serves what they produce: APIs, web front-ends, files, and live streams. Permission cards limit what each agent may do.
+Golem runs applications built from actors and functions. An actor remembers state across calls, such as the contents of a shopping cart or a conversation with an AI assistant. Functions handle individual jobs. The runtime recovers interrupted actor methods, enforces permissions and serves APIs, files and streams.
+
+This version documents the development build. The SDK and CLI examples use the names for that build. For a working example on a released version, [build a spending tracker with Golem 1.6](/v1.6/spending-tracker).
 
 You can run Golem on your machine from a single binary, on your own infrastructure, or on Golem Cloud.
 
