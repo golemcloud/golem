@@ -66,6 +66,9 @@ static JSON_SCHEMA_VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(||
 pub struct ApplicationWithSource {
     pub source: PathBuf,
     pub application: Application,
+    /// Synthesized package declarations have no editable manifest at `source`.
+    /// Exclude them from the application's manifest source list.
+    pub package_source: bool,
     pub(crate) development_root: Option<(PathBuf, Option<String>)>,
 }
 
@@ -92,6 +95,7 @@ impl ApplicationWithSource {
         Ok(Self {
             source,
             application: Application::from_yaml_str(string)?,
+            package_source: false,
             development_root: None,
         })
     }
@@ -155,6 +159,30 @@ pub struct Application {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub tool_middleware_releases: IndexMap<EnvironmentName, IndexMap<String, PublishTool>>,
 }
+
+/// Sections whose named entries have separate declaration sources during loading.
+pub(crate) const NAMED_DECLARATION_SECTIONS: &[&str] = &[
+    "components",
+    "agents",
+    "componentTemplates",
+    "environments",
+    "customCommands",
+    "secretDefaults",
+    "config",
+    "retryPolicyDefaults",
+    "resourceDefaults",
+    "tools",
+    "toolReleases",
+    "toolMiddlewareReleases",
+    "packages",
+];
+
+/// Groups with independently sourced entries; `None` applies to every group.
+pub(crate) const NESTED_DECLARATION_GROUPS: &[(&str, Option<&str>)] = &[
+    ("config", None),
+    ("tools", Some("middleware")),
+    ("mcp", Some("imports")),
+];
 
 pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 

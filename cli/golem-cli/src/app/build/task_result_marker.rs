@@ -81,6 +81,7 @@ pub struct TaskResult {
 pub struct ResolvedExternalCommandMarkerHash<'a> {
     pub build_dir: &'a Path,
     pub command: &'a app_raw::ExternalCommand,
+    pub npm_dependencies: Option<(String, Option<String>)>,
 }
 
 #[derive(Serialize)]
@@ -157,11 +158,15 @@ impl TaskResultMarkerHashSource for ResolvedExternalCommandMarkerHash<'_> {
     }
 
     fn id(&self) -> anyhow::Result<Option<String>> {
-        Ok(Some(serde_json::to_string(&(
-            self.build_dir,
-            &self.command.command,
-            &self.command.targets,
-        ))?))
+        let targets = self
+            .command
+            .targets
+            .iter()
+            .map(|target| {
+                fs::absolute_lexical_path_from_base_dir(Path::new(target), self.build_dir)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        Ok(Some(serde_json::to_string(&targets)?))
     }
 
     fn source(&self) -> anyhow::Result<TaskResultMarkerHashSourceKind> {
@@ -181,7 +186,12 @@ impl TaskResultMarkerHashSource for GenerateQuickJSCrateCommandMarkerHash<'_> {
     }
 
     fn id(&self) -> anyhow::Result<Option<String>> {
-        Ok(None)
+        Ok(Some(serde_json::to_string(
+            &fs::absolute_lexical_path_from_base_dir(
+                Path::new(&self.command.generate_quickjs_crate),
+                self.build_dir,
+            ),
+        )?))
     }
 
     fn source(&self) -> anyhow::Result<TaskResultMarkerHashSourceKind> {
@@ -201,7 +211,12 @@ impl TaskResultMarkerHashSource for GenerateQuickJSDTSCommandMarkerHash<'_> {
     }
 
     fn id(&self) -> anyhow::Result<Option<String>> {
-        Ok(None)
+        Ok(Some(serde_json::to_string(
+            &fs::absolute_lexical_path_from_base_dir(
+                Path::new(&self.command.generate_quickjs_dts),
+                self.build_dir,
+            ),
+        )?))
     }
 
     fn source(&self) -> anyhow::Result<TaskResultMarkerHashSourceKind> {
@@ -221,7 +236,9 @@ impl TaskResultMarkerHashSource for InjectToPrebuiltQuickJsCommandMarkerHash<'_>
     }
 
     fn id(&self) -> anyhow::Result<Option<String>> {
-        Ok(None)
+        Ok(Some(serde_json::to_string(
+            &fs::absolute_lexical_path_from_base_dir(Path::new(&self.command.into), self.build_dir),
+        )?))
     }
 
     fn source(&self) -> anyhow::Result<TaskResultMarkerHashSourceKind> {
@@ -241,7 +258,9 @@ impl TaskResultMarkerHashSource for PreinitializeJsCommandMarkerHash<'_> {
     }
 
     fn id(&self) -> anyhow::Result<Option<String>> {
-        Ok(None)
+        Ok(Some(serde_json::to_string(
+            &fs::absolute_lexical_path_from_base_dir(Path::new(&self.command.into), self.build_dir),
+        )?))
     }
 
     fn source(&self) -> anyhow::Result<TaskResultMarkerHashSourceKind> {
@@ -473,6 +492,7 @@ pub struct TaskResultMarker {
 }
 
 impl TaskResultMarker {
+    /// Reads freshness without invalidating an existing marker.
     pub fn new<T: TaskResultMarkerHashSource>(dir: &Path, task: T) -> anyhow::Result<Self> {
         let (hash_input, hash_hex) = match task.source()? {
             HashFromString(hash_input) => {
@@ -490,23 +510,17 @@ impl TaskResultMarker {
             }
         };
 
-        let (marker_file_path, marker_file_exists, previous_result) =
+        let (marker_file_path, _marker_file_exists, previous_result) =
             Self::load_previous_result(dir, &id_hash_hex)?;
 
-        let task_result_marker = Self {
+        Ok(Self {
             kind: T::kind(),
             id,
             hash_input,
             marker_file_path,
             hash_hex,
             previous_result,
-        };
-
-        if marker_file_exists && !task_result_marker.is_up_to_date() {
-            fs::remove(&task_result_marker.marker_file_path)?;
-        }
-
-        Ok(task_result_marker)
+        })
     }
 
     pub fn get_hash<T: TaskResultMarkerHashSource>(
@@ -574,18 +588,66 @@ impl TaskResultMarker {
         }
     }
 
-    pub fn success(self) -> anyhow::Result<()> {
+    fn success(self) -> anyhow::Result<()> {
         self.save_marker_file(true)
     }
 
-    pub fn failure(self) -> anyhow::Result<()> {
+    fn failure(self) -> anyhow::Result<()> {
         self.save_marker_file(false)
     }
 
+    fn invalidate(&self) -> anyhow::Result<()> {
+        match std::fs::remove_file(&self.marker_file_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "Failed to invalidate task marker {}",
+                    self.marker_file_path.display()
+                )
+            }),
+        }
+    }
+
+    pub fn run<T>(self, run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.invalidate()?;
+        self.result(run())
+    }
+
+    pub async fn run_async<T>(
+        self,
+        run: impl AsyncFnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.invalidate()?;
+        self.result(run().await)
+    }
+
+    /// For tasks that intentionally rewrite their own inputs, record the resulting
+    /// source identity only after successful execution. The task itself is unchanged.
+    pub async fn run_async_with_updated_inputs<T>(
+        self,
+        run: impl AsyncFnOnce() -> anyhow::Result<T>,
+        marker_after_run: impl FnOnce() -> anyhow::Result<Self>,
+    ) -> anyhow::Result<T> {
+        self.invalidate()?;
+        let result = run().await?;
+        let updated_marker = marker_after_run()?;
+        anyhow::ensure!(
+            self.kind == updated_marker.kind
+                && self.id == updated_marker.id
+                && self.marker_file_path == updated_marker.marker_file_path,
+            "The updated inputs must identify the same task"
+        );
+        updated_marker.result(Ok(result))
+    }
+
     fn save_marker_file(self, success: bool) -> anyhow::Result<()> {
-        fs::write_str(
-            &self.marker_file_path,
-            &serde_json::to_string_pretty(&TaskResult {
+        fs::create_dir_all(fs::parent_or_err(&self.marker_file_path)?)?;
+        let mut staged =
+            tempfile::NamedTempFile::new_in(fs::parent_or_err(&self.marker_file_path)?)?;
+        use std::io::Write;
+        staged.write_all(
+            serde_json::to_string_pretty(&TaskResult {
                 // kind/id/hash_input are debug-only, but cheap to write: they are already
                 // held in memory, small in practice, and written once per task off the build
                 // hot path. We keep them to aid debugging of stale/incremental rebuilds.
@@ -595,11 +657,14 @@ impl TaskResultMarker {
                 cli_version: crate::version().to_string(),
                 hash_hex: self.hash_hex,
                 success,
-            })?,
-        )
+            })?
+            .as_bytes(),
+        )?;
+        staged.persist(&self.marker_file_path)?;
+        Ok(())
     }
 
-    pub fn result<T>(self, result: anyhow::Result<T>) -> anyhow::Result<T> {
+    fn result<T>(self, result: anyhow::Result<T>) -> anyhow::Result<T> {
         match result {
             Ok(result) => {
                 self.success()?;
@@ -628,6 +693,93 @@ mod tests {
     use test_r::test;
 
     #[test]
+    async fn interrupted_rerun_does_not_reuse_previous_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let component = ComponentName("app:producer".into());
+        let marker = || {
+            TaskResultMarker::new(
+                directory.path(),
+                ExtractComponentMetadataMarkerHash {
+                    component_name: &component,
+                },
+            )
+            .unwrap()
+        };
+        marker().run(|| Ok(())).unwrap();
+        assert!(marker().is_up_to_date());
+        let mut rerun = Box::pin(marker().run_async(async || {
+            assert!(!marker().is_up_to_date());
+            std::future::pending::<anyhow::Result<()>>().await
+        }));
+        assert!(
+            std::future::Future::poll(
+                rerun.as_mut(),
+                &mut std::task::Context::from_waker(std::task::Waker::noop()),
+            )
+            .is_pending()
+        );
+        drop(rerun);
+        assert!(!marker().is_up_to_date());
+        assert!(
+            marker()
+                .run(|| -> anyhow::Result<()> { anyhow::bail!("failed output write") })
+                .is_err()
+        );
+        assert!(!marker().is_up_to_date());
+        marker().run(|| Ok(())).unwrap();
+        assert!(marker().is_up_to_date());
+    }
+
+    #[test]
+    async fn updated_inputs_record_only_successful_input_rewrites() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = |hash| {
+            TaskResultMarker::new(
+                directory.path(),
+                NpmInstallDepsMarkerHash {
+                    package_json_hash: hash,
+                    package_lock_hash: None,
+                },
+            )
+            .unwrap()
+        };
+        marker("before")
+            .run_async_with_updated_inputs(async || Ok(()), || Ok(marker("after")))
+            .await
+            .unwrap();
+        assert!(marker("after").is_up_to_date());
+        assert!(!marker("before").is_up_to_date());
+        let failed = marker("after")
+            .run_async_with_updated_inputs(
+                async || Ok(()),
+                || anyhow::bail!("cannot read rewritten inputs"),
+            )
+            .await;
+        assert!(failed.is_err());
+        assert!(!marker("after").is_up_to_date());
+        let different_task = marker("after")
+            .run_async_with_updated_inputs(
+                async || Ok(()),
+                || {
+                    TaskResultMarker::new(
+                        directory.path(),
+                        ExtractComponentMetadataMarkerHash {
+                            component_name: &ComponentName("app:other".into()),
+                        },
+                    )
+                },
+            )
+            .await;
+        assert!(
+            different_task
+                .unwrap_err()
+                .to_string()
+                .contains("same task")
+        );
+        assert!(!marker("after").is_up_to_date());
+    }
+
+    #[test]
     fn external_build_marker_tracks_shared_output_across_configuration_switches() {
         let directory = tempfile::tempdir().unwrap();
         let command = |mapping: &str| -> app_raw::ExternalCommand {
@@ -646,6 +798,7 @@ mod tests {
                 ResolvedExternalCommandMarkerHash {
                     build_dir: Path::new("component"),
                     command,
+                    npm_dependencies: None,
                 },
             )
             .unwrap()
@@ -685,7 +838,8 @@ mod tests {
 
         let invalidated = marker();
         assert!(!invalidated.is_up_to_date());
-        invalidated.success().unwrap();
+        assert!(path.exists());
+        invalidated.run(|| Ok(())).unwrap();
         assert!(marker().is_up_to_date());
     }
 
