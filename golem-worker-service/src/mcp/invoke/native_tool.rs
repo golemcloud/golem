@@ -2,7 +2,10 @@
 // Licensed under the Golem Source License v1.1 (the "License");
 // See http://license.golem.cloud/LICENSE
 
-use crate::service::worker::{PublicToolSessionStart, StartedPublicAgentSession, WorkerService};
+use crate::service::worker::{
+    PublicAgentSessionStartError, PublicToolSessionStart, StartedPublicAgentSession, WorkerService,
+    WorkerServiceError,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
@@ -26,6 +29,7 @@ use golem_common::schema::public_json::{PublicSchemaValueError, encode_public_sc
 use golem_common::schema::validation::{is_equivalent_cross_graph, validate_value};
 use golem_common::schema::{FALLBACK_OUTPUT_FIELD_NAME, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_schema::schema::render::to_json_value_redacted;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::mcp::{CompiledMcp, CompiledMcpToolExport};
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::surface::Surface;
@@ -154,7 +158,12 @@ pub async fn invoke(
             Surface::Mcp,
         )
         .await
-        .map_err(|e| invalid(format!("native tool admission failed: {e:?}")))?;
+        .map_err(|e| match e {
+            PublicAgentSessionStartError::Worker(WorkerServiceError::GolemError(
+                WorkerExecutorError::DeploymentRevisionMismatch { .. },
+            )) => changed_tool_set(),
+            e => invalid(format!("native tool admission failed: {e:?}")),
+        })?;
     let (result, stdout, stderr) = collect_session(
         session,
         sender,
