@@ -95,6 +95,38 @@ describe("Retry.toSchedule — leaf strategies", () => {
 })
 
 describe("Retry.toSchedule — combinators", () => {
+  for (const exhausted of ["zero-count", "zero-time", "spent-count"] as const) {
+    for (const status of [503, false]) {
+      it.effect(`${exhausted} hands off without reading status=${status}`, () =>
+        Effect.gen(function* () {
+          const filtered = Retry.Policy.periodic(Duration.millis(50)).onlyWhen(
+            Retry.Predicate.eq("status", 503),
+          )
+          const bounded =
+            exhausted === "zero-time"
+              ? filtered.within(Duration.zero)
+              : filtered.maxRetries(exhausted === "zero-count" ? 0 : 1)
+          let reads = 0
+          const schedule = yield* Retry.toSchedule<{ status: number | boolean }>(
+            bounded.andThen(Retry.Policy.periodic(Duration.millis(200))),
+            {
+              properties: (input) => {
+                reads++
+                return input
+              },
+            },
+          )
+          const inputs = exhausted === "spent-count" ? [{ status: 503 }, { status }] : [{ status }]
+          const { decisions } = yield* collect(schedule, inputs)
+          expect(decisions.map((d) => d.delayMillis)).toEqual(
+            exhausted === "spent-count" ? [50, 200] : [200],
+          )
+          expect(reads).toBe(exhausted === "spent-count" ? 1 : 0)
+        }),
+      )
+    }
+  }
+
   it.effect("count-box (maxRetries) caps the number of recurrences", () =>
     Effect.gen(function* () {
       const schedule = yield* Retry.toSchedule(Retry.Policy.immediate().maxRetries(3))
