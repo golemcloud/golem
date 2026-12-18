@@ -78,7 +78,7 @@ export const model = {
   label: "The programming model",
   title: "A whole app from two building blocks.",
   intro:
-    "When the tracker imports a statement, a function sends the month to the household actor. The actor reads that month’s expenses from a file and remembers them without a separate database.",
+    "When the tracker imports a statement, a function sends the month to the household actor. The actor reads that month’s transactions from a file and remembers them without a separate database.",
   blocks: [
     {
       title: "Actors remember.",
