@@ -4,8 +4,8 @@ use golem_common::model::InvocationId;
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::agent::RpcWaiter;
 use golem_common::model::agent::{
-    FinishedTarget, FinishedTargets, PromiseRecord, PromiseState, QueuedWebhookDelivery,
-    WebhookRecord, WebhookState,
+    FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord, PromiseState,
+    QueuedWebhookDelivery, WebhookRecord, WebhookState,
 };
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
@@ -1453,4 +1453,55 @@ impl WebhookAndPromiseFields {
             }
         }
     }
+}
+
+/// The open webhooks and promises, and the queued webhook deliveries, that the catch-up of the
+/// webhook and promise index carries from one oplog chunk to the next.
+#[derive(Clone, Debug, Default, PartialEq, desert_rust::BinaryCodec)]
+pub struct OpenWebhooksAndPromises {
+    pub webhooks: BTreeMap<u64, WebhookRecord>,
+    pub promises: BTreeMap<u64, PromiseRecord>,
+    pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+}
+
+/// The webhooks and promises that `entries` finished, by the fold of the status, and the numbers
+/// of the webhooks that `entries` closed after an earlier chunk finished them as used. Moves
+/// `open` past `entries`.
+pub(crate) fn fold_finished_webhooks_and_promises(
+    open: &mut OpenWebhooksAndPromises,
+    deleted_regions: &DeletedRegions,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> (Vec<FinishedTargetRecord>, Vec<u64>) {
+    let folded = WebhookAndPromiseFields {
+        webhooks: std::mem::take(&mut open.webhooks),
+        promises: std::mem::take(&mut open.promises),
+        webhook_deliveries: std::mem::take(&mut open.webhook_deliveries),
+        finished: FinishedTargets::default(),
+        latest_promise_send: None,
+        next_number: None,
+        evicts: false,
+    }
+    .fold(entries, deleted_regions);
+    let closed_after_finish = entries
+        .iter()
+        .filter(|(index, _)| !deleted_regions.is_in_deleted_region(**index))
+        .filter_map(|(_, entry)| match entry {
+            OplogEntry::WebhookClosed { number, .. }
+                if !folded.webhooks.contains_key(number)
+                    && folded.finished.get(*number).is_none() =>
+            {
+                Some(*number)
+            }
+            _ => None,
+        })
+        .collect();
+    *open = OpenWebhooksAndPromises {
+        webhooks: folded.webhooks,
+        promises: folded.promises,
+        webhook_deliveries: folded.webhook_deliveries,
+    };
+    (
+        folded.finished.iter().cloned().collect(),
+        closed_after_finish,
+    )
 }

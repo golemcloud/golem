@@ -38,14 +38,18 @@ use crate::storage::keyvalue::{
     KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
 };
 use crate::worker::status::calculate_last_known_status_with_checkpoint_reader;
-use crate::worker::status::{InvocationRequests, fold_invocation_result_entries};
+use crate::worker::status::{
+    InvocationRequests, OpenWebhooksAndPromises, fold_finished_webhooks_and_promises,
+    fold_invocation_result_entries,
+};
 use async_trait::async_trait;
 use desert_rust::BinarySerializer;
 use futures::future::BoxFuture;
 use golem_common::base_model::durable_stream::StreamSessionKey;
 use golem_common::model::InvocationEnd;
 use golem_common::model::agent::{
-    AgentMode, FinishedTargets, PromiseRecord, QueuedWebhookDelivery, WebhookRecord,
+    AgentMode, FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord,
+    QueuedWebhookDelivery, WebhookRecord, WebhookState,
 };
 use golem_common::model::card::CardTransferIndex;
 use golem_common::model::component::ComponentRevision;
@@ -106,6 +110,38 @@ struct PersistedInvocationResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvocationResultIndexLookup {
     Found(InvocationResultPosition),
+    DefinitiveMiss,
+    Incomplete,
+}
+
+const WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD: &str = "metadata";
+/// Prefix for the finished targets (`ft:{number}` -> `FinishedTargetRecord`).
+const WEBHOOK_AND_PROMISE_INDEX_FINISHED_PREFIX: &str = "ft:";
+/// Prefix for the finished webhooks closed after a used finish (`wc:{number}` -> `()`).
+const WEBHOOK_AND_PROMISE_INDEX_CLOSED_PREFIX: &str = "wc:";
+
+fn finished_target_field(number: u64) -> String {
+    format!("{WEBHOOK_AND_PROMISE_INDEX_FINISHED_PREFIX}{number}")
+}
+
+fn closed_webhook_field(number: u64) -> String {
+    format!("{WEBHOOK_AND_PROMISE_INDEX_CLOSED_PREFIX}{number}")
+}
+
+/// The oplog that the webhook and promise index covered, and what its catch-up carries to the
+/// next chunk. The index answers for a status only when it covers the whole status: a used
+/// one-shot webhook can be closed after its record left the recent set, and then only the index
+/// holds the close.
+#[derive(Debug, Clone, PartialEq, desert_rust::BinaryCodec)]
+pub struct WebhookAndPromiseIndexMetadata {
+    pub covered_through: OplogIndex,
+    pub revert_generation: u64,
+    pub open: OpenWebhooksAndPromises,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FinishedTargetLookup {
+    Found(FinishedTargetRecord),
     DefinitiveMiss,
     Incomplete,
 }
@@ -333,6 +369,30 @@ pub trait WorkerService: Send + Sync {
         _idempotency_key: &InvocationId,
     ) -> Result<InvocationResultIndexLookup, String> {
         Ok(InvocationResultIndexLookup::Incomplete)
+    }
+
+    /// Folds the retained oplog after the covered index into the webhook and promise index, up to
+    /// the index of `status`. A newer revert generation resets the index first.
+    async fn catch_up_webhook_and_promise_index(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+        _fingerprint: AgentFingerprint,
+        _status: &AgentStatusRecord,
+    ) -> Result<(), WorkerExecutorError> {
+        Ok(())
+    }
+
+    /// The finished webhook or promise `number` in the webhook and promise index. The index
+    /// answers only when it is complete for `status` and has its revert generation.
+    async fn lookup_webhook_and_promise_index(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _status: &AgentStatusRecord,
+        _number: u64,
+    ) -> Result<FinishedTargetLookup, String> {
+        Ok(FinishedTargetLookup::Incomplete)
     }
 
     /// Every result in the persisted result index, or `None` when the index is not complete for
@@ -636,6 +696,54 @@ impl DefaultWorkerService {
             "invocation-result index",
         )
         .await
+    }
+
+    fn webhook_and_promise_index_namespace(
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> KeyValueStorageNamespace {
+        KeyValueStorageNamespace::AgentWebhookAndPromiseIndex {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        }
+    }
+
+    /// Removes the persisted webhook and promise index of the incarnation. Its catch-up holds
+    /// the lock of the invocation result index, so the removal takes the same lock.
+    async fn clear_webhook_and_promise_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError> {
+        let lock = self.invocation_result_index_lock(owned_agent_id);
+        let _guard = lock.inner.lock().await;
+        self.remove_all_fields(
+            owned_agent_id,
+            Self::webhook_and_promise_index_namespace(owned_agent_id, fingerprint),
+            "webhook and promise index",
+        )
+        .await
+    }
+
+    /// Removes the metadata of the webhook and promise index when it still is `expected`, so the
+    /// next catch-up rebuilds the index from the oplog.
+    async fn invalidate_webhook_and_promise_index(
+        &self,
+        namespace: &KeyValueStorageNamespace,
+        expected: Option<&[u8]>,
+    ) -> Result<(), String> {
+        self.key_value_storage
+            .with_entity("worker", "invalidate_webhook_and_promise_index", "metadata")
+            .compare_and_mutate_many_raw(
+                namespace.clone(),
+                WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD,
+                expected,
+                &[],
+                &[WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD],
+                DERIVED_CACHE_EXPIRY,
+            )
+            .await
+            .map(|_| ())
     }
 
     async fn invalidate_invocation_result_index(

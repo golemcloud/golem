@@ -258,13 +258,15 @@ impl WorkerService for DefaultWorkerService {
                             }
                         };
 
-                        // The persisted result index is a cache of the same oplog, so it goes
-                        // with the status it was caught up to and is rebuilt from the oplog.
-                        // Ephemeral agents have no persisted index. A cold read writes no status:
+                        // The persisted result index and the webhook and promise index are caches
+                        // of the same oplog, so they go with the status they were caught up to and
+                        // are rebuilt from the oplog. Ephemeral agents have no persisted index. A cold read writes no status:
                         // an archived agent keeps none, and a worker that loads writes it with
                         // its first flush.
                         if agent_mode != AgentMode::Ephemeral {
                             self.clear_invocation_result_index(owned_agent_id, fingerprint)
+                                .await?;
+                            self.clear_webhook_and_promise_index(owned_agent_id, fingerprint)
                                 .await?;
                         }
                         status_is_cached = false;
@@ -415,10 +417,13 @@ impl WorkerService for DefaultWorkerService {
         fingerprint: AgentFingerprint,
     ) -> Result<(), WorkerExecutorError> {
         record_worker_call("remove_cached_status");
-        // The result index is part of the status cache. Besides deletion, the cached status is
-        // removed when the oplog is fully archived, so that an archived agent keeps nothing in
-        // primary storage; the index goes with it and is rebuilt from the oplog on next access.
+        // The result index and the webhook and promise index are part of the status cache.
+        // Besides deletion, the cached status is removed when the oplog is fully archived, so
+        // that an archived agent keeps nothing in primary storage; the indexes go with it and are
+        // rebuilt from the oplog on next access.
         self.clear_invocation_result_index(owned_agent_id, fingerprint)
+            .await?;
+        self.clear_webhook_and_promise_index(owned_agent_id, fingerprint)
             .await?;
         self.remove_split_status(
             owned_agent_id,
@@ -839,6 +844,232 @@ impl WorkerService for DefaultWorkerService {
         }
 
         Ok(InvocationResultIndexLookup::Found(value.position))
+    }
+
+    async fn catch_up_webhook_and_promise_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
+        status: &AgentStatusRecord,
+    ) -> Result<(), WorkerExecutorError> {
+        // An ephemeral agent keeps every finished webhook and promise in its status.
+        if agent_mode == AgentMode::Ephemeral {
+            return Ok(());
+        }
+
+        let lock = self.invocation_result_index_lock(owned_agent_id);
+        let _guard = lock.inner.lock().await;
+        let namespace = Self::webhook_and_promise_index_namespace(owned_agent_id, fingerprint);
+        let status_generation = status.invocation_results.revert_generation();
+        // The index covers the retained oplog: the entries before its start are gone.
+        let retention = self
+            .oplog_service
+            .retention(owned_agent_id, agent_mode)
+            .await?;
+        'reload: loop {
+            let observed = self
+                .key_value_storage
+                .with_entity("worker", "read_webhook_and_promise_index", "metadata")
+                .get_raw(namespace.clone(), WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD)
+                .await
+                .map_err(WorkerExecutorError::runtime)?
+                .map(|value| value.to_vec());
+            let persisted = observed
+                .as_deref()
+                .map(decode::<WebhookAndPromiseIndexMetadata>)
+                .transpose();
+            let (mut metadata, mut expected) = match persisted {
+                Ok(Some(metadata)) if metadata.revert_generation > status_generation => {
+                    return Ok(());
+                }
+                Ok(Some(metadata)) if metadata.revert_generation == status_generation => {
+                    (metadata, observed)
+                }
+                // A missing index, an index of an older revert generation, or metadata that
+                // does not decode: start again from the beginning of the oplog. Every write
+                // of the index sets its metadata, so the compare-and-set below fails when the
+                // index changed after the read.
+                Ok(Some(_)) | Ok(None) | Err(_) => {
+                    let metadata = WebhookAndPromiseIndexMetadata {
+                        covered_through: OplogIndex::NONE,
+                        revert_generation: status_generation,
+                        open: OpenWebhooksAndPromises::default(),
+                    };
+                    let encoded = serialize(&metadata).map_err(WorkerExecutorError::runtime)?;
+                    let fields = self
+                        .key_value_storage
+                        .with("worker", "reset_webhook_and_promise_index")
+                        .keys(namespace.clone())
+                        .await
+                        .map_err(WorkerExecutorError::runtime)?;
+                    let deletions: Vec<&str> = fields
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|field| *field != WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD)
+                        .collect();
+                    let installed = self
+                        .key_value_storage
+                        .with_entity("worker", "reset_webhook_and_promise_index", "metadata")
+                        .compare_and_mutate_many_raw(
+                            namespace.clone(),
+                            WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD,
+                            observed.as_deref(),
+                            &[(WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD, encoded.as_slice())],
+                            &deletions,
+                            DERIVED_CACHE_EXPIRY,
+                        )
+                        .await
+                        .inspect_err(|_| {
+                            record_derived_cache_publication_failed("webhook_and_promise_index");
+                        })
+                        .map_err(WorkerExecutorError::runtime)?;
+                    if !installed {
+                        continue 'reload;
+                    }
+                    (metadata, Some(encoded))
+                }
+            };
+
+            while let Some(chunk) = retention.chunk(
+                metadata.covered_through.next(),
+                status.oplog_idx,
+                self.config
+                    .invocation_results
+                    .physical_index_catch_up_chunk_size,
+            ) {
+                let start = chunk.start;
+                let entries = self
+                    .oplog_service
+                    .read_exact(owned_agent_id, agent_mode, start, chunk.count)
+                    .await?;
+                let Some(last) = entries.keys().max().copied() else {
+                    return Err(WorkerExecutorError::runtime(format!(
+                        "failed to advance the webhook and promise index for {owned_agent_id}: oplog range starting at {start} was empty"
+                    )));
+                };
+                let mut advanced = metadata.clone();
+                let (finished, closed) = fold_finished_webhooks_and_promises(
+                    &mut advanced.open,
+                    &status.deleted_regions,
+                    &entries,
+                );
+                advanced.covered_through = last;
+
+                let mut fields = Vec::with_capacity(finished.len() + closed.len() + 1);
+                for record in &finished {
+                    fields.push((
+                        finished_target_field(record.number),
+                        serialize(record).map_err(WorkerExecutorError::runtime)?,
+                    ));
+                }
+                for number in closed {
+                    fields.push((
+                        closed_webhook_field(number),
+                        serialize(&()).map_err(WorkerExecutorError::runtime)?,
+                    ));
+                }
+                let encoded = serialize(&advanced).map_err(WorkerExecutorError::runtime)?;
+                fields.push((
+                    WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD.to_string(),
+                    encoded,
+                ));
+                let pairs: Vec<(&str, &[u8])> = fields
+                    .iter()
+                    .map(|(field, value)| (field.as_str(), value.as_slice()))
+                    .collect();
+                let updated = self
+                    .key_value_storage
+                    .with_entity(
+                        "worker",
+                        "advance_webhook_and_promise_index",
+                        "finished_target",
+                    )
+                    .compare_and_mutate_many_raw(
+                        namespace.clone(),
+                        WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD,
+                        expected.as_deref(),
+                        &pairs,
+                        &[],
+                        DERIVED_CACHE_EXPIRY,
+                    )
+                    .await
+                    .inspect_err(|_| {
+                        record_derived_cache_publication_failed("webhook_and_promise_index");
+                    })
+                    .map_err(WorkerExecutorError::runtime)?;
+                if !updated {
+                    continue 'reload;
+                }
+                expected = fields.pop().map(|(_, value)| value);
+                metadata = advanced;
+            }
+
+            return Ok(());
+        }
+    }
+
+    async fn lookup_webhook_and_promise_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        status: &AgentStatusRecord,
+        number: u64,
+    ) -> Result<FinishedTargetLookup, String> {
+        let namespace = Self::webhook_and_promise_index_namespace(owned_agent_id, fingerprint);
+        let values = self
+            .key_value_storage
+            .with_entity(
+                "worker",
+                "lookup_webhook_and_promise_index",
+                "finished_target",
+            )
+            .get_many_raw(
+                namespace.clone(),
+                vec![
+                    WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD.to_string(),
+                    finished_target_field(number),
+                    closed_webhook_field(number),
+                ]
+                .into(),
+            )
+            .await?;
+        // Metadata that is missing or does not decode is a miss of the derived index: the next
+        // catch-up rebuilds it from the oplog.
+        let Some(Ok(metadata)) = values[0]
+            .as_deref()
+            .map(decode::<WebhookAndPromiseIndexMetadata>)
+        else {
+            return Ok(FinishedTargetLookup::Incomplete);
+        };
+        if metadata.revert_generation != status.invocation_results.revert_generation()
+            || metadata.covered_through < status.oplog_idx
+        {
+            return Ok(FinishedTargetLookup::Incomplete);
+        }
+
+        let Some(value) = values[1].as_deref() else {
+            return Ok(FinishedTargetLookup::DefinitiveMiss);
+        };
+        let Ok(mut record) = decode::<FinishedTargetRecord>(value) else {
+            // A field that does not decode makes the whole index suspect: the next catch-up
+            // rebuilds it from the oplog.
+            self.invalidate_webhook_and_promise_index(&namespace, values[0].as_deref())
+                .await?;
+            return Ok(FinishedTargetLookup::Incomplete);
+        };
+        if status
+            .deleted_regions
+            .is_in_deleted_region(record.finished_at)
+        {
+            return Ok(FinishedTargetLookup::DefinitiveMiss);
+        }
+        if values[2].is_some()
+            && let FinishedTarget::Webhook(webhook) = &mut record.target
+        {
+            webhook.state = WebhookState::Closed;
+        }
+        Ok(FinishedTargetLookup::Found(record))
     }
 
     async fn resolve_agent_identity(

@@ -1496,6 +1496,233 @@ async fn invocation_result_index_resumes_across_calls_and_chunks() {
     );
 }
 
+fn promise_created_entry(number: u64) -> OplogEntry {
+    OplogEntry::promise_created(
+        number,
+        OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::anonymous(
+            golem_common::schema::SchemaType::u64(),
+        ))),
+        idempotency_key("creator"),
+        None,
+    )
+}
+
+fn promise_completed_entry(number: u64) -> OplogEntry {
+    OplogEntry::promise_completed(
+        number,
+        OplogPayload::Inline(Box::new(golem_common::schema::TypedSchemaValue::new(
+            golem_common::schema::SchemaGraph::anonymous(golem_common::schema::SchemaType::u64()),
+            golem_common::schema::SchemaValue::U64(number),
+        ))),
+    )
+}
+
+async fn lookup_finished_target(
+    service: &DefaultWorkerService,
+    owned_agent_id: &OwnedAgentId,
+    status: &AgentStatusRecord,
+    number: u64,
+) -> FinishedTargetLookup {
+    service
+        .lookup_webhook_and_promise_index(
+            owned_agent_id,
+            invocation_index_fingerprint(),
+            status,
+            number,
+        )
+        .await
+        .unwrap()
+}
+
+/// The catch-up carries the open webhooks and promises and the queued deliveries from chunk to
+/// chunk, so a target created in one chunk and finished in a later one is indexed. A close of a
+/// used one-shot webhook in a later chunk than its finish makes the indexed webhook closed.
+#[test]
+async fn webhook_and_promise_index_resumes_across_chunks_and_keeps_a_later_close() {
+    use golem_common::model::agent::WebhookState;
+    use golem_common::model::webhook::{WebhookKind, WebhookOptions, WebhookRequest};
+
+    let delivery = idempotency_key("delivery");
+    let request = WebhookRequest {
+        method: "POST".to_string(),
+        headers: Vec::new(),
+        body: b"one".to_vec(),
+    };
+    // The chunk size is 2, so the chunks are 1-2, 3-4, 5-6, 7-8 and 9.
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::recovery_succeeded(),
+        OplogEntry::webhook_created(
+            0,
+            WebhookKind::OneShot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".to_string()],
+                max_body_bytes: 1024,
+                buffered_count: 1,
+            }),
+            None,
+        ),
+        promise_created_entry(1),
+        OplogEntry::pending_agent_invocation(
+            None,
+            delivery,
+            Box::new(InvocationRequestOperation::WebhookDelivery {
+                webhook_number: 0,
+                request_bytes: request.size_bytes(),
+            }),
+            OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::WebhookDelivery {
+                accepted_at: Timestamp::from(1_000),
+                request: Box::new(request),
+                caller: golem_common::model::caller::Caller::anonymous(),
+            })),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        promise_completed_entry(1),
+        promise_created_entry(2),
+        OplogEntry::cancel_pending_invocation(delivery, None, None),
+        OplogEntry::recovery_succeeded(),
+        OplogEntry::webhook_closed(0),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let (service, _oplog, owned_agent_id) = index_test_service(entries);
+    let status = invocation_status(9, 2, &[], 0, DeletedRegions::new());
+
+    assert_eq!(
+        lookup_finished_target(&service, &owned_agent_id, &status, 1).await,
+        FinishedTargetLookup::Incomplete,
+        "the index answers nothing before its catch-up"
+    );
+    service
+        .catch_up_webhook_and_promise_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+
+    let FinishedTargetLookup::Found(promise) =
+        lookup_finished_target(&service, &owned_agent_id, &status, 1).await
+    else {
+        panic!("the sent promise is indexed");
+    };
+    assert_eq!(promise.finished_at, OplogIndex::from_u64(5));
+    assert!(matches!(
+        promise.target,
+        FinishedTarget::Promise(PromiseRecord {
+            state: PromiseState::Sent(sent_at),
+            schema_entry,
+            ..
+        }) if sent_at == OplogIndex::from_u64(5) && schema_entry == OplogIndex::from_u64(3)
+    ));
+    let FinishedTargetLookup::Found(webhook) =
+        lookup_finished_target(&service, &owned_agent_id, &status, 0).await
+    else {
+        panic!("the used webhook is indexed");
+    };
+    assert_eq!(webhook.finished_at, OplogIndex::from_u64(7));
+    let FinishedTarget::Webhook(webhook) = webhook.target else {
+        panic!("number 0 is a webhook");
+    };
+    assert_eq!(webhook.state, WebhookState::Closed);
+    for open_or_unknown in [2, 3] {
+        assert_eq!(
+            lookup_finished_target(&service, &owned_agent_id, &status, open_or_unknown).await,
+            FinishedTargetLookup::DefinitiveMiss
+        );
+    }
+    assert_eq!(
+        lookup_finished_target(
+            &service,
+            &owned_agent_id,
+            &invocation_status(10, 2, &[], 0, DeletedRegions::new()),
+            1
+        )
+        .await,
+        FinishedTargetLookup::Incomplete,
+        "the index answers only for a status that it covers"
+    );
+}
+
+/// A revert makes the index of the earlier revert generation unusable. The catch-up rebuilds it
+/// with the dropped region, so the reverted send is a miss and the later send is found.
+#[test]
+async fn webhook_and_promise_index_is_rebuilt_after_a_revert() {
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::recovery_succeeded(),
+        promise_created_entry(0),
+        promise_completed_entry(0),
+        OplogEntry::revert(
+            OplogRegion::from_index_range(OplogIndex::from_u64(3)..=OplogIndex::from_u64(3)),
+            ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ),
+        promise_completed_entry(0),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let (service, _oplog, owned_agent_id) = index_test_service(entries);
+    let catch_up = |status: AgentStatusRecord| {
+        let service = service.clone();
+        let owned_agent_id = owned_agent_id.clone();
+        async move {
+            service
+                .catch_up_webhook_and_promise_index(
+                    &owned_agent_id,
+                    AgentMode::Durable,
+                    invocation_index_fingerprint(),
+                    &status,
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let finished_at = |lookup: FinishedTargetLookup| match lookup {
+        FinishedTargetLookup::Found(record) => Some(record.finished_at),
+        FinishedTargetLookup::DefinitiveMiss => None,
+        FinishedTargetLookup::Incomplete => panic!("the index is incomplete"),
+    };
+    let dropped = || {
+        DeletedRegions::from_regions([OplogRegion::from_index_range(
+            OplogIndex::from_u64(3)..=OplogIndex::from_u64(3),
+        )])
+    };
+
+    let before = invocation_status(3, 2, &[], 0, DeletedRegions::new());
+    catch_up(before.clone()).await;
+    assert_eq!(
+        finished_at(lookup_finished_target(&service, &owned_agent_id, &before, 0).await),
+        Some(OplogIndex::from_u64(3))
+    );
+
+    let reverted = invocation_status(4, 2, &[], 1, dropped());
+    assert_eq!(
+        lookup_finished_target(&service, &owned_agent_id, &reverted, 0).await,
+        FinishedTargetLookup::Incomplete,
+        "an index of an earlier revert generation answers nothing"
+    );
+    catch_up(reverted.clone()).await;
+    assert_eq!(
+        finished_at(lookup_finished_target(&service, &owned_agent_id, &reverted, 0).await),
+        None,
+        "the revert dropped the send"
+    );
+
+    let sent_again = invocation_status(5, 2, &[], 1, dropped());
+    catch_up(sent_again.clone()).await;
+    assert_eq!(
+        finished_at(lookup_finished_target(&service, &owned_agent_id, &sent_again, 0).await),
+        Some(OplogIndex::from_u64(5))
+    );
+}
+
 /// The catch-up carries the settling invocation in its metadata, so a give-up in a later chunk
 /// than the result still makes the indexed result a background failure.
 #[test]

@@ -1075,6 +1075,14 @@ pub enum KeyValueStorageNamespace {
         owned_agent_id: OwnedAgentId,
         fingerprint: AgentFingerprint,
     },
+    /// Per-incarnation index of the finished webhooks and promises that left the bounded recent
+    /// set of the cached status. Same layout and cache routing as
+    /// [`Self::AgentInvocationResultIndex`], in a namespace of its own, so a reset of one index
+    /// does not delete the fields of the other.
+    AgentWebhookAndPromiseIndex {
+        owned_agent_id: OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    },
     /// Per-agent *clean* cached status checkpoint. Same physical layout as [`Self::AgentStatus`]
     /// (one structure-per-agent split into `core` / `membership` / `regions` / `updates` and
     /// per-transfer fields), but written only at structurally clean boundaries (snapshot save,
@@ -1117,6 +1125,7 @@ impl KeyValueStorageNamespace {
             self,
             Self::AgentStatus { .. }
                 | Self::AgentInvocationResultIndex { .. }
+                | Self::AgentWebhookAndPromiseIndex { .. }
                 | Self::AgentStatusCheckpoint { .. }
                 | Self::AgentDurableStreamSessionIndex { .. }
         )

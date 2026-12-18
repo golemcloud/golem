@@ -1429,3 +1429,125 @@ async fn a_promise_value_sent_again_keeps_the_first_value_and_requests_the_start
     drop(release);
     Ok(())
 }
+
+/// The status keeps two finished webhooks and promises. A send to an older one is answered from
+/// the webhook and promise index, which the executor rebuilds from the oplog after a restart.
+#[test]
+#[timeout("4m")]
+async fn a_send_to_an_evicted_webhook_or_promise_is_answered_from_the_index(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "owner-with-evicted-targets",
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config
+                    .invocation_results
+                    .finished_webhooks_and_promises_capacity = 2;
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let promise = |number| {
+        OplogEntry::promise_created(
+            number,
+            OplogPayload::Inline(Box::new(SchemaGraph::anonymous(SchemaType::u64()))),
+            InvocationId(uuid::Uuid::new_v4()),
+            None,
+        )
+    };
+    let webhook = |number| {
+        OplogEntry::webhook_created(
+            number,
+            WebhookKind::Multishot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".to_string()],
+                max_body_bytes: 1024,
+                buffered_count: 4,
+            }),
+            None,
+        )
+    };
+    let value = |number| {
+        OplogEntry::promise_completed(
+            number,
+            OplogPayload::Inline(Box::new(TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::u64()),
+                SchemaValue::U64(number),
+            ))),
+        )
+    };
+    // Promises 2 to 5 and webhooks 6 to 8 finish in turns, so only webhook 8 and promise 5 stay
+    // in the status.
+    let mut history = vec![
+        promise(2),
+        promise(3),
+        promise(4),
+        promise(5),
+        webhook(6),
+        webhook(7),
+        webhook(8),
+    ];
+    for (promise_number, webhook_number) in [(2, 6), (3, 7), (4, 8)] {
+        history.push(value(promise_number));
+        history.push(OplogEntry::webhook_closed(webhook_number));
+    }
+    history.push(value(5));
+    for entry in history {
+        owner
+            .executor
+            .add_and_commit_oplog_entry(&owner.id.agent_id, entry)
+            .await?;
+    }
+
+    let owner = owner.restart(deps, &context).await?;
+
+    let status = owner.status().await?;
+    assert_eq!(
+        status
+            .finished_targets
+            .iter()
+            .map(|record| record.number)
+            .collect::<Vec<_>>(),
+        vec![8, 5]
+    );
+    assert!(status.finished_targets.evicted());
+    assert_eq!(status.next_webhook_or_promise_number, Some(9));
+    let send_to_webhook = |webhook_number| OwnerSend::WebhookDelivery {
+        invocation_id: InvocationId(uuid::Uuid::new_v4()),
+        webhook_number,
+        request: request(),
+        caller: Caller::anonymous(),
+    };
+    let send_to_promise = |number| OwnerSend::PromiseValue {
+        number,
+        value: SchemaValue::U64(99),
+    };
+    assert_eq!(
+        owner.send(send_to_promise(2)).await?,
+        SendOutcome::Refused(SendRefusal::PromiseAlreadySent)
+    );
+    assert_eq!(
+        owner.send(send_to_webhook(6)).await?,
+        SendOutcome::Refused(SendRefusal::WebhookNotOpen(WebhookState::Closed))
+    );
+    assert_eq!(
+        owner.send(send_to_webhook(3)).await?,
+        SendOutcome::Refused(SendRefusal::UnknownWebhook),
+        "a promise number names no webhook"
+    );
+    assert_eq!(
+        owner.send(send_to_promise(9)).await?,
+        SendOutcome::Refused(SendRefusal::UnknownPromise),
+        "the owner never gave out the number"
+    );
+    Ok(())
+}

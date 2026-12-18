@@ -52,7 +52,10 @@ use fields::calculate_source_card_transfers;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
 use fields::collect_resources;
-pub(crate) use fields::{InvocationRequests, fold_invocation_result_entries};
+pub(crate) use fields::{
+    InvocationRequests, OpenWebhooksAndPromises, fold_finished_webhooks_and_promises,
+    fold_invocation_result_entries,
+};
 pub use reconstruction::calculate_last_known_status;
 pub use reconstruction::calculate_last_known_status_for_existing_worker;
 pub use reconstruction::calculate_last_known_status_with_checkpoint;

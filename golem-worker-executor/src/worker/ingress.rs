@@ -25,6 +25,9 @@ use super::state_actor::{
     DeliveryAppendOutcome, InvocationAppendOutcome, ResultGenerations, SendOutcome, SendRefusal,
     SendTarget, StoredAppend, send_decision,
 };
+use crate::services::oplog::{OplogReadError, OplogReadSource};
+use crate::services::worker::FinishedTargetLookup;
+use golem_common::model::agent::{FinishedTarget, FinishedTargetRecord};
 use golem_common::model::webhook::WebhookRequest;
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 
@@ -1788,6 +1791,115 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     async fn append_send(&self, send: OwnerSend) -> Result<SendOutcome, WorkerExecutorError> {
+        let number = match &send {
+            OwnerSend::WebhookDelivery { webhook_number, .. } => *webhook_number,
+            OwnerSend::PromiseValue { number, .. } => *number,
+        };
+        let outcome = self.append_send_to_status(send).await?;
+        self.resolve_unknown_target(number, outcome).await
+    }
+
+    /// Answers a send that the status refused as a send to an unknown webhook or promise
+    /// `number`. A finished target that left the recent set of the status is answered from the
+    /// webhook and promise index. The refusal stays when the status evicted no finished target,
+    /// when the owner never gave out `number`, or when `number` names an open target of the
+    /// other kind.
+    async fn resolve_unknown_target(
+        &self,
+        number: u64,
+        outcome: SendOutcome,
+    ) -> Result<SendOutcome, WorkerExecutorError> {
+        let refusal = match outcome {
+            SendOutcome::Refused(
+                refusal @ (SendRefusal::UnknownWebhook | SendRefusal::UnknownPromise),
+            ) => refusal,
+            outcome => return Ok(outcome),
+        };
+        let status = self.try_get_repaired_status().await?;
+        if !status.finished_targets.evicted()
+            || status
+                .next_webhook_or_promise_number
+                .is_some_and(|next| number >= next)
+            || status.webhooks.contains_key(&number)
+            || status.promises.contains_key(&number)
+        {
+            return Ok(SendOutcome::Refused(refusal));
+        }
+        let finished = match status.finished_targets.get(number) {
+            Some(record) => Some(record.clone()),
+            None => self.lookup_finished_target(&status, number).await?,
+        };
+        let refusal = match (refusal, finished.map(|record| record.target)) {
+            (SendRefusal::UnknownWebhook, Some(FinishedTarget::Webhook(webhook))) => {
+                SendRefusal::WebhookNotOpen(webhook.state)
+            }
+            (SendRefusal::UnknownPromise, Some(FinishedTarget::Promise(_))) => {
+                SendRefusal::PromiseAlreadySent
+            }
+            (refusal, _) => refusal,
+        };
+        Ok(SendOutcome::Refused(refusal))
+    }
+
+    /// The finished webhook or promise `number` in the webhook and promise index, which a
+    /// catch-up first moves to `status` when it does not cover it. An index that is still
+    /// incomplete after the catch-up is a transient error, never a miss: a miss would refuse a
+    /// finished target as unknown.
+    async fn lookup_finished_target(
+        &self,
+        status: &AgentStatusRecord,
+        number: u64,
+    ) -> Result<Option<FinishedTargetRecord>, WorkerExecutorError> {
+        let worker_service = self.deps.worker_service();
+        let fingerprint = self.initial_worker_metadata.fingerprint;
+        match worker_service
+            .lookup_webhook_and_promise_index(&self.owned_agent_id, fingerprint, status, number)
+            .await
+        {
+            Ok(FinishedTargetLookup::Found(record)) => return Ok(Some(record)),
+            Ok(FinishedTargetLookup::DefinitiveMiss) => return Ok(None),
+            Ok(FinishedTargetLookup::Incomplete) | Err(_) => {}
+        }
+        let detail = match worker_service
+            .catch_up_webhook_and_promise_index(
+                &self.owned_agent_id,
+                self.agent_mode(),
+                fingerprint,
+                status,
+            )
+            .await
+        {
+            Ok(()) => match worker_service
+                .lookup_webhook_and_promise_index(&self.owned_agent_id, fingerprint, status, number)
+                .await
+            {
+                Ok(FinishedTargetLookup::Found(record)) => return Ok(Some(record)),
+                Ok(FinishedTargetLookup::DefinitiveMiss) => return Ok(None),
+                Ok(FinishedTargetLookup::Incomplete) => {
+                    "the webhook and promise index is incomplete after catch-up".to_string()
+                }
+                Err(error) => error,
+            },
+            Err(
+                error @ (WorkerExecutorError::OplogFailed { .. }
+                | WorkerExecutorError::RecoveryRequired { .. }),
+            ) => return Err(error),
+            Err(error) => error.to_string(),
+        };
+        Err(UnreadableOplog::new(
+            &self.agent_id(),
+            OplogReadError::source_unavailable(
+                OplogReadSource::Other("webhook and promise index"),
+                detail,
+            ),
+        )
+        .into())
+    }
+
+    async fn append_send_to_status(
+        &self,
+        send: OwnerSend,
+    ) -> Result<SendOutcome, WorkerExecutorError> {
         match send {
             OwnerSend::WebhookDelivery {
                 invocation_id,
