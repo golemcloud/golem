@@ -2286,6 +2286,48 @@ async fn from_root_stops_at_agent_work() {
 }
 
 #[test]
+async fn from_root_stops_at_a_standalone_tool() {
+    let (a, b) = (agent(1), agent(2));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    let tool = OwnedInvocationId::new(
+        golem_common::model::InvocationOwner::Tool("search".parse().unwrap()),
+        InvocationId(Uuid::from_u128(0x30)),
+    );
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started_by(
+        ia.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(tool.clone())),
+    );
+    a_oplog.awaited_call(Owner::Anchor(started), b, "run", 0x21);
+    a_oplog.settled(ia.uuid());
+    let mut b_oplog = Oplog::new(b);
+    b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.settled(ib.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog)]);
+
+    let tree = server.trace_from_root(&ib, 10).await;
+
+    assert_eq!(
+        tree.stopped_at,
+        Some(CallTreeStop {
+            agent_id: None,
+            invocation_id: Some(tool.to_string()),
+            reason: CallTreeStopReason::StandaloneTool,
+        })
+    );
+    assert_eq!(
+        ids(&tree.root),
+        vec![(Some(ia.to_string()), false), (Some(ib.to_string()), true)]
+    );
+}
+
+#[test]
 async fn from_root_stops_at_parents_that_form_a_loop() {
     let (a, b) = (agent(1), agent(2));
     let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
