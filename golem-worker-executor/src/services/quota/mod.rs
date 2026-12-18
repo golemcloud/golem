@@ -219,8 +219,8 @@ pub trait QuotaService: Send + Sync {
     /// the oplog for replay continuity.
     ///
     /// The `inline_wait_threshold` timer starts at the first `Pending` arbitration
-    /// on a `Bounded` lease. Initial lease acquisition and claim-lock waits before
-    /// the deadline starts are excluded.
+    /// on a live `Bounded` lease. Initial lease acquisition, refresh of an expired
+    /// lease, and claim-lock waits before the deadline starts are excluded.
     ///
     /// Immediately available reservations are granted even with a zero threshold.
     /// Once started, the deadline survives notifications and lease changes.
@@ -684,7 +684,6 @@ impl GrpcQuotaService {
     fn process_waiters(&self, slot: &mut LeaseInner, key: &ResourceKey) {
         info!("processing quota waiters");
         slot.waiters.retain(|w| !w.is_closed());
-        let now = Instant::now();
         // Budget notifications in priority order without spending the lease.
         // Only a caller that claims under the slot lock consumes allocation.
         let mut lease = slot.lease.clone();
@@ -700,6 +699,7 @@ impl GrpcQuotaService {
             if waiter.is_closed() {
                 continue;
             }
+            let now = Instant::now();
             let mut state = *waiter.tx.borrow();
             let was_available = state.outcome == WaiterOutcome::Available;
             if let TrackedLease::Bounded(b) = &lease {
@@ -708,9 +708,12 @@ impl GrpcQuotaService {
                     b.total_available_amount,
                     &b.resource_limit,
                 );
+                if let Some((_, enforcement_action)) = &mut state.inline_deadline {
+                    *enforcement_action = b.enforcement_action;
+                }
             }
             state.outcome = if let Some((at, enforcement_action)) = state.inline_deadline
-                && Instant::now() >= at
+                && now >= at
             {
                 WaiterOutcome::Insufficient {
                     enforcement_action,
@@ -719,7 +722,7 @@ impl GrpcQuotaService {
             } else {
                 match &mut lease {
                     TrackedLease::Bounded(b) => {
-                        if !can_grant_reservation(Instant::now(), b.expires_at) {
+                        if !can_grant_reservation(now, b.expires_at) {
                             WaiterOutcome::Pending
                         } else if Self::try_grant(b, key, waiter.amount, b.resource_definition_id)
                             .is_some()
@@ -737,9 +740,7 @@ impl GrpcQuotaService {
                             }
                         }
                     }
-                    TrackedLease::Unlimited(u)
-                        if can_grant_reservation(Instant::now(), u.expires_at) =>
-                    {
+                    TrackedLease::Unlimited(u) if can_grant_reservation(now, u.expires_at) => {
                         WaiterOutcome::Available
                     }
                     _ => WaiterOutcome::Pending,
@@ -747,6 +748,7 @@ impl GrpcQuotaService {
             };
             if state.outcome == WaiterOutcome::Pending
                 && let TrackedLease::Bounded(b) = &lease
+                && can_grant_reservation(now, b.expires_at)
             {
                 state
                     .inline_deadline
@@ -889,7 +891,9 @@ impl GrpcQuotaService {
                 // only the baseline share of the pool. If waiters remain queued,
                 // follow up with a demand-carrying renewal so they are served now
                 // instead of at the lease's near-expiry renewal.
-                if slot.waiters.iter().any(Waiter::awaits_allocation) {
+                if slot.waiters.iter().any(Waiter::awaits_allocation)
+                    && !self.shutdown_token.is_cancelled()
+                {
                     self.demand_renewal(key, slot).await;
                 }
             }
@@ -1203,7 +1207,9 @@ impl GrpcQuotaService {
                         // remain queued, follow up with a demand-carrying renewal
                         // so they are served now instead of at the lease's
                         // near-expiry renewal.
-                        if slot.waiters.iter().any(Waiter::awaits_allocation) {
+                        if slot.waiters.iter().any(Waiter::awaits_allocation)
+                            && !self.shutdown_token.is_cancelled()
+                        {
                             self.demand_renewal(key, &mut slot).await;
                         }
                     }
@@ -1329,6 +1335,7 @@ impl QuotaService for GrpcQuotaService {
             let rx = receiver.rx.as_mut().unwrap();
             let state = *rx.borrow_and_update();
             if waited
+                && !matches!(state.outcome, WaiterOutcome::Insufficient { .. })
                 && let Some((at, enforcement_action)) = state.inline_deadline
                 && Instant::now() >= at
             {
@@ -1423,12 +1430,7 @@ impl QuotaService for GrpcQuotaService {
                     } else {
                         std::future::pending::<()>().await;
                     }
-                } => {
-                    return ReserveResult::InsufficientAllocation {
-                        enforcement_action: state.inline_deadline.unwrap().1,
-                        estimated_wait_nanos: rx.borrow().estimated_wait_time.map(|d| d.as_nanos() as u64),
-                    };
-                }
+                } => {}
                 slot = slot_mutex.inner.lock(), if state.outcome == WaiterOutcome::Available => {
                     locked = Some(slot);
                 }

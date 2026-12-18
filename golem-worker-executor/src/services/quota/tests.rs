@@ -1137,6 +1137,193 @@ fn zero_inline_wait_allows_cold_and_warm_grants() {
 }
 
 #[test]
+fn waiter_timeout_uses_latest_enforcement_action() {
+    runtime_with_paused_time().block_on(async {
+        for poll_after_policy_change in [false, true] {
+            let rid = test_resource_definition_id();
+            let started = Instant::now();
+            let mut initial = ten_per_second_lease(rid, 1, 0, 10);
+            if let QuotaLease::Bounded {
+                enforcement_action, ..
+            } = &mut initial
+            {
+                *enforcement_action = EnforcementAction::Terminate;
+            }
+            let mock = Arc::new(
+                MockShardManager::new()
+                    .with_acquire(Ok(initial))
+                    .with_renew_fn(move |_, epoch, _| {
+                        let mut lease = ten_per_second_lease(rid, epoch + 1, 0, 10);
+                        if let QuotaLease::Bounded {
+                            enforcement_action, ..
+                        } = &mut lease
+                        {
+                            *enforcement_action =
+                                if Instant::now() - started < Duration::from_secs(1) {
+                                    EnforcementAction::Terminate
+                                } else {
+                                    EnforcementAction::Reject
+                                };
+                        }
+                        Ok(lease)
+                    }),
+            );
+            let svc = GrpcQuotaService::new_inner(
+                mock,
+                ExecutorEndpoint::without_advertised_ip(9093),
+                Duration::from_secs(20),
+                Duration::from_secs(3),
+            );
+            let mut interest = svc
+                .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+                .await;
+            let mut reservation = Box::pin(svc.try_reserve(&mut interest, 10));
+            assert!(futures::poll!(&mut reservation).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            if poll_after_policy_change {
+                assert!(futures::poll!(&mut reservation).is_pending());
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert_matches!(
+                futures::poll!(&mut reservation),
+                std::task::Poll::Ready(ReserveResult::InsufficientAllocation {
+                    enforcement_action: EnforcementAction::Reject,
+                    ..
+                })
+            );
+            assert_eq!(Instant::now() - started, Duration::from_secs(3));
+        }
+    });
+}
+
+#[test]
+fn published_rejection_survives_late_poll() {
+    runtime_with_paused_time().block_on(async {
+        for late_poll in [false, true] {
+            let rid = test_resource_definition_id();
+            let started = Instant::now();
+            let mut initial = ten_per_second_lease(rid, 1, 0, 10);
+            if let QuotaLease::Bounded {
+                enforcement_action, ..
+            } = &mut initial
+            {
+                *enforcement_action = EnforcementAction::Terminate;
+            }
+            let mock = Arc::new(
+                MockShardManager::new()
+                    .with_acquire(Ok(initial))
+                    .with_renew_fn(move |_, epoch, _| {
+                        let changed = Instant::now() - started >= Duration::from_secs(1);
+                        let mut lease =
+                            ten_per_second_lease(rid, epoch + 1, 0, if changed { 5 } else { 10 });
+                        if let QuotaLease::Bounded {
+                            enforcement_action, ..
+                        } = &mut lease
+                        {
+                            *enforcement_action = if changed {
+                                EnforcementAction::Reject
+                            } else {
+                                EnforcementAction::Terminate
+                            };
+                        }
+                        Ok(lease)
+                    }),
+            );
+            let svc = GrpcQuotaService::new_inner(
+                mock,
+                ExecutorEndpoint::without_advertised_ip(9093),
+                Duration::from_secs(20),
+                Duration::from_secs(3),
+            );
+            let mut interest = svc
+                .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+                .await;
+            let mut reservation = Box::pin(svc.try_reserve(&mut interest, 10));
+            assert!(futures::poll!(&mut reservation).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            if late_poll {
+                tokio::time::advance(Duration::from_secs(2)).await;
+            }
+            assert_matches!(
+                futures::poll!(&mut reservation),
+                std::task::Poll::Ready(ReserveResult::InsufficientAllocation {
+                    enforcement_action: EnforcementAction::Reject,
+                    ..
+                })
+            );
+        }
+    });
+}
+
+#[test]
+fn zero_inline_wait_refreshes_an_expired_bounded_lease() {
+    runtime_with_paused_time().block_on(async {
+        for replacement_amount in [10, 0] {
+            let rid = test_resource_definition_id();
+            let mock = Arc::new(
+                MockShardManager::new()
+                    .with_acquire(Ok(ten_per_second_lease(rid, 1, 10, 10)))
+                    .with_renew_fn(move |_, epoch, _| {
+                        let mut lease =
+                            ten_per_second_lease(rid, epoch + 1, replacement_amount, 10);
+                        if let QuotaLease::Bounded {
+                            enforcement_action, ..
+                        } = &mut lease
+                        {
+                            *enforcement_action = EnforcementAction::Reject;
+                        }
+                        Ok(lease)
+                    }),
+            );
+            let svc = GrpcQuotaService::new_inner(
+                mock.clone(),
+                ExecutorEndpoint::without_advertised_ip(9093),
+                Duration::from_secs(20),
+                Duration::ZERO,
+            );
+            let mut interest = svc
+                .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+                .await;
+            assert_matches!(
+                svc.try_reserve(&mut interest, 1).await,
+                ReserveResult::Ok(_)
+            );
+            let entry = svc
+                .get_slot(&(interest.environment_id, interest.resource_name.clone()))
+                .await
+                .unwrap();
+            if let TrackedLease::Bounded(lease) = &mut entry.inner.lock().await.lease {
+                lease.expires_at = Instant::now() - Duration::from_millis(1);
+            }
+            let started = Instant::now();
+            let result = svc.try_reserve(&mut interest, 2).await;
+            if replacement_amount == 10 {
+                assert_matches!(
+                    result,
+                    ReserveResult::Ok(Reservation::Bounded {
+                        epoch: LeaseEpoch(2),
+                        reserved: 2,
+                        ..
+                    })
+                );
+            } else {
+                assert_matches!(
+                    result,
+                    ReserveResult::InsufficientAllocation {
+                        enforcement_action: EnforcementAction::Reject,
+                        ..
+                    }
+                );
+            }
+            assert_eq!(mock.renewed().len(), 1);
+            assert_eq!(Instant::now(), started);
+        }
+    });
+}
+
+#[test]
 async fn reserve_unlimited() {
     let mock = MockShardManager::new().with_acquire(Ok(unlimited_lease()));
     let svc = make_service(mock);
@@ -1435,51 +1622,54 @@ fn bounded_dispatch_checks_expiry_for_each_waiter() {
     }
 
     runtime_with_paused_time().block_on(async {
-        let rid = test_resource_definition_id();
-        let mut initial = bounded_lease(rid, 1, 10);
-        let deadline = Instant::now() + Duration::from_millis(1);
-        if let QuotaLease::Bounded { expires_at, .. } = &mut initial {
-            *expires_at = deadline.into_std();
-        }
-        let mock = Arc::new(
-            MockShardManager::new()
-                .with_acquire(Ok(initial))
-                .with_renew_fn(move |_, _, _| Ok(bounded_lease(rid, 2, 10))),
-        );
-        let svc = GrpcQuotaService::new_inner(
-            mock,
-            ExecutorEndpoint::without_advertised_ip(9093),
-            Duration::ZERO,
-            Duration::from_secs(60),
-        );
-        let mut interest = svc
-            .acquire(test_env_id(), test_resource_name(), 10, 0, None)
-            .await;
-        let ReserveResult::Ok(held) = svc.try_reserve(&mut interest, 8).await else {
-            panic!("expected a reservation before expiry");
-        };
-        let (first_tx, mut first_rx) = watch::channel(WaiterState::default());
-        let (later_tx, later_rx) = watch::channel(WaiterState::default());
-        let waker = std::task::Waker::from(Arc::new(ReachDeadline));
-        let mut cx = std::task::Context::from_waker(&waker);
-        let mut changed = Box::pin(first_rx.changed());
-        assert!(std::future::Future::poll(changed.as_mut(), &mut cx).is_pending());
-        {
-            let key = (interest.environment_id, interest.resource_name.clone());
-            let entry = svc.get_slot(&key).await.unwrap();
-            let mut slot = entry.inner.lock().await;
-            slot.waiters.push(Waiter::with_credit(5, 0, later_tx));
-            slot.waiters.push(Waiter::with_credit(1, 10, first_tx));
-        }
-        assert_eq!(Instant::now() + Duration::from_millis(1), deadline);
-        svc.commit(&mut interest, held, 0).await;
-        assert_eq!(Instant::now(), deadline);
-        drop(changed);
-        assert_matches!(first_rx.borrow().outcome, WaiterOutcome::Available);
-        assert_matches!(later_rx.borrow().outcome, WaiterOutcome::Pending);
+        for threshold in [Duration::ZERO, Duration::from_secs(60)] {
+            let rid = test_resource_definition_id();
+            let mut initial = bounded_lease(rid, 1, 10);
+            let deadline = Instant::now() + Duration::from_millis(1);
+            if let QuotaLease::Bounded { expires_at, .. } = &mut initial {
+                *expires_at = deadline.into_std();
+            }
+            let mock = Arc::new(
+                MockShardManager::new()
+                    .with_acquire(Ok(initial))
+                    .with_renew_fn(move |_, _, _| Ok(bounded_lease(rid, 2, 10))),
+            );
+            let svc = GrpcQuotaService::new_inner(
+                mock,
+                ExecutorEndpoint::without_advertised_ip(9093),
+                Duration::ZERO,
+                threshold,
+            );
+            let mut interest = svc
+                .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+                .await;
+            let ReserveResult::Ok(held) = svc.try_reserve(&mut interest, 8).await else {
+                panic!("expected a reservation before expiry");
+            };
+            let (first_tx, mut first_rx) = watch::channel(WaiterState::default());
+            let (later_tx, later_rx) = watch::channel(WaiterState::default());
+            let waker = std::task::Waker::from(Arc::new(ReachDeadline));
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut changed = Box::pin(first_rx.changed());
+            assert!(std::future::Future::poll(changed.as_mut(), &mut cx).is_pending());
+            {
+                let key = (interest.environment_id, interest.resource_name.clone());
+                let entry = svc.get_slot(&key).await.unwrap();
+                let mut slot = entry.inner.lock().await;
+                slot.waiters.push(Waiter::with_credit(5, 0, later_tx));
+                slot.waiters.push(Waiter::with_credit(1, 10, first_tx));
+            }
+            assert_eq!(Instant::now() + Duration::from_millis(1), deadline);
+            svc.commit(&mut interest, held, 0).await;
+            assert_eq!(Instant::now(), deadline);
+            drop(changed);
+            assert_matches!(first_rx.borrow().outcome, WaiterOutcome::Available);
+            assert_matches!(later_rx.borrow().outcome, WaiterOutcome::Pending);
+            assert!(later_rx.borrow().inline_deadline.is_none());
 
-        svc.renew_all().await;
-        assert_matches!(later_rx.borrow().outcome, WaiterOutcome::Available);
+            svc.renew_all().await;
+            assert_matches!(later_rx.borrow().outcome, WaiterOutcome::Available);
+        }
     });
 }
 
@@ -2552,6 +2742,72 @@ fn shutdown_stops_new_refill_renewals_but_finishes_in_flight() {
                     "no renewal may start during shutdown ({phase})"
                 );
             }
+        }
+    });
+}
+
+#[test]
+fn shutdown_finishes_reacquisition_without_starting_a_follow_up_renewal() {
+    runtime_with_paused_time().block_on(async {
+        for periodic in [false, true] {
+            let rid = test_resource_definition_id();
+            let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            let mut mock = MockShardManager::new()
+                .with_acquire(Ok(ten_per_second_lease(rid, 1, 0, 10)))
+                .with_renew_fn(move |_, epoch, _| {
+                    if epoch == 1 {
+                        Err(QuotaError::StaleEpoch("lost grant".into()))
+                    } else {
+                        Ok(ten_per_second_lease(rid, epoch + 1, 10, 10))
+                    }
+                });
+            mock.acquire_gate = Some(gate.clone());
+            let mock = Arc::new(mock);
+            let shutdown = CancellationToken::new();
+            let svc = GrpcQuotaService::new_with_shutdown(
+                mock.clone(),
+                ExecutorEndpoint::without_advertised_ip(9093),
+                Duration::from_secs(20),
+                Duration::from_secs(5),
+                shutdown.clone(),
+            );
+            let environment_id = test_env_id();
+            let mut interest = svc
+                .acquire(environment_id, test_resource_name(), 10, 0, None)
+                .await;
+            let mut reservation = Box::pin(svc.try_reserve(&mut interest, 10));
+            assert!(futures::poll!(&mut reservation).is_pending());
+            *mock.acquire_response.lock().unwrap() = Some(Ok(ten_per_second_lease(rid, 2, 1, 10)));
+            let mut renewal = Box::pin(svc.renew_all());
+            if periodic {
+                assert!(futures::poll!(&mut renewal).is_pending());
+            } else {
+                tokio::time::advance(Duration::from_millis(1001)).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                mock.acquire_calls.load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
+            shutdown.cancel();
+            gate.add_permits(1);
+            if periodic {
+                assert!(futures::poll!(&mut renewal).is_ready());
+            } else {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(mock.renewed().len(), 1);
+            let mut other = svc
+                .acquire(environment_id, test_resource_name(), 1, 0, None)
+                .await;
+            assert_matches!(
+                svc.try_reserve(&mut other, 1).await,
+                ReserveResult::Ok(Reservation::Bounded {
+                    epoch: LeaseEpoch(2),
+                    reserved: 1,
+                    ..
+                })
+            );
         }
     });
 }
