@@ -5,6 +5,8 @@ description: "Explains how the Golem worker executor implements durable executio
 
 # Understanding Durable Execution
 
+For writing, refactoring or reviewing executor tests, their helpers or runtime test hooks, load `writing-executor-tests` before editing. This skill explains runtime mechanisms; that skill routes to the test-authoring rules.
+
 The worker executor runs WASM agents whose progress survives the loss of the process running
 them. Read this guide alongside `golem-worker-executor/src/` and `golem-worker-executor-tests/tests/`; when code
 and guide disagree, the code wins and the guide needs a fix. Combined verification of
