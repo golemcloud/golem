@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.0 HACKATHON Happens on August 31st, 2024"
+description: "The August 2024 hackathon announcement covers how developers could try Golem 1.0 and build an application to celebrate the launch."
 date: "2024-08-23"
 author: "Golem Cloud"
 tags: ["Announcements", "Hackathon", "Product Launch"]

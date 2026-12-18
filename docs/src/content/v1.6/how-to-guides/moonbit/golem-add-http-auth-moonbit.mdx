@@ -2,11 +2,11 @@
 
 ## Overview
 
-Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the agent code and configured via security schemes in `golem.yaml`. See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
+Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the actor code and configured via security schemes in `golem.yaml`. See [Configuring HTTP API Domain Deployments](/v1.6/how-to-guides/common/golem-configure-api-domain) for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
 
 ## Enabling Auth on All Endpoints (Mount Level)
 
-Set `#derive.mount_auth(true)` on the agent struct to require authentication for all endpoints:
+Set `#derive.mount_auth(true)` on the actor struct to require authentication for all endpoints:
 
 ```moonbit
 #derive.agent
@@ -103,7 +103,7 @@ fn AuthedAgent::new(name : String, principal : Principal) -> AuthedAgent {
 
 ## Deployment Configuration
 
-After enabling auth in code, you must configure a security scheme in `golem.yaml`. See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) skill for the full details, including when to use `subdomain` versus `domain`. Quick reference:
+After enabling auth in code, you must configure a security scheme in `golem.yaml`. See [Configuring HTTP API Domain Deployments](/v1.6/how-to-guides/common/golem-configure-api-domain) for the full details, including when to use `subdomain` versus `domain`. Quick reference:
 
 ```yaml
 httpApi:

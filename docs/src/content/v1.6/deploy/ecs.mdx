@@ -35,7 +35,7 @@ One ECS service runs one task of the [`golemservices/golem` image](/v1.6/deploy/
 
 Add the [Caddy sidecar](#forwarded-headers) to the task. Allow the load balancer's security group to reach ports 8006 and 8007 of the task. Keep port 9881 private. The load balancer sends health checks with the task IP address as the host, not the management host. Without the sidecar's health listener, Golem routes them to the public endpoint and returns 404.
 
-The deployment settings make ECS stop the old task before it starts the new one, in a deploy and when it replaces a failed task. The default deployment (minimum healthy 100%, maximum 200%) starts the new task first, and for a while two servers would run on the same database, which can run the same agent twice. See [One shard manager](/v1.6/deploy/modes#one-shard-manager). Do not use the AWS access key variables: the task role gives the S3 client its credentials.
+The deployment settings make ECS stop the old task before it starts the new one, in a deploy and when it replaces a failed task. The default deployment (minimum healthy 100%, maximum 200%) starts the new task first, and for a while two servers would run on the same database, which can run the same actor twice. See [One shard manager](/v1.6/deploy/modes#one-shard-manager). Do not use the AWS access key variables: the task role gives the S3 client its credentials.
 
 Run `generate-env.sh` with the bucket and the database inputs, such as `GOLEM_S3_BUCKET`, `GOLEM_S3_REGION`, `GOLEM_POSTGRES_HOST`, `GOLEM_POSTGRES_USER` and `GOLEM_POSTGRES_PASSWORD`. These are inputs of the script, not of the image: the task definition needs what the script prints. That is the secrets, the S3 settings of every service, and for each of the six stores `GOLEM__<STORE>__TYPE=Postgres` and its `GOLEM__<STORE>__CONFIG__*` settings, such as `GOLEM__REGISTRY_SERVICE__DB__CONFIG__HOST`. See [Managed Postgres](/v1.6/deploy/server#managed-postgres) for the stores. Keep the secrets and the passwords in AWS Secrets Manager, and give them to the container as `secrets` of the task definition.
 
@@ -122,7 +122,7 @@ The cache holds both downloaded artifacts and their extracted metadata. Replacem
 
 #### Shard manager
 
-Run exactly one shard manager task, in Postgres mode. With minimum healthy 0% and maximum 100%, ECS stops the old task before it starts the new one, in a deploy and when it replaces a failed task. The default deployment (minimum healthy 100%, maximum 200%) starts the new task first, and for a while two shard managers could run the same agent twice. See [One shard manager](/v1.6/deploy/modes#one-shard-manager).
+Run exactly one shard manager task, in Postgres mode. With minimum healthy 0% and maximum 100%, ECS stops the old task before it starts the new one, in a deploy and when it replaces a failed task. The default deployment (minimum healthy 100%, maximum 200%) starts the new task first, and for a while two shard managers could run the same actor twice. See [One shard manager](/v1.6/deploy/modes#one-shard-manager).
 
 Do not run a second replica in etcd mode as a standby on ECS. A standby keeps its gRPC port closed, and ECS replaces a task that fails its container or load balancer health check, so it would replace the standby again and again. When the shard manager task fails, ECS starts a new one; the executors keep their shards for the length of their lease (1 minute by default) while it starts.
 

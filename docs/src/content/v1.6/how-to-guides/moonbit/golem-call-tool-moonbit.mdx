@@ -2,12 +2,12 @@
 
 ## Call an existing tool through a generated client
 
-Load [`golem-generating-tool-clients`](/v1.6/how-to-guides/common/golem-generating-tool-clients) for built-in releases and MCP imports. Add the
+See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) for built-in releases and MCP imports. Add the
 tool to the MoonBit component's `dependencies.tools` and configure its runtime
 binding separately. `golem build` automatically generates the client without an
 explicit bridge selection. Add the generated module as a local dependency, then import
 `"bash-tool-guest-client/client" @bash` in the consumer's `moon.pkg`.
-Call the built-in `bash` release `0.2.1` inside an async agent method:
+Call the built-in `bash` release `0.2.1` inside an async actor method:
 
 ```moonbit
 let client = @bash.BashClient::new()
@@ -18,7 +18,7 @@ match client.run("printf 'hello\\n'", "", 600U) {
 }
 ```
 
-Handle the actual tool error as appropriate for the agent, and check the script's
+Handle the actual tool error as appropriate for the actor, and check the script's
 exit code in the successful result. Bash returns stdout and stderr as strings.
 For output attachments, the generated method starts a `TypedToolInvocation`
 synchronously; use its `collect()` helper from async code to drain outputs and

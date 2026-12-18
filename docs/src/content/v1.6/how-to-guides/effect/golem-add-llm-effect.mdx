@@ -1,4 +1,4 @@
-# Adding LLM Capabilities to an Effect Golem Agent
+# Adding LLM Capabilities to an Effect Golem Actor
 
 Use the provider-independent `LanguageModel` service from `effect/ai`, an exactly
 version-aligned Effect AI provider package, and `FetchHttpClient.layer` from
@@ -61,7 +61,7 @@ export class LlmConfig extends defineConfig("Llm.Config", {
 }) {}
 ```
 
-Attach `config: LlmConfig` to the agent. Supply `apiKey` through Golem secrets and `apiUrl`/`model`
+Attach `config: LlmConfig` to the actor. Supply `apiKey` through Golem secrets and `apiUrl`/`model`
 through ordinary config in `golem.yaml`. The OpenAI client's option is named **`apiUrl`**, and an
 OpenAI-compatible base normally includes its `/v1` prefix.
 
@@ -214,9 +214,9 @@ This selective envelope uses Effect AI `failureMode: "error"`: the pinned Effect
 return declared domain failures as values while independently propagating infrastructure failures
 with `failureMode: "return"`.
 
-## Complete Effect-Golem Agent
+## Complete Effect-Golem Actor
 
-This example resolves typed Golem config when constructing the agent instance, builds the provider
+This example resolves typed Golem config when constructing the actor instance, builds the provider
 layers from the resolved values, and keeps the handler provider-independent:
 
 ```typescript

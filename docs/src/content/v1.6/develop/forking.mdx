@@ -1,11 +1,11 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Forking Agents
+# Forking Actors
 
 ## Explanation
 
-Golem agents are single threaded. To achieve parallel execution, it is possible to spawn _child agents_ and communicate with them using RPC, as described on the [Agent to Agent communication page](/v1.6/develop/rpc).
+Golem actors are single threaded. To achieve parallel execution, it is possible to spawn _child agents_ and communicate with them using RPC, as described on the [Actor to Actor communication page](/v1.6/develop/rpc).
 
 A simpler way is to use the **fork API**, defined as follows:
 
@@ -128,7 +128,7 @@ pub fn fork() -> ForkResult
 </Tabs.Tab>
 
 <Tabs.Tab>
-`ForkSelf` and `MustForkSelf` are in the root `golem` package. Instead of a result variant, they return a `forked` flag that tells the two agents apart:
+`ForkSelf` and `MustForkSelf` are in the root `golem` package. Instead of a result variant, they return a `forked` flag that tells the two actors apart:
 
 ```go
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -153,9 +153,9 @@ The following code snippet demonstrates calling `fork` and continuing on two dif
   <Tabs.Tab>
   ```typescript
   import { z } from 'zod';
-  import { defineAgent, method, fork, type ForkResult } from '@golemcloud/golem-ts-sdk';
+  import { defineActor, method, fork, type ForkResult } from '@golemcloud/golem-ts-sdk';
 
-  export const ExampleAgent = defineAgent({
+  export const ExampleAgent = defineActor({
     name: 'ExampleAgent',
     id: { name: z.string() },
     methods: {
@@ -205,9 +205,9 @@ The following code snippet demonstrates calling `fork` and continuing on two dif
   </Tabs.Tab>
   <Tabs.Tab>
   ```rust
-use golem_rust::{agent_definition, agent_implementation, fork, ForkResult};
+use golem_rust::{actor_definition, actor_implementation, fork, ForkResult};
 
-#[agent_definition]
+#[actor_definition]
 pub trait ExampleAgent {
     fn new(name: String) -> Self;
     fn run(&self) -> Result<(), String>;
@@ -217,7 +217,7 @@ struct ExampleAgentImpl {
     _name: String,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl ExampleAgent for ExampleAgentImpl {
     fn new(name: String) -> Self {
         Self { _name: name }
@@ -242,19 +242,19 @@ impl ExampleAgent for ExampleAgentImpl {
   ```scala
 import golem.HostApi
 import golem.HostApi.ForkResult
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
-import golem.BaseAgent
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
+import golem.BaseActor
 
 import scala.annotation.unused
 
-@agentDefinition()
-trait ExampleAgent extends BaseAgent {
+@actorDefinition()
+trait ExampleAgent extends BaseActor {
   class Id(val name: String)
 
   def run(): Unit
 }
 
-@agentImplementation()
+@actorImplementation()
 final class ExampleAgentImpl(@unused private val name: String) extends ExampleAgent {
   override def run(): Unit =
     HostApi.fork() match {
@@ -268,7 +268,7 @@ final class ExampleAgentImpl(@unused private val name: String) extends ExampleAg
   </Tabs.Tab>
   <Tabs.Tab>
   ```moonbit
-#derive.agent
+#derive.actor
 struct ExampleAgent {
   name : String
 }
@@ -296,7 +296,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "ExampleAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "ExampleAgent"})
 
 var Run = Agent.Method[golem.Unit, golem.Unit]("run")
   ```
@@ -332,16 +332,16 @@ func init() {
 
 ## Join
 
-Once the agent has been forked, the two agent instances are running simultaneously and independently. [Golem promises](/v1.6/develop/promises) provide a way to resynchronize the two agents.
+Once the actor has been forked, the two actor instances are running simultaneously and independently. [Golem promises](/v1.6/develop/promises) provide a way to resynchronize the two actors.
 
 The high level idea is the following:
 
-- The original agent creates a Golem promise and stores the resulting `PromiseId` in a variable.
-- Then forks the new agent. Both the new and the old agents have the promise id.
-- When the new agent is done with the work it was forked for, it completes the promise and includes some arbitrary payload it wants to send back to the original agent.
-- The original agent, after doing some additional work in parallel to the forked one, can suspend its execution to wait for the promise to be completed. When the promise is completed, the original agent resumes execution and receives the payload sent by the forked agent.
+- The original actor creates a Golem promise and stores the resulting `PromiseId` in a variable.
+- Then forks the new actor. Both the new and the old actors have the promise id.
+- When the new actor is done with the work it was forked for, it completes the promise and includes some arbitrary payload it wants to send back to the original actor.
+- The original actor, after doing some additional work in parallel to the forked one, can suspend its execution to wait for the promise to be completed. When the promise is completed, the original actor resumes execution and receives the payload sent by the forked actor.
 
-Each example below creates a promise before forking. The original agent prepares a local greeting, then waits for a JSON-encoded greeting from the forked agent and logs both messages. Both greetings include the agent's `name` constructor parameter.
+Each example below creates a promise before forking. The original actor prepares a local greeting, then waits for a JSON-encoded greeting from the forked actor and logs both messages. Both greetings include the actor's `name` constructor parameter.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -349,7 +349,7 @@ Each example below creates a promise before forking. The original agent prepares
   import { z } from 'zod';
   import {
     PromiseId,
-    defineAgent,
+    defineActor,
     method,
     awaitPromise,
     completePromise,
@@ -361,7 +361,7 @@ Each example below creates a promise before forking. The original agent prepares
     message: string;
   };
 
-  export const ExampleAgent = defineAgent({
+  export const ExampleAgent = defineActor({
     name: 'ExampleAgent',
     id: { name: z.string() },
     methods: {
@@ -412,13 +412,13 @@ Each example below creates a promise before forking. The original agent prepares
   <Tabs.Tab>
   ```typescript
   import { Effect, Schema } from "effect"
-  import { Agents, defineAgent, method } from "@golemcloud/effect-golem"
+  import { Agents, defineActor, method } from "@golemcloud/effect-golem"
 
   type RunResult = {
     message: string
   }
 
-  export const ExampleAgent = defineAgent({
+  export const ExampleAgent = defineActor({
     name: "ExampleAgent",
     id: { name: Schema.String },
     methods: {
@@ -461,7 +461,7 @@ Each example below creates a promise before forking. The original agent prepares
   <Tabs.Tab>
   ```rust
 use golem_rust::{
-    ForkResult, agent_definition, agent_implementation, await_promise_json,
+    ForkResult, actor_definition, actor_implementation, await_promise_json,
     complete_promise_json, create_promise, fork,
 };
 use serde::{Deserialize, Serialize};
@@ -475,13 +475,13 @@ struct RunResult {
     message: String,
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait ExampleAgent {
     fn new(name: String) -> Self;
     async fn run(&self) -> Result<(), String>;
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl ExampleAgent for ExampleAgentImpl {
     fn new(name: String) -> Self {
         ExampleAgentImpl { name }
@@ -525,16 +525,16 @@ impl ExampleAgent for ExampleAgentImpl {
   ```scala
 import golem.HostApi
 import golem.HostApi.ForkResult
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
-import golem.BaseAgent
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
+import golem.BaseActor
 import zio.blocks.schema.Schema
 
 import scala.annotation.unused
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 
-@agentDefinition()
-trait ExampleAgent extends BaseAgent {
+@actorDefinition()
+trait ExampleAgent extends BaseActor {
   class Id(val name: String)
 
   def run(): Future[Unit]
@@ -542,7 +542,7 @@ trait ExampleAgent extends BaseAgent {
 
 final case class RunResult(message: String) derives Schema
 
-@agentImplementation()
+@actorImplementation()
 final class ExampleAgentImpl(@unused private val name: String) extends ExampleAgent {
   override def run(): Future[Unit] = {
     val promiseId = HostApi.createPromise()
@@ -571,7 +571,7 @@ final class ExampleAgentImpl(@unused private val name: String) extends ExampleAg
   Import `moonbitlang/core/encoding/utf8` as `@utf8` in `moon.pkg`, alongside the SDK, JSON, and logging imports.
 
   ```moonbit
-#derive.agent
+#derive.actor
 struct ExampleAgent {
   name : String
 }
@@ -665,6 +665,6 @@ func init() {
 }
   ```
 
-  `NewPromise[T]` carries a JSON-encoded payload of type `T`. `Await` durably suspends the original agent until the forked agent completes the promise.
+  `NewPromise[T]` carries a JSON-encoded payload of type `T`. `Await` durably suspends the original actor until the forked actor completes the promise.
   </Tabs.Tab>
 </Tabs>

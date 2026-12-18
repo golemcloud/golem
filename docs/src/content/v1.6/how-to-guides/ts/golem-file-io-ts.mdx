@@ -1,10 +1,10 @@
-# File I/O in TypeScript Golem Agents
+# File I/O in TypeScript Golem Actors
 
 ## Overview
 
-Golem TypeScript agents run in a QuickJS-based WASM runtime that provides `node:fs` and `node:fs/promises` modules for filesystem operations. Use these to read files provisioned via the Initial File System (IFS) or to write temporary data.
+Golem TypeScript actors run in a QuickJS-based WASM runtime that provides `node:fs` and `node:fs/promises` modules for filesystem operations. Use these to read files provisioned via the Initial File System (IFS) or to write temporary data.
 
-To provision files into an agent's filesystem, See the [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) guide. To understand the full runtime environment, See the [`golem-js-runtime`](/v1.6/how-to-guides/common/golem-js-runtime) guide.
+To provision files into an actor's filesystem, see the [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) guide. To understand the full runtime environment, see the [`golem-js-runtime`](/v1.6/how-to-guides/common/golem-js-runtime) guide.
 
 ## Reading Files
 
@@ -70,7 +70,7 @@ const files = fs.readdirSync('/data');
 // files is string[]
 ```
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```typescript
 import { z } from 'zod';
@@ -104,5 +104,5 @@ export const FileReaderAgentImpl = FileReaderAgent.implement({
 
 - Use `node:fs` or `node:fs/promises` — they are fully supported in the QuickJS runtime
 - Files provisioned via [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) with `read-only` permission cannot be written to
-- The filesystem is per-agent-instance — each agent has its own isolated filesystem
-- File changes within an agent are persistent across invocations (durable state)
+- The filesystem is per-agent-instance — each actor has its own isolated filesystem
+- File changes within an actor are persistent across invocations (durable state)

@@ -2,11 +2,11 @@
 
 ## Overview
 
-A Golem agent can act as its own scheduler by calling `.poll.scheduleAt(...)` on its own remote client at the end of each invocation. This creates a durable, crash-resilient recurring task — if the agent restarts, the scheduled invocation is still pending and will fire at the designated time.
+A Golem actor can act as its own scheduler by calling `.poll.scheduleAt(...)` on its own remote client at the end of each invocation. This creates a durable, crash-resilient recurring task — if the actor restarts, the scheduled invocation is still pending and will fire at the designated time.
 
 ## Basic Pattern
 
-The agent schedules its own method to run again after a delay:
+The actor schedules its own method to run again after a delay:
 
 ```scala
 import golem.Datetime
@@ -153,7 +153,7 @@ def cleanup(): Unit = {
 
 ### Heartbeat / Keep-Alive
 
-Periodically notify an external service that the agent is alive:
+Periodically notify an external service that the actor is alive:
 
 ```scala
 def heartbeat(): Unit = {
@@ -175,14 +175,14 @@ private def scheduleNext(delaySecs: Int): Unit = {
 
 ## Key Points
 
-- The agent is durable — if it crashes, the pending scheduled invocation still fires and the agent recovers
-- Invocations are sequential — no concurrent executions of `poll` on the same agent
+- The actor is durable — if it crashes, the pending scheduled invocation still fires and the actor recovers
+- Invocations are sequential — no concurrent executions of `poll` on the same actor
 - Each `.scheduleAt` call is a fire-and-forget enqueue; the current invocation completes immediately
 - Use a state flag to stop the loop gracefully
 - Keep the scheduled method idempotent — it may be retried on recovery
 
 ## Recovery & Oplog Growth
 
-Each scheduled tick (heartbeat, poll, cleanup) appends entries to the agent's oplog. For long-running or high-frequency recurring tasks, the oplog grows unboundedly, and recovery on crash will replay the full history — which becomes slow over time.
+Each scheduled tick (heartbeat, poll, cleanup) appends entries to the actor's oplog. For long-running or high-frequency recurring tasks, the oplog grows unboundedly, and recovery on crash will replay the full history — which becomes slow over time.
 
-**You cannot opt out of oplog writes for a durable agent.** The fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying every prior tick. See [`golem-custom-snapshot-scala`](/v1.6/how-to-guides/scala/golem-custom-snapshot-scala) for the `@agentDefinition(snapshotting = "every(N)")` / `"periodic(...)"` annotation and `Snapshotted[S]` / custom binary save/load hooks.
+**You cannot opt out of oplog writes for a durable actor.** The fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying every prior tick. See [`golem-custom-snapshot-scala`](/v1.6/how-to-guides/scala/golem-custom-snapshot-scala) for the `@agentDefinition(snapshotting = "every(N)")` / `"periodic(...)"` annotation and `Snapshotted[S]` / custom binary save/load hooks.

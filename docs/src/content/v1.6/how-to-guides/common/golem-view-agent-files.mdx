@@ -1,22 +1,22 @@
-# Viewing Agent Files
+# Viewing Actor Files
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+Replace `<AGENT_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
 
-## `agent files` — List Files in an Agent's Directory
+## `agent files` — List Files in an Actor's Directory
 
 ```shell
 golem agent files <AGENT_ID> [PATH]
 ```
 
-Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory).
+Lists the files and directories in the given actor's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory).
 
 ### Arguments
 
 | Argument | Description |
 |----------|-------------|
-| `<AGENT_ID>` | The agent to inspect, e.g. `CounterAgent("c1")` |
+| `<AGENT_ID>` | The actor to inspect, e.g. `CounterAgent("c1")` |
 | `[PATH]` | Directory path to list (default: `/`) |
 
 ### Examples
@@ -36,20 +36,20 @@ Get output as JSON:
 golem agent files 'CounterAgent("c1")' --format json
 ```
 
-## `agent file-contents` — Download a File from an Agent
+## `agent file-contents` — Download a File from an Actor
 
 ```shell
 golem agent file-contents <AGENT_ID> <PATH> [--output <LOCAL_FILE|->]
 ```
 
-Downloads one file from the agent's virtual filesystem and saves it to the host filesystem.
+Downloads one file from the actor's virtual filesystem and saves it to the host filesystem.
 
 ### Arguments
 
 | Argument | Description |
 |----------|-------------|
-| `<AGENT_ID>` | The agent to inspect, e.g. `CounterAgent("c1")` |
-| `<PATH>` | Absolute file path inside the agent filesystem, e.g. `/data/log.txt` |
+| `<AGENT_ID>` | The actor to inspect, e.g. `CounterAgent("c1")` |
+| `<PATH>` | Absolute file path inside the actor filesystem, e.g. `/data/log.txt` |
 | `--output <LOCAL_FILE>` | Local host path to write. Use `-` to stream raw bytes to stdout. If omitted, the file is saved in the current directory using the guest file basename, or `output.bin` if no basename is available. |
 
 ### Examples

@@ -1,4 +1,4 @@
-# Scheduling a Future Agent Invocation
+# Scheduling a Future Actor Invocation
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
@@ -52,7 +52,7 @@ golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'report-2026-
 | `-t, --trigger` | **Required** with `--schedule-at`. Fire-and-forget mode |
 | `--schedule-at <DATETIME>` | The time to execute the invocation (ISO 8601 / RFC 3339) |
 | `-i, --idempotency-key <KEY>` | Set a specific idempotency key; use `"-"` for auto-generated |
-| `--no-stream` | Disable live streaming of agent stdout/stderr/log |
+| `--no-stream` | Disable live streaming of actor stdout/stderr/log |
 
 ## How It Works
 
@@ -67,13 +67,13 @@ Scheduled invocations use idempotency keys just like regular invocations. Provid
 
 ## Auto-Deploy
 
-If the agent's component has not been deployed yet and the CLI is run from an application directory, the command will automatically build and deploy the component before scheduling.
+If the actor's component has not been deployed yet and the CLI is run from an application directory, the command will automatically build and deploy the component before scheduling.
 
 ## Value Syntax
 
-Pass one native argument per user-supplied `input` field in declaration order, not one JSON object wrapping the input map. Skip host-injected `Principal` fields; do not supply a principal value or placeholder. No-input methods take no arguments, not `'{}'`. `--format json` controls output only. Load [`golem-invoke-agent-ts`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) for the string fallback and HTTP body rules; awaited, triggered, and scheduled invocations share the same CLI argument parser.
+Pass one native argument per user-supplied `input` field in declaration order, not one JSON object wrapping the input map. Skip host-injected `Principal` fields; do not supply a principal value or placeholder. No-input methods take no arguments, not `'{}'`. `--format json` controls output only. See [Invoking a Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) for the string fallback and HTTP body rules; awaited, triggered, and scheduled invocations share the same CLI argument parser.
 
-The agent ID parameters and method arguments use **TypeScript syntax**:
+The actor ID parameters and method arguments use **TypeScript syntax**:
 
 - Field names use `camelCase`
 - Options: raw value or `undefined`

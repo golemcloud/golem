@@ -192,7 +192,7 @@ over the exchange's lifetime; it cannot replace a lost executor invocation.
 
 Use ingress concurrency limits for live-file load. There is no dedicated per-agent
 read queue cap or executor-wide outstanding-read limit. Slow readers can delay an
-agent's other work. `durable_streams.load` does not configure these reads.
+actor's other work. `durable_streams.load` does not configure these reads.
 
 Byte and frame settings bound encoded session buffering, **not total upload size**.
 Input encoding includes schema and frame overhead. Queued output is bounded by

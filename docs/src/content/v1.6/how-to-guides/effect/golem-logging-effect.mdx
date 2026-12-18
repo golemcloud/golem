@@ -1,13 +1,13 @@
-# Logging and Tracing from an Effect Agent
+# Logging and Tracing from an Effect Actor
 
 `@golemcloud/effect-golem` automatically installs a host-backed Effect logger and tracer for
-agent initialization, method handlers, and user-defined snapshot handlers. Use normal Effect v4
-logging and span operators; do not install logging or tracing layers in the agent.
+actor initialization, method handlers, and user-defined snapshot handlers. Use normal Effect v4
+logging and span operators; do not install logging or tracing layers in the actor.
 
 Logs accepted by Effect's level filter are forwarded to `wasi:logging/logging`. The SDK includes
 log annotations, log spans, and the active host trace and span IDs in a logfmt-style line.
 
-## Complete Agent Example
+## Complete Actor Example
 
 Logging calls are Effects, so compose or `yield*` them inside the method handler. Effect's default
 minimum log level is `"Info"`; lower it around a handler when debug or trace output is required.
@@ -144,7 +144,7 @@ golem agent invoke 'LogDemoAgent("demo")' doWork '"my-task"'
 # Add --no-stream to suppress live log output.
 ```
 
-Stream an agent's output independently:
+Stream an actor's output independently:
 
 ```shell
 golem agent stream 'LogDemoAgent("demo")'
@@ -155,10 +155,10 @@ already-recorded operations, so recovery does not duplicate their output.
 
 ## Key Constraints
 
-- Import Effect APIs from `effect` and agent APIs from `@golemcloud/effect-golem`.
+- Import Effect APIs from `effect` and actor APIs from `@golemcloud/effect-golem`.
 - Prefer `Effect.log*` over `console.*` and the lower-level `Logging.log(...)`; Effect logging keeps
   annotations, log spans, causes, and trace correlation.
 - Do not invent methods such as `Logging.info(...)` or `Effect.logWarn(...)`.
-- Do not provide `Logging.layer` or `Tracing.layer`; the agent dispatcher already installs both.
+- Do not provide `Logging.layer` or `Tracing.layer`; the actor dispatcher already installs both.
 - Keep the generated `effect` and `@golemcloud/effect-golem` versions aligned.
 - Do not edit generated files under `golem-temp/`.

@@ -1,10 +1,10 @@
-# Viewing Agent Logs
+# Viewing Actor Logs
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
 ## `agent invoke` — Log Streaming During Invocation
 
-By default, `agent invoke` streams the agent's stdout, stderr, and log channels live while the invocation runs:
+By default, `agent invoke` streams the actor's stdout, stderr, and log channels live while the invocation runs:
 
 ```shell
 golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
@@ -17,9 +17,9 @@ golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 | `--no-stream` / `-n` | Disable live streaming entirely — only print the invocation result |
 | `--stream-no-log-level` | Hide log levels (e.g. `INFO`, `ERROR`) from text streamed output. Structured formats still include `level`. |
 | `--stream-no-timestamp` | Hide timestamps from text streamed output. Structured formats still include `timestamp`. |
-| `--logs-only` | Only show entries coming from the agent — suppress invocation markers and stream status messages/events. |
+| `--logs-only` | Only show entries coming from the actor — suppress invocation markers and stream status messages/events. |
 
-These flags can be appended to any `agent invoke` command. For the invocation syntax itself (agent ID, function name, arguments), refer to the language-specific invocation skills.
+These flags can be appended to any `agent invoke` command. For the invocation syntax itself (actor ID, method name, arguments), refer to [CLI invocation](/v1.6/invoke/cli).
 
 ### Structured Streaming Output
 
@@ -56,15 +56,15 @@ Show only agent-emitted output:
 golem agent invoke ... --logs-only
 ```
 
-## `agent stream` — Live Stream an Agent's Output
+## `agent stream` — Live Stream an Actor's Output
 
-Connect to a running agent and live stream its stdout, stderr, and log channels via WebSocket. The stream reconnects automatically if the connection drops.
+Connect to a running actor and live stream its stdout, stderr, and log channels via WebSocket. The stream reconnects automatically if the connection drops.
 
 ```shell
 golem agent stream <AGENT_ID>
 ```
 
-This is useful for observing an agent that is already running or will be invoked separately.
+This is useful for observing an actor that is already running or will be invoked separately.
 
 ### Flags
 
@@ -74,16 +74,16 @@ This is useful for observing an agent that is already running or will be invoked
 | `--stream-no-timestamp` | Hide timestamps from text output. Structured formats still include `timestamp`. |
 | `--logs-only` | Only show agent-emitted entries, suppress invocation markers and stream status messages/events. |
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+Replace `<AGENT_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
 
 ### Examples
 
-Stream all output from an agent:
+Stream all output from an actor:
 ```shell
 golem agent stream <AGENT_ID>
 ```
 
-Stream only agent logs without decorations:
+Stream only actor logs without decorations:
 ```shell
 golem agent stream <AGENT_ID> --stream-no-timestamp --stream-no-log-level --logs-only
 ```

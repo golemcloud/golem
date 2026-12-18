@@ -1,19 +1,14 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
-import Nav from "../components/Nav.astro";
-import Footer from "../components/Footer.astro";
 ---
 
 <BaseLayout title="Search — Golem" description="Search Golem blog posts and pages.">
-  <Nav />
-  <main class="search-main">
-    <div class="container search-container">
+  <main id="main" class="frame interior editorial">
+    <div class="container">
       <header class="search-header">
         <span class="eyebrow">Search</span>
-        <h1 class="search-title">Search the blog.</h1>
-        <p class="search-lead">
-          Full-text search across all Golem blog posts. Indexed at build time with Pagefind.
-        </p>
+        <h1>Search the blog.</h1>
+        <p class="search-lead">Find a release, a tutorial or a story from the team.</p>
       </header>
       <link rel="stylesheet" href="/pagefind/pagefind-ui.css" />
       <div id="search"></div>
@@ -26,7 +21,6 @@ import Footer from "../components/Footer.astro";
       </noscript>
     </div>
   </main>
-  <Footer />
 </BaseLayout>
 
 <script>
@@ -64,10 +58,14 @@ import Footer from "../components/Footer.astro";
 </script>
 
 <style is:global>
-  :root {
+  #search mark {
+    background: var(--accent-dim);
+    color: var(--ember);
+  }
+  #search {
     --pagefind-ui-primary: var(--accent);
     --pagefind-ui-text: var(--text);
-    --pagefind-ui-background: var(--bg-card);
+    --pagefind-ui-background: var(--bg-elevated);
     --pagefind-ui-border: var(--border);
     --pagefind-ui-tag: var(--bg);
     --pagefind-ui-border-width: 1px;
@@ -77,21 +75,8 @@ import Footer from "../components/Footer.astro";
 </style>
 
 <style>
-  .search-main {
-    padding: clamp(3rem, 6vw, 5rem) 0 clamp(4rem, 7vw, 6rem);
-  }
-  .search-container {
-    max-width: 760px;
-  }
   .search-header {
     margin-bottom: 2.25rem;
-  }
-  .search-title {
-    font-size: clamp(2rem, 4vw, 2.6rem);
-    font-weight: 600;
-    color: var(--text);
-    letter-spacing: -0.022em;
-    margin: 0.5rem 0 0.85rem;
   }
   .search-lead {
     color: var(--text-secondary);

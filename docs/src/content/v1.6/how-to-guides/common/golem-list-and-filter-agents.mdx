@@ -1,20 +1,20 @@
-# Listing and Filtering Agents
+# Listing and Filtering Actors
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-## `agent list` — List All Agents
+## `agent list` — List All Actors
 
 ```shell
 golem agent list
 ```
 
-Lists agents across all deployed components in the current application. The output includes each agent's name, component, status, and revision.
+Lists actors across all deployed components in the current application. The output includes each actor's name, component, status, and revision.
 
-By default only durable agents are listed. Use `--mode ephemeral` or `--mode all` to include ephemeral agents (`--mode` is ignored when a `mode` filter is passed via `--filter`).
+By default only durable actors are listed. Use `--mode ephemeral` or `--mode all` to include ephemeral actors (`--mode` is ignored when a `mode` filter is passed via `--filter`).
 
-### Filtering by Agent Type
+### Filtering by Actor Type
 
-Pass an agent type name as a positional argument to list only agents of that type:
+Pass an actor type name as a positional argument to list only actors of that type:
 
 ```shell
 golem agent list CounterAgent
@@ -22,17 +22,17 @@ golem agent list CounterAgent
 
 ### Filtering by Component
 
-Use `--component-name` to list agents belonging to a specific component:
+Use `--component-name` to list actors belonging to a specific component:
 
 ```shell
 golem agent list --component-name my-component
 ```
 
-> **Note**: `--component-name` and the agent type name positional argument are mutually exclusive.
+> **Note**: `--component-name` and the actor type name positional argument are mutually exclusive.
 
 ### Property-Based Filters (`--filter`)
 
-Use `--filter` to filter agents by metadata properties. Each filter has the format `property comparator value`. Multiple `--filter` flags are combined with AND logic.
+Use `--filter` to filter actors by metadata properties. Each filter has the format `property comparator value`. Multiple `--filter` flags are combined with AND logic.
 
 #### Filterable Properties
 
@@ -45,7 +45,7 @@ Use `--filter` to filter agents by metadata properties. Each filter has the form
 | `created_at` | `=`, `!=`, `>`, `>=`, `<`, `<=` | `--filter "created_at > 2025-01-01T00:00:00Z"` |
 | `env.<VAR>` | `=`, `!=`, `like`, `notlike`, `startswith` | `--filter "env.MODE = production"` |
 
-#### Agent Status Values
+#### Actor Status Values
 
 Valid status values: `Running`, `Idle`, `Suspended`, `Interrupted`, `Retrying`, `Failed`, `Exited`.
 
@@ -93,7 +93,7 @@ The cursor is an opaque value returned in the output when there are more results
 
 ### Precise Mode
 
-Use `--precise` to query the most up-to-date status for each agent (slightly slower):
+Use `--precise` to query the most up-to-date status for each actor (slightly slower):
 
 ```shell
 golem agent list --precise
@@ -101,7 +101,7 @@ golem agent list --precise
 
 ### Watch Mode (`--refresh`)
 
-Use `--refresh` to continuously refresh the agent list on screen. Refresh mode is interactive and only supports text output.
+Use `--refresh` to continuously refresh the actor list on screen. Refresh mode is interactive and only supports text output.
 
 ```shell
 golem agent list --refresh           # Default 400ms interval
@@ -112,27 +112,27 @@ golem agent list --refresh=1000      # Custom 1-second interval
 
 ## Examples
 
-List all agents:
+List all actors:
 ```shell
 golem agent list
 ```
 
-List only running agents:
+List only running actors:
 ```shell
 golem agent list --filter "status = Running"
 ```
 
-List agents of a specific type:
+List actors of a specific type:
 ```shell
 golem agent list CounterAgent
 ```
 
-Find agents by name pattern:
+Find actors by name pattern:
 ```shell
 golem agent list --filter "name like test"
 ```
 
-List agents with a specific environment variable value:
+List actors with a specific environment variable value:
 ```shell
 golem agent list --filter "env.MODE = production"
 ```

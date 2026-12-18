@@ -1,10 +1,10 @@
 # Call a Golem Tool from Go
 
-A Go agent calls a tool's command with the command's own argument struct: `Call` starts from the declared defaults, lets you set the rest, and returns the typed result.
+A Go actor calls a tool's command with the command's own argument struct: `Call` starts from the declared defaults, lets you set the rest, and returns the typed result.
 
 ## Grant the Tool
 
-The calling agent must be bound to the tool in `golem.yaml`:
+The calling actor must be bound to the tool in `golem.yaml`:
 
 ```yaml
 tools:
@@ -16,7 +16,7 @@ agents:
       greeter: {}
 ```
 
-A binding on a component applies to all of its agents (see [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest)).
+A binding on a component applies to all of its actors (see [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest)).
 
 ## A Tool of the Same Component
 
@@ -35,7 +35,7 @@ if err != nil {
 }
 ```
 
-`fill` may be `nil` when the defaults are enough. The call goes through the runtime like any other, so the tool's middleware applies, and the handler's principal is the one the calling agent's invocation runs on behalf of.
+`fill` may be `nil` when the defaults are enough. The call goes through the runtime like any other, so the tool's middleware applies, and the handler's principal is the one the calling actor's invocation runs on behalf of.
 
 ## A Tool of Another Component
 
@@ -71,7 +71,7 @@ Names follow the command path: `Tool` (with its identity type, e.g. `GreeterTool
 
 ### An existing built-in tool or MCP import
 
-Load [`golem-generating-tool-clients`](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and bind it separately; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.2.1`:
+See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and bind it separately; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.2.1`:
 
 ```yaml
 tools:
@@ -186,5 +186,5 @@ if errors.As(err, &ce) && ce.Kind == tool.CallDeclaredError {
 | Guide | Description |
 |-------|--------------|
 | [`golem-define-tool-go`](/v1.6/how-to-guides/go/golem-define-tool-go) | Defining the tool being called |
-| [`golem-agent-reflection-go`](/v1.6/how-to-guides/go/golem-agent-reflection-go) | Discovering and calling agents the same way |
+| [`golem-agent-reflection-go`](/v1.6/how-to-guides/go/golem-agent-reflection-go) | Discovering and calling actors the same way |
 | [`golem-tools-middleware-go`](/v1.6/how-to-guides/go/golem-tools-middleware-go) | Intercepting tool calls |

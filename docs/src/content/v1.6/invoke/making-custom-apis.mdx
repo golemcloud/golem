@@ -4,9 +4,9 @@ import { Tabs } from "@/components/tabs"
 # Make Custom HTTP APIs for your Golem App
 
 Golem's [gateway](/v1.6/operate/architecture#the-gateway) service not only exposes the [low-level REST API for invocations](/v1.6/invoke/http)
-but also provides a way to expose agent methods as HTTP APIs.
+but also provides a way to expose actor methods as HTTP APIs.
 
-In Golem 1.5, HTTP endpoints are defined **directly in agent code** using language-native decorators and macros — no YAML route definitions or scripting languages needed.
+In Golem, HTTP endpoints are defined **directly in actor code** using language-native decorators and macros — no YAML route definitions or scripting languages needed.
 
 For raw streaming request/response handling, framework-owned routing, or static and
 live file mappings, see [HTTP routers and file serving](/v1.6/invoke/making-custom-apis/http-routers).
@@ -14,12 +14,12 @@ Complete code-first endpoints take precedence over those mounted fallback behavi
 
 ## Mount Points
 
-Every agent that wants to expose HTTP endpoints must first define a **mount point** — the base URL prefix under which all its endpoints are available. The mount path can contain placeholders like `{name}` that map to the agent's constructor parameters.
+Every actor that wants to expose HTTP endpoints must first define a **mount point** — the base URL prefix under which all its endpoints are available. The mount path can contain placeholders like `{name}` that map to the actor's constructor parameters.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
 ```typescript
-export const Tasks = defineAgent({
+export const Tasks = defineActor({
   name: 'Tasks',
   id: { name: z.string() },
   http: http.mount('/task-agents/{name}'),
@@ -31,7 +31,7 @@ export const Tasks = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```typescript
-export const Tasks = defineAgent({
+export const Tasks = defineActor({
   name: "Tasks",
   mode: "durable",
   id: { name: Schema.String },
@@ -44,7 +44,7 @@ export const Tasks = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-#[agent_definition(mount = "/task-agents/{name}")]
+#[actor_definition(mount = "/task-agents/{name}")]
 pub trait Tasks {
     fn new(name: String) -> Self;
     // ...
@@ -53,15 +53,15 @@ pub trait Tasks {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-@agentDefinition(mount = "/task-agents/{name}")
-trait Tasks extends BaseAgent {
+@actorDefinition(mount = "/task-agents/{name}")
+trait Tasks extends BaseActor {
   // ...
 }
 ```
 </Tabs.Tab>
 <Tabs.Tab>
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/task-agents/{name}")
 pub(all) struct Tasks {
   // ...
@@ -72,7 +72,7 @@ pub(all) struct Tasks {
 ```go
 type ID struct{ Name string } // bound by {name} in the mount path
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "Tasks",
 	HTTP: &golem.Mount{Path: "/task-agents/{name}"},
 })
@@ -82,11 +82,11 @@ Mount path variables bind the `ID` fields by their schema name (`Name` is `{name
 </Tabs.Tab>
 </Tabs>
 
-If there are multiple agent constructor parameters, they all have to be mapped in the mount path.
+If there are multiple actor constructor parameters, they all have to be mapped in the mount path.
 
 ## Endpoints
 
-Once the mount is defined, individual agent methods can be exposed as HTTP **endpoints**. Each endpoint specifies an HTTP method and a path suffix relative to the mount point. Path placeholders are mapped to method parameters. Parameters not mapped through the path or headers are taken from the request body.
+Once the mount is defined, individual actor methods can be exposed as HTTP **endpoints**. Each endpoint specifies an HTTP method and a path suffix relative to the mount point. Path placeholders are mapped to method parameters. Parameters not mapped through the path or headers are taken from the request body.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -399,7 +399,7 @@ content, and `500` with the JSON error.
 
 ### Binary Request Bodies
 
-Use the `UnstructuredBinary` type to receive raw binary data in the request body. Each example below declares a `POST /echo` endpoint that accepts any MIME type and returns a binary body. Endpoint paths are relative to the agent's HTTP mount.
+Use the `UnstructuredBinary` type to receive raw binary data in the request body. Each example below declares a `POST /echo` endpoint that accepts any MIME type and returns a binary body. Endpoint paths are relative to the actor's HTTP mount.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -422,7 +422,7 @@ echo: method({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-// In the agent definition trait; import golem_rust::agentic::UnstructuredBinary.
+// In the agent definition trait; import golem_rust::actor::UnstructuredBinary.
 #[endpoint(post = "/echo")]
 fn echo(&mut self, file: UnstructuredBinary<String>) -> UnstructuredBinary<String>;
 ```
@@ -433,20 +433,20 @@ fn echo(&mut self, file: UnstructuredBinary<String>) -> UnstructuredBinary<Strin
 Use `String` as the type argument for unrestricted MIME types, or a string-literal union such as `"image/png" | "image/jpeg"` to restrict them. See the [Scala HTTP parameter guide](/v1.6/how-to-guides/scala/golem-http-params-scala) for more examples.
 
 ```scala
-import golem.BaseAgent
-import golem.runtime.annotations.{agentDefinition, agentImplementation, endpoint}
+import golem.BaseActor
+import golem.runtime.annotations.{actorDefinition, actorImplementation, endpoint}
 import golem.schema.UnstructuredBinary
 import scala.concurrent.Future
 
-@agentDefinition(mount = "/files")
-trait Files extends BaseAgent {
+@actorDefinition(mount = "/files")
+trait Files extends BaseActor {
   class Id()
 
   @endpoint(method = "POST", path = "/echo")
   def echo(file: UnstructuredBinary[String]): Future[UnstructuredBinary[String]]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class FilesImpl() extends Files {
   override def echo(file: UnstructuredBinary[String]): Future[UnstructuredBinary[String]] =
     Future.successful(file)
@@ -461,7 +461,7 @@ Use `AnyMimeType` for unrestricted MIME types, or a type implementing `AllowedMi
 Import `golemcloud/golem_sdk/schema` as `@schema` in `moon.pkg`.
 
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/files")
 pub(all) struct Files {}
 
@@ -500,7 +500,7 @@ CORS can be configured at the **mount level** (applies to all endpoints) and opt
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
 ```typescript
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: 'MyAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}', { cors: ['https://app.example.com'] }),
@@ -515,7 +515,7 @@ export const MyAgent = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```typescript
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: "MyAgent",
   mode: "durable",
   id: { name: Schema.String },
@@ -532,7 +532,7 @@ export const MyAgent = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-#[agent_definition(mount = "/api/{name}", cors = ["https://app.example.com"])]
+#[actor_definition(mount = "/api/{name}", cors = ["https://app.example.com"])]
 pub trait MyAgent {
     // All endpoints inherit the mount-level CORS setting
 
@@ -544,8 +544,8 @@ pub trait MyAgent {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-@agentDefinition(mount = "/api/{name}", cors = Array("https://app.example.com"))
-trait MyAgent extends BaseAgent {
+@actorDefinition(mount = "/api/{name}", cors = Array("https://app.example.com"))
+trait MyAgent extends BaseActor {
   // All endpoints inherit the mount-level CORS setting
 
   @endpoint(method = "GET", path = "/public", cors = Array("*"))
@@ -556,7 +556,7 @@ trait MyAgent extends BaseAgent {
 </Tabs.Tab>
 <Tabs.Tab>
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/api/{name}")
 #derive.mount_cors("https://app.example.com")
 pub(all) struct MyAgent {
@@ -574,7 +574,7 @@ pub fn MyAgent::get_public(self : Self) -> Data {
 </Tabs.Tab>
 <Tabs.Tab>
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "MyAgent",
 	// All endpoints inherit the mount-level CORS setting
 	HTTP: &golem.Mount{Path: "/api/{name}", CORS: []string{"https://app.example.com"}},
@@ -596,7 +596,7 @@ Golem API gateway has built-in authentication support. Authentication can be ena
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
 ```typescript
-export const SecureAgent = defineAgent({
+export const SecureAgent = defineActor({
   name: 'SecureAgent',
   id: { name: z.string() },
   http: http.mount('/secure/{name}', { auth: true }), // require auth on all endpoints
@@ -615,7 +615,7 @@ adminOnly: method({
 </Tabs.Tab>
 <Tabs.Tab>
 ```typescript
-export const SecureAgent = defineAgent({
+export const SecureAgent = defineActor({
   name: "SecureAgent",
   mode: "durable",
   id: { name: Schema.String },
@@ -637,7 +637,7 @@ Non-read-only handlers can alternatively read `yield* Principal.Principal` as an
 <Tabs.Tab>
 ```rust
 // Mount-level: all endpoints require auth
-#[agent_definition(mount = "/secure/{name}", auth = true)]
+#[actor_definition(mount = "/secure/{name}", auth = true)]
 pub trait SecureAgent {
     // ...
 }
@@ -651,8 +651,8 @@ fn admin_only(&self, principal: Principal) -> AdminData;
 <Tabs.Tab>
 ```scala
 // Mount-level: all endpoints require auth
-@agentDefinition(mount = "/secure/{name}", auth = true)
-trait SecureAgent extends BaseAgent {
+@actorDefinition(mount = "/secure/{name}", auth = true)
+trait SecureAgent extends BaseActor {
   // ...
 }
 
@@ -665,7 +665,7 @@ def adminOnly(principal: Principal): Future[AdminData]
 <Tabs.Tab>
 ```moonbit
 // Mount-level: all endpoints require auth
-#derive.agent
+#derive.actor
 #derive.mount("/secure/{name}")
 #derive.mount_auth(true)
 pub(all) struct SecureAgent {
@@ -683,7 +683,7 @@ pub fn SecureAgent::admin_only(self : Self, principal : Principal) -> AdminData 
 <Tabs.Tab>
 ```go
 // Mount-level: all endpoints require auth
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "SecureAgent",
 	HTTP: &golem.Mount{Path: "/secure/{name}", Auth: true},
 })
@@ -701,16 +701,16 @@ The host fills a `golem.Principal` input field; it is never bound from the path,
 </Tabs.Tab>
 </Tabs>
 
-When authentication is enabled, agent constructors and methods can optionally receive a `Principal` parameter containing information about the authenticated caller.
+When authentication is enabled, actor constructors and methods can optionally receive a `Principal` parameter containing information about the authenticated caller.
 
-## Phantom Agents
+## Phantom Actors
 
-Endpoints can be served by **phantom agents** — separate instances with the same constructor parameters and an additional UUID. Without an explicit selector, `phantomAgent: true` creates a fresh phantom for each ordinary HTTP request. This is useful for gateway-like agents that dispatch to internal agents, allowing requests to be processed completely in parallel. Phantom identity is distinct from the agent's durable or ephemeral execution mode; a durable phantom can retain state and be addressed again by its UUID.
+Endpoints can be served by **phantom actors** — separate instances with the same constructor parameters and an additional UUID. Without an explicit selector, `phantomAgent: true` creates a fresh phantom for each ordinary HTTP request. This is useful for gateway-like actors that dispatch to internal actors, allowing requests to be processed completely in parallel. Phantom identity is distinct from the actor's durable or ephemeral execution mode; a durable phantom can retain state and be addressed again by its UUID.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
 ```typescript
-export const Gateway = defineAgent({
+export const Gateway = defineActor({
   name: 'Gateway',
   id: { name: z.string() },
   http: http.mount('/gateway/{name}', { phantomAgent: true }),
@@ -722,7 +722,7 @@ export const Gateway = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```typescript
-export const Gateway = defineAgent({
+export const Gateway = defineActor({
   name: "Gateway",
   mode: "durable",
   id: { name: Schema.String },
@@ -735,7 +735,7 @@ export const Gateway = defineAgent({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-#[agent_definition(mount = "/gateway/{name}", phantom_agent = true)]
+#[actor_definition(mount = "/gateway/{name}", phantom_agent = true)]
 pub trait Gateway {
     // A new instance is created per request
 }
@@ -743,15 +743,15 @@ pub trait Gateway {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-@agentDefinition(mount = "/gateway/{name}", phantomAgent = true)
-trait Gateway extends BaseAgent {
+@actorDefinition(mount = "/gateway/{name}", phantomAgent = true)
+trait Gateway extends BaseActor {
   // A new instance is created per request
 }
 ```
 </Tabs.Tab>
 <Tabs.Tab>
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/gateway/{name}")
 #derive.mount_phantom(true)
 pub(all) struct Gateway {
@@ -761,7 +761,7 @@ pub(all) struct Gateway {
 </Tabs.Tab>
 <Tabs.Tab>
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "Gateway",
 	// A new instance is created per request
 	HTTP: &golem.Mount{Path: "/gateway/{name}", PhantomAgent: true},
@@ -772,9 +772,9 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 
 ### Selecting a known phantom UUID
 
-A mount can declare a path or query selector to address an exact phantom instead of choosing a fresh one. For example, `/decisions/d7/state?instance=dc7f9909-2975-42b3-9635-2f5ba7c73782` addresses that phantom of `DecisionAgent("d7")`. The UUID is scoped to the component and constructor parameters: using the same UUID with `d8` selects a different agent.
+A mount can declare a path or query selector to address an exact phantom instead of choosing a fresh one. For example, `/decisions/d7/state?instance=dc7f9909-2975-42b3-9635-2f5ba7c73782` addresses that phantom of `DecisionAgent("d7")`. The UUID is scoped to the component and constructor parameters: using the same UUID with `d8` selects a different actor.
 
-Selection is **not cloning**. If the selected UUID has not been used, Golem follows normal agent creation. To copy existing state, fork through the SDK or [Durable Streams fork operation](/v1.6/invoke/making-custom-apis/durable-streams/forks), then select the resulting phantom UUID. Subsequent requests with the same constructor parameters and UUID reconnect to that instance.
+Selection is **not cloning**. If the selected UUID has not been used, Golem follows normal actor creation. To copy existing state, fork through the SDK or [Durable Streams fork operation](/v1.6/invoke/making-custom-apis/durable-streams/forks), then select the resulting phantom UUID. Subsequent requests with the same constructor parameters and UUID reconnect to that instance.
 
 The following mount fragments declare an optional query selector. Omit the optional flag to make it required:
 
@@ -795,7 +795,7 @@ http: Http.mount('/decisions/{decision}', {
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-#[agent_definition(
+#[actor_definition(
     mount = "/decisions/{decision}",
     phantom_id(query = "instance", optional = true)
 )]
@@ -803,7 +803,7 @@ http: Http.mount('/decisions/{decision}', {
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
-@agentDefinition(
+@actorDefinition(
   mount = "/decisions/{decision}",
   phantomIdQuery = "instance",
   phantomIdOptional = true
@@ -831,7 +831,7 @@ For path selection, use `/decisions/{decision}/{instance}` and change `query` to
 | Request | Result |
 | --- | --- |
 | Valid UUID supplied | Select that exact phantom. |
-| Optional selector omitted | Select the original agent, **even with `phantomAgent: true`**. |
+| Optional selector omitted | Select the original actor, **even with `phantomAgent: true`**. |
 | Required query selector omitted | `400 Bad Request`. |
 | Required path selector omitted | No matching route (`404`). |
 | Empty, malformed, or repeated query selector (even repeated identical UUIDs) | `400 Bad Request`. |
@@ -844,7 +844,7 @@ Authentication and authorization run before selection; a UUID is an address, not
 
 An endpoint with stream inputs or outputs is exposed as a [Durable Streams](/v1.6/invoke/making-custom-apis/durable-streams) URL family. By default, each URL uses the canonical method parameter name (and `$result` for a direct stream result), JSON streams use `application/json`, byte streams use `application/octet-stream`, external writes and both deletion operations are enabled, and the worker-service defaults control admission.
 
-Route metadata can customize that HTTP surface without changing the agent method or the durable stream itself:
+Route metadata can customize that HTTP surface without changing the actor method or the durable stream itself:
 
 | Customization | Effect |
 | --- | --- |
@@ -1018,7 +1018,7 @@ External writes stay enabled unless `NoExternalWrites` is set.
 
 ## Deployments
 
-To make the code-first routes accessible, a deployment section is needed in the application manifest (`golem.yaml`). This maps agents to domains per environment:
+To make the code-first routes accessible, a deployment section is needed in the application manifest (`golem.yaml`). This maps actors to domains per environment:
 
 ```yaml
 httpApi:
@@ -1029,7 +1029,7 @@ httpApi:
         Tasks: {}
 ```
 
-You can specify which agents to deploy to which (sub)domains, organized by environment (e.g. `local`, `staging`, `prod`).
+You can specify which actors to deploy to which (sub)domains, organized by environment (e.g. `local`, `staging`, `prod`).
 
 ## Deploying the API
 
@@ -1047,7 +1047,7 @@ Golem automatically generates an OpenAPI specification from the code-first route
 curl http://app-name.localhost:9006/openapi.yaml
 ```
 
-This returns an OpenAPI 3.1 specification describing the deployed endpoints, including path parameters and request/response schemas. Download this deployment-specific document when generating an HTTP client; the Golem management API specification does not describe your agents' routes.
+This returns an OpenAPI 3.1 specification describing the deployed endpoints, including path parameters and request/response schemas. Download this deployment-specific document when generating an HTTP client; the Golem management API specification does not describe your actors' routes.
 
 Methods with stream parameters or results appear as Durable Streams URL families:
 

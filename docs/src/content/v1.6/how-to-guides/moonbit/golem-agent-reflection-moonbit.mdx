@@ -1,4 +1,4 @@
-# Agent Reflection and Client Approaches (MoonBit)
+# Actor Reflection and Client Approaches (MoonBit)
 
 Golem exposes four composable client approaches:
 
@@ -24,7 +24,7 @@ guard counter_type.find_method("add") is Some(add) else {
 }
 ```
 
-Agent type names and reflection identity strings are environment-scoped.
+Actor type names and reflection identity strings are environment-scoped.
 `AgentType` exposes the currently implementing component as deployment
 metadata, plus its lifecycle mode, constructor `SchemaRef`, and method schemas.
 Reflection clients do not pin that component ID. `SchemaRef::pack_json`
@@ -247,7 +247,7 @@ let reusable_id = @reflection.FullAgentClient::agent_id(
 ```
 
 Bind an existing durable ID to a full client with a constructor type tag.
-This rejects both a different declared agent name and a constructor value that
+This rejects both a different declared actor name and a constructor value that
 cannot be decoded as the declared ID shape before creating the RPC client:
 
 ```moonbit
@@ -332,7 +332,7 @@ metadata may be discovered later and rebound through a reflected client.
 
 | Situation | Use |
 |---|---|
-| Shared source definition available | Normal RPC agent client |
+| Shared source definition available | Normal RPC actor client |
 | Typed client owned by the caller | `MethodOnlyAgentClient` or `FullAgentClient` resolved by environment type name |
 | Runtime-selected method with automatic JSON conversion | `invoke_json` |
 | Explicit runtime-schema packing and inspection | `SchemaRef::pack_json`, `invoke_value`, `unpack_json`, `to_json_schema` |

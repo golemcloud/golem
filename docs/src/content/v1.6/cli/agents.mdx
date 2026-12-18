@@ -1,70 +1,70 @@
 import { Callout } from "nextra/components"
 
-# Golem CLI Agents
+# Golem CLI Actors
 
-Using `golem agent` command you can:
+Use `golem actor` to manage actors in a deployment.
 
-- Start and stop agent
-- Interrupt and resume agents
-- Invoke agent function
-- Get agent stdout, stderr and logs
-- Update agents
-- Search agents, get metadata, etc.
-- Revert a agent to a previous state
+- Start and stop actors
+- Interrupt and resume actors
+- Invoke actor methods
+- Get actor stdout, stderr and logs
+- Update actors
+- Search for actors and inspect their metadata
+- Revert an actor to a previous state
 
-## Create a new agent
+## Create a new actor
 
-Even though agents can automatically start on the first invocation, it is possible to explicitly start an agent.
-This allows specifying environment variables (`--env`) and configuration values (`--config`) for the agent.
+Even though actors can automatically start on the first invocation, it is possible to explicitly start an actor.
+This allows specifying environment variables (`--env`) and configuration values (`--config`) for the actor.
 
 ```shell copy
-golem agent new 'CounterAgent("my-counter")' --env A=1 --env B=2
+golem actor new 'CounterAgent("my-counter")' --env A=1 --env B=2
 ```
 
-## Get agent metadata
+## Get actor metadata
 
-### Using the agent ID
+### Using the actor ID
 
-You can get the agent metadata using the agent-id (the agent type and it's constructor parameters), optionally prefixed by the environment name (`<ENVIRONMENT>/`, `<APPLICATION>/<ENVIRONMENT>/` or `<ACCOUNT>/<APPLICATION>/<ENVIRONMENT>/`) if it is not inferrable from the current context:
+Pass the actor ID to `golem actor get`. Add an environment prefix when the current project or profile does not identify the environment.
 
 ```shell copy
-golem agent get 'CounterAgent("my-counter")'
-golem agent get 'staging/CounterAgent("my-counter")'
+golem actor get 'CounterAgent("my-counter")'
+golem actor get 'staging/CounterAgent("my-counter")'
 ```
 
-## Search agents
+## Search actors
 
-You can search for agents of some components or agent types using the `agent list` command with one or more `--filter` arguments.
+You can search for actors of some components or actor types using the `actor list` command with one or more `--filter` arguments.
 
-For instance lets find idle agents with component revision older than 2 of the component `example:counter`:
+For instance lets find idle actors with component revision older than 2 of the component `example:counter`:
 
 ```shell copy
-golem agent list --filter "status = Idle" --filter "revision < 2" --component-name example:counter
+golem actor list --filter "status = Idle" --filter "revision < 2" --component-name example:counter
 ```
 
 <Callout type="warning">
-  Enumerating agents is a slow operation and should only be used for debugging an administrative
+  Enumerating actors is a slow operation and should only be used for debugging an administrative
   tasks.
 </Callout>
 
-## Invoking agent methods
+## Invoking actor methods
 
-The folowing section shows the basics of invoking agents through the CLI. See the [dedicated invocation with CLI page](/v1.6/invoke/cli) for more details.
+The folowing section shows the basics of invoking actors through the CLI. See the [dedicated invocation with CLI page](/v1.6/invoke/cli) for more details.
 
 ### Without waiting for result
 
-You can invoke an agent function without waiting for function result using `agent invoke --trigger` command:
+Use `golem actor invoke --trigger` to call a method without waiting for its result.
 
 ```shell copy
-golem agent invoke --trigger 'CounterAgent("my-counter")' add 5
+golem actor invoke --trigger 'CounterAgent("my-counter")' add 5
 ```
 
 ### Waiting for result
 
-You can invoke an agent method and wait for result using `agent invoke` command:
+By default, `golem actor invoke` waits for the method to return.
 
 ```shell copy
-golem agent invoke 'CounterAgent("my-counter")' value
+golem actor invoke 'CounterAgent("my-counter")' value
 ```
 
 ```
@@ -72,64 +72,62 @@ Invocation result in TypeScript syntax:
 5
 ```
 
-The result is rendered using the source-language syntax of the agent.
+The result is rendered using the source-language syntax of the actor.
 
-### Using idempotency key
+### Using an idempotency key
 
-If you want to make sure function was called only once even if you called CLI multiple times (for instance due to retries on network errors) you can use the `--idempotency-key` parameter of the `invoke` command, both with and without `--trigger`.
+If a network error leaves you unsure whether an actor method ran, retry the same invocation with the same `--idempotency-key` you supplied on the first call. Golem recognizes it as one invocation. Choose a new key for each new operation. This works with or without `--trigger`.
 
-You can use any string as idempotency key.
+## Live streaming actor logs
 
-## Live streaming agent logs
-
-You can connect to your running agent and stream its logs using the `agent stream` command:
+You can connect to your running actor and stream its logs using the `actor stream` command:
 
 ```shell copy
-golem agent stream 'CounterAgent("my-counter")'
+golem actor stream 'CounterAgent("my-counter")'
 ```
 
-By default, the `invoke` command streams the agent's output. Use the `--no-stream` option to disable this.
+By default, the `invoke` command streams the actor's output. Use the `--no-stream` option to disable this.
 
-## Agent update
+## Actor update
 
-To update the agent to a specific component revision, use the `agent update` command:
+To update the actor to a specific component revision, use the `actor update` command:
 
 ```shell copy
-golem agent update 'CounterAgent("my-counter")' auto 2
+golem actor update 'CounterAgent("my-counter")' auto 2
 ```
 
-## Interrupt and resume agents
+## Interrupt and resume actors
 
-If you want to interrupt and later resume a long-running agent you can use `interrupt` and `resume` commands:
+If you want to interrupt and later resume a long-running actor you can use `interrupt` and `resume` commands:
 
 ```shell copy
-golem agent interrupt 'CounterAgent("my-counter")'
-golem agent resume 'CounterAgent("my-counter")'
+golem actor interrupt 'CounterAgent("my-counter")'
+golem actor resume 'CounterAgent("my-counter")'
 ```
 
 ## Testing crash recovery
 
-There is a special command to simulate a crash on an agent:
+Run `simulate-crash` while a method is active or suspended. An idle actor can acknowledge the command without recovering anything. The [spending tracker exercise](/v1.6/spending-tracker#optional-exercise--interrupt-a-report) shows how to verify a recorded result. While its report is waiting, run this command from the tracker directory.
 
 ```shell copy
-golem agent simulate-crash 'CounterAgent("my-counter")'
+golem actor simulate-crash -L -Y 'Household("demo")'
 ```
 
-## Deleting agents
+## Deleting actors
 
-Idle agents are not actively consuming resources but they take storage as their state is persisted. An agent can be deleted using the `agent delete` command:
+An unloaded actor retains state in storage. The `actor delete` command discards its history and files.
 
 ```shell copy
-golem agent delete 'CounterAgent("my-counter")'
+golem actor delete 'CounterAgent("my-counter")'
 ```
 
-This command deletes agent state.
+This command deletes actor state.
 
-Please note that a next invocation to the same agent will recreate it with fresh state:
+Please note that a next invocation to the same actor will recreate it with fresh state:
 
 ```shell
-golem agent delete 'CounterAgent("my-counter")'
-golem agent invoke 'CounterAgent("my-counter")' value
+golem actor delete 'CounterAgent("my-counter")'
+golem actor invoke 'CounterAgent("my-counter")' value
 ```
 
 ```
@@ -139,19 +137,19 @@ Invocation result in TypeScript syntax:
 
 ## Oplog query
 
-It is possible to **query** an existing agent's oplog for debugging purposes. To get the **full oplog** of an agent, use the `agent oplog` command:
+It is possible to **query** an existing actor's oplog for debugging purposes. To get the **full oplog** of an actor, use the `actor oplog` command:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")'
+golem actor oplog 'CounterAgent("my-counter")'
 ```
 
 With the optional `--from` parameter it is possible to only get oplog entries _after_ a certain oplog index:
 
 ```shell copy
-golem agent oplog --from 100 'CounterAgent("my-counter")'
+golem actor oplog --from 100 'CounterAgent("my-counter")'
 ```
 
-Oplog entries are indexed from 1, and the first entry is always a **create** entry that defines the initial state of the agent.
+Oplog entries are indexed from 1, and the first entry is always a **create** entry that defines the initial state of the actor.
 
 ### Viewing the oplog in a browser
 
@@ -160,22 +158,22 @@ The oplog can be explored in an **interactive HTML viewer** instead of the termi
 The `--serve` parameter starts a local server that hosts the viewer and opens it in the default browser:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")' --serve
+golem actor oplog 'CounterAgent("my-counter")' --serve
 ```
 
-The served viewer loads the oplog **page by page** through the API, so it works for oplogs of any size. It can run a **Lucene query** on the server (the same syntax as `--query`, see below), load the context around a query hit, jump to any oplog index, and **follow** a running agent by polling for new entries. `--from` and `--query` select the initial position and query of the viewer. Use `--port` to choose the port and `--no-open` to skip opening the browser. The server runs until it is interrupted.
+The served viewer loads the oplog **page by page** through the API, so it works for oplogs of any size. It can run a **Lucene query** on the server (the same syntax as `--query`, see below), load the context around a query hit, jump to any oplog index, and **follow** a running actor by polling for new entries. `--from` and `--query` select the initial position and query of the viewer. Use `--port` to choose the port and `--no-open` to skip opening the browser. The server runs until it is interrupted.
 
 The `--html` parameter writes a **self-contained HTML file** instead, with every selected entry embedded in the page:
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")' --html oplog.html --open
+golem actor oplog 'CounterAgent("my-counter")' --html oplog.html --open
 ```
 
 The generated file has no external dependencies, so it can be opened directly from disk or shared. `--open` opens it in the default browser. Because the page embeds all entries, it is meant for oplogs of moderate size; use `--from` or `--query` to narrow the selection, or `--serve` for large oplogs. The static viewer can also load a dump produced by `--format json` through its _Load JSON_ button.
 
 ### Searching for oplog entries
 
-Use `golem agent oplog --query` to return matching entries. `--query` cannot be combined with `--from`. The query language supports a subset of Lucene syntax:
+Use `golem actor oplog --query` to return matching entries. `--query` cannot be combined with `--from`. The query language supports a subset of Lucene syntax:
 
 - `search terms` requires both terms. Unquoted terms are case-insensitive substring matches.
 - Uppercase `AND`, `OR`, and `NOT` combine or exclude matches. Each condition applies to the same entry, but can match a different value within it.
@@ -228,7 +226,7 @@ The terms and fields are interpreted in the following way:
 
 Unquoted terms match substrings: `start` also matches `agent-invocation-started`, and `snapshot` also matches `snapshot-confirmed`. These are searchable aliases, not exact entry-type filters; a term can also match a payload. Most entry kinds also match their name without dashes (for example `pendingupdate`), except `CancelPendingInvocation`.
 
-Search does not inspect every displayed field. Displayed metadata such as timestamps, indices, and the host function's name does not automatically provide a field qualifier. Search a host function or agent method name with a bare term, not `function_name:...`. Invocation arguments and results are not searched by the invocation entries above.
+Search does not inspect every displayed field. Displayed metadata such as timestamps, indices, and the host function's name does not automatically provide a field qualifier. Search a host function or actor method name with a bare term, not `function_name:...`. Invocation arguments and results are not searched by the invocation entries above.
 
 The cases marked with **(\*)** support paths into typed values. For host calls, start with `request`, `response`, or `partial`, followed by record field names, for example `request.product-id:123`. Tuple elements use numeric segments, such as `request.0`; list elements share the list's path rather than adding an index. Field paths are case-insensitive and must match the complete exposed path. Tool attachment and stream records start at their own typed root, without a `request` prefix. A stream handle inside a typed value does not cause search to read the stream's contents.
 
@@ -245,38 +243,38 @@ For example, `span-started.attributes.region:eu` searches a span attribute named
 To find host-call requests with a `product-id` field whose complete value is `123` or `456`, use an anchored regular expression:
 
 ```shell
-golem agent oplog 'CounterAgent("my-counter")' --query 'request.product-id:/^(123|456)$/'
+golem actor oplog 'CounterAgent("my-counter")' --query 'request.product-id:/^(123|456)$/'
 ```
 
-## Reverting an agent
+## Reverting an actor
 
-It is possible to revert an agent to its previous state. This can be useful if an agent got into a **failed** state to make it usable again, or to undo some accidental invocations or updates.
+It is possible to revert an actor to its previous state. This can be useful if an actor got into a **failed** state to make it usable again, or to undo some accidental invocations or updates.
 
 There are two possible ways to specify which state to revert to:
 
-- **By index**: The index of the oplog entry to revert to. Use the **oplog query** command to check the agent's oplog and find the index of the desired state.
+- **By index**: The index of the oplog entry to revert to. Use the **oplog query** command to check the actor's oplog and find the index of the desired state.
 - **By undoing the last invocations**: The given number is the number of invocations to revert.
 
-To revert to a given oplog, use the `agent revert` command:
+To revert to a given oplog, use the `actor revert` command:
 
 ```shell copy
-golem agent revert 'CounterAgent("my-counter")' --last-oplog-index 42
+golem actor revert 'CounterAgent("my-counter")' --last-oplog-index 42
 ```
 
 To revert some of the last invocations, use the `--number-of-invocations` parameter instead:
 
 ```shell copy
-golem agent revert 'CounterAgent("my-counter")' --number-of-invocations 3
+golem actor revert 'CounterAgent("my-counter")' --number-of-invocations 3
 ```
 
 ## Cancelling a pending invocation
 
-If an invocation is enqueued for an agent, but it has not been started yet, it can be removed from the invocation queue by using it's idempotency key:
+If an invocation is enqueued for an actor, but it has not been started yet, it can be removed from the invocation queue by using it's idempotency key:
 
 ```shell copy
-golem agent cancel-invocation 'CounterAgent("my-counter")' my-key
+golem actor cancel-invocation 'CounterAgent("my-counter")' my-key
 ```
 
 ## Shell access
 
-Use `golem ssh` to run shell commands on an agent. See [Agent Shell Access](/v1.6/cli/ssh) for interactive sessions, scripts, access controls, and recovery after a disconnect.
+Use `golem ssh` to run shell commands on an actor. See [Actor Shell Access](/v1.6/cli/ssh) for interactive sessions, scripts, access controls, and recovery after a disconnect.
