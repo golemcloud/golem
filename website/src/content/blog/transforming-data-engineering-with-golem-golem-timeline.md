@@ -15,7 +15,7 @@ slug: "transforming-data-engineering-with-golem-golem-timeline"
 originalUrl: "https://golem.cloud/post/transforming-data-engineering-with-golem-golem-timeline"
 ---
 
-Durable Execution Engines are making their revolutionary entrance into the software engineering space. In this blog, we will explore how they are penetrating the data engineering field with the help of [Golem](https://learn.golem.cloud/docs/why-golem), the most intuitive Durable Execution Engine I have encountered, and an implementation of [TimeLine Analytics](https://www.cidrdb.org/cidr2023/papers/p22-milner.pdf) based on Golem.
+Durable Execution Engines are making their revolutionary entrance into the software engineering space. In this blog, we will explore how they are penetrating the data engineering field with the help of [Golem](https://learn.golem.cloud/v1.5/why-golem), the most intuitive Durable Execution Engine I have encountered, and an implementation of [TimeLine Analytics](https://www.cidrdb.org/cidr2023/papers/p22-milner.pdf) based on Golem.
 
 I aim to bridge Durable Execution Engines with Data Engineering using [Golem Timeline](https://github.com/afsalthaj/golem-timeline) and demonstrate how this can provide a strong foundation for solving extremely challenging problems in data engineering.
 
@@ -209,7 +209,7 @@ Users of Golem Timeline don't need to worry about the internals, but it's always
 - A worker in a Golem is an instance of a web assembly component.
 - In golem-timeline, it's a simple Rust workspace with a `driver`, `timeline`, `core (orchestrator)`, `event-processor` and `timeline-processor`. We will explain this!
 - But these modules are simple Rust applications which can be compiled to a WASM components, and deploy it against `Golem` and that's it.
-- Obviously these modules are dependent on each other and how to create dependency between web-assembly components is explained [here,](https://learn.golem.cloud/docs/rpc) but it isn't necessary to read this at this point. Just save it into your reading list
+- Obviously these modules are dependent on each other and how to create dependency between web-assembly components is explained [here,](https://learn.golem.cloud/v1.5/develop/rpc) but it isn't necessary to read this at this point. Just save it into your reading list
 
 One of the modules in Golem Timeline is the timeline, which serves as a library reused by other modules. One of its critical components is the representation of the timeline DSL itself.
 

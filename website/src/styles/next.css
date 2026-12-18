@@ -313,9 +313,8 @@
   border: 1px solid var(--rule);
 }
 .next .models article {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
+  grid-row: span 4;
+  justify-items: center;
   padding: 44px 9%;
 }
 .next .models article + article {
@@ -325,7 +324,7 @@
   margin: 0 0 20px;
 }
 .next .models article .more {
-  margin-top: auto;
+  justify-self: center;
 }
 .next .models figure {
   width: 100%;

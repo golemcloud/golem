@@ -1,6 +1,7 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
 import PageIntro from "../components/PageIntro.astro";
+import { urls } from "../data/site";
 import { cases, examples, hero, meta } from "../data/use-cases";
 const number = (index: number) => String(index + 1).padStart(2, "0");
 ---
@@ -57,7 +58,7 @@ const number = (index: number) => String(index + 1).padStart(2, "0");
     <section class="container" id="more" aria-labelledby="more-title">
       <span class="eyebrow">{number(cases.length)} / More examples</span>
       <h2 id="more-title">What else can you build?</h2>
-      <div class="examples">
+      <div class="examples aligned-row">
         {
           examples.map((item) => (
             <article id={item.id}>
@@ -74,9 +75,7 @@ const number = (index: number) => String(index + 1).padStart(2, "0");
     <section class="container closing">
       <h2>Try it with an app of your own.</h2>
       <div class="buttons">
-        <a class="btn btn-primary" href="https://learn.golem.cloud/v1.6/quickstart"
-          >Start locally →</a
-        >
+        <a class="btn btn-primary" href={urls.quickstart}>Start locally →</a>
         <a class="btn btn-secondary" href="/cloud/">Explore Golem Cloud →</a>
       </div>
     </section>
@@ -212,12 +211,6 @@ const number = (index: number) => String(index + 1).padStart(2, "0");
   article {
     border-top: 1px solid var(--rule);
     padding-block: 2rem;
-    display: flex;
-    flex-direction: column;
-    align-items: start;
-  }
-  article p {
-    flex: 1;
   }
   .closing {
     background: var(--bg-card);

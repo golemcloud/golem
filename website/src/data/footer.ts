@@ -1,3 +1,5 @@
+import { urls } from "./site";
+
 // Site footer columns.
 
 export interface FooterLink {
@@ -21,7 +23,7 @@ export const footerSections: FooterSection[] = [
   {
     title: "Developers",
     links: [
-      { label: "Docs", href: "https://learn.golem.cloud" },
+      { label: "Docs", href: urls.docs },
       { label: "Downloads", href: "https://github.com/golemcloud/golem/releases" },
       { label: "Changelog", href: "https://github.com/golemcloud/golem/releases" },
     ],

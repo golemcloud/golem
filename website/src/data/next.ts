@@ -1,4 +1,4 @@
-import { urls } from "./site";
+import { learn, urls } from "./site";
 
 export const navigation = [
   ["Demo", "#demo"],
@@ -95,8 +95,8 @@ export const model = {
     },
   ],
   links: [
-    ["Explore durable execution", "https://learn.golem.cloud/v1.6/concepts/durable-execution"],
-    ["See how permissions work", "https://learn.golem.cloud/v1.6/concepts/permissions"],
+    ["Explore durable execution", `${learn}/concepts/durable-execution`],
+    ["See how permissions work", `${learn}/concepts/permissions`],
   ],
 };
 
@@ -109,22 +109,22 @@ export const uses = {
     [
       "Personal apps",
       "Give every customer a private dashboard with its own data and rules.",
-      "https://learn.golem.cloud/v1.6/workloads#personal-apps",
+      `${learn}/workloads#personal-apps`,
     ],
     [
       "Distributed services",
       "Give each device an actor that remembers readings across disconnects.",
-      "https://learn.golem.cloud/v1.6/workloads#distributed-services",
+      `${learn}/workloads#distributed-services`,
     ],
     [
       "Long-running workflows",
       "Wait weeks for an approval and resume the same workflow.",
-      "https://learn.golem.cloud/v1.6/workloads#long-running-workflows",
+      `${learn}/workloads#long-running-workflows`,
     ],
     [
       "AI agents and tools",
       "Run agents that keep their context across failures. Set limits on the files, APIs and tools they can use.",
-      "https://learn.golem.cloud/v1.6/concepts/harnesses",
+      `${learn}/concepts/harnesses`,
     ],
   ],
 };
@@ -134,15 +134,14 @@ export const start = {
   title: "What will you run?",
   copy: "Start with one executable. Run Golem yourself or let us host your app.",
   promptLabel: "Build the tracker with AI",
-  prompt:
-    "Use the Golem documentation at https://learn.golem.cloud/v1.6/spending-tracker to build and run a local spending tracker with TypeScript. Use one durable instance per household. Serve a browser UI with sample spending of $460 for groceries, $350 for travel, $280 for home and $150 for other expenses. Grant file access but deny outbound HTTP in Golem. Test that Golem blocks an upload of dummy data to a local test server. Show the app, then add a monthly budget without losing data. Use only sample data and deploy only locally.",
+  prompt: `Use the Golem documentation at ${urls.tracker} to build and run a local spending tracker with TypeScript. Use one durable instance per household. Serve a browser UI with sample spending of $460 for groceries, $350 for travel, $280 for home and $150 for other expenses. Grant file access but deny outbound HTTP in Golem. Test that Golem blocks an upload of dummy data to a local test server. Show the app, then add a monthly budget without losing data. Use only sample data and deploy only locally.`,
   quick: "Run the recovery tutorial",
   copyButton: "Copy prompt",
   copied: "Copied!",
   fallback: "Copy the selected prompt.",
   languages: ["TypeScript", "Effect", "Rust", "Go", "Scala", "MoonBit"],
   paths: [
-    ["Self-host", "https://learn.golem.cloud/v1.6/deploy"],
+    ["Self-host", `${learn}/deploy`],
     ["Golem Cloud", "/cloud/"],
     ["GitHub", urls.github],
     ["Discord", urls.discord],

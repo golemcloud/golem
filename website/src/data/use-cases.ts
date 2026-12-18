@@ -1,3 +1,5 @@
+import { learn } from "./site";
+
 export const meta = {
   title: "Use cases — What you can build on Golem",
   description:
@@ -10,8 +12,6 @@ export const hero = {
   finish: "Or a decade.",
   lead: "Run a throwaway app your AI just wrote or a service that thousands of devices depend on. Choose what each app can read, change and share. Golem enforces your rules and keeps the work going across failures.",
 };
-
-const learn = "https://learn.golem.cloud/v1.6";
 
 export const cases = [
   {

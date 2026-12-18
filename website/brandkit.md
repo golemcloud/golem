@@ -36,7 +36,7 @@ Edit parallel headings together. If one wraps, try a shorter phrase that keeps t
 
 Scan across each row at the headings, then again at the first line of body copy. Narrow the screen until one heading wraps. Check that the bodies and actions still line up before the layout stacks.
 
-Check that primary destinations still have direct links in the header and that the footer lists the rest of the site. A teaser on the homepage should lead to the complete page.
+Check that primary destinations still have direct links in the header and that the footer lists the rest of the site. A teaser on the homepage should lead to the complete page. Follow links across the two sites. From a Netlify PR preview, each Learn link should open the same PR’s Learn preview at the intended section. From production, it should open learn.golem.cloud.
 
 Compare the homepage with the page at desktop, tablet and phone widths. Skim just the labels and headings. Check the logo, rails, text measure, first action and footer. Tab through controls, open the menu, run a search and inspect the results. In Learn also switch version and theme, read a table and switch a language tab. Inspect actual screenshots alongside overflow checks. A clean build cannot tell you when two pages look unrelated.
 
@@ -55,4 +55,6 @@ npm install --prefix "$tools" playwright
 NODE_PATH="$tools/node_modules" node scripts/brand-qa.cjs
 ```
 
-The check reads both build directories. It opens every marketing and versioned Learn page in headless Chromium at 320, 390, 768 and 1440px. It checks the server-rendered page, SVG, font, background and document width. Follow up with the visual and interactive review above with JavaScript enabled.
+The check reads both build directories. It opens every marketing and versioned Learn page in headless Chromium at 320, 390, 768 and 1440px. It checks the server-rendered page, SVG, font, background and document width. It checks aligned rows at extra widths near the breakpoints and verifies each distinct Learn destination and section ID against the local build. Follow up with the visual and interactive review above with JavaScript enabled.
+
+To check the preview links locally, build marketing with `CONTEXT=deploy-preview REVIEW_ID=123 npm run build`. Run the same check with `LEARN_ORIGIN=https://golem-learn-pr-123.vercel.app`. Both servers still run locally. The Vercel alias is published only for same-repository PRs after the docs workflow succeeds.

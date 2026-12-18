@@ -95,6 +95,18 @@ p {
   color: var(--text-secondary);
 }
 
+/* Each visual row shares heading, body and action tracks, even when copy wraps. */
+.aligned-row > * {
+  display: grid;
+  grid-row: span 3;
+  grid-template-rows: subgrid;
+  row-gap: 0;
+  align-items: start;
+}
+.aligned-row > * > a {
+  justify-self: start;
+}
+
 /* Layout helpers */
 .container {
   margin: 0 auto;

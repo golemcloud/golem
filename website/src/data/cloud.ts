@@ -1,12 +1,12 @@
 // Managed hosting and pricing for /cloud.
-import { urls } from "./site";
+import { learn, urls } from "./site";
 
 const workloadBody = `I'd like to discuss a Golem Cloud deployment.\n\nWorkload and expected volume:\nTarget launch date:\nMeasured compute, memory and filesystem usage (if available):\nPeak capacity and retention needs:\nSupport and deployment requirements:\n`;
 export const contact = {
   label: "Discuss your workload",
   href: `mailto:sales@golem.cloud?subject=Planning%20a%20Golem%20Cloud%20workload&body=${encodeURIComponent(workloadBody)}`,
 };
-const guide = "https://learn.golem.cloud/v1.6/deploy/golem-cloud";
+const guide = `${learn}/deploy/golem-cloud`;
 
 export const meta = {
   title: "Golem Cloud — Managed hosting and pricing",
@@ -49,22 +49,22 @@ export const lifecycle = [
 
 export const benefits = [
   {
-    title: "Scale one account at a time.",
+    title: "Scale by account.",
     body: "Give each account its own actor. Busy accounts can run in parallel while quiet ones release their compute. Each keeps its own memory and files, often enough to skip a separate database.",
     label: "See the programming model",
-    href: "https://learn.golem.cloud/v1.6/what-is-golem",
+    href: `${learn}/what-is-golem`,
   },
   {
-    title: "Control what code can do.",
+    title: "Control access.",
     body: "Give an AI-written importer access to one invoice. Deny outbound HTTP before you run it. Even if the code tries to send a copy elsewhere, the runtime blocks the request.",
     label: "Set permissions",
-    href: "https://learn.golem.cloud/v1.6/concepts/permissions",
+    href: `${learn}/concepts/permissions`,
   },
   {
-    title: "Recover interrupted work.",
+    title: "Resume after a crash.",
     body: "If a server fails halfway through a report, Golem reuses recorded results as the actor resumes. For a payment still in flight, use a provider that honors idempotency keys.",
     label: "See how recovery works",
-    href: "https://learn.golem.cloud/v1.6/concepts/durable-execution",
+    href: `${learn}/concepts/durable-execution`,
   },
 ];
 export const offers = [
@@ -162,7 +162,7 @@ export const budget = {
     },
     {
       number: "03",
-      title: "Discuss the production requirements",
+      title: "Plan your launch",
       body: "Share your measurements, launch timing, retention needs, and support or private-deployment requirements. Rates and paid availability remain unannounced.",
     },
   ],
@@ -182,7 +182,7 @@ export const deployment = {
     {
       title: "Self-host the runtime",
       body: "Operate Golem on your own infrastructure. You supply the compute, storage, and operations. The repository contains the software license and setup instructions.",
-      link: { label: "Explore deployment options", href: "https://learn.golem.cloud/v1.6/deploy" },
+      link: { label: "Explore deployment options", href: `${learn}/deploy` },
     },
     {
       title: "Plan a private deployment",

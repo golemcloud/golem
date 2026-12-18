@@ -55,7 +55,7 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             ))
           }
         </div>
-        <a class="more" href="https://learn.golem.cloud/v1.6/spending-tracker">Build this app →</a>
+        <a class="more" href={urls.tracker}>Build this app →</a>
       </div>
       <div id="tracker">
         <div class="window">
@@ -133,7 +133,7 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
     <section id="platform" class="dark">
       <div class="frame pad">
         <p class="kicker">{model.label}</p><h2>{model.title}</h2><p class="lead">{model.intro}</p>
-        <div class="models">
+        <div class="models aligned-row">
           {
             model.blocks.map((item, i) => (
               <article>
@@ -211,9 +211,7 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
           <a class="cloud-link" href="/cloud/">Explore Golem Cloud →</a>
         </p>
         <p>
-          <a class="more" href="https://learn.golem.cloud/v1.6/spending-tracker"
-            >Build the spending tracker →</a
-          >
+          <a class="more" href={urls.tracker}>Build the spending tracker →</a>
         </p>
         <a class="more" href={urls.quickstart}>{start.quick} →</a>
         <p class="langs mono">{start.languages.join(" · ")}</p>

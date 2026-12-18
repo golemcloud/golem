@@ -76,7 +76,7 @@ import {
         </div>
       </figure>
     </section>
-    <section class="benefits container" aria-label="The managed runtime">
+    <section class="aligned-row benefits container" aria-label="The managed runtime">
       {
         benefits.map((benefit) => (
           <article>
@@ -93,7 +93,7 @@ import {
           <span class="eyebrow">Pricing</span>
           <h2 id="pricing-title">Start with a prototype.</h2>
         </header>
-        <div class="offer-grid">
+        <div class="aligned-row offer-grid">
           {
             offers.map((offer) => (
               <article
@@ -168,7 +168,7 @@ import {
             ))
           }
         </dl>
-        <div class="state-grid">
+        <div class="aligned-row state-grid">
           {
             resources.states.map((state) => (
               <div class="state-note">
@@ -190,7 +190,7 @@ import {
             {budget.lead}
           </p>
         </header>
-        <ol class="budget-steps">
+        <ol class="aligned-row budget-steps">
           {
             budget.steps.map((step) => (
               <li>
@@ -222,7 +222,7 @@ import {
     </section>
     <section class="deployment-section section" aria-labelledby="deployment-title">
       <div class="container">
-        <h2 id="deployment-title">{deployment.heading}</h2><div class="deployment-grid">
+        <h2 id="deployment-title">{deployment.heading}</h2><div class="aligned-row deployment-grid">
           {
             deployment.options.map((option) => (
               <article>
@@ -387,12 +387,7 @@ import {
     padding-block: 3.5rem;
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 5%;
-  }
-  .benefits article {
-    display: flex;
-    flex-direction: column;
-    align-items: start;
+    column-gap: 5%;
   }
   .benefits h2 {
     font-size: clamp(1.5rem, 2vw, 1.85rem);
@@ -400,7 +395,6 @@ import {
   }
   .benefits p {
     margin: 1rem 0;
-    flex: 1;
   }
   .benefits a {
     font-size: 15px;
@@ -421,24 +415,25 @@ import {
   .offer-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1.25rem;
+    column-gap: 1.25rem;
   }
   .offer-card {
-    display: flex;
-    flex-direction: column;
+    /* Four intro rows, three feature rows, note, optional notice and action. */
+    grid-row: span 10;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
+    border-top-width: 3px;
     border-radius: 7px;
     padding: 1.75rem;
     min-width: 0;
   }
   .offer-card-featured {
-    border-top: 3px solid var(--orange);
+    border-top-color: var(--orange);
   }
   .offer-topline {
     display: flex;
     justify-content: space-between;
-    align-items: center;
+    align-items: baseline;
     flex-wrap: wrap;
     gap: 0.75rem;
     margin-bottom: 1.5rem;
@@ -482,7 +477,9 @@ import {
     list-style: none;
     margin: 1.25rem 0;
     display: grid;
-    gap: 0.6rem;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: 0.6rem;
     font-size: 0.92rem;
   }
   .offer-features li {
@@ -501,11 +498,10 @@ import {
   .offer-note {
     color: var(--text-secondary);
     font-size: 0.82rem;
-    margin-top: auto;
     margin-bottom: 1.25rem;
   }
   .offer-cta {
-    align-self: flex-start;
+    grid-row: -2;
   }
   .preview-notice {
     display: block;
@@ -588,6 +584,7 @@ import {
     margin-top: 1.5rem;
   }
   .state-note {
+    grid-row: span 2;
     padding-left: 1rem;
     border-left: 2px solid var(--accent-border);
   }
@@ -730,6 +727,12 @@ import {
     margin-top: 0.8rem;
     color: var(--text-secondary);
   }
+  @media (max-width: 900px) {
+    .offer-topline {
+      flex-direction: column;
+      align-items: start;
+    }
+  }
   @media (max-width: 800px) {
     .resource-row {
       grid-template-columns: 1fr;
@@ -758,6 +761,9 @@ import {
     .budget-steps,
     .deployment-grid {
       grid-template-columns: 1fr;
+    }
+    .offer-card + .offer-card {
+      margin-top: 1.25rem;
     }
     .offer-card {
       padding: 1.35rem;

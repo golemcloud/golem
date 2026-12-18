@@ -10,10 +10,14 @@ export const site = {
   },
 } as const;
 
+const docs = "https://learn.golem.cloud";
+export const learn = `${docs}/v1.6`;
+
 export const urls = {
   github: "https://github.com/golemcloud/golem",
   discord: "https://discord.com/invite/UjXeH8uG4x",
-  quickstart: "https://learn.golem.cloud/quickstart",
-  docs: "https://learn.golem.cloud",
+  quickstart: `${learn}/quickstart`,
+  tracker: `${learn}/spending-tracker`,
+  docs,
   releases: "https://github.com/golemcloud/golem/releases",
 } as const;
