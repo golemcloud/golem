@@ -2709,6 +2709,8 @@ agent: a boundary that writes no record is not replayed. A start from the initia
 source revision of a manual update counts as an install, not a restore of saved times
 (`RestoreTree::gives_saved_times`), so the check after it can still find a tree of initial files.
 
+A failed periodic save writes no snapshot record. The executor logs `Periodic snapshot save function failed; restarting worker to recover the store` with `agent_id` and a fixed `error_kind`: `guest_error` or `invocation_error`. This warning contains no guest error text or stderr. The agent's event stream carries the detailed error and retained stderr at Warn level with the `save-snapshot` context; reading that stream requires `AgentVerb::View`. If stderr evicts its invocation start from the bounded event history, the `save-snapshot` agent event still carries the most recent retained stderr. The restart reuses the event history, but the error of its snapshot load, also when the load starts during replay, ends at that load's invocation start and carries none of the save's error or stderr. `snapshot_guest_for_periodic` returns `RetryDecision::Immediate` through `BreakInnerLoop`: the outer loop discards the Store and reconstructs the agent from its usable baseline and oplog. The warning does not change this recovery decision.
+
 A failed save of a manual update writes `FailedUpdate`, except after a lost shard, and the agent
 stays on its source revision and on its instance: a deterministic trap, a guest error or an exit
 in the save hook would repeat on a new instance. The one failure that restarts the agent is a save

@@ -74,6 +74,7 @@ pub mod scalability;
 pub mod scheduler_storage;
 mod scheduler_waits;
 pub mod scope_cards;
+mod snapshot_save_logs;
 pub mod suspension_races;
 pub mod tool_discovery;
 pub mod tool_runtime_bypass;
@@ -185,6 +186,7 @@ fn test_observer_layers()
         invocation_waits::layer(),
         scheduler_waits::layer(),
         entity_fence_waits::layer(),
+        snapshot_save_logs::layer(),
     ]
 }
 
