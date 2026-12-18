@@ -154,6 +154,7 @@ impl Fixture {
             scope_card: None,
             ancestors: Default::default(),
             authority: None,
+            parent_invocation: None,
         };
         let binding = Box::new(AwaitedRpcBinding {
             source: AwaitedRpcSource {
@@ -1466,6 +1467,7 @@ async fn awaited_rpc_ephemeral_withdrawal_includes_the_unstarted_constructor() {
             invocation_context: InvocationContextStack::fresh_rounded(),
             caller: golem_common::model::caller::Caller::anonymous(),
             ancestors: Default::default(),
+            parent_invocation: None,
         };
         let (operation, payload) = fixture
             .oplog

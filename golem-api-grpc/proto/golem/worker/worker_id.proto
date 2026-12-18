@@ -52,3 +52,23 @@ message AncestorInvocation {
     google.protobuf.Empty agent_work = 2;
   }
 }
+
+// An invocation and the agent or standalone tool that owns it.
+message OwnedInvocationId {
+  oneof owner {
+    AgentId agent_id = 1;
+    string tool_name = 2;
+  }
+  golem.common.UUID invocation_id = 3;
+}
+
+// The invocation whose code made the call that requested an invocation: an awaited call, a
+// `trigger`, a `schedule` or a create. A call from a tool body names the invocation that called
+// the tool. Executor-authored: public invocation adapters must clear it.
+message ParentInvocation {
+  oneof parent {
+    OwnedInvocationId invocation = 1;
+    // A snapshot save, a snapshot load or one of their hooks of this agent.
+    AgentId agent_work = 2;
+  }
+}

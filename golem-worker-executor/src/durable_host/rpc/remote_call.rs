@@ -161,6 +161,7 @@ impl RemoteCall {
             input,
             invocation_context,
             caller: self.caller.clone(),
+            parent_invocation: None,
             scope_card: None,
             authority: Some(auth_ctx.request_authority()),
             ancestors: Default::default(),

@@ -100,6 +100,7 @@ pub(super) async fn agent_invocation_to_public(
             invocation_context,
             ancestors: _,
             caller,
+            parent_invocation,
         } => {
             let metadata = components
                 .get_metadata(
@@ -132,6 +133,7 @@ pub(super) async fn agent_invocation_to_public(
                     trace_states: invocation_context.trace_states.clone(),
                     invocation_context: encode_span_data(&span_data),
                     caller: PublicCaller::new(&caller, claims),
+                    parent_invocation: parent_invocation.as_ref().map(Into::into),
                 },
             ))
         }
@@ -142,6 +144,7 @@ pub(super) async fn agent_invocation_to_public(
             invocation_context,
             ancestors: _,
             caller,
+            parent_invocation,
             scope_card: _,
             allow_streams: _,
             authority: _,
@@ -159,6 +162,7 @@ pub(super) async fn agent_invocation_to_public(
                     trace_states: invocation_context.trace_states.clone(),
                     invocation_context: encode_span_data(&span_data),
                     caller: PublicCaller::new(&caller, claims),
+                    parent_invocation: parent_invocation.as_ref().map(Into::into),
                 },
             ))
         }
@@ -170,6 +174,7 @@ pub(super) async fn agent_invocation_to_public(
             invocation_context,
             ancestors: _,
             caller,
+            parent_invocation,
             ..
         } => {
             let span_data = invocation_context.to_oplog_data();
@@ -183,6 +188,7 @@ pub(super) async fn agent_invocation_to_public(
                     trace_states: invocation_context.trace_states.clone(),
                     invocation_context: encode_span_data(&span_data),
                     caller: PublicCaller::new(&caller, claims),
+                    parent_invocation: parent_invocation.as_ref().map(Into::into),
                 },
             ))
         }

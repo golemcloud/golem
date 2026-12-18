@@ -1363,6 +1363,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         ancestors: create_request.ancestors.clone(),
                         invocation_context,
                         caller: caller.clone(),
+                        parent_invocation: create_request.parent_invocation.clone(),
                     },
                     None,
                     true,

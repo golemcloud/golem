@@ -2502,6 +2502,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
                     trace_states: vec![],
                     invocation_context: vec![],
                     caller: marker_user_caller(),
+                    parent_invocation: None,
                 },
             ),
             wallet_pin: golem_common::model::card::PublicInvocationWalletPin {
@@ -3778,6 +3779,7 @@ fn report_entry_json_shape() {
                     trace_states: vec!["MARKERTS".into()],
                     invocation_context: vec![],
                     caller: marker_user_caller(),
+                    parent_invocation: None,
                 },
             ),
             wallet_pin: golem_common::model::card::PublicInvocationWalletPin {
@@ -4212,6 +4214,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             trace_states: vec!["MARKER".into()],
             invocation_context: marker_spans(),
             caller: marker_user_caller(),
+            parent_invocation: None,
         }),
         PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
             invocation_id: invocation_id(),
@@ -4221,6 +4224,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             trace_states: vec!["MARKER".into()],
             invocation_context: marker_spans(),
             caller: marker_user_caller(),
+            parent_invocation: None,
         }),
         PublicAgentInvocation::ExternalTool(ExternalToolInvocationParameters {
             invocation_id: invocation_id(),
@@ -4231,6 +4235,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             trace_states: vec!["MARKER".into()],
             invocation_context: marker_spans(),
             caller: marker_account_caller(),
+            parent_invocation: None,
         }),
         PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
             caller: marker_account_caller(),
@@ -5227,6 +5232,7 @@ fn public_json_method_input_case(raw: &[u8], typed: bool) {
                     method_name: "store".into(),
                     function_input: input,
                     caller: marker_user_caller(),
+                    parent_invocation: None,
                     trace_id: golem_common::model::invocation_context::TraceId::generate(),
                     trace_states: vec![],
                     invocation_context: vec![],

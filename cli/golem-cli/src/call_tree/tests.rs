@@ -208,6 +208,7 @@ impl Oplog {
                 trace_states: vec![],
                 invocation_context: vec![],
                 caller: anonymous(),
+                parent_invocation: None,
             }),
         )
     }
@@ -225,6 +226,7 @@ impl Oplog {
                 trace_states: vec![],
                 invocation_context: vec![],
                 caller: anonymous(),
+                parent_invocation: None,
             }),
         )
     }

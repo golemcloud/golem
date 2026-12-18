@@ -512,6 +512,7 @@ fn streaming_invocation(
             caller: callers::anonymous(),
             scope_card: None,
             authority: None,
+            parent_invocation: None,
         },
         acceptance_committed: tokio::sync::oneshot::channel().0,
     }

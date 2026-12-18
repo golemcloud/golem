@@ -856,6 +856,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 ancestors: ancestors.clone(),
                 invocation_context: self_stack,
                 caller,
+                parent_invocation: None,
                 scope_card,
                 authority: Some(auth_ctx.request_authority()),
             };
@@ -1047,6 +1048,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             ancestors: ancestors.clone(),
             invocation_context: self_stack,
             caller,
+            parent_invocation: None,
             scope_card,
             authority: Some(auth_ctx.request_authority()),
         };
@@ -1378,6 +1380,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 ancestors: ancestors.clone(),
                 invocation_context: self_stack,
                 caller,
+                parent_invocation: None,
                 scope_card: None,
                 authority: Some(auth_ctx.request_authority()),
             };
