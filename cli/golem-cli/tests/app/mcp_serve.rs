@@ -485,6 +485,16 @@ async fn mcp_serve_reads_return_the_cli_json() {
             json!({"invocation_id": invocation_id}),
             vec!["invocation", "trace", invocation_id],
         ),
+        (
+            "agent timeline",
+            json!({"agent_id": agent}),
+            vec![cmd::AGENT, "timeline", agent],
+        ),
+        (
+            "invocation timeline",
+            json!({"invocation_id": invocation_id}),
+            vec!["invocation", "timeline", invocation_id],
+        ),
     ];
     let covered = reads
         .iter()

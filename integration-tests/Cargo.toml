@@ -122,6 +122,11 @@ path = "tests/environment_deletion.rs"
 harness = false
 
 [[test]]
+name = "oplog-entry-read"
+path = "tests/oplog_entry_read.rs"
+harness = false
+
+[[test]]
 name = "memory-billing"
 path = "tests/memory_billing.rs"
 harness = false
