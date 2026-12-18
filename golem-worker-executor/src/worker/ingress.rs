@@ -91,14 +91,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None
         };
 
-        let output = async { self.lookup_invocation_result(&idempotency_key).await }
+        // A caller may hold a generation whose state actor a deletion has stopped, so the read
+        // fails instead of panicking.
+        let output = async { self.try_lookup_invocation_result(&idempotency_key).await }
             .instrument(span!(
                 Level::INFO,
                 "lookup_invocation_result",
                 agent_id = %self.owned_agent_id.agent_id,
                 idempotency_key = %idempotency_key,
             ))
-            .await;
+            .await?;
         let (result, enqueue_epoch) = match output {
             LookupResult::Complete(output) => (ResultOrSubscription::Finished(output), None),
             LookupResult::Interrupted => {
@@ -344,6 +346,31 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         self.invoke_and_await_with_notifier(invocation, None).await
     }
+    /// Runs `invoke_and_await` for a caller that pinned this incarnation by
+    /// `expected_fingerprint`. A refusal before admission is answered `AgentNotFound` when a
+    /// deletion retires this incarnation. After admission the caller already knows the
+    /// invocation exists, so its outcome is returned unchanged.
+    pub(crate) async fn invoke_and_await_pinned(
+        self: Arc<Self>,
+        invocation: AgentInvocation,
+        expected_fingerprint: Option<AgentFingerprint>,
+    ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
+        let (admission_tx, mut admission_rx) = tokio::sync::oneshot::channel();
+        let output = self
+            .clone()
+            .invoke_and_await_with_notifier(invocation, Some(admission_tx))
+            .await;
+        let admitted = matches!(
+            admission_rx.try_recv(),
+            Ok(signal) if !matches!(signal, read_only_cache::AdmissionSignal::Failure(_))
+        );
+        if admitted {
+            output
+        } else {
+            self.deleted_incarnation_as_not_found(expected_fingerprint, output)
+                .await
+        }
+    }
     pub(crate) async fn invoke_and_await_with_notifier(
         self: Arc<Self>,
         invocation: AgentInvocation,
@@ -373,14 +400,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         {
             Some((
                 ro,
-                async { self.lookup_invocation_result(&idempotency_key).await }
+                async { self.try_lookup_invocation_result(&idempotency_key).await }
                     .instrument(span!(
                         Level::INFO,
                         "lookup_invocation_result",
                         agent_id = %self.owned_agent_id.agent_id,
                         idempotency_key = %idempotency_key,
                     ))
-                    .await,
+                    .await?,
             ))
         } else {
             None

@@ -300,9 +300,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await
     }
 
+    /// Acquires the target of a lookup. With `expected_fingerprint`, only that existing
+    /// incarnation is acquired: a missing agent or another incarnation is `AgentNotFound`, and
+    /// nothing is created.
     pub(super) async fn get_or_create_pending_for_lookup<Req: CanStartWorker>(
         &self,
         request: &Req,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<
         Option<(
             Arc<Worker<Ctx>>,
@@ -312,6 +316,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     > {
         let agent_id = request.agent_id()?;
         let environment_id = request.environment_id()?;
+        if expected_fingerprint.is_some() {
+            let owned_agent_id = self
+                .canonicalize_owned_agent_id(&OwnedAgentId::new(environment_id, &agent_id))
+                .await?;
+            self.ensure_worker_belongs_to_this_executor(&agent_id)?;
+            return Worker::get_exact_existing_suspended_for_response(
+                self,
+                &owned_agent_id,
+                request.principal(),
+                expected_fingerprint,
+            )
+            .await
+            .map(Some);
+        }
         if golem_common::model::agent::OwnerKind::is_reserved_instance_name(&agent_id.agent_id) {
             self.ensure_worker_belongs_to_this_executor(&agent_id)?;
             let owner = OwnedAgentId::new(environment_id, &agent_id);
@@ -419,7 +437,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await?;
         if worker.agent_mode() != AgentMode::Ephemeral && worker.pending_startup_attempt().is_none()
         {
-            let status = worker.get_last_known_status().await;
+            // The caller has not bound its task scope yet, so a deletion may already have
+            // stopped this generation's state actor.
+            let status = worker.get_pinned_status().await?;
             self.ensure_not_failed(&owned_agent_id, worker.agent_mode(), &status)
                 .await?;
         }

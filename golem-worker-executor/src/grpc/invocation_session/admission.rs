@@ -81,6 +81,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .try_into()
             .map_err(WorkerExecutorError::invalid_request)?;
 
+        // An expected fingerprint names one existing incarnation. Every mode acquires the agent
+        // through the existing-only guard, so a missing agent or another incarnation fails as
+        // not found before anything is created, looked up or enqueued.
+        let expected_callee_fingerprint = request
+            .expected_callee_fingerprint
+            .map(|fingerprint| AgentFingerprint(fingerprint.into()));
+
         if matches!(
             mode,
             golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup
@@ -90,11 +97,17 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     "KnownFresh cannot be used for an invocation lookup",
                 ));
             }
-            let inv_status = match self.get_or_create_pending_for_lookup(request).await? {
+            let inv_status = match self
+                .get_or_create_pending_for_lookup(request, expected_callee_fingerprint)
+                .await?
+            {
                 Some((worker, _response_lease)) => {
-                    scope
+                    let bound = scope
                         .bind(&worker.tasks)
-                        .map_err(WorkerExecutorError::runtime)?;
+                        .map_err(WorkerExecutorError::runtime);
+                    worker
+                        .deleted_incarnation_as_not_found(expected_callee_fingerprint, bound)
+                        .await?;
                     match worker.lookup_invocation_result(&ik).await {
                         crate::model::LookupResult::Complete(Ok(_)) => InvocationStatus::Complete,
                         crate::model::LookupResult::Complete(Err(err)) => return Err(err),
@@ -167,9 +180,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let invocation_context = self
             .limit_invocation_context_stack_depth(from_proto_invocation_context(&request.context));
         let worker_creation_principal = principal.clone();
-        let expected_callee_fingerprint = request
-            .expected_callee_fingerprint
-            .map(|fingerprint| AgentFingerprint(fingerprint.into()));
 
         match mode {
             golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await => {
@@ -180,9 +190,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         expected_callee_fingerprint,
                     )
                     .await?;
-                scope
+                let bound = scope
                     .bind(&worker.tasks)
-                    .map_err(WorkerExecutorError::runtime)?;
+                    .map_err(WorkerExecutorError::runtime);
+                worker
+                    .deleted_incarnation_as_not_found(expected_callee_fingerprint, bound)
+                    .await?;
                 let status = worker.get_last_known_status().await;
                 let queued_manual_update_revision = status
                     .pending_invocations
@@ -318,7 +331,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     None => None,
                 };
                 let pinned_status = match &pinned {
-                    Some((worker, _)) => Some(worker.get_last_known_status().await),
+                    Some((worker, _)) => Some(worker.get_pinned_status().await?),
                     None => None,
                 };
                 let existing_metadata = if pinned.is_some()
@@ -411,9 +424,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                     .await?
                                 }
                             };
-                            scope
+                            let bound = scope
                                 .bind(&worker.tasks)
-                                .map_err(WorkerExecutorError::runtime)?;
+                                .map_err(WorkerExecutorError::runtime);
+                            worker
+                                .deleted_incarnation_as_not_found(
+                                    expected_callee_fingerprint,
+                                    bound,
+                                )
+                                .await?;
                             let target_worker_fingerprint =
                                 worker.get_initial_worker_metadata().fingerprint;
                             ScheduledAction::Invoke {
@@ -454,9 +473,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                                 .await?
                             }
                         };
-                        scope
+                        let bound = scope
                             .bind(&worker.tasks)
-                            .map_err(WorkerExecutorError::runtime)?;
+                            .map_err(WorkerExecutorError::runtime);
+                        worker
+                            .deleted_incarnation_as_not_found(expected_callee_fingerprint, bound)
+                            .await?;
                         let result = worker.invoke_and_start(invocation).await?;
                         if let crate::worker::ResultOrSubscription::Finished(Err(err)) = &result {
                             return Err(err.clone());

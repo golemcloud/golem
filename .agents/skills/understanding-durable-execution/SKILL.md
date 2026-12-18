@@ -58,7 +58,11 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
    A kept RPC client keeps the callee incarnation it activated: a recorded activation replays its
    fingerprint (`durable_host/rpc/target.rs::activate_rpc_target`) and creates no callee, and later
    durable dispatch carries `expected_callee_fingerprint`, so a deleted or replaced callee returns
-   `RpcError::NotFound` instead of reaching or creating another incarnation.
+   `RpcError::NotFound` instead of reaching or creating another incarnation. A pinned call or
+   lookup that a deletion overtakes reads the stopped state actor fallibly
+   (`Worker::get_pinned_status`, `try_lookup_invocation_result`) and maps the failure with
+   `deleted_incarnation_as_not_found`: the refusal while the deletion can still fail, and
+   `NotFound` once the durable state is removed.
 
 ```diagram
 ┌──────────────┐ host call ┌──────────────────┐ append ┌──────────────┐

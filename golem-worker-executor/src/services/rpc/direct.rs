@@ -240,7 +240,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         };
         let uses_live_streams = match &pinned {
             Some(worker) => {
-                let status = worker.get_last_known_status().await;
+                let status = worker.get_pinned_status().await?;
                 let component = self
                     .component_service()
                     .get_metadata(
@@ -455,7 +455,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 scope_card,
             };
 
-            let output = worker.invoke_and_await(invocation).await?;
+            let output = worker
+                .invoke_and_await_pinned(invocation, expected_callee_fingerprint)
+                .await?;
 
             match output.result {
                 AgentInvocationResult::AgentMethod { output } => Ok(output),
@@ -914,7 +916,11 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 scope_card: None,
             };
 
-            match worker.invoke_and_start(invocation).await? {
+            let started = worker.clone().invoke_and_start(invocation).await;
+            match worker
+                .deleted_incarnation_as_not_found(expected_callee_fingerprint, started)
+                .await?
+            {
                 crate::worker::ResultOrSubscription::Finished(Err(err)) => Err(err.into()),
                 crate::worker::ResultOrSubscription::Finished(Ok(_)) => Ok(()),
                 crate::worker::ResultOrSubscription::Pending(_) => Ok(()),
