@@ -115,7 +115,7 @@ pub struct ComponentServiceDefault {
     component_cache: Cache<ComponentKey, (), wasmtime::component::Component, WorkerExecutorError>,
     component_metadata_cache: Cache<ComponentKey, (), Component, WorkerExecutorError>,
     current_component_metadata_cache:
-        Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError>,
+        Cache<ComponentId, (), FetchedCurrentMetadata, FailedCurrentMetadata>,
     current_metadata_generations: Arc<InvalidationGenerations>,
     compiled_component_service: Arc<dyn CompiledComponentService>,
     registry_client: Arc<dyn RegistryService>,
@@ -127,6 +127,16 @@ struct FetchedCurrentMetadata {
     generation: u64,
     metadata: Component,
 }
+
+#[derive(Clone)]
+struct FailedCurrentMetadata {
+    generation: u64,
+    error: WorkerExecutorError,
+}
+
+/// The number of environments whose invalidation [`InvalidationGenerations`] records
+/// separately. Past it, an environment invalidation invalidates every environment.
+const MAX_INVALIDATED_ENVIRONMENTS: usize = 1024;
 
 /// Invalidation generations of cached values that a deployment makes stale.
 ///
@@ -148,19 +158,36 @@ impl InvalidationGenerations {
 
     /// Invalidates the environment's values and returns the new generation. Cached values of
     /// the environment with an older generation are stale.
+    ///
+    /// When [`MAX_INVALIDATED_ENVIRONMENTS`] environments are recorded, this invalidates every
+    /// environment instead, so the records stay bounded.
     fn invalidate(&self, environment_id: EnvironmentId) -> u64 {
         let mut invalidated_at = self.invalidated_at.lock().unwrap();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        invalidated_at.insert(environment_id, generation);
+        if invalidated_at.len() >= MAX_INVALIDATED_ENVIRONMENTS
+            && !invalidated_at.contains_key(&environment_id)
+        {
+            self.reset(&mut invalidated_at, generation);
+        } else {
+            invalidated_at.insert(environment_id, generation);
+        }
         generation
     }
 
     /// Invalidates the values of every environment and returns the new generation.
     fn invalidate_all(&self) -> u64 {
+        let mut invalidated_at = self.invalidated_at.lock().unwrap();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.reset(&mut invalidated_at, generation);
+        generation
+    }
+
+    /// Raises the global watermark to `generation` and drops the per-environment records. The
+    /// watermark covers each dropped record, because every record is at most `generation`.
+    fn reset(&self, invalidated_at: &mut HashMap<EnvironmentId, u64>, generation: u64) {
         self.all_invalidated_at
             .fetch_max(generation, Ordering::SeqCst);
-        generation
+        invalidated_at.clear();
     }
 
     /// Whether a value of the environment fetched at `generation` is still valid.
@@ -351,22 +378,38 @@ impl ComponentService for ComponentServiceDefault {
             None => loop {
                 let client = self.registry_client.clone();
                 let generations = self.current_metadata_generations.clone();
-                let fetched = self
+                let fetched = match self
                     .current_component_metadata_cache
                     .get_or_insert_simple_spawned(&component_id, move || async move {
                         let generation = generations.current();
-                        let metadata = client
-                            .get_deployed_component_metadata(component_id)
-                            .await
-                            .map_err(|error| {
-                            registry_error(RegistryCall::Metadata, component_id, None, error)
-                        })?;
-                        Ok(FetchedCurrentMetadata {
-                            generation,
-                            metadata,
-                        })
+                        match client.get_deployed_component_metadata(component_id).await {
+                            Ok(metadata) => Ok(FetchedCurrentMetadata {
+                                generation,
+                                metadata,
+                            }),
+                            Err(error) => Err(FailedCurrentMetadata {
+                                generation,
+                                error: registry_error(
+                                    RegistryCall::Metadata,
+                                    component_id,
+                                    None,
+                                    error,
+                                ),
+                            }),
+                        }
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(fetched) => fetched,
+                    // A failure names no environment, such as a component that a later
+                    // deployment restores, so any invalidation since its call makes it stale.
+                    Err(failed)
+                        if self.current_metadata_generations.current() > failed.generation =>
+                    {
+                        continue;
+                    }
+                    Err(failed) => return Err(failed.error),
+                };
 
                 if self
                     .current_metadata_generations
@@ -517,7 +560,7 @@ fn create_component_metadata_cache(
 fn create_current_component_metadata_cache(
     max_capacity: usize,
     time_to_idle: Duration,
-) -> Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError> {
+) -> Cache<ComponentId, (), FetchedCurrentMetadata, FailedCurrentMetadata> {
     Cache::new(
         Some(max_capacity),
         FullCacheEvictionMode::LeastRecentlyUsed(1),
@@ -706,12 +749,22 @@ mod tests {
 
         fn set_deployed_revision(&self, component_id: ComponentId, revision: u64) {
             let mut deployed = self.deployed_revisions.lock().unwrap();
-            let previous = deployed[&component_id];
             let mut components = self.components.lock().unwrap();
-            let mut component = components[&(component_id, previous)].clone();
+            let mut component = components
+                .iter()
+                .find(|((id, _), _)| *id == component_id)
+                .map(|(_, component)| component.clone())
+                .unwrap();
             component.revision = ComponentRevision::new(revision).unwrap();
             deployed.insert(component_id, component.revision);
             components.insert((component_id, component.revision), component);
+        }
+
+        fn undeploy(&self, component_id: ComponentId) {
+            self.deployed_revisions
+                .lock()
+                .unwrap()
+                .remove(&component_id);
         }
 
         fn gate_deployed_lookup(&self, component_id: ComponentId) -> Arc<MetadataLookupGate> {
@@ -819,15 +872,17 @@ mod tests {
             }
             let component = {
                 let deployed = self.deployed_revisions.lock().unwrap();
-                let revision = deployed.get(&component_id).ok_or_else(|| {
-                    RegistryServiceError::NotFound("missing component".to_string())
-                })?;
-                self.components
-                    .lock()
-                    .unwrap()
-                    .get(&(component_id, *revision))
-                    .cloned()
-                    .unwrap()
+                deployed
+                    .get(&component_id)
+                    .map(|revision| {
+                        self.components
+                            .lock()
+                            .unwrap()
+                            .get(&(component_id, *revision))
+                            .cloned()
+                            .unwrap()
+                    })
+                    .ok_or_else(|| RegistryServiceError::NotFound("missing component".to_string()))
             };
             let gate = self
                 .deployed_lookup_gates
@@ -839,7 +894,7 @@ mod tests {
                 gate.started.notify_one();
                 gate.release.notified().await;
             }
-            Ok(component)
+            component
         }
 
         async fn get_all_deployed_component_revisions(
@@ -1162,6 +1217,71 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn current_metadata_lookup_retries_a_failure_crossing_invalidation() {
+        for global in [false, true] {
+            let component_id = ComponentId::new();
+            let environment_id = EnvironmentId::new();
+            let registry = Arc::new(MockRegistryService::new([make_component(
+                component_id,
+                environment_id,
+            )]));
+            registry.undeploy(component_id);
+            let service = Arc::new(ComponentServiceDefault::new(
+                registry.clone(),
+                1,
+                8,
+                Duration::from_secs(60),
+                0,
+                Arc::new(CompiledComponentServiceDisabled::new()),
+            ));
+            assert!(service.get_metadata(component_id, None).await.is_err());
+
+            let gate = registry.gate_deployed_lookup(component_id);
+            let first = tokio::spawn({
+                let service = service.clone();
+                async move { service.get_metadata(component_id, None).await }
+            });
+            gate.started.notified().await;
+            registry.set_deployed_revision(component_id, 2);
+            if global {
+                service.invalidate_all().await;
+            } else {
+                service
+                    .invalidate_current_deployed_metadata_for_environment(environment_id)
+                    .await;
+            }
+            let mut second = service.get_metadata(component_id, None);
+            assert!(futures::poll!(&mut second).is_pending());
+            gate.release.notify_one();
+
+            assert_eq!(first.await.unwrap().unwrap().revision.get(), 2);
+            assert_eq!(second.await.unwrap().revision.get(), 2);
+        }
+    }
+
+    #[test]
+    fn invalidation_generations_stay_bounded_and_keep_old_fills_stale() {
+        let generations = InvalidationGenerations::default();
+        let first = EnvironmentId::new();
+        let fetched_before = generations.current();
+        generations.invalidate(first);
+        for _ in 0..MAX_INVALIDATED_ENVIRONMENTS {
+            generations.invalidate(EnvironmentId::new());
+        }
+        assert!(generations.invalidated_at.lock().unwrap().len() <= MAX_INVALIDATED_ENVIRONMENTS);
+        assert!(!generations.is_current(first, fetched_before));
+        assert!(generations.is_current(first, generations.current()));
+
+        let fetched_before = generations.current();
+        generations.invalidate(first);
+        generations.invalidate_all();
+        assert!(generations.invalidated_at.lock().unwrap().is_empty());
+        assert!(!generations.is_current(first, fetched_before));
+        assert!(generations.is_current(first, generations.current()));
     }
 
     #[test]
