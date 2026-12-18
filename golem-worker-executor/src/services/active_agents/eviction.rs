@@ -162,7 +162,8 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         (grant, charge)
     }
 
-    /// Non-blocking memory admission for a growing worker. A single gate attempt:
+    /// Memory admission for a growing worker. A single gate attempt, with up to
+    /// 150 ms of probe rechecks after eviction reports reclaimed memory:
     /// returns the additional [`MemoryGrant`] when the grow is admitted, or `None`
     /// when real headroom is insufficient even after eviction (the caller turns
     /// `None` into a retriable out-of-memory trap). The returned grant should be

@@ -473,8 +473,27 @@ revoked/reassigned shard, or an oplog write refused on the shard epoch), and ins
 reconstructing, that generation is retired — stopped without writing its status, dropped from
 this executor and never restarted — and the executor that now holds the shard reconstructs it.
 
+Memory admission compares the larger of measured usage and granted memory with the usable ceiling.
+After an idle-then-warm eviction pass reports any reclaimed bytes, it rechecks the atomic reservation
+every 10 ms for up to 150 ms, including a final check at the deadline, without another eviction pass.
+The cached probe and resident-page release can lag a stop; the eviction tally never grants capacity.
+No reclamation adds no wait. Persistent pressure returns to the startup backoff, or a growth refusal.
+Cancellation during this observation window owns no new reservation; successful admission returns
+its `MemoryGrant` without another await. The window bounds observation after eviction, not eviction
+duration or scheduler delay. Owner: `services/active_agents/admission/mod.rs`.
+
+Attachment writes and external durable-stream batches use the same window. A write retains its
+reservation across ordinary queue notifications, but terminal, fence and discard changes cancel it.
+Stream admission counts against the whole-attempt deadline. After admission returns, the host checks
+that deadline before interpreting a grant or refusal and before charging HTTP quota: expired
+admission returns `Timeout`, drops any grant and sends no request. Refusal before expiry returns
+`Unavailable`.
+
 Eviction (`EvictionClass::{LoadedIdle, WarmRunnable}`) never unloads a worker that is executing or
-holds non-durable in-memory work. A `WarmRunnable` eviction starts the worker again in a spawned
+holds non-durable in-memory work. Memory-pressure eviction owns its entire fence, stop or reopen,
+cleanup and restart sequence in an independent task; cancelling admission only stops waiting for it.
+The task does not belong to the victim's `WorkerTasks`, which stopping the victim can drain.
+A `WarmRunnable` eviction starts the worker again in a spawned
 task (`stop_if_evictable_with_outcome`): the callers of its pending invocations already started it
 and only wait, and the start waits for memory admission. Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
