@@ -462,6 +462,15 @@ pub trait EnvironmentStateService: Send + Sync {
         environment_id: EnvironmentId,
     ) -> Result<HashMap<CanonicalAgentSecretPath, AgentSecret>, WorkerExecutorError>;
 
+    /// The cached environment secret at `path`, without copying the other secrets.
+    async fn get_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
+        Ok(self.get_agent_secrets(environment_id).await?.remove(path))
+    }
+
     async fn get_agent_secret_revision(
         &self,
         environment_id: EnvironmentId,
@@ -805,6 +814,15 @@ impl EnvironmentStateService for GrpcEnvironmentStateService {
     ) -> Result<HashMap<CanonicalAgentSecretPath, AgentSecret>, WorkerExecutorError> {
         let environment_state = self.get_environment_state(environment_id).await?;
         Ok(environment_state.agent_secrets.clone())
+    }
+
+    async fn get_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
+        let environment_state = self.get_environment_state(environment_id).await?;
+        Ok(environment_state.agent_secrets.get(path).cloned())
     }
 
     async fn get_agent_secret_revision(
