@@ -5620,9 +5620,9 @@ async fn start_with_mutable_agent_storage_quota_and_metering_on_managed_xfs(
 /// A `ResourceLimits` implementation that enforces fixed per-invocation HTTP and RPC
 /// call limits while keeping fuel, memory, and table elements unlimited.
 /// Used by per-invocation call-limit tests.
-struct FixedInvocationLimitResourceLimits {
-    per_invocation_http_call_limit: u64,
-    per_invocation_rpc_call_limit: u64,
+pub struct FixedInvocationLimitResourceLimits {
+    pub per_invocation_http_call_limit: u64,
+    pub per_invocation_rpc_call_limit: u64,
 }
 
 #[async_trait]

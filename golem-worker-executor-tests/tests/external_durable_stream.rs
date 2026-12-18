@@ -35,8 +35,9 @@ use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::active_agents::memory_probe::{MemoryProbe, MemorySnapshot};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    FixedInvocationLimitResourceLimits, LastUniqueId, PrecompiledComponent, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, start,
+    start_with_overrides,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -921,6 +922,13 @@ async fn concurrent_appends_keep_identity_in_both_completion_orders(
 /// failure; it does not order the steps.
 const EVICTION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a stalled memory reading blocks; longer than `SHORT_ATTEMPT_MS`, so the admission
+/// that reads it finishes after the attempt deadline.
+const LATE_SNAPSHOT: Duration = Duration::from_millis(100);
+
+/// The timeout of an attempt that is expected to expire during admission.
+const SHORT_ATTEMPT_MS: u64 = 30;
+
 /// The failure class `consume_json_once` returns.
 #[derive(Debug, PartialEq, FromSchema)]
 enum ReadFailure {
@@ -930,13 +938,19 @@ enum ReadFailure {
 
 /// Memory usage that admission reads, controlled by the test. Under pressure the probe reports
 /// the whole limit. After `release_after`, it reports no usage once the delay passes, as a
-/// process RSS shows freed memory only some time after an evicted worker stops.
+/// process RSS shows freed memory only some time after an evicted worker stops. A stalled reading
+/// blocks the caller of the next snapshot, as a slow synchronous read of the memory state does.
 #[derive(Debug, Default)]
 struct LaggingUsage {
     pressure: Mutex<Option<Option<Instant>>>,
+    stall: Mutex<Option<Duration>>,
 }
 
 impl LaggingUsage {
+    fn stall_next_snapshot(&self, stall: Duration) {
+        *self.stall.lock().unwrap() = Some(stall);
+    }
+
     fn press(&self) {
         *self.pressure.lock().unwrap() = Some(None);
     }
@@ -958,6 +972,10 @@ struct LaggingProbe {
 
 impl MemoryProbe for LaggingProbe {
     fn snapshot(&self) -> MemorySnapshot {
+        let stall = self.usage.stall.lock().unwrap().take();
+        if let Some(stall) = stall {
+            std::thread::sleep(stall);
+        }
         let pressed = match *self.usage.pressure.lock().unwrap() {
             None => false,
             Some(None) => true,
@@ -1109,5 +1127,90 @@ async fn admission_wait_counts_against_the_attempt_deadline(
         1,
         "an attempt whose deadline passed during admission must not send its request"
     );
+    Ok(())
+}
+
+/// Overrides that give admission a `LaggingProbe` over `usage`.
+fn lagging_probe_overrides(usage: &Arc<LaggingUsage>) -> TestExecutorOverrides {
+    let usage = usage.clone();
+    TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.memory.system_memory_override = Some(64 * 1024 * 1024 * 1024);
+        })),
+        create_memory_probe: Some(Arc::new(move |limit_bytes| {
+            Box::new(LaggingProbe {
+                limit_bytes,
+                usage: usage.clone(),
+            }) as Box<dyn MemoryProbe>
+        })),
+        ..Default::default()
+    }
+}
+
+async fn read_once(
+    executor: &TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    agent: &golem_common::model::agent::ParsedAgentId,
+    url: &str,
+    timeout_ms: u64,
+) -> anyhow::Result<Result<Vec<String>, ReadFailure>> {
+    executor
+        .invoke_and_await_agent(
+            component,
+            agent,
+            "consume_json_once",
+            data_value!(url.to_string(), timeout_ms),
+        )
+        .await?
+        .into_typed::<Result<Vec<String>, ReadFailure>>()
+}
+
+#[test]
+#[timeout("120s")]
+async fn admission_that_finishes_after_the_deadline_times_out_without_charging_quota(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let usage = Arc::new(LaggingUsage::default());
+    // No HTTP call is allowed, so an attempt that charges its call traps the invocation.
+    let overrides = TestExecutorOverrides {
+        resource_limits: Some(Arc::new(FixedInvocationLimitResourceLimits {
+            per_invocation_http_call_limit: 0,
+            per_invocation_rpc_call_limit: u64::MAX,
+        })),
+        ..lagging_probe_overrides(&usage)
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_id!("ExternalDurableStreams", "late-admission");
+    executor.start_agent(&component.id, agent.clone()).await?;
+
+    // The memory reading blocks past the deadline and then shows room, so admission grants after
+    // the deadline. The attempt drops the grant and charges no HTTP call.
+    usage.stall_next_snapshot(LATE_SNAPSHOT);
+    assert_eq!(
+        read_once(&executor, &component, &agent, &server.url, SHORT_ATTEMPT_MS).await?,
+        Err(ReadFailure::Timeout),
+        "a grant after the deadline must report the timeout without charging the HTTP call"
+    );
+
+    // The memory reading blocks past the deadline and shows no room, and nothing can be evicted,
+    // so admission rejects after the deadline. The attempt reports its timeout, not the rejection.
+    usage.press();
+    usage.stall_next_snapshot(LATE_SNAPSHOT);
+    assert_eq!(
+        read_once(&executor, &component, &agent, &server.url, SHORT_ATTEMPT_MS).await?,
+        Err(ReadFailure::Timeout),
+        "a rejection after the deadline must report the timeout"
+    );
+
+    assert_eq!(server.peer.reads.load(Ordering::SeqCst), 0);
     Ok(())
 }
