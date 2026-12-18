@@ -28,6 +28,7 @@ export class CliReplInterop {
   private readonly config: CliCommandsConfig;
   private readonly commands: ReplCliCommand[];
   private readonly commandsByName: Map<string, ReplCliCommand>;
+  private readonly commandsByAnyName: Map<string, ReplCliCommand>;
   private readonly cli: GolemCli;
   private builtinCommands: string[];
   private readonly agentStreams: Map<string, AgentStreamState>;
@@ -37,6 +38,14 @@ export class CliReplInterop {
     this.config = config;
     this.commands = collectReplCliCommands(this.config.commandMetadata);
     this.commandsByName = new Map(this.commands.map((command) => [command.replCommand, command]));
+    this.commandsByAnyName = new Map(this.commandsByName);
+    for (const command of this.commands) {
+      for (const alias of command.aliasReplCommands) {
+        if (!this.commandsByAnyName.has(alias)) {
+          this.commandsByAnyName.set(alias, command);
+        }
+      }
+    }
     this.cli = new GolemCli({
       binary: config.binary,
       cwd: this.config.appMainDir,
@@ -114,6 +123,18 @@ export class CliReplInterop {
         },
       });
     }
+
+    // Alias spellings dispatch like their command, but stay out of `.help` and completion,
+    // which list only enumerable command names.
+    for (const [alias, command] of this.commandsByAnyName) {
+      if (alias === command.replCommand || alias in replServer.commands) continue;
+      Object.defineProperty(replServer.commands, alias, {
+        value: replServer.commands[command.replCommand],
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    }
   }
 
   async complete(line: string): Promise<[string[], string] | undefined> {
@@ -154,7 +175,7 @@ export class CliReplInterop {
     }
 
     const commandName = consumedTokens[0];
-    const command = this.commandsByName.get(commandName);
+    const command = this.commandsByAnyName.get(commandName);
     if (!command) return;
 
     const argTokens = consumedTokens.slice(1);
@@ -662,6 +683,7 @@ class RustReplControlClient {
 
 type ReplCliCommand = {
   replCommand: string;
+  aliasReplCommands: string[];
   commandPath: string[];
   about: string;
   args: CliArgMetadata[];
@@ -669,14 +691,27 @@ type ReplCliCommand = {
   positionalArgs: CliArgMetadata[];
 };
 
-function collectReplCliCommands(root: CliCommandMetadata): ReplCliCommand[] {
+export function collectReplCliCommands(root: CliCommandMetadata): ReplCliCommand[] {
   const commands: ReplCliCommand[] = [];
 
   function collect(
     parentGlobalFlagsArgs: Map<string, CliArgMetadata>,
     command: CliCommandMetadata,
+    pathSpellings: string[][],
   ) {
     const replCommand = commandPathToReplCommandName(command.path);
+    const aliasReplCommands = [
+      ...new Set(
+        pathSpellings
+          .reduce<string[][]>(
+            (paths, spellings) =>
+              paths.flatMap((path) => spellings.map((spelling) => [...path, spelling])),
+            [[]],
+          )
+          .map(commandPathToReplCommandName)
+          .filter((name) => name !== replCommand),
+      ),
+    ];
     const about = command.about ?? command.longAbout ?? command.name;
     const { globalFlagArgs, flagArgs, positionalArgs } = partitionArgs(command.args);
 
@@ -708,6 +743,7 @@ function collectReplCliCommands(root: CliCommandMetadata): ReplCliCommand[] {
     if (command.subcommands.length === 0) {
       commands.push({
         replCommand,
+        aliasReplCommands,
         commandPath: command.path,
         about,
         args: command.args,
@@ -716,12 +752,15 @@ function collectReplCliCommands(root: CliCommandMetadata): ReplCliCommand[] {
       });
     } else {
       for (const subcommand of command.subcommands) {
-        collect(subcommandGlobalFlagArgs, subcommand);
+        collect(subcommandGlobalFlagArgs, subcommand, [
+          ...pathSpellings,
+          [subcommand.name, ...subcommand.hiddenAliases],
+        ]);
       }
     }
   }
 
-  collect(new Map(), root);
+  collect(new Map(), root, []);
 
   return commands.sort((left, right) => left.replCommand.localeCompare(right.replCommand));
 }
