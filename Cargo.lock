@@ -12905,7 +12905,7 @@ dependencies = [
 [[package]]
 name = "wasm-rquickjs"
 version = "0.0.0"
-source = "git+https://github.com/golemcloud/wasm-rquickjs?rev=3d76356ac2b506f885e32d405845799ef5bc1b0e#3d76356ac2b506f885e32d405845799ef5bc1b0e"
+source = "git+https://github.com/golemcloud/wasm-rquickjs?rev=8148b87ee54d34cc64d8627d60da40cd73819ee1#8148b87ee54d34cc64d8627d60da40cd73819ee1"
 dependencies = [
  "anyhow",
  "bytes",
