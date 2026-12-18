@@ -36,9 +36,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// How a deletion of this generation answers a caller that pinned it by its fingerprint.
     /// Once the deletion has removed the durable state, no invocation committed to this
     /// generation can run, so the answer is `AgentNotFound`. Before that the deletion can still
-    /// fail and leave the agent in place, so a running deletion answers the refusal an unpinned
-    /// enqueue gets. A failed attempt leaves the agent in place and a lost shard is a routing
-    /// miss, so neither answers.
+    /// fail and leave the agent in place, so a running deletion answers the deletion refusal of
+    /// [`WorkerInstance::ensure_not_deleting`]. A failed attempt leaves the agent in place and a
+    /// lost shard is a routing miss, so neither answers.
     async fn pinned_deletion_refusal(&self) -> Option<WorkerExecutorError> {
         let instance = self.instance.lock().await;
         let WorkerInstance::Deleting(deleting) = &*instance else {
@@ -51,9 +51,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         } else if !matches!(deleting.handle.result(), Some(Err(_)))
             && !self.retired_for_lost_shard()
         {
-            Some(WorkerExecutorError::invalid_request(
-                "Worker is being deleted",
-            ))
+            instance.ensure_not_deleting().err()
         } else {
             None
         }

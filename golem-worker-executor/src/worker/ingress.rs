@@ -738,7 +738,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         idempotency_key: IdempotencyKey,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         let subscription = self.events().subscribe();
-        let result = match self.lookup_invocation_result(&idempotency_key).await {
+        // A local RPC caller holds no task-scope bind, so a deletion may already have stopped the
+        // state actor.
+        let result = match self.try_lookup_invocation_result(&idempotency_key).await? {
             LookupResult::Complete(result) => ResultOrSubscription::Finished(result),
             LookupResult::Pending => ResultOrSubscription::Pending(subscription),
             LookupResult::Interrupted => {
@@ -946,7 +948,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
 
             if let Some(idempotency_key) = invocation.idempotency_key()
-                && self.lookup_invocation_result(idempotency_key).await != LookupResult::New
+                && self.try_lookup_invocation_result(idempotency_key).await? != LookupResult::New
             {
                 return Ok((None, None));
             }
@@ -974,8 +976,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let admission_index = if let Some(idempotency_key) = semantic_idempotency_key.as_ref() {
                 drop(caller_instance_guard.take());
                 loop {
-                    let status = self.state_actor.status().await;
-                    if self.lookup_invocation_result(idempotency_key).await != LookupResult::New {
+                    let status = self.try_get_last_known_status().await?;
+                    if self.try_lookup_invocation_result(idempotency_key).await?
+                        != LookupResult::New
+                    {
                         return Ok((None, None));
                     }
                     let current = self.last_known_status.load();

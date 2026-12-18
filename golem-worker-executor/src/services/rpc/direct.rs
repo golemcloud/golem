@@ -561,7 +561,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             Some(expected_callee_fingerprint),
         )
         .await?;
-        let status = worker.get_last_known_status().await;
+        let status = worker.get_pinned_status().await?;
         let component = self
             .component_service()
             .get_metadata(
@@ -643,6 +643,9 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         let acceptance = worker
             .clone()
             .accept_durable_streaming_invocation(request)
+            .await;
+        let acceptance = worker
+            .deleted_incarnation_as_not_found(Some(expected_callee_fingerprint), acceptance)
             .await?;
         accepted.await.map_err(|_| RpcError::RemoteInternalError {
             details: "durable streaming acceptance was not committed".to_string(),
