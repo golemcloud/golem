@@ -23,6 +23,10 @@ use golem_client::model::InvocationState;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::Environment;
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicParentInvocation, PublicParentInvocationId,
+};
 use golem_common::model::{OwnedAgentId, OwnedInvocationId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
@@ -185,6 +189,81 @@ fn shallow(node: &CallTreeNode) -> Vec<CallTreeNode> {
             ..child.clone()
         })
         .collect()
+}
+
+/// The parent that the pending entry and the start of `invocation` record in `oplog`, in this
+/// order. `invocation` is `<agent ID>.<UUID>`.
+fn recorded_parents(
+    oplog: &[PublicOplogEntryWithIndex],
+    invocation: &str,
+) -> anyhow::Result<Vec<(&'static str, Option<PublicParentInvocation>)>> {
+    let invocation: OwnedInvocationId = invocation.parse().map_err(anyhow::Error::msg)?;
+    Ok(oplog
+        .iter()
+        .filter_map(|entry| {
+            let (kind, invocation_record) = match &entry.entry {
+                PublicOplogEntry::PendingAgentInvocation(pending) => {
+                    ("pending", &pending.invocation)
+                }
+                PublicOplogEntry::AgentInvocationStarted(started) => {
+                    ("started", &started.invocation)
+                }
+                _ => return None,
+            };
+            match invocation_record {
+                PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.invocation_id == invocation.id() =>
+                {
+                    Some((kind, method.parent_invocation.clone()))
+                }
+                _ => None,
+            }
+        })
+        .collect())
+}
+
+fn parent(invocation_id: &str) -> Option<PublicParentInvocation> {
+    Some(PublicParentInvocation::Invocation(
+        PublicParentInvocationId {
+            invocation_id: invocation_id.to_string(),
+        },
+    ))
+}
+
+#[test]
+#[timeout("8m")]
+async fn an_invocation_records_the_invocation_whose_code_called_it(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = call_tree_fixture(deps).await?;
+
+    let billing = fixture
+        .user
+        .get_oplog(&fixture.billing, OplogIndex::INITIAL)
+        .await?;
+    let receipt = fixture
+        .user
+        .get_oplog(&fixture.receipt, OplogIndex::INITIAL)
+        .await?;
+
+    assert_eq!(
+        recorded_parents(&billing, &fixture.charge)?,
+        vec![
+            ("pending", parent(&fixture.root.to_string())),
+            ("started", parent(&fixture.root.to_string())),
+        ],
+        "I-2 names I-1, which awaited it, before and after it starts"
+    );
+    assert_eq!(
+        recorded_parents(&receipt, &fixture.send)?,
+        vec![
+            ("pending", parent(&fixture.charge)),
+            ("started", parent(&fixture.charge)),
+        ],
+        "S-4 names I-2, which scheduled it, before and after it starts"
+    );
+    Ok(())
 }
 
 #[test]

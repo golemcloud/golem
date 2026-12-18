@@ -204,6 +204,7 @@ where
     let agent_id = *ctx.agent_id();
     let caller = ctx.outgoing_caller().map_err(|error| handle.trap(error))?;
     let ancestors = ctx.outgoing_ancestors();
+    let parent_invocation = ctx.outgoing_parent_invocation();
     // `upsert` is a synchronous import: the calling invocation's Store runs nothing else until
     // the target's constructor ends, so a call back from that constructor must be refused.
     let _held = ctx
@@ -242,6 +243,7 @@ where
                 stack,
                 &caller,
                 &ancestors,
+                &parent_invocation,
                 config.clone(),
                 &auth_ctx,
                 key,
@@ -366,6 +368,7 @@ pub async fn activate_rpc_target(
     agent_id: &AgentId,
     caller: &Caller,
     ancestors: &golem_common::base_model::InvocationAncestors,
+    parent_invocation: &golem_common::base_model::ParentInvocation,
     env: &[(String, String)],
     stack: InvocationContextStack,
     config: Vec<AgentConfigEntryDto>,
@@ -387,6 +390,7 @@ pub async fn activate_rpc_target(
             stack,
             caller,
             ancestors,
+            parent_invocation,
             config,
             auth_ctx,
             idempotency_key,

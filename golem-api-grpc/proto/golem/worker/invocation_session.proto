@@ -64,6 +64,9 @@ message InvocationStart {
   // The call-tree ancestry of the invocation. Accepted only from trusted internal callers; the
   // worker service clears it for any other caller.
   golem.worker.InvocationAncestors ancestors = 27;
+  // The invocation whose code made the call. Accepted only from trusted internal callers; the
+  // worker service clears it for any other caller.
+  optional golem.worker.ParentInvocation parent_invocation = 28;
 }
 
 message ExternalToolInvocation {

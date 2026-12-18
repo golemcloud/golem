@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::workerctx::EntityCallIdentity;
-use golem_common::base_model::InvocationAncestors;
+use golem_common::base_model::{InvocationAncestors, ParentInvocation};
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
@@ -201,6 +201,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .state
                 .invocation_state()
                 .outgoing_ancestors(*self.agent_id()),
+        }
+    }
+
+    /// The parent that an outgoing call of the code of this Store gives the invocation it
+    /// requests: the invocation that [`Self::current_invocation_id`] gives, which for a tool
+    /// body is its owner invocation, or the agent's own work when no invocation ID applies, as
+    /// in a snapshot save or load.
+    pub(crate) fn outgoing_parent_invocation(&self) -> ParentInvocation {
+        match self.current_invocation_id() {
+            Some(invocation_id) => ParentInvocation::Invocation(invocation_id),
+            None => ParentInvocation::AgentWork(*self.agent_id()),
         }
     }
 

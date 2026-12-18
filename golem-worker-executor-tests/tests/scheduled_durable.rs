@@ -29,8 +29,11 @@ use golem_worker_executor_test_utils::scheduler_storage_decorator::{
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicParentInvocation,
 };
-use golem_common::model::{IdempotencyKey, OwnedAgentId, ScheduleId, ScheduledAction, ShardId};
+use golem_common::model::{
+    IdempotencyKey, OwnedAgentId, OwnedInvocationId, ScheduleId, ScheduledAction, ShardId,
+};
 use golem_common::schema::TypedSchemaValue;
 use golem_common::serialization::deserialize;
 use golem_common::{agent_key, data_value};
@@ -353,7 +356,65 @@ async fn scheduled_invocation_survives_a_restart_before_its_wake_fires(
         "the restart must precede the deadline"
     );
     wait_for_scheduled_start(&executor, &target).await?;
-    assert_ran_once(&executor, &component, &target, SCHEDULED_INCREMENT).await
+    assert_ran_once(&executor, &component, &target, SCHEDULED_INCREMENT).await?;
+    assert_parent_is_the_scheduling_invocation(&executor, &target).await
+}
+
+/// The scheduled invocation names its parent in its pending entry and in its start: the
+/// `schedule_at` invocation of the client.
+async fn assert_parent_is_the_scheduling_invocation(
+    executor: &TestWorkerExecutor,
+    target: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let oplog = executor.get_oplog(target, OplogIndex::INITIAL).await?;
+    let keys = scheduled(&oplog).keys;
+    let parents = oplog
+        .iter()
+        .filter_map(|entry| {
+            let invocation = match &entry.entry {
+                PublicOplogEntry::PendingAgentInvocation(pending) => &pending.invocation,
+                PublicOplogEntry::AgentInvocationStarted(started) => &started.invocation,
+                _ => return None,
+            };
+            match invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method)
+                    if keys.contains(&method.invocation_id) =>
+                {
+                    Some(method.parent_invocation.clone())
+                }
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let [
+        Some(PublicParentInvocation::Invocation(pending)),
+        Some(PublicParentInvocation::Invocation(started)),
+    ] = parents.as_slice()
+    else {
+        anyhow::bail!("the pending entry and the start must each name an invocation: {parents:?}");
+    };
+    assert_eq!(pending, started, "the start keeps the recorded parent");
+    let parent: OwnedInvocationId = pending.invocation_id.parse().map_err(anyhow::Error::msg)?;
+    let parent_agent = parent
+        .agent_id()
+        .ok_or_else(|| anyhow::anyhow!("the parent is not an agent invocation: {parent}"))?;
+    let parent_oplog = executor
+        .get_oplog(
+            &OwnedAgentId::new(target.environment_id, parent_agent),
+            OplogIndex::INITIAL,
+        )
+        .await?;
+    assert!(
+        parent_oplog.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(&started.invocation,
+                    PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.invocation_id == parent.id() && method.method_name == "schedule_at")
+        )),
+        "the parent is the client's schedule_at invocation"
+    );
+    Ok(())
 }
 
 /// The invocation ID the guest gets names the invocation the target commits, which is the

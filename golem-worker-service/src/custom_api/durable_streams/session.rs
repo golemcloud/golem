@@ -140,6 +140,7 @@ impl DurableStreamsHandler {
             }),
             auth_ctx: Some(AuthCtx::System.into()),
             caller: Some(caller.into()),
+            parent_invocation: None,
             environment_id: Some(route.route.environment_id.into()),
             config: vec![],
             component_owner_account_id: Some(route.route.account_id.into()),

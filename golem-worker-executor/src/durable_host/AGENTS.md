@@ -144,7 +144,14 @@ would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous
 stays. A synchronous import that waits for another agent must hold the calling invocation for its
 wait (`Worker::hold_invocation`), as the creating path of `upsert` does
 (`construct_wasm_rpc_resource`), so a call back from that agent is refused and not left to hang.
-`reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
+`reentrant-call` is permanent. Every call that requests an invocation (an awaited call, a trigger,
+a schedule and a create) also names its parent: `outgoing_parent_invocation()`, the invocation
+that the host call is attributed to (for a tool body its owner invocation, the same that
+`current_invocation_id()` gives), or `AgentWork` of the own agent. A schedule names it too,
+although its tree is empty. The target records it as `parent_invocation` in the invocation's
+payload; admission never reads it. It is computed when the call is made, like the caller, so
+replay and repair send the same parent. Only a trusted internal caller can set it.
+A target's `PendingBoundFull` is transient with a floor:
 `rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the
 inline, durable-wait or trap choice, on every retry path of invoke-and-await (streaming ones with
 `TaskRetry::AdmissionOnly`) and trigger. Guests see it as `remote-internal-error` only when the

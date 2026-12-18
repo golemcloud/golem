@@ -145,6 +145,7 @@ pub async fn invoke_tool(
                 None,
                 None,
                 None,
+                None,
                 false,
             )
             .await

@@ -2499,6 +2499,12 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
     )]
     .into_iter()
     .collect();
+    let parent = golem_common::base_model::ParentInvocation::Invocation(
+        golem_common::model::OwnedInvocationId::new(
+            golem_common::model::InvocationOwner::Agent(creator),
+            InvocationId(Uuid::from_u128(3)),
+        ),
+    );
     let caller = Caller::anonymous();
     let context = InvocationContextStack::fresh();
     let component_id = ComponentId(Uuid::from_u128(1));
@@ -2518,12 +2524,14 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
         idempotency_key: Some(key.clone()),
         invocation: None,
         ancestors: ancestors.clone(),
+        parent_invocation: Some(parent.clone()),
     };
     let create = |owner: &NewOwner, exclusive| CreateIntent::Create {
         owner: owner.clone(),
         exclusive,
         idempotency_key: Some(key.clone()),
         ancestors: ancestors.clone(),
+        parent_invocation: Some(parent.clone()),
     };
 
     assert_eq!(
@@ -2563,6 +2571,11 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
     assert_eq!(recorded_ancestors(invocation(&keyed)), ancestors);
     assert_eq!(recorded_ancestors(create(&unkeyed, true)), ancestors);
     assert!(recorded_ancestors(CreateIntent::Existing).is_empty());
+    let recorded_parent =
+        |intent: CreateIntent| intent.request(caller.clone(), &context).parent_invocation;
+    assert_eq!(recorded_parent(invocation(&keyed)), Some(parent.clone()));
+    assert_eq!(recorded_parent(create(&unkeyed, true)), Some(parent));
+    assert_eq!(recorded_parent(CreateIntent::Existing), None);
 }
 
 fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocationRef {

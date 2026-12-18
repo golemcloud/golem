@@ -80,6 +80,9 @@ message LaunchNewWorkerRequest {
   // The call-tree ancestry of the creating call, which the constructor runs with. Accepted only
   // from trusted internal callers; the worker service clears it for any other caller.
   golem.worker.InvocationAncestors ancestors = 15;
+  // The invocation whose code made the creating call, which the constructor records. Accepted
+  // only from trusted internal callers; the worker service clears it for any other caller.
+  optional golem.worker.ParentInvocation parent_invocation = 16;
 }
 
 message LaunchNewWorkerResponse {
@@ -222,6 +225,9 @@ message InvokeAgentRequest {
   // The call-tree ancestry of the invocation. Accepted only from trusted internal callers; the
   // worker service clears it for any other caller.
   golem.worker.InvocationAncestors ancestors = 20;
+  // The invocation whose code made the call. Accepted only from trusted internal callers; the
+  // worker service clears it for any other caller.
+  optional golem.worker.ParentInvocation parent_invocation = 21;
 }
 
 enum InvocationFreshnessDisposition {

@@ -163,6 +163,7 @@ impl PermitPressure {
             InvocationFreshnessDisposition::MayExist,
             CreateIntent::Create {
                 ancestors: Default::default(),
+                parent_invocation: None,
                 owner: NewOwner::keyed(self.component.id, name.clone()),
                 idempotency_key: None,
                 exclusive: false,
