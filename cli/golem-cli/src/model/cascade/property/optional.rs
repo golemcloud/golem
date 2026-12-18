@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::model::cascade::layer::Layer;
-use crate::model::cascade::property::Property;
+use crate::model::cascade::property::{Property, PropertyOrigin};
 use serde_derive::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +58,27 @@ impl<L: Layer, V> OptionalProperty<L, V> {
                 OptionalPropertyTraceElem::Skip { .. } => {}
             }
         }
+    }
+
+    /// Visits the resolved value. When the visit fails, the error carries the layer whose
+    /// override the value is.
+    pub fn try_for_each_resolved_value_mut<E>(
+        &mut self,
+        visit: impl FnOnce(&mut V) -> Result<(), E>,
+    ) -> Result<(), (E, Option<PropertyOrigin<'_, L>>)> {
+        let Some(value) = &mut self.value else {
+            return Ok(());
+        };
+        visit(value).map_err(|err| {
+            let origin = self.trace.iter().rev().find_map(|element| match element {
+                OptionalPropertyTraceElem::Override { id, selection, .. } => Some(PropertyOrigin {
+                    id,
+                    selection: selection.as_ref(),
+                }),
+                OptionalPropertyTraceElem::Skip { .. } => None,
+            });
+            (err, origin)
+        })
     }
 
     pub fn new(value: Option<V>) -> Self {

@@ -23,12 +23,12 @@ use crate::model::app::app_builder::{build_application, build_application_preloa
 use crate::model::app_raw;
 use crate::model::cascade::error::StoreGetValueError;
 use crate::model::cascade::layer::Layer;
-use crate::model::cascade::property::Property;
 use crate::model::cascade::property::json::JsonProperty;
 use crate::model::cascade::property::map::{MapMergeMode, MapProperty};
 use crate::model::cascade::property::optional::{OptionalProperty, OptionalPropertyTraceElem};
 use crate::model::cascade::property::tool_bindings::{ToolBindingState, ToolBindingsProperty};
 use crate::model::cascade::property::vec::{VecMergeMode, VecProperty};
+use crate::model::cascade::property::{Property, PropertyOrigin};
 use crate::model::cascade::store::Store;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::config::resolver::{ConfigFieldPlan, ConfigLayer, ConfigSchemaResolution};
@@ -1573,7 +1573,7 @@ impl Application {
                     ComponentLayerId::TemplateCustomPresets(template_name.clone());
                 let template_layer_props = self
                     .component_layer_store
-                    .value(
+                    .unfinished_value(
                         &template_layer_id,
                         &self.component_preset_selector,
                         &template_apply_ctx,
@@ -1821,7 +1821,7 @@ impl Application {
                 ComponentLayerId::TemplateCustomPresets(template_name.clone());
             let template = self
                 .component_layer_store
-                .value(
+                .unfinished_value(
                     &component_template_id,
                     &self.component_preset_selector,
                     &template_apply_context,
@@ -2484,6 +2484,7 @@ impl ComponentLayerApplyContext {
     fn new_template_env() -> minijinja::Environment<'static> {
         let mut env = minijinja::Environment::new();
         env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+        env.set_keep_trailing_newline(true);
 
         env.add_filter("to_snake_case", |str: &str| str.to_snake_case());
 
@@ -2610,7 +2611,7 @@ impl Layer for ComponentLayer {
 
     fn apply_onto_parent(
         &self,
-        ctx: &Self::ApplyContext,
+        _ctx: &Self::ApplyContext,
         selector: &Self::Selector,
         value: &mut Self::Value,
     ) -> Result<(), Self::ApplyError> {
@@ -2689,9 +2690,9 @@ impl Layer for ComponentLayer {
 
         for (input, preset) in property_layers_to_apply {
             let properties = &input.properties;
-            let template_env = ctx.template_env();
-            let template_ctx = self.id.is_template().then(|| ctx.template_context());
-            let template_ctx = template_ctx.as_ref();
+            // Each preset of a layer is traced on its own, so a value names the preset it came from.
+            let preset_selection = preset.clone();
+            let selection = preset_selection.as_ref();
 
             if let (Some(current), Some(declared)) = (
                 value.guest_language.value(),
@@ -2723,11 +2724,7 @@ impl Layer for ComponentLayer {
             value.component_wasm.apply_layer(
                 id,
                 selection,
-                properties
-                    .component_wasm
-                    .value()
-                    .render_or_clone(template_env, template_ctx)
-                    .map_err(|err| format!("Failed to render componentWasm: {}", err))?,
+                properties.component_wasm.value().clone(),
             );
 
             value.dependency_agents.apply_layer(
@@ -2735,11 +2732,7 @@ impl Layer for ComponentLayer {
                 selection,
                 (
                     VecMergeMode::Append,
-                    properties
-                        .dependency_agents
-                        .value()
-                        .render_or_clone(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render dependencies: {}", err))?,
+                    properties.dependency_agents.value().clone(),
                 ),
             );
 
@@ -2748,11 +2741,7 @@ impl Layer for ComponentLayer {
                 selection,
                 (
                     VecMergeMode::Append,
-                    properties
-                        .dependency_tools
-                        .value()
-                        .render_or_clone(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render dependencies: {}", err))?,
+                    properties.dependency_tools.value().clone(),
                 ),
             );
 
@@ -2761,11 +2750,7 @@ impl Layer for ComponentLayer {
                 selection,
                 (
                     properties.build_merge_mode.unwrap_or_default(),
-                    properties
-                        .build
-                        .value()
-                        .render_or_clone(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render build: {}", err))?,
+                    properties.build.value().clone(),
                 ),
             );
 
@@ -2774,25 +2759,14 @@ impl Layer for ComponentLayer {
                 selection,
                 (
                     MapMergeMode::Upsert,
-                    properties
-                        .custom_commands
-                        .value()
-                        .render_or_clone(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render customCommands: {}", err))?,
+                    properties.custom_commands.value().clone(),
                 ),
             );
 
             value.clean.apply_layer(
                 id,
                 selection,
-                (
-                    VecMergeMode::Append,
-                    properties
-                        .clean
-                        .value()
-                        .render_or_clone(template_env, template_ctx)
-                        .map_err(|err| format!("Failed to render clean: {}", err))?,
-                ),
+                (VecMergeMode::Append, properties.clean.value().clone()),
             );
 
             let owner_path = [
@@ -2876,6 +2850,66 @@ impl Layer for ComponentLayer {
         }
 
         Ok(())
+    }
+
+    fn finish_value(
+        ctx: &Self::ApplyContext,
+        value: &mut Self::Value,
+    ) -> Result<(), Self::ApplyError> {
+        fn failure(
+            field: &str,
+            (err, origin): (minijinja::Error, Option<PropertyOrigin<'_, ComponentLayer>>),
+        ) -> String {
+            let location = match origin {
+                Some(PropertyOrigin {
+                    id,
+                    selection: Some(preset),
+                }) => format!(" from {id} in preset '{preset}'"),
+                Some(PropertyOrigin {
+                    id,
+                    selection: None,
+                }) => format!(" from {id}"),
+                None => String::new(),
+            };
+            format!("Failed to render {field}{location}: {err}")
+        }
+
+        let env = ctx.template_env();
+        let template_ctx = &ctx.template_context();
+        fn render<T: TemplateRender<minijinja::Value>>(
+            env: &minijinja::Environment<'_>,
+            template_ctx: &minijinja::Value,
+            value: &mut T,
+        ) -> Result<(), minijinja::Error> {
+            *value = value.render(env, template_ctx)?;
+            Ok(())
+        }
+
+        let properties = &mut value.properties;
+        properties
+            .component_wasm
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("componentWasm", err))?;
+        properties
+            .dependency_agents
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("dependencies", err))?;
+        properties
+            .dependency_tools
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("dependencies", err))?;
+        properties
+            .build
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("build", err))?;
+        properties
+            .custom_commands
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("customCommands", err))?;
+        properties
+            .clean
+            .try_for_each_resolved_value_mut(|value| render(env, template_ctx, value))
+            .map_err(|err| failure("clean", err))
     }
 }
 
@@ -7343,6 +7377,355 @@ mod test {
     }
 
     #[test]
+    fn test_component_layers_render_template_variables() {
+        let source = indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+                componentPresets: release
+
+            components:
+              app:main:
+                dir: main
+                customCommands:
+                  copy:
+                    - command: cp "{{ golemTempDir }}/{{ componentName | to_snake_case }}.wasm" "{{ appRootDir }}/out.wasm"
+                  shell:
+                    - command: sh -c 'printf "%s" "${#NAME}"'
+                      env:
+                        LITERAL: |
+                          message
+                        RENDERED: |
+                          {{ componentName }}
+                presets:
+                  release:
+                    componentWasm: "{{ componentDir }}/release.wasm"
+                    customCommands:
+                      stage:
+                        - command: cp release.wasm "{{ componentName | to_kebab_case }}.wasm"
+        "# };
+
+        let (app, app_tmp_dir) = load_app_for_env(source, "local", &["release"]);
+
+        let component_name = parse_component_name("app:main");
+        let component = app.component(&component_name);
+        let app_root = fs::path_to_str(app.app_root_dir()).unwrap();
+        let golem_temp_dir = app.app_root_dir().join(super::TEMP_DIR);
+        let golem_temp = fs::path_to_str(&golem_temp_dir).unwrap();
+
+        assert_eq!(
+            component.custom_commands()["copy"][0].command,
+            format!("cp \"{golem_temp}/app_main.wasm\" \"{app_root}/out.wasm\"")
+        );
+        let shell = &component.custom_commands()["shell"][0];
+        assert_eq!(shell.command, r#"sh -c 'printf "%s" "${#NAME}"'"#);
+        assert_eq!(shell.env["LITERAL"], "message\n");
+        assert_eq!(shell.env["RENDERED"], "app:main\n");
+        assert_eq!(
+            component.custom_commands()["stage"][0].command,
+            "cp release.wasm \"app-main.wasm\""
+        );
+        assert_eq!(
+            component.wasm(),
+            app_tmp_dir.path().join("main").join("release.wasm")
+        );
+    }
+
+    #[test]
+    fn test_component_layer_render_error_names_the_preset() {
+        let errors = load_app_errors_with_selector(
+            indoc! { r#"
+                app: hello-app
+
+                environments:
+                  local:
+                    server: local
+
+                components:
+                  app:main:
+                    presets:
+                      first:
+                        componentWasm: first.wasm
+                      second:
+                        componentWasm: "{{ unknownVariable }}"
+            "# },
+            &selector("local", &["first", "second"]),
+        );
+
+        assert!(
+            errors.iter().any(|error| error.contains(
+                "Failed to render componentWasm from component:app:main:custom-presets in preset 'second'"
+            ) && error.contains("unknownVariable")),
+            "unexpected errors: {errors:?}"
+        );
+
+        let errors = load_app_errors(indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+
+            componentTemplates:
+              tpl:
+                clean:
+                  - "{{ unknownVariable }}"
+
+            components:
+              app:main:
+                templates: tpl
+                componentWasm: main.wasm
+        "# });
+
+        assert!(
+            errors.iter().any(|error| error
+                .contains("Failed to render clean from template:tpl:common")
+                && error.contains("unknownVariable")),
+            "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_colliding_rendered_js_module_names_are_rejected() {
+        let errors = load_app_errors(indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+
+            components:
+              app:main:
+                componentWasm: main.wasm
+                build:
+                  - generateQuickjsCrate: crate
+                    wit: wit
+                    jsModules:
+                      entry: first.js
+                      "{{ 'entry' }}": second.js
+        "# });
+
+        assert!(
+            errors.iter().any(|error| error.contains(
+                "Failed to render build from component:app:main:common: invalid operation: jsModules keys 'entry' and '{{ 'entry' }}' both render to module name 'entry'"
+            )),
+            "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_error_names_the_origin_after_a_prepend() {
+        let errors = load_app_errors_with_selector(
+            indoc! { r#"
+                app: hello-app
+
+                environments:
+                  local:
+                    server: local
+
+                components:
+                  app:main:
+                    componentWasm: main.wasm
+                    presets:
+                      first:
+                        build:
+                          - command: "{{ unknownVariable }}"
+                      second:
+                        buildMergeMode: prepend
+                        build:
+                          - command: echo valid
+            "# },
+            &selector("local", &["first", "second"]),
+        );
+
+        assert!(
+            errors.iter().any(|error| error.contains(
+                "Failed to render build from component:app:main:custom-presets in preset 'first'"
+            ) && error.contains("unknownVariable")),
+            "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_render_error_names_the_origin_behind_a_prepend() {
+        let errors = load_app_errors_with_selector(
+            indoc! { r#"
+                app: hello-app
+
+                environments:
+                  local:
+                    server: local
+
+                componentTemplates:
+                  tpl:
+                    build:
+                      - command: "{{ unknownVariable }}"
+
+                components:
+                  app:main:
+                    templates: tpl
+                    componentWasm: main.wasm
+                    presets:
+                      first:
+                        build:
+                          - command: echo appended
+                      second:
+                        buildMergeMode: prepend
+                        build:
+                          - command: echo prepended
+            "# },
+            &selector("local", &["first", "second"]),
+        );
+
+        assert!(
+            errors.iter().any(|error| error
+                .contains("Failed to render build from template:tpl:common:")
+                && error.contains("unknownVariable")),
+            "unexpected errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_provisioning_does_not_render_template_build_fields() {
+        let source = indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+
+            componentTemplates:
+              tpl:
+                componentWasm: "{{ unknownVariable }}"
+                env:
+                  FROM_TEMPLATE: template
+
+            components:
+              app:main:
+                templates: tpl
+                componentWasm: main.wasm
+
+            agents:
+              FooAgent:
+                templates: tpl
+
+            tools:
+              grep:
+                templates: tpl
+        "# };
+
+        let (app, app_tmp_dir) = load_app_for_env(source, "local", &[]);
+
+        let component_name = parse_component_name("app:main");
+        assert_eq!(
+            app.component(&component_name).wasm(),
+            app_tmp_dir.path().join("main.wasm")
+        );
+        with_resolved_agent(&app, "app:main", "FooAgent", |agent| {
+            assert_eq!(
+                agent.env().get("FROM_TEMPLATE").map(String::as_str),
+                Some("template")
+            );
+        });
+        let tool = app
+            .resolve_tool_provision(&ToolName::try_from("grep").unwrap(), &component_name)
+            .unwrap();
+        assert_eq!(
+            tool.properties.env.get("FROM_TEMPLATE").map(String::as_str),
+            Some("template")
+        );
+    }
+
+    #[test]
+    fn test_overridden_template_expressions_are_not_rendered() {
+        let source = indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+                componentPresets: release
+
+            components:
+              app:main:
+                componentWasm: "{{ unknownVariable }}"
+                build:
+                  - command: "{{ unknownVariable }}"
+                customCommands:
+                  copy:
+                    - command: "{{ unknownVariable }}"
+                presets:
+                  release:
+                    componentWasm: release.wasm
+                    buildMergeMode: replace
+                    build:
+                      - command: echo built
+                    customCommands:
+                      copy:
+                        - command: echo copied
+        "# };
+
+        let (app, app_tmp_dir) = load_app_for_env(source, "local", &["release"]);
+
+        let component_name = parse_component_name("app:main");
+        let component = app.component(&component_name);
+        assert_eq!(component.wasm(), app_tmp_dir.path().join("release.wasm"));
+        assert!(matches!(
+            component.build_commands().as_slice(),
+            [app_raw::BuildCommand::External(command)] if command.command == "echo built"
+        ));
+        assert_eq!(
+            component.custom_commands()["copy"][0].command,
+            "echo copied"
+        );
+    }
+
+    #[test]
+    fn test_surviving_template_values_render_once() {
+        let source = indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+                componentPresets: release
+
+            componentTemplates:
+              tpl:
+                build:
+                  - command: echo {{ "{{ componentName }}" }} {{ componentName }}
+
+            components:
+              app:main:
+                templates: tpl
+                componentWasm: main.wasm
+                presets:
+                  release:
+                    build:
+                      - command: echo {{ "{{ appRootDir }}" }}
+        "# };
+
+        let (app, _app_tmp_dir) = load_app_for_env(source, "local", &["release"]);
+
+        let component_name = parse_component_name("app:main");
+        let component = app.component(&component_name);
+        let commands = component
+            .build_commands()
+            .iter()
+            .map(|command| match command {
+                app_raw::BuildCommand::External(command) => command.command.as_str(),
+                other => panic!("unexpected build command: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            commands,
+            vec!["echo {{ componentName }} app:main", "echo {{ appRootDir }}"]
+        );
+    }
+
+    #[test]
     fn test_component_resolution_order_is_common_env_custom() {
         let source = indoc! { r#"
             app: hello-app
@@ -9808,40 +10191,6 @@ bridge:
             error.contains("app:provider")
                 && error.contains("cannot depend on its own guest bridge SDK")
         }));
-    }
-
-    #[test]
-    fn remote_tool_template_rejects_component_bound_variables() {
-        let source = indoc! { r#"
-            app: hello-app
-            environments:
-              local:
-                server: local
-            componentTemplates:
-              component-build:
-                componentWasm: "{{ componentDir }}/tool.wasm"
-            tools:
-              remote-tool:
-                release:
-                  account: publisher@example.com
-                  name: remote-tool
-                  version: "1.0.0"
-                templates: component-build
-        "# };
-
-        let (app, _) = load_app_for_env(source, "local", &[]);
-        let error = format!(
-            "{:#}",
-            app.resolve_remote_tool_provision(&ToolName::try_from("remote-tool").unwrap())
-                .unwrap_err()
-        );
-
-        for expected in ["componentDir", "component-build", "remote-tool"] {
-            assert!(
-                error.contains(expected),
-                "missing {expected:?} in {error:?}"
-            );
-        }
     }
 
     #[test]

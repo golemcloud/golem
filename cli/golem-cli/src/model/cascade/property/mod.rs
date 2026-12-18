@@ -20,6 +20,20 @@ pub mod vec;
 
 use crate::model::cascade::layer::Layer;
 
+/// The layer, and the selection it applied, that contributed a value which survived the cascade.
+pub struct PropertyOrigin<'a, L: Layer> {
+    pub id: &'a L::Id,
+    pub selection: Option<&'a L::AppliedSelection>,
+}
+
+impl<L: Layer> Clone for PropertyOrigin<'_, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Layer> Copy for PropertyOrigin<'_, L> {}
+
 pub trait Property<L: Layer> {
     type Value;
     type PropertyLayer;
