@@ -84,13 +84,15 @@ jobs:
     name: Deploy to Vercel
     needs: build
     runs-on: ubuntu-latest
-    # Skip deploy for PRs opened from forks: GitHub Actions does not expose
-    # repo secrets to fork PRs, so `vercel pull` would fail. The `build` job
-    # above still verifies the docs compile on every PR (including forks).
+    # Deploy only from the upstream repository: a fork has no Vercel project
+    # to deploy to. Also skip PRs opened from forks, because GitHub Actions
+    # does not expose repo secrets to them, so `vercel pull` would fail. The
+    # `build` job above still verifies the docs compile everywhere.
     if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      github.repository == 'golemcloud/golem' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     env:
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
