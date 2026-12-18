@@ -16,16 +16,11 @@ use super::schema_graph::{self, SchemaGraphRegistry};
 use super::{RustBridgeGenerator, RustBridgeMode, RustRuntimeConfig, dep};
 use crate::bridge_gen::parameter_naming::ParameterNaming;
 use crate::bridge_gen::tool_bridge_client_directory_name;
-use crate::bridge_gen::tool_common::{
-    command_path, field_names, global_surfaces, idx_to_usize, synthetic_agent_type,
-};
+use crate::bridge_gen::tool_common::{ToolPlan, idx_to_usize, synthetic_agent_type};
 use crate::sdk_overrides::{RustDependency, sdk_overrides, workspace_root};
 use anyhow::{Context, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
-use golem_common::schema::graph::{SchemaGraph, reachable_defs};
-use golem_common::schema::tool::canonical::{
-    CanonicalInputField, CanonicalSurfaceRef, record_schema_from_field_graphs,
-};
+use golem_common::schema::tool::canonical::{CanonicalInputField, CanonicalSurfaceRef};
 use golem_common::schema::tool::{CommandBody, CommandNode, Tool};
 use heck::ToUpperCamelCase;
 use proc_macro2::{Ident, Span, TokenStream};
@@ -38,7 +33,6 @@ use tracing::debug;
 struct ClientNode {
     index: usize,
     struct_name: String,
-    provided: Vec<CanonicalSurfaceRef>,
 }
 
 type CollectedNames = (
@@ -49,7 +43,7 @@ type CollectedNames = (
 
 /// Generates a Rust guest TOOL client crate.
 pub struct RustToolBridgeGenerator {
-    tool: Tool,
+    plan: ToolPlan,
     tool_name: String,
     rpc_tool_name: String,
     target_path: Utf8PathBuf,
@@ -83,8 +77,9 @@ impl RustToolBridgeGenerator {
             .first()
             .map(|node| node.name.clone())
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
-        let (clients, error_names, reserved) = collect_names(&tool, &tool_name)?;
-        let synthetic = synthetic_agent_type(&tool, &tool_name)?;
+        let plan = ToolPlan::new(tool, |_| anyhow!("child command index out of bounds"))?;
+        let (clients, error_names, reserved) = collect_names(&plan, &tool_name);
+        let synthetic = synthetic_agent_type(&plan, &tool_name)?;
         let inner = RustBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,
             target_path,
@@ -92,7 +87,7 @@ impl RustToolBridgeGenerator {
             reserved,
         )?;
         Ok(Self {
-            tool,
+            plan,
             tool_name,
             rpc_tool_name,
             target_path: target_path.to_path_buf(),
@@ -299,9 +294,9 @@ impl RustToolBridgeGenerator {
         let mut methods = Vec::new();
         for (index, is_accessor, ident) in planned {
             if is_accessor {
-                methods.push(self.accessor_method(index, client, ident)?);
+                methods.push(self.accessor_method(index, ident)?);
             } else {
-                methods.push(self.leaf_method(index, client, ident)?);
+                methods.push(self.leaf_method(index, ident)?);
             }
         }
         Ok(methods)
@@ -334,7 +329,6 @@ impl RustToolBridgeGenerator {
     fn accessor_method(
         &mut self,
         child_index: usize,
-        parent: &ClientNode,
         method_ident: Ident,
     ) -> anyhow::Result<TokenStream> {
         let child_client = self
@@ -349,11 +343,10 @@ impl RustToolBridgeGenerator {
         naming.reserve_many(["self", "stdin"]);
         let mut param_defs = Vec::new();
         let mut encodes = Vec::new();
-        for surface in global_surfaces(&self.tool, child_index)
-            .into_iter()
-            .filter(|surface| !parent.provided.contains(surface))
+        for field in self
+            .plan
+            .accessor_fields(child_index, |s| self.field(child_index, s))?
         {
-            let field = self.field(child_index, surface)?;
             let param_name = naming.fresh(self.inner.to_rust_ident(&field.name));
             let param_ident = ident(&param_name);
             let param_type = self.inner.type_reference(&field.type_, false)?;
@@ -380,7 +373,6 @@ impl RustToolBridgeGenerator {
     fn leaf_method(
         &mut self,
         command_index: usize,
-        client: &ClientNode,
         method_ident: Ident,
     ) -> anyhow::Result<TokenStream> {
         let node = self.node(command_index)?.clone();
@@ -389,11 +381,11 @@ impl RustToolBridgeGenerator {
             .as_ref()
             .context("leaf method needs command body")?;
         let doc = self.doc_attrs(&node.doc.summary, &node.doc.description);
-        let (provided_fields, remaining_fields) =
-            self.leaf_fields(command_index, &client.provided)?;
-        let mut all_fields = provided_fields.clone();
-        all_fields.extend(remaining_fields.clone());
-        let schema = self.record_schema(&all_fields)?;
+        let fields = self
+            .plan
+            .leaf_fields(command_index, |surface| self.field(command_index, surface))?;
+        let schema = self.plan.record_schema(&fields)?;
+        let remaining_fields = fields.remaining;
         let schema = schema_graph::graph_clone(self.schema_graphs.intern(schema));
 
         let mut naming = ParameterNaming::new();
@@ -422,8 +414,10 @@ impl RustToolBridgeGenerator {
             None => quote! { None },
         };
 
-        let path_tokens: Vec<_> = command_path(&self.tool, command_index)?
-            .into_iter()
+        let path_tokens: Vec<_> = self
+            .plan
+            .path(command_index)
+            .iter()
             .skip(1)
             .map(|segment| quote! { #segment.to_string() })
             .collect();
@@ -652,49 +646,6 @@ impl RustToolBridgeGenerator {
         }
     }
 
-    fn leaf_fields(
-        &self,
-        command_index: usize,
-        provided: &[CanonicalSurfaceRef],
-    ) -> anyhow::Result<(Vec<CanonicalInputField>, Vec<CanonicalInputField>)> {
-        let provided_fields = provided
-            .iter()
-            .map(|surface| self.field(command_index, *surface))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let provided_names = provided_fields
-            .iter()
-            .flat_map(field_names)
-            .collect::<BTreeSet<_>>();
-        let mut remaining = Vec::new();
-        for surface in self.tool.canonical_input_surfaces(command_index) {
-            let field = self.field(command_index, surface)?;
-            if provided.contains(&surface)
-                || field_names(&field)
-                    .into_iter()
-                    .any(|name| provided_names.contains(&name))
-            {
-                continue;
-            }
-            remaining.push(field);
-        }
-        Ok((provided_fields, remaining))
-    }
-
-    fn record_schema(&self, fields: &[CanonicalInputField]) -> anyhow::Result<SchemaGraph> {
-        let field_graphs = fields
-            .iter()
-            .map(|field| FieldGraph {
-                name: field.name.clone(),
-                graph: SchemaGraph {
-                    defs: reachable_defs(&self.tool.schema, &field.type_),
-                    root: field.type_.clone(),
-                },
-            })
-            .collect::<Vec<_>>();
-        record_schema_from_field_graphs(field_graphs.iter().map(|f| (f.name.as_str(), &f.graph)))
-            .map_err(|e| anyhow!("failed to build tool input record schema: {e}"))
-    }
-
     fn error_items(&mut self) -> anyhow::Result<Vec<TokenStream>> {
         let mut items = Vec::new();
         for (command_index, enum_name) in self.error_names.clone() {
@@ -750,7 +701,8 @@ impl RustToolBridgeGenerator {
     }
 
     fn node(&self, index: usize) -> anyhow::Result<&CommandNode> {
-        self.tool
+        self.plan
+            .tool
             .commands
             .nodes
             .get(index)
@@ -770,7 +722,8 @@ impl RustToolBridgeGenerator {
         command_index: usize,
         surface: CanonicalSurfaceRef,
     ) -> anyhow::Result<CanonicalInputField> {
-        self.tool
+        self.plan
+            .tool
             .canonical_field_for_surface(command_index, surface)
             .ok_or_else(|| {
                 anyhow!("canonical surface {surface:?} did not resolve for command {command_index}")
@@ -778,96 +731,28 @@ impl RustToolBridgeGenerator {
     }
 }
 
-struct FieldGraph {
-    name: String,
-    graph: SchemaGraph,
-}
-
-fn collect_names(tool: &Tool, tool_name: &str) -> anyhow::Result<CollectedNames> {
+fn collect_names(plan: &ToolPlan, tool_name: &str) -> CollectedNames {
     let mut clients = BTreeMap::new();
     let mut error_names = BTreeMap::new();
     let mut reserved = BTreeSet::new();
     let mut used = BTreeSet::new();
-    collect_node_names(
-        tool,
-        tool_name,
-        0,
-        Vec::new(),
-        Vec::new(),
-        &mut clients,
-        &mut error_names,
-        &mut used,
-        &mut reserved,
-    )?;
-    Ok((clients, error_names, reserved.into_iter().collect()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_node_names(
-    tool: &Tool,
-    tool_name: &str,
-    index: usize,
-    path: Vec<String>,
-    provided: Vec<CanonicalSurfaceRef>,
-    clients: &mut BTreeMap<usize, ClientNode>,
-    error_names: &mut BTreeMap<usize, String>,
-    used: &mut BTreeSet<String>,
-    reserved: &mut BTreeSet<String>,
-) -> anyhow::Result<()> {
-    let node = tool
-        .commands
-        .nodes
-        .get(index)
-        .context("command index out of bounds")?;
-    if !node.subcommands.is_empty() || index == 0 {
-        let struct_name = unique_name(client_struct_name(tool_name, &path), used);
-        reserved.insert(struct_name.clone());
-        clients.insert(
-            index,
-            ClientNode {
-                index,
-                struct_name,
-                provided: provided.clone(),
-            },
-        );
+    for (index, node, path) in plan.preorder() {
+        if !node.subcommands.is_empty() || index == 0 {
+            let struct_name = unique_name(client_struct_name(tool_name, path), &mut used);
+            reserved.insert(struct_name.clone());
+            clients.insert(index, ClientNode { index, struct_name });
+        }
+        if node
+            .body
+            .as_ref()
+            .is_some_and(|body| !body.errors.is_empty())
+        {
+            let error_name = unique_name(error_enum_name(tool_name, path), &mut used);
+            reserved.insert(error_name.clone());
+            error_names.insert(index, error_name);
+        }
     }
-    if node
-        .body
-        .as_ref()
-        .is_some_and(|body| !body.errors.is_empty())
-    {
-        let error_name = unique_name(error_enum_name(tool_name, &path), used);
-        reserved.insert(error_name.clone());
-        error_names.insert(index, error_name);
-    }
-    for child_index in &node.subcommands {
-        let child_index = idx_to_usize(*child_index)?;
-        let mut child_path = path.clone();
-        let child = tool
-            .commands
-            .nodes
-            .get(child_index)
-            .context("child command index out of bounds")?;
-        child_path.push(child.name.clone());
-        let mut child_provided = provided.clone();
-        child_provided.extend(
-            global_surfaces(tool, child_index)
-                .into_iter()
-                .filter(|surface| !provided.contains(surface)),
-        );
-        collect_node_names(
-            tool,
-            tool_name,
-            child_index,
-            child_path,
-            child_provided,
-            clients,
-            error_names,
-            used,
-            reserved,
-        )?;
-    }
-    Ok(())
+    (clients, error_names, reserved.into_iter().collect())
 }
 
 fn client_struct_name(tool_name: &str, path: &[String]) -> String {
@@ -922,184 +807,8 @@ fn ident(name: impl AsRef<str>) -> Ident {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::schema::graph::SchemaTypeDef;
-    use golem_common::schema::metadata::TypeId;
-    use golem_common::schema::schema_type::SchemaType;
-    use golem_common::schema::tool::{
-        BoolFlagShape, CommandBody, CommandIndex, CommandTree, Doc, ErrorCase, ErrorKind,
-        FlagShape, FlagSpec, Globals, OptionShape, OptionSpec, Positional, Positionals, ResultSpec,
-        StreamSpec, TailPositional,
-    };
+    use crate::bridge_gen::tool_test_fixture::grep_tool;
     use test_r::test;
-
-    fn doc(summary: &str) -> Doc {
-        Doc {
-            summary: summary.to_string(),
-            description: String::new(),
-            examples: vec![],
-        }
-    }
-
-    fn body() -> CommandBody {
-        CommandBody {
-            positionals: Positionals::default(),
-            options: vec![],
-            flags: vec![],
-            constraints: vec![],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: vec![],
-            annotations: None,
-        }
-    }
-
-    fn node(name: &str) -> CommandNode {
-        CommandNode {
-            name: name.to_string(),
-            aliases: vec![],
-            doc: doc(name),
-            http: None,
-            globals: Globals::default(),
-            subcommands: vec![],
-            body: None,
-        }
-    }
-
-    fn positional(name: &str, type_: SchemaType) -> Positional {
-        Positional {
-            name: name.to_string(),
-            doc: doc(name),
-            value_name: None,
-            type_,
-            default: None,
-            required: true,
-            accepts_stdio: false,
-        }
-    }
-
-    fn option(long: &str, shape: OptionShape) -> OptionSpec {
-        OptionSpec {
-            long: long.to_string(),
-            short: None,
-            aliases: vec![],
-            doc: doc(long),
-            value_name: None,
-            shape,
-            default: None,
-            required: false,
-            env_var: None,
-        }
-    }
-
-    fn flag(long: &str, shape: FlagShape) -> FlagSpec {
-        FlagSpec {
-            long: long.to_string(),
-            short: None,
-            aliases: vec![],
-            doc: doc(long),
-            shape,
-            env_var: None,
-        }
-    }
-
-    fn grep_tool() -> Tool {
-        let color_type = TypeId::from("color-mode");
-        let color_ref = SchemaType::ref_to(color_type.clone());
-        let mut root = node("grep");
-        root.globals = Globals {
-            options: vec![option("color", OptionShape::Scalar(color_ref))],
-            flags: vec![flag(
-                "case-sensitive",
-                FlagShape::BoolFlag(BoolFlagShape {
-                    default: false,
-                    negatable: false,
-                }),
-            )],
-        };
-        root.subcommands = vec![CommandIndex(1)];
-        root.body = Some(CommandBody {
-            positionals: Positionals {
-                fixed: vec![positional("pattern", SchemaType::string())],
-                tail: Some(TailPositional {
-                    name: "files".to_string(),
-                    doc: doc("files"),
-                    value_name: None,
-                    item_type: SchemaType::string(),
-                    min: 0,
-                    max: None,
-                    separator: None,
-                    verbatim: false,
-                    accepts_stdio: false,
-                }),
-            },
-            options: vec![option(
-                "max-count",
-                OptionShape::OptionalScalar(SchemaType::u32()),
-            )],
-            flags: vec![flag("verbosity", FlagShape::CountFlag(None))],
-            result: Some(ResultSpec {
-                type_: SchemaType::list(SchemaType::string()),
-                doc: doc("matches"),
-                formatters: vec![],
-                default_formatter: String::new(),
-            }),
-            errors: vec![
-                ErrorCase {
-                    name: "bad-pattern".to_string(),
-                    doc: doc("bad pattern"),
-                    kind: ErrorKind::UsageError,
-                    exit_code: 2,
-                    payload: Some(SchemaType::string()),
-                },
-                ErrorCase {
-                    name: "io".to_string(),
-                    doc: doc("io"),
-                    kind: ErrorKind::RuntimeError,
-                    exit_code: 1,
-                    payload: None,
-                },
-            ],
-            ..body()
-        });
-        let mut replace = node("replace");
-        replace.body = Some(CommandBody {
-            positionals: Positionals {
-                fixed: vec![
-                    positional("pattern", SchemaType::string()),
-                    positional("replacement", SchemaType::string()),
-                ],
-                tail: None,
-            },
-            stdout: Some(StreamSpec {
-                doc: doc("stdout"),
-                mime: vec![],
-                required: true,
-            }),
-            ..body()
-        });
-        Tool {
-            version: "1".to_string(),
-            requires_filesystem: false,
-            http_mount: None,
-            commands: CommandTree {
-                nodes: vec![root, replace],
-            },
-            schema: SchemaGraph {
-                defs: vec![SchemaTypeDef {
-                    id: color_type,
-                    name: None,
-                    body: SchemaType::r#enum(vec![
-                        "never".to_string(),
-                        "always".to_string(),
-                        "auto".to_string(),
-                    ]),
-                }],
-                root: SchemaType::record(vec![]),
-            },
-        }
-    }
 
     fn generate(tool: Tool, dir_name: &str) -> (tempfile::TempDir, Utf8PathBuf) {
         let dir = tempfile::TempDir::new().unwrap();

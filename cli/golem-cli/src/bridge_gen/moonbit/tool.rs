@@ -21,9 +21,7 @@ use super::{
     moonbit_char_option_literal, moonbit_string_literal,
 };
 use crate::bridge_gen::tool_bridge_client_directory_name;
-use crate::bridge_gen::tool_common::{
-    command_path, field_names, global_surfaces, idx_to_usize, synthetic_agent_type,
-};
+use crate::bridge_gen::tool_common::{ToolPlan, idx_to_usize, synthetic_agent_type};
 use crate::fs;
 use anyhow::{Context, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -40,7 +38,6 @@ use std::collections::{BTreeMap, BTreeSet};
 struct ClientNode {
     index: usize,
     struct_name: String,
-    provided: Vec<CanonicalSurfaceRef>,
 }
 
 type CollectedNames = (
@@ -51,7 +48,7 @@ type CollectedNames = (
 
 /// Generates a MoonBit guest tool-client module.
 pub struct MoonBitToolBridgeGenerator {
-    tool: Tool,
+    plan: ToolPlan,
     tool_name: String,
     rpc_tool_name: String,
     target_path: Utf8PathBuf,
@@ -79,9 +76,10 @@ impl MoonBitToolBridgeGenerator {
             .name()
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
-        let (clients, error_names, reserved) = collect_names(&tool, &tool_name)?;
-        let mut synthetic = synthetic_agent_type(&tool, &tool_name)?;
-        add_error_multimodal_collection_methods(&tool, &mut synthetic);
+        let plan = ToolPlan::new(tool, |_| anyhow!("child command index out of bounds"))?;
+        let (clients, error_names, reserved) = collect_names(&plan, &tool_name);
+        let mut synthetic = synthetic_agent_type(&plan, &tool_name)?;
+        add_error_multimodal_collection_methods(&plan.tool, &mut synthetic);
         let inner = MoonBitBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,
             target_path,
@@ -89,7 +87,7 @@ impl MoonBitToolBridgeGenerator {
             reserved,
         )?;
         Ok(Self {
-            tool,
+            plan,
             tool_name,
             rpc_tool_name,
             target_path: target_path.to_path_buf(),
@@ -256,11 +254,9 @@ impl MoonBitToolBridgeGenerator {
             .cloned()
             .context("missing child client")?;
         let child = self.node(child_index)?.clone();
-        let fields = global_surfaces(&self.tool, child_index)
-            .into_iter()
-            .filter(|surface| !parent.provided.contains(surface))
-            .map(|surface| self.field(child_index, surface))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let fields = self
+            .plan
+            .accessor_fields(child_index, |s| self.field(child_index, s))?;
         let param_names = self.param_names(&fields);
         let params = self.param_decls(&fields, &param_names)?;
 
@@ -318,7 +314,10 @@ impl MoonBitToolBridgeGenerator {
             .body
             .as_ref()
             .context("leaf method needs command body")?;
-        let (_, remaining_fields) = self.leaf_fields(command_index, &client.provided)?;
+        let remaining_fields = self
+            .plan
+            .leaf_fields(command_index, |s| self.field(command_index, s))?
+            .remaining;
         let model = self.canonical_model_expr(command_index)?;
         let param_names = self.param_names(&remaining_fields);
         let mut params = self.param_decls(&remaining_fields, &param_names)?;
@@ -391,12 +390,7 @@ impl MoonBitToolBridgeGenerator {
         writer.dedent();
         writer.line("}");
 
-        let path = moonbit_string_array(
-            &command_path(&self.tool, command_index)?
-                .into_iter()
-                .skip(1)
-                .collect::<Vec<_>>(),
-        );
+        let path = moonbit_string_array(&self.plan.path(command_index)[1..]);
         let error_decoder = if body.errors.is_empty() {
             "fn(_, _) { None }".to_string()
         } else {
@@ -521,8 +515,8 @@ impl MoonBitToolBridgeGenerator {
             // no `Eq`, so an error that carries one cannot derive it.
             let mut comparable = true;
             for payload in body.errors.iter().filter_map(|case| case.payload.as_ref()) {
-                if contains_stream_in_graph(&self.tool.schema, payload)
-                    || find_host_managed_type(&self.tool.schema, payload)?.is_some()
+                if contains_stream_in_graph(&self.plan.tool.schema, payload)
+                    || find_host_managed_type(&self.plan.tool.schema, payload)?.is_some()
                 {
                     comparable = false;
                 }
@@ -638,6 +632,7 @@ impl MoonBitToolBridgeGenerator {
 
     fn canonical_model_expr(&self, command_index: usize) -> anyhow::Result<String> {
         let model = self
+            .plan
             .tool
             .canonical_input_model(command_index)
             .map_err(|error| anyhow!("failed to build canonical tool input model: {error}"))?;
@@ -646,7 +641,7 @@ impl MoonBitToolBridgeGenerator {
             .iter()
             .map(|field| FieldGraph {
                 graph: SchemaGraph {
-                    defs: reachable_defs(&self.tool.schema, &field.type_),
+                    defs: reachable_defs(&self.plan.tool.schema, &field.type_),
                     root: field.type_.clone(),
                 },
             })
@@ -670,34 +665,6 @@ impl MoonBitToolBridgeGenerator {
             "@tool.CanonicalInputModel::{{ fields: [{field_exprs}], record_graph: {} }}",
             emit_schema_graph_literal(&model.record_schema)
         ))
-    }
-
-    fn leaf_fields(
-        &self,
-        command_index: usize,
-        provided: &[CanonicalSurfaceRef],
-    ) -> anyhow::Result<(Vec<CanonicalInputField>, Vec<CanonicalInputField>)> {
-        let provided_fields = provided
-            .iter()
-            .map(|surface| self.field(command_index, *surface))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let provided_names = provided_fields
-            .iter()
-            .flat_map(field_names)
-            .collect::<BTreeSet<_>>();
-        let mut remaining = Vec::new();
-        for surface in self.tool.canonical_input_surfaces(command_index) {
-            let field = self.field(command_index, surface)?;
-            if provided.contains(&surface)
-                || field_names(&field)
-                    .into_iter()
-                    .any(|name| provided_names.contains(&name))
-            {
-                continue;
-            }
-            remaining.push(field);
-        }
-        Ok((provided_fields, remaining))
     }
 
     fn param_names(&self, fields: &[CanonicalInputField]) -> Vec<String> {
@@ -775,7 +742,8 @@ impl MoonBitToolBridgeGenerator {
     }
 
     fn node(&self, index: usize) -> anyhow::Result<&CommandNode> {
-        self.tool
+        self.plan
+            .tool
             .commands
             .nodes
             .get(index)
@@ -795,7 +763,8 @@ impl MoonBitToolBridgeGenerator {
         command_index: usize,
         surface: CanonicalSurfaceRef,
     ) -> anyhow::Result<CanonicalInputField> {
-        self.tool
+        self.plan
+            .tool
             .canonical_field_for_surface(command_index, surface)
             .ok_or_else(|| {
                 anyhow!("canonical surface {surface:?} did not resolve for command {command_index}")
@@ -885,7 +854,7 @@ fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn collect_names(tool: &Tool, tool_name: &str) -> anyhow::Result<CollectedNames> {
+fn collect_names(plan: &ToolPlan, tool_name: &str) -> CollectedNames {
     let mut clients = BTreeMap::new();
     let mut error_names = BTreeMap::new();
     let mut reserved = BTreeSet::new();
@@ -893,86 +862,23 @@ fn collect_names(tool: &Tool, tool_name: &str) -> anyhow::Result<CollectedNames>
         .into_iter()
         .map(str::to_string)
         .collect();
-    collect_node_names(
-        tool,
-        tool_name,
-        0,
-        Vec::new(),
-        Vec::new(),
-        &mut clients,
-        &mut error_names,
-        &mut used,
-        &mut reserved,
-    )?;
-    Ok((clients, error_names, reserved.into_iter().collect()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_node_names(
-    tool: &Tool,
-    tool_name: &str,
-    index: usize,
-    path: Vec<String>,
-    provided: Vec<CanonicalSurfaceRef>,
-    clients: &mut BTreeMap<usize, ClientNode>,
-    error_names: &mut BTreeMap<usize, String>,
-    used: &mut BTreeSet<String>,
-    reserved: &mut BTreeSet<String>,
-) -> anyhow::Result<()> {
-    let node = tool
-        .commands
-        .nodes
-        .get(index)
-        .context("command index out of bounds")?;
-    if !node.subcommands.is_empty() || index == 0 {
-        let struct_name = unique_name(client_struct_name(tool_name, &path), used);
-        reserved.insert(struct_name.clone());
-        clients.insert(
-            index,
-            ClientNode {
-                index,
-                struct_name,
-                provided: provided.clone(),
-            },
-        );
+    for (index, node, path) in plan.preorder() {
+        if !node.subcommands.is_empty() || index == 0 {
+            let struct_name = unique_name(client_struct_name(tool_name, path), &mut used);
+            reserved.insert(struct_name.clone());
+            clients.insert(index, ClientNode { index, struct_name });
+        }
+        if node
+            .body
+            .as_ref()
+            .is_some_and(|body| !body.errors.is_empty())
+        {
+            let error_name = unique_name(error_enum_name(tool_name, path), &mut used);
+            reserved.insert(error_name.clone());
+            error_names.insert(index, error_name);
+        }
     }
-    if node
-        .body
-        .as_ref()
-        .is_some_and(|body| !body.errors.is_empty())
-    {
-        let error_name = unique_name(error_enum_name(tool_name, &path), used);
-        reserved.insert(error_name.clone());
-        error_names.insert(index, error_name);
-    }
-    for child_index in &node.subcommands {
-        let child_index = idx_to_usize(*child_index)?;
-        let child = tool
-            .commands
-            .nodes
-            .get(child_index)
-            .context("child command index out of bounds")?;
-        let mut child_path = path.clone();
-        child_path.push(child.name.clone());
-        let mut child_provided = provided.clone();
-        child_provided.extend(
-            global_surfaces(tool, child_index)
-                .into_iter()
-                .filter(|surface| !provided.contains(surface)),
-        );
-        collect_node_names(
-            tool,
-            tool_name,
-            child_index,
-            child_path,
-            child_provided,
-            clients,
-            error_names,
-            used,
-            reserved,
-        )?;
-    }
-    Ok(())
+    (clients, error_names, reserved.into_iter().collect())
 }
 
 fn client_struct_name(tool_name: &str, path: &[String]) -> String {

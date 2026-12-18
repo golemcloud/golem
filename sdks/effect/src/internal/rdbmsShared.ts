@@ -9,7 +9,7 @@
  * @internal
  * @since 1.5.0
  */
-import { Effect } from "effect"
+import { Effect, type Scope, type Semaphore } from "effect"
 import {
   AuthenticationError,
   ConnectionError,
@@ -48,9 +48,30 @@ export const hostCall = <A, E>(
  * holds the transaction until it is read to the end or dropped, so a stream
  * that ends early must be dropped before the transaction can continue.
  */
-export const dropHostResource = (resource: unknown): void => {
+const dropHostResource = (resource: unknown): void => {
   ;(resource as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.()
 }
+
+/**
+ * Both waits are interruptible, but finalizer registration is protected.
+ * The stream scope runs finalizers in reverse order: drop the stream before
+ * another query can take the permit, even if reading the columns fails.
+ */
+export const acquireResultStream = <A>(
+  lock: Semaphore.Semaphore,
+  open: () => Promise<A>,
+  onError: (cause: unknown) => SqlError,
+): Effect.Effect<A, SqlError, Scope.Scope> =>
+  Effect.andThen(
+    lock.takeScoped(1),
+    Effect.acquireRelease(
+      hostCall(open, onError),
+      (stream) => Effect.sync(() => dropHostResource(stream)),
+      {
+        interruptible: true,
+      },
+    ),
+  )
 
 // ---------------------------------------------------------------------------
 // Read-vs-write SQL classification
