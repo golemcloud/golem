@@ -12,11 +12,10 @@ const assets = rust.match(/const VIEWER_SCRIPTS: &[\s\S]*?= &\[([\s\S]*?)\];/)[1
 const script = [...assets.matchAll(/include_str!\("([^"]+)"\)/g)]
   .map(([, path]) => readFileSync(new URL(path, source), 'utf8'))
   .join('\n');
-function viewer(exportMode = false) {
-  const context = {};
+function viewer(exportMode = false, context = {}) {
   const model = runInNewContext(
     script +
-      '\n({ normalize, parseDump, exportEntries, buildRelationships, buildTree, traceOutcome, kindInfo, isHint, setExport: v => EXPORT = v })',
+      '\n({ normalize, parseDump, exportEntries, buildRelationships, buildTree, traceOutcome, kindInfo, isHint, buildGraph, graphChips, renderExportBanner, renderNodeEl, shownAgent, initExport, setExport: v => EXPORT = v, setGraph: g => GRAPH = g, graph: () => GRAPH })',
     context
   );
   model.setExport(exportMode);
@@ -449,4 +448,293 @@ test('default obfuscated reports join full tokens and kept anchors without discl
   assert.equal(model.eventOf.get(8).owner, null);
   assert.equal(model.invocations[0].span, undefined);
   assert.equal(model.invocations[0].context.token, 'context:hidden');
+});
+
+test('graph marks come from the links: caller Start and End, the callee entry, and nothing else', () => {
+  const v = viewer(true);
+  const id = (n) => `0000002a-0000-8000-8000-${String(n).padStart(12, '0')}`;
+  const report = (index, kind, startIndex) => ({
+    index,
+    kind,
+    timestamp: timestamp(index),
+    body:
+      startIndex == null
+        ? undefined
+        : {
+            kind: 'record',
+            fields: [{ name: 'startIndex', value: { kind: 'number', value: startIndex } }],
+          },
+  });
+  const agent = (n, agentType, depth, entries, links) => ({
+    agent: { agent: agentType ? { agentId: id(n), agentType } : { agentId: id(n) }, depth },
+    entries,
+    links,
+  });
+  const graph = v.buildGraph([
+    agent(
+      1,
+      'Root',
+      0,
+      [
+        report(3, 'Start'),
+        report(4, 'End', 3),
+        report(5, 'End', 3),
+        report(6, 'Cancelled', 3),
+        report(7, 'Start'),
+        report(9, 'End', 7),
+      ],
+      [
+        {
+          target: id(2),
+          oplogIndex: 3,
+          kind: 'rpcInvoke',
+          pairing: { kind: 'paired', calleeIndex: 2 },
+        },
+        {
+          target: id(2),
+          oplogIndex: 7,
+          kind: 'rpcInvoke',
+          pairing: { kind: 'notPaired', reason: 'noMatch' },
+        },
+        {
+          target: id(4),
+          oplogIndex: 8,
+          kind: 'rpcInvoke',
+          notExported: 'depth',
+          pairing: { kind: 'notPaired', reason: 'notExported' },
+        },
+      ]
+    ),
+    agent(2, 'Relay', 1, [report(2, 'AgentInvocationStarted'), report(3, 'Start')], []),
+    agent(3, null, 1, [report(2, 'AgentInvocationStarted'), report(5, 'End', 3)], []),
+  ]);
+  const types = (agentIndex, index) =>
+    [...(graph.marks[agentIndex].get(index) || [])].map((m) => m.type);
+  const paired = graph.marks[0].get(3).find((m) => m.type === 'paired');
+  assert.deepEqual(types(0, 3), ['link', 'paired']);
+  assert.equal(paired.target, 1);
+  assert.equal(paired.index, 2);
+  // A reverted End and the End that replaces it both close the same Start.
+  assert.deepEqual(types(0, 4), ['paired']);
+  assert.deepEqual(types(0, 5), ['paired']);
+  assert.equal(graph.marks[0].get(4)[0].index, 2);
+  assert.deepEqual(types(0, 6), []);
+  assert.deepEqual(types(0, 7), ['link', 'notPaired']);
+  assert.deepEqual(types(0, 9), []);
+  assert.equal(graph.marks[0].get(3)[0].target, 1);
+  assert.equal(graph.marks[0].get(8)[0].target, null);
+  assert.deepEqual(types(0, 8), ['link', 'notPaired']);
+  const caller = graph.marks[1].get(2);
+  assert.deepEqual(
+    [...caller].map((m) => [m.type, m.target, m.index]),
+    [['caller', 0, 3]]
+  );
+  assert.deepEqual(types(1, 3), []);
+  assert.equal(graph.marks[2].size, 0);
+  assert.equal(graph.label(id(1)), `Root[${id(1)}]`);
+  assert.equal(graph.label(id(4)), id(4));
+  assert.equal(graph.short(id(2)), 'Relay[…00000002]');
+  assert.equal(graph.short(id(3)), '…00000003');
+});
+
+// A small DOM for the parts of the export viewer that build elements with `h`.
+function fakeDocument() {
+  const byId = new Map();
+  class Text {
+    constructor(text) {
+      this.nodeType = 3;
+      this.textContent = String(text);
+    }
+  }
+  class Element {
+    constructor(tag) {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.attributes = {};
+      this.listeners = {};
+      this.dataset = {};
+      this.style = { cssText: '', setProperty() {} };
+      const classes = new Set();
+      this.classes = classes;
+      this.classList = {
+        add: (...names) => names.forEach((c) => classes.add(c)),
+        remove: (...names) => names.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c),
+      };
+    }
+    set className(value) {
+      this.classes.clear();
+      value
+        .split(/\s+/)
+        .filter(Boolean)
+        .forEach((c) => this.classes.add(c));
+    }
+    setAttribute(key, value) {
+      this.attributes[key] = String(value);
+      if (key === 'id') byId.set(value, this);
+    }
+    addEventListener(type, listener) {
+      (this.listeners[type] ||= []).push(listener);
+    }
+    append(...nodes) {
+      for (const node of nodes) this.children.push(node.nodeType ? node : new Text(node));
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    get textContent() {
+      return this.children.map((child) => child.textContent).join('');
+    }
+    // Every element below this one that has the class.
+    find(className) {
+      const found = [];
+      const walk = (el) =>
+        el.children.forEach((child) => {
+          if (child.nodeType !== 1) return;
+          if (child.classes.has(className)) found.push(child);
+          walk(child);
+        });
+      walk(this);
+      return found;
+    }
+  }
+  const document = {
+    createElement: (tag) => new Element(tag),
+    createTextNode: (text) => new Text(text),
+    querySelector: (selector) => byId.get(selector.replace(/^#/, '')) || null,
+  };
+  for (const id of ['app', 'exportbanner']) document.createElement('div').setAttribute('id', id);
+  return document;
+}
+
+function graphViewer() {
+  const document = fakeDocument();
+  const v = viewer(true, { document, URLSearchParams });
+  const id = (n) => `0000002a-0000-8000-8000-${String(n).padStart(12, '0')}`;
+  const report = (index, kind) => ({
+    index,
+    kind,
+    timestamp: timestamp(index),
+    body: { kind: 'record', fields: [] },
+  });
+  const agents = [
+    {
+      agent: { agent: { agentId: id(1), agentType: 'Root' }, depth: 0 },
+      entries: [report(1, 'Create'), report(3, 'Log')],
+      links: [
+        {
+          target: id(2),
+          oplogIndex: 3,
+          kind: 'rpcInvoke',
+          pairing: { kind: 'paired', calleeIndex: 2 },
+        },
+        {
+          target: id(2),
+          oplogIndex: 3,
+          kind: 'rpcActivate',
+          notExported: 'replaced',
+          pairing: { kind: 'notPaired', reason: 'notExported' },
+        },
+      ],
+    },
+    {
+      agent: { agent: { agentId: id(2), agentType: 'Relay' }, depth: 1 },
+      entries: [report(2, 'Log')],
+      links: [],
+    },
+  ];
+  const graph = v.buildGraph(agents);
+  graph.selected = 0;
+  v.setGraph(graph);
+  return { v, document, id, agents, graph };
+}
+
+test('graph chips: a call to an exported agent links, a not exported call to it does not', () => {
+  const { v, id } = graphViewer();
+  const chips = v.graphChips([3]);
+  const byText = (text) => chips.find((chip) => chip.textContent.startsWith(text));
+  const go = byText('rpcInvoke → Relay[');
+  assert.equal(go.tagName, 'BUTTON');
+  assert.equal(go.attributes['aria-label'], `rpcInvoke → Relay[${id(2)}] · show this agent`);
+  assert.equal(byText('→ Relay[').tagName, 'BUTTON');
+  const replaced = byText('rpcActivate → Relay[');
+  assert.equal(replaced.tagName, 'SPAN');
+  assert.match(replaced.textContent, /not exported: replaced/);
+  assert.equal(byText('not paired: notExported').tagName, 'SPAN');
+});
+
+test('graph chips render on their own line of the row of their entry', () => {
+  const { v } = graphViewer();
+  const entries = v.normalize(
+    { entries: v.exportEntries(graphViewer().agents[0].entries) },
+    { exportMode: true }
+  );
+  const model = v.buildRelationships(entries);
+  const { nodeOf } = v.buildTree(entries, model);
+  const row = (index) => v.renderNodeEl(nodeOf.get(index), { ts: null });
+  const [line] = row(3).find('graphchips');
+  assert.equal(line.children.length, 4);
+  assert.equal(row(1).find('graphchips').length, 0);
+});
+
+test('the graph banner names the mode and lists the graph coverage with keyboard links', () => {
+  const { v, document, id } = graphViewer();
+  const list = { shown: [], discovered: 0 };
+  const coverage = {
+    hydrationFailures: {
+      shown: [{ agentId: id(2), index: 2, kind: 'Log', size: 9, reason: 'tooLarge' }],
+      discovered: 1,
+    },
+    startUnknown: list,
+    schemaLessRpcValues: list,
+    hostTypeMismatches: list,
+    notes: [],
+    incomplete: true,
+    followRpc: { requested: 2, reached: 1 },
+    truncatedAgents: list,
+    notExported: { shown: [], discovered: 3 },
+    linksUnknown: list,
+    notPaired: list,
+  };
+  v.renderExportBanner({ obfuscate: false }, coverage);
+  const banner = document.querySelector('#exportbanner');
+  assert.match(banner.textContent, /^Report in clear · customer values are shown as recorded/);
+  assert.doesNotMatch(banner.textContent, /Obfuscated|tokens/);
+  assert.match(banner.textContent, /followed RPC depth: 1 of 2/);
+  assert.match(banner.textContent, /links not exported: 3/);
+  assert.match(banner.textContent, new RegExp(`Relay\\[${id(2)}\\] #2 Log`));
+  for (const link of banner.find('idxlink')) assert.equal(link.tagName, 'BUTTON');
+  v.renderExportBanner({ obfuscate: true }, coverage);
+  assert.match(banner.textContent, /^Obfuscated report · customer values are tokens/);
+});
+
+test('a graph page opens the agent that its URL names', () => {
+  const document = fakeDocument();
+  document.createElement('select').setAttribute('id', 'h-agentpick');
+  const { id, agents } = graphViewer();
+  const open = (search) => {
+    const shown = [];
+    const context = { document, URLSearchParams, location: { search, hash: '#e2' } };
+    const v = viewer(true, context);
+    context.renderAgentPicker = () => {};
+    context.setEntries = (entries) => shown.push(entries.map((e) => e.index));
+    v.initExport({ mode: 'export', header: {}, agents });
+    return { selected: v.graph().selected, shown, picker: document.querySelector('#h-agentpick') };
+  };
+  const callee = open(`?agent=${id(2)}`);
+  assert.equal(callee.selected, 1);
+  assert.equal(callee.picker.value, '1');
+  assert.deepEqual(callee.shown, [[2]]);
+  const root = open('');
+  assert.equal(root.selected, 0);
+  assert.deepEqual(root.shown, [[1, 3]]);
+});
+
+test('the URL names the shown agent of a graph page', () => {
+  const { v, id } = graphViewer();
+  assert.equal(v.shownAgent(`?agent=${id(2)}`), 1);
+  assert.equal(v.shownAgent(''), 0);
+  assert.equal(v.shownAgent(`?agent=${id(9)}`), 0);
 });

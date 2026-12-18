@@ -159,7 +159,7 @@ pub struct AgentCommandHandler {
 
 /// Above this many embedded entries the static viewer page becomes slow to open, so the command
 /// points at the served viewer.
-const STATIC_VIEWER_ENTRY_WARNING_THRESHOLD: usize = 20_000;
+pub(super) const STATIC_VIEWER_ENTRY_WARNING_THRESHOLD: usize = 20_000;
 
 impl AgentCommandHandler {
     pub fn new(ctx: Arc<Context>) -> Self {
@@ -994,6 +994,7 @@ impl AgentCommandHandler {
         viewer: OplogViewerArgs,
         export: OplogExportArgs,
     ) -> anyhow::Result<()> {
+        check_oplog_viewer(&viewer, &export)?;
         self.ctx.silence_app_context_init().await;
         // `--follow-rpc` without `--obfuscate` gives the raw graph export.
         let export_path = export.obfuscate || export.follow_rpc.is_some();
@@ -1031,6 +1032,7 @@ impl AgentCommandHandler {
                         max_agents: export.max_agents.unwrap_or(DEFAULT_MAX_AGENTS),
                     },
                     export.obfuscate,
+                    viewer,
                 )
                 .await;
             }
@@ -4456,14 +4458,25 @@ fn validate_ordinary_agent_type(agent_type: &AgentTypeSchema) -> anyhow::Result<
     Ok(())
 }
 
+/// Refuses `--serve` with `--follow-rpc`: the served viewer shows one agent only.
+fn check_oplog_viewer(viewer: &OplogViewerArgs, export: &OplogExportArgs) -> anyhow::Result<()> {
+    if viewer.serve && export.follow_rpc.is_some() {
+        anyhow::bail!(
+            "`--serve` does not support `--follow-rpc`. Use `--html FILE` to view a graph export."
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AgentListCursor, AgentListMode, AgentUpdateMode, PageScanGrant, PageScanRequest,
-        ScanCursor, apply_list_mode_filter, default_file_output_name, is_selected_update_attempt,
-        parse_agent_id_address, parse_agent_key, parse_method_argument_schema_value,
-        parse_method_parameters_with_error_table, pending_update_progress, read_page,
-        redeploy_parameters, render_revert_command, split_agent_id, validate_ordinary_agent_type,
+        ScanCursor, apply_list_mode_filter, check_oplog_viewer, default_file_output_name,
+        is_selected_update_attempt, parse_agent_id_address, parse_agent_key,
+        parse_method_argument_schema_value, parse_method_parameters_with_error_table,
+        pending_update_progress, read_page, redeploy_parameters, render_revert_command,
+        split_agent_id, validate_ordinary_agent_type,
     };
     use crate::agent_id_display::SourceLanguage;
     use crate::context::GlobalEnvironmentSelector;
@@ -5635,5 +5648,51 @@ mod tests {
             ])),
             r#"[{tag: "text", value: "foo"}, {tag: "image", value: [1, 2, 3]}]"#,
         );
+    }
+
+    fn parse_oplog_flags(
+        extra: &[&str],
+    ) -> (
+        crate::command::shared_args::OplogViewerArgs,
+        crate::command::shared_args::OplogExportArgs,
+    ) {
+        use clap::Parser;
+        let command = crate::command::GolemCliCommand::try_parse_from(
+            ["golem", "agent", "oplog", "A(\"x\")"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+        .unwrap_or_else(|error| panic!("{extra:?}: {error}"));
+        match command.subcommand {
+            crate::command::GolemCliSubcommand::Agent {
+                subcommand: crate::command::worker::AgentSubcommand::Oplog { viewer, export, .. },
+            } => (viewer, export),
+            _ => panic!("expected agent oplog"),
+        }
+    }
+
+    #[test]
+    fn oplog_serve_rejects_follow_rpc() {
+        for obfuscate in [false, true] {
+            let mut serve = vec!["--follow-rpc", "--serve"];
+            let mut html = vec!["--follow-rpc=2", "--html", "graph.html"];
+            if obfuscate {
+                serve.push("--obfuscate");
+                html.push("--obfuscate");
+            }
+            let (viewer, export) = parse_oplog_flags(&serve);
+            assert_eq!(
+                check_oplog_viewer(&viewer, &export)
+                    .unwrap_err()
+                    .to_string(),
+                "`--serve` does not support `--follow-rpc`. Use `--html FILE` to view a graph export.",
+                "{serve:?}"
+            );
+            let (viewer, export) = parse_oplog_flags(&html);
+            assert_eq!(export.follow_rpc, Some(2));
+            check_oplog_viewer(&viewer, &export).unwrap();
+        }
+        let (viewer, export) = parse_oplog_flags(&["--obfuscate", "--serve"]);
+        check_oplog_viewer(&viewer, &export).unwrap();
     }
 }

@@ -16,17 +16,20 @@
 
 use crate::command::shared_args::{OplogExportArgs, OplogViewerArgs};
 use crate::command_handler::Handlers;
+use crate::command_handler::agent::STATIC_VIEWER_ENTRY_WARNING_THRESHOLD;
 use crate::command_handler::agent::oplog_serve::open_in_browser;
+use crate::command_handler::log::CommandOutput;
 use crate::context::Context;
 use crate::error::service::{MapServiceError, ServiceError, ServiceErrorKind};
 use crate::fs;
-use crate::log::{LogColorize, log_action, log_warn};
+use crate::log::{LogColorize, log_action, log_warn, logln};
 use crate::model::agent::RawAgentId;
 use crate::model::agent::oplog_export_view::{
     AgentOplogExportAgentView, AgentOplogExportCoverageView, AgentOplogExportEntryView,
-    AgentOplogExportHeaderView, AgentOplogExportLinkView,
+    AgentOplogExportHeaderView, AgentOplogExportLinkView, OplogGraphCollector,
 };
 use crate::model::agent::oplog_html::OplogExportHtmlWriter;
+use crate::model::text_format::TextOutput;
 use crate::oplog_export::export::{
     OplogExportError, OplogExportOptions, OplogExportSink, OplogPage, OplogRange, OplogRangePage,
     OplogReads, ReadError, export_oplog, export_oplog_range,
@@ -45,7 +48,7 @@ use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogCursor, OplogScanAllowance, PublicOplogEntryWithIndex};
 use jiff::Timestamp;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -207,7 +210,7 @@ pub fn export_options(
     }
 }
 
-/// Prints the documents of an export and writes its HTML page.
+/// Prints the documents of the export of one agent and writes its HTML page.
 struct CliExportSink {
     ctx: Arc<Context>,
     print: bool,
@@ -231,25 +234,12 @@ impl OplogExportSink for CliExportSink {
         Ok(())
     }
 
-    fn agent(&mut self, agent: &ReportAgentDocument) -> anyhow::Result<()> {
-        if self.html.is_some() {
-            anyhow::bail!("The HTML viewer shows one agent only");
-        }
-        if self.print {
-            self.ctx
-                .log_handler()
-                .log_output(AgentOplogExportAgentView(agent.clone()))?;
-        }
-        Ok(())
+    fn agent(&mut self, _agent: &ReportAgentDocument) -> anyhow::Result<()> {
+        anyhow::bail!("the export of one agent gave an agent document")
     }
 
-    fn link(&mut self, link: &ReportLink) -> anyhow::Result<()> {
-        if self.print {
-            self.ctx
-                .log_handler()
-                .log_output(AgentOplogExportLinkView(link.clone()))?;
-        }
-        Ok(())
+    fn link(&mut self, _link: &ReportLink) -> anyhow::Result<()> {
+        anyhow::bail!("the export of one agent gave a link document")
     }
 
     fn entry(&mut self, entry: &ReportEntry) -> anyhow::Result<()> {
@@ -278,6 +268,124 @@ impl OplogExportSink for CliExportSink {
     }
 }
 
+/// What a graph export prints.
+pub(crate) enum GraphPrint {
+    Nothing,
+    /// The text output, after the walk: it needs the whole graph.
+    Text,
+    /// Each JSON or YAML document as the walk gives it.
+    Documents(Arc<Context>),
+}
+
+/// Prints the documents of a graph export and collects them for its text output and its HTML
+/// page.
+pub(crate) struct CliGraphSink {
+    print: GraphPrint,
+    header: Option<OplogExportHeader>,
+    collector: Option<OplogGraphCollector>,
+    coverage: Option<OplogExportCoverage>,
+}
+
+impl CliGraphSink {
+    pub(crate) fn new(print: GraphPrint, html: bool) -> Self {
+        let collect = html || matches!(print, GraphPrint::Text);
+        Self {
+            print,
+            header: None,
+            collector: collect.then(OplogGraphCollector::default),
+            coverage: None,
+        }
+    }
+
+    fn print_document(&self, output: impl CommandOutput) -> anyhow::Result<()> {
+        match &self.print {
+            GraphPrint::Documents(ctx) => ctx.log_handler().log_output(output),
+            GraphPrint::Nothing | GraphPrint::Text => Ok(()),
+        }
+    }
+}
+
+impl OplogExportSink for CliGraphSink {
+    fn header(&mut self, header: &OplogExportHeader) -> anyhow::Result<()> {
+        self.header = Some(header.clone());
+        self.print_document(AgentOplogExportHeaderView(header.clone()))
+    }
+
+    fn agent(&mut self, agent: &ReportAgentDocument) -> anyhow::Result<()> {
+        if let Some(collector) = &mut self.collector {
+            collector.agent(agent);
+        }
+        self.print_document(AgentOplogExportAgentView(agent.clone()))
+    }
+
+    fn link(&mut self, link: &ReportLink) -> anyhow::Result<()> {
+        if let Some(collector) = &mut self.collector {
+            collector.link(link)?;
+        }
+        self.print_document(AgentOplogExportLinkView(link.clone()))
+    }
+
+    fn entry(&mut self, entry: &ReportEntry) -> anyhow::Result<()> {
+        if let Some(collector) = &mut self.collector {
+            collector.entry(entry)?;
+        }
+        self.print_document(AgentOplogExportEntryView(entry.clone()))
+    }
+
+    fn coverage(&mut self, coverage: &OplogExportCoverage) -> anyhow::Result<()> {
+        self.print_document(AgentOplogExportCoverageView(coverage.clone()))?;
+        if let (GraphPrint::Text, Some(header), Some(collector)) =
+            (&self.print, &self.header, &self.collector)
+        {
+            AgentOplogExportHeaderView(header.clone()).log();
+            for line in collector.text_lines(coverage) {
+                logln(line);
+            }
+        }
+        self.coverage = Some(coverage.clone());
+        Ok(())
+    }
+}
+
+/// Runs a graph export into `sink`. With `html_path`, it writes the page of all agents after
+/// the export succeeded: a failed export creates no file and leaves an existing one unchanged.
+/// Returns the number of agents and entries of the page.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_graph_page<F: OplogReadsFactory>(
+    factory: &F,
+    environment_id: EnvironmentId,
+    agent_id: AgentId,
+    mode: ExportMode<'static>,
+    options: OplogExportOptions,
+    follow: FollowOptions,
+    sink: &mut CliGraphSink,
+    html_path: Option<&Path>,
+) -> anyhow::Result<(usize, usize)> {
+    export_graph(
+        factory,
+        environment_id,
+        agent_id,
+        mode,
+        options,
+        follow,
+        sink,
+    )
+    .await?;
+    let Some(html_path) = html_path else {
+        return Ok((0, 0));
+    };
+    let (Some(header), Some(collector), Some(coverage)) =
+        (&sink.header, &sink.collector, &sink.coverage)
+    else {
+        anyhow::bail!("the graph export gave no coverage");
+    };
+    let mut writer = OplogExportHtmlWriter::create(html_path, &header.root.label())?;
+    writer.header(header)?;
+    writer.agents(collector.agents())?;
+    writer.finish(coverage)?;
+    Ok((collector.agents().len(), collector.entry_count()))
+}
+
 /// Makes the oplog reads of each agent of a graph export through the worker service.
 struct RestOplogReadsFactory {
     ctx: Arc<Context>,
@@ -296,7 +404,7 @@ impl OplogReadsFactory for RestOplogReadsFactory {
 }
 
 /// Exports the oplog of one agent and of the agents that its links reach to stdout: obfuscated
-/// with `obfuscate`, else in clear.
+/// with `obfuscate`, else in clear. With `--html`, it writes the page of all agents.
 pub async fn cmd_oplog_graph_export(
     ctx: Arc<Context>,
     environment_id: EnvironmentId,
@@ -304,20 +412,22 @@ pub async fn cmd_oplog_graph_export(
     options: OplogExportOptions,
     follow: FollowOptions,
     obfuscate: bool,
+    viewer: OplogViewerArgs,
 ) -> anyhow::Result<()> {
     let mode = if obfuscate {
         ExportMode::Tokens(TokenKey::process())
     } else {
         ExportMode::Raw
     };
-    let mut sink = CliExportSink {
-        ctx: ctx.clone(),
-        print: true,
-        html_path: None,
-        html: None,
-        entry_count: 0,
+    let print = if ctx.format().is_structured() {
+        GraphPrint::Documents(ctx.clone())
+    } else if viewer.html.is_none() {
+        GraphPrint::Text
+    } else {
+        GraphPrint::Nothing
     };
-    export_graph(
+    let mut sink = CliGraphSink::new(print, viewer.html.is_some());
+    let (agent_count, entry_count) = export_graph_page(
         &RestOplogReadsFactory { ctx },
         environment_id,
         agent_id,
@@ -325,8 +435,43 @@ pub async fn cmd_oplog_graph_export(
         options,
         follow,
         &mut sink,
+        viewer.html.as_deref(),
     )
-    .await
+    .await?;
+
+    if let Some(html_path) = viewer.html {
+        log_action(
+            "Generated",
+            format!(
+                "{} HTML oplog report with {agent_count} agents and {entry_count} entries: {}",
+                if obfuscate { "obfuscated" } else { "raw" },
+                html_path.display().to_string().log_color_highlight()
+            ),
+        );
+        if entry_count > STATIC_VIEWER_ENTRY_WARNING_THRESHOLD {
+            log_warn(format!(
+                "The page embeds {entry_count} entries; large pages are slow to open. Use a smaller {} depth or {} to export fewer agents.",
+                "--follow-rpc".log_color_highlight(),
+                "--max-agents".log_color_highlight()
+            ));
+        }
+        if viewer.open {
+            open_html(&html_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn open_html(html_path: &Path) -> anyhow::Result<()> {
+    let absolute = fs::absolute_lexical_path(html_path)?;
+    match url::Url::from_file_path(&absolute) {
+        Ok(file_url) => open_in_browser(file_url.as_str()),
+        Err(()) => log_warn(format!(
+            "Could not build a file URL for {}",
+            absolute.display()
+        )),
+    }
+    Ok(())
 }
 
 /// Exports the obfuscated oplog of one agent to stdout and, with `--html`, to a viewer page.
@@ -368,14 +513,7 @@ pub async fn cmd_oplog_export(
             ),
         );
         if viewer.open {
-            let absolute = fs::absolute_lexical_path(&html_path)?;
-            match url::Url::from_file_path(&absolute) {
-                Ok(file_url) => open_in_browser(file_url.as_str()),
-                Err(()) => log_warn(format!(
-                    "Could not build a file URL for {}",
-                    absolute.display()
-                )),
-            }
+            open_html(&html_path)?;
         }
     }
     Ok(())
