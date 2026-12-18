@@ -19,8 +19,10 @@ use std::time::Duration;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, EphemeralSleepTooLongError};
 use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use tokio::time::Instant;
 
 use crate::metrics::ephemeral::{dec_promise_waiting, inc_promise_waiting};
+use crate::services::promise::PromiseHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParkOutcome {
@@ -32,12 +34,21 @@ pub(crate) enum ParkOutcome {
     },
 }
 
+/// How an ephemeral wait is bounded by `ephemeral_max_sleep`.
+pub(crate) enum WaitBound<'a> {
+    /// The wait ends by itself after this duration, as a timer does.
+    Remaining(Duration),
+    /// The wait has no end of its own, as a promise has. The cap counts from the latest wait
+    /// the guest started on the same promise.
+    Promise(&'a PromiseHandle),
+}
+
 /// Unclassified waits only observe readiness and interruption. Automatic suspension is
 /// elected by the owner from runtime observations, never by a borrowed host wait.
 pub(crate) async fn wait_for_ready<R: Future<Output = ()>>(
     mode: AgentMode,
     max_sleep: Duration,
-    remaining: Option<Duration>,
+    bound: WaitBound<'_>,
     mut interrupt: Pin<Box<dyn Future<Output = InterruptKind> + Send>>,
     ready: R,
 ) -> ParkOutcome {
@@ -48,27 +59,49 @@ pub(crate) async fn wait_for_ready<R: Future<Output = ()>>(
         };
     }
     let max_nanos = std_duration_to_nanos(max_sleep);
-    if let Some(remaining) = remaining {
-        let requested_nanos = std_duration_to_nanos(remaining);
-        if remaining >= max_sleep {
-            return ParkOutcome::EphemeralTooLong {
-                requested_nanos,
-                max_nanos,
+    let promise = match bound {
+        WaitBound::Remaining(remaining) => {
+            let requested_nanos = std_duration_to_nanos(remaining);
+            if remaining >= max_sleep {
+                return ParkOutcome::EphemeralTooLong {
+                    requested_nanos,
+                    max_nanos,
+                };
+            }
+            return tokio::select! {
+                _ = ready => ParkOutcome::Ready,
+                kind = &mut interrupt => ParkOutcome::Interrupted(kind),
             };
         }
-        return tokio::select! {
-            _ = ready => ParkOutcome::Ready,
-            kind = &mut interrupt => ParkOutcome::Interrupted(kind),
-        };
-    }
+        WaitBound::Promise(promise) => promise,
+    };
+    promise.begin_wait();
     let _promise_waiting = PromiseWaiting::new();
+    // A promise that is already complete is read even when the cap has already expired.
     tokio::select! {
+        biased;
         _ = ready => ParkOutcome::Ready,
         kind = &mut interrupt => ParkOutcome::Interrupted(kind),
-        _ = tokio::time::sleep(max_sleep) => ParkOutcome::EphemeralTooLong {
+        _ = max_sleep_after_latest_wait(promise, max_sleep) => ParkOutcome::EphemeralTooLong {
             requested_nanos: max_nanos,
             max_nanos,
         },
+    }
+}
+
+async fn max_sleep_after_latest_wait(promise: &PromiseHandle, max_sleep: Duration) {
+    loop {
+        // Sample now first so a refresh before the expiry check cannot be missed.
+        let now = Instant::now();
+        // A cap too large to represent as an instant never expires, as Tokio's `sleep` treats it.
+        let Some(deadline) = promise.latest_wait().checked_add(max_sleep) else {
+            return std::future::pending().await;
+        };
+        if now >= deadline {
+            return;
+        }
+        // A new wait can only extend this deadline. Recheck when the timer fires.
+        tokio::time::sleep_until(deadline).await;
     }
 }
 
@@ -112,4 +145,5 @@ pub(crate) fn chrono_duration_to_nanos(duration: chrono::Duration) -> u64 {
 }
 
 #[cfg(test)]
+#[test_r::sequential]
 mod tests;

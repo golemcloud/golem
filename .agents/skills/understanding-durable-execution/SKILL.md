@@ -113,6 +113,8 @@ the member, and the next scan requests the delete again. A delete request that a
 queue refuses is counted as a leaked clean-up: the scan still removes the member, and no later
 scan asks again.
 
+An ephemeral promise wait cannot suspend its agent. Its `ephemeral_max_sleep` deadline counts from the latest wait on that `PromiseHandle`. Older waits recheck the timestamp when their timers fire. Starting a wait on another promise does not extend the deadline. A guest that leaves host waits running and keeps re-awaiting the same promise can accumulate outstanding waits until completion, expiry or interruption.
+
 Two persistence steps matter for every crash window: **append** puts an entry in the oplog
 buffer; **commit** makes it recoverable (`commit_oplog_and_update_state(CommitLevel)`). The
 buffer is a performance trade-off (no storage round trip per append). `CommitLevel`
