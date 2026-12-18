@@ -1,8 +1,8 @@
 /**
  * Workflow conformance case — runs the engine-neutral scenarios of Effect 4.2.1's own workflow
- * test suites on Golem (see `components/agents/src/workflow-conformance.ts`), and two Golem
- * scenarios that crash a workflow agent: one while three activities run concurrently, and one
- * after an activity completed a deferred of its own execution.
+ * test suites on Golem (see `components/agents/src/workflow-conformance.ts`), and Golem crash
+ * scenarios: each crashes a workflow agent while its run still runs (or deletes one of two
+ * callers that wait for an execution), and then checks the result.
  *
  * `ConformanceDriver.run` returns `ok` or the first difference from the expected result. Every
  * scenario runs on its own driver agent, six at a time, and the case reports every failure.
@@ -60,61 +60,61 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
         ),
     )
 
-  // Concurrent activities across a crash of the workflow agent.
-  const fanOutId = `fan-out-${session.stamp}`
-  const fanOut = yield* runScenario("fan-out-start", fanOutId)
-  const executionId = /^ok:([0-9a-f]{32})$/.exec(fanOut.answer)?.[1]
-  if (executionId === undefined)
-    results.push({ scenario: "fan-out-crash", answer: `fail: fan-out-start: ${fanOut.answer}` })
-  else {
-    const workflowAgent = `ConfFanOutWorkflow(${JSON.stringify(executionId)})`
-    yield* liftCliError(cli.run(["--local", "agent", "simulate-crash", workflowAgent]))
-    // Golem restarts a crashed agent only when an invocation runs; it ignores a crash of an idle
-    // agent. The activities wait for `release`, so the `run` invocation must still run here.
-    const entries = yield* oplogEntries(workflowAgent)
-    const count = (type: string) => entries.filter((entry) => entry?.type === type).length
-    const running = count("AgentInvocationStarted") - count("AgentInvocationFinished")
-    const release = yield* runScenario("fan-out-release", fanOutId)
-    results.push(
-      running !== 1
-        ? {
-            scenario: "fan-out-crash",
-            answer: `fail: expected 1 running invocation at the crash, got ${running}`,
-          }
-        : release.answer === "ok"
-          ? { ...(yield* runScenario("fan-out-check", fanOutId)), scenario: "fan-out-crash" }
-          : { scenario: "fan-out-crash", answer: `fail: fan-out-release: ${release.answer}` },
-    )
-  }
-
-  // An activity that completes its own execution's deferred, across a crash of the workflow agent.
-  const selfDeferredId = `self-deferred-${session.stamp}`
-  const selfDeferred = yield* runScenario("self-deferred-start", selfDeferredId)
-  const selfExecutionId = /^ok:([0-9a-f]{32})$/.exec(selfDeferred.answer)?.[1]
-  if (selfExecutionId === undefined)
-    results.push({
-      scenario: "self-deferred-crash",
-      answer: `fail: self-deferred-start: ${selfDeferred.answer}`,
-    })
-  else {
-    const workflowAgent = `ConfSelfDeferredWorkflow(${JSON.stringify(selfExecutionId)})`
-    yield* liftCliError(cli.run(["--local", "agent", "simulate-crash", workflowAgent]))
-    // The run waits for `release`, so it must still run at the crash.
-    const entries = yield* oplogEntries(workflowAgent)
-    const count = (type: string) => entries.filter((entry) => entry?.type === type).length
-    const running = count("AgentInvocationStarted") - count("AgentInvocationFinished")
-    results.push(
-      running !== 1
-        ? {
-            scenario: "self-deferred-crash",
-            answer: `fail: expected 1 running invocation at the crash, got ${running}`,
-          }
-        : {
-            ...(yield* runScenario("self-deferred-check", selfDeferredId)),
-            scenario: "self-deferred-crash",
-          },
-    )
-  }
+  // Crash scenarios: `<name>-start` returns the execution ID while the run still runs, the
+  // harness crashes the workflow agent (or deletes a caller), and `<name>-check` lets the run
+  // finish and checks its result.
+  const crashScenarios: ReadonlyArray<
+    readonly [name: string, workflowAgentType: string, action: "crash" | "delete-caller"]
+  > = [
+    ["fan-out", "ConfFanOutWorkflow", "crash"],
+    ["self-deferred", "ConfSelfDeferredWorkflow", "crash"],
+    ["nested-deferred", "ConfNestedDeferredWorkflow", "crash"],
+    ["own-await", "ConfOwnAwaitWorkflow", "crash"],
+    ["self-interrupt", "ConfSelfInterruptWorkflow", "crash"],
+    ["nested-memo", "ConfNestedMemoWorkflow", "crash"],
+    ["race-loser", "ConfRaceLoserWorkflow", "crash"],
+    ["deleted-caller", "ConfDeletedCallerWorkflow", "delete-caller"],
+  ]
+  const crashResults = yield* Effect.forEach(
+    crashScenarios,
+    ([name, workflowAgentType, action]) =>
+      Effect.gen(function* () {
+        const id = `${name}-${session.stamp}`
+        const started = yield* runScenario(`${name}-start`, id)
+        const executionId = /^ok:([0-9a-f]{32})$/.exec(started.answer)?.[1]
+        if (executionId === undefined)
+          return { scenario: name, answer: `fail: ${name}-start: ${started.answer}` }
+        if (action === "delete-caller") {
+          yield* liftCliError(
+            cli.run([
+              "--local",
+              "--yes",
+              "agent",
+              "delete",
+              `ConfWaiter(${JSON.stringify(`${id}-a`)})`,
+            ]),
+          )
+        } else {
+          const workflowAgent = `${workflowAgentType}(${JSON.stringify(executionId)})`
+          yield* liftCliError(
+            cli.run(["--local", "--yes", "agent", "simulate-crash", workflowAgent]),
+          )
+          // Golem restarts a crashed agent only when an invocation runs; it ignores a crash of an
+          // idle agent. The run waits for `release`, so it must still run here.
+          const entries = yield* oplogEntries(workflowAgent)
+          const count = (type: string) => entries.filter((entry) => entry?.type === type).length
+          const running = count("AgentInvocationStarted") - count("AgentInvocationFinished")
+          if (running !== 1)
+            return {
+              scenario: name,
+              answer: `fail: expected 1 running invocation at the crash, got ${running}`,
+            }
+        }
+        return { ...(yield* runScenario(`${name}-check`, id)), scenario: name }
+      }),
+    { concurrency: 4 },
+  )
+  results.push(...crashResults)
 
   // WorkflowProxy: the workflows' HttpApi group, served by a Golem HTTP router.
   // Connects to 127.0.0.1 with the deployment's Host header, so no *.localhost resolution is needed.

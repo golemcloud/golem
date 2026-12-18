@@ -89,7 +89,7 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
   const count = (type: string) => types.filter((t) => t === type).length
   if (count("AgentInvocationStarted") - count("AgentInvocationFinished") !== 1)
     return yield* fail("the run invocation does not wait at the crash", oplog.slice(-4000))
-  yield* liftCliError(cli.run(["--local", "agent", "simulate-crash", workflowAgent]))
+  yield* liftCliError(cli.run(["--local", "--yes", "agent", "simulate-crash", workflowAgent]))
   yield* invoke("approve", [crashed, "65", "true"])
   yield* pollUntil(crashed, new RegExp(`success:done:`), "150 seconds")
   yield* expectLedger(crashed, ["reserve", `charge:res-${crashed.slice(1, -1)}`])

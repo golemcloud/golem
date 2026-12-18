@@ -10,8 +10,8 @@
  *
  * - A waiting body waits on an in-memory Effect `Deferred`, so a waiting execution costs no
  *   resources and the body runs once.
- * - Each activity runs in `Durability.wrap`. Golem records the activity's result, and a replay
- *   returns it without running the activity body again.
+ * - An activity runs as part of the run. Golem records the host calls of its body, and a replay
+ *   runs the body again with the recorded results, so each of its host calls happens once.
  * - A long durable clock is an invocation of the agent's own `deferredDone` method, scheduled for
  *   the wake-up time.
  *
@@ -55,17 +55,14 @@ import {
 import type { PersistedQueue } from "effect/persistence"
 import { DurableDeferred, type DurableQueue, Workflow, WorkflowEngine } from "effect/workflow"
 import { defineAgent } from "./Agent.js"
-import { Promises } from "./Agents.js"
 import type { AgentHostClient } from "./host/AgentHostClient.js"
 import type { HostServices } from "./host/HostLive.js"
-import type { PromiseClient } from "./host/PromiseClient.js"
 import type { RpcClient } from "./host/RpcClient.js"
-import { FunctionType, wrap } from "./internal/durableFunction.js"
 import { method } from "./Method.js"
 
 type AnyWorkflow = Workflow.Workflow<string, Workflow.AnyStructSchema, Schema.Top, Schema.Top>
 type AnyResult = Workflow.Result<unknown, unknown>
-type EngineServices = RpcClient | AgentHostClient | PromiseClient
+type EngineServices = RpcClient | AgentHostClient
 
 const AnyOrVoid = Schema.Union([Schema.Any, Schema.Void])
 const ExitJson = Schema.toCodecJson(Schema.Exit(AnyOrVoid, AnyOrVoid, Schema.Defect()))
@@ -76,45 +73,16 @@ const encodeExit = (exit: Exit.Exit<unknown, unknown>): string =>
 const decodeExit = (text: string): Exit.Exit<unknown, unknown> =>
   decodeExitJson(JSON.parse(text)) as Exit.Exit<unknown, unknown>
 
-/** The host's `promise-id`, which travels between agents as JSON text. */
-const HostUuid = Schema.Struct({ highBits: Schema.BigInt, lowBits: Schema.BigInt })
-const PromiseIdJson = Schema.toCodecJson(
-  Schema.Struct({
-    agentId: Schema.Struct({ uuid: HostUuid }),
-    fingerprint: HostUuid,
-    oplogIdx: Schema.BigInt,
-  }),
-)
-const encodePromiseId = (id: typeof PromiseIdJson.Type): string =>
-  JSON.stringify(Schema.encodeSync(PromiseIdJson)(id))
-const decodePromiseId = (text: string): typeof PromiseIdJson.Type =>
-  Schema.decodeUnknownSync(PromiseIdJson)(JSON.parse(text))
-
-/** An activity result, with its values already encoded by the activity's own JSON schemas. */
-const ActivityResultJson = Schema.toCodecJson(
-  Workflow.Result({ success: AnyOrVoid, error: AnyOrVoid }),
-)
-const encodeActivityResult = Schema.encodeSync(ActivityResultJson)
-const decodeActivityResult = Schema.decodeUnknownSync(ActivityResultJson)
-
 /**
- * Completions of the execution's own deferreds that the current activity body made, as
- * deferred name and encoded exit, or `undefined` outside an activity body. A replay of a
- * completed activity does not run its body, so the activity records them with its result, and
- * the engine applies them after the activity, in the live run and in a replay.
+ * How long one `awaitComplete` call of an external caller waits in the workflow agent, and how
+ * many such calls wait at a time. Every invocation of the agent other than `run` ends within
+ * the window, so waiting callers never hold back the calls that complete the execution for
+ * longer than that, and the cap keeps most of the agent's running invocations free.
  */
-const ActivityCompletions = Context.Reference<Array<readonly [string, string]> | undefined>(
-  "effect-golem/GolemWorkflow/ActivityCompletions",
-  { defaultValue: () => undefined },
-)
+const AwaitWindow = Duration.seconds(30)
+const MaxAwaitingCallers = 4
 
-/** What an activity records: its result, and the deferreds of its execution that it completed. */
-const RecordedActivityJson = Schema.toCodecJson(
-  Schema.Struct({
-    result: Schema.Unknown,
-    completions: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
-  }),
-)
+const AwaitOutcome = Schema.Literals(["complete", "timeout", "busy"])
 
 /** What a waiting body receives when an interrupt wakes it instead of a completion. */
 const InterruptSignal = "interrupt"
@@ -213,7 +181,7 @@ const makeSpec = (tag: string) =>
       }),
       interrupt: method({ input: { unsafe: Schema.Boolean }, success: Schema.Void }),
       poll: method({ input: {}, success: Schema.NullOr(Schema.String) }),
-      awaitComplete: method({ input: { promise: Schema.String }, success: Schema.Void }),
+      awaitComplete: method({ input: {}, success: AwaitOutcome }),
     },
   })
 
@@ -292,11 +260,8 @@ interface Execution {
   resumeRequested: WakeMode | undefined
   /** Completed when a run completes the execution. */
   readonly done: Deferred.Deferred<void>
-  /**
-   * Golem promises of callers that wait in their own agents for the execution to complete, by
-   * encoded promise ID. Waiting there keeps them out of this agent's running invocations.
-   */
-  readonly completionPromises: Set<string>
+  /** The number of external `awaitComplete` calls that wait now. */
+  awaitingCallers: number
 }
 
 const executionKey = (tag: string, executionId: string) => `${tag}/${executionId}`
@@ -384,20 +349,24 @@ const operations = (state: Execution) => ({
 
   awaitComplete: Deferred.await(state.done),
 
-  /** Completes `promise` when the execution completes, or now when it already completed. */
-  completeOnDone: (promise: string) =>
-    Effect.suspend(() => {
-      if (!Deferred.isDoneUnsafe(state.done)) {
-        state.completionPromises.add(promise)
-        return Effect.void
-      }
-      return completePromise(promise)
-    }),
+  /**
+   * Waits at most one window for the execution to complete, for an external caller. When the
+   * cap of waiting callers is reached, it returns `busy` at once.
+   */
+  awaitWindow: Effect.suspend(() => {
+    if (Deferred.isDoneUnsafe(state.done)) return Effect.succeed("complete" as const)
+    if (state.awaitingCallers >= MaxAwaitingCallers) return Effect.succeed("busy" as const)
+    state.awaitingCallers++
+    return Deferred.await(state.done).pipe(
+      Effect.as("complete" as const),
+      Effect.timeoutOrElse({
+        duration: AwaitWindow,
+        orElse: () => Effect.succeed("timeout" as const),
+      }),
+      Effect.ensuring(Effect.sync(() => state.awaitingCallers--)),
+    )
+  }),
 })
-
-/** A caller that no longer exists, or a promise already completed, needs no completion. */
-const completePromise = (promise: string) =>
-  Effect.ignore(Promises.complete(decodePromiseId(promise), new Uint8Array()))
 
 const makeEngine = (
   local: Execution | undefined,
@@ -513,35 +482,36 @@ const makeEngine = (
         )
       },
 
-      // A caller waits on a Golem promise in its own agent, so that waiting callers do not fill
-      // the workflow agent's bound of running invocations and hold back the invocations that
-      // complete the execution.
+      // An external caller waits in windows of the workflow agent's `awaitComplete`. Each call
+      // is uninterruptible, so a caller has at most one call in flight: Effect races this hook
+      // with its `suspendedRetrySchedule`, and the race waits for the call to return.
       awaitComplete: (workflow, executionId) => {
         const state = localOf(workflow._tag, executionId)
         if (state !== undefined) return operations(state).awaitComplete
-        return Effect.gen(function* () {
-          // An execution without an agent was never started, so it never completes.
-          const promise = yield* remote(
+        const awaitWindow = Effect.uninterruptible(
+          remote(
             withExistingAgent(
               workflow._tag,
               executionId,
-              (a) =>
-                Effect.gen(function* () {
-                  const promise = yield* Promises.create
-                  yield* a.awaitComplete({ promise: encodePromiseId(promise) })
-                  return promise
-                }),
-              Effect.succeed(undefined),
+              (a) => a.awaitComplete({}),
+              // An execution without an agent was never started, so it does not complete.
+              Effect.succeed("busy" as const),
             ),
-          )
-          if (promise === undefined) return yield* Effect.never
-          yield* Effect.orDie(Promises.await(promise))
-        }).pipe(withServices)
+          ),
+        )
+        return Effect.gen(function* () {
+          while (true) {
+            const outcome = yield* awaitWindow
+            if (outcome === "complete") return
+            if (outcome === "busy") yield* Effect.sleep(AwaitWindow)
+          }
+        })
       },
 
-      // An activity runs once in `Durability.wrap`: Golem records its result, and a replay
-      // returns the record without running the activity body. Later runs of the execution read
-      // the result from memory.
+      // An activity body runs as part of the run, as in `layerMemory`. Golem records its host
+      // calls, and a replay runs the body again with the recorded results, so what the body
+      // does to the execution's memory comes back too. Later runs of the execution read the
+      // result from memory.
       activityExecute: (activity, attempt) =>
         Effect.gen(function* () {
           const { state, instance } = yield* runnerOf("Activity")
@@ -556,42 +526,10 @@ const makeEngine = (
             instance.executionId,
           )
           activityInstance.interrupted = instance.interrupted
-          const completions: Array<readonly [string, string]> = []
           const exit = yield* Effect.exit(
-            wrap(
-              {
-                iface: "effect-workflow",
-                function: "activity",
-                functionType: FunctionType.writeRemote,
-                requestSchema: Schema.String,
-                success: Schema.String,
-              },
-              key,
-              activity.executeEncoded.pipe(
-                Workflow.intoResult,
-                Effect.map((result) =>
-                  JSON.stringify(
-                    Schema.encodeSync(RecordedActivityJson)({
-                      result: encodeActivityResult(result),
-                      completions,
-                    }),
-                  ),
-                ),
-                Effect.provideService(WorkflowEngine.WorkflowInstance, activityInstance),
-                Effect.provideService(ActivityCompletions, completions),
-              ),
-            ).pipe(
-              Effect.flatMap((text) => {
-                const recorded = Schema.decodeUnknownSync(RecordedActivityJson)(JSON.parse(text))
-                return Effect.as(
-                  Effect.forEach(
-                    recorded.completions,
-                    ([name, exit]) => operations(state).deferredDone(name, exit),
-                    { discard: true },
-                  ),
-                  decodeActivityResult(recorded.result) as AnyResult,
-                )
-              }),
+            activity.executeEncoded.pipe(
+              Workflow.intoResult,
+              Effect.provideService(WorkflowEngine.WorkflowInstance, activityInstance),
             ),
           )
           // A preempted or suspended activity runs again in a later run.
@@ -623,8 +561,6 @@ const makeEngine = (
           return payload === InterruptSignal ? Option.none() : Option.some(decodeExit(payload))
         }),
 
-      // An activity body that completes a deferred of its own execution adds the completion to
-      // the activity's record, because a replay of the completed activity does not run the body.
       deferredDone: ({ workflowName, executionId, deferredName, exit }) =>
         Effect.gen(function* () {
           const encoded = encodeExit(exit)
@@ -635,11 +571,6 @@ const makeEngine = (
                 agent.deferredDone({ name: deferredName, exit: encoded }),
               ),
             )
-          const completions = yield* ActivityCompletions
-          if (completions !== undefined) {
-            completions.push([deferredName, encoded])
-            return
-          }
           yield* operations(state).deferredDone(deferredName, encoded).pipe(withServices)
         }),
 
@@ -910,8 +841,6 @@ const runBody = (state: Execution, done: Deferred.Deferred<string>) =>
     // caller reads the result.
     if (state.result !== undefined && resultInfo(state.result)._tag === "Complete") {
       yield* Deferred.succeed(state.done, undefined)
-      yield* Effect.forEach(state.completionPromises, completePromise, { discard: true })
-      state.completionPromises.clear()
       yield* Effect.forEach(
         state.parents.values(),
         (parent) => triggerResume(parent.workflow, parent.executionId, "automatic"),
@@ -985,7 +914,7 @@ export const implement = <
         current: undefined,
         resumeRequested: undefined,
         done: Deferred.makeUnsafe(),
-        completionPromises: new Set(),
+        awaitingCallers: 0,
       }),
     methods: (state) => {
       const ops = operations(state)
@@ -997,7 +926,8 @@ export const implement = <
             if (parent !== null)
               state.parents.set(executionKey(parent.workflow, parent.executionId), parent)
             // A caller of a running execution gets `Suspended` at once and waits with
-            // `awaitComplete`, so that it does not hold one of the agent's running invocations.
+            // `awaitComplete`, so that only `run` holds one of the agent's running invocations
+            // for longer than one wait window.
             if (state.current !== undefined)
               return encodeWith(codecsOf(state.workflow).result, new Workflow.Suspended({}))
             if (state.result !== undefined) return Effect.succeed(state.result)
@@ -1012,7 +942,7 @@ export const implement = <
         deferredDone: ({ name, exit }) => ops.deferredDone(name, exit),
         interrupt: ({ unsafe }) => ops.interrupt(unsafe),
         poll: () => ops.poll,
-        awaitComplete: ({ promise }) => ops.completeOnDone(promise),
+        awaitComplete: () => ops.awaitWindow,
       }
     },
   })
