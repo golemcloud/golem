@@ -446,9 +446,6 @@ where
                 .await?;
             }
             process_pending_replay_events_access(accessor, accessor.getter()).await?;
-            if executed_live && let Some(hook) = &hook {
-                hook.after_live_runtime_card_audit(start).await;
-            }
             Ok(Ok(created))
         })
         .await

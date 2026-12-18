@@ -985,6 +985,10 @@ fn last_wallet_pin(entries: &[OplogEntry]) -> &InvocationWalletPin {
         .unwrap()
 }
 
+fn is_card_derived(entry: &OplogEntry) -> bool {
+    matches!(entry, OplogEntry::CardDerived { .. })
+}
+
 /// The `persist-derived-card` `Start` entries inside an entity, in oplog order.
 fn derive_starts(entries: &[OplogEntry]) -> Vec<OplogIndex> {
     entries
@@ -1256,42 +1260,46 @@ async fn issue_while_installing(
         assert_eq!(starts.len(), 2);
         assert_eq!(starts[0], first_start);
         let second_start = starts[1];
-        // Hold the body that derives second after its audit, before its derivation returns to
-        // the guest, until the other derivation is recorded. The body's first guest-observed
-        // delivery after its audit must follow the other derivation: otherwise that delivery is
-        // recorded before the other derivation ends, and replay then cannot end that derivation
-        // while the restart below holds this body at its audit lookup. The other body waits in
-        // the card service, so only this body can reach its audit first.
-        let (second_audited, release_second_audited) =
-            executor.gate_after_live_runtime_card_audit(&worker.agent_id, second_start);
+        // The body that derives second records its derivation and audit first, while the
+        // other body waits in the card service. Its derivation must reach the guest only after
+        // the other derivation's End: otherwise that delivery is recorded before the other
+        // derivation ends, and replay then cannot end that derivation while the restart below
+        // holds this body at its audit lookup. The derivation returns to the guest only after
+        // its audit commits, so holding that commit, with the audit's position already
+        // assigned, lets the other derivation append its End first. Holding the body's
+        // completion afterwards keeps the body's End after the other audit.
+        let mut second_audit_commit = executor
+            .gate_before_next_oplog_commit(&worker.agent_id, is_card_derived)
+            .await;
+        let mut second_completion = executor
+            .gate_next_live_entity_body_completion(&worker.agent_id, PERMISSION_ISSUER_TOOL);
         cards.release[1].add_permits(1);
-        let agent_id = &worker.agent_id;
-        poll_until(
-            CALL_TIMEOUT,
-            CARD_DERIVED_POLL_INTERVAL,
-            "the CardDerived of the second card",
-            || async move {
-                let entries = executor.stored_oplog(agent_id).await;
-                if entries.iter().any(|entry| {
-                    matches!(entry, OplogEntry::CardDerived { card, wallet_generation: 1, .. } if card.card_id() == second_card)
-                }) {
-                    assert!(!entries.iter().any(|entry| {
-                        matches!(entry, OplogEntry::End { start_index, .. } if *start_index == first_start)
-                    }));
-                    Ok(Ok(()))
-                } else {
-                    Ok(Err("no CardDerived of the second card".to_string()))
-                }
-            },
-        )
-        .await?;
         within(
             CALL_TIMEOUT,
-            "the audited second card derivation",
-            second_audited,
+            "the commit of the second derivation's audit",
+            second_audit_commit.entered(),
+        )
+        .await?;
+        assert!(
+            matches!(second_audit_commit.entry(), OplogEntry::CardDerived { card, .. } if card.card_id() == second_card),
+            "the first audit after the release is the second derivation's"
+        );
+        let (first_end, release_first_end) = executor.gate_oplog_function_end_at(
+            &worker.agent_id,
+            HostFunctionName::GolemPermissionsDerivePersist,
+            first_start,
+            false,
+        );
+        cards.release[0].add_permits(1);
+        within(
+            CALL_TIMEOUT,
+            "the End of the first card derivation",
+            first_end,
         )
         .await??;
-        cards.release[0].add_permits(1);
+        release_first_end.send(()).unwrap();
+        second_audit_commit.release();
+        let agent_id = &worker.agent_id;
         poll_until(
             CALL_TIMEOUT,
             CARD_DERIVED_POLL_INTERVAL,
@@ -1309,7 +1317,13 @@ async fn issue_while_installing(
             },
         )
         .await?;
-        release_second_audited.send(()).unwrap();
+        within(
+            CALL_TIMEOUT,
+            "the completion of the second issuer body",
+            second_completion.entered(),
+        )
+        .await?;
+        second_completion.release();
         anyhow::Ok(IssuedDerivations {
             first_derive_start: first_start,
             second_derive_start: second_start,
@@ -1325,8 +1339,8 @@ async fn issue_while_installing(
 
 /// The issuer requests before the install do not hold the card and the one after does; only
 /// the second primary pins the card. The recorded order is: first derive, install queued and
-/// installed, second derive and its audit, first derive end and audit, second body end, then
-/// the second primary.
+/// installed, second derive and its audit, first derive end, delivery of the second derivation,
+/// first derive audit, second body end, then the second primary.
 async fn assert_recorded_order(
     executor: &TestWorkerExecutor,
     cards: &CountingCards,
@@ -1409,6 +1423,10 @@ async fn assert_recorded_order(
         &recorded,
         |entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == second_parent),
     );
+    let second_delivery = stored_index_of(
+        &recorded,
+        |entry| matches!(entry, OplogEntry::CompletionDelivered { start_index, .. } if *start_index == second_derived),
+    );
     assert_eq!(second_audit, second_end.next());
     assert!(
         p1.start < first_parent
@@ -1420,7 +1438,8 @@ async fn assert_recorded_order(
             && second_derived < second_end
             && second_end < second_audit
             && second_audit < first_end
-            && first_end < first_audit
+            && first_end < second_delivery
+            && second_delivery < first_audit
             && first_audit < second_body_end
             && second_body_end < p2.start
     );
@@ -1445,9 +1464,10 @@ async fn assert_recorded_order(
     })
 }
 
-/// Replay holds the first issuer body at its claim and both audit lookups: the second
-/// derivation is still pending after its audit is reached, and it settles once the first body
-/// reaches its own audit, without a new card creation.
+/// Replay holds the first issuer body at its claim and the second at its audit lookup: the
+/// second derivation is still pending after its audit is reached. The second body's delivery
+/// precedes the first audit, so replay reaches the first body's audit lookup only after the
+/// second body continues; the second derivation is then settled, without a new card creation.
 async fn replay_with_held_audit_lookups(
     executor: &TestWorkerExecutor,
     cards: &CountingCards,
@@ -1504,6 +1524,7 @@ async fn replay_with_held_audit_lookups(
         assert_eq!(observed_horizon, horizon);
         assert!(cursor >= order.second_audit);
         assert_eq!(pending, Some((order.expected_second_card.clone(), 1)));
+        release_second.send(()).unwrap();
         first_claim.release();
         within(
             CALL_TIMEOUT,
@@ -1517,7 +1538,6 @@ async fn replay_with_held_audit_lookups(
         assert!(cursor >= order.first_audit);
         assert_eq!(pending, None);
         assert_eq!(cards.calls.load(Ordering::SeqCst), order.writes);
-        release_second.send(()).unwrap();
         release_first.send(()).unwrap();
         anyhow::Ok(())
     };
