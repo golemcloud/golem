@@ -113,6 +113,9 @@ struct Oplog {
     /// The fingerprint of an earlier incarnation of the agent. The first read of the `Create`
     /// entry gives it; then the agent is deleted and created again with this oplog.
     earlier_fingerprint: Option<Uuid>,
+    /// The oplog after the agent is deleted and created again, which the server gives from the
+    /// second read of the `Create` entry on.
+    recreated: Option<Box<Oplog>>,
     create_reads: AtomicUsize,
     /// The size in bytes of each entry that pages omit, by its index.
     omitted: HashMap<u64, u64>,
@@ -131,6 +134,7 @@ impl Oplog {
             retained_start: 1,
             refused: None,
             earlier_fingerprint: None,
+            recreated: None,
             create_reads: AtomicUsize::new(0),
             omitted: HashMap::new(),
         };
@@ -640,7 +644,11 @@ impl FakeServer {
     }
 
     fn oplog(&self, agent_id: &Uuid) -> Result<&Oplog, golem_client::Error<WorkerError>> {
-        self.oplogs.get(agent_id).ok_or_else(not_found)
+        let oplog = self.oplogs.get(agent_id).ok_or_else(not_found)?;
+        Ok(match &oplog.recreated {
+            Some(recreated) if oplog.create_reads.load(Ordering::SeqCst) > 1 => recreated,
+            _ => oplog,
+        })
     }
 
     fn walk(&self, max_nodes: usize) -> CallTreeWalk<'_, Self> {
@@ -797,12 +805,14 @@ impl WorkerClient for FakeServer {
             .lock()
             .unwrap()
             .push((*agent_id, oplog_index));
+        let first_create_read = oplog_index == 1
+            && self
+                .oplogs
+                .get(agent_id)
+                .is_some_and(|oplog| oplog.create_reads.fetch_add(1, Ordering::SeqCst) == 0);
         let oplog = self.oplog(agent_id)?;
         oplog.check_fingerprint(expected_fingerprint)?;
-        if oplog_index == 1
-            && let Some(earlier) = oplog.earlier_fingerprint
-            && oplog.create_reads.fetch_add(1, Ordering::SeqCst) == 0
-        {
+        if first_create_read && let Some(earlier) = oplog.earlier_fingerprint {
             let mut create = oplog.entries[0].clone();
             if let PublicOplogEntry::Create(params) = &mut create.entry {
                 params.instance_id = earlier;
@@ -2613,4 +2623,204 @@ async fn from_root_reads_past_the_settlement_of_a_parent_whose_late_task_made_th
         "the walk did not find the call on the path"
     );
     assert_eq!(ids(&tree.root), vec![(Some(ia.to_string()), false)]);
+
+    // The late task triggers B, and B calls C.
+    let ic = awaited_id(c, "run", 0x31);
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    a_oplog.finished(ia.uuid(), true);
+    a_oplog.settled(ia.uuid());
+    let trigger = a_oplog.agent_call(
+        GolemRpcWasmRpcTrigger::FQFN,
+        Owner::Anchor(started),
+        b,
+        "run",
+        0x21,
+    );
+    a_oplog.trigger_end(trigger, Ok(ib.clone()));
+    let mut b_oplog = Oplog::new(b);
+    let b_started = b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.awaited_call(Owner::Anchor(b_started), c, "run", 0x31);
+    b_oplog.settled(ib.uuid());
+    let mut c_oplog = Oplog::new(c);
+    c_oplog.started_by(
+        ic.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ib.clone())),
+    );
+    c_oplog.settled(ic.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog), (c, c_oplog)]);
+
+    let tree = server.trace_from_root(&ic, 10).await;
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(
+        ids(&tree.root),
+        vec![
+            (Some(ia.to_string()), false),
+            (Some(ib.to_string()), false),
+            (Some(ic.to_string()), true)
+        ],
+        "the tree shows the late trigger and the call of its callee"
+    );
+}
+
+#[test]
+async fn from_root_shows_a_trigger_on_the_path_in_a_full_tree() {
+    let (a, b, d) = (agent(1), agent(2), agent(4));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    for sibling in ["call", "tool"] {
+        // A triggers B, and starts another call or a tool before the `End` of the trigger. The
+        // tree has room for A and B only.
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        let trigger = a_oplog.agent_call(
+            GolemRpcWasmRpcTrigger::FQFN,
+            Owner::Anchor(started),
+            b,
+            "run",
+            0x21,
+        );
+        if sibling == "call" {
+            a_oplog.awaited_call(Owner::Anchor(started), d, "log", 0x41);
+        } else {
+            a_oplog.start(
+                GolemEntityInvoke::FQFN,
+                Owner::Anchor(started),
+                "tool".to_string().into_typed_schema_value().unwrap(),
+            );
+        }
+        a_oplog.trigger_end(trigger, Ok(ib.clone()));
+        a_oplog.settled(ia.uuid());
+        let mut b_oplog = Oplog::new(b);
+        b_oplog.started_by(
+            ib.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        b_oplog.settled(ib.uuid());
+        let server = FakeServer::new([
+            (a, a_oplog),
+            (b, b_oplog),
+            (d, callee_oplog(d, "log", 0x41)),
+        ]);
+
+        let tree = server.trace_from_root(&ib, 2).await;
+        assert_eq!(
+            ids(&tree.root),
+            vec![(Some(ia.to_string()), false), (Some(ib.to_string()), true)],
+            "the tree shows B, and not the {sibling} that did not fit"
+        );
+        assert_eq!(tree.root.state, CallTreeNodeState::Partial, "{sibling}");
+        assert_eq!(
+            tree.root.children[0].state,
+            CallTreeNodeState::Read,
+            "{sibling}"
+        );
+    }
+}
+
+#[test]
+async fn from_root_crosses_a_trigger_on_the_path_whose_end_is_missing() {
+    // A triggers B, and B calls C. B accepted the trigger, but A lost the acceptance before it
+    // recorded the `End`, so only the climb gives the invocation of B.
+    let (a, b, c) = (agent(1), agent(2), agent(3));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    let ic = awaited_id(c, "run", 0x31);
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    a_oplog.agent_call(
+        GolemRpcWasmRpcTrigger::FQFN,
+        Owner::Anchor(started),
+        b,
+        "run",
+        0x21,
+    );
+    a_oplog.settled(ia.uuid());
+    let mut b_oplog = Oplog::new(b);
+    let b_started = b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.awaited_call(Owner::Anchor(b_started), c, "run", 0x31);
+    b_oplog.settled(ib.uuid());
+    let mut c_oplog = Oplog::new(c);
+    c_oplog.started_by(
+        ic.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ib.clone())),
+    );
+    c_oplog.settled(ic.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog), (c, c_oplog)]);
+
+    let tree = server.trace_from_root(&ic, 10).await;
+
+    assert!(tree.complete);
+    assert_eq!(tree.stopped_at, None);
+    assert_eq!(tree.root.children[0].state, CallTreeNodeState::Read);
+    assert_eq!(
+        ids(&tree.root),
+        vec![
+            (Some(ia.to_string()), false),
+            (Some(ib.to_string()), false),
+            (Some(ic.to_string()), true)
+        ]
+    );
+}
+
+#[test]
+async fn from_root_shows_a_trigger_callee_created_again_after_the_climb_as_partial() {
+    // A triggers B, and the climb reads the invocation of B. Then B is deleted and created
+    // again, before the walk down reads it.
+    let (a, b) = (agent(1), agent(2));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    for end in [true, false] {
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        let trigger = a_oplog.agent_call(
+            GolemRpcWasmRpcTrigger::FQFN,
+            Owner::Anchor(started),
+            b,
+            "run",
+            0x21,
+        );
+        if end {
+            a_oplog.trigger_end(trigger, Ok(ib.clone()));
+        }
+        a_oplog.settled(ia.uuid());
+        let mut b_oplog = Oplog::new(b);
+        b_oplog.started_by(
+            ib.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        b_oplog.settled(ib.uuid());
+        let mut recreated = Oplog::new(b);
+        let PublicOplogEntry::Create(create) = &mut recreated.entries[0].entry else {
+            unreachable!("the first entry is Create")
+        };
+        create.instance_id = Uuid::from_u128(0xf2);
+        b_oplog.recreated = Some(Box::new(recreated));
+        let server = FakeServer::new([(a, a_oplog), (b, b_oplog)]);
+
+        let tree = server.trace_from_root(&ib, 10).await;
+
+        assert_eq!(
+            ids(&tree.root),
+            vec![(Some(ia.to_string()), false), (Some(ib.to_string()), true)],
+            "end: {end}"
+        );
+        assert_eq!(
+            tree.root.children[0].state,
+            CallTreeNodeState::Partial,
+            "the oplog of B has no start of the invocation because B was created again, end: {end}"
+        );
+    }
 }
