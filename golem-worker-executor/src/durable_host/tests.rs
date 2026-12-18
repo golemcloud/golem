@@ -841,7 +841,7 @@ fn ephemeral_replay_is_only_for_typed_owner_initialization() {
     for replayed in [0, 1, 3] {
         assert!(!should_replay_invocation(
             AgentMode::Ephemeral,
-            &ResolvedOwnerContext::ComponentBaseline,
+            &crate::test_tools::standalone_owner(),
             replayed
         ));
     }
@@ -1063,6 +1063,260 @@ fn network_permission(host: &str) -> PermissionTarget {
         owner: EmptyOwnerPattern,
         resource: NetworkResourcePattern::host_port(host.to_string(), PortPattern::single(443)),
     })
+}
+
+fn standalone_permission_test_invocation() -> golem_common::model::oplog::StandaloneToolInvocation {
+    let ResolvedOwnerContext::StandaloneTool(mut invocation) =
+        crate::test_tools::standalone_owner()
+    else {
+        unreachable!()
+    };
+    let recipient = authorization::context::standalone_permission_context(&invocation).recipient();
+    let network = |host: &str| {
+        PermissionPattern::Network(ClassPermissionPattern {
+            owner: EmptyOwnerPattern,
+            recipient: recipient.clone(),
+            verb: Some(NetworkVerb::Connect),
+            resource: NetworkResourcePattern::host_port(host.to_string(), PortPattern::single(443)),
+        })
+        .into()
+    };
+    let tool = PermissionPattern::Tool(ClassPermissionPattern {
+        owner: golem_common::model::card::owner::ToolOwnerPattern::Tool {
+            account: invocation.consumer.account_email.clone(),
+            application: invocation.consumer.application_name.clone(),
+            environment: invocation.consumer.environment_name.clone(),
+            tool: "nested".into(),
+        },
+        recipient: recipient.clone(),
+        verb: Some(golem_common::model::card::ToolVerb::Invoke),
+        resource: golem_common::model::card::ToolResourcePattern::any(),
+    })
+    .into();
+    let filesystem = golem_common::model::card::parse_polymorphic_permission_fields(
+        "filesystem",
+        "?env/standalone",
+        "*",
+        "read",
+        "/data/**",
+    )
+    .unwrap();
+    invocation
+        .activation
+        .registered_tool
+        .configuration
+        .initial_permissions =
+        golem_common::model::component::AgentTypeInitialPermissions::from_patterns(
+            vec![
+                network("allowed.example.com"),
+                network("denied.example.com"),
+                tool,
+                filesystem,
+            ],
+            vec![network("denied.example.com")],
+            Vec::new(),
+            Vec::new(),
+        );
+    issue_standalone_initial_card(&mut invocation);
+    *invocation
+}
+
+/// Stands in for the registry: issues the declaration's initial card from its authored
+/// permissions.
+fn issue_standalone_initial_card(
+    invocation: &mut golem_common::model::oplog::StandaloneToolInvocation,
+) {
+    let registered = &mut invocation.activation.registered_tool;
+    registered.initial_card = Some(
+        registered
+            .configuration
+            .initial_permissions
+            .to_polymorphic_card(),
+    );
+}
+
+#[test]
+fn standalone_initial_policy_allows_declared_network_tool_and_filesystem_and_preserves_denials() {
+    use authorization::targets::{CanonicalGuestPath, filesystem_target, tool_target};
+    use golem_common::model::card::FilesystemVerb;
+    let invocation = standalone_permission_test_invocation();
+    let card = standalone_initial_card(&invocation).unwrap();
+    let surface =
+        standalone_effective_surface_from_wallet(&invocation, card.as_ref(), None).unwrap();
+    assert!(
+        surface
+            .authorize(&network_permission("allowed.example.com"))
+            .unwrap()
+    );
+    assert!(
+        !surface
+            .authorize(&network_permission("denied.example.com"))
+            .unwrap()
+    );
+    assert!(
+        !surface
+            .authorize(&network_permission("unlisted.example.com"))
+            .unwrap()
+    );
+    let mut nested =
+        authorization::context::standalone_permission_context(&invocation).owner_pattern();
+    if let golem_common::model::card::owner::ToolOwnerPattern::Tool { tool, .. } = &mut nested {
+        *tool = "nested".into();
+    }
+    assert!(
+        surface
+            .authorize(&tool_target(nested, &["run"], Vec::new(), None).unwrap())
+            .unwrap()
+    );
+    let owner = authorization::context::standalone_permission_context(&invocation).owner_pattern();
+    let path = CanonicalGuestPath::new("/data/file").unwrap();
+    assert!(
+        surface
+            .authorize(&filesystem_target(
+                owner.clone(),
+                FilesystemVerb::Read,
+                &path
+            ))
+            .unwrap()
+    );
+    assert!(
+        !surface
+            .authorize(&filesystem_target(
+                owner.clone(),
+                FilesystemVerb::Write,
+                &path
+            ))
+            .unwrap()
+    );
+    assert!(
+        !surface
+            .authorize(&filesystem_target(
+                owner,
+                FilesystemVerb::Read,
+                &CanonicalGuestPath::new("/secret").unwrap()
+            ))
+            .unwrap()
+    );
+}
+
+#[test]
+fn standalone_initial_policy_reconstructs_from_acceptance_not_redeployment_or_publisher() {
+    use crate::worker::owner_wallet::WalletSnapshot;
+    let accepted = standalone_permission_test_invocation();
+    let owner_id = OwnedAgentId {
+        environment_id: accepted.consumer.environment_id,
+        agent_id: AgentId::standalone_tool_invocation(
+            accepted.consumer.environment_id,
+            7u32.try_into().unwrap(),
+            accepted.invocation_id,
+        ),
+    };
+    let owner = ResolvedOwnerContext::StandaloneTool(Box::new(accepted.clone()));
+    let original = WalletSnapshot::initial(&owner_id, &owner, None).unwrap();
+    assert!(original.metadata.is_none());
+    let bytes = golem_common::serialization::serialize(&accepted).unwrap();
+    let retained = golem_common::serialization::deserialize(&bytes).unwrap();
+    let restored = WalletSnapshot::initial(
+        &owner_id,
+        &ResolvedOwnerContext::StandaloneTool(Box::new(retained)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(original.cards, restored.cards);
+    let mut redeployed = accepted.clone();
+    redeployed
+        .activation
+        .registered_tool
+        .configuration
+        .initial_permissions = Default::default();
+    redeployed.activation.registered_tool.initial_card = None;
+    let new_card = standalone_initial_card(&redeployed).unwrap();
+    assert!(new_card.is_none());
+    let new_surface =
+        standalone_effective_surface_from_wallet(&redeployed, new_card.as_ref(), None).unwrap();
+    assert!(
+        !new_surface
+            .authorize(&network_permission("allowed.example.com"))
+            .unwrap()
+    );
+    let retained_surface = standalone_effective_surface_from_wallet(
+        &accepted,
+        restored.cards.values().map(Arc::as_ref),
+        None,
+    )
+    .unwrap();
+    assert!(
+        retained_surface
+            .authorize(&network_permission("allowed.example.com"))
+            .unwrap()
+    );
+    let mut different_publisher = accepted.clone();
+    different_publisher
+        .activation
+        .registered_tool
+        .owner_account_id = AccountId::new();
+    different_publisher
+        .activation
+        .registered_tool
+        .owner_account_email = "different@example.com".into();
+    different_publisher.activation.binding.account_id = AccountId::new();
+    different_publisher.activation.binding.account_email = "different@example.com".into();
+    assert_eq!(
+        standalone_initial_card(&accepted).unwrap(),
+        standalone_initial_card(&different_publisher).unwrap()
+    );
+}
+
+#[test]
+fn standalone_initial_policy_does_not_inherit_publisher_recipient_or_agent_relative_templates() {
+    let mut invocation = standalone_permission_test_invocation();
+    let publisher_only = PermissionPattern::Network(ClassPermissionPattern {
+        owner: EmptyOwnerPattern,
+        recipient: RecipientPattern::Account {
+            account: "publisher@example.com".into(),
+        },
+        verb: Some(NetworkVerb::Connect),
+        resource: NetworkResourcePattern::host_port(
+            "publisher.example.com",
+            PortPattern::single(443),
+        ),
+    });
+    invocation
+        .activation
+        .registered_tool
+        .configuration
+        .initial_permissions
+        .lower_bound
+        .positive
+        .push(publisher_only.into());
+    issue_standalone_initial_card(&mut invocation);
+    let card = standalone_initial_card(&invocation).unwrap();
+    let surface =
+        standalone_effective_surface_from_wallet(&invocation, card.as_ref(), None).unwrap();
+    assert!(
+        !surface
+            .authorize(&network_permission("publisher.example.com"))
+            .unwrap()
+    );
+    invocation
+        .activation
+        .registered_tool
+        .configuration
+        .initial_permissions
+        .lower_bound
+        .positive
+        .push(
+            golem_common::model::card::parse_polymorphic_permission_fields(
+                "filesystem",
+                "?agent",
+                "*",
+                "read",
+                "/**",
+            )
+            .unwrap(),
+        );
+    issue_standalone_initial_card(&mut invocation);
+    assert!(standalone_initial_card(&invocation).is_err());
 }
 
 #[test]

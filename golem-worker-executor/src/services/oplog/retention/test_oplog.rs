@@ -220,7 +220,7 @@ impl RetainedOplog {
 
     pub fn metadata(&self) -> AgentMetadata {
         AgentMetadata {
-            component_id: self.component_id,
+            component_id: Some(self.component_id),
             agent_type_name: None,
             canonical_key: None,
             constructor_parameters: None,

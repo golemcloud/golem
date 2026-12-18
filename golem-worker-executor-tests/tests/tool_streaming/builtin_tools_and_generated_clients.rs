@@ -294,7 +294,7 @@ async fn typescript_generated_client_streams_live(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
+    let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
     let executor = start_with_overrides(
         deps,
         &context,
@@ -440,7 +440,7 @@ async fn scala_generated_client_streams_live(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
+    let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
     let executor = start_with_overrides(
         deps,
         &context,
@@ -570,7 +570,7 @@ async fn moonbit_generated_client_streams_live(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
+    let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
     let executor = start_with_overrides(
         deps,
         &context,
@@ -814,7 +814,7 @@ async fn standalone_session_reconstruction(
 ) -> anyhow::Result<()> {
     let late_restart = matches!(recovery, StandaloneRecovery::Late);
     let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
+    let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
     let owner_loads = Arc::new(AtomicUsize::new(0));
     let observed_loads = owner_loads.clone();
     let mut streaming = native_streaming_tool_metadata();
@@ -852,7 +852,7 @@ async fn standalone_session_reconstruction(
             streaming,
             native_test_tool_metadata(),
         );
-        standalone_fixture::rebind_to_baseline(&mut deployment, caller_component.id);
+        standalone_fixture::configure_standalone_declarations(&mut deployment);
     }
     let tool_name = if host_primary {
         "native-streaming"
@@ -860,9 +860,14 @@ async fn standalone_session_reconstruction(
         "streaming"
     };
     let tool = ToolName::try_from(tool_name).unwrap();
-    for bindings in deployment.tool_bindings.values_mut() {
-        bindings.get_mut(&tool).unwrap().filesystem_access = ToolFilesystemAccess::Allowed;
-    }
+    deployment
+        .registered_tools
+        .get_mut(&tool)
+        .unwrap()
+        .registration
+        .configuration
+        .binding
+        .filesystem_access = ToolFilesystemAccess::Allowed;
     let tool_type_id = deployment.registered_tools[&tool].type_id;
     environment_state.set_tool_deployment(
         context.default_environment_id,
@@ -871,17 +876,19 @@ async fn standalone_session_reconstruction(
         Some(deployment),
     );
     let key = IdempotencyKey::fresh();
-    let mut call = executor.standalone_tool(
-        &caller_component,
-        tool_type_id,
-        tool_name,
-        "run",
-        &key,
-        ToolModeInput {
-            mode: if host_primary { "echo" } else { "marker-echo" }.into(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let mut call = executor
+        .standalone_tool(
+            &caller_component,
+            tool_type_id,
+            tool_name,
+            "run",
+            &key,
+            ToolModeInput {
+                mode: if host_primary { "echo" } else { "marker-echo" }.into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let worker_id = call.owned.clone();
     let tool_request = call.request.external_tool.as_mut().unwrap();
     tool_request.stdin = true;

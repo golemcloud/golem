@@ -15,6 +15,7 @@ use test_r::test;
 
 fn body() -> CommandBody {
     CommandBody {
+        prompt_hint: None,
         positionals: Positionals::default(),
         options: Vec::new(),
         flags: Vec::new(),
@@ -56,8 +57,6 @@ fn option(long: &str, shape: OptionShape, required: bool) -> OptionSpec {
 
 fn compile(tool: &Tool) -> Result<Vec<CompiledMcpToolExport>, String> {
     compile_native_tool_exports(
-        ComponentId::new(),
-        "test:owner".try_into().unwrap(),
         tool.commands.nodes[0].name.as_str().try_into().unwrap(),
         tool,
         None,
@@ -252,8 +251,6 @@ fn root_aliases_paths_globs_and_normalized_collisions_are_bounded() {
     };
     let include = vec!["** deep".to_string()];
     let exports = compile_native_tool_exports(
-        ComponentId::new(),
-        "test:owner".try_into().unwrap(),
         "root".try_into().unwrap(),
         &definition,
         Some(&include),
@@ -284,8 +281,6 @@ fn root_aliases_paths_globs_and_normalized_collisions_are_bounded() {
         description("r_do_work_deep")
     );
     let excluded = compile_native_tool_exports(
-        ComponentId::new(),
-        "test:owner".try_into().unwrap(),
         "root".try_into().unwrap(),
         &definition,
         None,
@@ -533,14 +528,7 @@ fn the_reserved_argument_check_covers_only_the_selected_commands() {
     assert!(error.contains("`idempotency-key`"), "{error}");
     assert!(error.contains("`idempotency_key`"), "{error}");
     let compile_with = |include: Option<&[String]>, exclude: Option<&[String]>| {
-        compile_native_tool_exports(
-            ComponentId::new(),
-            "test:owner".try_into().unwrap(),
-            "root".try_into().unwrap(),
-            &definition,
-            include,
-            exclude,
-        )
+        compile_native_tool_exports("root".try_into().unwrap(), &definition, include, exclude)
     };
     let selected = |exports: Vec<CompiledMcpToolExport>| {
         exports
@@ -729,12 +717,20 @@ fn mcp_options_use_human_json_and_required_matches_omission() {
 
 #[test]
 fn compiled_root_export_round_trips_through_protobuf() {
-    let export = compile(&tool(node("root", Some(body()))))
-        .unwrap()
-        .remove(0);
+    let export = compile_native_tool_exports(
+        "renamed".try_into().unwrap(),
+        &tool(node("implementation", Some(body()))),
+        None,
+        None,
+    )
+    .unwrap()
+    .remove(0);
     let encoded: golem_api_grpc::proto::golem::mcp::CompiledMcpToolExport = export.clone().into();
     let decoded = CompiledMcpToolExport::try_from(encoded).unwrap();
     assert_eq!(decoded, export);
+    assert_eq!(decoded.mcp_name, "renamed");
+    assert_eq!(decoded.tool_name.as_str(), "renamed");
+    assert_eq!(decoded.definition.name(), Some("implementation"));
     assert!(decoded.command_path.is_empty());
 }
 
@@ -805,8 +801,6 @@ fn nested_streams_and_filters_selecting_no_commands_fail_compilation() {
     let definition = tool(node("root", Some(body())));
     assert!(
         compile_native_tool_exports(
-            ComponentId::new(),
-            "test:owner".try_into().unwrap(),
             "root".try_into().unwrap(),
             &definition,
             Some(&["missing".to_string()]),

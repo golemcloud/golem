@@ -2,6 +2,14 @@ manifestVersion: 2.0.0
 
 app: agent-sdk-moonbit
 
+tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.3.2
+    filesystemAccess: allowed
+
 componentTemplates:
   moonbit-test-component:
     guestLanguage: moonbit

@@ -1356,6 +1356,7 @@ impl TestDsl for TestWorkerExecutor {
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
                 include_retained_start: false,
+                accepted_tool_input: None,
             })
             .await?
             .into_inner();

@@ -59,7 +59,7 @@ pub fn permission_card_envelope(
             ceilings.push(concrete);
         } else {
             for binding in &bindings {
-                ceilings.push(permission_envelope(permission, binding));
+                ceilings.push(permission_envelope(permission, binding)?);
             }
         }
     }
@@ -91,7 +91,7 @@ fn permission_envelopes_for_recipient_patterns_with_polarity(
     let mut result = Vec::new();
     for permission in permissions {
         if positive {
-            result.push(permission_envelope(permission, permission.recipient()));
+            result.push(permission_envelope(permission, permission.recipient())?);
         } else if let Some(concrete) = permission.as_concrete() {
             result.push(concrete);
         }
@@ -102,9 +102,28 @@ fn permission_envelopes_for_recipient_patterns_with_polarity(
 fn permission_envelope(
     permission: &PolymorphicPermissionPattern,
     binding: &RecipientPattern,
-) -> PermissionPattern {
+) -> Result<PermissionPattern, String> {
     if let Some(concrete) = permission.as_concrete() {
-        return concrete;
+        return Ok(concrete);
+    }
+    if let RecipientPattern::Tool {
+        account,
+        application,
+        environment,
+        tool_name,
+    } = binding
+    {
+        let context = super::ToolPermissionMonomorphizationContext {
+            account: account.clone(),
+            application: application.clone(),
+            environment: environment.clone(),
+            tool_name: tool_name.clone(),
+        };
+        return super::monomorphization::resolve_permissions_for_tool_context(
+            std::slice::from_ref(permission),
+            &context,
+        )
+        .map(|mut permissions| permissions.remove(0));
     }
     let context = recipient_envelope_context(binding);
     let mut resolved =
@@ -120,11 +139,20 @@ fn permission_envelope(
         };
     }
     card_permission_classes!(normalize);
-    resolved
+    Ok(resolved)
 }
 
 trait EnvelopeOwner: Sized {
     fn envelope(&self) -> Self;
+}
+
+impl EnvelopeOwner for FilesystemOwnerPattern {
+    fn envelope(&self) -> Self {
+        match self {
+            Self::Agent(owner) => Self::Agent(owner.envelope()),
+            Self::Tool(owner) => Self::Tool(owner.envelope()),
+        }
+    }
 }
 
 impl EnvelopeOwner for EmptyOwnerPattern {
@@ -251,33 +279,44 @@ envelope_owner!(
         agent
     }
 );
-envelope_owner!(
-    ToolOwnerPattern,
-    AnyTools,
-    AccountTools,
-    ApplicationTools {
-        account,
-        application
-    },
-    EnvironmentTools {
-        account,
-        application,
-        environment
-    },
-    ComponentTools {
-        account,
-        application,
-        environment,
-        component
-    },
-    Tool {
-        account,
-        application,
-        environment,
-        component,
-        tool
+impl EnvelopeOwner for ToolOwnerPattern {
+    fn envelope(&self) -> Self {
+        let (account, application, environment) = match self {
+            Self::AnyTools => return self.clone(),
+            Self::AccountTools { account } => (account, None, None),
+            Self::ApplicationTools {
+                account,
+                application,
+            } => (account, Some(application), None),
+            Self::EnvironmentTools {
+                account,
+                application,
+                environment,
+            }
+            | Self::Tool {
+                account,
+                application,
+                environment,
+                ..
+            } => (account, Some(application), Some(environment)),
+        };
+        if account.as_str() == "*" {
+            return Self::AnyTools;
+        }
+        if application.is_some_and(|application| application.0 == "*") {
+            return Self::AccountTools {
+                account: account.clone(),
+            };
+        }
+        if environment.is_some_and(|environment| environment.0 == "*") {
+            return Self::ApplicationTools {
+                account: account.clone(),
+                application: application.unwrap().clone(),
+            };
+        }
+        self.clone()
     }
-);
+}
 ancestor_envelopes!(EnvironmentOwnerPattern, ApplicationEnvironments);
 ancestor_envelopes!(
     ComponentOwnerPattern,
@@ -285,7 +324,6 @@ ancestor_envelopes!(
     EnvironmentComponents
 );
 ancestor_envelopes!(AgentOwnerPattern, ApplicationAgents, EnvironmentAgents);
-ancestor_envelopes!(ToolOwnerPattern, ApplicationTools, EnvironmentTools);
 
 impl EnvelopeOwner for AccountOwnerPattern {
     fn envelope(&self) -> Self {
@@ -298,7 +336,10 @@ impl EnvelopeOwner for AccountOwnerPattern {
 
 fn uses_context_agent_owner(permission: &PolymorphicPermissionPattern) -> bool {
     (match permission {
-        PolymorphicPermissionPattern::Filesystem(pattern) => &pattern.owner,
+        PolymorphicPermissionPattern::Filesystem(pattern) => match &pattern.owner {
+            PolymorphicFilesystemOwnerPattern::Agent(owner) => owner,
+            PolymorphicFilesystemOwnerPattern::Tool(_) => return false,
+        },
         PolymorphicPermissionPattern::Env(pattern) => &pattern.owner,
         PolymorphicPermissionPattern::Oplog(pattern) => &pattern.owner,
         PolymorphicPermissionPattern::Config(pattern) => &pattern.owner,
@@ -334,7 +375,9 @@ fn widen_context_agent_owner(
     }
 
     match permission {
-        PermissionPattern::Filesystem(pattern) => widen!(pattern),
+        PermissionPattern::Filesystem(pattern) => {
+            pattern.owner = FilesystemOwnerPattern::Agent(owner_envelope)
+        }
         PermissionPattern::Env(pattern) => widen!(pattern),
         PermissionPattern::Oplog(pattern) => widen!(pattern),
         PermissionPattern::Config(pattern) => widen!(pattern),
@@ -357,6 +400,9 @@ fn recipient_envelope_context(
     };
 
     match recipient {
+        RecipientPattern::Tool { .. } => {
+            unreachable!("declaration envelopes use their tool context")
+        }
         RecipientPattern::Any => AgentPermissionMonomorphizationContext {
             account: wildcard_account(),
             application: wildcard_application(),
@@ -481,7 +527,8 @@ mod tests {
                 ("environment", "?env"),
                 ("application", "?app"),
                 ("account", "?account"),
-                ("tool", "?component/*"),
+                ("tool", "?env/*"),
+                ("tool", "?env/grep"),
                 ("network", ""),
             ] {
                 let slot = super::super::parse_polymorphic_permission_fields(
@@ -527,10 +574,10 @@ mod tests {
         };
         assert!(matches!(
             &pattern.owner,
-            AgentOwnerPattern::Agent {
+            FilesystemOwnerPattern::Agent(AgentOwnerPattern::Agent {
                 agent: AgentOwnerLeafPattern::AgentTypeWildcard(_),
                 ..
-            }
+            })
         ));
         for agent in [cart(1), cart(2)] {
             let mut context = recipient_envelope_context(slot.recipient());
@@ -628,7 +675,7 @@ mod tests {
         };
         assert!(matches!(
             pattern.owner,
-            AgentOwnerPattern::ComponentAgents { .. }
+            FilesystemOwnerPattern::Agent(AgentOwnerPattern::ComponentAgents { .. })
         ));
 
         let runtime_target = parse_permission(&format!(
@@ -664,7 +711,7 @@ mod tests {
         };
         assert!(matches!(
             pattern.owner,
-            AgentOwnerPattern::ComponentAgents { .. }
+            FilesystemOwnerPattern::Agent(AgentOwnerPattern::ComponentAgents { .. })
         ));
     }
 
@@ -696,7 +743,7 @@ mod tests {
         };
         assert!(matches!(
             &pattern.owner,
-            AgentOwnerPattern::Agent { agent: AgentOwnerLeafPattern::Agent(agent), .. }
+            FilesystemOwnerPattern::Agent(AgentOwnerPattern::Agent { agent: AgentOwnerLeafPattern::Agent(agent), .. })
                 if *agent == runtime_owner
         ));
     }

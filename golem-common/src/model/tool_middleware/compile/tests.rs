@@ -14,7 +14,8 @@
 
 use super::{
     CompiledToolMiddlewareChains, compile_discovered_tool_middleware_chain,
-    compile_tool_middleware_chains, effective_installations, synthesize_effective_definition,
+    compile_tool_middleware_chain, compile_tool_middleware_chains, effective_installations,
+    synthesize_effective_definition,
 };
 use crate::model::agent::AgentTypeName;
 use crate::model::agent_secret::CanonicalAgentSecretPath;
@@ -62,6 +63,7 @@ fn tool(name: &str, error: ErrorCase, schema: SchemaGraph) -> Tool {
                 globals: Globals::default(),
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals::default(),
                     options: Vec::new(),
                     flags: Vec::new(),
@@ -113,6 +115,7 @@ fn command(name: &str, errors: Vec<ErrorCase>) -> CommandNode {
         globals: Globals::default(),
         subcommands: Vec::new(),
         body: Some(CommandBody {
+            prompt_hint: None,
             positionals: Positionals::default(),
             options: Vec::new(),
             flags: Vec::new(),
@@ -187,7 +190,6 @@ fn registered_middleware(name: &str, scope: ToolMiddlewareScope) -> RegisteredTo
 struct CompilerFixture {
     tool: ToolRegistration,
     binding: CompiledToolBinding,
-    agent: AgentTypeName,
     tool_name: ToolName,
 }
 
@@ -203,16 +205,23 @@ impl CompilerFixture {
         let tool_name = ToolName::try_from("leaf").unwrap();
         Self {
             tool: ToolRegistration {
+                shell: false,
+                name: tool_name.clone(),
                 deployment_revision: DeploymentRevision::INITIAL,
                 release_id: None,
                 definition,
-                provision: Default::default(),
+                configuration: crate::model::tool::ToolDeclarationConfig {
+                    tools: Default::default(),
+                    provision: Default::default(),
+                    binding: Default::default(),
+                    initial_permissions: Default::default(),
+                },
                 source: source.clone(),
                 owner_account_id: Default::default(),
                 owner_account_email: "tool@example.com".into(),
                 metadata_version: "tool-metadata".to_string(),
                 metadata_digest: Default::default(),
-                component_bindings: BTreeMap::new(),
+                initial_card: None,
             },
             binding: CompiledToolBinding {
                 deployment_revision: DeploymentRevision::INITIAL,
@@ -234,7 +243,6 @@ impl CompilerFixture {
                 source,
                 shell: false,
             },
-            agent,
             tool_name,
         }
     }
@@ -320,22 +328,17 @@ fn package_tool_alias_applies_only_to_bound_same_package_occurrences() {
             *component_id = id;
         }
         fixture.tool.definition = simple_tool(bound_name);
+        fixture.tool.name = bound_name.parse().unwrap();
         fixture.binding.source = fixture.tool.source.clone();
         fixture.binding.tool_name = bound_name.parse().unwrap();
-        let inputs = BTreeMap::from([(
-            fixture.binding.tool_name.clone(),
-            ToolBindingInput {
-                middleware: Some(vec![installation("wrap", 1)]),
-                ..Default::default()
-            },
-        )]);
+        fixture.tool.configuration.binding.middleware = Some(vec![installation("wrap", 1)]);
         let result = compile_tool_middleware_chains(
             DeploymentRevision::INITIAL,
             std::slice::from_ref(&fixture.tool),
             std::slice::from_ref(&fixture.binding),
             std::slice::from_ref(&middleware),
             &[],
-            &inputs,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &packages,
@@ -343,7 +346,7 @@ fn package_tool_alias_applies_only_to_bound_same_package_occurrences() {
         );
         if let Some(effective) = effective {
             assert!(result.errors.is_empty(), "{:?}", result.errors);
-            let chain = &result.chains[0];
+            let chain = &result.declaration_chains.values().next().unwrap();
             assert_eq!(chain.effective_definition.name(), Some(effective));
             let occurrence = &chain.occurrences[0];
             assert!(occurrence.compatibility.is_some());
@@ -353,7 +356,7 @@ fn package_tool_alias_applies_only_to_bound_same_package_occurrences() {
             );
             assert_eq!(occurrence.middleware, middleware);
         } else {
-            assert!(result.chains.is_empty());
+            assert!(result.declaration_chains.is_empty());
             assert!(
                 result
                     .errors
@@ -377,8 +380,16 @@ fn discoverable_middleware_metadata_does_not_self_install() {
         ToolCompatibilityMode::StructuralSubtype,
     );
     assert!(uninstalled.errors.is_empty());
-    assert_eq!(uninstalled.chains.len(), 1);
-    assert!(uninstalled.chains[0].occurrences.is_empty());
+    assert_eq!(uninstalled.declaration_chains.len(), 1);
+    assert!(
+        uninstalled
+            .declaration_chains
+            .values()
+            .next()
+            .unwrap()
+            .occurrences
+            .is_empty()
+    );
 
     let installed = fixture.compile(
         &[registration],
@@ -388,10 +399,24 @@ fn discoverable_middleware_metadata_does_not_self_install() {
         ToolCompatibilityMode::StructuralSubtype,
     );
     assert!(installed.errors.is_empty());
-    assert_eq!(installed.chains.len(), 1);
-    assert_eq!(installed.chains[0].occurrences.len(), 1);
+    assert_eq!(installed.declaration_chains.len(), 1);
     assert_eq!(
-        installed.chains[0].occurrences[0]
+        installed
+            .declaration_chains
+            .values()
+            .next()
+            .unwrap()
+            .occurrences
+            .len(),
+        1
+    );
+    assert_eq!(
+        installed
+            .declaration_chains
+            .values()
+            .next()
+            .unwrap()
+            .occurrences[0]
             .middleware
             .definition
             .name,
@@ -426,20 +451,20 @@ fn discovered_tool_selectively_applies_per_tool_universal_middleware() {
 
     let selected = compile(&fixture.tool_name, Some(&selected_binding));
     assert!(selected.errors.is_empty(), "{:?}", selected.errors);
-    assert_eq!(selected.chains.len(), 1);
-    assert_eq!(selected.chains[0].occurrences.len(), 1);
+    assert!(selected.chain.is_some());
+    assert_eq!(selected.chain.as_ref().unwrap().occurrences.len(), 1);
     assert_eq!(
-        selected.chains[0].effective_definition,
+        selected.chain.as_ref().unwrap().effective_definition,
         fixture.tool.definition
     );
 
     let other_tool = ToolName::try_from("other").unwrap();
     let unselected = compile(&other_tool, None);
     assert!(unselected.errors.is_empty(), "{:?}", unselected.errors);
-    assert_eq!(unselected.chains.len(), 1);
-    assert!(unselected.chains[0].occurrences.is_empty());
+    assert!(unselected.chain.is_some());
+    assert!(unselected.chain.as_ref().unwrap().occurrences.is_empty());
     assert_eq!(
-        unselected.chains[0].effective_definition,
+        unselected.chain.as_ref().unwrap().effective_definition,
         fixture.tool.definition
     );
 }
@@ -508,10 +533,17 @@ fn different_ref_ids_with_equivalent_recursive_schemas_are_accepted() {
 /// bindings and no middleware.
 fn compile_registry_of(definition: Tool) -> CompiledToolMiddlewareChains {
     let registered = ToolRegistration {
+        shell: false,
+        name: ToolName::try_from(definition.name().unwrap_or("invalid-tool")).unwrap(),
         deployment_revision: DeploymentRevision::INITIAL,
         release_id: None,
         definition,
-        provision: Default::default(),
+        configuration: crate::model::tool::ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: Default::default(),
+            binding: Default::default(),
+            initial_permissions: Default::default(),
+        },
         source: ToolSource::Component {
             component_id: Default::default(),
             component_revision: ComponentRevision::INITIAL,
@@ -520,8 +552,8 @@ fn compile_registry_of(definition: Tool) -> CompiledToolMiddlewareChains {
         owner_account_id: Default::default(),
         owner_account_email: "owner@example.com".into(),
         metadata_version: String::new(),
-        component_bindings: BTreeMap::new(),
         metadata_digest: Default::default(),
+        initial_card: None,
     };
 
     compile_tool_middleware_chains(
@@ -606,7 +638,7 @@ fn installed_parameters_are_validated_without_compiled_bindings() {
         ToolCompatibilityMode::StructuralSubtype,
     );
 
-    assert!(compiled.chains.is_empty());
+    assert!(compiled.declaration_chains.is_empty());
     assert_eq!(compiled.errors.len(), 1);
     assert!(compiled.errors[0].message.contains("occurrence 1"));
     assert!(compiled.errors[0].message.contains("value"));
@@ -637,8 +669,8 @@ fn unresolved_unselected_installation_is_not_reported_as_a_parameter_error() {
 }
 
 #[test]
-fn shadowed_environment_installation_parameters_are_validated_once() {
-    let fixture = CompilerFixture::new();
+fn declaration_middleware_ignores_static_environment_policy() {
+    let mut fixture = CompilerFixture::new();
     let registration = registered_middleware(
         "scoped",
         ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
@@ -655,43 +687,132 @@ fn shadowed_environment_installation_parameters_are_validated_once() {
             ..Default::default()
         },
     )]);
-    let agent = BTreeMap::from([(
-        fixture.agent.clone(),
-        BTreeMap::from([(
-            fixture.tool_name.clone(),
-            ToolBindingInput {
-                middleware: Some(vec![installation("scoped", 1)]),
-                middleware_merge_mode: Some(ToolMiddlewareMergeMode::Replace),
-                ..Default::default()
-            },
-        )]),
-    )]);
+    fixture.tool.configuration.binding.middleware = Some(vec![installation("scoped", 1)]);
 
     let compiled = fixture.compile(
         &[registration],
         &[],
         &environment,
-        &agent,
+        &BTreeMap::new(),
         ToolCompatibilityMode::StructuralSubtype,
     );
 
-    assert_eq!(compiled.chains.len(), 1);
-    assert_eq!(compiled.errors.len(), 1);
-    assert_eq!(compiled.errors[0].agent_type_name, None);
+    assert_eq!(compiled.declaration_chains.len(), 1);
+    assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
     assert_eq!(
-        compiled.errors[0].tool_name.as_ref(),
-        Some(&fixture.tool_name)
+        compiled
+            .declaration_chains
+            .values()
+            .next()
+            .unwrap()
+            .occurrences
+            .len(),
+        1
     );
-    assert!(
-        compiled.errors[0]
-            .message
-            .contains("occurrence 1 parameters")
-    );
-    assert!(compiled.errors[0].message.contains("value"));
 }
 
 #[test]
-fn per_tool_merge_preserves_omitted_empty_order_and_repetitions() {
+fn declaration_middleware_compiles_once_for_all_reachable_owners() {
+    let mut fixture = CompilerFixture::new();
+    fixture.tool.name = "declared-leaf".parse().unwrap();
+    fixture.binding.tool_name = fixture.tool.name.clone();
+    fixture.tool.configuration.binding.middleware = Some(vec![installation("audit", 1)]);
+    let mut other = fixture.binding.clone();
+    other.owner = crate::model::tool::ToolBindingOwner::ComponentBaseline {
+        component_id: Default::default(),
+    };
+    other.secret_keys_readable = SecretKeyScope::Keys(Default::default());
+    let result = compile_tool_middleware_chains(
+        DeploymentRevision::INITIAL,
+        std::slice::from_ref(&fixture.tool),
+        &[fixture.binding.clone(), other.clone()],
+        &[registered_middleware(
+            "audit",
+            ToolMiddlewareScope::Universal,
+        )],
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        ToolCompatibilityMode::StructuralSubtype,
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.declaration_chains.len(), 1);
+    let canonical = &result.declaration_chains[&fixture.tool.name];
+    assert_eq!(canonical.tool_name, fixture.tool.name);
+    assert_eq!(canonical.effective_definition, fixture.tool.definition);
+    assert_eq!(canonical.occurrences.len(), 1);
+}
+
+#[test]
+fn declaration_middleware_is_retained_without_reachable_owners() {
+    let mut fixture = CompilerFixture::new();
+    fixture.tool.configuration.binding.middleware = Some(vec![installation("scoped", 1)]);
+    let presented = simple_tool("presentation");
+    let registration = registered_middleware(
+        "scoped",
+        ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
+            presented: presented.clone(),
+            expected: Some(fixture.tool.definition.clone()),
+        })),
+    );
+    let result = compile_tool_middleware_chains(
+        DeploymentRevision::INITIAL,
+        std::slice::from_ref(&fixture.tool),
+        &[],
+        &[registration],
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        ToolCompatibilityMode::StructuralSubtype,
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.declaration_chains.len(), 1);
+    let chain = &result.declaration_chains[&fixture.tool.name];
+    assert_eq!(chain.deployment_revision, DeploymentRevision::INITIAL);
+    assert_eq!(chain.tool_name, fixture.tool.name);
+    assert_eq!(chain.effective_definition, presented);
+    assert_eq!(chain.occurrences.len(), 1);
+    assert_eq!(chain.occurrences[0].middleware.definition.name, "scoped");
+    assert_eq!(
+        chain.occurrences[0].next_effective_definition,
+        fixture.tool.definition
+    );
+}
+
+#[test]
+fn static_agent_policy_is_rejected_instead_of_merged_into_declaration() {
+    let fixture = CompilerFixture::new();
+    let owner = match &fixture.binding.owner {
+        crate::model::tool::ToolBindingOwner::AgentType { agent_type_name } => {
+            agent_type_name.clone()
+        }
+        _ => unreachable!(),
+    };
+    let inputs = BTreeMap::from([(
+        owner,
+        BTreeMap::from([(fixture.tool.name.clone(), ToolBindingInput::default())]),
+    )]);
+    let result = fixture.compile(
+        &[],
+        &[],
+        &BTreeMap::new(),
+        &inputs,
+        ToolCompatibilityMode::StructuralSubtype,
+    );
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(
+        result.errors[0].tool_name.as_ref(),
+        Some(&fixture.tool.name)
+    );
+}
+
+#[test]
+fn dynamic_per_tool_merge_preserves_omitted_empty_order_and_repetitions() {
+    let fixture = CompilerFixture::new();
     let binding = |middleware, mode| ToolBindingInput {
         middleware,
         middleware_merge_mode: Some(mode),
@@ -704,21 +825,47 @@ fn per_tool_merge_preserves_omitted_empty_order_and_repetitions() {
         ]),
         ToolMiddlewareMergeMode::Prepend,
     );
-    let values = |items: Vec<ToolMiddlewareInstallation>| {
-        items
+    let values = |environment: Option<&ToolBindingInput>, owner: Option<&ToolBindingInput>| {
+        let result = compile_tool_middleware_chain(
+            DeploymentRevision::INITIAL,
+            &fixture.tool.definition,
+            &fixture.binding,
+            &["environment", "same", "agent"]
+                .map(|name| registered_middleware(name, ToolMiddlewareScope::Universal)),
+            &[],
+            environment,
+            owner,
+            ToolCompatibilityMode::StructuralSubtype,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result
+            .chain
+            .unwrap()
+            .occurrences
             .into_iter()
-            .map(|item| (item.name.to_string(), item.parameters.0["value"].as_i64()))
+            .map(|item| {
+                let parameters = golem_schema::schema::render::to_json_value(
+                    item.parameters.graph(),
+                    item.parameters.root_type(),
+                    item.parameters.value(),
+                )
+                .unwrap();
+                (
+                    item.middleware.definition.name,
+                    parameters["value"].as_i64(),
+                )
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        values(effective_installations(
+        values(
             Some(&environment),
             Some(&binding(None, ToolMiddlewareMergeMode::Replace)),
-        )),
+        ),
         [("environment".into(), Some(1)), ("same".into(), Some(2))]
     );
     assert!(
-        effective_installations(
+        values(
             Some(&environment),
             Some(&binding(Some(Vec::new()), ToolMiddlewareMergeMode::Replace)),
         )
@@ -726,10 +873,10 @@ fn per_tool_merge_preserves_omitted_empty_order_and_repetitions() {
     );
     let agent = vec![installation("same", 3), installation("agent", 4)];
     assert_eq!(
-        values(effective_installations(
+        values(
             Some(&environment),
             Some(&binding(Some(agent), ToolMiddlewareMergeMode::Append)),
-        )),
+        ),
         [
             ("environment".into(), Some(1)),
             ("same".into(), Some(2)),
@@ -741,7 +888,7 @@ fn per_tool_merge_preserves_omitted_empty_order_and_repetitions() {
 
 #[test]
 fn compiler_builds_environment_wide_and_per_tool_universal_middleware_in_order() {
-    let fixture = CompilerFixture::new();
+    let mut fixture = CompilerFixture::new();
     let leaf = fixture.tool.definition.clone();
     let presented = simple_tool("presented");
     let registrations = vec![
@@ -755,27 +902,21 @@ fn compiler_builds_environment_wide_and_per_tool_universal_middleware_in_order()
         ),
     ];
     let environment_wide = vec![installation("universal", 10)];
-    let environment = BTreeMap::from([(
-        fixture.tool_name.clone(),
-        ToolBindingInput {
-            middleware: Some(vec![
-                installation("universal", 20),
-                installation("scoped", 30),
-                installation("universal", 40),
-            ]),
-            ..Default::default()
-        },
-    )]);
+    fixture.tool.configuration.binding.middleware = Some(vec![
+        installation("universal", 20),
+        installation("scoped", 30),
+        installation("universal", 40),
+    ]);
 
     let compiled = fixture.compile(
         &registrations,
         &environment_wide,
-        &environment,
+        &BTreeMap::new(),
         &BTreeMap::new(),
         ToolCompatibilityMode::StructuralSubtype,
     );
     assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
-    let chain = &compiled.chains[0];
+    let chain = &compiled.declaration_chains.values().next().unwrap();
     assert_eq!(chain.effective_definition, presented);
     assert_eq!(
         chain
@@ -842,8 +983,8 @@ fn compiler_narrows_each_occurrence_secret_policy_and_reports_reductions() {
                 .collect(),
         )
     };
-    fixture.binding.secret_keys_readable = scope(&["a", "b"]);
-    fixture.binding.secret_keys_revealable = scope(&["a"]);
+    fixture.tool.configuration.binding.secret_keys_readable = scope(&["a", "b"]);
+    fixture.tool.configuration.binding.secret_keys_revealable = scope(&["a"]);
 
     let with_scopes = |value, readable, revealable| {
         let mut result = installation(if value < 3 { "universal" } else { "scoped" }, value);
@@ -855,31 +996,15 @@ fn compiler_narrows_each_occurrence_secret_policy_and_reports_reductions() {
         with_scopes(1, None, None),
         with_scopes(2, Some(SecretKeyScope::All), Some(SecretKeyScope::All)),
     ];
-    let environment = BTreeMap::from([(
-        fixture.tool_name.clone(),
-        ToolBindingInput {
-            middleware: Some(vec![with_scopes(3, Some(scope(&[])), Some(scope(&[])))]),
-            ..Default::default()
-        },
-    )]);
-    let agent = BTreeMap::from([(
-        fixture.agent.clone(),
-        BTreeMap::from([(
-            fixture.tool_name.clone(),
-            ToolBindingInput {
-                middleware: Some(vec![
-                    with_scopes(
-                        4,
-                        Some(scope(&["a", "b", "outside"])),
-                        Some(scope(&["a", "b", "outside"])),
-                    ),
-                    with_scopes(5, Some(scope(&["b"])), None),
-                ]),
-                middleware_merge_mode: Some(ToolMiddlewareMergeMode::Append),
-                ..Default::default()
-            },
-        )]),
-    )]);
+    fixture.tool.configuration.binding.middleware = Some(vec![
+        with_scopes(3, Some(scope(&[])), Some(scope(&[]))),
+        with_scopes(
+            4,
+            Some(scope(&["a", "b", "outside"])),
+            Some(scope(&["a", "b", "outside"])),
+        ),
+        with_scopes(5, Some(scope(&["b"])), None),
+    ]);
     let registrations = [
         registered_middleware("universal", ToolMiddlewareScope::Universal),
         registered_middleware(
@@ -894,13 +1019,17 @@ fn compiler_narrows_each_occurrence_secret_policy_and_reports_reductions() {
     let compiled = fixture.compile(
         &registrations,
         &universal,
-        &environment,
-        &agent,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
         ToolCompatibilityMode::StructuralSubtype,
     );
 
     assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
-    let policies = compiled.chains[0]
+    let policies = compiled
+        .declaration_chains
+        .values()
+        .next()
+        .unwrap()
         .occurrences
         .iter()
         .map(|occurrence| {
@@ -922,7 +1051,7 @@ fn compiler_narrows_each_occurrence_secret_policy_and_reports_reductions() {
     );
     assert_eq!(compiled.warnings.len(), 3, "{:?}", compiled.warnings);
     for warning in &compiled.warnings {
-        assert_eq!(warning.agent_type_name.as_ref(), Some(&fixture.agent));
+        assert_eq!(warning.agent_type_name, None);
         assert_eq!(warning.tool_name.as_ref(), Some(&fixture.tool_name));
         assert_eq!(warning.middleware_name.as_deref(), Some("scoped"));
     }
@@ -978,7 +1107,13 @@ fn compiler_decodes_nested_parameters_and_explicit_optional_null() {
     );
 
     assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
-    let parameters = &compiled.chains[0].occurrences[0].parameters;
+    let parameters = &compiled
+        .declaration_chains
+        .values()
+        .next()
+        .unwrap()
+        .occurrences[0]
+        .parameters;
     assert_eq!(parameters.graph().root, parameters.root_type().clone());
     assert_eq!(
         golem_schema::schema::render::to_json_value(
@@ -1008,7 +1143,7 @@ fn compiler_rejects_wrong_and_missing_parameter_fields_with_occurrence_paths() {
         ToolCompatibilityMode::StructuralSubtype,
     );
 
-    assert!(compiled.chains.is_empty());
+    assert!(compiled.declaration_chains.is_empty());
     assert_eq!(compiled.errors.len(), 2);
     assert!(compiled.errors[0].message.contains("occurrence 2"));
     assert!(compiled.errors[0].message.contains("value"));
@@ -1032,7 +1167,7 @@ fn compiler_rejects_pin_and_leaf_mismatches() {
             &BTreeMap::new(),
             ToolCompatibilityMode::StructuralSubtype,
         );
-        assert!(result.chains.is_empty());
+        assert!(result.declaration_chains.is_empty());
         assert!(!result.errors.is_empty());
     }
 
@@ -1077,7 +1212,7 @@ fn compiler_rejects_environment_wide_monomorphic_middleware_without_selected_bin
         ToolCompatibilityMode::StructuralSubtype,
     );
 
-    assert!(result.chains.is_empty());
+    assert!(result.declaration_chains.is_empty());
     assert_eq!(result.errors.len(), 1);
     assert!(result.errors[0].message.contains(
         "monomorphic middleware cannot be installed in the environment-wide middleware list"
@@ -1086,7 +1221,8 @@ fn compiler_rejects_environment_wide_monomorphic_middleware_without_selected_bin
 
 #[test]
 fn compiler_applies_structural_strict_and_nominal_compatibility_modes() {
-    let fixture = CompilerFixture::new();
+    let mut fixture = CompilerFixture::new();
+    fixture.tool.configuration.binding.middleware = Some(vec![installation("scoped", 1)]);
     for mode in [
         ToolCompatibilityMode::StructuralSubtype,
         ToolCompatibilityMode::StrictEquality,
@@ -1102,19 +1238,18 @@ fn compiler_applies_structural_strict_and_nominal_compatibility_modes() {
         let result = fixture.compile(
             &[registration],
             &[],
-            &BTreeMap::from([(
-                fixture.tool_name.clone(),
-                ToolBindingInput {
-                    middleware: Some(vec![installation("scoped", 1)]),
-                    ..Default::default()
-                },
-            )]),
+            &BTreeMap::new(),
             &BTreeMap::new(),
             mode,
         );
         assert!(result.errors.is_empty(), "{mode:?}: {:?}", result.errors);
         assert_eq!(
-            result.chains[0].occurrences[0]
+            result
+                .declaration_chains
+                .values()
+                .next()
+                .unwrap()
+                .occurrences[0]
                 .compatibility
                 .as_ref()
                 .unwrap()

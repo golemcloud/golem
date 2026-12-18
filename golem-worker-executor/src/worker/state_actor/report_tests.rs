@@ -758,7 +758,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
     assert!(status.invocation_results.might_contain(&old_key));
     assert!(status.pending_invocations.is_empty());
     let component = Component {
-        id: metadata.component_id,
+        id: metadata.component_id.unwrap(),
         revision: ComponentRevision::INITIAL,
         environment_id: id.environment_id,
         component_name: ComponentName("counter".into()),
@@ -814,7 +814,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
         owner_context: ResolvedOwnerContext::Agent(Box::new(parsed)),
         snapshot_policy: SnapshotPolicy::Disabled,
         oplog: oplog.clone(),
-        initial_component: Arc::new(component),
+        initial_component: Some(Arc::new(component)),
         reconstructed_ephemeral: false,
         newly_created: false,
     };

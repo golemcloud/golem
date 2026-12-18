@@ -3496,6 +3496,8 @@ pub struct TestExecutorOverrides {
     /// `Worker::wait_for_invocation_result` runs.
     pub wrap_shard_service: Option<Arc<WrapShardServiceFn>>,
     pub create_card_service: Option<Arc<CreateCardServiceFn>>,
+    /// Starts the production invalidation subscriber against the configured registry.
+    pub start_registry_invalidation_handler: bool,
     pub create_direct_invocation_auth: Option<Arc<CreateDirectInvocationAuthFn>>,
     pub environment_state_service: Option<Arc<dyn EnvironmentStateService>>,
     /// Replaces the named quota service so tests can assert the owner environment used by
@@ -3584,6 +3586,24 @@ impl TestExecutorOverrides {
                 Arc::new(CardServiceDefault::new(Arc::new(registry.client())))
             })),
             ..self
+        }
+    }
+
+    /// Connects the executor's registry clients and production invalidation subscriber to
+    /// `registry`, in addition to using its production card service.
+    pub fn with_registry_invalidations(self, registry: &EmulatedRegistryService) -> Self {
+        let overrides = self.with_registry(registry);
+        let configure = overrides.configure.clone();
+        let registry_config = registry.config();
+        Self {
+            start_registry_invalidation_handler: true,
+            configure: Some(Arc::new(move |config| {
+                if let Some(configure) = &configure {
+                    configure(config);
+                }
+                config.registry_service = registry_config.clone();
+            })),
+            ..overrides
         }
     }
 
@@ -4340,6 +4360,7 @@ async fn run(
 ) -> Result<RunDetails, Error> {
     info!("Golem Worker Executor starting up...");
 
+    let start_registry_invalidation_handler = overrides.start_registry_invalidation_handler;
     bootstrap_and_run_worker_executor(
         &TestServerBootstrap {
             component_service_directory,
@@ -4351,7 +4372,7 @@ async fn run(
         prometheus_registry,
         runtime,
         join_set,
-        false,
+        start_registry_invalidation_handler,
     )
     .await
 }
@@ -5704,7 +5725,7 @@ impl WorkerCtx for TestWorkerCtx {
         self.durable_ctx.executable_component_metadata()
     }
 
-    fn component_metadata(&self) -> &Component {
+    fn component_metadata(&self) -> Option<&Component> {
         self.durable_ctx.component_metadata()
     }
 

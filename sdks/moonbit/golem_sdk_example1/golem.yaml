@@ -83,8 +83,15 @@ components:
     dir: golem_tool_middleware_examples
 
 tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.3.2
+    filesystemAccess: allowed
   moonbit-streaming: {}
-  moonbit-reflection-test: {}
+  moonbit-reflection-test:
+    filesystemAccess: allowed
   canonical-big-bound: {}
   canonical-git: {}
   canonical-grep: {}
@@ -98,9 +105,6 @@ tools:
 
 agents:
   MoonBitToolStreamingCaller:
-    tools:
-      moonbit-streaming: {}
+    tools: [moonbit-streaming]
   MoonBitToolReflectionCaller:
-    tools:
-      moonbit-reflection-test:
-        filesystemAccess: allowed
+    tools: [moonbit-reflection-test]

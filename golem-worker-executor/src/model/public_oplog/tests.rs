@@ -696,7 +696,7 @@ fn make_agent_metadata(
 ) -> AgentMetadata {
     AgentMetadata {
         standalone_tool: None,
-        component_id: test_component_id(),
+        component_id: Some(test_component_id()),
         agent_type_name: None,
         canonical_key: None,
         agent_id,
@@ -1220,6 +1220,7 @@ fn test_entity_activation(entity: &AgentEntity) -> EntityActivation {
     let executable = ExecutableTarget::new(component_id, component_revision);
     let policy = match entity {
         AgentEntity::Tool(tool_name) => EntityActivationPolicy::Tool {
+            implementation_name: tool_name.clone(),
             provision: ToolProvisionConfig::default(),
             mcp_import: None,
             binding: Box::new(CompiledToolBinding {
@@ -5036,6 +5037,69 @@ fn external_tool_activation(
 }
 
 #[test]
+async fn componentless_standalone_create_renders_without_component_metadata() {
+    let (oplog_service, _, _) = open_test_oplog("componentless-standalone-create").await;
+    let golem_common::model::agent::ResolvedOwnerContext::StandaloneTool(accepted) =
+        crate::test_tools::standalone_owner()
+    else {
+        panic!("expected a standalone owner");
+    };
+    let agent_id = AgentId::standalone_tool_invocation(
+        accepted.consumer.environment_id,
+        17u32.try_into().unwrap(),
+        accepted.invocation_id,
+    );
+    let owner = OwnedAgentId::new(accepted.consumer.environment_id, &agent_id);
+    let mut create = crate::services::oplog::tests::create_test_entry(
+        agent_id,
+        AgentMode::Durable,
+        ComponentRevision::INITIAL,
+        owner.environment_id,
+        accepted.consumer.account_id,
+        Uuid::new_v4(),
+    );
+    let OplogEntry::Create { parameters, .. } = &mut create else {
+        panic!("expected Create");
+    };
+    parameters.component_id = None;
+    parameters.owner_kind = OwnerKind::StandaloneTool;
+    parameters.agent_type_name = None;
+    parameters.canonical_key = None;
+    parameters.constructor_parameters = None;
+    parameters.component_size = 0;
+    parameters.initial_total_linear_memory_size = 0;
+    parameters.standalone_tool = Some(accepted.clone());
+    let public = PublicOplogEntry::from_oplog_entry(
+        OplogIndex::INITIAL,
+        create,
+        oplog_service,
+        Arc::new(PanicComponentService),
+        &owner,
+        AgentMode::Durable,
+        None,
+        OwnerKind::StandaloneTool,
+        None,
+        ComponentRevision::INITIAL,
+        ClaimVisibility::Hidden,
+        Some(&[]),
+        None,
+        &mut UnrestrictedOwnerStarts,
+    )
+    .await
+    .unwrap();
+    let PublicOplogEntry::Create(parameters) = public else {
+        panic!("expected public Create");
+    };
+    assert_eq!(
+        parameters.standalone_tool,
+        Some(accepted.public(ClaimVisibility::Hidden))
+    );
+    assert_eq!(parameters.component_size, 0);
+    assert_eq!(parameters.initial_total_linear_memory_size, 0);
+    assert_eq!(parameters.created_by, accepted.consumer.account_id);
+}
+
+#[test]
 async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     use crate::preview2::golem_api_1_x::oplog as wit;
     use golem_common::base_model::component_metadata::ComponentProvisionConfig;
@@ -5062,12 +5126,13 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     };
     let tool_name = ToolName::try_from("grep").unwrap();
     let mut activation = external_tool_activation(&tool_name);
-    activation.registered_tool.provision.plugins = vec![plugin.clone()];
-    activation.registered_tool.provision.config =
+    activation.registered_tool.configuration.provision.plugins = vec![plugin.clone()];
+    activation.registered_tool.configuration.provision.config =
         NormalizedJsonValue::new(serde_json::json!({"secret": "activation-config-marker"}));
-    activation.registered_tool.provision.env =
+    activation.registered_tool.configuration.provision.env =
         BTreeMap::from([("TOKEN".to_string(), "activation-secret-marker".to_string())]);
     let standalone = StandaloneToolInvocation {
+        consumer: crate::test_tools::consumer_identity(owner.environment_id),
         tool_name,
         command_path: vec!["search".to_string()],
         invocation_id: Uuid::new_v4().into(),
@@ -5081,7 +5146,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     let create = OplogEntry::Create {
         timestamp: Timestamp::from(1_000),
         parameters: Box::new(CreateParameters {
-            component_id: test_component_id(),
+            component_id: Some(test_component_id()),
             agent_type_name: None,
             canonical_key: None,
             constructor_parameters: None,
@@ -7567,7 +7632,7 @@ fn create_entry_with_revision(
 ) -> OplogEntry {
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         agent_id: owned_agent_id.agent_id,
-        component_id: test_component_id(),
+        component_id: Some(test_component_id()),
         agent_type_name,
         canonical_key: None,
         owner_kind: OwnerKind::ComponentAgent,

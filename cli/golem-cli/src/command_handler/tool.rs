@@ -56,7 +56,6 @@ use golem_common::base_model::tool_release::{
     ToolReleaseByCoordinates, ToolReleaseById, ToolReleaseReference,
 };
 use golem_common::model::application::ApplicationName;
-use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentName;
 use golem_common::model::environment_tool_middleware_grant::{
     EnvironmentToolMiddlewareGrantCreation, EnvironmentToolMiddlewareGrantDeletion,
@@ -83,13 +82,12 @@ pub struct ToolCommandHandler {
     ctx: Arc<Context>,
 }
 
-/// The resolved target of a native tool call: an existing agent, or a component baseline.
+/// The consumer environment and optional hosting agent of a tool call.
 #[derive(Clone)]
 pub(crate) struct ToolOwner {
     pub application_name: ApplicationName,
     pub environment_name: EnvironmentName,
     pub agent_id: Option<AgentId>,
-    pub component_id: Option<ComponentId>,
     /// The environment the owner lives in.
     pub environment: ResolvedEnvironmentIdentity,
 }
@@ -353,22 +351,13 @@ impl ToolCommandHandler {
             .await?;
         let owner = if let Some(raw) = args.agent {
             self.resolve_tool_owner(raw).await?
-        } else if let Some(name) = args.component {
-            let component = self
-                .ctx
-                .component_handler()
-                .resolve_component(&environment, &name, None)
-                .await?
-                .ok_or_else(|| anyhow!("Component '{name}' is not deployed"))?;
+        } else {
             ToolOwner {
                 application_name: environment.application_name.clone(),
                 environment_name: environment.environment_name.clone(),
                 agent_id: None,
-                component_id: Some(component.id),
                 environment,
             }
-        } else {
-            unreachable!("clap requires exactly one native tool target")
         };
         let (command_path, input) = {
             let definition = self
@@ -560,7 +549,6 @@ impl ToolCommandHandler {
             application_name: environment.application_name.clone(),
             environment_name: environment.environment_name.clone(),
             agent_id: Some(agent_id),
-            component_id: None,
             environment,
         })
     }
@@ -580,7 +568,6 @@ impl ToolCommandHandler {
                 &owner.environment.environment_id.0,
                 &NativeToolDescribeRequest {
                     agent_id: owner.agent_id.map(|id| id.0),
-                    component_id: owner.component_id.map(|id| id.0),
                     tool_name: tool_name.to_string(),
                 },
             )
@@ -636,7 +623,6 @@ impl ToolCommandHandler {
                 Some(&key.value),
                 &NativeToolInvocationRequest {
                     agent_id: owner.agent_id.map(|id| id.0),
-                    component_id: owner.component_id.map(|id| id.0),
                     tool_name: tool_name.to_string(),
                     command_path,
                     input,
@@ -888,14 +874,11 @@ fn tool_input_or_empty(
 
 /// The owner as a live session names the target of a tool call.
 pub(crate) fn public_target(owner: &ToolOwner) -> PublicNativeToolTarget {
-    match (&owner.agent_id, owner.component_id) {
-        (Some(agent_id), None) => PublicNativeToolTarget::Agent {
+    match &owner.agent_id {
+        Some(agent_id) => PublicNativeToolTarget::Agent {
             agent_id: *agent_id,
         },
-        (None, Some(component_id)) => PublicNativeToolTarget::Component {
-            component_id: component_id.0,
-        },
-        _ => unreachable!("a tool owner is one agent or one component"),
+        None => PublicNativeToolTarget::Standalone {},
     }
 }
 

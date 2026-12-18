@@ -1,6 +1,6 @@
-//! Native tool config reads use the effective config scope of each calling component.
+//! Native tool config reads share declaration policy across calling components.
 
-use super::support::{CALLER_AGENT_TYPE, agent_type_owner, native_streaming_definition};
+use super::support::{CALLER_AGENT_TYPE, native_streaming_definition};
 use super::*;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::ParsedAgentKey;
@@ -44,7 +44,7 @@ async fn assert_native_config(
 
 #[test]
 #[timeout("3m")]
-async fn chunk_f_native_config_uses_each_callers_effective_policy_without_host_broadening(
+async fn native_config_uses_shared_declaration_policy_without_host_broadening(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
@@ -77,17 +77,8 @@ async fn chunk_f_native_config_uses_each_callers_effective_policy_without_host_b
         .with_agent_config(CALLER_AGENT_TYPE, configured("empty"))
         .store()
         .await?;
-    let owner = agent_type_owner(CALLER_AGENT_TYPE);
     let tool_name = ToolName::try_from("native-streaming").unwrap();
-    for (component, scope) in [
-        (
-            &narrowed_component,
-            ConfigKeyScope::Keys(BTreeSet::from([CanonicalAgentConfigPath(vec![
-                "allowed".to_string(),
-            ])])),
-        ),
-        (&empty_component, ConfigKeyScope::Keys(BTreeSet::new())),
-    ] {
+    for component in [&narrowed_component, &empty_component] {
         let mut deployment = native_deployment_state(
             context.account_id,
             CALLER_AGENT_TYPE,
@@ -95,12 +86,15 @@ async fn chunk_f_native_config_uses_each_callers_effective_policy_without_host_b
             native_test_tool_metadata(),
         );
         deployment
-            .tool_bindings
-            .get_mut(&owner)
-            .unwrap()
+            .registered_tools
             .get_mut(&tool_name)
             .unwrap()
-            .config_keys_readable = scope;
+            .registration
+            .configuration
+            .binding
+            .config_keys_readable = ConfigKeyScope::Keys(BTreeSet::from([
+            CanonicalAgentConfigPath(vec!["allowed".to_string()]),
+        ]));
         environment_state.set_tool_deployment(
             context.default_environment_id,
             component.id,
@@ -132,14 +126,14 @@ async fn chunk_f_native_config_uses_each_callers_effective_policy_without_host_b
             &empty_component.id,
             empty.clone(),
             HashMap::new(),
-            configured("override"),
+            configured("other"),
         )
         .await?;
     assert_native_config(
         &executor,
         &empty_component,
         &empty,
-        &[("allowed", "denied"), ("denied", "denied")],
+        &[("allowed", "other-allowed"), ("denied", "denied")],
     )
     .await?;
     Ok(())

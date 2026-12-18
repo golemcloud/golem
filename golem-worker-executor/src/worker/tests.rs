@@ -2503,7 +2503,7 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
     let context = InvocationContextStack::fresh();
     let component_id = ComponentId(Uuid::from_u128(1));
     let keyed = NewOwner {
-        component_id,
+        component_id: Some(component_id),
         constructor: None,
         keyed: true,
         standalone_tool: None,

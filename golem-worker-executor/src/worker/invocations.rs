@@ -16,7 +16,7 @@
 //! oplog. Nothing here is stored besides the per-invocation entries that the status fold keeps.
 
 use crate::worker::*;
-use golem_common::model::caller::{ClaimVisibility, Principal, PublicCaller};
+use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::oplog::OplogErrorKind;
 use golem_common::model::{
     AgentStatus, AgentStatusRecord, InvocationEnd, InvocationId, InvocationOperation,
@@ -48,7 +48,8 @@ pub enum ObservedInvocationResult {
     Invocation(AgentInvocationOutput),
     Session {
         value: crate::durable_host::durable_session::SessionValue,
-        component_revision: golem_common::model::component::ComponentRevision,
+        component_revision: Option<golem_common::model::component::ComponentRevision>,
+        external_tool: bool,
     },
 }
 
@@ -166,11 +167,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         caller: &Caller,
     ) -> Result<bool, WorkerExecutorError> {
         self.get_pinned_status().await?;
+        let metadata = self.get_initial_worker_metadata();
+        if let Some(pin) = metadata.standalone_tool.as_deref() {
+            pin.validate_owner(
+                metadata.agent_id,
+                metadata.environment_id,
+                metadata.component_id,
+            )
+            .map_err(WorkerExecutorError::invalid_request)?;
+            return Ok(pin.invocation_id == *key && pin.caller.is_same_starter(caller));
+        }
         let payload = self.accepted_invocation_payload(key).await?;
         Ok(matches!(
             payload,
-            Some(AgentInvocationPayload::AgentMethod { caller: accepted, .. })
-                if is_same_starter(&accepted, caller)
+            Some(AgentInvocationPayload::AgentMethod { caller: accepted, .. }
+                | AgentInvocationPayload::ExternalTool { caller: accepted, .. })
+                if accepted.is_same_starter(caller)
         ))
     }
 
@@ -364,7 +376,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         {
             return Ok(Some(Ok(ObservedInvocationResult::Session {
                 value,
-                component_revision: prepared.attempt.invocation.target_component_revision,
+                component_revision: self
+                    .get_initial_worker_metadata()
+                    .component_id
+                    .map(|_| prepared.attempt.invocation.target_component_revision),
+                external_tool: matches!(
+                    prepared.attempt.invocation.target,
+                    golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool { .. }
+                ),
             })));
         }
         // The handle found the invocation before the wait, so a later generation that has none
@@ -389,7 +408,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 {
                     return Ok(Some(Ok(ObservedInvocationResult::Session {
                         value,
-                        component_revision: prepared.attempt.invocation.target_component_revision,
+                        component_revision: self.get_initial_worker_metadata().component_id.map(|_| prepared.attempt.invocation.target_component_revision),
+                        external_tool: matches!(prepared.attempt.invocation.target, golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool { .. }),
                     })));
                 }
                 return match self.try_lookup_invocation_result(key).await? {
@@ -583,7 +603,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let revision = self.state_actor.try_status().await?.component_revision;
         let component = self
             .component_service()
-            .get_metadata(self.component_id(), Some(revision))
+            .get_metadata(self.require_component_id()?, Some(revision))
             .await?;
         Ok(component
             .metadata
@@ -839,12 +859,6 @@ fn keep_latest(
             results.insert(key, position);
         }
     }
-}
-
-fn is_same_starter(accepted: &Caller, caller: &Caller) -> bool {
-    accepted.immediate.equals(&caller.immediate)
-        && (!matches!(accepted.immediate, Principal::Tool(_))
-            || accepted.original.equals(&caller.original))
 }
 
 #[cfg(test)]

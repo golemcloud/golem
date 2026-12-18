@@ -45,11 +45,7 @@ tools:
 agents:
   EffectToolStreamingCaller:
     config: {}
-    tools:
-      matrix-core: {}
-      matrix-resource: {}
-      chunk-m-effect-streaming: {}
-      matrix-permission-issuer: {}
+    tools: [matrix-core, matrix-resource, chunk-m-effect-streaming, matrix-permission-issuer]
 
 resourceDefaults:
   local:

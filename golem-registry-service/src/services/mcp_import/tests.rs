@@ -12,8 +12,12 @@ use golem_common::model::card::{
 };
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentName};
 use golem_common::model::mcp_import::{McpImportAuthInput, McpImportDeployment};
-use golem_common::model::tool::{ToolBindingInput, ToolRegistration};
-use golem_common::model::tool_middleware::{CompiledToolMiddlewareChain, RegisteredToolMiddleware};
+use golem_common::model::tool::{
+    ToolBindingInput, ToolDeclarationConfig, ToolDeclarationRevision, ToolName, ToolRegistration,
+};
+use golem_common::model::tool_middleware::{
+    CompiledToolDeclarationMiddlewareChain, RegisteredToolMiddleware,
+};
 use golem_schema::Empty;
 use golem_service_base::clients::registry::{
     GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService, RegistryServiceError,
@@ -24,6 +28,7 @@ use golem_service_base::repo::{Blob, SqlDateTime};
 use poem::listener::{Acceptor, Listener, RustlsCertificate, RustlsConfig};
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use test_r::{test, timeout};
 use tokio::sync::Notify;
@@ -278,8 +283,9 @@ impl Fixture {
         for revision in [1_i64, 2] {
             pool.with_rw("mcp-resolver-test", "seed").execute(sqlx::query("INSERT INTO deployment_revisions (environment_id,revision_id,version,hash,created_at,created_by) VALUES ($1,$2,$3,$4,$5,$6)")
                 .bind(env.id.0).bind(revision).bind(format!("v{revision}")).bind(vec![0_u8;32]).bind(SqlDateTime::now()).bind(root.id.0)).await.unwrap();
-            pool.with_rw("mcp-resolver-test", "seed").execute(sqlx::query("INSERT INTO deployment_tool_middleware_snapshots (environment_id,deployment_revision_id,registered_middlewares,compiled_chains,compatibility_mode) VALUES ($1,$2,$3,$4,$5)")
-                .bind(env.id.0).bind(revision).bind(Blob::new(Vec::<RegisteredToolMiddleware>::new())).bind(Blob::new(Vec::<CompiledToolMiddlewareChain>::new())).bind("strict-equality")).await.unwrap();
+            pool.with_rw("mcp-resolver-test", "seed").execute(sqlx::query("INSERT INTO deployment_tool_middleware_snapshots (environment_id,deployment_revision_id,registered_middlewares,compatibility_mode,declaration_chains) VALUES ($1,$2,$3,$4,$5)")
+                .bind(env.id.0).bind(revision).bind(Blob::new(Vec::<RegisteredToolMiddleware>::new())).bind("strict-equality")
+                .bind(Blob::new(BTreeMap::<ToolName, CompiledToolDeclarationMiddlewareChain>::new()))).await.unwrap();
             let binding = ToolBindingInput::default();
             pool.with_rw("mcp-resolver-test", "seed").execute(sqlx::query("INSERT INTO deployment_tool_middleware_bindings (environment_id,deployment_revision_id,scope,agent_type_name,tool_name,merge_mode,has_installations,config_keys_readable,secret_keys_readable,secret_keys_revealable) VALUES ($1,$2,'universal','',$3,NULL,true,$4,$5,$6)")
                 .bind(env.id.0).bind(revision).bind("").bind(Blob::new(binding.config_keys_readable)).bind(Blob::new(binding.secret_keys_readable)).bind(Blob::new(binding.secret_keys_revealable))).await.unwrap();
@@ -331,6 +337,7 @@ impl Fixture {
             include: None,
             exclude: None,
             version: None,
+            initial_card: None,
         }
         .into_parts(self.source.environment_id)
         .unwrap();
@@ -365,6 +372,7 @@ impl Fixture {
             include: None,
             exclude: None,
             version: None,
+            initial_card: None,
         }
         .into_parts(self.source.environment_id)
         .unwrap();
@@ -447,6 +455,65 @@ impl Fixture {
             .unwrap()
             .unwrap()
     }
+
+    async fn deploy_imports(
+        &self,
+        imports: Vec<McpImportDeployment>,
+        version: &str,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_common::model::deployment::CurrentDeployment,
+        crate::services::deployment::DeploymentWriteError,
+    > {
+        use golem_common::model::deployment::{DeploymentCreation, DeploymentVersion};
+        use golem_common::model::diff::Hashable;
+        let plan = self
+            .services
+            .deployment_service
+            .get_current_deployment_plan(self.source.environment_id, &AuthCtx::System)
+            .await
+            .unwrap();
+        let mut target = plan.to_diffable();
+        target.mcp_imports = imports
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, import)| {
+                (
+                    index.to_string(),
+                    import
+                        .into_parts(self.source.environment_id)
+                        .unwrap()
+                        .0
+                        .into(),
+                )
+            })
+            .collect();
+        self.services
+            .deployment_write_service
+            .create_deployment(
+                self.source.environment_id,
+                DeploymentCreation {
+                    current_revision: plan.current_revision,
+                    expected_deployment_hash: target.hash().unwrap(),
+                    version: DeploymentVersion(version.into()),
+                    agent_secret_defaults: vec![],
+                    quota_resource_defaults: vec![],
+                    retry_policy_defaults: vec![],
+                    publish_tools: vec![],
+                    remote_tools: vec![],
+                    mcp_imports: imports,
+                    publish_tool_middlewares: vec![],
+                    remote_tool_middlewares: vec![],
+                    universal_tool_middlewares: vec![],
+                    environment_tool_middleware_bindings: Default::default(),
+                    agent_tool_middleware_bindings: Default::default(),
+                    replace_incompatible_agent_secrets: false,
+                },
+                auth,
+            )
+            .await
+    }
 }
 
 fn tool(name: &str) -> Value {
@@ -462,7 +529,369 @@ fn declaration(url: &str) -> McpImportDeployment {
         include: None,
         exclude: None,
         version: None,
+        initial_card: None,
     }
+}
+
+#[test]
+#[timeout("60s")]
+async fn import_initial_cards_require_delegation_and_retain_revoked_ancestry_across_reorder() {
+    use crate::repo::card::{CardRepo, DbCardRepo};
+    use crate::repo::model::card::CardRecord;
+    use golem_common::model::card::owner::PolymorphicEmptyOwnerPattern;
+    use golem_common::model::card::{
+        CardId, DelegationCard, DelegationSurface, PolymorphicClassPermissionPattern,
+        PolymorphicPermissionPattern, permission_card_envelope,
+    };
+    use golem_common::model::component::AgentTypeInitialPermissions;
+
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    for _ in 0..13 {
+        upstream.reply(200, json!({"tools": []}));
+    }
+    let config = RegistryServiceConfig::default();
+    let root = fixture
+        .services
+        .auth_service
+        .authenticate_token(
+            config.initial_accounts["root"]
+                .token
+                .as_ref()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .unwrap();
+    let AuthCtx::User(mut user) = root else {
+        unreachable!()
+    };
+    let permissions = AgentTypeInitialPermissions::from_patterns(
+        vec![PolymorphicPermissionPattern::Network(
+            PolymorphicClassPermissionPattern {
+                owner: PolymorphicEmptyOwnerPattern::Concrete(EmptyOwnerPattern),
+                recipient: RecipientPattern::Any,
+                verb: Some(NetworkVerb::Connect),
+                resource: NetworkResourcePattern::host_port(
+                    "127.0.0.1",
+                    PortPattern::single(upstream.port),
+                ),
+            },
+        )],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let cards = DbCardRepo::new(fixture.pool.clone());
+    let mut ancestors = Vec::new();
+    let mut expected_expiry = None;
+    for seconds in [10, 20] {
+        let mut ancestor = permissions.to_polymorphic_card();
+        ancestor.expires_at =
+            Some(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(seconds));
+        let ancestor = cards
+            .create(CardRecord::polymorphic_creation(ancestor, None))
+            .await
+            .unwrap();
+        let expiry = ancestor.data.value().card.expires_at().unwrap();
+        expected_expiry =
+            Some(expected_expiry.map_or(expiry, |at: jiff::Timestamp| at.min(expiry)));
+        ancestors.push(CardId(ancestor.card_id));
+    }
+    let expected_expiry = expected_expiry.unwrap();
+    let mut parent = permissions.to_polymorphic_card();
+    parent.parent_ids = ancestors;
+    let parent_id = parent.card_id;
+    let envelope = permission_card_envelope(&parent.lower_positive, &[], &[], &[]).unwrap();
+    cards
+        .create(CardRecord::polymorphic_creation(parent, None))
+        .await
+        .unwrap();
+    let delegation = DelegationSurface {
+        cards: vec![DelegationCard {
+            source_card_id: Some(parent_id),
+            lower_positive: envelope.lower_positive,
+            lower_negative: vec![],
+            upper_positive: vec![],
+            upper_negative: vec![],
+        }],
+    };
+    let mut first = declaration(&upstream.url);
+    first.prefix = Some("first".into());
+    first.initial_card = Some(permissions.clone());
+    let mut second = declaration(&upstream.url);
+    second.prefix = Some("second".into());
+    let imports = vec![first.clone(), second.clone()];
+
+    user.delegation_surface = None;
+    let missing = fixture
+        .deploy_imports(
+            imports.clone(),
+            "missing-surface",
+            &AuthCtx::User(user.clone()),
+        )
+        .await;
+    assert!(
+        matches!(
+            missing,
+            Err(crate::services::deployment::DeploymentWriteError::DeploymentValidationFailed(_))
+        ),
+        "{missing:?}"
+    );
+    user.delegation_surface = Some(DelegationSurface::default());
+    let empty_surface = fixture
+        .deploy_imports(
+            imports.clone(),
+            "no-authority",
+            &AuthCtx::User(user.clone()),
+        )
+        .await;
+    assert!(
+        matches!(
+            empty_surface,
+            Err(crate::services::deployment::DeploymentWriteError::DeploymentValidationFailed(_))
+        ),
+        "{empty_surface:?}"
+    );
+    let mut recipient_limited = delegation.clone();
+    let PermissionPattern::Network(grant) = &mut recipient_limited.cards[0].lower_positive[0]
+    else {
+        unreachable!()
+    };
+    grant.recipient = RecipientPattern::Account {
+        account: AccountEmail::new("limited@example.com"),
+    };
+    user.delegation_surface = Some(recipient_limited);
+    let widened = fixture
+        .deploy_imports(
+            imports.clone(),
+            "recipient-widening",
+            &AuthCtx::User(user.clone()),
+        )
+        .await;
+    assert!(
+        matches!(
+            widened,
+            Err(crate::services::deployment::DeploymentWriteError::DeploymentValidationFailed(_))
+        ),
+        "{widened:?}"
+    );
+    let mut denied = delegation.clone();
+    denied.cards[0].lower_negative = denied.cards[0].lower_positive.clone();
+    user.delegation_surface = Some(denied);
+    let dropped_denial = fixture
+        .deploy_imports(
+            imports.clone(),
+            "dropped-denial",
+            &AuthCtx::User(user.clone()),
+        )
+        .await;
+    assert!(
+        matches!(
+            dropped_denial,
+            Err(crate::services::deployment::DeploymentWriteError::DeploymentValidationFailed(_))
+        ),
+        "{dropped_denial:?}"
+    );
+    user.delegation_surface = Some(delegation);
+    let deployer = AuthCtx::User(user.clone());
+    let deployed = fixture
+        .deploy_imports(imports, "issued", &deployer)
+        .await
+        .unwrap();
+    let read = |revision| {
+        fixture
+            .services
+            .deployment_service
+            .get_tool_deployment_state_at_revision(fixture.source.environment_id, revision)
+    };
+    let state = read(deployed.revision).await.unwrap().unwrap();
+    let issued = state.mcp_imports[0].issued_initial_card.clone().unwrap();
+    assert_eq!(issued.parent_ids, [parent_id]);
+    assert_eq!(issued.expires_at, Some(expected_expiry));
+    assert_eq!(
+        cards
+            .get(issued.card_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .data
+            .value()
+            .card,
+        golem_common::model::card::StoredCard::Polymorphic(issued.clone())
+    );
+
+    user.delegation_surface = None;
+    let no_delegation = AuthCtx::User(user);
+    let reordered = fixture
+        .deploy_imports(
+            vec![second.clone(), first.clone()],
+            "reordered",
+            &no_delegation,
+        )
+        .await
+        .unwrap();
+    let state = read(reordered.revision).await.unwrap().unwrap();
+    assert_eq!(
+        state.mcp_imports[1].issued_initial_card.as_ref(),
+        Some(&issued)
+    );
+    let remaining =
+        std::time::Duration::try_from(expected_expiry.duration_since(jiff::Timestamp::now()))
+            .unwrap_or_default();
+    tokio::time::sleep(remaining + std::time::Duration::from_millis(5)).await;
+    let expired = fixture
+        .deploy_imports(
+            vec![first.clone(), second.clone()],
+            "retained-expired",
+            &no_delegation,
+        )
+        .await
+        .unwrap();
+    let state = read(expired.revision).await.unwrap().unwrap();
+    assert_eq!(
+        state.mcp_imports[0].issued_initial_card.as_ref(),
+        Some(&issued)
+    );
+    let mut changed = first.clone();
+    changed.prefix = Some("expired-ancestor".into());
+    assert!(
+        fixture
+            .deploy_imports(vec![changed], "expired-ancestor", &deployer)
+            .await
+            .is_err()
+    );
+    let current = fixture
+        .services
+        .deployment_service
+        .get_current_deployment_plan(fixture.source.environment_id, &AuthCtx::System)
+        .await
+        .unwrap();
+    assert_eq!(current.current_revision, Some(expired.current_revision));
+    let revoked = fixture
+        .services
+        .card_service
+        .revoke_card(parent_id, &AuthCtx::System)
+        .await
+        .unwrap();
+    assert!(revoked.contains(&issued.card_id));
+    let retained = fixture
+        .deploy_imports(
+            vec![second.clone(), first.clone()],
+            "retained-revoked",
+            &no_delegation,
+        )
+        .await
+        .unwrap();
+    let state = read(retained.revision).await.unwrap().unwrap();
+    assert_eq!(
+        state.mcp_imports[1].issued_initial_card.as_ref(),
+        Some(&issued)
+    );
+    assert!(cards.get(issued.card_id).await.unwrap().is_none());
+
+    // A stale delegation witness must fail inside publication rather than remint a revoked parent.
+    first.prefix = Some("changed".into());
+    assert!(
+        fixture
+            .deploy_imports(vec![first, second], "revoked-parent", &deployer)
+            .await
+            .is_err()
+    );
+    let current = fixture
+        .services
+        .deployment_service
+        .get_current_deployment_plan(fixture.source.environment_id, &AuthCtx::System)
+        .await
+        .unwrap();
+    assert_eq!(current.current_revision, Some(retained.current_revision));
+    let count: i64 = fixture
+        .pool
+        .with_ro("mcp-card-test", "children")
+        .fetch_one(
+            sqlx::query("SELECT COUNT(*) AS count FROM card_parents WHERE parent_id = $1")
+                .bind(parent_id.0),
+        )
+        .await
+        .unwrap()
+        .try_get("count")
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let mut empty = declaration(&upstream.url);
+    empty.initial_card = Some(AgentTypeInitialPermissions::from_patterns(
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    ));
+    let before: i64 = fixture
+        .pool
+        .with_ro("mcp-card-test", "card-count")
+        .fetch_one(sqlx::query("SELECT COUNT(*) AS count FROM cards"))
+        .await
+        .unwrap()
+        .try_get("count")
+        .unwrap();
+    fixture.pool.with_rw("mcp-card-test", "fail-import-insert")
+        .execute(sqlx::query("CREATE TRIGGER fail_import_insert BEFORE INSERT ON deployment_mcp_imports BEGIN SELECT RAISE(ABORT, 'import insertion failed after card creation'); END"))
+        .await.unwrap();
+    let failed = fixture
+        .deploy_imports(vec![empty.clone()], "rolled-back", &AuthCtx::System)
+        .await;
+    assert!(
+        matches!(
+            failed,
+            Err(crate::services::deployment::DeploymentWriteError::InternalError(_))
+        ),
+        "{failed:?}"
+    );
+    let after: i64 = fixture
+        .pool
+        .with_ro("mcp-card-test", "card-count")
+        .fetch_one(sqlx::query("SELECT COUNT(*) AS count FROM cards"))
+        .await
+        .unwrap()
+        .try_get("count")
+        .unwrap();
+    assert_eq!(
+        after, before,
+        "a later import insert failure must roll back the issued card"
+    );
+    let current = fixture
+        .services
+        .deployment_service
+        .get_current_deployment_plan(fixture.source.environment_id, &AuthCtx::System)
+        .await
+        .unwrap();
+    assert_eq!(current.current_revision, Some(retained.current_revision));
+    fixture
+        .pool
+        .with_rw("mcp-card-test", "restore-import-insert")
+        .execute(sqlx::query("DROP TRIGGER fail_import_insert"))
+        .await
+        .unwrap();
+    let system = fixture
+        .deploy_imports(vec![empty], "explicit-empty", &AuthCtx::System)
+        .await
+        .unwrap();
+    let state = read(system.revision).await.unwrap().unwrap();
+    assert!(
+        state.mcp_imports[0]
+            .issued_initial_card
+            .as_ref()
+            .unwrap()
+            .expires_at
+            .is_none()
+    );
+    assert!(
+        state.mcp_imports[0]
+            .issued_initial_card
+            .as_ref()
+            .unwrap()
+            .lower_positive
+            .is_empty()
+    );
 }
 
 #[test]
@@ -771,14 +1200,6 @@ async fn deployment_without_oauth_consent_succeeds_with_discovery_warning() {
         .await
         .unwrap();
     let mut target = plan.to_diffable();
-    for ambient in &plan.ambient_tools {
-        target.remote_tools.insert(
-            ambient.name.to_string(),
-            ambient
-                .to_diffable(std::iter::empty(), &Default::default(), &Default::default())
-                .into(),
-        );
-    }
     target.mcp_imports = imports
         .iter()
         .cloned()
@@ -1221,6 +1642,7 @@ async fn operator_hidden_import_does_not_reveal_missing_security_scheme() {
         include: None,
         exclude: None,
         version: None,
+        initial_card: None,
     }
     .into_parts(fixture.source.environment_id)
     .unwrap();
@@ -2492,10 +2914,12 @@ async fn registry_rpc_discovery_and_refresh_never_allocate_tool_ids() {
 #[test]
 #[timeout("30s")]
 async fn registry_rpc_allocates_only_selected_permitted_invocations() {
-    use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
-    use golem_common::model::card::{AgentMethodName, AgentResourcePattern, AgentVerb};
-    use golem_common::model::component::{ComponentCreation, ComponentName};
-    use golem_common::model::{AgentId, InvocationId};
+    use golem_common::model::InvocationId;
+    use golem_common::model::card::owner::ToolOwnerPattern;
+    use golem_common::model::card::{ResourcePattern, ToolResourcePattern, ToolVerb};
+    use golem_common::schema::TypedSchemaValue;
+    use golem_mcp_import::tool::{Limits, ProjectedTool};
+    use golem_schema::schema::render::from_untrusted_json_value;
     use golem_service_base::model::auth::tool_invocation::{
         ImportedToolInvocation, ToolTypeIdAllocation,
     };
@@ -2516,50 +2940,38 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
         )
         .await
         .unwrap();
-    let component = fixture
-        .services
-        .component_write_service
-        .create(
-            fixture.source.environment_id,
-            ComponentCreation {
-                component_name: ComponentName("baseline".into()),
-                package_metadata: None,
-                component_provision_config: Default::default(),
-                agent_types: vec![],
-                oplog_processor_config: None,
-                agent_type_provision_configs: Default::default(),
-                tools: vec![],
-                tool_deployment_configs: Default::default(),
-                tool_middlewares: vec![],
-                tool_middleware_provision_configs: Default::default(),
-            },
-            vec![0, 97, 115, 109, 13, 0, 1, 0],
-            None,
-            &root,
-        )
+    let identity = client
+        .get_environment_owner(fixture.source.environment_id)
         .await
         .unwrap();
-    fixture.pool.with_rw("mcp-allocation-test", "component").execute(
-        sqlx::query("INSERT INTO deployment_component_revisions (environment_id, deployment_revision_id, component_id, component_revision_id) VALUES ($1, 1, $2, $3)")
-            .bind(fixture.source.environment_id.0).bind(component.id.0).bind(i64::from(component.revision)),
-    ).await.unwrap();
     for revision in [1_i64, 2] {
         fixture.pool.with_rw("mcp-allocation-test", "current-revision").execute(
             sqlx::query("INSERT INTO current_deployment_revisions (environment_id, revision_id, deployment_revision_id, created_at, created_by) VALUES ($1, $2, $2, $3, $4)")
-                .bind(component.environment_id.0).bind(revision).bind(SqlDateTime::now()).bind(component.account_id.0),
+                .bind(identity.environment_id.0).bind(revision).bind(SqlDateTime::now()).bind(identity.account_id.0),
         ).await.unwrap();
     }
     fixture.pool.with_rw("mcp-allocation-test", "current").execute(
-        sqlx::query("INSERT INTO current_deployments (environment_id, current_revision_id) VALUES ($1, 1)").bind(component.environment_id.0),
+        sqlx::query("INSERT INTO current_deployments (environment_id, current_revision_id) VALUES ($1, 1)").bind(identity.environment_id.0),
     ).await.unwrap();
-    let mut invocation = ImportedToolInvocation {
-        environment_id: component.environment_id,
-        component_id: component.id,
-        component_revision: component.revision,
+    let selected_tool = |name: &str| json!({"name": name, "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": false}});
+    let projected =
+        ProjectedTool::new(&selected_tool("selected"), "selected", Limits::default()).unwrap();
+    let input_schema = projected
+        .definition
+        .canonical_input_record_schema(0)
+        .unwrap();
+    let input_value = from_untrusted_json_value(
+        &input_schema,
+        &input_schema.root,
+        &json!({"path": "/workspace/allowed"}),
+    )
+    .unwrap();
+    let invocation = ImportedToolInvocation {
+        environment_id: identity.environment_id,
         tool_name: ToolName::try_from("selected").unwrap(),
         command_path: vec![],
         unique: InvocationId(uuid::Uuid::new_v4()),
-        method_name: None,
+        input: TypedSchemaValue::new(input_schema, input_value),
     };
     let AuthCtx::User(mut user) = root.clone() else {
         unreachable!()
@@ -2570,32 +2982,19 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
     };
     let inspection = PermissionPattern::Environment(ClassPermissionPattern {
         verb: None,
-        owner: EnvironmentOwnerPattern::Environment {
-            account: component.account_email.clone(),
-            application: component.application_name.clone(),
-            environment: component.environment_name.clone(),
-        },
+        owner: identity.owner_pattern(),
         recipient: recipient.clone(),
         resource: EnvironmentResourcePattern::Any,
     });
-    let owner = |id: u32| AgentOwnerPattern::Agent {
-        account: component.account_email.clone(),
-        application: component.application_name.clone(),
-        environment: component.environment_name.clone(),
-        component: component.component_name.clone(),
-        agent: AgentOwnerLeafPattern::agent(
-            AgentId::standalone_tool_invocation(
-                component.environment_id,
-                id.try_into().unwrap(),
-                invocation.unique,
-            ),
-            None,
-        ),
-    };
-    let grant = |id, resource| {
-        PermissionPattern::Agent(ClassPermissionPattern {
-            verb: Some(AgentVerb::Invoke),
-            owner: owner(id),
+    let grant = |name: &str, resource| {
+        PermissionPattern::Tool(ClassPermissionPattern {
+            verb: Some(ToolVerb::Invoke),
+            owner: ToolOwnerPattern::Tool {
+                account: identity.account_email.clone(),
+                application: identity.application_name.clone(),
+                environment: identity.environment_name.clone(),
+                tool: name.to_string(),
+            },
             recipient: recipient.clone(),
             resource,
         })
@@ -2609,20 +3008,40 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
             EffectiveSurface::from_grants(&grants, &negative, &[], &[], &recipient).unwrap();
         AuthCtx::User(user)
     };
-    let listed = json!({"tools":[tool("selected"), tool("unselected"), tool("third")]});
+    let listed = json!({"tools":[selected_tool("selected"), selected_tool("unselected"), selected_tool("third")]});
+    let permitted = ToolResourcePattern::parse_resource(". --path=/workspace/**").unwrap();
+    let mut wrong_environment = grant("selected", permitted.clone());
+    if let PermissionPattern::Tool(pattern) = &mut wrong_environment
+        && let ToolOwnerPattern::Tool { environment, .. } = &mut pattern.owner
+    {
+        *environment = EnvironmentName("other".into());
+    }
+    let mut view_only = grant("selected", ToolResourcePattern::AnyInvocation);
+    if let PermissionPattern::Tool(pattern) = &mut view_only {
+        pattern.verb = Some(ToolVerb::View);
+    }
     for auth in [
         authority(vec![], vec![]),
-        authority(vec![grant(2u32, AgentResourcePattern::Any)], vec![]),
+        authority(vec![grant("unselected", permitted.clone())], vec![]),
+        authority(vec![wrong_environment], vec![]),
+        authority(vec![view_only], vec![]),
         authority(
             vec![grant(
-                1u32,
-                AgentResourcePattern::Method(AgentMethodName("run".into())),
+                "selected",
+                ToolResourcePattern::parse_resource(". --path=/private/**").unwrap(),
             )],
             vec![],
         ),
         authority(
-            vec![grant(1u32, AgentResourcePattern::Any)],
-            vec![grant(1u32, AgentResourcePattern::Any)],
+            vec![grant(
+                "selected",
+                ToolResourcePattern::parse_resource("other --path=/workspace/**").unwrap(),
+            )],
+            vec![],
+        ),
+        authority(
+            vec![grant("selected", permitted.clone())],
+            vec![grant("selected", permitted.clone())],
         ),
     ] {
         upstream.reply(200, listed.clone());
@@ -2637,13 +3056,13 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
             fixture
                 .services
                 .deployment_service
-                .list_environment_type_ids(component.environment_id)
+                .list_environment_type_ids(identity.environment_id)
                 .await
                 .unwrap()
                 .is_empty()
         );
     }
-    upstream.reply(200, listed);
+    upstream.reply(200, listed.clone());
     for (name, path) in [("missing", vec![]), ("selected", vec!["missing".into()])] {
         let mut invalid = invocation.clone();
         invalid.tool_name = ToolName::try_from(name).unwrap();
@@ -2658,13 +3077,33 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
             fixture
                 .services
                 .deployment_service
-                .list_environment_type_ids(component.environment_id)
+                .list_environment_type_ids(identity.environment_id)
                 .await
                 .unwrap()
                 .is_empty()
         );
     }
-    // A request that starts after a deployment removed this component cannot use its
+    let mut invalid = invocation.clone();
+    invalid.input = TypedSchemaValue::new(
+        invocation.input.graph().clone(),
+        golem_common::schema::SchemaValue::Record { fields: vec![] },
+    );
+    assert!(
+        client
+            .allocate_imported_tool_type_id(&invalid, &root)
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .services
+            .deployment_service
+            .list_environment_type_ids(identity.environment_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A request that starts after a deployment removed this import cannot use its
     // historical import to allocate a fresh identity, even with the new routing epoch.
     fixture
         .pool
@@ -2673,7 +3112,7 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
             sqlx::query(
                 "UPDATE current_deployments SET current_revision_id = 2 WHERE environment_id = $1",
             )
-            .bind(component.environment_id.0),
+            .bind(identity.environment_id.0),
         )
         .await
         .unwrap();
@@ -2687,7 +3126,7 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
         fixture
             .services
             .deployment_service
-            .list_environment_type_ids(component.environment_id)
+            .list_environment_type_ids(identity.environment_id)
             .await
             .unwrap()
             .is_empty()
@@ -2699,21 +3138,15 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
             sqlx::query(
                 "UPDATE current_deployments SET current_revision_id = 1 WHERE environment_id = $1",
             )
-            .bind(component.environment_id.0),
+            .bind(identity.environment_id.0),
         )
         .await
         .unwrap();
-    invocation.method_name = Some("run".into());
-    let method_authority = authority(
-        vec![grant(
-            1u32,
-            AgentResourcePattern::Method(AgentMethodName("run".into())),
-        )],
-        vec![],
-    );
+    let declaration_authority = authority(vec![grant("selected", permitted.clone())], vec![]);
+    upstream.reply(200, listed.clone());
     let (first, second) = tokio::join!(
-        client.allocate_imported_tool_type_id(&invocation, &method_authority),
-        client.allocate_imported_tool_type_id(&invocation, &method_authority),
+        client.allocate_imported_tool_type_id(&invocation, &declaration_authority),
+        client.allocate_imported_tool_type_id(&invocation, &declaration_authority),
     );
     assert_eq!(
         first.unwrap(),
@@ -2726,7 +3159,7 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
     let rows = fixture
         .services
         .deployment_service
-        .list_environment_type_ids(component.environment_id)
+        .list_environment_type_ids(identity.environment_id)
         .await
         .unwrap();
     assert_eq!(
@@ -2739,7 +3172,7 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
     other.tool_name = ToolName::try_from("unselected").unwrap();
     assert_eq!(
         client
-            .allocate_imported_tool_type_id(&other, &method_authority)
+            .allocate_imported_tool_type_id(&other, &declaration_authority)
             .await
             .unwrap(),
         ToolTypeIdAllocation::Denied(2u32.try_into().unwrap()),
@@ -2749,30 +3182,30 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
         fixture
             .services
             .deployment_service
-            .list_environment_type_ids(component.environment_id)
+            .list_environment_type_ids(identity.environment_id)
             .await
             .unwrap(),
         rows
     );
     let mut third = invocation.clone();
     third.tool_name = ToolName::try_from("third").unwrap();
-    let next_authority = authority(vec![grant(2u32, AgentResourcePattern::Any)], vec![]);
+    let next_authority = authority(vec![grant("unselected", permitted.clone())], vec![]);
+    upstream.reply(200, listed);
     let (left, right) = tokio::join!(
         client.allocate_imported_tool_type_id(&other, &next_authority),
         client.allocate_imported_tool_type_id(&third, &next_authority),
     );
-    let allowed = ToolTypeIdAllocation::Allowed(2u32.try_into().unwrap());
-    let denied = ToolTypeIdAllocation::Denied(3u32.try_into().unwrap());
-    let unallocated = match (left.unwrap(), right.unwrap()) {
-        (left, right) if left == allowed && right == denied => third,
-        (left, right) if left == denied && right == allowed => other,
-        other => panic!("only the winning candidate owner is authorized: {other:?}"),
-    };
+    assert_eq!(
+        left.unwrap(),
+        ToolTypeIdAllocation::Allowed(2u32.try_into().unwrap())
+    );
+    assert!(matches!(right.unwrap(), ToolTypeIdAllocation::Denied(_)));
+    let unallocated = third;
     assert_eq!(
         fixture
             .services
             .deployment_service
-            .list_environment_type_ids(component.environment_id)
+            .list_environment_type_ids(identity.environment_id)
             .await
             .unwrap()
             .len(),
@@ -2780,7 +3213,7 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
     );
     fixture.pool.with_rw("mcp-allocation-test", "exhaust").execute(
         sqlx::query("INSERT INTO environment_agent_type_ids (environment_id, kind, name, type_id) VALUES ($1, 'agent-type', 'last-agent', $2)")
-            .bind(component.environment_id.0).bind(i64::from(u32::MAX)),
+            .bind(identity.environment_id.0).bind(i64::from(u32::MAX)),
     ).await.unwrap();
     assert!(
         client
@@ -2792,14 +3225,14 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
         fixture
             .services
             .deployment_service
-            .resolve_tool_type_id(component.environment_id, &unallocated.tool_name)
+            .resolve_tool_type_id(identity.environment_id, &unallocated.tool_name)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         client
-            .allocate_imported_tool_type_id(&invocation, &method_authority)
+            .allocate_imported_tool_type_id(&invocation, &declaration_authority)
             .await
             .unwrap(),
         ToolTypeIdAllocation::Allowed(1u32.try_into().unwrap()),
@@ -2894,12 +3327,20 @@ async fn native_wins_without_fetch_and_distinct_effective_surfaces_do_not_share_
     let name = ToolName::try_from("fixed".to_owned()).unwrap();
     let registered = RegisteredTool {
         type_id: golem_common::model::type_id::TypeId::try_from(73_i64).unwrap(),
+        declaration_revision: ToolDeclarationRevision::INITIAL,
         registration: ToolRegistration {
+            shell: false,
+            name: name.clone(),
             deployment_revision: state.deployment_revision,
             release_id: None,
             definition: serde_json::from_value(serde_json::to_value(projected.definition).unwrap())
                 .unwrap(),
-            provision: Default::default(),
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: Default::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
             source: golem_common::model::tool::ToolSource::Host {
                 host_tool_id: "fixture".to_owned().try_into().unwrap(),
                 implementation_version: "1".into(),
@@ -2908,7 +3349,7 @@ async fn native_wins_without_fetch_and_distinct_effective_surfaces_do_not_share_
             owner_account_email: agent.account_email.clone(),
             metadata_version: "1".into(),
             metadata_digest: golem_common::model::diff::Hash::empty(),
-            component_bindings: Default::default(),
+            initial_card: None,
         },
     };
     state

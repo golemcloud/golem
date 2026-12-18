@@ -127,6 +127,19 @@ async fn build_and_deploy_template(ctx: &mut TestContext, template: &str) {
                 assert!(outputs.stdout_contains_ordered(["Invocation result", expected]));
             }
         }
+        let output = ctx
+            .cli_with_input(
+                [
+                    "ssh",
+                    counter,
+                    "-c",
+                    "printf template-bash > template-check.txt; cat template-check.txt",
+                ],
+                b"",
+            )
+            .await;
+        assert_eq!(output.exit_code(), Some(0), "{}", output.stderr_text());
+        assert_eq!(output.stdout_text(), "template-bash");
     }
 
     if example == "human-in-the-loop" {

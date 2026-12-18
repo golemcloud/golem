@@ -183,12 +183,13 @@ enum ResolvedPermissionCard {
 /// caller's component, which card events do not change.
 fn caller_monomorphization_context<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
-) -> AgentPermissionMonomorphizationContext {
+) -> Result<AgentPermissionMonomorphizationContext, permissions_types::PermissionError> {
     super::owner_monomorphization_context(
         ctx.authority_component_metadata(),
         &ctx.owned_agent_id,
         &ctx.state.owner_context,
     )
+    .map_err(|error| permissions_types::PermissionError::InvalidPattern(error.to_string()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

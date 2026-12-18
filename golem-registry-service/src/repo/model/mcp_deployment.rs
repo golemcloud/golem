@@ -161,7 +161,6 @@ impl McpDeploymentRevisionRecord {
                     (
                         k.to_string(),
                         golem_common::model::diff::McpDeploymentToolOptions {
-                            owner_component: v.owner_component.0.clone(),
                             security_scheme: v.security_scheme.as_ref().map(|s| s.0.clone()),
                             include: v.include.clone(),
                             exclude: v.exclude.clone(),

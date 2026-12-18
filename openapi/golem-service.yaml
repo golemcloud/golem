@@ -3336,7 +3336,7 @@ paths:
     post:
       tags:
       - Agent
-      summary: Invoke a tool on an existing agent or a fresh component baseline owner
+      summary: Invoke a tool declaration on an existing agent or as a standalone invocation
       description: |-
         Uses normal invocation permissions, queueing and idempotency. Byte stdin, stdout and stderr
         require an attached invocation session rather than this scalar endpoint.
@@ -3369,8 +3369,8 @@ paths:
           description: |-
             An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
             paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
-            resolves. A lookup carries neither. The ID of a standalone tool invocation, which runs on
-            a fresh owner, cannot be read through the invocation endpoints.
+            resolves. A lookup carries neither. Both hosted and standalone tool invocations can be
+            read through the invocation endpoints.
           headers:
             GOLEM-INVOCATION-ID:
               style: simple
@@ -3476,7 +3476,7 @@ paths:
     post:
       tags:
       - Agent
-      summary: Return the effective definition of a tool bound to an existing agent or component baseline.
+      summary: Return the effective declaration of a standalone tool or a tool on an existing host agent.
       operationId: describe_tool
       parameters:
       - in: path
@@ -21158,6 +21158,9 @@ components:
           allOf:
           - $ref: '#/components/schemas/CommandAnnotations'
           - nullable: true
+        prompt_hint:
+          nullable: true
+          type: string
       required:
       - positionals
       - options
@@ -23082,16 +23085,12 @@ components:
           format: uint64
       required:
       - definition
-      - componentRevision
       - deploymentRevision
     NativeToolDescribeRequest:
       title: NativeToolDescribeRequest
       type: object
       properties:
         agentId:
-          type: string
-          format: uuid
-        componentId:
           type: string
           format: uuid
         toolName:
@@ -23114,15 +23113,11 @@ components:
     NativeToolInvocationRequest:
       title: NativeToolInvocationRequest
       description: |-
-        Select exactly one target: `agentId` for an existing real owner, or `componentId`
-        for a fresh owner using that deployed component's baseline without constructing an agent.
+        Select an existing host with `agentId`, or omit it for a standalone declaration owner.
         Standalone component and host tools use durable owners. Input is required.
       type: object
       properties:
         agentId:
-          type: string
-          format: uuid
-        componentId:
           type: string
           format: uuid
         toolName:
@@ -31404,6 +31399,9 @@ components:
           items:
             $ref: '#/components/schemas/Tool'
         toolDeploymentConfigUpdates:
+          description: |-
+            The complete set of declarations to retain. Omission preserves declarations;
+            a supplied map removes declarations whose names are absent.
           type: object
           additionalProperties:
             $ref: '#/components/schemas/ToolDeploymentConfigUpdate'
@@ -31771,6 +31769,11 @@ components:
           title: Environment-local identity shared by agent types and tools. Zero is reserved.
           type: integer
           format: uint32
+        name:
+          type: string
+        declarationRevision:
+          type: integer
+          format: uint64
         deploymentRevision:
           type: integer
           format: uint64
@@ -31793,6 +31796,8 @@ components:
           format: hash
       required:
       - typeId
+      - name
+      - declarationRevision
       - deploymentRevision
       - definition
       - source
@@ -33299,8 +33304,6 @@ components:
       title: McpDeploymentToolOptions
       type: object
       properties:
-        ownerComponent:
-          type: string
         securityScheme:
           type: string
         include:
@@ -33311,8 +33314,6 @@ components:
           type: array
           items:
             type: string
-      required:
-      - ownerComponent
     McpDeploymentUpdate:
       title: McpDeploymentUpdate
       type: object
@@ -33387,6 +33388,8 @@ components:
             type: string
         version:
           type: string
+        initialCard:
+          $ref: '#/components/schemas/AgentTypeInitialPermissions'
       required:
       - url
     McpImportDiagnostic:
@@ -33945,37 +33948,6 @@ components:
       - op
       - value
     OptionalFieldUpdate_ExternalSchemaValue_Unset:
-      type: object
-      properties:
-        op:
-          type: string
-          enum:
-          - unset
-      required:
-      - op
-    OptionalFieldUpdate_ToolBindingInput:
-      discriminator:
-        propertyName: op
-        mapping:
-          set: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput_Set'
-          unset: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput_Unset'
-      type: object
-      oneOf:
-      - $ref: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput_Set'
-      - $ref: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput_Unset'
-    OptionalFieldUpdate_ToolBindingInput_Set:
-      type: object
-      properties:
-        op:
-          type: string
-          enum:
-          - set
-        value:
-          $ref: '#/components/schemas/ToolBindingInput'
-      required:
-      - op
-      - value
-    OptionalFieldUpdate_ToolBindingInput_Unset:
       type: object
       properties:
         op:
@@ -34864,24 +34836,22 @@ components:
           type: string
         release:
           $ref: '#/components/schemas/ToolReleaseReference'
-        provision:
-          $ref: '#/components/schemas/ToolProvisionConfig'
-        environmentBinding:
-          $ref: '#/components/schemas/ToolBindingInput'
-        componentBindings:
-          default: {}
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
-        agentBindings:
-          default: {}
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
+        configuration:
+          $ref: '#/components/schemas/ToolDeclarationConfig'
+        components:
+          default: []
+          type: array
+          items:
+            type: string
+        agents:
+          default: []
+          type: array
+          items:
+            type: string
       required:
       - name
       - release
-      - provision
+      - configuration
     RemoteToolMiddlewareDeployment:
       title: RemoteToolMiddlewareDeployment
       type: object
@@ -35716,67 +35686,96 @@ components:
       - strict-equality
       - structural-subtype
       - nominal
+    ToolDeclarationConfig:
+      title: ToolDeclarationConfig
+      type: object
+      properties:
+        provision:
+          $ref: '#/components/schemas/ToolProvisionConfig'
+        binding:
+          $ref: '#/components/schemas/ToolBindingInput'
+        initialPermissions:
+          $ref: '#/components/schemas/AgentTypeInitialPermissions'
+        tools:
+          description: |-
+            Names of the declarations that a component-backed tool body can reach, pinned with the
+            declaration revision.
+          default: []
+          type: array
+          items:
+            type: string
+      required:
+      - provision
+      - binding
+      - initialPermissions
     ToolDeploymentConfigCreation:
       title: ToolDeploymentConfigCreation
       type: object
       properties:
+        tool:
+          type: string
         provision:
           $ref: '#/components/schemas/ToolProvisionConfigCreation'
-        environmentBinding:
+        binding:
           $ref: '#/components/schemas/ToolBindingInput'
-        componentBindings:
-          default: {}
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
-        agentBindings:
-          default: {}
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
+        initialPermissions:
+          $ref: '#/components/schemas/AgentTypeInitialPermissions'
+        components:
+          default: []
+          type: array
+          items:
+            type: string
+        agents:
+          default: []
+          type: array
+          items:
+            type: string
       required:
+      - tool
       - provision
+      - binding
+      - initialPermissions
     ToolDeploymentConfigUpdate:
       title: ToolDeploymentConfigUpdate
       type: object
       properties:
+        tool:
+          type: string
         provision:
           $ref: '#/components/schemas/ToolProvisionConfigUpdate'
-        environmentBinding:
-          allOf:
-          - $ref: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput'
-          - {}
-        componentBindings:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
-        agentBindings:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
+        binding:
+          $ref: '#/components/schemas/ToolBindingInput'
+        initialPermissions:
+          $ref: '#/components/schemas/AgentTypeInitialPermissions'
+        components:
+          type: array
+          items:
+            type: string
+        agents:
+          type: array
+          items:
+            type: string
     ToolDeploymentMetadata:
       title: ToolDeploymentMetadata
       type: object
       properties:
         definition:
           $ref: '#/components/schemas/Tool'
-        provision:
-          $ref: '#/components/schemas/ToolProvisionConfig'
-        environmentBinding:
-          $ref: '#/components/schemas/ToolBindingInput'
-        componentBindings:
-          default: {}
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
-        agentBindings:
-          default: {}
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
+        configuration:
+          $ref: '#/components/schemas/ToolDeclarationConfig'
+        components:
+          default: []
+          type: array
+          items:
+            type: string
+        agents:
+          default: []
+          type: array
+          items:
+            type: string
       required:
       - definition
-      - provision
+      - configuration
     ToolFilesystemAccess:
       type: string
       enum:
