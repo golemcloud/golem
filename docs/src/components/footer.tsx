@@ -14,7 +14,7 @@ export function Footer() {
       <a href={websiteOrigin} aria-label="Golem home">
         <GolemLogo />
       </a>
-      <span>© {year} Ziverge Inc.</span>
+      <span>© {year} Golem Cloud, Inc.</span>
       <nav aria-label="Golem">
         {[...golem, ...support].map(item => (
           <a key={item.href} href={item.href}>
