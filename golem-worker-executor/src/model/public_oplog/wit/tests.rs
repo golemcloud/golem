@@ -61,8 +61,17 @@ fn test_card(card_id: CardId) -> Card {
 
 #[test]
 fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
+    let agent_id = golem_common::model::AgentId::from_parts(7, 0x1234);
     for not_before in [None, Some(Timestamp::from(123_456))] {
         let raw = OplogEntry::PendingAgentInvocation {
+            ancestors: Box::new(
+                [(
+                    agent_id,
+                    golem_common::base_model::AncestorInvocation::AgentWork,
+                )]
+                .into_iter()
+                .collect(),
+            ),
             timestamp: Timestamp::from(1_000),
             not_before,
             invocation_id: uuid::Uuid::from_u128(1).into(),
@@ -79,6 +88,7 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
             trace_id: TraceId::generate(),
             trace_states: vec![],
             invocation_context: vec![],
+            caller_waits: true,
         };
         let encoded = oplog::OplogEntry::try_from(raw.clone()).unwrap();
         assert_eq!(
@@ -87,6 +97,11 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
         );
 
         let public = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: vec![golem_common::base_model::oplog::PublicAgentAncestors {
+                agent_id,
+                invocation_ids: vec![],
+                agent_work: true,
+            }],
             timestamp: raw.timestamp(),
             invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
                 caller: PublicCaller::new(&Caller::anonymous(), ClaimVisibility::Hidden),
@@ -97,6 +112,10 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
         let oplog::PublicOplogEntry::PendingAgentInvocation(params) = encoded else {
             panic!("expected pending invocation")
         };
+        assert_eq!(
+            golem_component_host::agent::decode_agent_id(params.ancestors[0].agent_id),
+            agent_id
+        );
         assert_eq!(
             params.not_before.map(super::timestamp_from_datetime),
             not_before
@@ -539,6 +558,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
     let scope_card_id = CardId::new();
     let pinned_card_ids = vec![CardId::new(), CardId::new()];
     let raw_entry = OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: uuid::Uuid::from_u128(2).into(),
         operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -596,6 +616,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
     }
 
     let public_entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: uuid::Uuid::from_u128(2).into(),
         invocation: PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
@@ -704,6 +725,7 @@ fn wit_snapshot_start_preserves_the_recorded_invocation_id() {
             },
             scope_card_id: None,
         },
+        ancestors: vec![],
     });
     let oplog::PublicOplogEntry::AgentInvocationStarted(params) =
         oplog::PublicOplogEntry::try_from(public).unwrap()

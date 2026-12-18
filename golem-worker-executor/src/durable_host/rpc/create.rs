@@ -558,7 +558,13 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
         )));
     }
     let interrupt = accessor.with(|mut access| access.get().create_interrupt_signal());
-    let rpc_caller = accessor.with(|mut access| access.get().outgoing_caller());
+    let (rpc_caller, ancestors) = accessor
+        .with(|mut access| {
+            let ctx = access.get();
+            ctx.outgoing_caller()
+                .map(|caller| (caller, ctx.outgoing_ancestors()))
+        })
+        .map_err(|error| handle.trap(error))?;
     let creation = rpc.create_and_initialize(
         target,
         true,
@@ -567,6 +573,7 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
         &env,
         stack,
         &rpc_caller,
+        &ancestors,
         config.clone(),
         &auth_ctx,
         call_key,

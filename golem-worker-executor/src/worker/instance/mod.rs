@@ -32,10 +32,11 @@ use crate::services::resource_limits::{
     AtomicResourceEntry, MonthlyCapacity, ResourceUsageFlusher,
 };
 use crate::services::{HasActiveAgents, HasComponentService, HasWasmtimeEngine, HasWorker};
-use crate::workerctx::WorkerCtx;
+use crate::workerctx::{EntityCallIdentity, WorkerCtx};
 use futures::FutureExt;
 #[cfg(any(test, feature = "test-utils"))]
 use golem_common::model::InterruptKind;
+use golem_common::model::caller::Caller;
 use golem_common::model::entity::{
     EntityActivation, EntityInvocationScope, ExecutableTarget, FilesystemCapability,
     InvocationExecutionMode, OwnerRuntime,
@@ -1500,10 +1501,14 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
     pub async fn instantiate_entity_scoped(
         &self,
         scope: &EntityInvocationScope,
+        caller: Caller,
     ) -> Result<HostedInstance<Ctx>, WorkerExecutorError> {
         let (filesystem, _) = self.create_entity_filesystem()?;
-        self.instantiate_entity_with_scope(Some(scope), filesystem)
-            .await
+        self.instantiate_entity_with_scope(
+            Some((scope, EntityCallIdentity::new(caller))),
+            filesystem,
+        )
+        .await
     }
 
     pub(crate) fn create_entity_filesystem(
@@ -1521,11 +1526,15 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
             .for_invocation())
     }
 
+    /// Starts the component in a new entity Store. With `invocation`, the Store first installs
+    /// the entity invocation and the identity of its call, so that code which runs while the
+    /// component starts runs under that invocation, reads its caller and calls out as it.
     pub(crate) async fn instantiate_entity_with_scope(
         &self,
-        scope: Option<&EntityInvocationScope>,
+        invocation: Option<(&EntityInvocationScope, EntityCallIdentity)>,
         filesystem: FilesystemGenerationHandle,
     ) -> Result<HostedInstance<Ctx>, WorkerExecutorError> {
+        let scope = invocation.as_ref().map(|(scope, _)| *scope);
         if !matches!(&self.runtime, OwnerRuntime::Entity(_)) {
             return Err(WorkerExecutorError::runtime(
                 "Entity instantiation requires an entity instance host",
@@ -1578,8 +1587,8 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
                 filesystem,
             )
             .await?;
-        if let Some(scope) = scope {
-            context.set_entity_invocation_scope(Some(scope.clone()))?;
+        if let Some((scope, identity)) = invocation {
+            context.set_entity_invocation_scope(Some((scope.clone(), identity)))?;
         }
         let mut hosted = self.instantiate(context, &component).await?;
         self.reconcile_linear_memories(&mut hosted).await?;
@@ -1638,9 +1647,14 @@ pub trait EntityInvocationBody<Ctx: WorkerCtx, R>: Send + 'static {
                 + 'a,
         >,
     >;
+
+    /// The identity of the call that this body runs: its caller, and the tool that the body
+    /// wraps when it runs a middleware layer.
+    fn call_identity(&self) -> EntityCallIdentity;
 }
 
-pub(crate) struct ClosureEntityInvocationBody<F>(pub(crate) F);
+/// A body given as a closure, with the caller of its call.
+pub(crate) struct ClosureEntityInvocationBody<F>(pub(crate) Caller, pub(crate) F);
 
 impl<Ctx, R, F> EntityInvocationBody<Ctx, R> for ClosureEntityInvocationBody<F>
 where
@@ -1669,10 +1683,14 @@ where
         >,
     > {
         Box::pin(async move {
-            self.0(instance, store)
+            (self.1)(instance, store)
                 .await
                 .map(super::entity_invocation::EntityBodyOutcome::Completed)
         })
+    }
+
+    fn call_identity(&self) -> EntityCallIdentity {
+        EntityCallIdentity::new(self.0.clone())
     }
 }
 
@@ -1757,6 +1775,7 @@ impl<Ctx: WorkerCtx> HostedInstance<Ctx> {
     pub async fn invoke_scoped<R, F>(
         self,
         scope: EntityInvocationScope,
+        caller: Caller,
         invoke: F,
     ) -> Result<R, WorkerExecutorError>
     where
@@ -1780,7 +1799,7 @@ impl<Ctx: WorkerCtx> HostedInstance<Ctx> {
                 result = self.invoke_scoped_inner(
                     scope,
                     &registration,
-                    ClosureEntityInvocationBody(invoke),
+                    ClosureEntityInvocationBody(caller, invoke),
                 ) => result?.completed(),
                 _ = cancellation.cancelled() => {
                     Err(WorkerExecutorError::runtime("Entity body was cancelled"))
@@ -1870,7 +1889,7 @@ impl<Ctx: WorkerCtx> HostedInstance<Ctx> {
             None => self
                 .store
                 .data_mut()
-                .set_entity_invocation_scope(Some(scope))?,
+                .set_entity_invocation_scope(Some((scope, invoke.call_identity())))?,
         }
         let _usage = self.store.data().durable_ctx().begin_guest_resource_usage();
         self.store

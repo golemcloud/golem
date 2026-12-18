@@ -64,6 +64,15 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
 
+/// The call-tree ancestry of a request. Only a trusted internal caller names the calls that a
+/// request descends from; a request from any other client descends from no running call.
+fn trusted_ancestors(
+    ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
+    trusted_internal_caller: bool,
+) -> Option<golem_api_grpc::proto::golem::worker::InvocationAncestors> {
+    ancestors.filter(|_| trusted_internal_caller)
+}
+
 /// The key of a request. A trusted internal caller keeps the request key that it prepared.
 /// Every other request gets its key from `scope`, the caller scope that this service built from
 /// the verified authority of the request: nothing that the client sends selects the scope.
@@ -593,6 +602,8 @@ impl GrpcWorkerService for WorkerGrpcApi {
                 if !trusted_internal_caller {
                     start.origin_invocation = None;
                 }
+                start.ancestors =
+                    trusted_ancestors(start.ancestors.take(), trusted_internal_caller);
                 let request_key = prepare_request_key(
                     self.worker_service.rest_idempotency_scope(&auth),
                     start.idempotency_key.as_ref(),
@@ -892,9 +903,10 @@ impl WorkerGrpcApi {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| bad_request_error(format!("failed converting config: {e}")))?;
 
+        let trusted_internal_caller = matches!(&auth, AuthCtx::System | AuthCtx::Agent(_));
         let freshness_disposition = sanitize_invocation_freshness_disposition(
             request.freshness_disposition,
-            matches!(&auth, AuthCtx::System | AuthCtx::Agent(_)),
+            trusted_internal_caller,
         );
         let (agent_id, latest_component_revision, fingerprint) = self
             .worker_service
@@ -912,6 +924,7 @@ impl WorkerGrpcApi {
                 request
                     .caller
                     .ok_or_else(|| bad_request_error("caller is missing"))?,
+                trusted_ancestors(request.ancestors, trusted_internal_caller),
                 request.idempotency_key.map(Into::into),
                 freshness_disposition,
                 request.invocation,
@@ -1212,6 +1225,7 @@ impl WorkerGrpcApi {
                     config,
                     auth,
                     caller,
+                    trusted_ancestors(request.ancestors, trusted_internal_caller),
                     request.scope_card,
                     request
                         .expected_callee_fingerprint
@@ -1499,7 +1513,9 @@ impl WorkerGrpcApi {
 
 #[cfg(test)]
 mod freshness_tests {
-    use super::{prepare_request_key, sanitize_invocation_freshness_disposition};
+    use super::{
+        prepare_request_key, sanitize_invocation_freshness_disposition, trusted_ancestors,
+    };
     use golem_common::model::agent::InvocationFreshnessDisposition;
     use golem_common::model::{IdempotencyKey, IdempotencyScope, InvocationRequestKey};
     use test_r::test;
@@ -1605,6 +1621,22 @@ mod freshness_tests {
             sanitize_invocation_freshness_disposition(KNOWN_FRESH_WIRE, true),
             InvocationFreshnessDisposition::KnownFresh
         );
+    }
+
+    #[test]
+    fn only_trusted_callers_carry_ancestry() {
+        let ancestors: golem_common::base_model::InvocationAncestors = [(
+            golem_common::model::AgentId::from_parts(3, 1),
+            golem_common::base_model::AncestorInvocation::AgentWork,
+        )]
+        .into_iter()
+        .collect();
+        let wire = golem_api_grpc::proto::golem::worker::InvocationAncestors::from(&ancestors);
+        assert_eq!(
+            trusted_ancestors(Some(wire.clone()), true),
+            Some(wire.clone())
+        );
+        assert_eq!(trusted_ancestors(Some(wire), false), None);
     }
 
     #[test]

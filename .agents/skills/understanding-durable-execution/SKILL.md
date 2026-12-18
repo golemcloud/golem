@@ -1839,10 +1839,21 @@ agents retain their clean fail-stop lifecycle and never append it. Every other a
 resume (of a suspended, idle or retrying agent, a forced resume, or a resume of an interrupted
 agent without running work) commits the status-neutral `ResumeRequested` hint with its requester
 under the instance lock instead, before it starts or wakes the agent. A refused resume writes
-nothing. `start_if_needed_by` sets `last_resume_request` before it takes the instance lock and
-before its own acceptance checks, so a resume refused by those checks still moves the resume
-timestamp, and the invocation loop can then ignore an older suspension request without a record
-of the resume.
+nothing. The invocation loop ignores a `TryStop` suspension that is older than the last published
+resume (`Worker::resumed_since`). Every start, also an internal one, takes its resume time before
+it waits for the instance lock, and `start_if_needed_by` publishes that time only after the start
+is accepted and its `Resumed` or `ResumeRequested` is committed, still under the lock; the publish
+keeps the later of two times. A start that is refused (deleting, retired, monthly cleanup failure,
+a failed start) or whose record does not commit supersedes no suspension. A suspension that the
+loop decides while an accepted start commits its record goes ahead: its stop takes the lock after
+the publish, and every stop for a suspension, also one
+during instantiation, rechecks the resume after it (`restart_if_resumed_since`) and starts the
+agent again; or the start waits for the stop and starts the unloaded agent. A management resume
+runs its start in its own task (`Worker::start_for_resume`), so a request that the client drops
+once it is polled, while the start waits for the lock or during the commit, still commits its
+record, publishes and starts or wakes the agent. A record that the commit stored but whose
+status report failed also takes its effect; the start returns the report error after it, as a
+simulated crash does.
 
 ### Resharding, revocation and the oplog epoch fence
 
@@ -3042,6 +3053,25 @@ handoff, without waiting for storage). Completion does not await the status fold
 reads queued on the same state actor wait behind it. Actual traps and constructor errors go through
 `on_invocation_failure`; decoded outer method errors take the separate path below.
 
+**Call-tree admission.** `PendingAgentInvocation` and `AgentInvocationStarted` carry the raw
+`ancestors` field (`InvocationAncestors`: agent ID → invocation IDs or `AgentWork`), outside the
+payload and outside the same-key comparison; the status fold keeps the target's own subset per
+pending entry (`ancestors_here`) and the raw `caller_waits` flag of the entry. The append job
+decides admission once, live, after the dedupe (`AdmissionPolicy::check_append`): a request whose
+tree lists the agent and whose caller does not wait (a trigger, `requires_own_record`) is appended
+on every agent and waits for its turn; a serial agent refuses any other request whose tree lists
+it with `ReentrantCall`; any agent refuses one whose tree lists an invocation held in a
+synchronous import (`HeldInvocations`, held by `upsert` while the created agent's constructor
+runs); an agent that is not serial refuses one only while a listed invocation runs or settles there
+(or listed agent work runs, `AgentWorkWindow`) and the request would wait. Other immediate method
+and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when the due pending
+invocations reach the bound. The refusal stores nothing, so replay never decides again. Besides
+the folded status, the only inputs are the resident `AgentWorkWindow` and `HeldInvocations`. Both
+describe the running Store, and a reconstructed Store starts with neither a window nor a hold.
+The selection-time guard ends only a pending entry that a caller waits for (`Worker::waited_for`:
+the entry's `caller_waits`, or a resident mark of an `await()` on its handle, taken before the
+await's own check), so a pending trigger nobody awaits waits for its turn.
+
 Method Pending and Started share the original `AgentMethodInput` payload: Native values with
 request-local stream ordinals and foreign handles, or PublicJson. HTTP routes encode Native values
 using their deployed compiled input schema before dispatch; public JSON is decoded by the loaded
@@ -3469,6 +3499,8 @@ refusal. Infrastructure errors and interruption leave the call incomplete. Repai
 Start and key. Completed replay returns the recorded success or failure without contacting the
 child; a reconstructed successful handle retains that fingerprint for existing-only reactivation.
 `wasm-rpc.bind-self()` binds the current durable incarnation without creating, starting or waiting for it. It takes no type argument: the host derives self from the owner context and records a separate local binding call. Its Start records the ID, environment and fingerprint. Completed replay and incomplete repair reconstruct that same binding without target contact, even when a fork changes the current owner.
+
+Outgoing calls record the caller's call tree in their `Start` request (`outgoing_ancestors`: the calling invocation's tree plus itself; a schedule sends an empty tree), so replay and repair resend the recorded tree. A self-call is not trapped: it reaches the target's admission and gets the typed, permanent `reentrant-call` where it would wait. A target's `PendingBoundFull` is retried with the same key, never sooner than its `Retry-After` (`rpc_retry_floor`).
 
 Typed clients in every SDK validate the type parsed from the returned recorded ID before constructing the client. They reuse the returned connection rather than creating another target. Rust and MoonBit expose fallible `bind_self()`, TypeScript and Effect expose `bindSelf()`, Go exposes `BindSelf()`, and Scala generates `bindSelf()`. Use these for constructor self-scheduling. Do not replace the returned recorded ID with a separate current-environment read. Later scheduling still checks the exact method authority. Ephemeral clients without a fixed target remain
 logical per-invocation proxies. Fixed ephemeral handles remain observation/control identities,

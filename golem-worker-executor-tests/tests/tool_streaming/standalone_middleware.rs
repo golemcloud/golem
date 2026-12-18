@@ -1132,6 +1132,7 @@ async fn assert_resend_reuses_admitted_key(
             invocation_id,
             batch.accepted_payload.clone(),
             InvocationContextStack::fresh(),
+            Default::default(),
         ))
         .await?;
     assert!(matches!(

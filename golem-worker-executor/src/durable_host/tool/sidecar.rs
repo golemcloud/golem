@@ -33,6 +33,7 @@ use crate::durable_host::stream_outcome::supervise_schema_outputs;
 use crate::worker::invocation::{
     SettlementDeadline, run_guest_call_settled, run_guest_call_settled_at, run_tool_guest_call,
 };
+use crate::workerctx::EntityCallIdentity;
 use wasmtime::component::Accessor;
 
 async fn replay_disposal_termination<T>(
@@ -91,6 +92,20 @@ impl<Ctx: WorkerCtx> EntityInvocationBody<Ctx, HostResponseEntityInvocation> for
             }
             result
         })
+    }
+
+    fn call_identity(&self) -> EntityCallIdentity {
+        let position = &self.invocation.position;
+        let middleware_wrapped_tool = match position.layer() {
+            golem_common::model::entity::EntityInvocationPlanLayer::Middleware { .. } => {
+                wrapped_tool(position)
+            }
+            _ => None,
+        };
+        EntityCallIdentity {
+            caller: self.invocation.caller.clone(),
+            middleware_wrapped_tool,
+        }
     }
 }
 
@@ -346,7 +361,9 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
         stdin,
         stdout,
         stderr,
-        caller,
+        // The entity Store installed the caller, and the tool that a middleware layer wraps, with
+        // the invocation, before the component started.
+        caller: _,
         output_contract,
         result_streams,
     } = invocation;
@@ -432,18 +449,6 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
         })
         .transpose()
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    store
-        .data_mut()
-        .durable_ctx_mut()
-        .set_invocation_caller(Some(caller));
-    if let golem_common::model::entity::EntityInvocationPlanLayer::Middleware { .. } =
-        position.layer()
-    {
-        store
-            .data_mut()
-            .durable_ctx_mut()
-            .set_middleware_wrapped_tool(wrapped_tool(&position));
-    }
     let parent = store.data().durable_ctx().owner_invocation_id()?;
     let instance_pre = instance.instance_pre(&store);
     let replay = store.data().durable_ctx().state.replay_state.clone();
@@ -716,10 +721,6 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
             Err(error) => result = Err(error),
         }
     }
-    store
-        .data_mut()
-        .durable_ctx_mut()
-        .set_invocation_caller(None);
     if !matches!(&result, Ok(Ok(_))) {
         durability::abort_producer_disposals(store.data_mut().durable_ctx_mut()).await;
     }

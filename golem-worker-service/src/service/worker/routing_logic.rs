@@ -403,6 +403,7 @@ impl From<WorkerExecutorError> for ResponseMapResult {
             | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
             | WorkerExecutorError::InvocationCancelled
             | WorkerExecutorError::CannotCancelRunningInvocation
+            | WorkerExecutorError::PendingBoundFull { .. }
             | WorkerExecutorError::ComponentNotFound { .. } => {
                 ResponseMapResult::Expected(error.into())
             }

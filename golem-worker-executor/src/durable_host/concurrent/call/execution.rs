@@ -389,6 +389,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             .map_err(|err| self.trap(err))
     }
 
+    /// See [`crate::durable_host::durability::InFunctionRetryState::raise_next_delay_to`].
+    pub fn raise_next_retry_delay_to(&mut self, floor: std::time::Duration) {
+        self.retry.raise_next_retry_delay_to(floor);
+    }
+
     pub(crate) async fn try_trigger_retry_or_loop_context<T, D, Ctx, Ok, Err>(
         &mut self,
         store: &(impl DurableAccess<T, D> + ?Sized),

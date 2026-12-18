@@ -47,6 +47,7 @@ async_zip = { workspace = true, features = ["tokio", "tokio-fs", "deflate"] }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 conditional-trait-gen = { workspace = true }
+crc32fast = { workspace = true }
 desert_rust.workspace = true
 fd-lock = { workspace = true }
 futures = { workspace = true }
@@ -70,6 +71,7 @@ poem = { workspace = true, features = [
 ] }
 poem-openapi = { workspace = true }
 prometheus = { workspace = true }
+rand = { workspace = true }
 rayon = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }

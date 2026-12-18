@@ -269,6 +269,7 @@ fn invocation_started_for(
     wallet_pin: InvocationWalletPin,
 ) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id,
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),

@@ -822,6 +822,7 @@ impl TestDsl for TestWorkerExecutor {
             .client
             .clone()
             .create_worker(CreateWorkerRequest {
+                ancestors: Default::default(),
                 constructor: Some(proto_agent_key(&key)?),
                 unkeyed_id: None,
                 component_id: Some((*component_id).into()),
@@ -1704,6 +1705,7 @@ impl TestWorkerExecutor {
         key: &ParsedAgentKey,
     ) -> anyhow::Result<CreateWorkerRequest> {
         Ok(CreateWorkerRequest {
+            ancestors: Default::default(),
             constructor: Some(proto_agent_key(key)?),
             unkeyed_id: None,
             component_id: Some((*component_id).into()),
@@ -1774,6 +1776,7 @@ impl TestWorkerExecutor {
             .client
             .clone()
             .create_worker(CreateWorkerRequest {
+                ancestors: Default::default(),
                 constructor: Some(proto_agent_key(&constructor)?),
                 unkeyed_id: Some(agent_id.into()),
                 component_id: Some((*component_id).into()),

@@ -533,6 +533,7 @@ mod tests {
 
     fn snapshot_started() -> PublicOplogEntry {
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: InvocationId::new(),
             invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
