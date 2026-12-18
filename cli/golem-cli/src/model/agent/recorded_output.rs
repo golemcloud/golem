@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The recorded output of an agent, which `golem agent log` reads from the agent's oplog.
+//! The recorded output of an agent, which `golem actor log` reads from the agent's oplog.
 
 use crate::log::print_line;
 use crate::model::agent::AgentLogStreamOptions;
@@ -111,7 +111,7 @@ impl AgentLogEntryView {
     }
 }
 
-/// The text of an agent's recorded output as `golem agent stream` shows it: the writes to stdout
+/// The text of an agent's recorded output as `golem actor stream` shows it: the writes to stdout
 /// and stderr assembled into lines, each line with the invocation that wrote it. A line that a
 /// write leaves open stays pending until a later write completes it or `finish` shows it, so one
 /// instance assembles the lines of all pages of a read.
@@ -124,7 +124,7 @@ pub struct AgentLogText {
 
 impl AgentLogText {
     /// `agent_name` is the agent's display form, which the invocation IDs show as in
-    /// `golem agent stream`; without it they show only the invocation ID.
+    /// `golem actor stream`; without it they show only the invocation ID.
     pub fn new(agent_name: Option<String>) -> Self {
         Self {
             agent_name,
@@ -210,7 +210,7 @@ impl AgentLogText {
                         "OMITTED",
                         String::new(),
                         format!(
-                            "The entry at oplog index {index} has {size} bytes, more than an oplog page holds; read it with `golem agent oplog --from {index}`",
+                            "The entry at oplog index {index} has {size} bytes, more than an oplog page holds; read it with `golem actor oplog --from {index}`",
                             index = entry.oplog_index,
                             size = entry.size.unwrap_or_default(),
                         ),
@@ -248,8 +248,8 @@ impl TextOutput for AgentLogEntryView {
     }
 }
 
-/// One page of an agent's recorded output, which `golem agent log --page` emits. Each entry is
-/// the `agent.log` document that `golem agent log` streams for it, so the entries of every page,
+/// One page of an agent's recorded output, which `golem actor log --page` emits. Each entry is
+/// the `agent.log` document that `golem actor log` streams for it, so the entries of every page,
 /// in order, are the stream.
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentLogPageView {
