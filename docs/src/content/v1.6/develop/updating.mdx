@@ -1,10 +1,10 @@
 # Updating actors to newer versions of components
 
-As described in the general [Actors](/v1.6/concepts/agents) page, each actor runs on a specific version of the component it is based on, but it is possible to **update** an actor to a different version of the same component.
+Each actor runs a particular revision of its component. Deploying a new revision leaves existing actors on their current code unless you request an [update](/v1.6/concepts/agent-lifecycle#updated-to-new-code).
 
 ## Automatic update
 
-The **automatic update** mode works as described in the general [Actors](/v1.6/concepts/agents) page.
+An automatic update replays the actor’s history against the new code. The replay must reproduce the recorded method results and sequence of durable calls. Replace `<AGENT_ID>` with the actor’s ID.
 
 ```shell copy
 golem agent update <AGENT_ID> auto --await

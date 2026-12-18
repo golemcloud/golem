@@ -6,16 +6,15 @@ See [Actor communication](/v1.6/concepts/communication) for an overview of how a
 
 ## Code-first approach
 
-When defining an _agent_ in code, this automatically defines a client interface for calling remote actors as well. This way an actor of an actor type can create other actors and invoke methods on them. The target actor can be of any actor type available for the caller actor in code.
+Defining an actor type also gives you a typed client. A caller uses this client to invoke methods on a specific actor.
 
 The simplest way to achieve this is to keep all the actor types that need to call each other in the same _component_. For actors in different components, use a [generated guest bridge](#calling-an-actor-in-another-component) instead of importing the target's implementation.
 
 ## Creating a client
 
-The first step of calling a remote actor is creating a _client_ for it by specifying which actor type it is and identifying the actor by providing values for its constructor parameters. If the actor identified by the parameters has not been existing yet, it is going to be created and its constructor is executed remotely. If it has been already created, the client just points to it and no action is taken until an _agent method_ is called using it.
+Choose the target type and supply its constructor arguments. For example, a weather actor can use the location as its identity. Calls with the same location address the same actor. Golem creates the actor on first use.
 
-The examples below return illustrative weather data for the selected location.
-The caller returns the remote method's result, rather than fetching a real weather service.
+The following examples return sample data for each location. They do not contact a weather service.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>

@@ -2,7 +2,7 @@
 
 ## Overview
 
-When an actor is exposed over HTTP, Golem maps parts of each HTTP request to the actor `id` record and to method inputs. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which schema types are supported for each, and how return schemas map to HTTP responses.
+When an actor is exposed over HTTP, Golem maps parts of each HTTP request to the actor `id` record and to method inputs. This guide covers how path segments, query parameters, headers, and request bodies are mapped, which schema types are supported for each, and how return schemas map to HTTP responses.
 
 ## Path Variables
 
@@ -105,7 +105,7 @@ Each ordinary structured body input becomes a top-level field in the expected JS
 
 > **⚠️ Important:** Ordinary structured bodies use a JSON object with **body input keys only** as fields, even for one parameter. `input: { decision: z.string() }` expects `{"decision": "approved"}`, not a bare string. A single object input named `payload` also needs wrapping: `{"payload": {"name": "Widget", "count": 5}}`, not `{"name": "Widget", "count": 5}`. Do not include path/query/header inputs. Unstructured text and binary inputs instead consume the raw body; see below.
 
-CLI positional invocation is different: pass one argument per user-supplied `input` field in declaration order, including inputs bound to path/query/header values over HTTP. Skip host-injected `Principal` fields without a principal value or placeholder. Use TypeScript native literals for each value, not one object wrapping the full input. A single object input is one object literal without the HTTP `payload` wrapper. Load [`golem-invoke-agent-ts`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) for CLI examples and caller-only input rules.
+CLI positional invocation is different: pass one argument per user-supplied `input` field in declaration order, including inputs bound to path/query/header values over HTTP. Skip host-injected `Principal` fields without a principal value or placeholder. Use TypeScript native literals for each value, not one object wrapping the full input. A single object input is one object literal without the HTTP `payload` wrapper. See [Invoking a Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) for CLI examples and caller-only input rules.
 
 ## Binary Request and Response Bodies
 
@@ -241,7 +241,7 @@ download: method({
 
 ## Accessing the Principal
 
-When authentication is enabled, access the authenticated user via `this.getPrincipal()` inside the handler (it is not a method input). See the [`golem-add-http-auth-ts`](/v1.6/how-to-guides/ts/golem-add-http-auth-ts) skill:
+When authentication is enabled, access the authenticated user via `this.getPrincipal()` inside the handler (it is not a method input). See [Enabling Authentication on TypeScript HTTP Endpoints](/v1.6/how-to-guides/ts/golem-add-http-auth-ts):
 
 ```typescript
 whoAmI() {
@@ -251,4 +251,4 @@ whoAmI() {
 ```
 
 ### Related Guides
-- Load [`golem-add-http-endpoint-ts`](/v1.6/how-to-guides/ts/golem-add-http-endpoint-ts) for the high-level workflow of defining and mounting HTTP endpoints on an actor
+- See [Adding HTTP Endpoints to a TypeScript Golem Actor](/v1.6/how-to-guides/ts/golem-add-http-endpoint-ts) for the high-level workflow of defining and mounting HTTP endpoints on an actor

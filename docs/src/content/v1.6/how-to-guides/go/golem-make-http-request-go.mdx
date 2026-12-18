@@ -79,7 +79,7 @@ req = golem.Must(http.NewRequest("POST", "http://my-app.localhost:9006/recorder/
 req.Header.Set("Content-Type", "text/plain")
 ```
 
-> **Rule of thumb:** For structured Golem actor bodies, send `application/json` with the body field names as JSON keys. For unstructured text, send raw UTF-8 text with `text/plain`; for unstructured binary, send raw bytes with the appropriate MIME type. Load [`golem-http-params-go`](/v1.6/how-to-guides/go/golem-http-params-go) for the restrictions and the separate CLI positional/Go-literal rules; do not reuse the HTTP wrapper for CLI arguments.
+> **Rule of thumb:** For structured Golem actor bodies, send `application/json` with the body field names as JSON keys. For unstructured text, send raw UTF-8 text with `text/plain`; for unstructured binary, send raw bytes with the appropriate MIME type. See [HTTP Request and Response Parameter Mapping (Go)](/v1.6/how-to-guides/go/golem-http-params-go) for the restrictions and the separate CLI positional/Go-literal rules; do not reuse the HTTP wrapper for CLI arguments.
 
 ## Durability & retries
 

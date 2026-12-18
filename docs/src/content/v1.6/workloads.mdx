@@ -1,6 +1,6 @@
 # What you can build
 
-Start with the thing that needs to remember. For a household it might be three bank statements. For a device it might be the last reading you accepted. Give each one an actor and choose the function that accepts new work.
+An [actor](/v1.6/concepts/agents) keeps state across calls. A [function](/v1.6/concepts/tools) handles an individual request or job. For a personal finance app, give each household an actor to remember its statements. For a sensor network, let each device’s actor remember the last reading it accepted.
 
 ## Personal apps
 
@@ -13,7 +13,7 @@ loadReport(signedInUser, requestedHousehold):
   return household(requestedHousehold).summary()
 ```
 
-Give Alice and Bob different households. Log in as Bob and request Alice’s URL directly. Expect a rejection before the actor call, even if Bob knows Alice’s ID. Repeat against the upload route.
+Give Alice and Bob different households. Log in as Bob and request Alice’s URL directly. Expect a rejection before the actor call, even if Bob knows Alice’s ID. Repeat the test against the import route.
 
 Use separate actors when customers share code and deployment policy. Give customers separate deployments when each needs a different revision, configuration or release schedule. An idle dashboard can [give up active compute](/v1.6/concepts/agent-lifecycle) between visits.
 
@@ -44,4 +44,10 @@ Put the [harness](/v1.6/concepts/harnesses) in a conversation actor. Let a bound
 
 ## Existing web apps
 
-Keep the frontend and sign-in flow. Have your backend start a report using a [typed client](/v1.6/invoke/bridge-libraries). Save the last consumed position in its [progress stream](/v1.6/invoke/making-custom-apis/durable-streams). Disconnect after the second event. Reconnect at the next unread position and confirm that the same report continues. Starting a second report would duplicate the work.
+Keep your frontend and sign-in flow. To show progress while an actor builds a report, expose its streaming method over [HTTP Durable Streams](/v1.6/invoke/making-custom-apis/durable-streams#start-and-drive-a-session).
+
+1. Create one invocation session for the report. Save its output stream URL.
+2. Read the progress events with `GET`. After processing each batch, save the `Stream-Next-Offset` response header.
+3. Disconnect and reconnect. Send another `GET` to the same stream URL with the saved token as the `offset` query parameter. Pass the token unchanged. The next batch continues the same report.
+
+[Typed bridge clients](/v1.6/invoke/bridge-libraries#streaming-methods) use WebSockets and have their own session protocol.

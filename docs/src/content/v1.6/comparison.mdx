@@ -2,20 +2,24 @@ import { Cards } from "nextra/components"
 
 # How Golem compares
 
-Take one application, a spending tracker. It needs a browser endpoint, a history per household, a report that can survive a crash and a rule against sending statements to unknown sites.
+Golem runs applications built from [actors](/v1.6/concepts/agents) and [functions](/v1.6/concepts/tools). An actor keeps state across calls. A function handles an individual job. The runtime records completed operations so it can recover interrupted actor methods, and it checks access to files, networks and other actors.
+
+Consider a [spending tracker](/v1.6/spending-tracker). A household needs to import statements, keep its history and finish a report after a crash. Allow the actor to read the statements and deny outbound uploads.
 
 ## Summary
 
 | Starting point | Where to put the work | What to evaluate |
 | --- | --- | --- |
-| Golem | A router handles uploads. A household actor owns transactions and runs reports. | Interrupt a report and inspect a denied connection. Check [idle compute and retained storage](/v1.6/concepts/agent-lifecycle). |
+| Golem | A router handles import requests. A household actor owns transactions and runs reports. | Interrupt a report and inspect a denied connection. Check [idle compute and retained storage](/v1.6/concepts/agent-lifecycle). |
 | Cloudflare Workers and Durable Objects | Route requests with a Worker and give each household a Durable Object. | Compare object storage, workflow recovery, outbound access controls and how idle time is charged. |
 | Rivet | Give each household an actor and connect the dashboard to it. | Compare persistence, real-time client behavior and what happens to a partially completed report. |
 | A workflow engine | Model the report as a workflow behind your API. | Decide where the UI, transaction history and permissions live. |
 
-A framework like Shem helps express the application as a composition of actors and functions. When choosing a runtime, ask where that composition runs, what records completed effects, who enforces permissions and what stays allocated between calls. [Run the same experiment on Golem](/v1.6/spending-tracker).
+Try two tests with the [sample application](/v1.6/spending-tracker). Attempt an upload to a blocked destination and inspect the execution log. Then interrupt a report after its exchange rate lookup and count the requests the provider receives during recovery.
 
-For an AI workload, the [harness](/v1.6/concepts/harnesses) can use a framework to choose model calls and tools. Golem provides the execution environment.
+## Using an application framework
+
+[Shem](https://degoes.net/shem/) is a TypeScript framework for building actors and functions with Effect. You can use it with Golem. For example, you can define a household actor in Shem and deploy it through [Shem’s Golem provider](https://degoes.net/shem/docs/providers/golem/). The provider packages the code with the Golem Effect SDK. Golem runs the actor, recovers its state and enforces the permissions you set for the deployment.
 
 ## Durable execution engines
 
@@ -53,7 +57,7 @@ For an AI workload, the [harness](/v1.6/concepts/harnesses) can use a framework 
 
 ## Agent frameworks
 
-Agent frameworks provide the harness: prompting, tool calling, memory, and orchestration. On Golem, the loop runs inside a durable actor, written in any of Golem's languages, by hand or with a framework for that language. In TypeScript, the Vercel AI SDK and TanStack AI are tested inside Golem actors; JavaScript libraries must work on Golem's QuickJS-based runtime, which does not provide Node.js internals or native addons.
+Agent frameworks provide the [harness](/v1.6/concepts/harnesses) that handles prompting, tool calling, memory, and orchestration. On Golem, the loop runs inside a durable actor, written in any of Golem's languages, by hand or with a framework for that language. In TypeScript, the Vercel AI SDK and TanStack AI are tested inside Golem actors; JavaScript libraries must work on Golem's QuickJS-based runtime, which does not provide Node.js internals or native addons.
 
 ### Vercel AI SDK, Workflow, and Sandbox
 
@@ -79,7 +83,7 @@ An AI agent that runs outside Golem can still call Golem actors through MCP, the
 
 E2B, Daytona, Modal, Cloudflare Sandbox, and Vercel Sandbox provide Linux environments for native binaries, each with its own persistence model; for example, E2B can pause and resume a sandbox with its memory and files.
 
-Golem's built-in tools cover shell scripts, files, Node.js, npm, TypeScript, and local git, you can write more tools in any Golem SDK language, and all of them recover with the actor after an unplanned crash. For native binaries, use both: a Golem actor drives the remote sandbox over HTTP or MCP. Golem records the calls and responses, but not the remote machine's state.
+Golem’s built-in tools cover shell scripts, files, Node.js, npm, TypeScript and Git. You can write more tools in any Golem SDK language. Bound component tools recover with their calling actor. For native binaries, use both: a Golem actor drives the remote sandbox over HTTP or MCP. Golem records the calls and responses, but not the remote machine's state.
 
 Choose a managed agent platform when you want a vendor to run the harness, sessions, and sandboxes for you. Golem runs the same way on your machine, on your own infrastructure, or on Golem Cloud.
 

@@ -35,7 +35,7 @@ Skip `golem.Principal` fields: the host fills them. Do not supply a principal va
 
 For a method whose input is `golem.Unit` or has no user-supplied fields, omit arguments; `history '{}'` supplies an extra argument. Quote each Go literal as one shell argument. For a string field, if Go literal parsing fails, the CLI uses the argument as raw text. Passing `'{"text": "hello"}'` to `prompt` therefore passes that entire JSON text as the string; it does not extract `text`.
 
-Custom HTTP endpoints use a different rule: structured JSON bodies contain the named body fields, even for one field. The `submit` method above needs `{"request": {"text": "hello"}}` over HTTP when `Request` is a body field. Path/query/header fields are not body fields; unstructured text and binary fields use raw bodies. Load [`golem-http-params-go`](/v1.6/how-to-guides/go/golem-http-params-go) for HTTP mapping.
+Custom HTTP endpoints use a different rule: structured JSON bodies contain the named body fields, even for one field. The `submit` method above needs `{"request": {"text": "hello"}}` over HTTP when `Request` is a body field. Path/query/header fields are not body fields; unstructured text and binary fields use raw bodies. See [HTTP Request and Response Parameter Mapping (Go)](/v1.6/how-to-guides/go/golem-http-params-go) for HTTP mapping.
 
 `--format json` selects output formatting, not input encoding. Triggered and scheduled CLI invocations use the same positional arguments.
 

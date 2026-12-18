@@ -1,19 +1,18 @@
-import { Callout } from "nextra/components"
 import { ExecutionPath } from "@/components/execution-path"
 
 # Durable execution
 
-Your spending tracker requests an exchange rate, calculates a report and saves the total. The server fails after Golem records the rate. When the actor recovers, it uses the same rate even if the provider has changed its answer. [Try the interruption locally](/v1.6/spending-tracker#optional-exercise--interrupt-a-report).
+A durable [actor](/v1.6/concepts/agents) can finish a method after a server failure. In the spending tracker, a household actor requests an exchange rate, waits 30 seconds and returns the rate. Suppose the server fails during the wait. When the actor recovers, it uses the recorded rate even if the provider has changed its answer. [Try the interruption locally](/v1.6/spending-tracker#optional-exercise--interrupt-a-report).
 
 <ExecutionPath steps={[
-  ["Recorded", "1 euro = $1.08"],
+  ["Recorded", "Rate is 1.08"],
   ["Interrupted", "Server stops mid-report"],
-  ["Recovered", "Reuse $1.08 and finish"],
+  ["Recovered", "Return 1.08"],
 ]} />
 
 ## The oplog
 
-Each actor has an append-only operation log, or **oplog**. It records method invocations and the results of interactions with the Golem host, including HTTP requests, file operations, clocks and calls to other actors. On recovery, Golem runs your code again, replaying those results to rebuild its state.
+Each actor has an append-only operation log, or **oplog**. It records method invocations and the results of interactions with the Golem host, including HTTP requests, clock readings and calls to other actors. On recovery, Golem runs your code again, replaying those results to rebuild its state.
 
 A request still in flight when a server fails can reach its destination twice. For a payment, give the receiver a stable idempotency key. Store the first result with that key at the receiver and return it on retries. For a browser upload, keep a statement ID in the actor and check it before adding rows.
 
@@ -54,13 +53,13 @@ Golem retries transient failures automatically, such as network errors and inter
 
 ## Snapshots, updates, and transactions
 
-- **Snapshots** are optional. Without them, recovery replays the actor's history from the beginning: recorded results are reused rather than performed again, but the actor's own code runs again. For actors with long histories, an actor type can save snapshots of its state, and recovery then loads the latest snapshot and replays only the entries after it. The oplog remains the source of truth.
-- **Updates** move existing actors to new code. Golem replays the actor's history against the new code and keeps the actor on the old version if they disagree. This is the one place where code must agree with recorded history; within one version, Golem records every nondeterministic input, so you follow no determinism rules. See [Actor lifecycle](/v1.6/concepts/agent-lifecycle).
+- **Snapshots** shorten recovery. Golem can load a usable snapshot and replay the remaining history. If a successful update establishes a new recovery baseline, Golem needs that snapshot for subsequent recovery.
+- **Updates** move an existing actor to new code. Automatic updates check the replayed calls and method results against the actor’s recorded history. If they disagree, the actor stays on its previous version. See [update modes](/v1.6/concepts/agent-lifecycle#updated-to-new-code).
 - **Transactions** use SDK sagas for business-level rollback. Sagas compensate successful steps in reverse order. A retry starts another guest-code attempt and appends new calls; it does not erase recorded effects.
 
 ## Next
 
-[Tools](/v1.6/concepts/tools): how actors run shell commands, compilers, and other tools inside Golem.
+[Actor lifecycle](/v1.6/concepts/agent-lifecycle) covers suspension, recovery and updates.
 
 Related guides:
 

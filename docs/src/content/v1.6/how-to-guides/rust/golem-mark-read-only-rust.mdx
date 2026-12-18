@@ -108,5 +108,5 @@ A read-only method must be a **pure function of the actor's already-loaded state
 
 - The marker is per-method; an actor can mix read-only and regular methods freely.
 - `cache_policy` is only expressible inside `#[read_only]` — non-read-only methods cannot carry one.
-- Read-only methods are the natural fit for HTTP `GET`/`HEAD` endpoints (load [`golem-add-http-endpoint-rust`](/v1.6/how-to-guides/rust/golem-add-http-endpoint-rust)).
+- Read-only methods are the natural fit for HTTP `GET`/`HEAD` endpoints (see [Adding HTTP Endpoints to a Rust Golem Actor](/v1.6/how-to-guides/rust/golem-add-http-endpoint-rust)).
 - A read-only method cannot call another actor via RPC; do read-only RPC fan-out from a regular method instead (see [`golem-call-another-agent-rust`](/v1.6/how-to-guides/rust/golem-call-another-agent-rust)).

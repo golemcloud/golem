@@ -4,13 +4,14 @@ import {
   GitHubLogoIcon,
   TwitterLogoIcon,
 } from "@radix-ui/react-icons"
+import { websiteOrigin } from "@/lib/site"
 import { GolemLogo } from "./golem-logo"
 
 export function Footer() {
   const year = new Date().getFullYear()
   return (
     <footer className="learn-footer mt-auto print:hidden">
-      <a href="https://golem.cloud" aria-label="Golem home">
+      <a href={websiteOrigin} aria-label="Golem home">
         <GolemLogo />
       </a>
       <span>© {year} Ziverge Inc.</span>
@@ -33,11 +34,11 @@ export function Footer() {
 }
 
 const support = [
-  { name: "Blog", href: "https://golem.cloud/blog/" },
+  { name: "Blog", href: `${websiteOrigin}/blog/` },
   { name: "Help Center", href: "https://help.golem.cloud" },
 ]
 
-const golem = [{ name: "About", href: "https://golem.cloud/about/" }]
+const golem = [{ name: "About", href: `${websiteOrigin}/about/` }]
 
 const socials = [
   {

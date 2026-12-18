@@ -57,7 +57,7 @@ parameter is itself a record, pass that record value as one shell argument.
 
 No-input methods take no arguments, not `'{}'`. `--format json` selects output formatting,
 not input encoding. Awaited, triggered, and scheduled invocations share the same CLI argument parser.
-Load [`golem-invoke-agent-effect`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for the string fallback and the different HTTP named-body rules.
+See [Invoking an Effect Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for the string fallback and the different HTTP named-body rules.
 
 ## Examples
 
@@ -129,7 +129,7 @@ golem agent invoke --trigger 'MyAgent("user-123")' sendEmail \
 
 ## CLI Triggering vs Effect SDK Triggering
 
-This skill covers invocation from a shell. Inside Effect actor code, a typed remote method instead
+This guide covers invocation from a shell. Inside Effect actor code, a typed remote method instead
 provides `remote.method.trigger(input)`, for example `remote.increment.trigger({})`. That returns a
 lazy `Effect` and must be executed by composing or yielding it. It is not an alternative CLI
 syntax for `golem agent invoke --trigger`.

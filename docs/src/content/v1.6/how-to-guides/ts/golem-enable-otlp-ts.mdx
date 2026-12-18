@@ -85,7 +85,7 @@ const result = dc.traceSync(
 
 ### Logs
 
-When `logs` is included in `signals`, all log output is forwarded to the OTLP collector. See the [`golem-logging-ts`](/v1.6/how-to-guides/ts/golem-logging-ts) skill for full logging guidance.
+When `logs` is included in `signals`, all log output is forwarded to the OTLP collector. See [Logging from a TypeScript Actor](/v1.6/how-to-guides/ts/golem-logging-ts) for full logging guidance.
 
 ```typescript
 console.log("Hello from TypeScript!");
@@ -183,4 +183,4 @@ components:
 - Plugin can be activated/deactivated per actor with `golem agent activate-plugin` / `golem agent deactivate-plugin`
 
 ### Related Guides
-- Load [`golem-manage-plugins`](/v1.6/how-to-guides/common/golem-manage-plugins) for the general plugin installation model (manifest sections, CLI commands, priority, per-environment configuration)
+- See [Managing Golem Plugins](/v1.6/how-to-guides/common/golem-manage-plugins) for the general plugin installation model (manifest sections, CLI commands, priority, per-environment configuration)

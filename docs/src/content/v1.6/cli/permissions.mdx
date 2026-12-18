@@ -101,7 +101,7 @@ Every successful update creates a replacement managed card and revokes the previ
 
 ## Scope a builder to one environment
 
-The view grant above only lets a recipient see the application. To let a coding agent deploy, use a separate account and scope its grants to a test environment. Keep production credentials out of its configuration. Start with a plan in an existing environment.
+Suppose `owner@example.com` owns an application named `shop` with two existing, isolated environments, `test` and `control`. Give a coding agent a separate account, `builder@example.com`, and let it deploy only to `test`. Keep production credentials out of its configuration. Replace the example addresses and names with your own. Run this command as the owner on the server that hosts the application.
 
 ```shell
 golem account permission-share new builder@example.com shop-test \
@@ -120,7 +120,27 @@ golem account permission-share new builder@example.com shop-test \
 
 This example scopes component and HTTP deployment changes to `shop/test`. Omit unused grants. Provision domains separately and check which additional operations the plan requires before applying it. Review [initial cards](/v1.6/concepts/permissions) too. A deployer cannot issue more authority than it holds.
 
-From the builder’s profile, inspect the test plan with `golem -E test deploy --plan`. After a successful test deployment, try planning against an isolated second environment outside the grant. Verify access is denied. If it succeeds, check other cards and account ownership before sharing credentials. Review or revoke the share when the work ends.
+In the builder’s `golem.yaml`, identify the owner in **both** environments. Without an account, an unqualified environment name can select the builder’s own application. This example uses the Cloud server.
+
+```yaml
+app: shop
+environments:
+  test:
+    account: owner@example.com
+    server: cloud
+  control:
+    account: owner@example.com
+    server: cloud
+```
+
+Sign in as the builder. From the project directory, check the [selected server and environment](/v1.6/cli/envs_and_profiles) for each plan.
+
+```shell
+golem -E test deploy --plan
+golem -E control deploy --plan
+```
+
+The first plan should show the owner’s `shop/test` deployment. The second should fail because the builder lacks access to `shop/control`. A missing local manifest entry or a connection failure proves nothing about the grant. If both plans succeed, inspect the selected account and its other cards before sharing credentials. Revoke the share when the work ends.
 
 ## Inspect and revoke cards
 

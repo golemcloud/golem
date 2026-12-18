@@ -60,7 +60,7 @@ lists.
 
 No-input methods take no arguments, not `'{}'`. `--format json` selects output formatting,
 not input encoding. Awaited, triggered, and scheduled invocations share the same CLI argument parser.
-Load [`golem-invoke-agent-effect`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for the string fallback and the different HTTP named-body rules.
+See [Invoking an Effect Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for the string fallback and the different HTTP named-body rules.
 
 ## DateTime Format
 
@@ -150,7 +150,7 @@ golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
 
 ## CLI Scheduling vs Effect SDK Scheduling
 
-This skill covers scheduling from a shell. The Effect SDK separately exposes
+This guide covers scheduling from a shell. The Effect SDK separately exposes
 `remote.method.schedule(scheduledAt, input)` for calls made from inside Effect actor code. That API
 uses an SDK datetime value and a named input object and returns a cancellation handle; it is not a
 replacement syntax for `golem agent invoke --trigger --schedule-at`.

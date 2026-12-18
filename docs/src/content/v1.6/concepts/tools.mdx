@@ -7,10 +7,10 @@ A **Golem function** handles an individual job. Each independent call starts wit
 
 | Job | Interface | On failure |
 | --- | --- | --- |
-| Import a statement from the browser | A [request handler](/v1.6/invoke/making-custom-apis/http-routers) accepts a request and returns a response. | A lost gateway or executor can end the exchange. A retry is a new request. |
+| Handle a browser request to import a statement | A [request handler](/v1.6/invoke/making-custom-apis/http-routers) accepts a request and returns a response. | A lost gateway or executor can end the exchange. A retry is a new request. |
 | Validate a file from an actor | A **tool** takes a command with arguments, options and a result. | Durable host operations in a bound component tool participate in the calling actor’s execution log. |
 
-In the [tracker](/v1.6/spending-tracker), the router passes an import to a household method. The household remembers which months it has already imported. A retry after a lost response leaves the total unchanged. Put a long wait or a report that must recover in a durable method.
+In the [spending tracker](/v1.6/spending-tracker), the browser sends a month name. The router calls a method on the household actor to import that month from a CSV file. The household remembers which months it has already imported. A retry after a lost response leaves the total unchanged. Put a long wait or a report that must recover in a durable method.
 
 A CLI tool can run without a model. A [harness](/v1.6/concepts/harnesses) can also offer it as a model tool. A regular helper in your source code shares the enclosing program’s memory. An external MCP tool runs on its own server.
 

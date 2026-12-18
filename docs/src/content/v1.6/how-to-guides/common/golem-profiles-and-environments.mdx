@@ -170,7 +170,7 @@ golem environment sync-deployment-options  # Sync deployment options to the serv
 
 ### Environment-scoped manifest sections
 
-Load [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest) for the full schema and editing rules of these manifest sections.
+See [Editing the Golem Application Manifest (golem.yaml)](/v1.6/how-to-guides/common/golem-edit-manifest) for the full schema and editing rules of these manifest sections.
 
 Several top-level manifest sections are keyed by environment name:
 
@@ -225,7 +225,7 @@ Presets are named configuration overrides defined within components, actors, or 
 
 ### Defining presets
 
-Load [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest) when adding or modifying preset sections in `golem.yaml` to ensure correct manifest structure.
+See [Editing the Golem Application Manifest (golem.yaml)](/v1.6/how-to-guides/common/golem-edit-manifest) when adding or modifying preset sections in `golem.yaml` to ensure correct manifest structure.
 
 Presets can be defined at the **component template**, **component**, or **actor** level:
 
@@ -426,8 +426,8 @@ golem -L component list                    # Use built-in "local" profile
 ```
 
 ### Related Guides
-- Load [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest) for the complete manifest field reference
-- Load [`golem-deploy`](/v1.6/how-to-guides/common/golem-deploy) for deployment commands and flags
-- Load [`golem-deployment-version`](/v1.6/how-to-guides/common/golem-deployment-version) for per-environment `version:` overrides and the `versionCheck` uniqueness policy
-- Load [`golem-add-env-vars`](/v1.6/how-to-guides/common/golem-add-env-vars) for environment variable configuration details
-- Load [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) for initial filesystem configuration
+- See [Editing the Golem Application Manifest (golem.yaml)](/v1.6/how-to-guides/common/golem-edit-manifest) for the complete manifest field reference
+- See [Deploying a Golem Application with `golem deploy`](/v1.6/how-to-guides/common/golem-deploy) for deployment commands and flags
+- See [Deployment Versions](/v1.6/how-to-guides/common/golem-deployment-version) for per-environment `version:` overrides and the `versionCheck` uniqueness policy
+- See [Defining Environment Variables for Golem Actors](/v1.6/how-to-guides/common/golem-add-env-vars) for environment variable configuration details
+- See [Adding Initial Files to Golem Actor Filesystems](/v1.6/how-to-guides/common/golem-add-initial-files) for initial filesystem configuration

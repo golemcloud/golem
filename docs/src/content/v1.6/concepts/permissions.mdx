@@ -4,13 +4,15 @@ import { Callout } from "nextra/components"
 
 A spending tracker needs to read a statement. What happens if its code tries to send that statement to another site? Golem checks the destination before the request leaves the runtime. With no grant for that connection, the upload fails and the denial appears in the execution log. [Prove it with dummy data](/v1.6/spending-tracker#prove-golem-blocks-the-upload).
 
-**Set explicit permissions before running untrusted code.** The default card is broad. Grant the required file access and restrict network connections with a [wallet upper bound](/v1.6/develop/cards). Keep the policy under the control of someone authorized to set it. This also protects a harness when prompt injection causes a model to request a forbidden action.
+**Set explicit permissions before running untrusted code.** The default card is broad. Grant the required file access and use a [wallet upper bound](/v1.6/develop/cards) to limit which connections any card can authorize. Keep the policy under the control of someone authorized to set it. This also protects an [AI harness](/v1.6/concepts/harnesses) when prompt injection causes a model to request a forbidden action.
+
+Check the [default tool bindings](/v1.6/app-manifest#default-tools) separately. By default the CLI binds `bash` to actors. Callers with permission to invoke an actor can use that shell to access its files and environment variables. If the app needs no shell, set `tools.defaults: []` on the target environment and check the deployment plan for other bindings.
 
 ## Three decisions
 
 - **Who can deploy?** Scope the [builder’s account](/v1.6/cli/permissions) to the environment it needs. Review changes to the manifest and grants before deployment.
 - **What can the code do?** Give each actor type and router its own permission card. A component tool acts under the calling actor’s authority, narrowed by its binding.
-- **Whose data may a visitor read?** [Authenticate the visitor](/v1.6/invoke/making-custom-apis/authentication) and check membership before selecting a household. Knowing the ID alone proves nothing.
+- **Whose data may a visitor read?** [Authenticate the visitor](/v1.6/invoke/making-custom-apis/authentication) and check which household the visitor belongs to before allowing access to its statements. Knowing the ID alone proves nothing.
 
 ## How a permission check works
 
@@ -140,7 +142,7 @@ Permissions limit how much damage an actor can do; they do not judge whether an 
 
 ## Next
 
-[Actor communication](/v1.6/concepts/communication): how actors call each other and wait for people and external events.
+[Durable execution](/v1.6/concepts/durable-execution) explains how Golem recovers work using recorded results.
 
 Related guides:
 

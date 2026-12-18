@@ -99,7 +99,7 @@ Use a host retry policy to retry the HTTP call itself when a selected status arr
 Define a named retry policy whose predicate explicitly references `status-code`. When the response
 arrives the host transparently re-sends the request without an application-level throw.
 The resolved `Response` is the *last* attempt. See the
-[`golem-retry-policies-ts`](/v1.6/how-to-guides/ts/golem-retry-policies-ts) skill for the policy YAML / SDK shape.
+[Configuring Semantic Retry Policies (TypeScript)](/v1.6/how-to-guides/ts/golem-retry-policies-ts) for the policy YAML / SDK shape.
 
 This is the recommended path when the retry trigger is a status code (or status-code range). It
 also handles request-body reconstruction, idempotency checks, and replay correctly.
@@ -143,7 +143,7 @@ if (!response.ok) {
 const charge = await response.json();
 ```
 
-If status retry "doesn't seem to work", See the [`golem-local-dev-server`](/v1.6/how-to-guides/common/golem-local-dev-server) skill and look for the
+If a request does not retry, check the [local server logs](/v1.6/how-to-guides/common/golem-local-dev-server) for the
 `HTTP status retry skipped, reason: …` debug line — it pinpoints why a particular request was not
 retried (e.g. `BodyNotFinished`, `NotIdempotent`, `NoRetry`).
 
@@ -218,7 +218,7 @@ await fetch('http://my-app.localhost:9006/recorder/main/record', {
 });
 ```
 
-> **Rule of thumb:** For structured Golem actor bodies, send `application/json` with body input keys as JSON fields. For unstructured text, send raw UTF-8 text with `text/plain`; for unstructured binary, send raw bytes with the appropriate MIME type. Load [`golem-http-params-ts`](/v1.6/how-to-guides/ts/golem-http-params-ts) for the restrictions and the separate CLI positional/native-literal rules; do not reuse the HTTP wrapper for CLI arguments.
+> **Rule of thumb:** For structured Golem actor bodies, send `application/json` with body input keys as JSON fields. For unstructured text, send raw UTF-8 text with `text/plain`; for unstructured binary, send raw bytes with the appropriate MIME type. See [HTTP Request and Response Parameter Mapping (TypeScript)](/v1.6/how-to-guides/ts/golem-http-params-ts) for the restrictions and the separate CLI positional/native-literal rules; do not reuse the HTTP wrapper for CLI arguments.
 
 ## Key Constraints
 

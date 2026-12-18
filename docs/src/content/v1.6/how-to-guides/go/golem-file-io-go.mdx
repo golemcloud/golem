@@ -4,7 +4,7 @@
 
 There is **no** Golem-specific filesystem API in the Go SDK — you use the Go standard library. Golem actors run on a WASI filesystem, and the standard `os` and `io` packages work against it out of the box (the same runtime that exposes `os.Getenv`/`os.Environ` also serves file operations). So read and write files with `os.ReadFile`, `os.WriteFile`, `os.Open`, `os.OpenFile`, etc., exactly as in ordinary Go.
 
-To provision files *into* an actor's filesystem at startup, declare them in the `files:` section of `golem.yaml` — load [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) for that.
+To provision files *into* an actor's filesystem at startup, declare them in the `files:` section of `golem.yaml` — see [Adding Initial Files to Golem Actor Filesystems](/v1.6/how-to-guides/common/golem-add-initial-files) for that.
 
 ## Steps
 

@@ -98,4 +98,4 @@ A state flag is still useful because a tick may already have started when cancel
 delivery. Keep only one pending tick unless overlapping schedules are intentional.
 
 Recurring invocations grow the oplog. For long-lived or frequent loops, configure periodic
-snapshots; do not try to bypass durability. Load [`golem-custom-snapshot-rust`](/v1.6/how-to-guides/rust/golem-custom-snapshot-rust) for that workflow.
+snapshots; do not try to bypass durability. See [Custom Snapshots in Rust](/v1.6/how-to-guides/rust/golem-custom-snapshot-rust) for that workflow.

@@ -25,7 +25,7 @@ Skip host-injected `Principal` fields and retain the order of the user-supplied 
 
 For a method with no user-supplied parameters, omit arguments; `history '{}'` supplies an extra argument. Quote each native literal as one shell argument. For a string parameter, if native literal parsing fails, the CLI uses the argument as raw text. Passing `'{"text": "hello"}'` to `prompt` therefore passes that entire JSON text as the string; it does not extract `text`.
 
-Custom HTTP endpoints use a different rule: structured JSON bodies contain named body parameters, even for one parameter. The `submit` signature above needs `{"request": {"text": "hello"}}` over HTTP when `request` is a body parameter. Path/query/header parameters are not body fields; unstructured text and binary parameters use raw bodies. Load [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) for HTTP mapping.
+Custom HTTP endpoints use a different rule: structured JSON bodies contain named body parameters, even for one parameter. The `submit` signature above needs `{"request": {"text": "hello"}}` over HTTP when `request` is a body parameter. Path/query/header parameters are not body fields; unstructured text and binary parameters use raw bodies. See [HTTP Request and Response Parameter Mapping (Scala)](/v1.6/how-to-guides/scala/golem-http-params-scala) for HTTP mapping.
 
 `--format json` selects output formatting, not input encoding. Triggered and scheduled CLI invocations use the same positional arguments.
 

@@ -16,7 +16,7 @@ export default {
   usage: "Deploy an application",
   debug: "Debug",
   "-- operate": { type: "separator", title: "Run Golem" },
-  deploy: { title: "Self-host Golem" },
+  deploy: { title: "Hosting options" },
   operate: { title: "Operate the runtime" },
   "-- references": { type: "separator", title: "Reference" },
   terminology: "Names in 1.6.x",

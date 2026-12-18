@@ -81,6 +81,13 @@ async function check(page, url) {
   const response = await page.goto(url);
   assert(response.ok(), `${response.status()} at ${url}`);
   if (url.startsWith(marketing)) await collectLearnLinks(page, url);
+  if (url === learn + "/v1.6/spending-tracker") {
+    const setup = await page.locator("pre").first().textContent();
+    assert(
+      setup.includes(`base=${expectedLearn}/examples/tracker`),
+      "Tracker downloads must use the same Learn build"
+    );
+  }
   if (url === marketing + "/") {
     assert(
       (await page.locator("#instruction").textContent()).includes(

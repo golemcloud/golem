@@ -74,11 +74,9 @@ Invocation result in TypeScript syntax:
 
 The result is rendered using the source-language syntax of the actor.
 
-### Using idempotency key
+### Using an idempotency key
 
-If you want to make sure function was called only once even if you called CLI multiple times (for instance due to retries on network errors) you can use the `--idempotency-key` parameter of the `invoke` command, both with and without `--trigger`.
-
-You can use any string as idempotency key.
+If a network error leaves you unsure whether an actor method ran, retry the same invocation with the same `--idempotency-key` you supplied on the first call. Golem recognizes it as one invocation. Choose a new key for each new operation. This works with or without `--trigger`.
 
 ## Live streaming actor logs
 
@@ -109,15 +107,15 @@ golem agent resume 'CounterAgent("my-counter")'
 
 ## Testing crash recovery
 
-There is a special command to simulate a crash on an actor:
+Run `simulate-crash` while a method is active or suspended. An idle actor can acknowledge the command without recovering anything. The [spending tracker exercise](/v1.6/spending-tracker#optional-exercise--interrupt-a-report) shows how to verify a recorded result. While its report is waiting, run this command from the tracker directory.
 
 ```shell copy
-golem agent simulate-crash 'CounterAgent("my-counter")'
+golem agent simulate-crash -L -Y 'Household("demo")'
 ```
 
 ## Deleting actors
 
-Idle actors are not actively consuming resources but they take storage as their state is persisted. An actor can be deleted using the `agent delete` command:
+An unloaded actor retains state in storage. The `agent delete` command discards its history and files.
 
 ```shell copy
 golem agent delete 'CounterAgent("my-counter")'

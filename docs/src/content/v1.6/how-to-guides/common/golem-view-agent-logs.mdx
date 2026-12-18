@@ -19,7 +19,7 @@ golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 | `--stream-no-timestamp` | Hide timestamps from text streamed output. Structured formats still include `timestamp`. |
 | `--logs-only` | Only show entries coming from the actor — suppress invocation markers and stream status messages/events. |
 
-These flags can be appended to any `agent invoke` command. For the invocation syntax itself (actor ID, function name, arguments), refer to the language-specific invocation skills.
+These flags can be appended to any `agent invoke` command. For the invocation syntax itself (actor ID, method name, arguments), refer to [CLI invocation](/v1.6/invoke/cli).
 
 ### Structured Streaming Output
 
@@ -74,7 +74,7 @@ This is useful for observing an actor that is already running or will be invoked
 | `--stream-no-timestamp` | Hide timestamps from text output. Structured formats still include `timestamp`. |
 | `--logs-only` | Only show agent-emitted entries, suppress invocation markers and stream status messages/events. |
 
-The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
+Replace `<AGENT_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
 
 ### Examples
 

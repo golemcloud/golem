@@ -117,7 +117,7 @@ Use a host retry policy to retry the HTTP call itself when a selected status arr
 Define a named retry policy whose predicate explicitly references `status-code`. When the
 response arrives the host transparently re-sends the request without an application-level throw.
 The resolved response is the *last* attempt. See the
-[`golem-retry-policies-scala`](/v1.6/how-to-guides/scala/golem-retry-policies-scala) skill for the policy YAML / SDK shape.
+[Configuring Semantic Retry Policies (Scala)](/v1.6/how-to-guides/scala/golem-retry-policies-scala) for the policy YAML / SDK shape.
 
 > **POST/PUT/PATCH are eligible for retry.** The guest cannot opt out with an idempotence-mode
 > switch. Make writes duplicate-safe at the peer: exactly-once processing requires the peer to
@@ -160,7 +160,7 @@ for {
 } yield charge
 ```
 
-If status retry "doesn't seem to work", See the [`golem-local-dev-server`](/v1.6/how-to-guides/common/golem-local-dev-server) skill and look for the
+If a request does not retry, check the [local server logs](/v1.6/how-to-guides/common/golem-local-dev-server) for the
 `HTTP status retry skipped, reason: …` debug line — it pinpoints why a particular request was
 not retried (e.g. `BodyNotFinished`, `NotIdempotent`, `NoRetry`).
 
@@ -240,7 +240,7 @@ val options = js.Dynamic.literal(
 )
 ```
 
-> **Rule of thumb:** For structured Golem actor bodies, send `application/json` with body parameter names as JSON keys. For unstructured text, send raw UTF-8 text with `text/plain`; for unstructured binary, send raw bytes with the appropriate MIME type. Load [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) for the restrictions and the separate CLI positional/native-literal rules; do not reuse the HTTP wrapper for CLI arguments.
+> **Rule of thumb:** For structured Golem actor bodies, send `application/json` with body parameter names as JSON keys. For unstructured text, send raw UTF-8 text with `text/plain`; for unstructured binary, send raw bytes with the appropriate MIME type. See [HTTP Request and Response Parameter Mapping (Scala)](/v1.6/how-to-guides/scala/golem-http-params-scala) for the restrictions and the separate CLI positional/native-literal rules; do not reuse the HTTP wrapper for CLI arguments.
 
 ## Key Constraints
 

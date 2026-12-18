@@ -335,7 +335,7 @@ golem agent oplog 'CounterAgent("my-counter")'
 
 The counter's state survived between calls. This second example shows Golem recovering a method that is still running. A `WorkflowAgent` starts a workflow, asks a `HumanAgent` for approval, and then waits inside its `start` method until the human decides. You restart the server while it waits, approve the workflow afterwards, and the method continues from the line where it stopped.
 
-The example uses the `human-in-the-loop` template. The waiting is ordinary code: the method creates a promise, sends its ID to the human actor, and awaits it. In **Terminal 2**, leave the `agent-examples` directory, then follow the tab for your language. The constructor parameter `report-q3` names the workflow actor. The idempotency key `report-q3` identifies the waiting invocation, so you can ask for its result later.
+The example uses the `human-in-the-loop` template. The waiting is ordinary code: the method creates a promise, sends its ID to the human actor, and awaits it. In **Terminal 2**, start in the `agent-examples` directory. The first command in each tab takes you to its parent. If you skipped the counter, start in an empty working directory with the [server running](/v1.6/quickstart#start-golem-locally) and skip `cd ..`. The constructor parameter `report-q3` names the workflow actor. The idempotency key `report-q3` identifies the waiting invocation, so you can ask for its result later.
 
 `--trigger` returns before the workflow finishes registering its request. If the pending list is
 empty, repeat the list command. Restart only after the list contains the workflow ID and

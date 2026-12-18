@@ -2,7 +2,7 @@
 
 ## Overview
 
-When a Go actor is exposed over HTTP (see [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go)), the platform maps parts of each request onto the actor's constructor (`ID`) fields and the method's **input struct** fields. This skill covers how path segments, query parameters, headers, and the request body bind to those fields, which Go types each binding accepts, and how return types map to HTTP responses.
+When a Go actor is exposed over HTTP (see [Exposing a Go Actor over HTTP](/v1.6/how-to-guides/go/golem-add-http-endpoint-go)), the platform maps parts of each request onto the actor's constructor (`ID`) fields and the method's **input struct** fields. This guide covers how path segments, query parameters, headers, and the request body bind to those fields, which Go types each binding accepts, and how return types map to HTTP responses.
 
 Binding is **metadata only** and declared on the definition: the mount `Path` on `Spec.HTTP` and the `golem.HTTP(...)` option on each method. There is no incoming-request handler in the guest.
 
@@ -111,7 +111,7 @@ Each ordinary structured body field becomes a top-level key in the JSON body obj
 
 > **⚠️ Important:** Ordinary structured bodies use a JSON object with **body field names only** as keys, even for one field. A `DecideIn struct{ Decision string }` expects `{"decision": "approved"}`, not a bare string. A single struct field named `Payload` also needs wrapping: `{"payload": {"name": "Widget", "count": 5}}`, not `{"name": "Widget", "count": 5}`. Do not include path/query/header fields. Unstructured text and binary fields instead consume the raw body; see below.
 
-CLI positional invocation is different: pass one argument per user-supplied input field in declaration order, including fields bound to path/query/header values over HTTP. Skip `golem.Principal` fields without a principal value or placeholder. Use a Go literal for each value, not one JSON object wrapping the full input. A single struct field is one composite literal without the HTTP `payload` wrapper. Load [`golem-invoke-agent-go`](/v1.6/how-to-guides/go/golem-invoke-agent-go) for CLI examples and caller-only input rules.
+CLI positional invocation is different: pass one argument per user-supplied input field in declaration order, including fields bound to path/query/header values over HTTP. Skip `golem.Principal` fields without a principal value or placeholder. Use a Go literal for each value, not one JSON object wrapping the full input. A single struct field is one composite literal without the HTTP `payload` wrapper. See [Invoking a Go Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/go/golem-invoke-agent-go) for CLI examples and caller-only input rules.
 
 `GET` and `HEAD` are **bodyless**: they carry no request body, so they must bind **every** input field from path/query/header. An unbound field on a bodyless verb is a definition error.
 

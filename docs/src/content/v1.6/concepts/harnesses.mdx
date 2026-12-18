@@ -3,9 +3,18 @@ import { Tabs } from "@/components/tabs"
 
 # Build an AI harness
 
-A harness runs a model loop. It selects tools, sends their schemas and conversation context to a model, and handles the model’s requests. Put the harness inside an actor to keep the conversation across failures. The coding agent that deployed the app can disconnect.
+A harness runs a model loop. It selects tools, sends their schemas and conversation context to a model, and handles the model’s requests. Put the harness inside an actor to keep the conversation across failures. The loop runs on Golem even when the client that started it disconnects.
 
-Consider a research assistant that produces a report. Give each conversation its own actor. Let the harness read project files and call its model provider. If a document tells the model to upload the report elsewhere, the runtime can deny the request even if the harness tries it.
+Consider a research assistant that drafts a report. Give each conversation its own actor.
+
+| Part | Responsibility |
+| --- | --- |
+| Model | Suggest a tool call or draft a reply. |
+| Harness | Choose which tools to offer, check arguments and feed results back to the model. |
+| Bound tool | Perform a specific operation, such as reading a draft from the actor’s files. |
+| Golem runtime | Check the actor’s permissions, run the tool in isolation and recover interrupted work. |
+
+Allow reads under the project directory and network access to the model provider. A malicious instruction inside a document might trick the model into requesting an upload to another host. Golem can block that connection. Data sent in a prompt still reaches the allowed provider, so select the content you send.
 
 <Callout type="info">
   Agent frameworks use the word "tool" for any function that the model may call. Your harness
@@ -22,14 +31,14 @@ Consider a research assistant that produces a report. Give each conversation its
 ## How a harness uses tools
 
 1. The harness lists the Golem tools bound to the actor, which the SDK exposes with their JSON schemas, and sends the schemas to the model together with the prompt.
-2. The model answers with a tool call, such as `npm install csv-parse`.
+2. The model requests a tool call, for example a read of `/workspace/reports/draft.txt`.
 3. The loop calls the tool through its generated client. Golem checks the actor's permissions, runs any middleware, and runs the tool in a fresh sandbox on the actor's filesystem.
 4. The result goes back to the loop, which sends it to the model and continues.
 
-With a framework such as the Vercel AI SDK, each Golem tool becomes one of the framework's tools, whose execute function calls the Golem tool's client. For example, in TypeScript with the Vercel AI SDK, inside an actor method:
+To see how to connect the loop, start with the [echo tool](/v1.6/concepts/tools#writing-a-tool). It returns its input, so you can test dispatch without giving the tool access to files. In this TypeScript excerpt, `echoClient` is the [generated client](/v1.6/how-to-guides/common/golem-generating-tool-clients) for the bound tool. The Vercel AI SDK calls it from `execute`.
 
 ```typescript
-// Excerpt: the Vercel AI SDK inside a Golem agent method
+// Excerpt: the Vercel AI SDK inside a Golem actor method
 const result = await generateText({
   model: openai("gpt-4.1"),
   prompt: question,
@@ -47,6 +56,8 @@ const result = await generateText({
 The model calls are HTTP requests and the tool calls are Golem tool calls, so both are recorded in the actor's oplog without any changes to the framework code. Files that tools write stay in the actor's filesystem. The actor can serve them, for example as a web page, as described in [Apps, APIs, files and streams](/v1.6/concepts/artifacts).
 
 ## Recover a conversation
+
+These excerpts show the loop inside an actor method. Supply the model adapter, message types and tool schema for your provider. Keep the conversation in actor state and cap the loop at twelve steps so a model cannot call tools indefinitely.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -186,10 +197,14 @@ agent.Handle(report.Ask, func(ctx *golem.Context[state], in report.AskIn) string
   </Tabs.Tab>
 </Tabs>
 
-Every model response and every tool result goes into the oplog. If the server fails during the third model call, recovery re-runs the loop: the first two model calls and the tool calls between them return their recorded results, `this.messages` is rebuilt along the way, the third request is sent again, and the loop continues.
+Golem records completed model calls and bound tool results in the actor’s [operation log (oplog)](/v1.6/concepts/durable-execution#the-oplog). If the server fails during the third model call, recovery re-runs the loop: the first two model calls and the tool calls between them return their recorded results, `this.messages` is rebuilt along the way, an unrecorded third request can be sent again, and the loop continues.
 
 ## Test a denied action
 
-The echo tool above only returns text. To test permissions, use the [bound filesystem tool](/v1.6/develop/tool-security) in the same conversation. Allow reads under `/workspace/reports/`. Read `/workspace/reports/draft.txt`, then try to read a test file outside the grant. Check the denied operation in the [execution log](/v1.6/debug). Catch the failure in the harness, record it as a tool result and let the user choose whether to continue. A model’s choice of arguments cannot expand the wallet.
+Replace echo with the [bound file reader](/v1.6/develop/tool-security). Set an explicit [permission card](/v1.6/concepts/permissions) for the conversation actor. Allow reads under `/workspace/reports/`. Read `/workspace/reports/draft.txt`, then try to read a test file outside the grant. Check the denied operation in the [execution log](/v1.6/debug). Catch the failure in the harness, record it as a tool result and let the user choose whether to continue. A model’s choice of arguments cannot expand the wallet.
 
 For a reproducible network denial without a model key, [run the tracker](/v1.6/spending-tracker#prove-golem-blocks-the-upload). See [AI providers](/v1.6/develop/ai) to connect a model and [MCP](/v1.6/invoke/mcp) to make operations available to another client.
+
+## Next
+
+[Compare Golem](/v1.6/comparison) with other runtimes and see how it works with application and AI frameworks.

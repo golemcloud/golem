@@ -29,7 +29,7 @@ Skip host-injected `Principal` fields and retain the order of the user-supplied 
 
 Quote each native literal as one shell argument. TypeScript object field names must be unquoted, as in `{ text: "hello" }`, not JSON's `{"text": "hello"}`. For a string parameter, if native literal parsing fails, the CLI uses the argument as raw text. Passing `'{"text": "hello"}'` to `prompt` therefore passes that entire JSON text as the string; it does not extract `text`.
 
-Custom HTTP endpoints use a different rule: structured JSON bodies contain named body inputs, even for one parameter. The `submit` input above needs `{"request": {"text": "hello"}}` over HTTP when `request` is a body input. Path/query/header inputs are not body fields; unstructured text and binary inputs use raw bodies. Load [`golem-http-params-ts`](/v1.6/how-to-guides/ts/golem-http-params-ts) for HTTP mapping.
+Custom HTTP endpoints use a different rule: structured JSON bodies contain named body inputs, even for one parameter. The `submit` input above needs `{"request": {"text": "hello"}}` over HTTP when `request` is a body input. Path/query/header inputs are not body fields; unstructured text and binary inputs use raw bodies. See [HTTP Request and Response Parameter Mapping (TypeScript)](/v1.6/how-to-guides/ts/golem-http-params-ts) for HTTP mapping.
 
 `--format json` selects output formatting, not input encoding. Triggered and scheduled CLI invocations use the same positional arguments.
 

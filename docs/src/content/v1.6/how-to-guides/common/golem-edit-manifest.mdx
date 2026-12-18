@@ -421,7 +421,7 @@ environments:
         allowDirty: true           # partial override; inherits the rest from the root
 ```
 
-Load [`golem-deployment-version`](/v1.6/how-to-guides/common/golem-deployment-version) for the full field reference (git tag/hash modes, `commitInfo`,
+See [Deployment Versions](/v1.6/how-to-guides/common/golem-deployment-version) for the full field reference (git tag/hash modes, `commitInfo`,
 `hashFallback`, `staticFallback`, `allowDirty`, per-environment overrides, and how the version
 interacts with `versionCheck`).
 
@@ -519,7 +519,7 @@ consumer; a component cannot depend on its own guest bridge SDK. Use the SDK's
 definition-owned client for a tool defined in the same component.
 
 Use explicit internal bridge selection only for a separate generation target,
-such as another language or output directory. Load [`golem-generating-tool-clients`](/v1.6/how-to-guides/common/golem-generating-tool-clients)
+such as another language or output directory. See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients)
 for built-in release and MCP import examples.
 
 ## Bridge SDK Generation
@@ -825,9 +825,9 @@ This table shows where each property can be defined:
 | `outputWasm` | — | ✅ | ✅ | — | ✅ | — |
 
 ### Related Guides
-- Load [`golem-generating-tool-clients`](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select built-in releases or MCP imports, generate typed clients, and configure consumer imports separately from deployment bindings
-- Load [`golem-profiles-and-environments`](/v1.6/how-to-guides/common/golem-profiles-and-environments) for detailed guidance on CLI profiles, app environments, component presets, and how they interact
-- Load [`golem-deployment-version`](/v1.6/how-to-guides/common/golem-deployment-version) for the `version:` source (git tag/hash, static, env var) and the `versionCheck` uniqueness policy
+- See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select built-in releases or MCP imports, generate typed clients, and configure consumer imports separately from deployment bindings
+- See [Profiles, Environments, and Presets](/v1.6/how-to-guides/common/golem-profiles-and-environments) for detailed guidance on CLI profiles, app environments, component presets, and how they interact
+- See [Deployment Versions](/v1.6/how-to-guides/common/golem-deployment-version) for the `version:` source (git tag/hash, static, env var) and the `versionCheck` uniqueness policy
 
 ## Edit Guardrails
 

@@ -67,7 +67,7 @@ plugins:
       headers: "x-api-key={{ OTLP_API_KEY }}"
 ```
 
-If a referenced variable is missing, deployment fails with the list of unresolved variables. See the [`golem-add-env-vars`](/v1.6/how-to-guides/common/golem-add-env-vars) skill for full details on the substitution syntax.
+If a referenced variable is missing, deployment fails with the list of unresolved variables. See [Defining Environment Variables for Golem Actors](/v1.6/how-to-guides/common/golem-add-env-vars) for full details on the substitution syntax.
 
 ### Using Templates
 
@@ -180,8 +180,8 @@ When multiple plugins are installed, the order in the manifest's `plugins` list 
 
 ## Documentation
 
-- App manifest reference: https://learn.golem.cloud/app-manifest
-- Full docs: https://learn.golem.cloud
+- [Application manifest](/v1.6/app-manifest)
+- [Golem documentation](/v1.6)
 
 ### Related Guides
-- For enabling the built-in `golem-otlp-exporter` plugin and exporting telemetry from actors, load the language-specific skill: [`golem-enable-otlp-rust`](/v1.6/how-to-guides/rust/golem-enable-otlp-rust), [`golem-enable-otlp-ts`](/v1.6/how-to-guides/ts/golem-enable-otlp-ts), [`golem-enable-otlp-scala`](/v1.6/how-to-guides/scala/golem-enable-otlp-scala), or [`golem-enable-otlp-moonbit`](/v1.6/how-to-guides/moonbit/golem-enable-otlp-moonbit)
+- For enabling the built-in `golem-otlp-exporter` plugin and exporting telemetry from actors, see the guide for your language in [Enabling OpenTelemetry for a Rust Actor](/v1.6/how-to-guides/rust/golem-enable-otlp-rust), [Enabling OpenTelemetry for a TypeScript Actor](/v1.6/how-to-guides/ts/golem-enable-otlp-ts), [Enabling OpenTelemetry for a Scala Actor](/v1.6/how-to-guides/scala/golem-enable-otlp-scala), or [Enabling OpenTelemetry for a MoonBit Actor](/v1.6/how-to-guides/moonbit/golem-enable-otlp-moonbit)

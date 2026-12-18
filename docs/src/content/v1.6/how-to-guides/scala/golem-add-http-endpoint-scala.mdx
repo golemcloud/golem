@@ -99,7 +99,7 @@ def deleteItem(id: String): Future[Unit]
 
 Endpoint paths are relative to the mount path. Supported HTTP methods: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, `CONNECT`, `TRACE`, or any custom string.
 
-For details on how path variables, query parameters, headers, and request bodies map to method parameters, See the [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) guide.
+For details on how path variables, query parameters, headers, and request bodies map to method parameters, see the [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) guide.
 
 ## Durable Stream Route Customization
 
@@ -206,7 +206,7 @@ override def download(name: String): Future[Either[String, Option[UnstructuredBi
 
 Generated RPC clients copy method signatures but not the imports of the actor trait's file, so use
 the fully qualified `golem.schema.UnstructuredBinary` / `golem.schema.UnstructuredText` names in the
-actor trait. Load [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) for unstructured request bodies.
+actor trait. See [HTTP Request and Response Parameter Mapping (Scala)](/v1.6/how-to-guides/scala/golem-http-params-scala) for unstructured request bodies.
 
 ## Complete Example
 

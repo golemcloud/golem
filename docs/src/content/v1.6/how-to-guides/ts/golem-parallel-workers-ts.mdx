@@ -2,7 +2,7 @@
 
 ## Overview
 
-Golem actors process invocations **sequentially** — a single actor cannot run work in parallel. To execute work concurrently, distribute it across **multiple actor instances**. This skill covers two approaches:
+Golem actors process invocations **sequentially** — a single actor cannot run work in parallel. To execute work concurrently, distribute it across **multiple actor instances**. This guide covers two approaches:
 
 1. **Child actors via `AgentDef.client.get(id)`** — spawn separate actor instances, dispatch work, and collect results
 2. **`fork()`** — clone the current actor at the current execution point for lightweight parallel execution

@@ -6,20 +6,21 @@ Golem is an application runtime. You write methods and functions in a supported 
 
 ## A request, end to end
 
-Imagine opening your spending tracker in October. The browser sends a statement to the app. Three uploads get three fresh runs of a request handler. All three call the same household.
+The [spending tracker](/v1.6/spending-tracker) is a browser app for one demo household. It comes with a CSV file containing three months of sample transactions. When you choose October, the browser sends the month name to the app.
 
 <ExecutionPath steps={[
   ["Browser", "POST October"],
-  ["Request handler", "Parse the upload"],
-  ["Household actor", "Remember the rows"],
+  ["Request handler", "Call the household"],
+  ["Household actor", "Read and store the row"],
 ]} />
 
-1. The [router](/v1.6/invoke/making-custom-apis/http-routers) selects a request handler. This **Golem function** gets fresh memory. A static page can come straight from the gateway.
-2. The handler calls a **method** on [the actor](/v1.6/concepts/agents) for this household. The actor checks the statement ID, keeps the new transactions and returns the total. Opening the dashboard tomorrow calls the same actor.
-3. To convert a currency, the actor can ask an external rate provider. Golem checks its [permissions](/v1.6/concepts/permissions) before the request leaves. Start with an explicit policy. Default permissions are broad.
-4. If the server fails after recording the rate, Golem [recovers the method](/v1.6/concepts/durable-execution) using that result. An outbound request still in flight can repeat. A browser can also lose its response. The statement ID makes a repeated import safe.
+1. The [router](/v1.6/invoke/making-custom-apis/http-routers) selects a request handler. This [function](/v1.6/concepts/tools) starts with fresh memory for each request.
+2. The handler calls the `importStatement` **method** on the demo household’s [actor](/v1.6/concepts/agents). The actor reads October’s row from the file and stores the amounts in memory. If October is already present, the method skips the import.
+3. The browser requests `/summary`. Another handler calls the same actor to get the list of months and the October total. The history is still there when you reopen the dashboard.
 
-[Run this example](/v1.6/spending-tracker). It uses sample statements and a local rate provider. No model, coding agent or database server has to stay online.
+The sample’s [permissions](/v1.6/concepts/permissions) let the household read statements and block outbound HTTP. Set explicit limits before running untrusted code. Golem’s default permissions are broad.
+
+In the [recovery exercise](/v1.6/spending-tracker#optional-exercise--interrupt-a-report), you allow access to a local exchange rate service. If the server fails after Golem records the rate, the actor [resumes the report](/v1.6/concepts/durable-execution) with that value. An external request still in flight can repeat.
 
 ## Where the data lives
 

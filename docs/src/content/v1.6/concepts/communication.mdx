@@ -198,9 +198,9 @@ decision := webhook.MustAwait()  // the actor is suspended here; the JSON body i
   </Tabs.Tab>
 </Tabs>
 
-While an actor is only waiting, Golem unloads it from memory, so a wait of minutes or months uses no compute. The wait is recorded in the oplog, so it survives server restarts and redeployments. When the promise completes, Golem loads the actor again and the `await` returns.
+Golem can suspend and unload a waiting actor. Once unloaded, it uses no CPU or memory. The operation log preserves the wait across a server restart with the same storage. Completing the promise lets the method resume. [Resetting or recreating the actor](/v1.6/how-to-guides/common/golem-redeploy-agents) discards its history.
 
-Deadlines and reminders are ordinary code built from these pieces. For an approval with a deadline, the waiting actor can schedule a call that completes the same promise with a default answer; whichever completion comes first wins.
+For an approval with a deadline, schedule a call to a separate actor that completes the same promise with an expired result. The first completion decides the outcome. A call queued on the waiting actor itself could be blocked behind the approval.
 
 ## Streaming
 

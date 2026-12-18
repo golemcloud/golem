@@ -188,6 +188,6 @@ Other failures, such as a change of the actor mode, a conflict of the initial fi
 5. If `load-snapshot` returns `Ok`, the actor continues with the new version.
 6. If `load-snapshot` returns `Err`, the update fails and the actor reverts to the old version.
 
-To implement manual updates, the component must export the `save-snapshot` and `load-snapshot` WIT interfaces. Each SDK provides helpers for this — see the language-specific `golem-custom-snapshot-*` skills for implementation details.
+To implement manual updates, the component must export the `save-snapshot` and `load-snapshot` WIT interfaces. See [snapshot examples by SDK](/v1.6/develop/snapshotting).
 
 Go actors cannot take a manual update yet: the Go runtime reads its environment through a durable host call when it starts, before the snapshot loads, and the executor rejects the pending update. Use automatic updates for Go actors; snapshot-based recovery works.

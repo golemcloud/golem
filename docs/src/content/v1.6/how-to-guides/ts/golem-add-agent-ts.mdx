@@ -129,8 +129,8 @@ Returning `Result.err(...)` completes the invocation successfully — the caller
 If the throw happens **after** a durable side effect has completed, it does not make that side effect retryable. Use a host `status-code` retry policy for HTTP status retries. Use explicit guest control flow or an SDK saga for application-level retry and compensation; new attempts append new calls.
 
 ### Related Guides
-- Load [`golem-js-runtime`](/v1.6/how-to-guides/common/golem-js-runtime) for details on the QuickJS runtime environment, available Web/Node.js APIs, and npm compatibility
-- Load [`golem-file-io-ts`](/v1.6/how-to-guides/ts/golem-file-io-ts) for reading and writing files from actor code
+- See [Golem JavaScript Runtime (QuickJS)](/v1.6/how-to-guides/common/golem-js-runtime) for details on the QuickJS runtime environment, available Web/Node.js APIs, and npm compatibility
+- See [File I/O in TypeScript Golem Actors](/v1.6/how-to-guides/ts/golem-file-io-ts) for reading and writing files from actor code
 
 ## Key Constraints
 

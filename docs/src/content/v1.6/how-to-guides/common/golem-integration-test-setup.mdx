@@ -7,7 +7,7 @@ Integration tests for a Golem application typically need:
 - **non-interactive deploys** so the test harness can drive `golem deploy` without prompts
 - **predictable or discoverable ports** so the test runner knows where to send HTTP / MCP / gRPC requests
 
-This skill describes the recommended way to wire all of this together.
+The example below keeps the test server and its data separate from your development server.
 
 ## Recommended Layout
 
@@ -262,8 +262,8 @@ Pseudocode for a typical test harness:
 - **Pointing `server:` at `cloud`** — never set the test environment to `cloud`. Tests should run against an isolated local server only.
 
 ### Related Guides
-- Load [`golem-local-dev-server`](/v1.6/how-to-guides/common/golem-local-dev-server) for the full reference of `golem server` flags and the data directory layout
-- Load [`golem-profiles-and-environments`](/v1.6/how-to-guides/common/golem-profiles-and-environments) for how environments, presets, and profiles interact
-- Load [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest) for the complete `golem.yaml` field reference
-- Load [`golem-deploy`](/v1.6/how-to-guides/common/golem-deploy) for deployment command details and flags
-- Load [`golem-test-crash-recovery`](/v1.6/how-to-guides/common/golem-test-crash-recovery) for testing durable execution and crash recovery
+- See [Local Golem Development Server (`golem server`)](/v1.6/how-to-guides/common/golem-local-dev-server) for the full reference of `golem server` flags and the data directory layout
+- See [Profiles, Environments, and Presets](/v1.6/how-to-guides/common/golem-profiles-and-environments) for how environments, presets, and profiles interact
+- See [Editing the Golem Application Manifest (golem.yaml)](/v1.6/how-to-guides/common/golem-edit-manifest) for the complete `golem.yaml` field reference
+- See [Deploying a Golem Application with `golem deploy`](/v1.6/how-to-guides/common/golem-deploy) for deployment command details and flags
+- See [Testing Crash Recovery](/v1.6/how-to-guides/common/golem-test-crash-recovery) for testing durable execution and crash recovery

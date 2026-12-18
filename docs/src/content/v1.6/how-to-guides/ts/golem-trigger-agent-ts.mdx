@@ -65,7 +65,7 @@ If the actor's component has not been deployed yet and the CLI is run from an ap
 
 ## Value Syntax
 
-Pass one native argument per user-supplied `input` field in declaration order, not one JSON object wrapping the input map. Skip host-injected `Principal` fields; do not supply a principal value or placeholder. No-input methods take no arguments, not `'{}'`. `--format json` controls output only. Load [`golem-invoke-agent-ts`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) for the string fallback and HTTP body rules; awaited, triggered, and scheduled invocations share the same CLI argument parser.
+Pass one native argument per user-supplied `input` field in declaration order, not one JSON object wrapping the input map. Skip host-injected `Principal` fields; do not supply a principal value or placeholder. No-input methods take no arguments, not `'{}'`. `--format json` controls output only. See [Invoking a Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) for the string fallback and HTTP body rules; awaited, triggered, and scheduled invocations share the same CLI argument parser.
 
 The actor ID parameters and method arguments use **TypeScript syntax**:
 

@@ -3,6 +3,8 @@ app: tracker
 environments:
   local:
     server: local
+    tools:
+      defaults: []
 components:
   tracker:ts-main:
     dir: ""

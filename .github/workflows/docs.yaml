@@ -30,6 +30,9 @@ permissions:
   contents: read
   pull-requests: write
 
+env:
+  GOLEM_PREVIEW_PR: ${{ github.event.pull_request.number }}
+
 defaults:
   run:
     working-directory: docs
@@ -152,8 +155,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           PREVIEW_URL: ${{ steps.deploy.outputs.url }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: vercel alias set "$PREVIEW_URL" "golem-learn-pr-$PR_NUMBER.vercel.app" --token="$VERCEL_TOKEN"
+        run: vercel alias set "$PREVIEW_URL" "golem-learn-pr-$GOLEM_PREVIEW_PR.vercel.app" --scope golem-cloud --token="$VERCEL_TOKEN"
 
       - name: Comment preview URL on PR
         if: github.event_name == 'pull_request'

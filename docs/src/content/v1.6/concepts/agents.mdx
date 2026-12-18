@@ -5,11 +5,11 @@ import { Tabs } from "@/components/tabs"
 
 An **actor** is the unit of code and state that Golem runs. You define an **actor type**, a class with constructor parameters, state, and methods. Golem runs any number of **actors** of that type, each with its own memory, filesystem, and history. A user, an order, a chat session, a document, or an AI assistant can each be an actor.
 
-The [tracker](/v1.6/spending-tracker) uses an actor per household. Three separate uploads reach the same household, so October’s statement joins the previous two. A different household has its own history. Check membership before selecting the actor.
+In the [spending tracker](/v1.6/spending-tracker), three requests import three monthly statements into the same demo household actor. To serve multiple households, create a separate actor for each one and [check the caller’s membership](/v1.6/workloads#personal-apps) before selecting it.
 
 ## Defining an actor type
 
-An actor type declares its constructor parameters, its methods, and the state its methods work on. This counter keeps a count and exposes two methods:
+An actor type declares its constructor parameters, methods and state. The [1.6.4 SDKs](/v1.6/terminology) use the name `agent` for an actor. For example, TypeScript’s `defineAgent` defines an actor type. This counter keeps a count and exposes two methods.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -237,7 +237,7 @@ Actors share data only deliberately: by calling each other's methods, or through
 
 An actor handles one method call at a time, in order, so its code needs no locks. Other calls wait in the actor's queue. For parallel work, use more actors, such as one per user or per task.
 
-For long-running work, such as a harness that runs for minutes, a common design is to run the work in its own actor, started with a trigger call, and report progress through a stream or a read-only method, so the actor that users talk to stays responsive. `golem agent interrupt` pauses a running actor; the interrupted call continues when the actor is next used.
+For long-running work, start a separate actor with a trigger call. For example, a chat actor can start a report and stay responsive to new messages. Use a [stream](/v1.6/concepts/communication#streaming) or a separate status actor for progress. A read on the busy report actor may have to wait.
 
 A method marked **read-only**, such as `getCount` above, can be answered from a cache: when a cached result exists, the call returns it without waiting in the queue; otherwise the method runs in the queue like any other call. Golem rejects outgoing HTTP, calls to other actors, and storage writes inside a read-only method. It does not stop the method from changing fields or files, so keep read-only methods free of side effects.
 
@@ -262,7 +262,7 @@ TypeScript and Effect actors, and Scala actors compiled with Scala.js, run on a 
 
 ## Next
 
-[Durable execution](/v1.6/concepts/durable-execution): how Golem keeps an actor's state and in-progress work through failures.
+[Functions and tools](/v1.6/concepts/tools) shows how to handle individual requests and run commands for an actor.
 
 Related guides:
 

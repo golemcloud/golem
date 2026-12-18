@@ -65,7 +65,7 @@ slog.Info("charging", "trace", ctx.TraceID(), "span", ctx.SpanID())
 
 ### Logs
 
-When `logs` is included in `signals`, all log output is forwarded to the OTLP collector. Use the standard library `log/slog` — the runtime routes it through the host logging channel and, in turn, to the collector. See the [`golem-logging-go`](/v1.6/how-to-guides/go/golem-logging-go) skill for full logging guidance.
+When `logs` is included in `signals`, all log output is forwarded to the OTLP collector. Use the standard library `log/slog` — the runtime routes it through the host logging channel and, in turn, to the collector. See [Logging from a Go Actor](/v1.6/how-to-guides/go/golem-logging-go) for full logging guidance.
 
 ```go
 import "log/slog"

@@ -172,7 +172,7 @@ pub fn MyAgent::update_item(self : Self, id : String, name : String, count : UIn
 }
 ```
 
-A single object parameter named `payload` still needs wrapping: `{"payload": {"name": "Widget", "count": 5}}`. Do not include path/query/header parameters in the body. Unstructured text and binary parameters instead consume the raw body. Load [`golem-http-params-moonbit`](/v1.6/how-to-guides/moonbit/golem-http-params-moonbit) for those restrictions and the separate CLI positional/native-literal rules.
+A single object parameter named `payload` still needs wrapping: `{"payload": {"name": "Widget", "count": 5}}`. Do not include path/query/header parameters in the body. Unstructured text and binary parameters instead consume the raw body. See [HTTP Request and Response Parameter Mapping (MoonBit)](/v1.6/how-to-guides/moonbit/golem-http-params-moonbit) for those restrictions and the separate CLI positional/native-literal rules.
 
 ## Custom Types
 
@@ -243,7 +243,7 @@ pub fn ReportAgent::report(
 }
 ```
 
-Load [`golem-http-params-moonbit`](/v1.6/how-to-guides/moonbit/golem-http-params-moonbit) for unstructured request bodies.
+See [HTTP Request and Response Parameter Mapping (MoonBit)](/v1.6/how-to-guides/moonbit/golem-http-params-moonbit) for unstructured request bodies.
 
 ## Complete Example
 

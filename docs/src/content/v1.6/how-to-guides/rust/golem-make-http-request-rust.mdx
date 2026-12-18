@@ -97,4 +97,4 @@ let request = Request::post("http://my-app.localhost:9006/recorder/main/record")
 let response = http::send(request).await?;
 ```
 
-Unstructured text and binary parameters instead consume the raw body without this wrapper. Load [`golem-http-params-rust`](/v1.6/how-to-guides/rust/golem-http-params-rust) for the restrictions and the separate CLI positional/native-literal rules; do not reuse the HTTP wrapper for CLI arguments.
+Unstructured text and binary parameters instead consume the raw body without this wrapper. See [HTTP Request and Response Parameter Mapping (Rust)](/v1.6/how-to-guides/rust/golem-http-params-rust) for the restrictions and the separate CLI positional/native-literal rules; do not reuse the HTTP wrapper for CLI arguments.

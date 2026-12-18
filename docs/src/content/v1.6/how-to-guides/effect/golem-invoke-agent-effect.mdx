@@ -47,7 +47,7 @@ No-input methods take no arguments; `history '{}'` supplies an extra argument.
 Skip host-injected `Principal` fields and retain the order of the user-supplied inputs. Do not supply a principal value or placeholder. Awaited, triggered, and scheduled invocations share the same CLI argument parser.
 Effect SDK clients omit explicitly declared `PrincipalSchema` input fields; the host injects
 those fields into handlers. The normal `Principal.Principal` service remains available and
-does not add a caller-supplied input. Load [`golem-http-params-effect`](/v1.6/how-to-guides/effect/golem-http-params-effect) for the caller service example.
+does not add a caller-supplied input. See [HTTP Request and Response Parameter Mapping (Effect)](/v1.6/how-to-guides/effect/golem-http-params-effect) for the caller service example.
 
 TypeScript object field names must be unquoted, not JSON keys.
 For a string parameter, if native literal parsing fails, the CLI uses the argument as raw text.
@@ -57,7 +57,7 @@ not extract `text`.
 Custom HTTP endpoints instead use named JSON body inputs, even for one parameter. The `submit`
 input above needs `{"request": {"text": "hello"}}` when `request` is a body input. Inputs bound
 to path/query/header values are not body fields; unstructured text and binary inputs use raw
-bodies. Load [`golem-http-params-effect`](/v1.6/how-to-guides/effect/golem-http-params-effect) for HTTP mapping.
+bodies. See [HTTP Request and Response Parameter Mapping (Effect)](/v1.6/how-to-guides/effect/golem-http-params-effect) for HTTP mapping.
 
 `--format json` selects output formatting, not input encoding. Triggering and scheduling use
 the same positional CLI arguments.

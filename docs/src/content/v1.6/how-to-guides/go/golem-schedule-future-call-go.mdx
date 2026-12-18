@@ -6,7 +6,7 @@
 
 Like `Trigger`, `Schedule` does not wait for a result — so it is safe to target **another** actor or the **same** instance (a synchronous self-`Call` would deadlock). The scheduled time is recorded durably and survives restarts.
 
-For a task that **reschedules itself** on an interval (a periodic / cron-like loop), see [`golem-recurring-task-go`](/v1.6/how-to-guides/go/golem-recurring-task-go); this skill covers scheduling a single future call and canceling it.
+For a task that **reschedules itself** on an interval (a periodic / cron-like loop), see [Recurring & Scheduled Tasks in Go](/v1.6/how-to-guides/go/golem-recurring-task-go); this guide covers scheduling a single future call and canceling it.
 
 ## Steps
 

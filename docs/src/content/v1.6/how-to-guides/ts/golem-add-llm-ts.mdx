@@ -81,11 +81,11 @@ const data = await response.json();
 const text = data.choices[0]?.message?.content ?? '';
 ```
 
-See the [`golem-make-http-request-ts`](/v1.6/how-to-guides/ts/golem-make-http-request-ts) skill for more details on making HTTP requests.
+See [Making Outgoing HTTP Requests (TypeScript)](/v1.6/how-to-guides/ts/golem-make-http-request-ts) for more details on making HTTP requests.
 
 ## Setting API Keys
 
-Store provider API keys as **secrets** using Golem's typed config system. See the [`golem-add-secret-ts`](/v1.6/how-to-guides/ts/golem-add-secret-ts) skill for full details. In brief, declare the key as a config field marked with `s.secret(...)`:
+Store provider API keys as **secrets** using Golem's typed config system. See [Adding Secrets to TypeScript Golem Actors](/v1.6/how-to-guides/ts/golem-add-secret-ts) for full details. In brief, declare the key as a config field marked with `s.secret(...)`:
 
 ```typescript
 import { z } from 'zod';

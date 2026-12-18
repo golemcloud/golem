@@ -7,7 +7,7 @@ remain bundleable.
 
 ## Read a Provisioned File
 
-Load [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) to provision a local file through the actor's `files:` manifest
+See [Adding Initial Files to Golem Actor Filesystems](/v1.6/how-to-guides/common/golem-add-initial-files) to provision a local file through the actor's `files:` manifest
 section. Actor code reads the configured `targetPath`; it must not use the local `sourcePath`.
 
 Use `Effect.promise` when failure is impossible by contract, or `Effect.tryPromise` when the method

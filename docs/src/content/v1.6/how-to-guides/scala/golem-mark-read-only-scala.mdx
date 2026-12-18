@@ -92,5 +92,5 @@ A read-only method must be a **pure function of the actor's already-loaded state
 
 - The annotation is per-method; an actor can mix read-only and regular methods freely.
 - A cache policy can only be expressed via `@readOnly` — non-read-only methods cannot carry one.
-- Read-only methods are the natural fit for HTTP `GET`/`HEAD` endpoints (load [`golem-add-http-endpoint-scala`](/v1.6/how-to-guides/scala/golem-add-http-endpoint-scala)).
+- Read-only methods are the natural fit for HTTP `GET`/`HEAD` endpoints (see [Adding HTTP Endpoints to a Scala Golem Actor](/v1.6/how-to-guides/scala/golem-add-http-endpoint-scala)).
 - A read-only method cannot call another actor via RPC; do read-only RPC fan-out from a regular method instead (see [`golem-call-another-agent-scala`](/v1.6/how-to-guides/scala/golem-call-another-agent-scala)).

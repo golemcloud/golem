@@ -100,7 +100,7 @@ callers do not pass it.
 
 ## Read-only and ephemeral are mutually exclusive
 
-Read-only methods read the actor's **shared, already-loaded state**. [Ephemeral actors](/v1.6/develop/durability)
+Read-only methods read the actor's **shared, already-loaded state**. [Ephemeral actors](/v1.6/develop/defining-components#advanced-instance-modes)
 get a fresh instance per invocation and have no shared state to read from, so a read-only method on an ephemeral
 actor has no meaning. The host rejects this combination when the actor registers its types; individual SDKs may
 also reject it earlier.

@@ -4,7 +4,7 @@ An **application** is the project in `golem.yaml`. Each **component** packages c
 
 ## Choose a target
 
-- **Local development.** Run `golem server run`, then deploy from your project directory. Try [the tracker](/v1.6/spending-tracker) first.
+- **Local development.** Run `golem server run`, then deploy from your project directory. Try [the spending tracker](/v1.6/spending-tracker) first.
 - **Managed hosting.** Follow the [Golem Cloud guide](/v1.6/deploy/golem-cloud) to sign in, select an environment and expose a route.
 - **Your infrastructure.** [Install the runtime](/v1.6/deploy) and set up [an environment](/v1.6/cli/envs_and_profiles) for the running server.
 
@@ -22,7 +22,7 @@ A coding agent can run the same steps. Give its account access to [one environme
 
 ## Update without losing data
 
-Start with one actor. Record its state and current revision with a read method and `golem agent get`. Deploy the new code. For the [budget exercise](/v1.6/spending-tracker#add-a-monthly-budget), run these commands from the tracker project.
+Start with one actor. Record its state and current revision with a read method and `golem agent get`. Deploy the new code. For example, the [spending tracker](/v1.6/spending-tracker#add-a-monthly-budget) stores transactions in a household actor. After you deploy the budget change, run these commands from that project to update the existing demo household.
 
 ```shell copy
 golem agent update -L 'Household("demo")' auto --await

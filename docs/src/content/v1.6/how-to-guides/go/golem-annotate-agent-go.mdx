@@ -106,7 +106,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 var CheckStock = Agent.Method[CheckStockIn, uint32]("check-stock", golem.Description("Returns units in stock for the given SKU."), golem.HTTP(golem.GET("/stock/{sku}")))
 ```
 
-`golem.Mount` fields: `Path` (required), `Auth`, `CORS`, `PhantomAgent`, `PhantomID` (select an existing phantom by `golem.PhantomIDPath(name)` or `golem.PhantomIDQuery(name)`, optionally `.Optional()`), `WebhookSuffix`, `ExposeFiles`, `FileResponseHeaders`. Verb constructors are `golem.GET/POST/PUT/DELETE/PATCH/...` and `golem.Custom("VERB", "/path")`. For full route-binding rules (path/query/header/body, per-route auth and CORS) load [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go).
+`golem.Mount` fields: `Path` (required), `Auth`, `CORS`, `PhantomAgent`, `PhantomID` (select an existing phantom by `golem.PhantomIDPath(name)` or `golem.PhantomIDQuery(name)`, optionally `.Optional()`), `WebhookSuffix`, `ExposeFiles`, `FileResponseHeaders`. Verb constructors are `golem.GET/POST/PUT/DELETE/PATCH/...` and `golem.Custom("VERB", "/path")`. For full route-binding rules (path/query/header/body, per-route auth and CORS) see [Exposing a Go Actor over HTTP](/v1.6/how-to-guides/go/golem-add-http-endpoint-go).
 
 ## Key Constraints
 
