@@ -1984,13 +1984,7 @@ pub mod worker {
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
         },
-        /// Interrupts a running agent
-        #[command(after_help = crate::command_examples::AGENT_INTERRUPT)]
-        Interrupt {
-            #[command(flatten)]
-            agent_id: AgentIdArgs,
-        },
-        /// Resume an interrupted agent
+        /// Resume a suspended, interrupted or retrying agent
         #[command(after_help = crate::command_examples::AGENT_RESUME)]
         Resume {
             #[command(flatten)]
@@ -1998,8 +1992,9 @@ pub mod worker {
         },
         /// Simulates a crash on an agent for testing purposes.
         ///
-        /// The agent starts recovering and resuming immediately. Use `-Y/--yes` to skip the
-        /// interactive confirmation.
+        /// A durable agent recovers from its oplog and continues its running invocation. An
+        /// ephemeral agent cannot recover, so the invocation that it runs fails. Use `-Y/--yes` to
+        /// skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_SIMULATE_CRASH)]
         SimulateCrash {
             #[command(flatten)]
@@ -2089,12 +2084,16 @@ pub mod worker {
         /// The path is resolved inside the agent's guest filesystem (the
         /// sandboxed filesystem visible to the agent's WASM component), NOT
         /// the host filesystem of the machine running the CLI.
+        ///
+        /// Each listed name is in its escaped form: `\\` for a backslash, `\*`
+        /// for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another
+        /// control character or of a name that is not UTF-8.
         #[command(after_help = crate::command_examples::AGENT_FILES)]
         Files {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g. `/`,
-            /// `/data`). Always starts with `/`.
+            /// `/data`), in the escaped form of a listing. Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
             /// List the live directory: load an unloaded agent that can run instead of listing
@@ -2115,12 +2114,16 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g.
-            /// `/data/state.json`). Always starts with `/`.
+            /// `/data/state.json`), in the escaped form of a listing, such as
+            /// `/logs/a\*b.log` for the file `a*b.log`. Always starts with `/`.
             path: String,
             /// Local (host) path (including filename) to save the file contents
             /// to. Use `-` to write the raw bytes to stdout. If omitted, the file
-            /// is saved in the current directory using the guest file basename,
-            /// or output.bin if no basename is available.
+            /// is saved in the current directory under the escaped text after the
+            /// last `/` of PATH, on every OS: `/logs/a\*b.log` saves as
+            /// `a\*b.log`. On Windows a backslash separates paths, so a name with
+            /// one fails and needs `--output`. If PATH has no file name, the file
+            /// is saved as output.bin.
             #[arg(long)]
             output: Option<String>,
             /// Read the live file: load an unloaded agent that can run instead of reading its

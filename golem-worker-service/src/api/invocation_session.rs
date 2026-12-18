@@ -2355,7 +2355,8 @@ async fn translate_private_response(
                 None => PublicServerMessage::InvocationRejected {
                     attempt_id: Some(attempt_id),
                     code,
-                    message: safe_rejection_message(code),
+                    message: pending_bound_message(rejected.worker_error.as_ref())
+                        .unwrap_or_else(|| safe_rejection_message(code)),
                     retryable: matches!(
                         code,
                         PublicErrorCode::ResourceExhausted | PublicErrorCode::RoutingMiss
@@ -3274,7 +3275,10 @@ fn rejection_code(rejected: &InvocationRejected) -> PublicErrorCode {
         }
         Ok(InvocationRejectionReason::InputConflict) => PublicErrorCode::InputConflict,
         Ok(InvocationRejectionReason::InputGap) => PublicErrorCode::InputGap,
-        Ok(InvocationRejectionReason::ResourceExhausted) => PublicErrorCode::ResourceExhausted,
+        Ok(
+            InvocationRejectionReason::ResourceExhausted
+            | InvocationRejectionReason::PendingBoundFull,
+        ) => PublicErrorCode::ResourceExhausted,
         // The unary and agent-RPC paths reroute on a routing miss; a session client is told the
         // same thing so it can retry instead of surfacing a server fault.
         Ok(InvocationRejectionReason::Internal) if is_routing_miss(rejected) => {
@@ -3336,6 +3340,20 @@ fn stderr_tail(stderr: String) -> String {
         start += 1;
     }
     stderr[start..].to_string()
+}
+
+/// The message of a rejection by the target's pending bound, which names when to retry. The
+/// public frame has no field for the delay, so the message carries it.
+fn pending_bound_message(worker_error: Option<&WorkerExecutionError>) -> Option<String> {
+    match WorkerExecutorError::try_from(worker_error?.clone()).ok()? {
+        WorkerExecutorError::PendingBoundFull {
+            retry_after_seconds,
+            ..
+        } => Some(format!(
+            "the agent has too many pending invocations; retry after {retry_after_seconds} seconds"
+        )),
+        _ => None,
+    }
 }
 
 fn safe_rejection_message(code: PublicErrorCode) -> String {
@@ -4430,6 +4448,38 @@ mod tests {
             PublicErrorCode::InternalError
         );
         assert_eq!(PublicErrorCode::RoutingMiss.as_str(), "routing-miss");
+    }
+
+    /// A refusal by the target's pending bound is the retryable `resource-exhausted` code, and its
+    /// message carries the delay the executor named, which the public frame has no field for.
+    #[test]
+    fn a_pending_bound_rejection_is_resource_exhausted_with_its_delay() {
+        let error: WorkerExecutionError = WorkerExecutorError::PendingBoundFull {
+            agent_id: session_agent_id(),
+            retry_after_seconds: 5,
+        }
+        .into();
+        let rejected = InvocationRejected {
+            reason: InvocationRejectionReason::PendingBoundFull as i32,
+            error: String::new(),
+            idempotency_key: None,
+            agent_id: None,
+            component_revision: None,
+            worker_error: Some(error.clone()),
+        };
+
+        assert_eq!(
+            rejection_code(&rejected),
+            PublicErrorCode::ResourceExhausted
+        );
+        assert_eq!(
+            pending_bound_message(Some(&error)).as_deref(),
+            Some("the agent has too many pending invocations; retry after 5 seconds")
+        );
+        assert_eq!(
+            pending_bound_message(Some(&WorkerExecutorError::unknown("boom").into())),
+            None
+        );
     }
 
     /// A failure of the agent reaches the caller with the agent's error text and stderr, which

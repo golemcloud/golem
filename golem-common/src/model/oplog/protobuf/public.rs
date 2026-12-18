@@ -267,6 +267,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                             .wallet_pin
                             .ok_or("Missing wallet_pin field")?,
                     )?,
+                    ancestors: public_ancestors_from_proto(agent_invocation_started.ancestors)?,
                 }),
             ),
             oplog_entry::Entry::AgentInvocationReturned(p) => {
@@ -371,7 +372,6 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .timestamp
                         .ok_or("Missing timestamp field")?
                         .into(),
-                    requester: interrupted.requester.map(TryInto::try_into).transpose()?,
                 }))
             }
             oplog_entry::Entry::Exited(exited) => Ok(PublicOplogEntry::Exited(ExitedParams {
@@ -388,6 +388,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .invocation
                         .ok_or("Missing invocation field")?
                         .try_into()?,
+                    ancestors: public_ancestors_from_proto(pending_worker_invocation.ancestors)?,
                 }),
             ),
             oplog_entry::Entry::PendingUpdate(pending_update) => {
@@ -1075,6 +1076,9 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             wallet_pin: Some(public_invocation_wallet_pin_to_proto(
                                 agent_invocation_started.wallet_pin,
                             )),
+                            ancestors: public_ancestors_to_proto(
+                                agent_invocation_started.ancestors,
+                            ),
                         },
                     )),
                 }
@@ -1183,9 +1187,8 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
             PublicOplogEntry::Interrupted(interrupted) => {
                 golem_api_grpc::proto::golem::worker::OplogEntry {
                     entry: Some(oplog_entry::Entry::Interrupted(
-                        golem_api_grpc::proto::golem::worker::InterruptedParameters {
+                        golem_api_grpc::proto::golem::worker::TimestampParameter {
                             timestamp: Some(interrupted.timestamp.into()),
-                            requester: interrupted.requester.map(Into::into),
                         },
                     )),
                 }
@@ -1204,6 +1207,9 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             not_before: pending_worker_invocation.not_before.map(Into::into),
                             timestamp: Some(pending_worker_invocation.timestamp.into()),
                             invocation: Some(pending_worker_invocation.invocation.try_into()?),
+                            ancestors: public_ancestors_to_proto(
+                                pending_worker_invocation.ancestors,
+                            ),
                         },
                     )),
                 }
@@ -2341,17 +2347,9 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::RecoverySucceeded(p) => Ok(OplogEntry::RecoverySucceeded {
                 timestamp: p.timestamp,
             }),
-            // The public form of a requester has no tokens to rebuild the recorded caller from.
-            PublicOplogEntry::Interrupted(p) if p.requester.is_none() => {
-                Ok(OplogEntry::Interrupted {
-                    timestamp: p.timestamp,
-                    requester: None,
-                })
-            }
-            PublicOplogEntry::Interrupted(_) => Err(
-                "Cannot convert Interrupted with a requester from public to raw oplog entry"
-                    .to_string(),
-            ),
+            PublicOplogEntry::Interrupted(p) => Ok(OplogEntry::Interrupted {
+                timestamp: p.timestamp,
+            }),
             PublicOplogEntry::Exited(p) => Ok(OplogEntry::Exited {
                 timestamp: p.timestamp,
             }),
@@ -2718,4 +2716,45 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }
         }.map(Self::Other)
     }
+}
+
+fn public_ancestors_to_proto(
+    ancestors: Vec<crate::base_model::oplog::PublicAgentAncestors>,
+) -> Vec<golem_api_grpc::proto::golem::worker::PublicAgentAncestors> {
+    ancestors
+        .into_iter()
+        .map(
+            |agent| golem_api_grpc::proto::golem::worker::PublicAgentAncestors {
+                agent_id: Some(agent.agent_id.into()),
+                invocation_ids: agent
+                    .invocation_ids
+                    .into_iter()
+                    .map(|id| id.0.into())
+                    .collect(),
+                agent_work: agent.agent_work,
+            },
+        )
+        .collect()
+}
+
+fn public_ancestors_from_proto(
+    ancestors: Vec<golem_api_grpc::proto::golem::worker::PublicAgentAncestors>,
+) -> Result<Vec<crate::base_model::oplog::PublicAgentAncestors>, String> {
+    ancestors
+        .into_iter()
+        .map(|agent| {
+            Ok(crate::base_model::oplog::PublicAgentAncestors {
+                agent_id: agent
+                    .agent_id
+                    .ok_or("Missing agent_id in ancestors")?
+                    .try_into()?,
+                invocation_ids: agent
+                    .invocation_ids
+                    .into_iter()
+                    .map(|id| crate::base_model::InvocationId(id.into()))
+                    .collect(),
+                agent_work: agent.agent_work,
+            })
+        })
+        .collect()
 }

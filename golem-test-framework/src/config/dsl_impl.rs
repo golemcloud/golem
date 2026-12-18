@@ -913,23 +913,14 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(result)
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
         client
-            .interrupt_worker(
-                &agent_id.environment_id.0,
-                &agent_id.agent_id.0,
-                Some(recover_immediately),
-                None,
-            )
+            .simulate_crash(&agent_id.environment_id.0, &agent_id.agent_id.0, None)
             .await?;
         Ok(())
     }

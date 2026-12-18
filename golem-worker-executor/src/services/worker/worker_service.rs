@@ -177,6 +177,7 @@ impl WorkerService for DefaultWorkerService {
                     created_at: timestamp,
                     parent,
                     last_known_status: AgentStatusRecord {
+                        agent_id: Some(agent_id),
                         component_revision,
                         component_revision_for_replay: component_revision,
                         component_size,

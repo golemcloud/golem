@@ -374,9 +374,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Interrupt(InterruptKind::EntityCancellation) => {
                 unreachable!("entity cancellation must settle at its invocation boundary")
             }
-            TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => Some(
-                OplogEntry::interrupted(self.worker.interrupt_requester(*kind)),
-            ),
+            TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
             TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
             TrapType::Interrupt(
                 InterruptKind::Jump
@@ -968,6 +966,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 ..
             } => Some(RetryDecision::None),
             TrapType::Error {
+                error: AgentError::ReentrantCall(_),
+                ..
+            } => Some(RetryDecision::None),
+            TrapType::Error {
                 error: AgentError::StackOverflow,
                 ..
             } => Some(RetryDecision::None),
@@ -1041,6 +1043,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             AgentError::EphemeralCannotSuspend(_) => "ephemeral-cannot-suspend",
             AgentError::ReadOnlyViolation(_) => "read-only-violation",
             AgentError::PermissionDenied(_) => "permission-denied",
+            AgentError::ReentrantCall(_) => "reentrant-call",
         }
     }
 
@@ -1529,7 +1532,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .worker()
                 .selected_method_preparation(&invocation, input, &self.state.component_metadata)
                 .await?;
-            let (idempotency_key, _, _) = invocation.into_parts();
+            let (idempotency_key, _, _, ancestors) = invocation.into_parts();
             let _boundary = self.lock_synchronized_card_event_boundary().await?;
             let wallet = self.state.owner_wallet.snapshot();
             let start_index = self
@@ -1548,6 +1551,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                         pinned_card_ids: wallet.cards.keys().copied().collect(),
                         scope_card_id: scope_card.map(|card| card.scope_card_id),
                     },
+                    ancestors,
                     selected_preparation,
                 )
                 .await?;

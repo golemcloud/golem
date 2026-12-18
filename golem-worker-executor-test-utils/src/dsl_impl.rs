@@ -27,12 +27,12 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetAgentLogRequest, GetAgentMetadataRequest, GetFileContentsRequest, GetFileSystemNodeRequest,
     GetOplogEntryRequest, GetWorkersMetadataRequest, GetWorkersMetadataSuccessResponse,
     InterruptWorkerRequest, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
-    RevertWorkerRequest, SearchOplogRequest, UpdateWorkerRequest, cancel_invocation_response,
-    complete_promise_response, create_worker_response, delete_worker_response,
-    get_agent_log_response, get_oplog_entry_response, get_oplog_response,
+    RevertWorkerRequest, SearchOplogRequest, SimulateCrashRequest, UpdateWorkerRequest,
+    cancel_invocation_response, complete_promise_response, create_worker_response,
+    delete_worker_response, get_agent_log_response, get_oplog_entry_response, get_oplog_response,
     get_workers_metadata_response, interrupt_worker_response,
     resolve_revert_last_invocations_response, resume_worker_response, revert_worker_response,
-    search_oplog_response, update_worker_response,
+    search_oplog_response, simulate_crash_response, update_worker_response,
 };
 use golem_common::base_model::component_metadata::{
     AgentTypeProvisionConfig, ConfigBinding, ConfigBindings,
@@ -104,6 +104,31 @@ fn oplog_read_failure(
 }
 
 impl TestWorkerExecutor {
+    /// Interrupts the agent through the executor's internal interrupt, as the worker service
+    /// does to clean up an unfinished HTTP session.
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id))]
+    pub async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
+        let response = self
+            .client
+            .clone()
+            .interrupt_worker(InterruptWorkerRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                environment_id: Some(agent_id.environment_id.into()),
+                auth_ctx: Some(self.auth_ctx().into()),
+                expected_fingerprint: None,
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
+            Some(interrupt_worker_response::Result::Failure(error)) => {
+                panic!("Failed to interrupt worker: {error:?}")
+            }
+            _ => panic!("Failed to interrupt worker: unknown error"),
+        }
+    }
+
     /// Converts the entries of an oplog page, and reads each entry that the page omitted in
     /// full. Tests then see the full oplog, like `golem agent oplog` without `--omit-payloads`.
     async fn full_oplog_entries(
@@ -797,6 +822,7 @@ impl TestDsl for TestWorkerExecutor {
             .client
             .clone()
             .create_worker(CreateWorkerRequest {
+                ancestors: Default::default(),
                 constructor: Some(proto_agent_key(&key)?),
                 unkeyed_id: None,
                 component_id: Some((*component_id).into()),
@@ -1103,19 +1129,14 @@ impl TestDsl for TestWorkerExecutor {
         Ok(result)
     }
 
-    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, recover_immediately))]
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id))]
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
         let response = self
             .client
             .clone()
-            .interrupt_worker(InterruptWorkerRequest {
+            .simulate_crash(SimulateCrashRequest {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
-                recover_immediately,
                 auth_ctx: Some(self.auth_ctx().into()),
                 caller: Some(self.requester().into()),
                 expected_fingerprint: None,
@@ -1124,11 +1145,11 @@ impl TestDsl for TestWorkerExecutor {
             .into_inner();
 
         match response.result {
-            Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
-            Some(interrupt_worker_response::Result::Failure(error)) => {
-                panic!("Failed to interrupt worker: {error:?}")
+            Some(simulate_crash_response::Result::Success(_)) => Ok(()),
+            Some(simulate_crash_response::Result::Failure(error)) => {
+                panic!("Failed to simulate a crash: {error:?}")
             }
-            _ => panic!("Failed to interrupt worker: unknown error"),
+            _ => panic!("Failed to simulate a crash: unknown error"),
         }
     }
 
@@ -1684,6 +1705,7 @@ impl TestWorkerExecutor {
         key: &ParsedAgentKey,
     ) -> anyhow::Result<CreateWorkerRequest> {
         Ok(CreateWorkerRequest {
+            ancestors: Default::default(),
             constructor: Some(proto_agent_key(key)?),
             unkeyed_id: None,
             component_id: Some((*component_id).into()),
@@ -1754,6 +1776,7 @@ impl TestWorkerExecutor {
             .client
             .clone()
             .create_worker(CreateWorkerRequest {
+                ancestors: Default::default(),
                 constructor: Some(proto_agent_key(&constructor)?),
                 unkeyed_id: Some(agent_id.into()),
                 component_id: Some((*component_id).into()),

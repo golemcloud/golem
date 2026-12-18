@@ -700,6 +700,7 @@ fn a_give_up_after_the_result_records_an_exhausted_retry_state() {
             (
                 index(1),
                 OplogEntry::AgentInvocationStarted {
+                    ancestors: Default::default(),
                     timestamp: Timestamp::now_utc(),
                     invocation_id: key,
                     operation: Box::new(
@@ -891,6 +892,52 @@ fn component_file_node_reports_the_write_permission_of_a_file() {
             permissions: golem_common::model::component::AgentFilePermissions::ReadWrite,
             size: 7,
         }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn component_file_node_gives_the_escaped_name() {
+    use crate::services::agent_filesystem as agent_fs;
+    use std::os::unix::ffi::OsStrExt;
+    let file = agent_fs::Attributes {
+        kind: agent_fs::ObjectKind::File,
+        link_count: 1,
+        size: 0,
+        accessed: None,
+        modified: None,
+        read_only: false,
+    };
+
+    let names = [
+        &b"dir/plain.txt"[..],
+        b"dir/two\nlines.log",
+        b"back\\slash",
+        b"a*b.log",
+        b"*",
+        b"bad\xff.log",
+        b"bad\xfe.log",
+    ]
+    .map(|path| {
+        component_file_node(
+            PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+            file.clone(),
+        )
+        .unwrap()
+        .name
+    });
+
+    assert_eq!(
+        names,
+        [
+            "plain.txt",
+            "two\\nlines.log",
+            "back\\\\slash",
+            "a\\*b.log",
+            "\\*",
+            "bad\\xff.log",
+            "bad\\xfe.log"
+        ]
     );
 }
 
@@ -2515,12 +2562,14 @@ fn shard_assignment_recovery_restarts_idle_workers_with_pending_invocations() {
         ..AgentStatusRecord::default()
     };
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
         idempotency_key: None,
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
         operation: None,
+        caller_waits: true,
     });
 
     assert!(should_restart_after_shard_assignment_change(&status));
@@ -2571,12 +2620,14 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
     assert!(!should_restart_after_shard_assignment_change(&status));
 
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
         idempotency_key: Some(Uuid::new_v4().into()),
         manual_update_target_revision: None,
         operation: None,
+        caller_waits: true,
     });
     status.pending_updates.push_back(PendingUpdateRef {
         timestamp: Timestamp::now_utc(),

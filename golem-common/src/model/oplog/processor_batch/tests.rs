@@ -207,6 +207,7 @@ where
 
 fn started(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x1).into(),
         operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -229,6 +230,7 @@ fn started(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
 
 fn pending(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
     OplogEntry::PendingAgentInvocation {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         not_before: None,
         invocation_id: Uuid::from_u128(0x2).into(),
@@ -239,6 +241,7 @@ fn pending(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
         trace_id: TraceId::generate(),
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
+        caller_waits: true,
     }
 }
 
@@ -562,10 +565,6 @@ fn a_control_requester_reaches_a_processor_without_the_users_claims() {
     let requester = Box::new(sample_caller());
     let installation_id = PluginInstallationId(Uuid::from_u128(0x77));
     let entries = [
-        OplogEntry::Interrupted {
-            timestamp,
-            requester: Some(requester.clone()),
-        },
         OplogEntry::Resumed {
             timestamp,
             requester: Some(requester.clone()),
@@ -609,11 +608,7 @@ fn a_control_requester_reaches_a_processor_without_the_users_claims() {
         let received = entry.for_oplog_processor().unwrap();
 
         assert!(!holds_claims(&received), "{received:?}");
-        let (OplogEntry::Interrupted {
-            requester: Some(requester),
-            ..
-        }
-        | OplogEntry::Resumed {
+        let (OplogEntry::Resumed {
             requester: Some(requester),
             ..
         }

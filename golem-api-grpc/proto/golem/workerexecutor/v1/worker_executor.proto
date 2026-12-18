@@ -44,7 +44,11 @@ service WorkerExecutor {
   rpc ConnectWorker(ConnectWorkerRequest) returns (stream golem.worker.LogEvent);
   rpc DeleteWorker(DeleteWorkerRequest) returns (DeleteWorkerResponse);
   rpc CompletePromise(CompletePromiseRequest) returns (CompletePromiseResponse);
+  // Interrupts an agent as Golem's own work, such as the cleanup of an unfinished HTTP session.
   rpc InterruptWorker(InterruptWorkerRequest) returns (InterruptWorkerResponse);
+  // Simulates a crash of an agent on behalf of its caller, who is the requester of the
+  // `SimulatedCrash` entry.
+  rpc SimulateCrash(SimulateCrashRequest) returns (SimulateCrashResponse);
   rpc RevokeShards(RevokeShardsRequest) returns (RevokeShardsResponse);
   rpc AssignShards(AssignShardsRequest) returns (AssignShardsResponse);
   rpc GetAgentMetadata(GetAgentMetadataRequest) returns (GetAgentMetadataResponse);
@@ -153,6 +157,13 @@ message InterruptWorkerResponse {
   }
 }
 
+message SimulateCrashResponse {
+  oneof result {
+    golem.common.Empty success = 1;
+    golem.worker.v1.WorkerExecutionError failure = 2;
+  }
+}
+
 message CreateWorkerRequest {
   // The type and constructor parameters of the agent to create.
   golem.worker.AgentKey constructor = 1;
@@ -180,6 +191,8 @@ message CreateWorkerRequest {
   // For invocation-driven creation, validate this request against the creation component before
   // writing Create. Existing owners still validate when execution selects their component.
   optional golem.worker.InvocationStart invocation = 15;
+  // The call-tree ancestry of the creating call, which the constructor runs with.
+  golem.worker.InvocationAncestors ancestors = 16;
 }
 
 message CreateWorkerSuccessResponse {
@@ -209,13 +222,18 @@ message ConnectWorkerRequest {
 
 message InterruptWorkerRequest {
   golem.worker.AgentId agent_id = 1;
-  bool recover_immediately = 2;
-  golem.common.EnvironmentId environment_id = 3;
-  golem.auth.AuthCtx auth_ctx = 4;
-  reserved 5;
-  reserved "principal";
-  golem.component.Caller caller = 7;
-  golem.common.UUID expected_fingerprint = 6;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.auth.AuthCtx auth_ctx = 3;
+  golem.common.UUID expected_fingerprint = 4;
+}
+
+message SimulateCrashRequest {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.auth.AuthCtx auth_ctx = 3;
+  // Required: the requester of the `SimulatedCrash` entry.
+  golem.component.Caller caller = 4;
+  golem.common.UUID expected_fingerprint = 5;
 }
 
 message RevokeShardsRequest {
@@ -770,6 +788,10 @@ message InvocationHandleRequest {
   golem.component.Caller caller = 4;
   golem.auth.AuthCtx auth_ctx = 5;
   InvocationHandleOperation operation = 6;
+  // The call tree of the awaiting code, set only by a trusted internal caller. An await on an
+  // invocation that has not started is refused when it would wait for an invocation of this
+  // call tree.
+  golem.worker.InvocationAncestors ancestors = 7;
 }
 
 message InvocationHandleSuccess {

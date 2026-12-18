@@ -228,15 +228,9 @@ const INVOKE_ADD: (Grant, LooksLike) = (
     grant("agent", "invoke", On::Target, "add"),
     LooksLike::UnknownAgent,
 );
-/// The owner's interrupt of a missing agent succeeds and changes nothing. It
-/// moves to `MissingAgent` when the server answers it with the `404`.
-const INTERRUPT: (Grant, LooksLike) = (
-    grant("agent", "interrupt", On::Target, ""),
-    LooksLike::UnknownAgent,
-);
 /// The owner's simulated crash of a missing agent succeeds and changes
-/// nothing, as its interrupt does. It moves to `MissingAgent` when the server
-/// answers it with the `404`.
+/// nothing. It moves to `MissingAgent` when the server answers it with the
+/// `404`.
 const SIMULATE_CRASH: (Grant, LooksLike) = (
     grant("agent", "simulate-crash", On::Target, ""),
     LooksLike::UnknownAgent,
@@ -436,16 +430,6 @@ const CASES: &[Case] = &[
                 "update-agent-revision @agent | marked: refused",
                 &[control("update-revision", "")],
             ),
-        ),
-    ),
-    recorded(
-        Record::Requester("Interrupted"),
-        case(
-            &["agent", "interrupt"],
-            "interrupt",
-            ManagementControl,
-            "interrupt-agent @agent",
-            &[INTERRUPT],
         ),
     ),
     recorded(

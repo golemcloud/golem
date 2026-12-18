@@ -1301,6 +1301,7 @@ impl Walker<'_, '_> {
                     .build()
             }
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                ancestors,
                 timestamp: _,
                 invocation_id,
                 invocation,
@@ -1309,6 +1310,7 @@ impl Walker<'_, '_> {
                 .add("invocationId", self.tok(invocation_id))
                 .add("invocation", self.invocation(invocation))
                 .add("walletPin", self.tok(wallet_pin))
+                .add("ancestors", self.tok_list(ancestors))
                 .build(),
             PublicOplogEntry::AgentInvocationReturned(AgentInvocationReturnedParams {
                 timestamp: _,
@@ -1360,13 +1362,10 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::Suspend(SuspendParams { timestamp: _ })
             | PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: _ })
+            | PublicOplogEntry::Interrupted(InterruptedParams { timestamp: _ })
             | PublicOplogEntry::Exited(ExitedParams { timestamp: _ })
             | PublicOplogEntry::Restart(RestartParams { timestamp: _ }) => Fields::new().build(),
-            PublicOplogEntry::Interrupted(InterruptedParams {
-                timestamp: _,
-                requester,
-            })
-            | PublicOplogEntry::Resumed(ResumedParams {
+            PublicOplogEntry::Resumed(ResumedParams {
                 timestamp: _,
                 requester,
             }) => {
@@ -1419,12 +1418,14 @@ impl Walker<'_, '_> {
                 .add("requester", self.caller(requester))
                 .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+                ancestors,
                 timestamp: _,
                 invocation,
                 not_before,
             }) => Fields::new()
                 .add("invocation", self.invocation(invocation))
                 .opt("notBefore", not_before.as_ref().map(|t| self.datetime(t)))
+                .add("ancestors", self.tok_list(ancestors))
                 .build(),
             PublicOplogEntry::PendingUpdate(PendingUpdateParams {
                 timestamp: _,

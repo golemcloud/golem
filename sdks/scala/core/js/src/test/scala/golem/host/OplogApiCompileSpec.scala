@@ -112,7 +112,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.Suspend(t)                              => s"suspend(${t.seconds})"
     case OplogEntry.Error(p)                                => s"error(${p.kind},${p.error})"
     case OplogEntry.RecoverySucceeded(t)                    => s"recovery-succeeded(${t.seconds})"
-    case OplogEntry.Interrupted(p)                          => s"interrupted(${p.timestamp.seconds}, ${p.requester.isDefined})"
+    case OplogEntry.Interrupted(t)                          => s"interrupted(${t.seconds})"
     case OplogEntry.Exited(t)                               => s"exited(${t.seconds})"
     case OplogEntry.SetRetryPolicy(p)                       => s"set-retry(${p.name})"
     case OplogEntry.RemoveRetryPolicy(p)                    => s"remove-retry(${p.name})"
@@ -173,7 +173,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
         )
       ),
       OplogEntry.Suspend(ts),
-      OplogEntry.Interrupted(InterruptedParameters(ts, None)),
+      OplogEntry.Interrupted(ts),
       OplogEntry.Exited(ts),
       OplogEntry.BeginRemoteWrite(ts),
       OplogEntry.Restart(ts),
@@ -256,7 +256,6 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.ActivatePlugin(ActivatePluginParameters(ts, pluginDesc, sampleCaller)),
       OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc, sampleCaller)),
       OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3), sampleCaller)),
-      OplogEntry.Interrupted(InterruptedParameters(ts, Some(sampleCaller))),
       OplogEntry.Resumed(ResumedParameters(ts, Some(sampleCaller))),
       OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, Some(sampleCaller))),
       OplogEntry.SimulatedCrash(SimulatedCrashParameters(ts, sampleCaller)),

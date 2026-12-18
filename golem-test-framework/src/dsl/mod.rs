@@ -852,19 +852,7 @@ pub trait TestDsl {
             .unwrap_or(OplogIndex::INITIAL))
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()>;
-
-    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, false).await
-    }
-
-    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, true).await
-    }
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()>;
 
     async fn resume(&self, agent_id: &OwnedAgentId, force: bool) -> anyhow::Result<()>;
 
@@ -2047,7 +2035,9 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
         } => format!("Agent {agent_id} has another key than the requested {requested_key}"),
         WorkerExecutorError::ShardingNotReady => "Sharing not ready".to_string(),
         error @ (WorkerExecutorError::InvocationCancelled
-        | WorkerExecutorError::CannotCancelRunningInvocation) => error.to_string(),
+        | WorkerExecutorError::CannotCancelRunningInvocation
+        | WorkerExecutorError::PendingBoundFull { .. }
+        | WorkerExecutorError::ReentrantCall { .. }) => error.to_string(),
         WorkerExecutorError::FileSystemError { reason, .. } => {
             format!("File system error: {}", reason)
         }

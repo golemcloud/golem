@@ -16,7 +16,7 @@ Returns metadata about an existing agent:
 - `Running` if the agent is currently executing
 - `Idle` if the agent is waiting for an invocation
 - `Suspended` if the agent was running but is now waiting to be resumed by an event (such as end of a sleep, a promise, etc)
-- `Interrupted` if the agent was interrupted by the user
+- `Interrupted` if Golem interrupted the agent, for example to clean up an unfinished HTTP request
 - `Retrying` if the agent failed, and an automatic retry was scheduled for it
 - `Failed` if the agent failed and there are no more retries scheduled for it
 - `Exited` if the agent explicitly exited using the exit WASI function
@@ -205,22 +205,22 @@ The data field is sent back to the agent, and it has no predefined meaning.
 true
 ```
 
-## Interrupt an agent
+## Simulate a crash of an agent
 
 Path|Method|Protected
 ---|---|---
-`/v1/runtime/envs/{environment_id}/agents/{agent_id}/interrupt`|POST|Yes
+`/v1/runtime/envs/{environment_id}/agents/{agent_id}/simulate-crash`|POST|Yes
 
-Interrupts the execution of an agent.
-The agent's status will be Interrupted unless the recover-immediately parameter was used, in which case it remains as it was.
-An interrupted agent can be still used, and it is going to be automatically resumed the first time it is used.
-For example in case of a new invocation, the previously interrupted invocation is continued before the new one gets processed.
+Records a simulated crash in the agent's oplog and restarts the agent from its oplog, as
+after a real crash. The status of a durable agent does not change: a running invocation
+continues after the restart. An ephemeral agent cannot restart in process, so a simulated
+crash fails the invocation that it runs. A simulated crash of an agent that is not running,
+suspended or retrying changes nothing.
 
 **Query Parameters**
 
 Name|Type|Required|Description
 ---|---|---|---
-recovery-immediately|boolean|No|if true will simulate an agent recovery. Defaults to false.
 expectedFingerprint|string|No|-
 
 **Example Response JSON**
@@ -680,6 +680,12 @@ loaded and lists its live directory. The `source` field is `live`, or `snapshot`
 oplog index of the snapshot. A never-live agent, such as a sandbox fork, cannot run, so it
 lists like a failed agent in both modes, without a start.
 
+The file path and each listed name are in their escaped form: `\\` for a backslash, `\*`
+for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or
+of a name that is not UTF-8. A filesystem permission and the audit record name the escaped
+path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+name is not UTF-8 give `VALIDATION_ERROR`.
+
 **Query Parameters**
 
 Name|Type|Required|Description
@@ -769,6 +775,12 @@ run is loaded and gives its live file. A never-live agent cannot run, so it read
 failed agent in both modes, without a start. The `Golem-File-Source` header is `live` or
 `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
 the snapshot.
+
+The file path is in the escaped form of a listing: `\\` for a backslash, `\*` for an
+asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or of a
+name that is not UTF-8. A filesystem permission and the audit record name the escaped
+path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+name is not UTF-8 give `VALIDATION_ERROR`.
 
 **Query Parameters**
 
@@ -901,6 +913,6 @@ Status Code|Description|Body
 413||`{"code":"string","error":"string"}`
 415||`{"code":"string","error":"string"}`
 422|A limit was exceeded, or the idempotency key was already used for a different request.|`{"code":"string","error":"string"}`
-429|The executor runs as many operations of this kind as it allows; a new try can succeed.|`{"code":"string","error":"string"}`
+429|The target cannot take the request now; a new try can succeed. When the target agent has too many pending invocations, the request was not accepted, and `Retry-After` gives the number of seconds to wait before the retry.|`{"code":"string","error":"string"}`
 500||`{"code":"string","error":"string","workerError":{"cause":"string","stderr":"string"}}`
 503|The audit record of the operation cannot be written; the operation did not run.|`{"code":"string","error":"string"}`

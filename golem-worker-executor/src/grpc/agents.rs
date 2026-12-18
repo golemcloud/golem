@@ -113,6 +113,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
 
         let caller = extract_caller(&request.caller)?;
+        let ancestors = super::extract_ancestors(&request.ancestors)?;
 
         let env: Vec<(String, String)> = request
             .env
@@ -150,12 +151,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     owner,
                     idempotency_key: request.idempotency_key.map(Into::into),
                     invocation: request.invocation.map(Box::new),
+                    ancestors,
                 }
             } else {
                 CreateIntent::Create {
                     owner,
                     exclusive: !request.ignore_already_existing,
                     idempotency_key: request.idempotency_key.clone().map(Into::into),
+                    ancestors,
                 }
             },
         )
@@ -469,17 +472,31 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        // An interrupt without a caller is the worker service's own work.
-        let requester = request
-            .caller
-            .is_some()
-            .then(|| extract_caller(&request.caller))
-            .transpose()?;
-
         Worker::<Ctx>::interrupt(
             self,
             &owned_agent_id,
-            request.recover_immediately,
+            request
+                .expected_fingerprint
+                .map(|fingerprint| AgentFingerprint(fingerprint.into())),
+        )
+        .await
+    }
+
+    pub(super) async fn simulate_crash_internal(
+        &self,
+        request: golem::workerexecutor::v1::SimulateCrashRequest,
+    ) -> Result<(), WorkerExecutorError> {
+        let owned_agent_id =
+            extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
+
+        self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
+        Self::validate_auth_ctx(&request.auth_ctx)?;
+
+        let requester = extract_caller(&request.caller)?;
+
+        Worker::<Ctx>::request_simulated_crash(
+            self,
+            &owned_agent_id,
             request
                 .expected_fingerprint
                 .map(|fingerprint| AgentFingerprint(fingerprint.into())),

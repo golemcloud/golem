@@ -65,12 +65,14 @@ fn running(key: InvocationId, started: u64, last_change: u64) -> RunningInvocati
 
 fn pending(key: InvocationId, at: u64, not_before: Option<u64>) -> PendingInvocationRef {
     PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::from(at * 10),
         not_before: not_before.map(Timestamp::from),
         oplog_index: index(at),
         idempotency_key: Some(key),
         manual_update_target_revision: None,
         operation: method("m"),
+        caller_waits: true,
     }
 }
 

@@ -1724,6 +1724,7 @@ fn schema_types_in_customer_data_stay_data() {
 
 fn rpc_invoke(input: SchemaValue) -> HostRequest {
     HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
+        ancestors: Default::default(),
         remote_agent_id: agent_id("callee(\"MARKERID\")"),
         request_key: InvocationRequestKey::Internal(IdempotencyKey::new("MARKERKEY".into())),
         method_name: "do-it".into(),
@@ -2482,6 +2483,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
     let callee_start = with_entry(
         3,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(0),
             invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
@@ -3753,6 +3755,7 @@ fn report_entry_json_shape() {
     let invocation = with_entry(
         4,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(0),
             invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(
@@ -4317,10 +4320,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Interrupted(InterruptedParams {
-            timestamp: ts(),
-            requester: Some(marker_user_caller()),
-        }),
+        PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
             timestamp: ts(),
@@ -4594,6 +4594,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
     for invocation in invocations {
         entries.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
+                ancestors: Default::default(),
                 timestamp: ts(),
                 invocation_id: invocation_id(),
                 invocation: invocation.clone(),
@@ -4608,6 +4609,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         ));
         entries.push(PublicOplogEntry::PendingAgentInvocation(
             PendingAgentInvocationParams {
+                ancestors: Default::default(),
                 timestamp: ts(),
                 invocation,
                 not_before: Some(Timestamp::from(NOT_BEFORE)),
@@ -5061,6 +5063,7 @@ fn public_json_method_input_case(raw: &[u8], typed: bool) {
     let entry = with_entry(
         3,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(0),
             invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
@@ -5194,7 +5197,6 @@ fn update_requester_keeps_kinds_and_turns_pairs_into_tokens() {
 fn control_requester_keeps_kinds_and_turns_pairs_into_tokens() {
     let entries = every_entry_kind();
     for (entry_type, original_kind, immediate_kind) in [
-        ("Interrupted", "user", "agent"),
         ("Resumed", "account", "tool"),
         ("CancelPendingInvocation", "user", "agent"),
         ("SimulatedCrash", "user", "agent"),
@@ -5238,6 +5240,7 @@ fn caller_keeps_kinds_and_turns_pairs_into_tokens() {
         let entry = with_entry(
             2,
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                ancestors: Default::default(),
                 timestamp: Timestamp::from(TS),
                 invocation_id: InvocationId(Uuid::from_u128(1)),
                 invocation: golem_common::model::oplog::PublicAgentInvocation::SaveSnapshot(

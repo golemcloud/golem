@@ -45,6 +45,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::SafeDisplay;
 use golem_common::base_model::json::NormalizedJsonValue;
+use golem_common::base_model::path::escape_file_path;
 use golem_common::model::AgentInvocationOutput;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
@@ -81,7 +82,7 @@ use golem_common::model::entity::EnvOverlay;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::filesystem::{
     FileByteSelection, FileReadError, FileReadHead, FileReadMode, FileReadSource,
-    validate_file_read_path,
+    unescape_file_read_path, validate_file_read_path,
 };
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_session_public::validate_env_overlay;
@@ -993,9 +994,9 @@ pub enum AgentBinding {
     Id(AgentId),
 }
 
-/// The requester that an interrupt or a cancel gives to its effect. The worker service's own
-/// work, which asks as `AuthCtx::System` and names no caller or invocation origin, such as the
-/// cleanup of an unfinished HTTP session, gives none.
+/// The requester that a cancel gives to its effect. The worker service's own work, which asks
+/// as `AuthCtx::System` and names no caller or invocation origin, such as the cleanup of an
+/// unfinished HTTP session, gives none.
 fn effect_requester(auth: &AuthCtx, named: bool, requester: Caller) -> Option<Caller> {
     (named || !matches!(auth, AuthCtx::System)).then_some(requester)
 }
@@ -1784,6 +1785,7 @@ impl WorkerService {
                 auth_ctx,
                 invocation_context,
                 caller,
+                invocation.ancestors.clone(),
                 None,
                 Some(invocation),
             )
@@ -1805,6 +1807,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         invocation_context: Option<golem_api_grpc::proto::golem::worker::InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         access: AgentAccess,
         surface: Surface,
@@ -1824,6 +1827,7 @@ impl WorkerService {
                 auth_ctx,
                 invocation_context,
                 caller,
+                ancestors,
                 idempotency_key,
                 None,
             )
@@ -1849,6 +1853,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         invocation_context: Option<golem_api_grpc::proto::golem::worker::InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
         invocation: Option<InvocationStart>,
@@ -1905,6 +1910,7 @@ impl WorkerService {
                 auth_ctx,
                 invocation_context,
                 caller,
+                ancestors,
                 idempotency_key,
                 freshness_disposition,
                 invocation,
@@ -1921,6 +1927,7 @@ impl WorkerService {
                 auth_ctx,
                 invocation_context,
                 caller,
+                ancestors,
                 idempotency_key,
                 AgentAccess::create_agent(resource),
                 surface,
@@ -1942,6 +1949,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         invocation_context: Option<golem_api_grpc::proto::golem::worker::InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
         invocation: Option<InvocationStart>,
@@ -1976,6 +1984,7 @@ impl WorkerService {
                 auth_ctx,
                 invocation_context,
                 caller,
+                ancestors,
                 idempotency_key,
                 freshness_disposition,
                 invocation,
@@ -2097,44 +2106,63 @@ impl WorkerService {
         Ok(result)
     }
 
-    pub async fn interrupt(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-        expected_fingerprint: Option<AgentFingerprint>,
-        auth_ctx: AuthCtx,
-        surface: Surface,
-        origin: RequestOrigin,
-    ) -> WorkerResult<()> {
-        // An interrupt that recovers immediately is a simulated crash, which today's interrupt
-        // check allows.
-        let operation = if recover_immediately {
-            CatalogOperation::SimulateCrash
-        } else {
-            CatalogOperation::InterruptAgent
-        };
-        let agent = self
-            .managed_agent(
-                agent_id,
-                expected_fingerprint,
-                &auth_ctx,
-                &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty)
-                    .with_origin(&origin),
-                surface,
+    /// Interrupts the agent as the worker service's own work: the cleanup of an unfinished HTTP
+    /// session. No caller asks for it, so it makes no decision, and the `Interrupted` entry
+    /// names no requester.
+    pub async fn interrupt(&self, agent_id: &OwnedAgentId) -> WorkerResult<()> {
+        let existing = self
+            .worker_client
+            .get_metadata(
+                &agent_id.agent_id,
+                agent_id.environment_id,
+                false,
+                AuthCtx::System,
             )
             .await?;
 
         self.worker_client
             .interrupt(
                 &agent_id.agent_id,
-                recover_immediately,
+                agent_id.environment_id,
+                existing.metadata.fingerprint,
+                AuthCtx::System,
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    /// Simulates a crash of the agent: the executor records a `SimulatedCrash` with the caller as
+    /// its requester, then restarts the agent from its oplog.
+    pub async fn simulate_crash(
+        &self,
+        agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        auth_ctx: AuthCtx,
+        surface: Surface,
+        origin: RequestOrigin,
+    ) -> WorkerResult<()> {
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::agent(
+                    CatalogOperation::SimulateCrash,
+                    AgentVerb::SimulateCrash,
+                    AgentResourcePattern::Empty,
+                )
+                .with_origin(&origin),
+                surface,
+            )
+            .await?;
+
+        self.worker_client
+            .simulate_crash(
+                &agent_id.agent_id,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
-                effect_requester(
-                    &auth_ctx,
-                    matches!(origin, RequestOrigin::Invocation { .. }),
-                    agent.requester,
-                ),
+                agent.requester,
                 auth_ctx,
             )
             .await?;
@@ -2626,6 +2654,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
+        let raw_path = unescape_file_read_path(&path)?;
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2643,16 +2672,21 @@ impl WorkerService {
             )
             .await?;
 
-        self.worker_client
+        match self
+            .worker_client
             .get_file_system_node(
                 &agent_id.agent_id,
-                path,
+                raw_path,
                 mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
             )
             .await
+        {
+            Err(WorkerServiceError::FileNotFound(_)) => Err(WorkerServiceError::FileNotFound(path)),
+            result => result,
+        }
     }
 
     pub async fn get_agent_wallet(
@@ -2701,6 +2735,15 @@ impl WorkerService {
         surface: Surface,
     ) -> WorkerResult<FileReadResponse> {
         validate_file_read_path(path)?;
+        // A mounted route takes the raw path, not the escaped form of a listing, so it keeps
+        // refusing the names that only the escaped form can name.
+        if path.chars().any(|c| c.is_control() || c == '\\') {
+            return Err(FileReadError::InvalidTarget.into());
+        }
+        // The access names the file by its escaped form, as a REST read does, so an asterisk in
+        // the name is not a wildcard.
+        let escaped = CanonicalFilePath::from_abs_str(&escape_file_path(path.as_bytes()))
+            .map_err(|_| FileReadError::InvalidTarget)?;
         let path =
             CanonicalFilePath::from_abs_str(path).map_err(|_| FileReadError::InvalidTarget)?;
         let (registered, component) = self
@@ -2747,8 +2790,8 @@ impl WorkerService {
                 &AuthCtx::System,
                 &AgentAccess::new(
                     CatalogOperation::ReadFile,
-                    Resource::Path(path.as_abs_str().to_string()),
-                    [AgentPermission::filesystem(FilesystemVerb::Read, &path)?],
+                    Resource::Path(escaped.as_abs_str().to_string()),
+                    [AgentPermission::filesystem(FilesystemVerb::Read, &escaped)?],
                 ),
                 surface,
             )
@@ -2806,6 +2849,7 @@ impl WorkerService {
         FileReadSource,
         Pin<Box<dyn Stream<Item = WorkerResult<Bytes>> + Send + 'static>>,
     )> {
+        let raw_path = unescape_file_read_path(&path)?;
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2824,7 +2868,7 @@ impl WorkerService {
             .worker_client
             .get_file_contents(
                 &RoutedTarget::existing(agent_id.agent_id, agent.metadata.agent_type_name.clone()),
-                path.clone(),
+                raw_path,
                 FileByteSelection::Full,
                 mode,
                 agent_id.environment_id,
@@ -3685,6 +3729,7 @@ impl WorkerService {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: AuthCtx,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
         requires_own_record: bool,
@@ -3731,6 +3776,7 @@ impl WorkerService {
             component.account_id,
             auth_ctx,
             caller,
+            ancestors,
             scope_card,
             expected_fingerprint,
             requires_own_record,
@@ -4229,6 +4275,7 @@ impl WorkerService {
             durable_input_mappings: Vec::new(),
             scope_card: None,
             origin_invocation: None,
+            ancestors: None,
             external_tool: None,
         };
         target.apply(&mut trusted_start);
@@ -4569,6 +4616,7 @@ impl WorkerService {
             durable_input_mappings: Vec::new(),
             scope_card: None,
             origin_invocation: None,
+            ancestors: None,
             external_tool: Some(ExternalToolInvocation {
                 tool_name: start.tool_name,
                 command_path,
@@ -4771,6 +4819,7 @@ impl WorkerService {
         account_id: AccountId,
         auth_ctx: AuthCtx,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
         requires_own_record: bool,
@@ -4811,6 +4860,7 @@ impl WorkerService {
                 account_id,
                 auth_ctx,
                 caller,
+                ancestors,
                 scope_card,
                 expected_fingerprint,
                 requires_own_record,
@@ -4957,6 +5007,7 @@ impl WorkerService {
                 auth,
                 None,
                 caller.into(),
+                None,
                 Some(request_key.owner_key("create")),
                 AgentAccess::create_agent(AgentResourcePattern::Any),
                 surface,
@@ -5001,6 +5052,7 @@ impl WorkerService {
                 auth,
                 None,
                 caller,
+                None,
                 None,
                 AgentAccess::upsert_agent(),
                 surface,
@@ -5293,6 +5345,7 @@ impl WorkerService {
             durable_input_mappings: Vec::new(),
             scope_card: None,
             origin_invocation: None,
+            ancestors: None,
             external_tool: Some(ExternalToolInvocation {
                 tool_name: request.tool_name,
                 command_path,
@@ -6052,6 +6105,7 @@ impl WorkerService {
                 component.account_id,
                 auth.clone(),
                 caller,
+                None,
                 None,
                 expected_fingerprint,
                 false,
@@ -6953,6 +7007,9 @@ mod tests {
         retained_metadata: Mutex<HashMap<AgentId, ExistingAgent>>,
         listed_agents: Mutex<(Option<ScanCursor>, Vec<ExistingAgent>)>,
         file_read_missing: Mutex<bool>,
+        file_listing_missing: Mutex<bool>,
+        /// The paths of the file reads and listings that reached the executor, in order.
+        file_paths: Mutex<Vec<String>>,
         find_calls: std::sync::atomic::AtomicUsize,
         deleted_agent_ids: Mutex<Vec<AgentId>>,
         fingerprint: AgentFingerprint,
@@ -7011,6 +7068,8 @@ mod tests {
                 retained_metadata: Mutex::new(HashMap::new()),
                 listed_agents: Mutex::new((None, Vec::new())),
                 file_read_missing: Mutex::new(false),
+                file_listing_missing: Mutex::new(false),
+                file_paths: Mutex::new(Vec::new()),
                 find_calls: std::sync::atomic::AtomicUsize::new(0),
                 deleted_agent_ids: Mutex::new(Vec::new()),
                 fingerprint: AgentFingerprint::new(),
@@ -7212,6 +7271,7 @@ mod tests {
             _: AuthCtx,
             _: Option<InvocationContext>,
             _: golem_api_grpc::proto::golem::component::Caller,
+            _: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
             _: Option<IdempotencyKey>,
             _: InvocationFreshnessDisposition,
             _: Option<InvocationStart>,
@@ -7234,6 +7294,7 @@ mod tests {
             _: AuthCtx,
             _: Option<InvocationContext>,
             caller: golem_api_grpc::proto::golem::component::Caller,
+            _ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
             idempotency_key: Option<IdempotencyKey>,
             _: Option<InvocationStart>,
         ) -> WorkerResult<(AgentId, AgentFingerprint)> {
@@ -7290,20 +7351,29 @@ mod tests {
         async fn interrupt(
             &self,
             _: &AgentId,
-            _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
-            requester: Option<Caller>,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("interrupt");
-            if let Some(requester) = requester {
-                self.control_requesters
-                    .lock()
-                    .unwrap()
-                    .push(("interrupt", requester));
-            }
+            Ok(())
+        }
+
+        async fn simulate_crash(
+            &self,
+            _: &AgentId,
+            _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
+            requester: Caller,
+            _: AuthCtx,
+        ) -> WorkerResult<()> {
+            assert_eq!(expected_fingerprint, self.fingerprint);
+            self.effects.lock().unwrap().push("simulate-crash");
+            self.control_requesters
+                .lock()
+                .unwrap()
+                .push(("simulate-crash", requester));
             Ok(())
         }
 
@@ -7571,13 +7641,17 @@ mod tests {
         async fn get_file_system_node(
             &self,
             _: &AgentId,
-            _: CanonicalFilePath,
+            path: CanonicalFilePath,
             _: FileReadMode,
             _: EnvironmentId,
             _: AccountId,
             _: AuthCtx,
         ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
             self.effects.lock().unwrap().push("filesystem-node");
+            self.file_paths.lock().unwrap().push(path.to_abs_string());
+            if *self.file_listing_missing.lock().unwrap() {
+                return Err(WorkerServiceError::FileNotFound(path));
+            }
             Ok((FileReadSource::Live, Vec::new()))
         }
 
@@ -7594,7 +7668,7 @@ mod tests {
         async fn get_file_contents(
             &self,
             target: &RoutedTarget,
-            _: CanonicalFilePath,
+            path: CanonicalFilePath,
             _: FileByteSelection,
             _: FileReadMode,
             _: EnvironmentId,
@@ -7602,6 +7676,7 @@ mod tests {
             _: AuthCtx,
         ) -> WorkerResult<golem_service_base::model::FileReadResponse> {
             self.effects.lock().unwrap().push("file-contents");
+            self.file_paths.lock().unwrap().push(path.to_abs_string());
             if *self.file_read_missing.lock().unwrap() {
                 return Err(WorkerExecutorError::worker_not_found(target.agent_id).into());
             }
@@ -7829,6 +7904,7 @@ mod tests {
             _: AccountId,
             _: AuthCtx,
             _: golem_api_grpc::proto::golem::component::Caller,
+            _: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
             _: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
             expected_fingerprint: Option<AgentFingerprint>,
             _requires_own_record: bool,
@@ -9053,6 +9129,7 @@ mod tests {
                     )]),
                     None,
                     Caller::anonymous().into(),
+                    None,
                     Some(key.clone()),
                     InvocationFreshnessDisposition::MayExist,
                     None,
@@ -9094,6 +9171,7 @@ mod tests {
                 AuthCtx::system(),
                 None,
                 Caller::anonymous().into(),
+                None,
                 None,
                 InvocationFreshnessDisposition::MayExist,
                 Some(InvocationStart {
@@ -9153,6 +9231,7 @@ mod tests {
                 auth_ctx_with_permissions(vec![permission]),
                 None,
                 Caller::anonymous().into(),
+                None,
                 key,
                 InvocationFreshnessDisposition::MayExist,
                 None,
@@ -9233,7 +9312,6 @@ mod tests {
         let invocation_id = "00000000-0000-0000-0000-000000000001";
         let permissions = vec![
             agent_target(&agent_id, AgentVerb::Delete, AgentResourcePattern::Empty),
-            agent_target(&agent_id, AgentVerb::Interrupt, AgentResourcePattern::Empty),
             agent_target(&agent_id, AgentVerb::Resume, AgentResourcePattern::Empty),
             agent_target(
                 &agent_id,
@@ -9260,18 +9338,6 @@ mod tests {
             .worker_service
             .delete(
                 &owned,
-                None,
-                auth_ctx.clone(),
-                Surface::Rest,
-                RequestOrigin::EntryPoint,
-            )
-            .await
-            .unwrap();
-        harness
-            .worker_service
-            .interrupt(
-                &owned,
-                false,
                 None,
                 auth_ctx.clone(),
                 Surface::Rest,
@@ -9382,8 +9448,6 @@ mod tests {
             vec![
                 "metadata",
                 "delete",
-                "metadata",
-                "interrupt",
                 "metadata",
                 "resume",
                 "metadata",
@@ -10152,6 +10216,62 @@ mod tests {
     }
 
     #[test]
+    async fn a_mounted_read_decides_on_the_escaped_path_and_sends_the_raw_path() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        *harness.worker_client.metadata_canonical_key.lock().unwrap() =
+            Some(harness.agent_key().to_string());
+        let constructor = harness.constructor();
+        // A mounted route takes the raw path, so its asterisk is file name text. The
+        // permission of the read names the file by its escaped form, in which the asterisk is
+        // not a wildcard.
+        let paths = ["/public/a*b.log", "/public/*", "/public/plain.txt"];
+
+        for raw in paths {
+            harness
+                .worker_service
+                .read_mounted_file(
+                    harness.component_id,
+                    &harness.agent_type_name,
+                    Some(&constructor),
+                    AgentBinding::Constructor,
+                    raw,
+                    FileByteSelection::Full,
+                    harness.environment_id,
+                    AccountId::new(),
+                    Surface::HttpRoute,
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            *harness.worker_client.file_paths.lock().unwrap(),
+            paths.map(str::to_string)
+        );
+        let decided = harness
+            .worker_service
+            .decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.operation.name()
+                    == golem_common::model::authority::CatalogOperation::ReadFile
+            })
+            .flat_map(|request| request.operation.parts().to_vec())
+            .map(|part| part.resource)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decided,
+            ["/public/a\\*b.log", "/public/\\*", "/public/plain.txt"]
+                .map(|escaped| golem_common::model::authority::Resource::Path(escaped.to_string()))
+        );
+    }
+
+    #[test]
     #[test_r::timeout("30s")]
     async fn mounted_create_keeps_its_resolved_component_across_a_deployment_change() {
         use crate::service::component::tests::{LookupGate, TestRegistry};
@@ -10492,11 +10612,10 @@ mod tests {
         }
     }
 
-    /// The controls, in this order: interrupt, simulate-crash, resume, update, activate and
-    /// deactivate a plugin, revert, cancel by key, and cancel by invocation ID.
-    const CONTROLS: [&str; 9] = [
-        "interrupt",
-        "interrupt",
+    /// The controls, in this order: simulate-crash, resume, update, activate and deactivate a
+    /// plugin, revert, cancel by key, and cancel by invocation ID.
+    const CONTROLS: [&str; 8] = [
+        "simulate-crash",
         "resume",
         "update",
         "activate-plugin",
@@ -10527,21 +10646,8 @@ mod tests {
         service.decisions.lock().unwrap().clear();
 
         service
-            .interrupt(
+            .simulate_crash(
                 &owned,
-                false,
-                None,
-                auth.clone(),
-                Surface::Rest,
-                RequestOrigin::EntryPoint,
-            )
-            .await
-            .unwrap();
-        decided(service);
-        service
-            .interrupt(
-                &owned,
-                true,
                 None,
                 auth.clone(),
                 Surface::Rest,
@@ -10641,7 +10747,8 @@ mod tests {
 
     /// The worker service's own interrupt and cancel ask as `AuthCtx::System` and name no
     /// caller, as the cleanup of an unfinished HTTP session does. They reach the executor
-    /// without a requester, so their effects name none.
+    /// without a requester, so their effects name none. The interrupt is no management
+    /// operation: it makes no decision.
     #[test]
     async fn the_services_own_interrupt_and_cancel_send_no_requester() {
         let harness = RestHarness::new(AgentMode::Durable);
@@ -10651,18 +10758,9 @@ mod tests {
         let owned = harness.owned(&harness.keyed_agent_id());
         let service = &harness.worker_service;
         harness.worker_client.effects.lock().unwrap().clear();
+        service.decisions.lock().unwrap().clear();
 
-        service
-            .interrupt(
-                &owned,
-                false,
-                None,
-                AuthCtx::System,
-                Surface::HttpRoute,
-                RequestOrigin::EntryPoint,
-            )
-            .await
-            .unwrap();
+        service.interrupt(&owned).await.unwrap();
         service
             .cancel_invocation(
                 &owned,
@@ -10686,6 +10784,17 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(effects, vec!["interrupt", "cancel-invocation"]);
         assert!(take_control_requesters(&harness).is_empty());
+        let operations = service
+            .decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|decision| decision.operation.name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            operations,
+            vec![golem_common::model::authority::CatalogOperation::CancelInvocation]
+        );
     }
 
     /// Every control carries the acting account to the executor: the user's own account, and
@@ -10763,7 +10872,7 @@ mod tests {
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
         let owned = harness.owned(&harness.keyed_agent_id());
-        let without_interrupt = vec![
+        let without_simulate_crash = vec![
             agent_target(
                 &harness.keyed_agent_id(),
                 AgentVerb::View,
@@ -10774,11 +10883,10 @@ mod tests {
 
         let denied = harness
             .worker_service
-            .interrupt(
+            .simulate_crash(
                 &owned,
-                false,
                 None,
-                impersonating(AccountId::new(), AccountId::new(), without_interrupt),
+                impersonating(AccountId::new(), AccountId::new(), without_simulate_crash),
                 Surface::Rest,
                 RequestOrigin::EntryPoint,
             )
@@ -12212,6 +12320,7 @@ mod tests {
                         AuthCtx::system(),
                         Caller::anonymous().into(),
                         None,
+                        None,
                         fingerprint,
                         false,
                         Surface::Rest,
@@ -12275,6 +12384,7 @@ mod tests {
                 Vec::new(),
                 AuthCtx::system(),
                 Caller::anonymous().into(),
+                None,
                 None,
                 fingerprint,
                 false,
@@ -12421,6 +12531,7 @@ mod tests {
                     Vec::new(),
                     AuthCtx::system(),
                     Caller::anonymous().into(),
+                    None,
                     None,
                     None,
                     false,
@@ -12653,6 +12764,7 @@ mod tests {
                     vec![],
                     AuthCtx::system(),
                     Caller::anonymous().into(),
+                    None,
                     None,
                     None,
                     false,
@@ -15218,14 +15330,14 @@ mod tests {
         ))
         .unwrap();
         let access = super::AgentAccess::agent(
-            golem_common::model::authority::CatalogOperation::InterruptAgent,
-            AgentVerb::Interrupt,
+            golem_common::model::authority::CatalogOperation::SimulateCrash,
+            AgentVerb::SimulateCrash,
             AgentResourcePattern::Empty,
         );
         for grant in [
-            "agent(acme/shop/prod/cart/*) @ acme : interrupt :",
+            "agent(acme/shop/prod/cart/*) @ acme : simulate-crash :",
             "agent(acme/shop/prod/cart/*) @ acme : view :",
-            "agent(acme/shop/prod/billing/*) @ acme : interrupt :",
+            "agent(acme/shop/prod/billing/*) @ acme : simulate-crash :",
         ] {
             let surface = EffectiveSurface::from_grants(
                 &[parse_permission(grant).unwrap()],
@@ -15241,8 +15353,11 @@ mod tests {
                 surface,
             );
             let today = auth.authorize_permission(
-                &super::AgentPermission::Agent(AgentVerb::Interrupt, AgentResourcePattern::Empty)
-                    .target(owner.clone()),
+                &super::AgentPermission::Agent(
+                    AgentVerb::SimulateCrash,
+                    AgentResourcePattern::Empty,
+                )
+                .target(owner.clone()),
             );
             let typeless = super::authorize_typeless_owner_with_1_6_check(&auth, &owner, &access);
             assert_eq!(typeless.is_ok(), today.is_ok(), "{grant}");
@@ -15369,6 +15484,209 @@ mod tests {
         }
 
         #[test]
+        async fn a_file_read_and_listing_check_the_escaped_path_and_send_the_raw_path() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            // A backslash separates paths on Windows, where a read refuses a name that holds one.
+            let paths = [
+                ("/logs/a\\*b.log", "/logs/a*b.log"),
+                ("/logs/\\*", "/logs/*"),
+                ("/logs/two\\nlines.log", "/logs/two\nlines.log"),
+                ("/logs/control\\x7f", "/logs/control\u{7f}"),
+            ]
+            .into_iter()
+            .chain(cfg!(not(windows)).then_some(("/logs/back\\\\slash", "/logs/back\\slash")))
+            .collect::<Vec<_>>();
+            // Each grant names one escaped path, so a wildcard never covers the read.
+            let auth_ctx = auth_ctx_with_permissions(
+                paths
+                    .iter()
+                    .flat_map(|(escaped, _)| {
+                        [
+                            FilesystemVerb::Stat,
+                            FilesystemVerb::List,
+                            FilesystemVerb::Read,
+                        ]
+                        .map(|verb| filesystem_target(&agent_id, verb, escaped))
+                    })
+                    .collect(),
+            );
+
+            for &(escaped, _) in &paths {
+                let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
+                harness
+                    .worker_service
+                    .get_file_system_node(
+                        &owned,
+                        path.clone(),
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap();
+                let _contents = harness
+                    .worker_service
+                    .get_file_contents(
+                        &owned,
+                        path,
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(
+                *harness.worker_client.file_paths.lock().unwrap(),
+                paths
+                    .iter()
+                    .flat_map(|(_, raw)| [raw.to_string(), raw.to_string()])
+                    .collect::<Vec<_>>()
+            );
+            let audited = sink
+                .records()
+                .iter()
+                .flat_map(|record| record.parts.clone())
+                .map(|part| match part.resource {
+                    golem_service_base::model::auth::audit::AuditResource::Path { path } => path,
+                    resource => panic!("{resource:?}"),
+                })
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                audited,
+                paths
+                    .iter()
+                    .map(|(escaped, _)| escaped.to_string())
+                    .collect::<HashSet<_>>()
+            );
+        }
+
+        #[test]
+        async fn a_missing_listing_names_the_escaped_path() {
+            let harness = RestHarness::new(AgentMode::Durable);
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            *harness.worker_client.file_listing_missing.lock().unwrap() = true;
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            let auth_ctx = auth_ctx_with_permissions(
+                [FilesystemVerb::Stat, FilesystemVerb::List]
+                    .map(|verb| filesystem_target(&agent_id, verb, "/**"))
+                    .to_vec(),
+            );
+
+            let result = harness
+                .worker_service
+                .get_file_system_node(
+                    &owned,
+                    CanonicalFilePath::from_abs_str("/logs/a\\nb").unwrap(),
+                    FileReadMode::NewestSnapshot,
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    &result,
+                    WorkerServiceError::FileNotFound(path) if path.as_abs_str() == "/logs/a\\nb"
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                *harness.worker_client.file_paths.lock().unwrap(),
+                vec!["/logs/a\nb".to_string()]
+            );
+        }
+
+        #[test]
+        async fn a_file_read_and_listing_of_a_path_that_no_name_escapes_to_are_invalid_targets() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            let owned = harness.owned(&agent_id);
+            let auth_ctx = auth_ctx_with_permissions(
+                [
+                    FilesystemVerb::Stat,
+                    FilesystemVerb::List,
+                    FilesystemVerb::Read,
+                ]
+                .map(|verb| filesystem_target(&agent_id, verb, "/**"))
+                .to_vec(),
+            );
+            let invalid = |result: WorkerServiceError| {
+                matches!(
+                    result,
+                    WorkerServiceError::FileRead(
+                        golem_common::model::filesystem::FileReadError::InvalidTarget
+                    )
+                )
+            };
+
+            // A bare asterisk, an escape that escape_file_path does not give, a name that is not
+            // UTF-8, and a raw path that a read refuses: one with a NUL, and on Windows one with a
+            // backslash.
+            for escaped in [
+                "/logs/a*b.log",
+                "/logs/*",
+                "/logs/\\x41",
+                "/logs/bad\\xff.log",
+                "/logs/bad\\x00.log",
+            ]
+            .into_iter()
+            .chain(cfg!(windows).then_some("/logs/back\\\\slash"))
+            {
+                let path = CanonicalFilePath::from_abs_str(escaped).unwrap();
+                let listed = harness
+                    .worker_service
+                    .get_file_system_node(
+                        &owned,
+                        path.clone(),
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .unwrap_err();
+                let read = harness
+                    .worker_service
+                    .get_file_contents(
+                        &owned,
+                        path,
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth_ctx.clone(),
+                        Surface::Rest,
+                    )
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(invalid(listed), "{escaped}");
+                assert!(invalid(read), "{escaped}");
+            }
+            assert!(harness.worker_client.file_paths.lock().unwrap().is_empty());
+            assert!(sink.records().is_empty());
+        }
+
+        #[test]
         async fn an_oplog_read_whose_record_cannot_be_written_is_unavailable_and_reads_nothing() {
             let mut harness = RestHarness::new(AgentMode::Durable);
             harness.worker_service.audit = audit_into(TestAuditSink::failing());
@@ -15398,8 +15716,8 @@ mod tests {
         }
 
         #[test]
-        async fn an_interrupt_whose_record_cannot_be_written_is_unavailable_and_does_not_interrupt()
-        {
+        async fn a_simulated_crash_whose_record_cannot_be_written_is_unavailable_and_does_not_crash()
+         {
             let mut harness = RestHarness::new(AgentMode::Durable);
             harness.worker_service.audit = audit_into(TestAuditSink::failing());
             harness
@@ -15408,15 +15726,14 @@ mod tests {
             let agent_id = harness.keyed_agent_id();
             let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
                 &agent_id,
-                AgentVerb::Interrupt,
+                AgentVerb::SimulateCrash,
                 AgentResourcePattern::Empty,
             )]);
 
             let error = harness
                 .worker_service
-                .interrupt(
+                .simulate_crash(
                     &harness.owned(&agent_id),
-                    false,
                     None,
                     auth_ctx,
                     Surface::Rest,
@@ -15432,7 +15749,7 @@ mod tests {
                     .effects
                     .lock()
                     .unwrap()
-                    .contains(&"interrupt")
+                    .contains(&"simulate-crash")
             );
         }
 
@@ -15445,18 +15762,16 @@ mod tests {
                 .worker_client
                 .set_metadata_component_revision(ComponentRevision::INITIAL);
             let agent_id = harness.keyed_agent_id();
-            // Today's check of a simulated crash is the interrupt check.
             let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
                 &agent_id,
-                AgentVerb::Interrupt,
+                AgentVerb::SimulateCrash,
                 AgentResourcePattern::Empty,
             )]);
 
             harness
                 .worker_service
-                .interrupt(
+                .simulate_crash(
                     &harness.owned(&agent_id),
-                    true,
                     None,
                     auth_ctx,
                     Surface::Rest,
@@ -16314,12 +16629,8 @@ mod tests {
                 agent(Op::DeleteAgent, AgentVerb::Delete, R::Empty),
             ),
             (
-                "interrupt",
-                agent(Op::InterruptAgent, AgentVerb::Interrupt, R::Empty),
-            ),
-            (
                 "simulate a crash",
-                agent(Op::SimulateCrash, AgentVerb::Interrupt, R::Empty),
+                agent(Op::SimulateCrash, AgentVerb::SimulateCrash, R::Empty),
             ),
             (
                 "resume",

@@ -987,7 +987,7 @@ mod tests {
                 "env(?env/payment-svc/PaymentAgent(*)) @ ?agent : read : *",
                 "config(?env/payment-svc/PaymentAgent(*)) @ ?agent : read : *",
                 "agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : fork : ",
-                "agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : interrupt : ",
+                "agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : simulate-crash : ",
                 "agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : resume : ",
             ]
         );

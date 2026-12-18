@@ -149,11 +149,6 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
     ),
     registry_entry!("AgentFilesView", "agent.files", arb_agent_files_result),
     registry_entry!("AgentGetView", "agent.get", arb_agent_get_result),
-    registry_entry!(
-        "AgentInterruptResult",
-        "agent.interrupt",
-        arb_agent_interrupt_result
-    ),
     registry_entry!("InvokeResultView", "agent.invoke", arb_agent_invoke_result),
     registry_entry!("ToolInvokeView", "tool.invoke", arb_tool_invoke_result),
     registry_entry!(
@@ -3803,6 +3798,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             }),
         }),
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(5)),
             invocation: method_invocation(),
@@ -3860,12 +3856,12 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(),
-            requester: Some(relayed_caller()),
         }),
         PublicOplogEntry::Exited(ExitedParams {
             timestamp: timestamp(),
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: Some(timestamp()),
             invocation: PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
@@ -4190,6 +4186,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             awaits_settlement: true,
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: None,
             invocation: PublicAgentInvocation::LoadSnapshot(LoadSnapshotParameters {
@@ -4198,6 +4195,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             }),
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: None,
             invocation: PublicAgentInvocation::SaveSnapshot(
@@ -4207,6 +4205,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             ),
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: None,
             invocation: PublicAgentInvocation::ProcessOplogEntries(ProcessOplogEntriesParameters {
@@ -4215,6 +4214,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             }),
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: timestamp(),
             not_before: None,
             invocation: PublicAgentInvocation::ManualUpdate(ManualUpdateParameters {
@@ -6321,17 +6321,6 @@ fn arb_agent_file_contents_result() -> OutputDocumentStrategy {
                     ),
                 }
             }),
-    )
-}
-
-fn arb_agent_interrupt_result() -> OutputDocumentStrategy {
-    serialized_output(
-        (any::<bool>(), arb_small_string()).prop_map(|(interrupted, agent)| {
-            crate::model::agent::action_result::AgentInterruptResult {
-                interrupted,
-                agent_id: generated_agent_id(&agent),
-            }
-        }),
     )
 }
 
