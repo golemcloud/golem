@@ -140,6 +140,17 @@ impl Owner {
         deps: &WorkerExecutorTestDependencies,
         context: &TestContext,
     ) -> anyhow::Result<Self> {
+        self.restart_after_stop(deps, context, || ()).await
+    }
+
+    /// [`Self::restart`], with `after_stop` called once the stopped executor refuses to start
+    /// agents and before the new executor starts.
+    async fn restart_after_stop(
+        self,
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+        after_stop: impl FnOnce(),
+    ) -> anyhow::Result<Self> {
         let Self {
             executor,
             overrides,
@@ -149,6 +160,7 @@ impl Owner {
             fingerprint,
         } = self;
         drop(executor);
+        after_stop();
         Ok(Self {
             executor: start_with_overrides(deps, context, overrides.clone()).await?,
             overrides,
@@ -1333,7 +1345,7 @@ async fn recovery_starts_a_suspended_owner_whose_promise_value_lost_its_start(
 
 /// The owner suspends while it awaits a guest promise, and its promise value comes through the
 /// send path. The executor stops while the recovery index write that follows the commit waits,
-/// as after a crash between the commit and the publication of the status.
+/// and the write is lost, as after a crash between the commit and the publication of the status.
 #[test]
 #[timeout("4m")]
 async fn recovery_starts_a_suspended_owner_whose_send_lost_the_index_write_after_its_commit(
@@ -1361,8 +1373,8 @@ async fn recovery_starts_a_suspended_owner_whose_send_lost_the_index_write_after
     suspend_on_a_guest_promise(&owner).await?;
 
     // The publication of a status that the recovery index must track adds the owner with the
-    // write labelled `add`. The paused write never ends: the executor stops before it.
-    let index_write = faults.pause_next("add");
+    // write labelled `add`. The write waits until the executor stops, and then it is lost.
+    let index_write = faults.gate_next_lose("add");
     let send = owner.send(promise_value(17));
     within(WAIT, "the index write after the commit", async {
         tokio::select! {
@@ -1378,7 +1390,9 @@ async fn recovery_starts_a_suspended_owner_whose_send_lost_the_index_write_after
         .await
         .expect("the commit stored the value");
 
-    let owner = owner.restart(deps, &context).await?;
+    let owner = owner
+        .restart_after_stop(deps, &context, || index_write.release())
+        .await?;
 
     wait_until_suspended_after(&owner, value_index).await?;
     assert_eq!(

@@ -74,6 +74,8 @@ struct ArmedFault {
     error: Option<KeyValueStorageError>,
     gate: Option<Arc<GateState>>,
     pass_after_gate: bool,
+    /// The released operation reports success without reaching the inner storage.
+    lose_after_gate: bool,
 }
 
 #[derive(Default)]
@@ -84,7 +86,7 @@ struct GateState {
 
 /// A paused operation. The test awaits [`entered`](Gate::entered) to learn the operation has
 /// reached the fault, does whatever it needs to interleave, then [`release`](Gate::release)s it,
-/// at which point the operation proceeds or fails with the armed error.
+/// at which point the operation proceeds, fails with the armed error, or is lost.
 pub struct Gate {
     state: Arc<GateState>,
 }
@@ -105,6 +107,7 @@ enum Decision {
         error: KeyValueStorageError,
         apply_first: bool,
     },
+    Lose,
 }
 
 impl KeyValueStorageFaults {
@@ -190,6 +193,23 @@ impl KeyValueStorageFaults {
             error: None,
             gate: Some(state.clone()),
             pass_after_gate: true,
+            lose_after_gate: false,
+        });
+        Gate { state }
+    }
+
+    /// Pauses the next operation labelled `api_name`. On release it reports success without
+    /// reaching the inner storage, as a write that an executor crash lost.
+    pub fn gate_next_lose(&self, api_name: &'static str) -> Gate {
+        let state = Arc::new(GateState::default());
+        self.state.lock().unwrap().armed.push(ArmedFault {
+            selector: Selector::Label(api_name),
+            skip: 0,
+            remaining: 1,
+            error: None,
+            gate: Some(state.clone()),
+            pass_after_gate: false,
+            lose_after_gate: true,
         });
         Gate { state }
     }
@@ -252,6 +272,7 @@ impl KeyValueStorageFaults {
             error: Some(error),
             gate,
             pass_after_gate,
+            lose_after_gate: false,
         });
     }
 
@@ -285,12 +306,15 @@ impl KeyValueStorageFaults {
         let error = fault.error.clone();
         let gate = fault.gate.clone();
         let pass_after_gate = fault.pass_after_gate;
+        let lose_after_gate = fault.lose_after_gate;
         if fault.remaining == 0 {
             state.armed.remove(index);
         }
         let apply_first = state.apply_before_failing;
         (
-            if pass_after_gate {
+            if lose_after_gate {
+                Decision::Lose
+            } else if pass_after_gate {
                 Decision::Pass
             } else {
                 error.map_or(Decision::Pass, |error| Decision::Fail {
@@ -337,7 +361,7 @@ impl FaultInjectingKeyValueStorage {
 
     /// Runs `op` against the inner storage unless a fault selects it. `op` is built before the
     /// decision but only awaited when the decision says so.
-    async fn run<T>(
+    async fn run<T: Default>(
         &self,
         api_name: &'static str,
         entity_name: &'static str,
@@ -345,6 +369,7 @@ impl FaultInjectingKeyValueStorage {
     ) -> Result<T, KeyValueStorageError> {
         match self.faults.intercept(api_name, entity_name).await {
             Decision::Pass => op.await,
+            Decision::Lose => Ok(T::default()),
             Decision::Fail {
                 error,
                 apply_first: true,
