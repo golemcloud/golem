@@ -7,7 +7,8 @@ use golem_rust::bindings::wasi::keyvalue::eventual::{Bucket, OutgoingValue, get,
 use golem_rust::retry::{NamedPolicy, Policy, set_named_policy};
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, PromiseId, SchemaValue, Uuid,
-    WireSchema, agent_definition, agent_implementation, encode_schema_value, oplog_commit,
+    WireSchema, actor_definition, actor_implementation, agent_definition, agent_implementation,
+    encode_schema_value, oplog_commit,
 };
 use std::cell::RefCell;
 use std::future::Future;
@@ -2067,7 +2068,7 @@ impl RpcCaller for RpcCallerImpl {
     }
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait RpcBlockingCounter {
     fn new(name: String) -> Self;
     fn inc_by(&mut self, value: u64);
@@ -2362,7 +2363,7 @@ impl RpcAuthTester for RpcAuthTesterImpl {
     }
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl CancelTester for CancelTesterImpl {
     fn new(name: String) -> Self {
         Self {

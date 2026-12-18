@@ -238,6 +238,7 @@ fn is_caller(ty: &Type) -> bool {
 }
 fn is_cancellation(ty: &Type) -> bool {
     terminal_type_is(ty, "NativeToolCancellation")
+        || terminal_type_is(ty, "NativeFunctionCancellation")
 }
 
 fn remove_cancellation_parameters(ir: &mut ToolDefinitionIr) -> syn::Result<()> {
@@ -269,16 +270,16 @@ fn remove_cancellation_parameters(ir: &mut ToolDefinitionIr) -> syn::Result<()> 
 }
 
 fn is_stdin(ty: &Type) -> bool {
-    terminal_type_is(ty, "NativeToolStdin")
+    terminal_type_is(ty, "NativeToolStdin") || terminal_type_is(ty, "NativeFunctionStdin")
 }
 fn is_optional_stdin(ty: &Type) -> bool {
-    optional_type_is(ty, "NativeToolStdin")
+    optional_type_is(ty, "NativeToolStdin") || optional_type_is(ty, "NativeFunctionStdin")
 }
 fn is_stdout(ty: &Type) -> bool {
-    terminal_type_is(ty, "NativeToolOutput")
+    terminal_type_is(ty, "NativeToolOutput") || terminal_type_is(ty, "NativeFunctionOutput")
 }
 fn is_optional_stdout(ty: &Type) -> bool {
-    optional_type_is(ty, "NativeToolOutput")
+    optional_type_is(ty, "NativeToolOutput") || optional_type_is(ty, "NativeFunctionOutput")
 }
 
 fn synthesize_native_invoke(
@@ -477,6 +478,11 @@ pub fn native_tool_implementation_impl(
         .collect::<String>();
     let wrapper = format_ident!("__GolemNativeToolInvoker{identity}");
     let canonical = syn::Ident::new("golem_native_tool", Span::call_site());
+    let function_invoker = fresh_internal_ident(
+        &item_impl.to_token_stream(),
+        "native_function_invoker",
+        Span::call_site(),
+    );
     let generics = &item_impl.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let generated = quote! {
@@ -494,6 +500,9 @@ pub fn native_tool_implementation_impl(
         impl #impl_generics #self_ty #where_clause {
             pub fn native_tool_invoker(self) -> impl golem_native_tool::NativeToolInvoker<#context_ty, golem_native_tool::HostError> {
                 #wrapper::new(self)
+            }
+            pub fn #function_invoker(self) -> impl golem_native_tool::NativeToolInvoker<#context_ty, golem_native_tool::HostError> {
+                self.native_tool_invoker()
             }
         }
     };

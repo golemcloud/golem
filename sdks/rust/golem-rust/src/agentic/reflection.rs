@@ -14,6 +14,36 @@
 
 //! Runtime agent reflection and schema-free invocation.
 
+pub use self::{
+    AgentClientDefinitionBuilder as ActorClientDefinitionBuilder,
+    AgentClientMethodDefinition as ActorClientMethodDefinition,
+    AgentConfigValue as ActorConfigValue, AgentMethod as ActorMethod, AgentMode as ActorMode,
+    AgentType as ActorType, DurableAgentClient as DurableActorClient,
+    DynamicAgentClient as DynamicActorClient, DynamicAgentMethod as DynamicActorMethod,
+    DynamicToolClient as DynamicFunctionClient, EphemeralAgentClient as EphemeralActorClient,
+    FullAgentClient as FullActorClient, FullAgentClientDefinition as FullActorClientDefinition,
+    MethodOnlyAgentClient as MethodOnlyActorClient,
+    MethodOnlyAgentClientDefinition as MethodOnlyActorClientDefinition,
+    NoAgentClientConfig as NoActorClientConfig, ReflectedAgentClient as ReflectedActorClient,
+    ReflectedAgentClientFactory as ReflectedActorClientFactory,
+    ReflectedAgentMethod as ReflectedActorMethod, ReflectedToolClient as ReflectedFunctionClient,
+    ReflectedToolCustomError as ReflectedFunctionCustomError, RemoteAgentError as RemoteActorError,
+    ToolArgument as FunctionArgument, ToolArgumentKind as FunctionArgumentKind,
+    ToolClientCommandDefinition as FunctionClientCommandDefinition,
+    ToolClientDefinition as FunctionClientDefinition,
+    ToolClientDefinitionBuilder as FunctionClientDefinitionBuilder, ToolCommand as FunctionCommand,
+    ToolNode as FunctionNode, ToolReflectionError as FunctionReflectionError,
+    ToolType as FunctionType, TypedAgentClient as TypedActorClient,
+    TypedAgentMethod as TypedActorMethod, TypedToolClient as TypedFunctionClient,
+    TypedToolCommand as TypedFunctionCommand, TypedUnitToolCommand as TypedUnitFunctionCommand,
+    UnselectedAgentClient as UnselectedActorClient,
+    agent_error_to_reflect as actor_error_to_reflect,
+    agentic_agent_error_to_reflect as actor_actor_error_to_reflect,
+    agentic_rpc_error_to_reflect as actor_rpc_error_to_reflect, get_agent_type as get_actor_type,
+    get_agent_type_for as get_actor_type_for, get_all_agent_types as get_all_actor_types,
+    get_all_tool_types as get_all_function_types, get_tool_type as get_function_type,
+};
+
 pub use super::tool_reflection::{
     DynamicToolClient, ReflectedToolClient, ReflectedToolCustomError, ToolArgument,
     ToolArgumentKind, ToolClientCommandDefinition, ToolClientDefinition,
@@ -340,6 +370,10 @@ pub struct AgentMethod {
 }
 
 impl AgentMethod {
+    pub fn actor_type_name(&self) -> &str {
+        self.agent_type_name()
+    }
+
     pub fn name(&self) -> &str {
         &self.raw.name
     }
@@ -591,6 +625,21 @@ impl AgentType {
         super::identity::lookup(self.name(), &constructor)
     }
 
+    pub fn lookup_actor_id_value(
+        &self,
+        constructor: SchemaValue,
+    ) -> Result<Option<AgentId>, GolemReflectError> {
+        self.lookup_agent_id_value(constructor)
+    }
+
+    #[cfg(feature = "json")]
+    pub fn lookup_actor_id_json(
+        &self,
+        constructor: &serde_json::Value,
+    ) -> Result<Option<AgentId>, GolemReflectError> {
+        self.lookup_agent_id_json(constructor)
+    }
+
     #[cfg(feature = "json")]
     pub fn lookup_agent_id_json(
         &self,
@@ -751,6 +800,11 @@ impl ReflectedAgentClient {
     /// agent when it is missing, without invoking a method.
     pub async fn agent_id(&self) -> Result<AgentId, GolemReflectError> {
         self.transport.agent_id().await
+    }
+
+    /// The ID of the actor this client connects to; the same as [`Self::agent_id`].
+    pub async fn actor_id(&self) -> Result<AgentId, GolemReflectError> {
+        self.agent_id().await
     }
 
     pub fn method(&self, name: &str) -> Result<ReflectedAgentMethod, GolemReflectError> {
@@ -1037,6 +1091,11 @@ pub struct DynamicAgentClient {
 }
 
 impl DynamicAgentClient {
+    /// Connects to the existing actor with the given ID; the same as [`Self::from_agent_id`].
+    pub fn from_actor_id(actor_id: &AgentId) -> Result<Self, GolemReflectError> {
+        Self::from_agent_id(actor_id)
+    }
+
     /// Connects to the existing agent with the given ID, whatever its type. Never creates the
     /// agent.
     pub fn from_agent_id(agent_id: &AgentId) -> Result<Self, GolemReflectError> {
@@ -1045,6 +1104,10 @@ impl DynamicAgentClient {
             transport: Rc::new(transport),
             agent_id: agent_id.clone(),
         })
+    }
+
+    pub fn actor_id(&self) -> &AgentId {
+        self.agent_id()
     }
 
     pub fn agent_id(&self) -> &AgentId {
@@ -2742,6 +2805,11 @@ impl TypedAgentClient {
     /// agent when it is missing, without invoking a method.
     pub async fn agent_id(&self) -> Result<AgentId, GolemReflectError> {
         self.transport.agent_id().await
+    }
+
+    /// The ID of the actor this client connects to; the same as [`Self::agent_id`].
+    pub async fn actor_id(&self) -> Result<AgentId, GolemReflectError> {
+        self.agent_id().await
     }
 
     pub fn method<I, O>(&self, name: &str) -> Result<TypedAgentMethod<I, O>, GolemReflectError>
