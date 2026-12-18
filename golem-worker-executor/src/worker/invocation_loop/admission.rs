@@ -511,10 +511,7 @@ pub fn pending_bound_full(
 ) -> bool {
     status
         .pending_invocations
-        .iter()
-        .filter(|pending| pending.is_due(now) && !pending.is_manual_update())
-        .count()
-        >= pending_bound.get()
+        .due_count_reaches(pending_bound.get(), now)
 }
 
 /// Whether one of `ancestors_here` occupies the agent: a listed invocation runs or settles, or
@@ -839,7 +836,7 @@ mod tests {
         fn status(pending: Vec<PendingInvocationRef>) -> AgentStatusRecord {
             AgentStatusRecord {
                 running: started_invocations(&[method()]),
-                pending_invocations: pending,
+                pending_invocations: pending.into(),
                 ..Default::default()
             }
         }

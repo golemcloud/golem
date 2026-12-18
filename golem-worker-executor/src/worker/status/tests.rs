@@ -6504,7 +6504,9 @@ impl TestCaseBuilder {
                 expect_started(&mut status, idempotency_key, operation, timestamp);
                 status.status = AgentStatus::Running;
                 if !status.pending_invocations.is_empty() {
-                    status.pending_invocations.pop();
+                    status
+                        .pending_invocations
+                        .remove(status.pending_invocations.len() - 1);
                 }
                 status
             },
@@ -11563,7 +11565,7 @@ mod update_entry_sequences {
             status.successful_updates.clone(),
             status.skipped_regions.clone(),
             status.deleted_regions.clone(),
-            status.pending_invocations.clone(),
+            status.pending_invocations.to_vec(),
             status.authoritative_snapshot.clone(),
             (
                 status.component_revision,

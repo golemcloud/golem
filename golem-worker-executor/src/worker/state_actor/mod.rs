@@ -2431,7 +2431,7 @@ mod tests {
         let key = InvocationId(Uuid::new_v4());
         let mut status = AgentStatusRecord {
             oplog_idx: OplogIndex::from_u64(100),
-            pending_invocations: vec![pending_invocation(InvocationId(Uuid::new_v4()))],
+            pending_invocations: vec![pending_invocation(InvocationId(Uuid::new_v4()))].into(),
             ..AgentStatusRecord::default()
         };
         let result_generation = status.invocation_results.change_generation();
@@ -2474,7 +2474,7 @@ mod tests {
         let result_generation = status.invocation_results.change_generation();
         let revert_generation = status.invocation_results.revert_generation();
 
-        status.pending_invocations = vec![pending_invocation(key)];
+        status.pending_invocations = vec![pending_invocation(key)].into();
         assert!(!can_append_invocation(
             &status,
             &key,

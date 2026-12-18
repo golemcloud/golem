@@ -1985,7 +1985,8 @@ fn invocation_rejection_fails_only_the_rejected_pending_key() {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
-        }],
+        }]
+        .into(),
         ..AgentStatusRecord::default()
     };
 
@@ -2013,7 +2014,8 @@ fn giving_up_after_a_recorded_result_fails_only_the_other_invocations() {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
-        }],
+        }]
+        .into(),
         ..status_with_current_key(AgentStatus::Running, &current)
     };
 
@@ -2581,7 +2583,7 @@ fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocati
 fn pending_status(begun: bool, entries: Vec<PendingInvocationRef>) -> AgentStatusRecord {
     AgentStatusRecord {
         ephemeral_execution_begun: begun,
-        pending_invocations: entries,
+        pending_invocations: entries.into(),
         ..AgentStatusRecord::default()
     }
 }

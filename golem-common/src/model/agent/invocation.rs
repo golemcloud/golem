@@ -1249,6 +1249,182 @@ impl PendingInvocationRef {
     }
 }
 
+/// The pending invocations of an agent, in arrival order.
+///
+/// Admission reads the list on every new request and on every pass of the invocation loop. So
+/// that those reads do not scan the list, which holds every scheduled invocation that is not
+/// due yet, it keeps a summary beside the list: the entries due without a deadline, the sorted
+/// deadlines of the scheduled entries, and how many entries list invocations of their own agent.
+/// Manual updates count in neither the pending bound nor the summary. The summary is derived
+/// from the list: every change goes through this type, and the stored form is the list alone,
+/// encoded as a plain list.
+#[derive(Clone, Default)]
+pub struct PendingInvocations {
+    list: Vec<PendingInvocationRef>,
+    summary: PendingSummary,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PendingSummary {
+    /// Entries without a deadline, not counting manual updates.
+    unscheduled: usize,
+    /// The deadlines of the scheduled entries, not counting manual updates, in ascending order.
+    deadlines: Vec<Timestamp>,
+    /// Entries whose call tree lists an invocation of their own agent.
+    listing_own_agent: usize,
+}
+
+impl PendingSummary {
+    fn of(list: &[PendingInvocationRef]) -> Self {
+        let mut summary = Self::default();
+        for pending in list {
+            summary.add(pending);
+        }
+        summary
+    }
+
+    fn add(&mut self, pending: &PendingInvocationRef) {
+        if !pending.is_manual_update() {
+            match pending.not_before {
+                None => self.unscheduled += 1,
+                Some(deadline) => {
+                    let at = self.deadlines.partition_point(|other| *other <= deadline);
+                    self.deadlines.insert(at, deadline);
+                }
+            }
+        }
+        if !pending.ancestors_here.is_empty() {
+            self.listing_own_agent += 1;
+        }
+    }
+
+    fn remove(&mut self, pending: &PendingInvocationRef) {
+        if !pending.is_manual_update() {
+            match pending.not_before {
+                None => self.unscheduled -= 1,
+                Some(deadline) => {
+                    let at = self.deadlines.partition_point(|other| *other < deadline);
+                    debug_assert_eq!(self.deadlines.get(at), Some(&deadline));
+                    self.deadlines.remove(at);
+                }
+            }
+        }
+        if !pending.ancestors_here.is_empty() {
+            self.listing_own_agent -= 1;
+        }
+    }
+}
+
+impl PendingInvocations {
+    pub fn push(&mut self, pending: PendingInvocationRef) {
+        self.summary.add(&pending);
+        self.list.push(pending);
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&PendingInvocationRef) -> bool) {
+        let summary = &mut self.summary;
+        self.list.retain(|pending| {
+            let kept = keep(pending);
+            if !kept {
+                summary.remove(pending);
+            }
+            kept
+        });
+    }
+
+    pub fn remove(&mut self, index: usize) -> PendingInvocationRef {
+        let removed = self.list.remove(index);
+        self.summary.remove(&removed);
+        removed
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.summary = PendingSummary::default();
+    }
+
+    /// The pending invocation `key`.
+    pub fn get(&self, key: &InvocationId) -> Option<&PendingInvocationRef> {
+        self.list
+            .iter()
+            .find(|pending| pending.has_idempotency_key(key))
+    }
+
+    /// Whether at least `bound` entries, not counting manual updates, are due at `now`.
+    pub fn due_count_reaches(&self, bound: usize, now: Timestamp) -> bool {
+        let PendingSummary {
+            unscheduled,
+            deadlines,
+            ..
+        } = &self.summary;
+        *unscheduled >= bound
+            || *unscheduled + deadlines.partition_point(|deadline| *deadline <= now) >= bound
+    }
+
+    /// Whether an entry's call tree lists an invocation of its own agent. Only such an entry can
+    /// wait for its own call tree.
+    pub fn any_lists_own_agent(&self) -> bool {
+        self.summary.listing_own_agent > 0
+    }
+}
+
+impl std::ops::Deref for PendingInvocations {
+    type Target = [PendingInvocationRef];
+
+    fn deref(&self) -> &[PendingInvocationRef] {
+        &self.list
+    }
+}
+
+impl From<Vec<PendingInvocationRef>> for PendingInvocations {
+    fn from(list: Vec<PendingInvocationRef>) -> Self {
+        Self {
+            summary: PendingSummary::of(&list),
+            list,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a PendingInvocations {
+    type Item = &'a PendingInvocationRef;
+    type IntoIter = std::slice::Iter<'a, PendingInvocationRef>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+
+impl PartialEq for PendingInvocations {
+    fn eq(&self, other: &Self) -> bool {
+        self.list == other.list
+    }
+}
+
+impl std::fmt::Debug for PendingInvocations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.list.fmt(f)
+    }
+}
+
+impl desert_rust::BinarySerializer for PendingInvocations {
+    fn serialize<Output: desert_rust::BinaryOutput>(
+        &self,
+        context: &mut desert_rust::SerializationContext<Output>,
+    ) -> desert_rust::Result<()> {
+        desert_rust::BinarySerializer::serialize(&self.list, context)
+    }
+}
+
+impl desert_rust::BinaryDeserializer for PendingInvocations {
+    fn deserialize<'a, 'b>(
+        context: &'a mut desert_rust::DeserializationContext<'b>,
+    ) -> desert_rust::Result<Self> {
+        let list: Vec<PendingInvocationRef> =
+            desert_rust::BinaryDeserializer::deserialize(context)?;
+        Ok(list.into())
+    }
+}
+
 #[cfg(test)]
 mod request_equality_tests {
     use super::*;
@@ -1723,5 +1899,123 @@ mod request_equality_tests {
             SchemaValue::F32(0.0),
         ));
         assert!(!a.same_caller_request(&b));
+    }
+}
+
+#[cfg(test)]
+mod pending_invocations_tests {
+    use super::*;
+    use crate::base_model::AncestorInvocation;
+    use proptest::prelude::*;
+    use test_r::test;
+
+    #[derive(Debug, Clone)]
+    enum Change {
+        Push {
+            not_before: Option<u64>,
+            manual_update: bool,
+            lists_own_agent: bool,
+        },
+        Remove(usize),
+        RetainScheduledAfter(u64),
+        Clear,
+    }
+
+    fn change() -> impl Strategy<Value = Change> {
+        prop_oneof![
+            6 => (proptest::option::of(0..8u64), any::<bool>(), any::<bool>()).prop_map(
+                |(not_before, manual_update, lists_own_agent)| Change::Push {
+                    not_before,
+                    manual_update,
+                    lists_own_agent,
+                }
+            ),
+            2 => any::<usize>().prop_map(Change::Remove),
+            1 => (0..8u64).prop_map(Change::RetainScheduledAfter),
+            1 => Just(Change::Clear),
+        ]
+    }
+
+    fn entry(
+        index: u64,
+        not_before: Option<u64>,
+        manual_update: bool,
+        lists_own_agent: bool,
+    ) -> PendingInvocationRef {
+        PendingInvocationRef {
+            timestamp: Timestamp::from(0),
+            not_before: not_before.map(Timestamp::from),
+            oplog_index: OplogIndex::from_u64(index),
+            idempotency_key: (!manual_update).then(|| InvocationId(Uuid::from_u128(index as u128))),
+            manual_update_target_revision: manual_update.then_some(ComponentRevision::INITIAL),
+            operation: None,
+            ancestors_here: if lists_own_agent {
+                [AncestorInvocation::Invocation(InvocationId(
+                    Uuid::from_u128(1),
+                ))]
+                .into_iter()
+                .collect()
+            } else {
+                Default::default()
+            },
+            caller_waits: true,
+        }
+    }
+
+    proptest! {
+        /// The summary answers every question as a scan of the list does, after every change.
+        /// Equal deadlines and a deadline at exactly `now` are frequent, so an off-by-one at the
+        /// deadline or a removal of the wrong deadline shows.
+        #[test]
+        fn the_summary_agrees_with_a_scan_of_the_list(changes in proptest::collection::vec(change(), 0..64)) {
+            let mut pending = PendingInvocations::default();
+            for (index, change) in (2..).zip(changes) {
+                match change {
+                    Change::Push { not_before, manual_update, lists_own_agent } => {
+                        pending.push(entry(index, not_before, manual_update, lists_own_agent))
+                    }
+                    Change::Remove(at) if !pending.is_empty() => {
+                        pending.remove(at % pending.len());
+                    }
+                    Change::Remove(_) => {}
+                    Change::RetainScheduledAfter(deadline) => pending.retain(|entry| {
+                        entry.not_before.is_none_or(|at| at > Timestamp::from(deadline))
+                    }),
+                    Change::Clear => pending.clear(),
+                }
+                prop_assert_eq!(&pending.summary, &PendingSummary::of(&pending));
+                for now in 0..9u64 {
+                    let now = Timestamp::from(now);
+                    let due = pending
+                        .iter()
+                        .filter(|entry| entry.is_due(now) && !entry.is_manual_update())
+                        .count();
+                    for bound in 1..=pending.len() + 1 {
+                        prop_assert_eq!(pending.due_count_reaches(bound, now), due >= bound);
+                    }
+                }
+                prop_assert_eq!(
+                    pending.any_lists_own_agent(),
+                    pending.iter().any(|entry| !entry.ancestors_here.is_empty())
+                );
+            }
+        }
+    }
+
+    /// The stored form is the plain list, so a decoded list rebuilds its summary.
+    #[test]
+    fn pending_invocations_are_stored_as_a_plain_list() {
+        let list = vec![
+            entry(2, None, false, true),
+            entry(3, Some(5), false, false),
+            entry(4, None, true, false),
+        ];
+        let pending = PendingInvocations::from(list.clone());
+        let bytes = crate::serialization::serialize(&pending).unwrap();
+        assert_eq!(bytes, crate::serialization::serialize(&list).unwrap());
+        let decoded: PendingInvocations = crate::serialization::deserialize(&bytes).unwrap();
+        assert_eq!(decoded.summary, pending.summary);
+        assert!(decoded.due_count_reaches(2, Timestamp::from(5)));
+        assert!(!decoded.due_count_reaches(2, Timestamp::from(4)));
     }
 }

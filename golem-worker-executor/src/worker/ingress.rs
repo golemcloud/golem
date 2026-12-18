@@ -1291,7 +1291,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     pub async fn pending_invocations(&self) -> Vec<PendingInvocationRef> {
-        self.state_actor.status().await.pending_invocations.clone()
+        self.state_actor.status().await.pending_invocations.to_vec()
     }
 
     pub async fn has_due_invocations(&self) -> bool {
