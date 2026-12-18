@@ -503,7 +503,8 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // A call or a tool invocation did not fit in the tree, and the step read on, because the
         // path has a callee that it did not place yet.
         let mut overflowed = false;
-        // The trigger and schedule calls whose `End` the walk has not read yet.
+        // The trigger and schedule calls off the path whose `End` the walk has not read yet: only
+        // their `End` gives the invocation that the walk reads next.
         let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
         let mut allowance: Option<OplogScanAllowance> = None;
         let mut cursor: Option<OplogCursor> = None;
@@ -653,6 +654,10 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 slots[child].target = Target::Unaccepted;
                             } else if call.kind == AgentCallKind::Await {
                                 slots[child].target = Target::Awaited(call);
+                            } else if let Some(placed) = placed {
+                                // The climb read the invocation of a trigger or a schedule on the
+                                // path, also when the caller did not record its `End`.
+                                slots[child].target = Target::Accepted(placed, call);
                             } else {
                                 unresolved.insert(entry_index, (child, call));
                             }
