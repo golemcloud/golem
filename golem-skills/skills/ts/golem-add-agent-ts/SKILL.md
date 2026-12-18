@@ -1,31 +1,31 @@
 ---
 name: golem-add-agent-ts
-description: "Adding a new TypeScript agent to a Golem component. Use when the user asks to create, add, or define a new agent type, implement an agent class, or add agent methods in a TypeScript Golem project."
+description: "Adding a new TypeScript actor (agent) to a Golem component. Use when the user asks to create, add, or define a new actor type, implement an actor class, or add actor methods in a TypeScript Golem project."
 ---
 
-# Adding a New Agent to a TypeScript Golem Component
+# Adding a New Actor to a TypeScript Golem Component
 
 ## Overview
 
-An **agent** is a durable, stateful unit of computation in Golem. Each agent type is declared with `defineAgent(...)` and given behaviour with `.implement(...)` from `@golemcloud/golem-ts-sdk`. Method inputs and return values are described with [Standard Schema](https://standardschema.dev/) values (Zod is used throughout these examples; Valibot, ArkType, and Effect Schema also work).
+An **actor** is a durable, stateful unit of computation in Golem. Each actor type is declared with `defineAgent(...)` and given behaviour with `.implement(...)` from `@golemcloud/golem-ts-sdk`. Method inputs and return values are described with [Standard Schema](https://standardschema.dev/) values (Zod is used throughout these examples; Valibot, ArkType, and Effect Schema also work).
 
 ## Steps
 
-1. **Create the agent file** — add a new file `src/<agent-name>.ts`
+1. **Create the actor file** — add a new file `src/<agent-name>.ts`
 2. **Declare the contract** — `defineAgent({ name, id, methods })`
 3. **Supply the behaviour** — `<Def>.implement({ init, methods })`
 4. **Import from `main.ts`** — add `import './<agent-name>.js';` to `src/main.ts`
 5. **Build** — run `golem build` to verify
 
-`src/main.ts` is the entrypoint module that must import each agent module for side effects. `defineAgent` / `.implement` register the agent at module-load time, so importing the module is sufficient for discovery — no class needs to be exported.
+`src/main.ts` is the entrypoint module that must import each actor module for side effects. `defineAgent` / `.implement` register the actor at module-load time, so importing the module is sufficient for discovery — no class needs to be exported.
 
-## Agent Definition
+## Actor Definition
 
 ```typescript
 import { z } from 'zod';
 import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
 
-// The contract: `name` is the wire-level agent type, `id` is the identity record
+// The contract: `name` is the wire-level actor type, `id` is the identity record
 // (its fields form the constructor parameters), and `methods` declares the typed
 // method surface.
 export const Counter = defineAgent({
@@ -87,7 +87,7 @@ export const WeatherAgentImpl = WeatherAgent.implement({
 
 ## Returning Failures
 
-Agent methods should distinguish between **domain errors** (expected failure outcomes) and **uncaught errors**:
+Actor methods should distinguish between **domain errors** (expected failure outcomes) and **uncaught errors**:
 
 - **Uncaught errors** (thrown exceptions, rejected promises) fail the invocation without retry. They are not a signal to repeat completed effects.
 - **Domain errors** that the caller should observe as a normal failure result must be expressed in the method's `returns` schema as `s.result(okSchema, errSchema)`. The handler then returns `Result.ok(v)` / `Result.err(e)`, and the caller receives a decoded `Result<Ok, Err>`.
@@ -136,14 +136,14 @@ If the throw happens **after** a durable side effect has completed, it does not 
 ## Related Skills
 
 - Load `golem-js-runtime` for details on the QuickJS runtime environment, available Web/Node.js APIs, and npm compatibility
-- Load `golem-file-io-ts` for reading and writing files from agent code
+- Load `golem-file-io-ts` for reading and writing files from actor code
 
 ## Key Constraints
 
-- Every agent is declared with `defineAgent({...})` and given behaviour with `<Def>.implement({...})`
-- The `id` record fields define agent identity — they must be serializable schema types
+- Every actor is declared with `defineAgent({...})` and given behaviour with `<Def>.implement({...})`
+- The `id` record fields define actor identity — they must be serializable schema types
 - State is the object returned by `init()` and is accessed through `this` in the handlers — do not use class fields
 - String enums need a schema: use `z.enum(MyEnum)` (Zod 4) or `z.nativeEnum(MyEnum)` (Zod 3), or use `z.enum([...])` for string-literal unions
-- Agents are created implicitly on first invocation — no separate creation step
+- Actors are created implicitly on first invocation — no separate creation step
 - Invocations are processed sequentially; async work within one invocation can overlap cooperatively, without CPU-thread parallelism
 - Each method's `input` is a record of one schema per named parameter; `returns` is the success-value schema (use `z.void()` for no return value)

@@ -1,13 +1,13 @@
 ---
 name: golem-schedule-future-call-ts
-description: "Scheduling a future agent invocation in a TypeScript Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed agent execution."
+description: "Scheduling a future actor (agent) invocation in a TypeScript Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed actor execution."
 ---
 
-# Scheduling a Future Agent Invocation (TypeScript)
+# Scheduling a Future Actor Invocation (TypeScript)
 
 ## Overview
 
-A **scheduled invocation** enqueues a method call on the target agent to be executed at a specific future time. The call returns immediately; the target agent processes it when the scheduled time arrives.
+A **scheduled invocation** enqueues a method call on the target actor to be executed at a specific future time. The call returns immediately; the target actor processes it when the scheduled time arrives.
 
 ## Usage
 
@@ -61,7 +61,7 @@ const token = counter.increment.schedule(Datetime.fromDate(new Date(Date.now() +
 token.cancel();
 ```
 
-(To cancel an in-flight — not scheduled — RPC call, pass `{ signal }` as the trailing option to the normal awaited call and abort the `AbortSignal`, for example `method(input, { signal })`. You can also gate a method on agent state, or cancel from the CLI with a known idempotency key via `golem agent cancel-invocation` — see `golem-cancel-queued-invocation`.)
+(To cancel an in-flight — not scheduled — RPC call, pass `{ signal }` as the trailing option to the normal awaited call and abort the `AbortSignal`, for example `method(input, { signal })`. You can also gate a method on actor state, or cancel from the CLI with a known idempotency key via `golem actor cancel-invocation` — see `golem-cancel-queued-invocation`.)
 
 ## Use Cases
 

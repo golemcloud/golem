@@ -1,11 +1,11 @@
 ---
 name: golem-schedule-future-call-rust
-description: "Schedules a future agent invocation from Rust. Use for delayed processing, reminders, retries, or timed agent execution."
+description: "Schedules a future actor (agent) invocation from Rust. Use for delayed processing, reminders, retries, or timed actor execution."
 ---
 
-# Schedule a future agent invocation (Rust)
+# Schedule a future actor invocation (Rust)
 
-Generated agent clients expose `schedule_<method>` and `schedule_cancelable_<method>`. Pass the
+Generated actor clients expose `schedule_<method>` and `schedule_cancelable_<method>`. Pass the
 method arguments first and a `golem_rust::ScheduledTime` last:
 
 ```rust
@@ -30,7 +30,7 @@ reporter
 `ScheduledTime` is an absolute Unix timestamp with signed seconds and nanosecond precision. Do not
 use the removed `wasip2::clocks::wall_clock::Datetime` path.
 
-For durable agents, `schedule_<method>` returns `Result<(), RpcError>`, where `RpcError` is
+For durable actors, `schedule_<method>` returns `Result<(), RpcError>`, where `RpcError` is
 `golem_rust::golem_agentic::golem::agent::host::RpcError`. The cancelable
 variant returns a cancellation token:
 

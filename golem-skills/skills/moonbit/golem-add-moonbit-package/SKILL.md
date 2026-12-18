@@ -57,4 +57,4 @@ module name from the application's `moon.mod` and import its packages from `moon
 
 For an ordinary registry dependency, run `moon check` and `golem build --yes`. Confirm that the
 dependency supports the component's `wasm` target; native-only and JavaScript-only packages cannot
-be linked into a Golem agent.
+be linked into a Golem actor.

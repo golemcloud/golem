@@ -1,9 +1,9 @@
 ---
 name: golem-add-ignite-moonbit
-description: "Using golem:rdbms/ignite2 from a MoonBit Golem agent. Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from MoonBit agent code."
+description: "Using golem:rdbms/ignite2 from a MoonBit Golem actor (agent). Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from MoonBit actor code."
 ---
 
-# Using Apache Ignite from a MoonBit Agent
+# Using Apache Ignite from a MoonBit Actor
 
 The MoonBit SDK already includes the generated package for `golem:rdbms/ignite2@1.5.0`.
 

@@ -1,9 +1,9 @@
 ---
 name: golem-add-ignite-rust
-description: "Using golem:rdbms/ignite2 from a Rust Golem agent. Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from Rust agent code."
+description: "Using golem:rdbms/ignite2 from a Rust Golem actor (agent). Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from Rust actor code."
 ---
 
-# Using Apache Ignite from a Rust Agent
+# Using Apache Ignite from a Rust Actor
 
 `golem-rust` already exposes the host bindings for `golem:rdbms/ignite2@1.5.0`, so you do not need an extra crate.
 

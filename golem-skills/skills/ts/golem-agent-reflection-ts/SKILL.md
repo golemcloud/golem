@@ -3,7 +3,7 @@ name: golem-agent-reflection-ts
 description: "Composing caller-defined static, discovered, and fully dynamic Golem clients in TypeScript. Use when schemas are caller-owned or discovered at runtime, or a ParsedAgentId must be rebound."
 ---
 
-# Calling Agents with Runtime Reflection (TypeScript)
+# Calling Actors with Runtime Reflection (TypeScript)
 
 Normal RPC is the non-reflective baseline: when producer and caller share a
 source definition, use the SDK's ordinary `Target.client` surface. Reflection
@@ -11,9 +11,9 @@ adds caller-defined static clients, discovered clients, and fully dynamic
 clients. These surfaces compose through immutable schema snapshots and durable
 `ParsedAgentId` values.
 
-## Discover Agent Types
+## Discover Actor Types
 
-The reflection API exposes agent types visible in the current environment:
+The reflection API exposes actor types visible in the current environment:
 
 ```typescript
 import {
@@ -57,7 +57,7 @@ const jsonSchema = method.input.toJsonSchema();
 Use `packJson` and `unpackJson` only when integrating with APIs that explicitly
 exchange schema-native values. Normal reflected calls accept and return JSON.
 
-## Invoke a Durable Agent
+## Invoke a Durable Actor
 
 Use the reflected type's client factory just like a typed definition factory,
 then select the method by name:
@@ -119,7 +119,7 @@ semantics.
 
 Method-only callers can pass raw typed configuration entries as the second argument to `existingAgentId.client(PingClient, entries)`. They must supply schema-native values and cannot validate those entries against declarations locally.
 
-## Construct an Agent ID with Caller-Owned Schemas
+## Construct an Actor ID with Caller-Owned Schemas
 
 A fully defined client is the caller-defined static option when the target name,
 constructor shape, and methods are known locally but the target implementation
@@ -162,14 +162,14 @@ The first form validates and packs constructor fields through the caller's
 schema library. The explicit `ParsedAgentId.create` form is for infrastructure that
 already owns a Golem `SchemaValue`; record fields must be in the target
 constructor's declared order. Binding that ID to a fully defined durable client
-checks both the declared agent name and structural conformance to the client's
+checks both the declared actor name and structural conformance to the client's
 local ID schema before creating the client. When runtime metadata is available,
 prefer `agentType.agentId(json)` or pack with `agentType.constructorInput`
 before calling `agentType.agentIdValue(value)`.
 
-## Bind a Concrete Agent ID
+## Bind a Concrete Actor ID
 
-After an agent exists, resolve the schema registered for that concrete identity
+After an actor exists, resolve the schema registered for that concrete identity
 and bind it fluently:
 
 ```typescript
@@ -185,7 +185,7 @@ function bindExisting(agentId: ParsedAgentId) {
 }
 ```
 
-Lookup by `ParsedAgentId` does not create the agent. It returns `undefined` when the
+Lookup by `ParsedAgentId` does not create the actor. It returns `undefined` when the
 identity does not exist, its type cannot be resolved, or the caller cannot view
 it. `agentId.parts()` is the strict local operation when malformed identity text
 must be reported instead of treated as a discovery miss. Use
@@ -193,7 +193,7 @@ must be reported instead of treated as a discovery miss. Use
 holds schema-native values and intentionally invokes arbitrary method names
 without discovery.
 
-## Phantom and Ephemeral Agents
+## Phantom and Ephemeral Actors
 
 Reflected durable types expose the same three constructors as definition
 clients:
@@ -221,7 +221,7 @@ console.log(result.metadata.agentId, result.metadata.idempotencyKey);
 ```
 
 `getPhantom` is also available when the caller already holds the phantom ID.
-It does not make a final, already-invoked ephemeral agent ID reusable.
+It does not make a final, already-invoked ephemeral actor ID reusable.
 
 Do not treat an ephemeral proxy as having a reusable final `ParsedAgentId`. A final
 ephemeral identity cannot accept another invocation or be resumed.
@@ -231,7 +231,7 @@ ephemeral identity cannot accept another invocation or be resumed.
 Validation happens at several boundaries:
 
 - `defineAgentClient` compiles the caller-owned schemas. A full client validates constructor values and declared config overrides before opening RPC; a method-only client cannot validate identity or config declarations it does not own.
-- Reflected `packJson`, `validateJson`, and calls apply the complete discovered schema, including restrictions and nested values, before opening RPC. For a tool command, an omitted scalar option, positional with a declared default, or flag takes its declared default, and `command.inputSchema.toJsonSchema()` does not require it.
+- Reflected `packJson`, `validateJson`, and calls apply the complete discovered schema, including restrictions and nested values, before opening RPC. For a function command, an omitted scalar option, positional with a declared default, or flag takes its declared default, and `command.inputSchema.toJsonSchema()` does not require it.
 - The host authorizes the caller, resolves the environment-scoped identity, validates effective configuration, and checks the deployed input schema.
 - Awaited typed and reflected calls verify unit/non-unit cardinality and decode the declared result. Catch `RemoteCallError` with `isRemoteCallError(error)` and handle `error.cause` as a tagged value; do not parse messages.
 
@@ -258,7 +258,7 @@ Capabilities, futures, and streams cannot be packed or unpacked as reflected JSO
 
 ## Cancellation, Streams, and Cleanup
 
-Cancel an awaited agent call with `AbortSignal`; cancel a scheduled durable call with its token. A triggered call has no result observer:
+Cancel an awaited actor call with `AbortSignal`; cancel a scheduled durable call with its token. A triggered call has no result observer:
 
 ```typescript
 import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-sdk';
@@ -282,9 +282,9 @@ const scheduled = add.schedule({ seconds: 1n, nanoseconds: 0 }, { by: 2 });
 scheduled.cancellationToken.cancel();
 ```
 
-Schema-native streams and opaque capabilities cannot be packed as JSON. Use `invokeValue`, transfer an owned input stream once, consume returned streams to EOF or call `return()` when abandoning them, and do not reuse transferred handles. For reflected tools, `startJson`/`startValue` return independent `stdout`, `stderr`, `result`, `collect()`, and `cancel()` handles. `collect()` concurrently settles both outputs and the result, reporting a result failure before output failures; always consume or cancel a started operation.
+Schema-native streams and opaque capabilities cannot be packed as JSON. Use `invokeValue`, transfer an owned input stream once, consume returned streams to EOF or call `return()` when abandoning them, and do not reuse transferred handles. For reflected functions, `startJson`/`startValue` return independent `stdout`, `stderr`, `result`, `collect()`, and `cancel()` handles. `collect()` concurrently settles both outputs and the result, reporting a result failure before output failures; always consume or cancel a started operation.
 
-## Discovery to a Fully Dynamic Agent
+## Discovery to a Fully Dynamic Actor
 
 Keep the discovered method snapshot beside the dynamic client. The dynamic
 client does not inherit validation merely because its values came from

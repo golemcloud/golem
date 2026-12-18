@@ -1,11 +1,11 @@
 ---
 name: golem-quota-rust
-description: "Adding resource quotas to a Rust Golem agent. Use when the user asks about rate limiting, resource quotas, quota tokens, QuotaToken, reservations, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between agents."
+description: "Adding resource quotas to a Rust Golem actor (agent). Use when the user asks about rate limiting, resource quotas, quota tokens, QuotaToken, reservations, throttling API calls, limiting concurrency, capacity limits, or splitting tokens between actors."
 ---
 
-# Adding Resource Quotas to an Agent (Rust)
+# Adding Resource Quotas to an Actor (Rust)
 
-Golem provides a distributed resource quota system via `golem_rust::quota`. Quotas let you define limited resources (API call rates, storage capacity, connection concurrency) and enforce consumption limits across all agents in a deployment.
+Golem provides a distributed resource quota system via `golem_rust::quota`. Quotas let you define limited resources (API call rates, storage capacity, connection concurrency) and enforce consumption limits across all actors in a deployment.
 
 ## 1. Define Resources in the Application Manifest
 
@@ -47,13 +47,13 @@ resourceDefaults:
 
 ### Enforcement Actions
 
-- **`reject`** — returns `Err(FailedReservation)` with an optional estimated wait time. The agent must handle the error.
-- **`throttle`** — Golem suspends the agent until capacity is available. Fully automatic, no code needed.
-- **`terminate`** — kills the agent with a failure message.
+- **`reject`** — returns `Err(FailedReservation)` with an optional estimated wait time. The actor must handle the error.
+- **`throttle`** — Golem suspends the actor until capacity is available. Fully automatic, no code needed.
+- **`terminate`** — kills the actor with a failure message.
 
 ## 2. Acquire a QuotaToken
 
-Acquire a `QuotaToken` once per resource, typically in the agent constructor:
+Acquire a `QuotaToken` once per resource, typically in the actor constructor:
 
 ```rust
 use golem_rust::quota::QuotaToken;
@@ -108,9 +108,9 @@ match token.reserve(100) {
 
 Dropping a `Reservation` without calling `commit` commits the full reserved amount.
 
-## 6. Splitting Tokens for Agent-to-Agent RPC
+## 6. Splitting Tokens for Actor-to-Actor RPC
 
-Split a portion of your quota to pass to a child agent:
+Split a portion of your quota to pass to a child actor:
 
 ```rust
 let mut token = QuotaToken::new("api-calls", 1000);
@@ -120,17 +120,17 @@ let child_agent = SummarizerAgentClient::new_phantom("summary".to_string());
 let summary = child_agent.summarize(text, child_token).await;
 ```
 
-The child agent receives the `QuotaToken` as a method parameter and uses it for its own reservations. Merge returned tokens back:
+The child actor receives the `QuotaToken` as a method parameter and uses it for its own reservations. Merge returned tokens back:
 
 ```rust
 token.merge(returned_token);
 ```
 
-`QuotaToken` implements the schema and wire traits, so it can be passed as an agent method parameter.
+`QuotaToken` implements the schema and wire traits, so it can be passed as an actor method parameter.
 
 ## 7. Dynamic Resource Updates via CLI
 
-Modify resource limits at runtime — changes affect running agents immediately:
+Modify resource limits at runtime — changes affect running actors immediately:
 
 ```shell
 golem resource update api-calls --limit '{"type":"Rate","value":200,"period":"minute","max":2000}' --environment prod

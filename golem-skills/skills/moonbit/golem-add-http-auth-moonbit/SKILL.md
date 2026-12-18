@@ -1,17 +1,17 @@
 ---
 name: golem-add-http-auth-moonbit
-description: "Enabling authentication on HTTP endpoints in MoonBit Golem agents. Use when the user asks to add auth, security, or access control to HTTP endpoints."
+description: "Enabling authentication on HTTP endpoints in MoonBit Golem actors (agents). Use when the user asks to add auth, security, or access control to HTTP endpoints."
 ---
 
 # Enabling Authentication on MoonBit HTTP Endpoints
 
 ## Overview
 
-Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the agent code and configured via security schemes in `golem.yaml`. Load the `golem-configure-api-domain` skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
+Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the actor code and configured via security schemes in `golem.yaml`. Load the `golem-configure-api-domain` skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
 
 ## Enabling Auth on All Endpoints (Mount Level)
 
-Set `#derive.mount_auth(true)` on the agent struct to require authentication for all endpoints:
+Set `#derive.mount_auth(true)` on the actor struct to require authentication for all endpoints:
 
 ```moonbit
 #derive.agent

@@ -1,15 +1,15 @@
 ---
 name: golem-call-from-external-moonbit
-description: "Calling Golem agents from external MoonBit applications using generated bridge SDKs. Use when the user wants to invoke agents from outside the Golem platform, from a standalone MoonBit CLI or native application."
+description: "Calling Golem actors (agents) from external MoonBit applications using generated bridge SDKs. Use when the user wants to invoke actors from outside the Golem platform, from a standalone MoonBit CLI or native application."
 ---
 
-# Calling Agents from External MoonBit Applications
+# Calling Actors from External MoonBit Applications
 
 ## Overview
 
-Golem can generate typed MoonBit client libraries (bridge SDKs) for calling agents from any external MoonBit application — a CLI tool, a background job, or any native MoonBit program. The generated client communicates with the Golem server's REST API and provides a fully typed interface matching the agent's methods.
+Golem can generate typed MoonBit client libraries (bridge SDKs) for calling actors from any external MoonBit application — a CLI tool, a background job, or any native MoonBit program. The generated client communicates with the Golem server's REST API and provides a fully typed interface matching the actor's methods.
 
-The bridge target language is independent of the agent's source language, so this works for agents written in any language, including MoonBit.
+The bridge target language is independent of the actor's source language, so this works for actors written in any language, including MoonBit.
 
 ## Step 1: Enable Bridge Generation
 
@@ -19,15 +19,15 @@ Add a `bridge` section to `golem.yaml`:
 bridge:
   moonbit:
     external:
-      agents: "*"                       # Generate for all agents
-      # Or list specific agents:
+      agents: "*"                       # Generate for all actors
+      # Or list specific actors:
       # agents:
       #   - MyAgent
       #   - my-app:billing
       outputDir: ./bridge-sdk/moonbit   # Optional custom output directory
 ```
 
-The `agents` field accepts `"*"` (all agents), or a list of agent type names or component names (`namespace:name`).
+The `agents` field accepts `"*"` (all actors), or a list of actor type names or component names (`namespace:name`).
 
 ## Step 2: Generate the Bridge SDK
 
@@ -37,9 +37,9 @@ The recommended approach is to declare the bridge in `golem.yaml` (as shown abov
 golem build --yes
 ```
 
-This produces a MoonBit module per agent type (e.g., `my-agent-client/`) under
+This produces a MoonBit module per actor type (e.g., `my-agent-client/`) under
 `bridge-sdk/moonbit/` (or `golem-temp/bridge-sdk/moonbit/` when `outputDir` is omitted). Re-running
-`golem build` after agent changes keeps the generated client in sync automatically.
+`golem build` after actor changes keeps the generated client in sync automatically.
 
 Avoid invoking `golem generate-bridge` manually — it exists as a low-level escape hatch, but the manifest-driven flow above is the supported way to keep bridges configured, reproducible, and up to date.
 
@@ -88,14 +88,14 @@ import {
 }
 ```
 
-Then call the agent. All generated constructors and methods are `async` and run on the `moonbitlang/async` event loop:
+Then call the actor. All generated constructors and methods are `async` and run on the `moonbitlang/async` event loop:
 
 ```moonbit
 async fn main {
   // Configure the Golem server connection
   @client.MyAgent::configure(@runtime.Local, "my-app", "local")
 
-  // Get or create an agent instance
+  // Get or create an actor instance
   let agent = @client.MyAgent::get("my-instance")
 
   // Call methods — fully typed parameters and return values
@@ -136,9 +136,9 @@ A streaming call reconnects with a growing delay (50 ms up to 3 s) while the ser
 @client.MyAgent::configure(@runtime.Local, "my-app", "local", reconnect=@runtime.Within(30000))
 ```
 
-## Phantom Agents
+## Phantom Actors
 
-To create multiple agent instances that share the same constructor parameters, use phantom agents. The phantom id is the last argument, after the constructor parameters:
+To create multiple actor instances that share the same constructor parameters, use phantom actors. The phantom id is the last argument, after the constructor parameters:
 
 ```moonbit
 let agent = @client.MyAgent::get_phantom("my-instance", "shared-phantom-id")
@@ -165,14 +165,14 @@ agent.schedule_do_something("2026-01-01T00:00:00Z", "input")
 
 ## Overriding Configuration
 
-If the agent declares locally overridable configuration, the generated client
+If the actor declares locally overridable configuration, the generated client
 also exposes `*_with_config` constructor variants. Each declared config value
 becomes an optional parameter (named `config_<path>`) appended after the
 constructor parameters; pass `Some(..)` to override a value or `None` to leave it
 at its default:
 
 ```moonbit
-// Durable: override config when getting/creating the agent
+// Durable: override config when getting/creating the actor
 let agent = @client.MyAgent::get_with_config("my-instance", Some("override-value"))
 
 // With an explicit phantom id (the phantom id comes before the config overrides)
@@ -182,7 +182,7 @@ let p = @client.MyAgent::get_phantom_with_config("my-instance", "phantom-id", So
 let np = @client.MyAgent::new_phantom_with_config("my-instance", None)
 ```
 
-These variants are only generated when the agent declares overridable
+These variants are only generated when the actor declares overridable
 (non-secret) configuration.
 
 ## Multimodal Methods
@@ -240,15 +240,15 @@ and receives a value.
 
 ## Generated Module Layout
 
-Each agent type gets its own `moon` module directory containing:
+Each actor type gets its own `moon` module directory containing:
 
 - `moon.mod` — module metadata, depending on `moonbitlang/async`
 - `runtime/` — the bundled runtime package (`<agent-client>/runtime`): HTTP transport, the schema-native value model, codecs, and configuration
-- `client/client.mbt` — the generated, fully typed client package (`<agent-client>/client`): the agent handle, its constructors and method wrappers, and the generated MoonBit types and codecs for all custom parameter and return types
+- `client/client.mbt` — the generated, fully typed client package (`<agent-client>/client`): the actor handle, its constructors and method wrappers, and the generated MoonBit types and codecs for all custom parameter and return types
 
 ## Key Points
 
-- Bridge generation runs during `golem build` — agents must be built first so their type information is available
+- Bridge generation runs during `golem build` — actors must be built first so their type information is available
 - The generated code is fully typed — method parameters and return types map to MoonBit types, and all custom types (records, variants, enums, flags, unions, multimodal, unstructured text/binary) are generated as corresponding MoonBit types
 - The client targets `native` and uses `moonbitlang/async` for HTTP communication; all constructors and methods are `async`
 - The generated module is self-contained: it bundles its runtime and only depends on `moonbitlang/async` and the MoonBit core library

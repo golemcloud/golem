@@ -1,9 +1,9 @@
 ---
 name: golem-add-component
-description: "Adding a new component or agent templates to an existing Golem application. Use when adding a second component, adding agent templates like human-in-the-loop or snapshotting to an existing component, or converting a single-component app to multi-component."
+description: "Adding a new component or actor (agent) templates to an existing Golem application. Use when adding a second component, adding actor templates like human-in-the-loop or snapshotting to an existing component, or converting a single-component app to multi-component."
 ---
 
-# Adding Components and Agent Templates to an Existing Golem Application
+# Adding Components and Actor Templates to an Existing Golem Application
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
@@ -34,12 +34,12 @@ Templates are specified as `<language>` (for the default template) or `<language
 The language IDs are `rust`, `ts` (TypeScript), `effect`, `scala`, `moonbit`, and `go`.
 All six languages provide the same core examples:
 
-| Template | Agent types | Description |
+| Template | Actor types | Description |
 |----------|-------------|-------------|
 | `<language>` | `CounterAgent` | A named counter with `increment`, `value`, `add`, and `reset` methods |
 | `<language>/json` | `TaskAgent` | A task manager with JSON object input and output |
 | `<language>/human-in-the-loop` | `WorkflowAgent`, `HumanAgent` | A named workflow that waits for a human approval decision |
-| `<language>/streaming` | `StreamingAgent` | Agent streams, nested streams, and durable streams |
+| `<language>/streaming` | `StreamingAgent` | Actor streams, nested streams, and durable streams |
 
 For example, use `effect/json` for an Effect task manager or `go/human-in-the-loop` for a Go approval workflow.
 
@@ -49,9 +49,9 @@ There is no `go/snapshotting` template. Go supports custom snapshot recovery thr
 
 TypeScript also provides `ts/counter-arktype` and `ts/counter-valibot` to demonstrate alternative schema libraries.
 
-Agent type names are unique within an environment, including across components. If you add the same
-example in more than one language to one environment, rename the colliding agent types and their
-references in `golem.yaml`. Different component names alone do not prevent agent type name collisions.
+Actor type names are unique within an environment, including across components. If you add the same
+example in more than one language to one environment, rename the colliding actor types and their
+references in `golem.yaml`. Different component names alone do not prevent actor type name collisions.
 
 Use `golem templates` to list the available templates.
 
@@ -111,11 +111,11 @@ The CLI shows the planned file moves and asks for confirmation (auto-confirmed w
 
 > **Go:** a single Go component lives in a `module/` directory (`dir: "module"`), not at the app root (its `go.mod` stays sealed away from `golem.yaml`/`golem-temp`). Promotion renames that directory to the component's name (e.g. `module/` → `go-main/`) and creates a sibling directory for the new component.
 
-## Agent Name Conflicts
+## Actor Name Conflicts
 
-Default templates all create an agent named `CounterAgent`. When adding a new component using a default template (e.g., `rust`, `ts`, `scala`), the generated agent will conflict with any existing `CounterAgent` in other components, causing deployment failures.
+Default templates all create an actor named `CounterAgent`. When adding a new component using a default template (e.g., `rust`, `ts`, `scala`), the generated actor will conflict with any existing `CounterAgent` in other components, causing deployment failures.
 
-After adding a new component with a default template, **rename the generated agent** (both the type/trait name and the HTTP mount path in the source files) to something unique before building or deploying.
+After adding a new component with a default template, **rename the generated actor** (both the type/trait name and the HTTP mount path in the source files) to something unique before building or deploying.
 
 ## After Adding a Component or Template
 
@@ -129,6 +129,6 @@ After adding a new component with a default template, **rename the generated age
    golem deploy --yes
    ```
 
-   Only add `--reset` for explicitly disposable instances: it deletes all existing durable agents across the deployed components and loses their state, not just agents of the new component.
+   Only add `--reset` for explicitly disposable instances: it deletes all existing durable actors across the deployed components and loses their state, not just actors of the new component.
 
 3. For cross-component communication, load the relevant RPC skill (`golem-call-another-agent-rust`, `golem-call-another-agent-ts`, or `golem-call-another-agent-scala`).

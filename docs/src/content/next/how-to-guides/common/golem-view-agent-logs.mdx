@@ -1,13 +1,13 @@
-# Viewing Agent Logs
+# Viewing Actor Logs
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
 ## `agent invoke` — Log Streaming During Invocation
 
-By default, `agent invoke` streams the agent's stdout, stderr, and log channels live while the invocation runs:
+By default, `agent invoke` streams the actor's stdout, stderr, and log channels live while the invocation runs:
 
 ```shell
-golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 ```
 
 ### Streaming flags
@@ -17,9 +17,9 @@ golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 | `--no-stream` / `-n` | Disable live streaming entirely — only print the invocation result |
 | `--stream-no-log-level` | Hide log levels (e.g. `INFO`, `ERROR`) from text streamed output. Structured formats still include `level`. |
 | `--stream-no-timestamp` | Hide timestamps from text streamed output. Structured formats still include `timestamp`. |
-| `--logs-only` | Only show entries coming from the agent — suppress invocation markers and stream status messages/events. |
+| `--logs-only` | Only show entries coming from the actor — suppress invocation markers and stream status messages/events. |
 
-These flags can be appended to any `agent invoke` command. For the invocation syntax itself (agent ID, function name, arguments), refer to the language-specific invocation skills.
+These flags can be appended to any `agent invoke` command. For the invocation syntax itself (actor ID, function name, arguments), refer to the language-specific invocation skills.
 
 ### Structured Streaming Output
 
@@ -43,28 +43,28 @@ Stream events use `$type: "agent.stream"` and a rich event shape with common fie
 
 Disable streaming and only get the result:
 ```shell
-golem agent invoke ... --no-stream
+golem actor invoke ... --no-stream
 ```
 
 Clean log output without timestamps or levels:
 ```shell
-golem agent invoke ... --stream-no-timestamp --stream-no-log-level
+golem actor invoke ... --stream-no-timestamp --stream-no-log-level
 ```
 
-Show only agent-emitted output:
+Show only actor-emitted output:
 ```shell
-golem agent invoke ... --logs-only
+golem actor invoke ... --logs-only
 ```
 
-## `agent stream` — Live Stream an Agent's Output
+## `agent stream` — Live Stream an Actor's Output
 
-Connect to a running agent and live stream its stdout, stderr, and log channels via WebSocket. The stream reconnects automatically if the connection drops.
+Connect to a running actor and live stream its stdout, stderr, and log channels via WebSocket. The stream reconnects automatically if the connection drops.
 
 ```shell
-golem agent stream <AGENT_ID>
+golem actor stream <AGENT_ID>
 ```
 
-This is useful for observing an agent that is already running or will be invoked separately.
+This is useful for observing an actor that is already running or will be invoked separately.
 
 ### Flags
 
@@ -72,18 +72,18 @@ This is useful for observing an agent that is already running or will be invoked
 |------|-------------|
 | `--stream-no-log-level` | Hide log levels from text output. Structured formats still include `level`. |
 | `--stream-no-timestamp` | Hide timestamps from text output. Structured formats still include `timestamp`. |
-| `--logs-only` | Only show agent-emitted entries, suppress invocation markers and stream status messages/events. |
+| `--logs-only` | Only show actor-emitted entries, suppress invocation markers and stream status messages/events. |
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
 ### Examples
 
-Stream all output from an agent:
+Stream all output from an actor:
 ```shell
-golem agent stream <AGENT_ID>
+golem actor stream <AGENT_ID>
 ```
 
-Stream only agent logs without decorations:
+Stream only actor logs without decorations:
 ```shell
-golem agent stream <AGENT_ID> --stream-no-timestamp --stream-no-log-level --logs-only
+golem actor stream <AGENT_ID> --stream-no-timestamp --stream-no-log-level --logs-only
 ```

@@ -1,9 +1,9 @@
 ---
 name: golem-add-postgres-moonbit
-description: "Using golem:rdbms/postgres from a MoonBit Golem agent. Use when the user asks to connect to PostgreSQL, run SQL, or use PostgreSQL from MoonBit agent code."
+description: "Using golem:rdbms/postgres from a MoonBit Golem actor (agent). Use when the user asks to connect to PostgreSQL, run SQL, or use PostgreSQL from MoonBit actor code."
 ---
 
-# Using PostgreSQL from a MoonBit Agent
+# Using PostgreSQL from a MoonBit Actor
 
 The MoonBit SDK already includes the generated package for `golem:rdbms/postgres@1.5.0`.
 

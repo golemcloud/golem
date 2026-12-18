@@ -1,13 +1,13 @@
 ---
 name: golem-call-from-external-rust
-description: "Calling Golem agents from external Rust applications using generated bridge SDKs. Use when the user wants to invoke agents from outside the Golem platform, from a Rust CLI, server, or any native Rust application."
+description: "Calling Golem actors (agents) from external Rust applications using generated bridge SDKs. Use when the user wants to invoke actors from outside the Golem platform, from a Rust CLI, server, or any native Rust application."
 ---
 
-# Calling Agents from External Rust Applications
+# Calling Actors from External Rust Applications
 
 ## Overview
 
-Golem can generate typed Rust client libraries (bridge SDKs) for calling agents from any external Rust application — a CLI tool, a web server, a background job, etc. The generated client communicates with the Golem server's REST API and provides a fully typed interface matching the agent's methods.
+Golem can generate typed Rust client libraries (bridge SDKs) for calling actors from any external Rust application — a CLI tool, a web server, a background job, etc. The generated client communicates with the Golem server's REST API and provides a fully typed interface matching the actor's methods.
 
 ## Step 1: Enable Bridge Generation
 
@@ -17,8 +17,8 @@ Add a `bridge` section to `golem.yaml`:
 bridge:
   rust:
     external:
-      agents: "*"                    # Generate for all agents
-      # Or list specific agents:
+      agents: "*"                    # Generate for all actors
+      # Or list specific actors:
       # agents:
       #   - MyAgent
       #   - my-app:billing
@@ -38,7 +38,7 @@ bridge:
           rev: 0123456789abcdef      # Exactly one of branch/tag/rev
 ```
 
-The `agents` field accepts `"*"` (all agents), or a list of agent type names or component names (`namespace:name`).
+The `agents` field accepts `"*"` (all actors), or a list of actor type names or component names (`namespace:name`).
 
 ## Step 2: Generate the Bridge SDK
 
@@ -48,7 +48,7 @@ The recommended approach is to declare the bridge in `golem.yaml` (as shown abov
 golem build --yes
 ```
 
-This produces a Rust crate per agent type (e.g., `my-agent-client/`) in the configured output directory (or `golem-temp/bridge-sdk/rust/` by default). Re-running `golem build` after agent changes keeps the generated client in sync automatically.
+This produces a Rust crate per actor type (e.g., `my-agent-client/`) in the configured output directory (or `golem-temp/bridge-sdk/rust/` by default). Re-running `golem build` after actor changes keeps the generated client in sync automatically.
 
 Avoid invoking `golem generate-bridge` manually — it exists as a low-level escape hatch, but the manifest-driven flow above is the supported way to keep bridges configured, reproducible, and up to date.
 
@@ -62,7 +62,7 @@ golem generate-bridge --language rust \
   --rust-dependency 'my_derives = { package = "my-derive-macros", path = "./crates/my-derives", features = ["api"], default-features = false }'
 ```
 
-CLI dependency paths are relative to the invocation directory. Manifest dependency paths are relative to the directory containing the manifest declaration. These settings apply only to generated Rust agent bridges, not tool bridges.
+CLI dependency paths are relative to the invocation directory. Manifest dependency paths are relative to the directory containing the manifest declaration. These settings apply only to generated Rust actor bridges, not function bridges.
 
 ## Step 3: Use the Generated Client
 
@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure the Golem server connection
     my_agent_client::configure(GolemServer::Local, "my-app", "local");
 
-    // Get or create an agent instance
+    // Get or create an actor instance
     let agent = MyAgent::get("my-instance".to_string()).await?;
 
     // Call methods — fully typed parameters and return values
@@ -163,9 +163,9 @@ my_agent_client::configure_with_reconnect(
 Past the window the call fails with `ClientError::Unreachable { endpoint, window, last_cause }`.
 Dropping the call's future, for example with `tokio::time::timeout`, stops it earlier.
 
-## Phantom Agents
+## Phantom Actors
 
-To create multiple agent instances with the same constructor parameters, use phantom agents:
+To create multiple actor instances with the same constructor parameters, use phantom actors:
 
 ```rust
 let agent = MyAgent::get_phantom(uuid::Uuid::new_v4(), "shared-name".to_string()).await?;
@@ -177,9 +177,9 @@ Or generate a random phantom ID automatically:
 let agent = MyAgent::new_phantom("shared-name".to_string()).await?;
 ```
 
-## Agent Configuration
+## Actor Configuration
 
-If the agent has local configuration fields, use the `_with_config` variants:
+If the actor has local configuration fields, use the `_with_config` variants:
 
 ```rust
 let agent = MyAgent::get_with_config(
@@ -200,10 +200,10 @@ such as `wasm32-unknown-unknown`.
 
 ## Key Points
 
-- Bridge generation runs during `golem build` — agents must be built first so their type information is available
-- The generated code is fully typed — method parameters and return types match the agent definition
+- Bridge generation runs during `golem build` — actors must be built first so their type information is available
+- The generated code is fully typed — method parameters and return types match the actor definition
 - All custom types (records, variants, enums, flags) are generated as corresponding Rust types
 - The client uses async/await with `reqwest` for HTTP communication
-- Each agent type gets its own crate with a `Cargo.toml` and `src/lib.rs`
-- Use `default-features = false` only for the portable, stream-free model subset; agent client
+- Each actor type gets its own crate with a `Cargo.toml` and `src/lib.rs`
+- Use `default-features = false` only for the portable, stream-free model subset; actor client
   structs and stream-bearing types require the default `client` feature

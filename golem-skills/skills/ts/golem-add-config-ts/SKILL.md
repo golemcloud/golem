@@ -1,13 +1,13 @@
 ---
 name: golem-add-config-ts
-description: "Adding typed configuration to a TypeScript Golem agent. Use when the user asks to add config, settings, or parameters to a TypeScript agent that can be set via golem.yaml or CLI."
+description: "Adding typed configuration to a TypeScript Golem actor (agent). Use when the user asks to add config, settings, or parameters to a TypeScript actor that can be set via golem.yaml or CLI."
 ---
 
-# Adding Typed Configuration to a TypeScript Agent
+# Adding Typed Configuration to a TypeScript Actor
 
 ## Overview
 
-TypeScript agents declare typed configuration with the `config` option on `defineAgent(...)`. It is a single record of named fields, each a Standard Schema value (Zod / Valibot / ArkType / Effect Schema). At runtime the config is read through `this.config` inside a handler — one property per declared field, freshly read on each access, and fully typed from the schema.
+TypeScript actors declare typed configuration with the `config` option on `defineAgent(...)`. It is a single record of named fields, each a Standard Schema value (Zod / Valibot / ArkType / Effect Schema). At runtime the config is read through `this.config` inside a handler — one property per declared field, freshly read on each access, and fully typed from the schema.
 
 ## Steps
 
@@ -17,7 +17,7 @@ TypeScript agents declare typed configuration with the `config` option on `defin
 
 ## Example
 
-### Agent with Config
+### Actor with Config
 
 ```typescript
 import { z } from 'zod';
@@ -75,7 +75,7 @@ agents:
 ### Setting Config via CLI
 
 ```shell
-golem agent new 'MyAgent("agent-1")' \
+golem actor new 'MyAgent("agent-1")' \
   --config foo=42 \
   --config bar=hello \
   --config nested.a=true
@@ -86,9 +86,9 @@ golem agent new 'MyAgent("agent-1")' \
 Config values are resolved in order of increasing precedence:
 
 `componentTemplates` → `components` → `agents`, with presets resolved within each template,
-component, and agent layer, not as one final global layer.
+component, and actor layer, not as one final global layer.
 
-Values set closer to the agent override those set at broader scopes.
+Values set closer to the actor override those set at broader scopes.
 
 ## Key Constraints
 
@@ -97,5 +97,5 @@ Values set closer to the agent override those set at broader scopes.
 - Only object/record schemas are recursed into nested fields; unions, arrays, tuples, maps, and primitives are read whole
 - Optional fields use the schema's own optionality (e.g. `z.number().optional()`)
 - Config keys in `golem.yaml` use camelCase matching the field names
-- Config values are provisioned per environment (via `golem.yaml` / CLI); a caller may ALSO override non-secret config for a remote agent at call time via `Def.client.get(id, overrides)` or `Def.client.getPhantom(id, phantomId, overrides)` (config-on-RPC — secret overrides are rejected)
+- Config values are provisioned per environment (via `golem.yaml` / CLI); a caller may ALSO override non-secret config for a remote actor at call time via `Def.client.get(id, overrides)` or `Def.client.getPhantom(id, phantomId, overrides)` (config-on-RPC — secret overrides are rejected)
 - If the config includes secret fields, mark them with `s.secret(...)` and see `golem-add-secret-ts` for secret-specific declaration and CLI guidance

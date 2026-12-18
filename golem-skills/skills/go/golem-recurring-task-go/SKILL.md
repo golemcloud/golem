@@ -1,6 +1,6 @@
 ---
 name: golem-recurring-task-go
-description: "Recurring / scheduled work in a Go agent. Use when the user wants a periodic task, a cron-like loop, a self-rescheduling agent, or to schedule a future invocation (of itself or another agent) in a Go Golem project."
+description: "Recurring / scheduled work in a Go actor (agent). Use when the user wants a periodic task, a cron-like loop, a self-rescheduling actor, or to schedule a future invocation (of itself or another actor) in a Go Golem project."
 ---
 
 # Recurring & Scheduled Tasks in Go
@@ -9,7 +9,7 @@ description: "Recurring / scheduled work in a Go agent. Use when the user wants 
 
 A recurring task is a method that **reschedules itself**: it does its work, then schedules the next run. Scheduling uses `Method.Schedule(client, at, in)`, which arranges an invocation at a future time and returns a cancelable `*golem.ScheduledInvocation` (and an error if the host refuses it; `MustSchedule` panics instead).
 
-To message itself an agent needs a client for its **own** instance. `Agent.Bind(ctx.AgentID())` returns one: `ctx.AgentID()` is the running instance's id, read from the host on each call, so it is also right after a snapshot restore or a fork.
+To message itself an actor needs a client for its **own** instance. `Agent.Bind(ctx.AgentID())` returns one: `ctx.AgentID()` is the running instance's id, read from the host on each call, so it is also right after a snapshot restore or a fork.
 
 ## Steps
 
@@ -73,9 +73,9 @@ func init() {
 }
 ```
 
-Kick off the loop by invoking `start` once (from the CLI, an HTTP endpoint, or another agent).
+Kick off the loop by invoking `start` once (from the CLI, an HTTP endpoint, or another actor).
 
-This minimal recipe requires one `start` call per agent identity; call `tick` only
+This minimal recipe requires one `start` call per actor identity; call `tick` only
 through the scheduled chain. Repeating either call creates another chain.
 Executor restarts recover the existing chain: do not call `start` again after a
 restart. The example has no stop or application-level restart method. To add
@@ -99,5 +99,5 @@ so an already queued tick exits without doing work or scheduling another tick.
 | Skill | When to Load |
 |-------|--------------|
 | `golem-fire-and-forget-go` | Enqueue an immediate invocation (`Trigger`) |
-| `golem-call-another-agent-go` | Await a result from another agent |
-| `golem-add-agent-go` | Define the agent |
+| `golem-call-another-agent-go` | Await a result from another actor |
+| `golem-add-agent-go` | Define the actor |

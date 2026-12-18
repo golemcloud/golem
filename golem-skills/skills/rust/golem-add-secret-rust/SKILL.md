@@ -1,13 +1,13 @@
 ---
 name: golem-add-secret-rust
-description: "Adding secrets to Rust Golem agents. Use when the user needs to store sensitive configuration such as API keys, passwords, or tokens that should not be checked into source control."
+description: "Adding secrets to Rust Golem actors (agents). Use when the user needs to store sensitive configuration such as API keys, passwords, or tokens that should not be checked into source control."
 ---
 
-# Adding Secrets to a Rust Agent
+# Adding Secrets to a Rust Actor
 
 ## Overview
 
-Secrets are sensitive configuration values (API keys, passwords, tokens) stored per-environment and accessed at runtime via `Secret<T>` from `golem_rust::agentic::Secret`. Unlike regular config fields, the config value carries an opaque secret handle and plaintext is revealed only when agent code calls `.get()`. Secrets are **not** stored in `golem.yaml` (which is checked into source control). They are managed via the CLI or through `secretDefaults` for local development.
+Secrets are sensitive configuration values (API keys, passwords, tokens) stored per-environment and accessed at runtime via `Secret<T>` from `golem_rust::agentic::Secret`. Unlike regular config fields, the config value carries an opaque secret handle and plaintext is revealed only when actor code calls `.get()`. Secrets are **not** stored in `golem.yaml` (which is checked into source control). They are managed via the CLI or through `secretDefaults` for local development.
 
 ## Declaring Secrets in a Config Struct
 
@@ -35,9 +35,9 @@ pub struct DbConfig {
 }
 ```
 
-## Wiring Secrets Into The Agent Constructor
+## Wiring Secrets Into The Actor Constructor
 
-Secrets use the same typed config mechanism as regular agent config. Receive the
+Secrets use the same typed config mechanism as regular actor config. Receive the
 config via `Config<T>` in the constructor and annotate that parameter with
 `#[agent_config]`:
 
@@ -103,7 +103,7 @@ fn database_password(&self) -> Result<String, String> {
 }
 ```
 
-Keep this an internal helper, not an agent trait method. Pass its result to the database client;
+Keep this an internal helper, not an actor trait method. Pass its result to the database client;
 never expose it in an RPC result, HTTP response, or log.
 
 ## Managing Secrets via CLI
@@ -151,11 +151,11 @@ secretDefaults:
 ## Key Points
 
 - Secrets use the same `Config<T>` constructor injection mechanism as regular typed config
-- If the agent also needs non-secret typed config guidance, use `golem-add-config-rust` alongside this skill
+- If the actor also needs non-secret typed config guidance, use `golem-add-config-rust` alongside this skill
 - Secret paths use **camelCase** — Rust `snake_case` fields are converted automatically (e.g., `api_key` → `apiKey`)
 - The `--type` argument accepts Rust type names: `String`, `i32`, `bool`, `Vec<String>`, `Option<i32>` (if parsing as Rust fails, the other supported languages' type syntax is tried)
-- Secrets are stored **per-environment**, not per-agent-instance
-- A declaration with a missing required secret can deploy, but agent creation or start fails — use `Option<Secret<T>>` for optional secrets
+- Secrets are stored **per-environment**, not per-actor-instance
+- A declaration with a missing required secret can deploy, but actor creation or start fails — use `Option<Secret<T>>` for optional secrets
 - Secrets are revealed on `.get()`, and each reveal pins the resolved secret revision for deterministic retries and replay
-- Fresh `.get()` calls can observe runtime updates without restarting the agent
+- Fresh `.get()` calls can observe runtime updates without restarting the actor
 - If you also need non-secret config fields, follow the same `#[agent_config]` constructor pattern

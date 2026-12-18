@@ -1,12 +1,12 @@
 ---
 name: golem-multi-instance-agent-effect
-description: "Creating and reconnecting multiple Effect-based agent instances with identical agent id fields. Use for phantom agents, newPhantom/getPhantom, phantom IDs, or independent per-instance state with @golemcloud/effect-golem."
+description: "Creating and reconnecting multiple Effect-based actor (agent) instances with identical actor id fields. Use for phantom actors, newPhantom/getPhantom, phantom IDs, or independent per-instance state with @golemcloud/effect-golem."
 ---
 
-# Phantom Agents in Effect Golem
+# Phantom Actors in Effect Golem
 
-Phantom agents give otherwise identical agent id fields an additional UUID identity. A
-regular durable agent is addressed only by its agent id fields, so repeated `client.get`
+Phantom actors give otherwise identical actor id fields an additional UUID identity. A
+regular durable actor is addressed only by its actor id fields, so repeated `client.get`
 calls reach the same instance. Each durable `client.newPhantom` call generates a fresh UUID and therefore
 addresses an independent instance with its own state.
 
@@ -15,12 +15,12 @@ Collector("shared")
 Collector("shared")[a09f61a8-677a-40ea-9ebe-437a0df51749]
 ```
 
-The bracketed UUID is part of the agent ID. The regular and phantom IDs above never share state.
+The bracketed UUID is part of the actor ID. The regular and phantom IDs above never share state.
 
 ## Typed Client API
 
 Every value returned by `defineAgent(...)` exposes a typed `client`. Effect clients use named
-agent id records and return `Effect` values. This table describes durable targets:
+actor id records and return `Effect` values. This table describes durable targets:
 
 | API | Meaning |
 | --- | --- |
@@ -29,7 +29,7 @@ agent id records and return `Effect` values. This table describes durable target
 | `Agent.client.getPhantom({ name: "shared" }, phantomId)` | Reconnect to the phantom with that UUID string |
 
 All three forms optionally accept the client options record as their last argument. Do not use
-positional agent id fields, put the UUID in the agent id record, reverse the
+positional actor id fields, put the UUID in the actor id record, reverse the
 `getPhantom` arguments, or translate static methods from the Promise-based TypeScript SDK.
 
 Remote methods also take their declared named parameter record. Pass `{}` to a no-parameter
@@ -49,8 +49,8 @@ compensation and explicit guest-code attempts.
 
 ## Stateful Multi-Instance Example
 
-Define the target as a normal durable agent. Phantom identity changes how an instance is addressed;
-it does not require a different agent definition.
+Define the target as a normal durable actor. Phantom identity changes how an instance is addressed;
+it does not require a different actor definition.
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
@@ -151,8 +151,8 @@ export const PhantomCoordinator = defineAgent({
 });
 ```
 
-In an existing application, merge the coordinator methods and handlers into the existing agent
-instead of registering a duplicate agent type. Import every implementation module from
+In an existing application, merge the coordinator methods and handlers into the existing actor
+instead of registering a duplicate actor type. Import every implementation module from
 `src/main.ts` using its emitted `.js` suffix.
 
 ## Save and Reconnect to a Phantom
@@ -171,7 +171,7 @@ const sameInstance = yield* Collector.client.getPhantom(
 const values = yield* sameInstance.getValues({});
 ```
 
-Calling `getPhantom` again with the same agent id record and UUID is idempotent. No UUID helper
+Calling `getPhantom` again with the same actor id record and UUID is idempotent. No UUID helper
 is needed: `newPhantom` already returns the format accepted by `getPhantom`. The caller can capture
 `remote.phantomId`. Inside the implementation, read the self identity and parse its encoded ID:
 
@@ -185,16 +185,16 @@ const ownPhantomId = Effect.gen(function* () {
 });
 ```
 
-Self metadata reads require view permission on the running agent, not merely an identity-only
+Self metadata reads require view permission on the running actor, not merely an identity-only
 grant. `Agents.getSelfMetadata` exposes the same identity plus full metadata, including stored
 environment and config fields. Handle parse errors; self host failures through `SelfAgentId` are
 defects. Read again after a fork rather than relying on a previously saved identity.
 
 ## Ephemeral and HTTP Cases
 
-- A durable agent client exposes `get`, `newPhantom`, and `getPhantom`.
-- An ephemeral agent client exposes only `newPhantom` and `getPhantom`; it cannot be addressed by
-  agent id fields alone and its state is not durable. Unlike durable `newPhantom`, ephemeral
+- A durable actor client exposes `get`, `newPhantom`, and `getPhantom`.
+- An ephemeral actor client exposes only `newPhantom` and `getPhantom`; it cannot be addressed by
+  actor id fields alone and its state is not durable. Unlike durable `newPhantom`, ephemeral
   `newPhantom` returns an `EphemeralRemoteAgent` directly, without a `phantomId` property. Its
   awaited method calls return `{ value, metadata }`. Do not use the durable save-and-reconnect
   example to capture a UUID from an ephemeral handle.
@@ -220,9 +220,9 @@ UUID to the handler.
 
 ## Key Constraints
 
-- Two `newPhantom` calls with identical agent id records produce independent identities.
-- `client.get` with the same agent id record reaches the same regular durable agent.
-- Phantom and regular instances with identical agent id records do not share state.
+- Two `newPhantom` calls with identical actor id records produce independent identities.
+- `client.get` with the same actor id record reaches the same regular durable actor.
+- Phantom and regular instances with identical actor id records do not share state.
 - `phantomId` is a lowercase hyphenated UUID string; pass it directly to `getPhantom`.
 - Keep remote inputs as named records and execute RPC by yielding the returned Effects.
 - Do not invent `getOwnPhantomId`, positional client constructors, or Promise-based wrappers.
