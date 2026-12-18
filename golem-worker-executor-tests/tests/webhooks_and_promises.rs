@@ -972,6 +972,61 @@ async fn a_delivery_that_loses_to_a_close_during_its_upload_deletes_its_request(
 
 #[test]
 #[timeout("4m")]
+async fn a_promise_send_that_loses_to_a_concurrent_send_deletes_its_value(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let blobs = Arc::new(PayloadBlobs::default());
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "concurrent-promise-owner",
+        external_payloads(&blobs),
+    )
+    .await?;
+    let stored = blobs.stored(&owner.id.agent_id);
+
+    *blobs.pause_next_upload.lock().unwrap() = Some(owner.id.agent_id);
+    let (losing, winning) = tokio::join!(owner.send(promise_value(1)), async {
+        within(
+            WAIT,
+            "the upload of the first value",
+            blobs.upload_paused.notified(),
+        )
+        .await?;
+        let winning = owner.send(promise_value(2)).await;
+        blobs.release_upload.notify_one();
+        anyhow::Ok(winning?)
+    });
+
+    assert_eq!(
+        winning?,
+        SendOutcome::Accepted,
+        "the second send wins while the first one uploads"
+    );
+    assert_eq!(
+        losing?,
+        SendOutcome::Refused(SendRefusal::PromiseAlreadySent)
+    );
+    assert_eq!(
+        blobs.stored(&owner.id.agent_id).difference(&stored).count(),
+        1,
+        "the losing send deleted its value, and the winning value stays"
+    );
+    assert_eq!(
+        owner.stored_promise_values().await,
+        vec![SchemaValue::U64(2)],
+        "the stored value is the winning one, and it reads"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
 async fn a_never_live_fork_answers_a_known_delivery_and_refuses_fresh_sends(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,

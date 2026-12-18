@@ -1812,7 +1812,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .append_delivery(invocation_id, invocation, target, &mut uploaded)
                     .await;
                 if let Some(entry) = uploaded {
-                    self.delete_unappended_delivery(entry).await;
+                    self.delete_unappended_send(entry).await;
                 }
                 result
             }
@@ -1860,9 +1860,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                     .map_err(WorkerExecutorError::runtime)?;
                 let entry = OplogEntry::promise_completed(number, value);
-                self.state_actor
-                    .append_send(entry, target, self.lock_for_send().await?)
-                    .await
+                let instance_guard = match self.lock_for_send().await {
+                    Ok(instance_guard) => instance_guard,
+                    Err(error) => {
+                        self.delete_unappended_send(entry).await;
+                        return Err(error);
+                    }
+                };
+                // A failed append can still have stored the value, so only a decided refusal
+                // deletes it.
+                let outcome = self
+                    .state_actor
+                    .append_send(entry.clone(), target, instance_guard)
+                    .await?;
+                if outcome != SendOutcome::Accepted {
+                    self.delete_unappended_send(entry).await;
+                }
+                Ok(outcome)
             }
         }
     }
@@ -1942,11 +1956,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    /// Deletes the external request of a delivery that no append stored, so a refused delivery
-    /// leaves no payload behind.
-    async fn delete_unappended_delivery(&self, entry: OplogEntry) {
+    /// Deletes the external payload of a send that no append stored, the request of a webhook
+    /// delivery or the value of a promise send, so a refused send leaves no payload behind.
+    async fn delete_unappended_send(&self, entry: OplogEntry) {
         if let OplogEntry::PendingAgentInvocation {
             payload:
+                OplogPayload::External {
+                    payload_id,
+                    md5_hash,
+                    ..
+                },
+            ..
+        }
+        | OplogEntry::PromiseCompleted {
+            value:
                 OplogPayload::External {
                     payload_id,
                     md5_hash,
@@ -1959,7 +1982,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             warn!(
                 agent_id = %self.owned_agent_id,
                 error = %error,
-                "Failed to delete the request of a delivery that was not stored"
+                "Failed to delete the payload of a send that was not stored"
             );
         }
     }
