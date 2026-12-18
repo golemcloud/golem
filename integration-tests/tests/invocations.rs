@@ -153,7 +153,7 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
                 tool: None,
                 provision: None,
                 binding: Some(Default::default()),
-                initial_permissions: None,
+                initial_permissions: Some(Default::default()),
                 components: Some([caller.component_name.clone()].into()),
                 agents: None,
             },
@@ -186,6 +186,7 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
             format!("component({prefix}/*) @ {grantee} : view : *"),
             format!("agent({prefix}/*/*) @ {grantee} : view : *"),
             format!("agent({prefix}/*/*) @ {grantee} : invoke : *"),
+            format!("tool({prefix}/streaming) @ {grantee} : invoke : *"),
         ],
     )
     .await?;
@@ -237,7 +238,9 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     let ToolInvocationReceipt {
         invocation_id: id,
         body: receipt,
-    } = invoke(&user.token, false).await?;
+    } = invoke(&user.token, false)
+        .await
+        .map_err(|err| anyhow!("owner standalone invocation: {err}"))?;
     // Completed standalone invocation → public tool owner and identical result after restart.
     assert_eq!(
         id,
@@ -267,7 +270,9 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     let ToolInvocationReceipt {
         invocation_id: other_id,
         ..
-    } = invoke(&other.token, false).await?;
+    } = invoke(&other.token, false)
+        .await
+        .map_err(|err| anyhow!("other-user standalone invocation: {err}"))?;
     assert_ne!(other_id, id);
     assert_eq!(
         other_client
@@ -288,7 +293,9 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     let ToolInvocationReceipt {
         invocation_id: hosted_id,
         ..
-    } = invoke(&user.token, true).await?;
+    } = invoke(&user.token, true)
+        .await
+        .map_err(|err| anyhow!("owner hosted invocation: {err}"))?;
     assert!(hosted_id.starts_with(&format!("{}.", agent.agent_id)));
     let hosted = list_invocations(
         &client,
@@ -398,6 +405,11 @@ async fn verify_invocation_history_after_tool_removal(
             )
             .await?;
         assert_eq!(found.invocations[0].invocation_id, expected);
+        let (status, code) = if owner.is_some() {
+            (400, error_code::TYPE_CHECKER_ERROR)
+        } else {
+            (404, error_code::INVOCATION_NOT_FOUND)
+        };
         assert_api_error(
             &client
                 .lookup_invocations(
@@ -409,8 +421,8 @@ async fn verify_invocation_history_after_tool_removal(
                     "shared-key",
                 )
                 .await,
-            400,
-            error_code::TYPE_CHECKER_ERROR,
+            status,
+            code,
         );
     }
     Ok(())
