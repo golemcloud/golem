@@ -19,29 +19,48 @@ use crate::Tracing;
 use crate::background_work::FlakyHttpServer;
 use crate::fork::start_with_local_resume_and_snapshot_policy;
 use async_trait::async_trait;
+use futures::StreamExt;
+use golem_api_grpc::proto::golem::worker::v1::CompletePromiseRequest;
 use golem_api_grpc::proto::golem::worker::{
-    InputStreamItem, InvocationRequest, StreamDirection, StreamEnd, StreamTerminalAuthor,
-    input_stream_item, invocation_request, invocation_response, invocation_session_result,
+    AgentInvocationMode, InputStreamItem, InvocationRequest, StreamDirection, StreamEnd,
+    StreamTerminalAuthor, input_stream_item, invocation_request, invocation_response,
+    invocation_session_result,
 };
-use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
+use golem_common::model::agent_secret::{
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
+};
+use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, ScopeCard, parse_polymorphic_permission};
 use golem_common::model::component::ComponentDto;
-use golem_common::model::agent::AgentTypeName;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::types::SerializableWebsocketReconstructionPolicy;
 use golem_common::model::oplog::{
-    HostRequestBlobStoreWriteData, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
-    PublicOplogEntryWithIndex,
+    HostRequestBlobStoreWriteData, HostRequestKVBucket, HostRequestKVBucketAndKeySizePairs,
+    HostRequestKVBucketAndKeys, HostRequestKVBucketKeyAndSize, HostRequestKVCacheKey,
+    HostRequestKVCacheKeyAndTtl, HostRequestKVCacheKeyValueAndTtl, HostRequestSecretReveal,
+    HostRequestWebsocketConnect, HostResponseSecretRevealed, OplogEntry, OplogIndex,
+    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::quota::{
-    EnforcementAction, LeaseEpoch, ReserveResult, ResourceConcurrencyLimit, ResourceDefinitionId,
-    ResourceLimit, ResourceName,
+    EnforcementAction, LeaseEpoch, Reservation, ReserveResult, ResourceConcurrencyLimit,
+    ResourceDefinitionId, ResourceLimit, ResourceName,
 };
+use golem_common::model::{AgentFingerprint, AgentId, AgentStatus};
 use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
 use golem_common::model::{Pod, RoutingTable, ShardEpoch, ShardId};
-use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
+use golem_common::schema::schema_type::SchemaType;
+use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
+use golem_common::schema::{
+    FromSchema, IntoTypedSchemaValue, SchemaGraph, SchemaValue, TypedSchemaValue,
+    build_input_record,
+};
 use golem_common::{agent_key, data_value};
 use golem_service_base::clients::shard_manager::{
     BatchRenewalEntry, ExecutorEndpoint, QuotaError, ShardLease, ShardLeaseError, ShardManager,
@@ -50,6 +69,7 @@ use golem_service_base::clients::shard_manager::{
 use golem_service_base::custom_api::AgentWebhookId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::AgentDeploymentDetails;
+use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::quota_lease::{PendingReservation, QuotaLease};
 use golem_service_base::storage::blob::{
@@ -58,22 +78,26 @@ use golem_service_base::storage::blob::{
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
-use golem_test_framework::dsl::{GATE_TIMEOUT, WorkerLogEventStream, poll_until, within};
-use golem_test_framework::oplog::{Count, OplogRules, OplogShape, OplogView};
+use golem_test_framework::dsl::{
+    CALL_TIMEOUT, GATE_TIMEOUT, WorkerLogEventStream, poll_until, within,
+};
+use golem_test_framework::oplog::{CallRecord, Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::{QuotaServiceConfig, SnapshotPolicy};
 use golem_worker_executor::services::quota::{GrpcQuotaService, QuotaService};
 use golem_worker_executor::services::quota::{LeaseInterest, QuotaAllocation, QuotaSettlement};
+use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
 use golem_worker_executor::services::{HasPromiseService, UsesAllDeps};
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
+use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::component_service_outage::ComponentServiceOutage;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, EmulatedWorkerService, LastUniqueId,
-    PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    PrecompiledComponent, RpcDecorator, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, WrappedBlobStorage, callers, fake_ownership, start,
     start_with_overrides,
 };
@@ -87,8 +111,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -115,8 +141,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-macro_rules! agent_type_discovery_test {
-    ($name:ident, $scenario:literal, $lookup:literal) => {
+/// Declares a test of the shared `agent_sdk_rust` guest that runs `scenario` with the given
+/// variants.
+macro_rules! rust_guest_test {
+    ($name:ident, $scenario:ident($($variant:expr),* $(,)?)) => {
         #[test]
         #[timeout("180s")]
         async fn $name(
@@ -125,306 +153,334 @@ macro_rules! agent_type_discovery_test {
             #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
             _tracing: &Tracing,
         ) -> anyhow::Result<()> {
-            agent_type_discovery_scenario($scenario, $lookup, last_unique_id, deps, guest).await
+            $scenario($($variant,)* last_unique_id, deps, guest).await
         }
     };
 }
 
-agent_type_discovery_test!(agent_type_discovery_live, "live", "all");
-agent_type_discovery_test!(
+/// The interval at which a test polls for an observation that has no notification.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// A retry delay that keeps a retrying call in its backoff for the rest of the test.
+const PARKED_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Declares a test of [`a_held_import_yields_to_a_sibling_and_replays`] for one import and one
+/// scenario.
+macro_rules! held_import_test {
+    ($name:ident, $import:ident, $scenario:ident) => {
+        rust_guest_test!(
+            $name,
+            a_held_import_yields_to_a_sibling_and_replays(
+                HeldImport::$import,
+                HeldCallScenario::$scenario
+            )
+        );
+    };
+}
+
+held_import_test!(agent_type_discovery_live, AllAgentTypes, Live);
+held_import_test!(
     agent_type_discovery_pending_restart,
-    "pending-restart",
-    "all"
+    AllAgentTypes,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     agent_type_discovery_completed_restart,
-    "completed-restart",
-    "all"
+    AllAgentTypes,
+    CompletedRestart
 );
-agent_type_discovery_test!(agent_type_discovery_dropped, "dropped", "all");
-agent_type_discovery_test!(agent_type_named_live, "live", "named");
-agent_type_discovery_test!(agent_type_named_pending_restart, "pending-restart", "named");
-agent_type_discovery_test!(
+held_import_test!(agent_type_discovery_dropped, AllAgentTypes, Dropped);
+held_import_test!(agent_type_named_live, AgentTypeByName, Live);
+held_import_test!(
+    agent_type_named_pending_restart,
+    AgentTypeByName,
+    PendingRestart
+);
+held_import_test!(
     agent_type_named_completed_restart,
-    "completed-restart",
-    "named"
+    AgentTypeByName,
+    CompletedRestart
 );
-agent_type_discovery_test!(agent_type_named_dropped, "dropped", "named");
-agent_type_discovery_test!(agent_type_by_id_live, "live", "by-id");
-agent_type_discovery_test!(agent_type_by_id_pending_restart, "pending-restart", "by-id");
-agent_type_discovery_test!(
+held_import_test!(agent_type_named_dropped, AgentTypeByName, Dropped);
+held_import_test!(agent_type_by_id_live, AgentTypeOfAgent, Live);
+held_import_test!(
+    agent_type_by_id_pending_restart,
+    AgentTypeOfAgent,
+    PendingRestart
+);
+held_import_test!(
     agent_type_by_id_completed_restart,
-    "completed-restart",
-    "by-id"
+    AgentTypeOfAgent,
+    CompletedRestart
 );
-agent_type_discovery_test!(agent_type_by_id_dropped, "dropped", "by-id");
-agent_type_discovery_test!(keyed_agent_lookup_live, "live", "keyed");
-agent_type_discovery_test!(
+held_import_test!(agent_type_by_id_dropped, AgentTypeOfAgent, Dropped);
+held_import_test!(keyed_agent_lookup_live, KeyedLookup, Live);
+held_import_test!(
     keyed_agent_lookup_pending_restart,
-    "pending-restart",
-    "keyed"
+    KeyedLookup,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     keyed_agent_lookup_completed_restart,
-    "completed-restart",
-    "keyed"
+    KeyedLookup,
+    CompletedRestart
 );
-agent_type_discovery_test!(keyed_agent_lookup_dropped, "dropped", "keyed");
-agent_type_discovery_test!(keyed_agent_lookup_end_receipt_live, "live", "keyed-end");
-agent_type_discovery_test!(
+held_import_test!(keyed_agent_lookup_dropped, KeyedLookup, Dropped);
+held_import_test!(
+    keyed_agent_lookup_end_receipt_live,
+    KeyedLookupEndReceipt,
+    Live
+);
+held_import_test!(
     keyed_agent_lookup_end_receipt_pending_restart,
-    "pending-restart",
-    "keyed-end"
+    KeyedLookupEndReceipt,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     keyed_agent_lookup_end_receipt_completed_restart,
-    "completed-restart",
-    "keyed-end"
+    KeyedLookupEndReceipt,
+    CompletedRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     keyed_agent_lookup_end_receipt_dropped,
-    "dropped",
-    "keyed-end"
+    KeyedLookupEndReceipt,
+    Dropped
 );
-agent_type_discovery_test!(
+held_import_test!(
     keyed_agent_lookup_missing_end_restart,
-    "pending-restart",
-    "keyed-lost-end"
+    KeyedLookupLostEnd,
+    PendingRestart
 );
-agent_type_discovery_test!(rpc_upsert_binding_live, "live", "rpc-upsert");
-agent_type_discovery_test!(
+held_import_test!(rpc_upsert_binding_live, RpcUpsert, Live);
+held_import_test!(
     rpc_upsert_binding_pending_restart,
-    "pending-restart",
-    "rpc-upsert"
+    RpcUpsert,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     rpc_upsert_binding_completed_restart,
-    "completed-restart",
-    "rpc-upsert"
+    RpcUpsert,
+    CompletedRestart
 );
-agent_type_discovery_test!(rpc_upsert_binding_dropped, "dropped", "rpc-upsert");
-agent_type_discovery_test!(rpc_upsert_prelude_live, "live", "rpc-upsert-prelude");
-agent_type_discovery_test!(
+held_import_test!(rpc_upsert_binding_dropped, RpcUpsert, Dropped);
+held_import_test!(rpc_upsert_prelude_live, RpcUpsertPrelude, Live);
+held_import_test!(
     rpc_upsert_prelude_pending_restart,
-    "pending-restart",
-    "rpc-upsert-prelude"
+    RpcUpsertPrelude,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     rpc_upsert_prelude_completed_restart,
-    "completed-restart",
-    "rpc-upsert-prelude"
+    RpcUpsertPrelude,
+    CompletedRestart
 );
-agent_type_discovery_test!(rpc_upsert_prelude_dropped, "dropped", "rpc-upsert-prelude");
-agent_type_discovery_test!(
+held_import_test!(rpc_upsert_prelude_dropped, RpcUpsertPrelude, Dropped);
+held_import_test!(
     rpc_upsert_binding_missing_end_restart,
-    "pending-restart",
-    "rpc-upsert-lost-end"
+    RpcUpsertLostEnd,
+    PendingRestart
 );
-agent_type_discovery_test!(rpc_get_by_id_binding_live, "live", "rpc-get-by-id");
-agent_type_discovery_test!(
+held_import_test!(rpc_get_by_id_binding_live, RpcGetById, Live);
+held_import_test!(
     rpc_get_by_id_binding_pending_restart,
-    "pending-restart",
-    "rpc-get-by-id"
+    RpcGetById,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     rpc_get_by_id_binding_completed_restart,
-    "completed-restart",
-    "rpc-get-by-id"
+    RpcGetById,
+    CompletedRestart
 );
-agent_type_discovery_test!(rpc_get_by_id_binding_dropped, "dropped", "rpc-get-by-id");
-agent_type_discovery_test!(rpc_bind_self_binding_live, "live", "rpc-bind-self");
-agent_type_discovery_test!(
+held_import_test!(rpc_get_by_id_binding_dropped, RpcGetById, Dropped);
+held_import_test!(rpc_bind_self_binding_live, RpcBindSelf, Live);
+held_import_test!(
     rpc_bind_self_binding_pending_restart,
-    "pending-restart",
-    "rpc-bind-self"
+    RpcBindSelf,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     rpc_bind_self_binding_completed_restart,
-    "completed-restart",
-    "rpc-bind-self"
+    RpcBindSelf,
+    CompletedRestart
 );
-agent_type_discovery_test!(rpc_bind_self_binding_dropped, "dropped", "rpc-bind-self");
-agent_type_discovery_test!(
+held_import_test!(rpc_bind_self_binding_dropped, RpcBindSelf, Dropped);
+held_import_test!(
     rpc_bind_self_binding_missing_end_restart,
-    "pending-restart",
-    "rpc-bind-self-lost-end"
+    RpcBindSelfLostEnd,
+    PendingRestart
 );
-agent_type_discovery_test!(api_resolve_component_live, "live", "api-resolve-component");
-agent_type_discovery_test!(
+held_import_test!(api_resolve_component_live, ApiResolveComponentId, Live);
+held_import_test!(
     api_resolve_component_pending_restart,
-    "pending-restart",
-    "api-resolve-component"
+    ApiResolveComponentId,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     api_resolve_component_completed_restart,
-    "completed-restart",
-    "api-resolve-component"
+    ApiResolveComponentId,
+    CompletedRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     api_resolve_component_dropped,
-    "dropped",
-    "api-resolve-component"
+    ApiResolveComponentId,
+    Dropped
 );
-agent_type_discovery_test!(api_self_metadata_live, "live", "api-self-metadata");
-agent_type_discovery_test!(
+held_import_test!(api_self_metadata_live, ApiSelfMetadata, Live);
+held_import_test!(
     api_self_metadata_pending_restart,
-    "pending-restart",
-    "api-self-metadata"
+    ApiSelfMetadata,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     api_self_metadata_completed_restart,
-    "completed-restart",
-    "api-self-metadata"
+    ApiSelfMetadata,
+    CompletedRestart
 );
-agent_type_discovery_test!(api_self_metadata_dropped, "dropped", "api-self-metadata");
-agent_type_discovery_test!(api_agent_metadata_live, "live", "api-agent-metadata");
-agent_type_discovery_test!(
+held_import_test!(api_self_metadata_dropped, ApiSelfMetadata, Dropped);
+held_import_test!(api_agent_metadata_live, ApiAgentMetadata, Live);
+held_import_test!(
     api_agent_metadata_pending_restart,
-    "pending-restart",
-    "api-agent-metadata"
+    ApiAgentMetadata,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     api_agent_metadata_completed_restart,
-    "completed-restart",
-    "api-agent-metadata"
+    ApiAgentMetadata,
+    CompletedRestart
 );
-agent_type_discovery_test!(api_agent_metadata_dropped, "dropped", "api-agent-metadata");
-agent_type_discovery_test!(api_get_agents_next_live, "live", "api-get-next");
-agent_type_discovery_test!(
+held_import_test!(api_agent_metadata_dropped, ApiAgentMetadata, Dropped);
+held_import_test!(api_get_agents_next_live, ApiGetAgentsNext, Live);
+held_import_test!(
     api_get_agents_next_pending_restart,
-    "pending-restart",
-    "api-get-next"
+    ApiGetAgentsNext,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     api_get_agents_next_completed_restart,
-    "completed-restart",
-    "api-get-next"
+    ApiGetAgentsNext,
+    CompletedRestart
 );
-agent_type_discovery_test!(api_get_agents_next_dropped, "dropped", "api-get-next");
-agent_type_discovery_test!(api_get_oplog_next_live, "live", "api-get-oplog-next");
-agent_type_discovery_test!(
+held_import_test!(api_get_agents_next_dropped, ApiGetAgentsNext, Dropped);
+held_import_test!(api_get_oplog_next_live, ApiGetOplogNext, Live);
+held_import_test!(
     api_get_oplog_next_pending_restart,
-    "pending-restart",
-    "api-get-oplog-next"
+    ApiGetOplogNext,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     api_get_oplog_next_completed_restart,
-    "completed-restart",
-    "api-get-oplog-next"
+    ApiGetOplogNext,
+    CompletedRestart
 );
-agent_type_discovery_test!(api_get_oplog_next_dropped, "dropped", "api-get-oplog-next");
-agent_type_discovery_test!(api_search_oplog_next_live, "live", "api-search-oplog-next");
-agent_type_discovery_test!(
+held_import_test!(api_get_oplog_next_dropped, ApiGetOplogNext, Dropped);
+held_import_test!(api_search_oplog_next_live, ApiSearchOplogNext, Live);
+held_import_test!(
     api_search_oplog_next_pending_restart,
-    "pending-restart",
-    "api-search-oplog-next"
+    ApiSearchOplogNext,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     api_search_oplog_next_completed_restart,
-    "completed-restart",
-    "api-search-oplog-next"
+    ApiSearchOplogNext,
+    CompletedRestart
 );
-agent_type_discovery_test!(
-    api_search_oplog_next_dropped,
-    "dropped",
-    "api-search-oplog-next"
-);
-agent_type_discovery_test!(api_enrich_oplog_live, "live", "api-enrich-oplog");
-agent_type_discovery_test!(
+held_import_test!(api_search_oplog_next_dropped, ApiSearchOplogNext, Dropped);
+held_import_test!(api_enrich_oplog_live, ApiEnrichOplogEntries, Live);
+held_import_test!(
     api_enrich_oplog_pending_restart,
-    "pending-restart",
-    "api-enrich-oplog"
+    ApiEnrichOplogEntries,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     api_enrich_oplog_completed_restart,
-    "completed-restart",
-    "api-enrich-oplog"
+    ApiEnrichOplogEntries,
+    CompletedRestart
 );
-agent_type_discovery_test!(api_enrich_oplog_dropped, "dropped", "api-enrich-oplog");
-agent_type_discovery_test!(
+held_import_test!(api_enrich_oplog_dropped, ApiEnrichOplogEntries, Dropped);
+held_import_test!(
     durable_stream_reader_open_live,
-    "live",
-    "stream-reader-open"
+    DurableStreamReaderOpen,
+    Live
 );
-agent_type_discovery_test!(
+held_import_test!(
     durable_stream_reader_open_pending_restart,
-    "pending-restart",
-    "stream-reader-open"
+    DurableStreamReaderOpen,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     durable_stream_reader_open_completed_restart,
-    "completed-restart",
-    "stream-reader-open"
+    DurableStreamReaderOpen,
+    CompletedRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     durable_stream_reader_open_dropped,
-    "dropped",
-    "stream-reader-open"
+    DurableStreamReaderOpen,
+    Dropped
 );
-agent_type_discovery_test!(
+held_import_test!(
     durable_stream_writer_open_live,
-    "live",
-    "stream-writer-open"
+    DurableStreamWriterOpen,
+    Live
 );
-agent_type_discovery_test!(
+held_import_test!(
     durable_stream_writer_open_pending_restart,
-    "pending-restart",
-    "stream-writer-open"
+    DurableStreamWriterOpen,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     durable_stream_writer_open_completed_restart,
-    "completed-restart",
-    "stream-writer-open"
+    DurableStreamWriterOpen,
+    CompletedRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     durable_stream_writer_open_dropped,
-    "dropped",
-    "stream-writer-open"
+    DurableStreamWriterOpen,
+    Dropped
 );
-agent_type_discovery_test!(tool_get_all_tools_live, "live", "tool-all");
-agent_type_discovery_test!(
+held_import_test!(tool_get_all_tools_live, ToolGetAllTools, Live);
+held_import_test!(
     tool_get_all_tools_pending_restart,
-    "pending-restart",
-    "tool-all"
+    ToolGetAllTools,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     tool_get_all_tools_completed_restart,
-    "completed-restart",
-    "tool-all"
+    ToolGetAllTools,
+    CompletedRestart
 );
-agent_type_discovery_test!(tool_get_all_tools_dropped, "dropped", "tool-all");
-agent_type_discovery_test!(tool_get_tool_live, "live", "tool-get");
-agent_type_discovery_test!(tool_get_tool_pending_restart, "pending-restart", "tool-get");
-agent_type_discovery_test!(
+held_import_test!(tool_get_all_tools_dropped, ToolGetAllTools, Dropped);
+held_import_test!(tool_get_tool_live, ToolGetTool, Live);
+held_import_test!(tool_get_tool_pending_restart, ToolGetTool, PendingRestart);
+held_import_test!(
     tool_get_tool_completed_restart,
-    "completed-restart",
-    "tool-get"
+    ToolGetTool,
+    CompletedRestart
 );
-agent_type_discovery_test!(tool_get_tool_dropped, "dropped", "tool-get");
-agent_type_discovery_test!(tool_create_stdin_live, "live", "tool-create-stdin");
-agent_type_discovery_test!(
+held_import_test!(tool_get_tool_dropped, ToolGetTool, Dropped);
+held_import_test!(tool_create_stdin_live, ToolCreateStdin, Live);
+held_import_test!(
     tool_create_stdin_pending_restart,
-    "pending-restart",
-    "tool-create-stdin"
+    ToolCreateStdin,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     tool_create_stdin_completed_restart,
-    "completed-restart",
-    "tool-create-stdin"
+    ToolCreateStdin,
+    CompletedRestart
 );
-agent_type_discovery_test!(tool_create_stdin_dropped, "dropped", "tool-create-stdin");
-agent_type_discovery_test!(tool_create_output_live, "live", "tool-create-output");
-agent_type_discovery_test!(
+held_import_test!(tool_create_stdin_dropped, ToolCreateStdin, Dropped);
+held_import_test!(tool_create_output_live, ToolCreateOutput, Live);
+held_import_test!(
     tool_create_output_pending_restart,
-    "pending-restart",
-    "tool-create-output"
+    ToolCreateOutput,
+    PendingRestart
 );
-agent_type_discovery_test!(
+held_import_test!(
     tool_create_output_completed_restart,
-    "completed-restart",
-    "tool-create-output"
+    ToolCreateOutput,
+    CompletedRestart
 );
-agent_type_discovery_test!(tool_create_output_dropped, "dropped", "tool-create-output");
+held_import_test!(tool_create_output_dropped, ToolCreateOutput, Dropped);
 
 #[derive(Default)]
 struct UpsertDemands {
@@ -433,12 +489,12 @@ struct UpsertDemands {
 }
 
 struct ObservedUpsertDemand {
-    inner: Box<dyn golem_worker_executor::services::rpc::RpcDemand>,
+    inner: Box<dyn RpcDemand>,
     dropped: Arc<AtomicUsize>,
 }
 
-impl golem_worker_executor::services::rpc::RpcDemand for ObservedUpsertDemand {
-    fn fingerprint(&self) -> golem_common::model::AgentFingerprint {
+impl RpcDemand for ObservedUpsertDemand {
+    fn fingerprint(&self) -> AgentFingerprint {
         self.inner.fingerprint()
     }
 }
@@ -450,22 +506,22 @@ impl Drop for ObservedUpsertDemand {
 }
 
 #[async_trait]
-impl golem_worker_executor_test_utils::RpcDecorator for UpsertDemands {
+impl RpcDecorator for UpsertDemands {
     async fn create_and_initialize(
         &self,
-        inner: &dyn golem_worker_executor::services::rpc::Rpc,
-        target: golem_worker_executor::worker::target::ResolvedTarget,
+        inner: &dyn Rpc,
+        target: ResolvedTarget,
         exclusive: bool,
         self_created_by: AccountId,
-        self_agent_id: &golem_common::model::AgentId,
+        self_agent_id: &AgentId,
         self_env: &[(String, String)],
-        self_stack: golem_common::model::invocation_context::InvocationContextStack,
-        caller: &golem_common::model::caller::Caller,
+        self_stack: InvocationContextStack,
+        caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
-        config: Vec<golem_common::model::agent::AgentConfigEntryDto>,
+        config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
-    ) -> Result<Box<dyn golem_worker_executor::services::rpc::RpcDemand>, WorkerExecutorError> {
+    ) -> Result<Box<dyn RpcDemand>, WorkerExecutorError> {
         assert!(!exclusive, "upsert must not require an absent keyed agent");
         let inner = inner
             .create_and_initialize(
@@ -518,7 +574,6 @@ async fn rpc_upsert_initialization_scenario(
     deps: &WorkerExecutorTestDependencies,
     guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_worker_executor_test_utils::RpcDecorator;
     let context = TestContext::new(last_unique_id);
     let demands = Arc::new(UpsertDemands::default());
     let executor = start_with_overrides(
@@ -571,7 +626,7 @@ async fn rpc_upsert_initialization_scenario(
         .input(args.clone())?
         .idempotency_key(&key)
         .with_request_key()
-        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .mode(AgentInvocationMode::Schedule)
         .build()?;
     executor.invoke_agent_session(request).await?;
     within(
@@ -657,7 +712,7 @@ async fn rpc_upsert_initialization_scenario(
         .await?;
     poll_until(
         GATE_TIMEOUT,
-        Duration::from_millis(10),
+        POLL_INTERVAL,
         "actual RPC demand release",
         || async {
             let dropped = demands.dropped.load(Ordering::SeqCst);
@@ -679,13 +734,674 @@ async fn rpc_upsert_initialization_scenario(
     Ok(())
 }
 
-async fn agent_type_discovery_scenario(
-    scenario: &str,
-    lookup: &str,
+/// What happens to a host call while the test holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldCallScenario {
+    /// The call completes on the running executor.
+    Live,
+    /// The executor restarts while the call is held; the call completes after reconstruction.
+    PendingRestart,
+    /// The call completes, then the executor restarts and replays it.
+    CompletedRestart,
+    /// The guest drops the future of the held call; the call completes as retained work.
+    Dropped,
+}
+
+impl HeldCallScenario {
+    fn drops_the_call(self) -> bool {
+        self == Self::Dropped
+    }
+
+    fn restarts_while_pending(self) -> bool {
+        self == Self::PendingRestart
+    }
+
+    /// Whether the executor restarts after the call completed and replays its history.
+    fn replays_completed_history(self) -> bool {
+        matches!(self, Self::CompletedRestart | Self::Dropped)
+    }
+
+    /// The live attempts of a call held before its effect: a restart while it is held makes the
+    /// recovered call attempt the effect again.
+    fn live_attempts(self) -> usize {
+        1 + usize::from(self.restarts_while_pending())
+    }
+
+    async fn restart_if_pending(
+        self,
+        executor: TestWorkerExecutor,
+    ) -> anyhow::Result<TestWorkerExecutor> {
+        if self.restarts_while_pending() {
+            executor.restart(Teardown::Drop).await
+        } else {
+            Ok(executor)
+        }
+    }
+}
+
+/// How a held-call scenario addresses its agent after starting it.
+#[derive(Clone, Copy)]
+enum Addressing {
+    ById,
+    ByKey,
+}
+
+/// The `SharedTally` agent of a held-call scenario.
+struct HeldCallAgent {
+    component: ComponentDto,
+    key: ParsedAgentKey,
+    id: OwnedAgentId,
+    addressing: Addressing,
+    /// The prefix of the guest's progress lines, such as `oplog commit`.
+    progress: &'static str,
+}
+
+impl HeldCallAgent {
+    async fn start(
+        executor: &TestWorkerExecutor,
+        context: &TestContext,
+        guest: &PrecompiledComponent,
+        component_name: Option<&str>,
+        addressing: Addressing,
+        progress: &'static str,
+    ) -> anyhow::Result<Self> {
+        let component = executor.component_dep(&context.default_environment_id, guest);
+        let component = match component_name {
+            Some(name) => component.name(name),
+            None => component,
+        }
+        .store()
+        .await?;
+        let key = agent_key!("SharedTally", context.redis_prefix());
+        let id = executor.start_agent(&component.id, key.clone()).await?;
+        Ok(Self {
+            component,
+            key,
+            id,
+            addressing,
+            progress,
+        })
+    }
+
+    async fn create_release(&self, executor: &TestWorkerExecutor) -> anyhow::Result<PromiseId> {
+        executor
+            .invoke_and_await_typed(&self.component, &self.key, "create_release", data_value!())
+            .await
+    }
+
+    /// The promise whose completion makes the guest drop its held call, in the scenario that
+    /// drops it.
+    async fn cancel_promise(
+        &self,
+        executor: &TestWorkerExecutor,
+        scenario: HeldCallScenario,
+    ) -> anyhow::Result<Option<PromiseId>> {
+        if scenario.drops_the_call() {
+            Ok(Some(self.create_release(executor).await?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Schedules `method` without waiting for its result.
+    async fn schedule(
+        &self,
+        executor: &TestWorkerExecutor,
+        key: &IdempotencyKey,
+        method: &str,
+        args: TypedSchemaValue,
+    ) -> anyhow::Result<()> {
+        let request = executor
+            .invocation(&self.component, method)
+            .on_agent(&self.id)
+            .with_component_id()
+            .input(args)?
+            .idempotency_key(key)
+            .with_request_key()
+            .mode(AgentInvocationMode::Schedule)
+            .build()?;
+        executor.invoke_agent_session(request).await?;
+        Ok(())
+    }
+
+    async fn invoke<T: FromSchema + Send>(
+        &self,
+        executor: &TestWorkerExecutor,
+        key: Option<&IdempotencyKey>,
+        method: &str,
+        args: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        match (self.addressing, key) {
+            (Addressing::ById, key) => executor
+                .invoke_and_await_agent_by_id(&self.component, &self.id, key, method, args)
+                .await?
+                .into_typed(),
+            (Addressing::ByKey, Some(key)) => {
+                executor
+                    .invoke_and_await_typed_with_key(&self.component, &self.key, key, method, args)
+                    .await
+            }
+            (Addressing::ByKey, None) => {
+                executor
+                    .invoke_and_await_typed(&self.component, &self.key, method, args)
+                    .await
+            }
+        }
+    }
+
+    async fn wait_for_sibling_task(
+        &self,
+        output: &mut impl WorkerLogEventStream,
+    ) -> anyhow::Result<()> {
+        output
+            .wait_for_stdout(
+                &format!("{} sibling task progressed\n", self.progress),
+                GATE_TIMEOUT,
+            )
+            .await
+    }
+
+    /// Checks that a sibling invocation runs to its result while the call is held.
+    async fn assert_sibling_invocation_progresses(
+        &self,
+        executor: &TestWorkerExecutor,
+        amount: u64,
+    ) -> anyhow::Result<()> {
+        let total: u64 = within(
+            GATE_TIMEOUT,
+            format!("a sibling invocation while the {} is held", self.progress),
+            self.invoke(
+                executor,
+                None,
+                "add_when_released",
+                data_value!(Option::<PromiseId>::None, amount),
+            ),
+        )
+        .await??;
+        assert_eq!(
+            total, amount,
+            "the sibling invocation adds while the call is held"
+        );
+        Ok(())
+    }
+
+    /// Completes `cancel`, so the guest drops the future of its held call, and returns the
+    /// result of the invocation under `key`.
+    async fn drop_held_call<T: FromSchema + Send>(
+        &self,
+        executor: &TestWorkerExecutor,
+        output: &mut impl WorkerLogEventStream,
+        cancel: &PromiseId,
+        key: &IdempotencyKey,
+        method: &str,
+        args: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        executor
+            .complete_promise(&self.component.environment_id, cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout(&format!("{} future dropped\n", self.progress), GATE_TIMEOUT)
+            .await?;
+        within(
+            GATE_TIMEOUT,
+            format!(
+                "the dropped {} returns before its retained call",
+                self.progress
+            ),
+            self.invoke(executor, Some(key), method, args),
+        )
+        .await?
+    }
+
+    async fn await_result<T: FromSchema + Send>(
+        &self,
+        executor: &TestWorkerExecutor,
+        key: &IdempotencyKey,
+        method: &str,
+        args: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        within(
+            GATE_TIMEOUT,
+            format!("the {} result", self.progress),
+            self.invoke(executor, Some(key), method, args),
+        )
+        .await?
+    }
+
+    async fn read_total(&self, executor: &TestWorkerExecutor) -> anyhow::Result<u64> {
+        self.invoke(executor, None, "read_total", data_value!())
+            .await
+    }
+
+    /// The oplog with every entry the held call has appended so far.
+    async fn admitted_history(
+        &self,
+        executor: &TestWorkerExecutor,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        executor.commit_oplog(&self.id.agent_id).await?;
+        executor.get_oplog(&self.id, OplogIndex::INITIAL).await
+    }
+
+    /// The oplog once the agent is idle, after checking the settled-history invariants.
+    async fn settled_history(
+        &self,
+        executor: &TestWorkerExecutor,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        executor
+            .wait_for_status(&self.id, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        let history = executor.get_oplog(&self.id, OplogIndex::INITIAL).await?;
+        OplogShape::of(&history).assert_settled();
+        Ok(history)
+    }
+}
+
+/// The `Start` of a held call and the `AgentInvocationStarted` of the invocation that made it.
+struct HeldStart {
+    method_start: OplogIndex,
+    start: PublicOplogEntryWithIndex,
+}
+
+impl HeldStart {
+    /// The single `Start` of `function`, which must belong to the invocation of `method`.
+    fn of(history: &[PublicOplogEntryWithIndex], method: &str, function: &str) -> Self {
+        let method_start = history.method_starts(method)[0].oplog_index;
+        let starts = history.starts_of(function);
+        assert_eq!(starts.len(), 1, "one Start of {function}");
+        assert_started_by(starts[0], method_start);
+        Self {
+            method_start,
+            start: starts[0].clone(),
+        }
+    }
+}
+
+fn assert_started_by(start: &PublicOplogEntryWithIndex, method_start: OplogIndex) {
+    let PublicOplogEntry::Start(entry) = &start.entry else {
+        unreachable!()
+    };
+    assert_eq!(
+        entry.invocation_id.map(|id| id.anchor),
+        Some(method_start),
+        "the Start at {} belongs to the invocation that made the call",
+        start.oplog_index
+    );
+}
+
+/// Checks that a held call completed once and that its result reached the guest exactly when
+/// the guest kept its future.
+fn assert_held_call_completed(call: &CallRecord<'_>, scenario: HeldCallScenario) {
+    assert_eq!(call.ends.len(), 1, "the held call has one End");
+    assert_eq!(
+        call.deliveries.len(),
+        usize::from(!scenario.drops_the_call()),
+        "the result reaches a guest that kept the future"
+    );
+    assert_eq!(
+        call.discards.len(),
+        usize::from(scenario.drops_the_call()),
+        "the result of a dropped future is discarded"
+    );
+    assert!(
+        call.cancellations.is_empty(),
+        "a held call completes and is not cancelled"
+    );
+}
+
+const HOST_RESOLVE_AGENT_TYPE: &str = "golem::rpc::wasm-rpc::resolve-agent-type";
+
+/// The guest method that awaits a [`HeldImport`] beside a sibling task and races it with a
+/// cancellation promise. The test component names it after agent-type discovery, but its
+/// `lookup` argument selects every import of [`HeldImport`].
+const AWAIT_IMPORT_METHOD: &str = "discover_agent_types_with_progress";
+
+/// An async host import that the guest awaits while the test holds it.
+#[derive(Clone, Copy, Debug)]
+enum HeldImport {
+    AllAgentTypes,
+    AgentTypeByName,
+    AgentTypeOfAgent,
+    /// A keyed agent lookup, held in the metadata fetch of its agent-type resolution.
+    KeyedLookup,
+    KeyedLookupEndReceipt,
+    KeyedLookupLostEnd,
+    RpcUpsert,
+    /// An RPC upsert, held in the metadata fetch of its agent-type resolution.
+    RpcUpsertPrelude,
+    RpcUpsertLostEnd,
+    RpcGetById,
+    RpcBindSelf,
+    RpcBindSelfLostEnd,
+    ApiResolveComponentId,
+    ApiSelfMetadata,
+    ApiAgentMetadata,
+    ApiGetAgentsNext,
+    ApiGetOplogNext,
+    ApiSearchOplogNext,
+    ApiEnrichOplogEntries,
+    DurableStreamReaderOpen,
+    DurableStreamWriterOpen,
+    ToolGetAllTools,
+    ToolGetTool,
+    ToolCreateStdin,
+    ToolCreateOutput,
+}
+
+/// Where the test holds an import.
+#[derive(Clone)]
+enum ImportHold {
+    /// Inside the cached component-metadata fetch, before the import has an `End`.
+    MetadataFetch,
+    /// After the `End` of the host function is enqueued, before the guest observes it.
+    EndReceipt(HostFunctionName),
+    /// At the `End` of the host function, whose append fails as a crash before it.
+    LostEnd(HostFunctionName),
+}
+
+/// The agent-type names or IDs that a completed import returns to the guest.
+#[derive(Clone, Copy)]
+enum ImportResult {
+    IncludesSharedTally,
+    SharedTally,
+    Agent,
+    IncludesAgent,
+    Component,
+}
+
+/// The cached component-metadata fetches of one import.
+#[derive(Clone, Copy)]
+enum MetadataFetches {
+    None,
+    /// One fetch before the held `End`; a restart while the `End` is held does not repeat it.
+    One,
+    /// One fetch per live attempt, because the hold is inside the fetch.
+    OnePerAttempt,
+    /// The agent operations read component metadata only for their live permission check, so
+    /// their count is taken as observed; a completed replay must not add to it.
+    AsObserved,
+}
+
+/// The hold of an import, armed before the guest reaches it.
+struct ImportGate {
+    entered: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+impl HeldImport {
+    /// The `lookup` argument of [`AWAIT_IMPORT_METHOD`] that selects the import.
+    fn guest_lookup(self) -> &'static str {
+        match self {
+            Self::AllAgentTypes => "all",
+            Self::AgentTypeByName => "named",
+            Self::AgentTypeOfAgent => "by-id",
+            Self::KeyedLookup | Self::KeyedLookupEndReceipt | Self::KeyedLookupLostEnd => "keyed",
+            Self::RpcUpsert | Self::RpcUpsertPrelude | Self::RpcUpsertLostEnd => "rpc-upsert",
+            Self::RpcGetById => "rpc-get-by-id",
+            Self::RpcBindSelf | Self::RpcBindSelfLostEnd => "rpc-bind-self",
+            Self::ApiResolveComponentId => "api-resolve-component",
+            Self::ApiSelfMetadata => "api-self-metadata",
+            Self::ApiAgentMetadata => "api-agent-metadata",
+            Self::ApiGetAgentsNext => "api-get-next",
+            Self::ApiGetOplogNext => "api-get-oplog-next",
+            Self::ApiSearchOplogNext => "api-search-oplog-next",
+            Self::ApiEnrichOplogEntries => "api-enrich-oplog",
+            Self::DurableStreamReaderOpen => "stream-reader-open",
+            Self::DurableStreamWriterOpen => "stream-writer-open",
+            Self::ToolGetAllTools => "tool-all",
+            Self::ToolGetTool => "tool-get",
+            Self::ToolCreateStdin => "tool-create-stdin",
+            Self::ToolCreateOutput => "tool-create-output",
+        }
+    }
+
+    fn hold(self) -> ImportHold {
+        match self {
+            Self::AllAgentTypes
+            | Self::AgentTypeByName
+            | Self::AgentTypeOfAgent
+            | Self::KeyedLookup
+            | Self::RpcUpsertPrelude => ImportHold::MetadataFetch,
+            Self::KeyedLookupEndReceipt => {
+                ImportHold::EndReceipt(HostFunctionName::GolemAgentLookupAgentId)
+            }
+            Self::KeyedLookupLostEnd => {
+                ImportHold::LostEnd(HostFunctionName::GolemAgentLookupAgentId)
+            }
+            Self::RpcUpsert => ImportHold::EndReceipt(HostFunctionName::GolemRpcWasmRpcUpsert),
+            Self::RpcUpsertLostEnd => ImportHold::LostEnd(HostFunctionName::GolemRpcWasmRpcUpsert),
+            Self::RpcGetById => ImportHold::EndReceipt(HostFunctionName::GolemRpcWasmRpcGetById),
+            Self::RpcBindSelf => ImportHold::EndReceipt(HostFunctionName::GolemRpcWasmRpcBindSelf),
+            Self::RpcBindSelfLostEnd => {
+                ImportHold::LostEnd(HostFunctionName::GolemRpcWasmRpcBindSelf)
+            }
+            Self::ApiResolveComponentId => {
+                ImportHold::EndReceipt(HostFunctionName::GolemApiResolveComponentId)
+            }
+            Self::ApiSelfMetadata => {
+                ImportHold::EndReceipt(HostFunctionName::GolemApiGetSelfMetadata)
+            }
+            Self::ApiAgentMetadata => {
+                ImportHold::EndReceipt(HostFunctionName::GolemApiGetAgentMetadata)
+            }
+            Self::ApiGetAgentsNext => ImportHold::EndReceipt(HostFunctionName::GolemApiGetAgents),
+            Self::ApiGetOplogNext => ImportHold::EndReceipt(HostFunctionName::GolemApiGetOplogNext),
+            Self::ApiSearchOplogNext => {
+                ImportHold::EndReceipt(HostFunctionName::GolemApiSearchOplogNext)
+            }
+            Self::ApiEnrichOplogEntries => {
+                ImportHold::EndReceipt(HostFunctionName::GolemApiEnrichOplogEntries)
+            }
+            Self::DurableStreamReaderOpen => {
+                ImportHold::EndReceipt(HostFunctionName::GolemAgentDurableStreamReaderOpen)
+            }
+            Self::DurableStreamWriterOpen => {
+                ImportHold::EndReceipt(HostFunctionName::GolemAgentDurableStreamWriterOpen)
+            }
+            Self::ToolGetAllTools => ImportHold::EndReceipt(HostFunctionName::GolemToolGetAllTools),
+            Self::ToolGetTool => ImportHold::EndReceipt(HostFunctionName::GolemToolGetTool),
+            Self::ToolCreateStdin => ImportHold::EndReceipt(HostFunctionName::GolemToolCreateStdin),
+            Self::ToolCreateOutput => {
+                ImportHold::EndReceipt(HostFunctionName::GolemToolCreateOutput)
+            }
+        }
+    }
+
+    /// The host function of the `Start` that the test holds.
+    fn held_function(self) -> &'static str {
+        match self {
+            Self::AllAgentTypes => "golem::agent::get_all_agent_types",
+            Self::AgentTypeByName => "golem::agent::get_agent_type",
+            Self::AgentTypeOfAgent => "golem::agent::get_agent_type_by_agent_id",
+            Self::KeyedLookup | Self::RpcUpsertPrelude => HOST_RESOLVE_AGENT_TYPE,
+            Self::KeyedLookupEndReceipt | Self::KeyedLookupLostEnd => {
+                "golem::agent::lookup_agent_id"
+            }
+            Self::RpcUpsert | Self::RpcUpsertLostEnd => "golem::rpc::wasm-rpc::upsert",
+            Self::RpcGetById => "golem::rpc::wasm-rpc::get-by-id",
+            Self::RpcBindSelf | Self::RpcBindSelfLostEnd => "golem::rpc::wasm-rpc::bind-self",
+            Self::ApiResolveComponentId => "golem::api::resolve_component_id",
+            Self::ApiSelfMetadata => "golem::api::get_self_metadata",
+            Self::ApiAgentMetadata => "golem::api::get_agent_metadata",
+            Self::ApiGetAgentsNext => "golem::api::get-agents::get-next",
+            Self::ApiGetOplogNext => "golem::api::get-oplog::get-next",
+            Self::ApiSearchOplogNext => "golem::api::search-oplog::get-next",
+            Self::ApiEnrichOplogEntries => "golem::api::oplog::enrich-oplog-entries",
+            Self::DurableStreamReaderOpen => {
+                "golem::agent::durable-streams::durable-stream-reader::open"
+            }
+            Self::DurableStreamWriterOpen => {
+                "golem::agent::durable-streams::durable-stream-writer::open"
+            }
+            Self::ToolGetAllTools => "golem::tool::host::get_all_tools",
+            Self::ToolGetTool => "golem::tool::host::get_tool",
+            Self::ToolCreateStdin => "golem::tool::host::create-stdin",
+            Self::ToolCreateOutput => "golem::tool::host::create-output",
+        }
+    }
+
+    /// The host function of the effect that follows an agent-type resolution, for an import
+    /// that resolves the agent type first.
+    fn effect_after_resolution(self) -> Option<&'static str> {
+        match self {
+            Self::KeyedLookup | Self::KeyedLookupEndReceipt | Self::KeyedLookupLostEnd => {
+                Some("golem::agent::lookup_agent_id")
+            }
+            Self::RpcUpsert | Self::RpcUpsertPrelude | Self::RpcUpsertLostEnd => {
+                Some("golem::rpc::wasm-rpc::upsert")
+            }
+            _ => None,
+        }
+    }
+
+    fn result(self) -> ImportResult {
+        match self {
+            Self::AllAgentTypes => ImportResult::IncludesSharedTally,
+            Self::AgentTypeByName | Self::AgentTypeOfAgent => ImportResult::SharedTally,
+            Self::ApiResolveComponentId => ImportResult::Component,
+            Self::ApiGetAgentsNext => ImportResult::IncludesAgent,
+            _ => ImportResult::Agent,
+        }
+    }
+
+    fn metadata_fetches(self) -> MetadataFetches {
+        match self {
+            Self::AllAgentTypes
+            | Self::AgentTypeByName
+            | Self::AgentTypeOfAgent
+            | Self::KeyedLookup
+            | Self::RpcUpsertPrelude => MetadataFetches::OnePerAttempt,
+            Self::KeyedLookupEndReceipt
+            | Self::KeyedLookupLostEnd
+            | Self::RpcUpsert
+            | Self::RpcUpsertLostEnd => MetadataFetches::One,
+            Self::ApiSelfMetadata
+            | Self::ApiAgentMetadata
+            | Self::ApiGetAgentsNext
+            | Self::ApiGetOplogNext
+            | Self::ApiSearchOplogNext
+            | Self::ApiEnrichOplogEntries => MetadataFetches::AsObserved,
+            Self::RpcGetById
+            | Self::RpcBindSelf
+            | Self::RpcBindSelfLostEnd
+            | Self::ApiResolveComponentId
+            | Self::DurableStreamReaderOpen
+            | Self::DurableStreamWriterOpen
+            | Self::ToolGetAllTools
+            | Self::ToolGetTool
+            | Self::ToolCreateStdin
+            | Self::ToolCreateOutput => MetadataFetches::None,
+        }
+    }
+
+    fn resolves_component_by_name(self) -> bool {
+        matches!(self, Self::ApiResolveComponentId)
+    }
+
+    /// The name the test stores the component under, for the import that resolves it by name.
+    fn component_name(self, context: &TestContext) -> Option<String> {
+        // The test component service resolves names across every environment of the process.
+        self.resolves_component_by_name()
+            .then(|| format!("discovery-resolve-target-{}", context.redis_prefix()))
+    }
+
+    fn guest_argument(self, component_name: Option<&str>) -> String {
+        match component_name {
+            Some(name) => format!("{}:{name}", self.guest_lookup()),
+            None => self.guest_lookup().to_string(),
+        }
+    }
+}
+
+impl ImportHold {
+    fn arm(
+        self,
+        executor: &TestWorkerExecutor,
+        outage: &ComponentServiceOutage,
+        agent: &OwnedAgentId,
+    ) -> ImportGate {
+        let (entered, release) = match self {
+            Self::MetadataFetch => {
+                let gate = outage.gate_cached_metadata();
+                (gate.entered, gate.release)
+            }
+            Self::EndReceipt(function) => {
+                executor.gate_next_oplog_function_end(&agent.agent_id, function, false)
+            }
+            Self::LostEnd(function) => {
+                executor.gate_next_oplog_function_end(&agent.agent_id, function, true)
+            }
+        };
+        ImportGate { entered, release }
+    }
+
+    /// The `End` entries of the held call while it is held.
+    fn ends_while_held(self) -> usize {
+        usize::from(matches!(self, Self::EndReceipt(_)))
+    }
+}
+
+impl ImportResult {
+    fn assert_matches(self, result: &[String], agent: &HeldCallAgent) {
+        let agent_id = agent.id.agent_id.as_uuid().to_string();
+        match self {
+            Self::IncludesSharedTally => assert!(result.iter().any(|name| name == "SharedTally")),
+            Self::SharedTally => assert_eq!(result, &["SharedTally".to_string()]),
+            Self::Agent => assert_eq!(result, &[agent_id]),
+            Self::IncludesAgent => assert!(result.contains(&agent_id)),
+            Self::Component => assert_eq!(result, &[agent.component.id.0.to_string()]),
+        }
+    }
+}
+
+impl MetadataFetches {
+    fn expected(self, before: usize, observed: usize, scenario: HeldCallScenario) -> usize {
+        match self {
+            Self::None => before,
+            Self::One => before + 1,
+            Self::OnePerAttempt => before + scenario.live_attempts(),
+            Self::AsObserved => observed,
+        }
+    }
+}
+
+/// The call whose result reaches the guest: the effect after the agent-type resolution of an
+/// import that resolves one, or the held call itself.
+fn delivered_call<'a>(
+    history: &'a [PublicOplogEntryWithIndex],
+    import: HeldImport,
+    held: &HeldStart,
+) -> CallRecord<'a> {
+    let Some(effect) = import.effect_after_resolution() else {
+        return history.call(held.start.oplog_index);
+    };
+    let resolutions = history.starts_of(HOST_RESOLVE_AGENT_TYPE);
+    assert_eq!(resolutions.len(), 1, "the agent type is resolved once");
+    let resolution = history.call(resolutions[0].oplog_index);
+    assert_eq!(resolution.ends.len(), 1);
+    assert!(
+        resolution.deliveries.is_empty(),
+        "the resolution is internal to the import and is not delivered to the guest"
+    );
+    assert!(resolution.discards.is_empty());
+    assert!(resolution.cancellations.is_empty());
+    let effects = history.starts_of(effect);
+    assert_eq!(effects.len(), 1, "one Start of {effect}");
+    assert_started_by(effects[0], held.method_start);
+    let call = history.call(effects[0].oplog_index);
+    assert_eq!(call.ends.len(), 1);
+    call
+}
+
+/// A held async import yields to a sibling task and to a sibling invocation, completes once,
+/// and replays from its recorded `End` without repeating its metadata reads.
+async fn a_held_import_yields_to_a_sibling_and_replays(
+    import: HeldImport,
+    scenario: HeldCallScenario,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    const SIBLING_AMOUNT: u64 = 17;
     let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
     let executor = start_with_overrides(
@@ -694,484 +1410,294 @@ async fn agent_type_discovery_scenario(
         TestExecutorOverrides::default().with_component_service_outage(&outage),
     )
     .await?;
-    let component = executor.component_dep(&context.default_environment_id, guest);
-    // The test component service resolves names across every environment of the process.
-    let resolve_target = format!("discovery-resolve-target-{}", context.redis_prefix());
-    let component = if lookup == "api-resolve-component" {
-        component.name(&resolve_target)
-    } else {
-        component
-    }
-    .store()
+    let component_name = import.component_name(&context);
+    let agent = HeldCallAgent::start(
+        &executor,
+        &context,
+        guest,
+        component_name.as_deref(),
+        Addressing::ById,
+        "agent-type discovery",
+    )
     .await?;
-    let agent = agent_key!("SharedTally", context.redis_prefix());
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let dropping = scenario == "dropped";
-    let cancel: Option<PromiseId> = if dropping {
-        Some(
-            executor
-                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                .await?,
-        )
-    } else {
-        None
-    };
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-    let binding_function = match lookup {
-        "rpc-upsert" | "rpc-upsert-lost-end" => Some(HostFunctionName::GolemRpcWasmRpcUpsert),
-        "rpc-get-by-id" => Some(HostFunctionName::GolemRpcWasmRpcGetById),
-        "rpc-bind-self" | "rpc-bind-self-lost-end" => {
-            Some(HostFunctionName::GolemRpcWasmRpcBindSelf)
-        }
-        "api-resolve-component" => Some(HostFunctionName::GolemApiResolveComponentId),
-        "api-self-metadata" => Some(HostFunctionName::GolemApiGetSelfMetadata),
-        "api-agent-metadata" => Some(HostFunctionName::GolemApiGetAgentMetadata),
-        "api-get-next" => Some(HostFunctionName::GolemApiGetAgents),
-        "api-get-oplog-next" => Some(HostFunctionName::GolemApiGetOplogNext),
-        "api-search-oplog-next" => Some(HostFunctionName::GolemApiSearchOplogNext),
-        "api-enrich-oplog" => Some(HostFunctionName::GolemApiEnrichOplogEntries),
-        "stream-reader-open" => Some(HostFunctionName::GolemAgentDurableStreamReaderOpen),
-        "stream-writer-open" => Some(HostFunctionName::GolemAgentDurableStreamWriterOpen),
-        "tool-all" => Some(HostFunctionName::GolemToolGetAllTools),
-        "tool-get" => Some(HostFunctionName::GolemToolGetTool),
-        "tool-create-stdin" => Some(HostFunctionName::GolemToolCreateStdin),
-        "tool-create-output" => Some(HostFunctionName::GolemToolCreateOutput),
-        _ => None,
-    };
-    let upsert_prelude = lookup == "rpc-upsert-prelude";
-    let refuse_lookup_end = matches!(
-        lookup,
-        "keyed-lost-end" | "rpc-bind-self-lost-end" | "rpc-upsert-lost-end"
-    );
-    let hold_lookup_end = lookup == "keyed-end" || refuse_lookup_end || binding_function.is_some();
-    let lookup = if lookup == "rpc-bind-self-lost-end" {
-        "rpc-bind-self"
-    } else if lookup == "rpc-upsert-lost-end" || upsert_prelude {
-        "rpc-upsert"
-    } else if lookup == "keyed-end" || refuse_lookup_end {
-        "keyed"
-    } else {
-        lookup
-    };
-    let before = outage.cached_metadata_fetches();
-    let (entered, release) = if hold_lookup_end {
-        executor.gate_next_oplog_function_end(
-            &worker.agent_id,
-            binding_function.unwrap_or(HostFunctionName::GolemAgentLookupAgentId),
-            refuse_lookup_end,
-        )
-    } else {
-        let gate = outage.gate_cached_metadata();
-        (gate.entered, gate.release)
-    };
+    let cancel = agent.cancel_promise(&executor, scenario).await?;
+    let fetches_before = outage.cached_metadata_fetches();
+    let gate = import.hold().arm(&executor, &outage, &agent.id);
     let key = IdempotencyKey::fresh();
-    let guest_lookup = if lookup == "api-resolve-component" {
-        format!("api-resolve-component:{resolve_target}")
-    } else {
-        lookup.to_string()
-    };
     let args = data_value!(
         cancel.clone(),
-        guest_lookup,
-        golem_schema::AgentId::new(worker.agent_id.as_uuid())
+        import.guest_argument(component_name.as_deref()),
+        golem_schema::AgentId::new(agent.id.agent_id.as_uuid())
     );
-    let function = match lookup {
-        "all" => "golem::agent::get_all_agent_types",
-        "named" => "golem::agent::get_agent_type",
-        "by-id" => "golem::agent::get_agent_type_by_agent_id",
-        "keyed" if hold_lookup_end => "golem::agent::lookup_agent_id",
-        "keyed" => "golem::rpc::wasm-rpc::resolve-agent-type",
-        "rpc-upsert" if upsert_prelude => "golem::rpc::wasm-rpc::resolve-agent-type",
-        "rpc-upsert" => "golem::rpc::wasm-rpc::upsert",
-        "rpc-get-by-id" => "golem::rpc::wasm-rpc::get-by-id",
-        "rpc-bind-self" => "golem::rpc::wasm-rpc::bind-self",
-        "api-resolve-component" => "golem::api::resolve_component_id",
-        "api-self-metadata" => "golem::api::get_self_metadata",
-        "api-agent-metadata" => "golem::api::get_agent_metadata",
-        "api-get-next" => "golem::api::get-agents::get-next",
-        "api-get-oplog-next" => "golem::api::get-oplog::get-next",
-        "api-search-oplog-next" => "golem::api::search-oplog::get-next",
-        "api-enrich-oplog" => "golem::api::oplog::enrich-oplog-entries",
-        "stream-reader-open" => "golem::agent::durable-streams::durable-stream-reader::open",
-        "stream-writer-open" => "golem::agent::durable-streams::durable-stream-writer::open",
-        "tool-all" => "golem::tool::host::get_all_tools",
-        "tool-get" => "golem::tool::host::get_tool",
-        "tool-create-stdin" => "golem::tool::host::create-stdin",
-        "tool-create-output" => "golem::tool::host::create-output",
-        _ => unreachable!(),
-    };
-    let mut output = executor.make_worker_log_event_stream(&worker).await?;
-    let discovery = executor
-        .invocation(&component, "discover_agent_types_with_progress")
-        .on_agent(&worker)
-        .with_component_id()
-        .input(args.clone())?
-        .idempotency_key(&key)
-        .with_request_key()
-        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
-        .build()?;
-    executor.invoke_agent_session(discovery).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent.id).await?;
+
+    agent
+        .schedule(&executor, &key, AWAIT_IMPORT_METHOD, args.clone())
+        .await?;
     within(
         GATE_TIMEOUT,
-        "agent-type discovery reaches the lookup",
-        entered,
+        "the guest reaches the held import",
+        gate.entered,
     )
     .await??;
-    output
-        .wait_for_stdout(
-            "agent-type discovery sibling task progressed\n",
-            GATE_TIMEOUT,
-        )
-        .await?;
-    executor.commit_oplog(&worker.agent_id).await?;
-    let admitted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let method_start = admitted.method_starts("discover_agent_types_with_progress")[0].oplog_index;
-    let starts = admitted.starts_of(function);
-    assert_eq!(starts.len(), 1);
-    let original_start = starts[0].clone();
-    let PublicOplogEntry::Start(start) = &original_start.entry else {
-        unreachable!()
-    };
-    assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
+
+    // The held import leaves the guest's sibling task and other invocations running.
+    agent.wait_for_sibling_task(&mut output).await?;
+    let admitted = agent.admitted_history(&executor).await?;
+    let held = HeldStart::of(&admitted, AWAIT_IMPORT_METHOD, import.held_function());
     assert_eq!(
-        admitted.call(original_start.oplog_index).ends.len(),
-        usize::from(hold_lookup_end && !refuse_lookup_end),
+        admitted.call(held.start.oplog_index).ends.len(),
+        import.hold().ends_while_held(),
         "the End receipt gate holds observation after enqueue; the metadata gate holds before End"
     );
-    assert_eq!(
-        within(
-            GATE_TIMEOUT,
-            "sibling invocation progresses during discovery",
-            executor.invoke_and_await_agent_by_id(
-                &component,
-                &worker,
-                None,
-                "add_when_released",
-                data_value!(Option::<PromiseId>::None, 17u64),
-            ),
-        )
-        .await??
-        .into_typed::<u64>()?,
-        17u64
-    );
-    if let Some(cancel) = cancel {
-        executor
-            .complete_promise(&component.environment_id, &cancel, vec![])
-            .await?;
-        output
-            .wait_for_stdout("agent-type discovery future dropped\n", GATE_TIMEOUT)
-            .await?;
-        let result: Option<Vec<String>> = within(
-            GATE_TIMEOUT,
-            "dropped discovery returns before the retained lookup",
-            executor.invoke_and_await_agent_by_id(
-                &component,
-                &worker,
-                Some(&key),
-                "discover_agent_types_with_progress",
-                args.clone(),
-            ),
-        )
-        .await??
-        .into_typed()?;
-        assert_eq!(result, None);
-    }
-    let executor = if scenario == "pending-restart" {
-        executor.restart(Teardown::Drop).await?
-    } else {
-        executor
-    };
-    let _ = release.send(());
-    let result: Option<Vec<String>> = within(
-        GATE_TIMEOUT,
-        "agent-type discovery result",
-        executor.invoke_and_await_agent_by_id(
-            &component,
-            &worker,
-            Some(&key),
-            "discover_agent_types_with_progress",
-            args.clone(),
-        ),
-    )
-    .await??
-    .into_typed()?;
-    assert_eq!(result.is_some(), !dropping);
-    if let Some(types) = &result {
-        if lookup == "all" {
-            assert!(types.iter().any(|name| name == "SharedTally"));
-        } else if lookup == "keyed"
-            || lookup.starts_with("rpc-")
-            || lookup.starts_with("stream-")
-            || lookup.starts_with("tool-")
-        {
-            assert_eq!(types, &[worker.agent_id.as_uuid().to_string()]);
-        } else if lookup == "api-resolve-component" {
-            assert_eq!(types, &[component.id.0.to_string()]);
-        } else if lookup == "api-get-next" {
-            assert!(types.contains(&worker.agent_id.as_uuid().to_string()));
-        } else if lookup.starts_with("api-") {
-            assert_eq!(types, &[worker.agent_id.as_uuid().to_string()]);
-        } else {
-            assert_eq!(types, &["SharedTally".to_string()]);
-        }
-    }
-    executor
-        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+    agent
+        .assert_sibling_invocation_progresses(&executor, SIBLING_AMOUNT)
         .await?;
-    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    OplogShape::of(&history).assert_settled();
-    assert_eq!(history.starts_of(function), vec![&original_start]);
-    let call = history.call(original_start.oplog_index);
-    assert_eq!(call.ends.len(), 1);
-    let call = if lookup == "keyed" || lookup == "rpc-upsert" {
-        let prelude = history.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
-        assert_eq!(prelude.len(), 1);
-        let call = history.call(prelude[0].oplog_index);
-        assert_eq!(call.ends.len(), 1);
-        assert!(call.deliveries.is_empty());
-        assert!(call.discards.is_empty());
-        assert!(call.cancellations.is_empty());
-        let starts = history.starts_of(if lookup == "keyed" {
-            "golem::agent::lookup_agent_id"
-        } else {
-            "golem::rpc::wasm-rpc::upsert"
-        });
-        assert_eq!(starts.len(), 1);
-        let PublicOplogEntry::Start(start) = &starts[0].entry else {
-            unreachable!()
-        };
-        assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
-        let call = history.call(starts[0].oplog_index);
-        assert_eq!(call.ends.len(), 1);
-        call
-    } else {
-        call
-    };
-    assert_eq!(call.deliveries.len(), usize::from(!dropping));
-    assert_eq!(call.discards.len(), usize::from(dropping));
-    assert!(call.cancellations.is_empty());
-    // The agent operations read component metadata only for their live permission check, so
-    // their count is taken as observed; a completed replay must not add to it.
-    let attempts = if lookup.starts_with("api-") && lookup != "api-resolve-component" {
-        outage.cached_metadata_fetches()
-    } else {
-        before
-            + usize::from(!matches!(
-                lookup,
-                "rpc-get-by-id"
-                    | "rpc-bind-self"
-                    | "api-resolve-component"
-                    | "stream-reader-open"
-                    | "stream-writer-open"
-                    | "tool-all"
-                    | "tool-get"
-                    | "tool-create-stdin"
-                    | "tool-create-output"
-            ))
-            + usize::from(scenario == "pending-restart" && !hold_lookup_end)
-    };
-    assert_eq!(outage.cached_metadata_fetches(), attempts);
-    let resolutions = outage.resolutions();
-    assert_eq!(resolutions > 0, lookup == "api-resolve-component");
-    if scenario == "completed-restart" || dropping {
-        let executor = executor.restart(Teardown::Drop).await?;
-        assert_eq!(
-            executor
-                .invoke_and_await_agent_by_id(
-                    &component,
-                    &worker,
-                    None,
-                    "read_total",
-                    data_value!()
-                )
-                .await?
-                .into_typed::<u64>()?,
-            17
-        );
-        let replayed: Option<Vec<String>> = executor
-            .invoke_and_await_agent_by_id(
-                &component,
-                &worker,
-                Some(&key),
-                "discover_agent_types_with_progress",
-                args,
+    if let Some(cancel) = &cancel {
+        let dropped: Option<Vec<String>> = agent
+            .drop_held_call(
+                &executor,
+                &mut output,
+                cancel,
+                &key,
+                AWAIT_IMPORT_METHOD,
+                args.clone(),
             )
-            .await?
-            .into_typed()?;
+            .await?;
+        assert_eq!(dropped, None);
+    }
+
+    let executor = scenario.restart_if_pending(executor).await?;
+    let _ = gate.release.send(());
+    let result: Option<Vec<String>> = agent
+        .await_result(&executor, &key, AWAIT_IMPORT_METHOD, args.clone())
+        .await?;
+
+    // The import completes once, under its original Start.
+    assert_eq!(result.is_some(), !scenario.drops_the_call());
+    if let Some(result) = &result {
+        import.result().assert_matches(result, &agent);
+    }
+    let history = agent.settled_history(&executor).await?;
+    assert_eq!(history.starts_of(import.held_function()), vec![&held.start]);
+    assert_eq!(history.call(held.start.oplog_index).ends.len(), 1);
+    assert_held_call_completed(&delivered_call(&history, import, &held), scenario);
+
+    // The import reads component metadata only on its live attempts.
+    let fetches = import.metadata_fetches().expected(
+        fetches_before,
+        outage.cached_metadata_fetches(),
+        scenario,
+    );
+    assert_eq!(outage.cached_metadata_fetches(), fetches);
+    let resolutions = outage.resolutions();
+    assert_eq!(resolutions > 0, import.resolves_component_by_name());
+
+    // Replay of the completed import returns its recorded result without reading metadata again.
+    if scenario.replays_completed_history() {
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(agent.read_total(&executor).await?, SIBLING_AMOUNT);
+        let replayed: Option<Vec<String>> = agent
+            .invoke(&executor, Some(&key), AWAIT_IMPORT_METHOD, args)
+            .await?;
         assert_eq!(replayed, result);
-        assert_eq!(outage.cached_metadata_fetches(), attempts);
+        assert_eq!(outage.cached_metadata_fetches(), fetches);
         assert_eq!(outage.resolutions(), resolutions);
     }
     Ok(())
 }
 
-macro_rules! oplog_commit_test {
-    ($name:ident, $scenario:literal) => {
-        #[test]
-        #[timeout("180s")]
-        async fn $name(
-            last_unique_id: &LastUniqueId,
-            deps: &WorkerExecutorTestDependencies,
-            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-            _tracing: &Tracing,
-        ) -> anyhow::Result<()> {
-            oplog_commit_scenario($scenario, last_unique_id, deps, guest).await
-        }
-    };
+rust_guest_test!(
+    oplog_commit_live,
+    a_held_oplog_commit_yields_and_completes(HeldCallScenario::Live)
+);
+rust_guest_test!(
+    oplog_commit_pending_restart,
+    a_held_oplog_commit_yields_and_completes(HeldCallScenario::PendingRestart)
+);
+rust_guest_test!(
+    oplog_commit_dropped,
+    a_held_oplog_commit_yields_and_completes(HeldCallScenario::Dropped)
+);
+rust_guest_test!(
+    oplog_commit_interrupted,
+    an_interrupt_ends_a_held_oplog_commit()
+);
+
+const OPLOG_COMMIT_METHOD: &str = "commit_oplog_with_progress";
+
+/// An oplog commit that waits for its replicas, held after the guest's sibling task and a
+/// sibling invocation progressed.
+struct HeldOplogCommit {
+    cancel: Option<PromiseId>,
+    release: oneshot::Sender<()>,
+    key: IdempotencyKey,
+    args: TypedSchemaValue,
 }
 
-oplog_commit_test!(oplog_commit_live, "live");
-oplog_commit_test!(oplog_commit_pending_restart, "pending-restart");
-oplog_commit_test!(oplog_commit_dropped, "dropped");
-oplog_commit_test!(oplog_commit_interrupted, "interrupted");
-
-/// A replica wait held by the oplog leaves the guest's sibling tasks and other invocations
-/// running, ends when the guest drops the commit, and does not hold off an interrupt.
-async fn oplog_commit_scenario(
-    scenario: &str,
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
+async fn start_oplog_commit_agent(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
     guest: &PrecompiledComponent,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, guest)
-        .store()
-        .await?;
-    let agent = agent_key!("SharedTally", context.redis_prefix());
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let cancel: Option<PromiseId> = if scenario == "dropped" {
-        Some(
-            executor
-                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                .await?,
-        )
-    } else {
-        None
-    };
-    let (entered, release) = executor.gate_next_replica_wait(&worker.agent_id);
+) -> anyhow::Result<HeldCallAgent> {
+    HeldCallAgent::start(
+        executor,
+        context,
+        guest,
+        None,
+        Addressing::ById,
+        "oplog commit",
+    )
+    .await
+}
+
+/// Starts the guest's oplog commit, holds its replica wait, and checks that the guest's sibling
+/// task and a sibling invocation progress meanwhile.
+async fn hold_oplog_commit(
+    executor: &TestWorkerExecutor,
+    agent: &HeldCallAgent,
+    output: &mut impl WorkerLogEventStream,
+    scenario: HeldCallScenario,
+) -> anyhow::Result<HeldOplogCommit> {
+    let cancel = agent.cancel_promise(executor, scenario).await?;
+    let (entered, release) = executor.gate_next_replica_wait(&agent.id.agent_id);
     let key = IdempotencyKey::fresh();
     let args = data_value!(cancel.clone());
-    let mut output = executor.make_worker_log_event_stream(&worker).await?;
-    let commit = executor
-        .invocation(&component, "commit_oplog_with_progress")
-        .on_agent(&worker)
-        .with_component_id()
-        .input(args.clone())?
-        .idempotency_key(&key)
-        .with_request_key()
-        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
-        .build()?;
-    executor.invoke_agent_session(commit).await?;
+    agent
+        .schedule(executor, &key, OPLOG_COMMIT_METHOD, args.clone())
+        .await?;
     within(
         GATE_TIMEOUT,
         "oplog commit reaches the replica wait",
         entered,
     )
     .await??;
-    output
-        .wait_for_stdout("oplog commit sibling task progressed\n", GATE_TIMEOUT)
+    agent.wait_for_sibling_task(output).await?;
+    agent
+        .assert_sibling_invocation_progresses(executor, 17)
         .await?;
-    assert_eq!(
-        within(
-            GATE_TIMEOUT,
-            "sibling invocation progresses during the commit",
-            executor.invoke_and_await_agent_by_id(
-                &component,
-                &worker,
-                None,
-                "add_when_released",
-                data_value!(Option::<PromiseId>::None, 17u64),
-            ),
-        )
-        .await??
-        .into_typed::<u64>()?,
-        17u64
-    );
-    if scenario == "interrupted" {
-        within(
-            Duration::from_secs(20),
-            "the interrupt to complete during the commit",
-            executor.interrupt(&worker),
-        )
-        .await??;
-        executor
-            .wait_for_status(&worker, AgentStatus::Interrupted, SETTLE_TIMEOUT)
-            .await?;
-        drop(release);
-        return Ok(());
-    }
-    if let Some(cancel) = cancel {
-        executor
-            .complete_promise(&component.environment_id, &cancel, vec![])
-            .await?;
-        output
-            .wait_for_stdout("oplog commit future dropped\n", GATE_TIMEOUT)
-            .await?;
-    }
-    let executor = if scenario == "pending-restart" {
-        executor.restart(Teardown::Drop).await?
-    } else {
-        executor
-    };
-    let _ = release.send(());
-    let committed: bool = within(
-        GATE_TIMEOUT,
-        "oplog commit result",
-        executor.invoke_and_await_agent_by_id(
-            &component,
-            &worker,
-            Some(&key),
-            "commit_oplog_with_progress",
-            args,
-        ),
-    )
-    .await??
-    .into_typed()?;
-    assert_eq!(committed, scenario != "dropped");
-    executor
-        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-        .await?;
-    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    OplogShape::of(&history).assert_settled();
-    Ok(())
+    Ok(HeldOplogCommit {
+        cancel,
+        release,
+        key,
+        args,
+    })
 }
 
-macro_rules! webhook_creation_test {
-    ($name:ident, $scenario:literal) => {
-        #[test]
-        #[timeout("180s")]
-        async fn $name(
-            last_unique_id: &LastUniqueId,
-            deps: &WorkerExecutorTestDependencies,
-            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-            _tracing: &Tracing,
-        ) -> anyhow::Result<()> {
-            webhook_creation_scenario($scenario, last_unique_id, deps, guest).await
-        }
-    };
-}
-
-webhook_creation_test!(webhook_creation_live, "live");
-webhook_creation_test!(webhook_creation_pending_restart, "pending-restart");
-webhook_creation_test!(webhook_creation_completed_restart, "completed-restart");
-webhook_creation_test!(webhook_creation_dropped, "dropped");
-
-async fn webhook_creation_scenario(
-    scenario: &str,
+/// A replica wait held by the oplog leaves the guest's sibling tasks and other invocations
+/// running, and ends when the guest drops the commit.
+async fn a_held_oplog_commit_yields_and_completes(
+    scenario: HeldCallScenario,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let agent = start_oplog_commit_agent(&executor, &context, guest).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent.id).await?;
+    let HeldOplogCommit {
+        cancel,
+        release,
+        key,
+        args,
+    } = hold_oplog_commit(&executor, &agent, &mut output, scenario).await?;
+
+    if let Some(cancel) = &cancel {
+        executor
+            .complete_promise(&agent.component.environment_id, cancel, vec![])
+            .await?;
+        output
+            .wait_for_stdout("oplog commit future dropped\n", GATE_TIMEOUT)
+            .await?;
+    }
+    let executor = scenario.restart_if_pending(executor).await?;
+    let _ = release.send(());
+    let committed: bool = agent
+        .await_result(&executor, &key, OPLOG_COMMIT_METHOD, args)
+        .await?;
+
+    assert_eq!(committed, !scenario.drops_the_call());
+    agent.settled_history(&executor).await?;
+    Ok(())
+}
+
+/// An interrupt completes while the oplog holds a commit in its replica wait.
+async fn an_interrupt_ends_a_held_oplog_commit(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let agent = start_oplog_commit_agent(&executor, &context, guest).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent.id).await?;
+    let commit = hold_oplog_commit(&executor, &agent, &mut output, HeldCallScenario::Live).await?;
+
+    within(
+        CALL_TIMEOUT,
+        "the interrupt to complete during the commit",
+        executor.interrupt(&agent.id),
+    )
+    .await??;
+
+    executor
+        .wait_for_status(&agent.id, AgentStatus::Interrupted, SETTLE_TIMEOUT)
+        .await?;
+    drop(commit.release);
+    Ok(())
+}
+
+rust_guest_test!(
+    webhook_creation_live,
+    a_held_webhook_creation_yields_and_replays(HeldCallScenario::Live)
+);
+rust_guest_test!(
+    webhook_creation_pending_restart,
+    a_held_webhook_creation_yields_and_replays(HeldCallScenario::PendingRestart)
+);
+rust_guest_test!(
+    webhook_creation_completed_restart,
+    a_held_webhook_creation_yields_and_replays(HeldCallScenario::CompletedRestart)
+);
+rust_guest_test!(
+    webhook_creation_dropped,
+    a_held_webhook_creation_yields_and_replays(HeldCallScenario::Dropped)
+);
+
+const CREATE_WEBHOOK_METHOD: &str = "create_webhook_with_progress";
+const HOST_CREATE_WEBHOOK: &str = "golem::agent::create_webhook";
+
+fn webhook_deployment(authority_and_path: &str) -> AgentDeploymentDetails {
+    AgentDeploymentDetails {
+        agent_type_name: AgentTypeName("SharedTally".to_string()),
+        webhook_prefix_authority_and_path: Some(authority_and_path.into()),
+    }
+}
+
+/// The promise of a webhook URL deployed under `hooks.example/held`.
+fn webhook_promise(url: &str) -> anyhow::Result<PromiseId> {
+    let encoded = url
+        .split_once("://hooks.example/held/")
+        .expect("deployed webhook prefix")
+        .1;
+    Ok(AgentWebhookId::from_base64_url(encoded)?.into_promise_id())
+}
+
+/// Webhook creation held in its agent-deployment lookup yields to a sibling task and a sibling
+/// invocation, registers once, and replays its URL without looking up the deployment again.
+async fn a_held_webhook_creation_yields_and_replays(
+    scenario: HeldCallScenario,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    const SIBLING_AMOUNT: u64 = 11;
+    let context = TestContext::new(last_unique_id);
     let environment = Arc::new(TestEnvironmentStateService::default());
     environment.set_agent_deployment(
         context.default_environment_id,
-        AgentDeploymentDetails {
-            agent_type_name: AgentTypeName("SharedTally".to_string()),
-            webhook_prefix_authority_and_path: Some("hooks.example/held".into()),
-        },
+        webhook_deployment("hooks.example/held"),
     );
     let executor = start_with_overrides(
         deps,
@@ -1179,262 +1705,189 @@ async fn webhook_creation_scenario(
         TestExecutorOverrides::default().with_environment_state(&environment),
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, guest)
-        .store()
-        .await?;
-    let agent = agent_key!("SharedTally", context.redis_prefix());
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let promise: PromiseId = executor
-        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-        .await?;
-    let dropping = scenario == "dropped";
-    let cancel: Option<PromiseId> = if dropping {
-        Some(
-            executor
-                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                .await?,
-        )
-    } else {
-        None
-    };
-    let before = environment.agent_deployment_calls();
+    let agent = HeldCallAgent::start(
+        &executor,
+        &context,
+        guest,
+        None,
+        Addressing::ByKey,
+        "webhook creation",
+    )
+    .await?;
+    let promise = agent.create_release(&executor).await?;
+    let cancel = agent.cancel_promise(&executor, scenario).await?;
+    let lookups_before = environment.agent_deployment_calls();
     let gate = environment.pause_next_agent_deployment();
     let key = IdempotencyKey::fresh();
     let args = data_value!(promise.clone(), cancel.clone());
-    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent.id).await?;
+
     executor
         .invoke_agent_with_key(
-            &component,
-            &agent,
+            &agent.component,
+            &agent.key,
             &key,
-            "create_webhook_with_progress",
+            CREATE_WEBHOOK_METHOD,
             args.clone(),
         )
         .await?;
     poll_until(
         GATE_TIMEOUT,
-        Duration::from_millis(10),
+        POLL_INTERVAL,
         "webhook creation reaches deployment lookup",
         || async {
-            Ok(if environment.agent_deployment_calls() == before + 1 {
+            let lookups = environment.agent_deployment_calls();
+            Ok(if lookups == lookups_before + 1 {
                 Ok(())
             } else {
-                Err(format!(
-                    "{} deployment lookups",
-                    environment.agent_deployment_calls()
-                ))
+                Err(format!("{lookups} deployment lookups"))
             })
         },
     )
     .await?;
-    output
-        .wait_for_stdout("webhook creation sibling task progressed\n", GATE_TIMEOUT)
+
+    // The held deployment lookup leaves the guest's sibling task and other invocations running.
+    agent.wait_for_sibling_task(&mut output).await?;
+    let admitted = agent.admitted_history(&executor).await?;
+    let held = HeldStart::of(&admitted, CREATE_WEBHOOK_METHOD, HOST_CREATE_WEBHOOK);
+    assert!(admitted.call(held.start.oplog_index).ends.is_empty());
+    agent
+        .assert_sibling_invocation_progresses(&executor, SIBLING_AMOUNT)
         .await?;
-    executor.commit_oplog(&worker.agent_id).await?;
-    let admitted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let method_start = admitted.method_starts("create_webhook_with_progress")[0].oplog_index;
-    let starts = admitted.starts_of("golem::agent::create_webhook");
-    assert_eq!(starts.len(), 1);
-    let original_start = starts[0].clone();
-    let PublicOplogEntry::Start(start) = &original_start.entry else {
-        unreachable!()
-    };
-    assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
-    assert!(admitted.call(original_start.oplog_index).ends.is_empty());
-    assert_eq!(
-        within(
-            GATE_TIMEOUT,
-            "sibling invocation progresses during deployment lookup",
-            executor.invoke_and_await_typed::<u64>(
-                &component,
-                &agent,
-                "add_when_released",
-                data_value!(Option::<PromiseId>::None, 11u64),
-            ),
-        )
-        .await??,
-        11
-    );
-    if let Some(cancel) = cancel {
-        executor
-            .complete_promise(&component.environment_id, &cancel, vec![])
-            .await?;
-        output
-            .wait_for_stdout("webhook creation future dropped\n", GATE_TIMEOUT)
-            .await?;
-        let result: Option<String> = within(
-            GATE_TIMEOUT,
-            "dropped webhook future returns before the retained lookup",
-            executor.invoke_and_await_typed_with_key(
-                &component,
-                &agent,
+    if let Some(cancel) = &cancel {
+        let dropped: Option<String> = agent
+            .drop_held_call(
+                &executor,
+                &mut output,
+                cancel,
                 &key,
-                "create_webhook_with_progress",
+                CREATE_WEBHOOK_METHOD,
                 args.clone(),
-            ),
-        )
-        .await??;
-        assert_eq!(result, None);
-        assert_eq!(environment.agent_deployment_calls(), before + 1);
+            )
+            .await?;
+        assert_eq!(dropped, None);
+        assert_eq!(environment.agent_deployment_calls(), lookups_before + 1);
     }
-    let executor = if scenario == "pending-restart" {
-        executor.restart(Teardown::Drop).await?
-    } else {
-        executor
-    };
+
+    let executor = scenario.restart_if_pending(executor).await?;
     gate.notify_one();
-    let result: Option<String> = within(
-        GATE_TIMEOUT,
-        "webhook registration result",
-        executor.invoke_and_await_typed_with_key(
-            &component,
-            &agent,
-            &key,
-            "create_webhook_with_progress",
-            args.clone(),
-        ),
-    )
-    .await??;
-    assert_eq!(result.is_some(), !dropping);
-    if let Some(url) = &result {
-        let encoded = url
-            .split_once("://hooks.example/held/")
-            .expect("deployed webhook prefix")
-            .1;
-        assert_eq!(
-            AgentWebhookId::from_base64_url(encoded)?.into_promise_id(),
-            promise
-        );
-    }
-    executor
-        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+    let url: Option<String> = agent
+        .await_result(&executor, &key, CREATE_WEBHOOK_METHOD, args.clone())
         .await?;
-    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    OplogShape::of(&history).assert_settled();
-    assert_eq!(
-        history.starts_of("golem::agent::create_webhook"),
-        vec![&original_start]
-    );
-    let call = history.call(original_start.oplog_index);
-    assert_eq!(call.ends.len(), 1);
-    assert_eq!(call.deliveries.len(), usize::from(!dropping));
-    assert_eq!(call.discards.len(), usize::from(dropping));
-    assert!(call.cancellations.is_empty());
-    let attempts = before + 1 + usize::from(scenario == "pending-restart");
-    assert_eq!(environment.agent_deployment_calls(), attempts);
-    let executor = if scenario == "completed-restart" || dropping {
+
+    // The webhook is registered once, under its original Start, for the guest's promise.
+    assert_eq!(url.is_some(), !scenario.drops_the_call());
+    if let Some(url) = &url {
+        assert_eq!(webhook_promise(url)?, promise);
+    }
+    let history = agent.settled_history(&executor).await?;
+    assert_eq!(history.starts_of(HOST_CREATE_WEBHOOK), vec![&held.start]);
+    assert_held_call_completed(&history.call(held.start.oplog_index), scenario);
+    let lookups = lookups_before + scenario.live_attempts();
+    assert_eq!(environment.agent_deployment_calls(), lookups);
+
+    // Replay returns the recorded URL even after the deployment prefix changed.
+    let executor = if scenario.replays_completed_history() {
         environment.set_agent_deployment(
             context.default_environment_id,
-            AgentDeploymentDetails {
-                agent_type_name: AgentTypeName("SharedTally".to_string()),
-                webhook_prefix_authority_and_path: Some("replacement.example/new".into()),
-            },
+            webhook_deployment("replacement.example/new"),
         );
         let executor = executor.restart(Teardown::Drop).await?;
-        assert_eq!(
-            executor
-                .invoke_and_await_typed::<u64>(&component, &agent, "read_total", data_value!())
-                .await?,
-            11
-        );
-        let replayed: Option<String> = executor
-            .invoke_and_await_typed_with_key(
-                &component,
-                &agent,
-                &key,
-                "create_webhook_with_progress",
-                args,
-            )
+        assert_eq!(agent.read_total(&executor).await?, SIBLING_AMOUNT);
+        let replayed: Option<String> = agent
+            .invoke(&executor, Some(&key), CREATE_WEBHOOK_METHOD, args)
             .await?;
-        assert_eq!(replayed, result);
-        assert_eq!(environment.agent_deployment_calls(), attempts);
+        assert_eq!(replayed, url);
+        assert_eq!(environment.agent_deployment_calls(), lookups);
         executor
     } else {
         executor
     };
+
+    // The webhook's promise still delivers its payload.
     let payload = vec![0u8, 255, 23, 129];
     executor
-        .complete_promise(&component.environment_id, &promise, payload.clone())
+        .complete_promise(&agent.component.environment_id, &promise, payload.clone())
         .await?;
-    assert_eq!(
-        executor
-            .invoke_and_await_typed::<Vec<u8>>(
-                &component,
-                &agent,
-                "promise_payload",
-                data_value!(promise)
-            )
-            .await?,
-        payload
-    );
+    let delivered: Vec<u8> = agent
+        .invoke(&executor, None, "promise_payload", data_value!(promise))
+        .await?;
+    assert_eq!(delivered, payload);
     Ok(())
 }
 
-macro_rules! promise_creation_test {
-    ($name:ident, $scenario:literal) => {
-        #[test]
-        #[timeout("180s")]
-        async fn $name(
-            last_unique_id: &LastUniqueId,
-            deps: &WorkerExecutorTestDependencies,
-            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-            _tracing: &Tracing,
-        ) -> anyhow::Result<()> {
-            promise_creation_scenario($scenario, last_unique_id, deps, guest).await
-        }
-    };
+/// Overrides that pass the executor's key-value storage through `faults`.
+fn with_storage_faults(
+    mut overrides: TestExecutorOverrides,
+    faults: &KeyValueStorageFaults,
+) -> TestExecutorOverrides {
+    let faults = faults.clone();
+    overrides.wrap_key_value_storage = Some(Arc::new(move |inner| {
+        Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
+    }));
+    overrides
 }
 
-promise_creation_test!(promise_creation_live, "live");
-promise_creation_test!(promise_creation_pending_restart, "pending-restart");
-promise_creation_test!(promise_creation_completed_restart, "completed-restart");
-promise_creation_test!(promise_creation_dropped, "dropped");
+rust_guest_test!(
+    promise_creation_live,
+    a_held_promise_creation_yields_and_replays(HeldCallScenario::Live)
+);
+rust_guest_test!(
+    promise_creation_pending_restart,
+    a_held_promise_creation_yields_and_replays(HeldCallScenario::PendingRestart)
+);
+rust_guest_test!(
+    promise_creation_completed_restart,
+    a_held_promise_creation_yields_and_replays(HeldCallScenario::CompletedRestart)
+);
+rust_guest_test!(
+    promise_creation_dropped,
+    a_held_promise_creation_yields_and_replays(HeldCallScenario::Dropped)
+);
 
-async fn promise_creation_scenario(
-    scenario: &str,
+const CREATE_PROMISE_METHOD: &str = "create_promise_with_progress";
+const HOST_CREATE_PROMISE: &str = "golem::api::create_promise";
+
+/// Promise creation held in storage yields to a sibling task and a sibling invocation, creates
+/// the promise once, and replays without storing it again.
+async fn a_held_promise_creation_yields_and_replays(
+    scenario: HeldCallScenario,
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     guest: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    const SIBLING_AMOUNT: u64 = 7;
     let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
-    let wrapped = faults.clone();
-    let overrides = TestExecutorOverrides {
-        wrap_key_value_storage: Some(Arc::new(move |inner| {
-            Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, guest)
-        .store()
-        .await?;
-    let agent = agent_key!("SharedTally", context.redis_prefix());
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let dropping = scenario == "dropped";
-    let cancel: Option<PromiseId> = if dropping {
-        Some(
-            executor
-                .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-                .await?,
-        )
-    } else {
-        None
-    };
-    let fingerprint = executor.get_worker_metadata(&worker).await?.fingerprint;
-    let before = faults.entity_calls("create", "promise");
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        with_storage_faults(TestExecutorOverrides::default(), &faults),
+    )
+    .await?;
+    let agent = HeldCallAgent::start(
+        &executor,
+        &context,
+        guest,
+        None,
+        Addressing::ByKey,
+        "promise creation",
+    )
+    .await?;
+    let cancel = agent.cancel_promise(&executor, scenario).await?;
+    let fingerprint = executor.get_worker_metadata(&agent.id).await?.fingerprint;
+    let creations_before = faults.entity_calls("create", "promise");
     let gate = faults.pause_next("create");
     let key = IdempotencyKey::fresh();
     let args = data_value!(cancel.clone());
-    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+    let mut output = executor.make_worker_log_event_stream(&agent.id).await?;
+
     executor
         .invoke_agent_with_key(
-            &component,
-            &agent,
+            &agent.component,
+            &agent.key,
             &key,
-            "create_promise_with_progress",
+            CREATE_PROMISE_METHOD,
             args.clone(),
         )
         .await?;
@@ -1444,246 +1897,217 @@ async fn promise_creation_scenario(
         gate.entered(),
     )
     .await?;
-    assert_eq!(faults.entity_calls("create", "promise"), before + 1);
-    output
-        .wait_for_stdout("promise creation sibling task progressed\n", GATE_TIMEOUT)
-        .await?;
-    executor.commit_oplog(&worker.agent_id).await?;
-    let admitted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let method_start = admitted.method_starts("create_promise_with_progress")[0].oplog_index;
-    let starts = admitted.starts_of("golem::api::create_promise");
-    let original_start = (*starts.last().expect("promise creation Start")).clone();
-    let PublicOplogEntry::Start(start) = &original_start.entry else {
-        unreachable!()
-    };
-    assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
-    assert!(admitted.call(original_start.oplog_index).ends.is_empty());
+    assert_eq!(
+        faults.entity_calls("create", "promise"),
+        creations_before + 1
+    );
+
+    // The held creation leaves the guest's sibling task and other invocations running.
+    agent.wait_for_sibling_task(&mut output).await?;
+    let admitted = agent.admitted_history(&executor).await?;
+    let method_start = admitted.method_starts(CREATE_PROMISE_METHOD)[0].oplog_index;
+    let creation_starts = admitted.starts_of(HOST_CREATE_PROMISE);
+    let held = (*creation_starts.last().expect("promise creation Start")).clone();
+    assert_started_by(&held, method_start);
+    assert!(admitted.call(held.oplog_index).ends.is_empty());
     let promise = PromiseId {
-        agent_id: worker.agent_id,
+        agent_id: agent.id.agent_id,
         fingerprint,
-        oplog_idx: original_start.oplog_index,
+        oplog_idx: held.oplog_index,
     };
-    assert_eq!(
-        within(
-            GATE_TIMEOUT,
-            "sibling progresses while promise creation is pending",
-            executor.invoke_and_await_typed::<u64>(
-                &component,
-                &agent,
-                "add_when_released",
-                data_value!(Option::<PromiseId>::None, 7u64)
-            ),
-        )
-        .await??,
-        7
-    );
-    if let Some(cancel) = cancel {
-        executor
-            .complete_promise(&component.environment_id, &cancel, vec![])
-            .await?;
-        output
-            .wait_for_stdout("promise creation future dropped\n", GATE_TIMEOUT)
-            .await?;
-        let result: Option<PromiseId> = within(
-            GATE_TIMEOUT,
-            "dropped creation returns before its retained effect",
-            executor.invoke_and_await_typed_with_key(
-                &component,
-                &agent,
-                &key,
-                "create_promise_with_progress",
-                args.clone(),
-            ),
-        )
-        .await??;
-        assert_eq!(result, None);
-        assert_eq!(faults.entity_calls("create", "promise"), before + 1);
-    }
-    let executor = if scenario == "pending-restart" {
-        executor.restart(Teardown::Drop).await?
-    } else {
-        executor
-    };
-    gate.release();
-    let result: Option<PromiseId> = within(
-        GATE_TIMEOUT,
-        "promise creation result",
-        executor.invoke_and_await_typed_with_key(
-            &component,
-            &agent,
-            &key,
-            "create_promise_with_progress",
-            args,
-        ),
-    )
-    .await??;
-    assert_eq!(result, (!dropping).then_some(promise.clone()));
-    executor
-        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+    agent
+        .assert_sibling_invocation_progresses(&executor, SIBLING_AMOUNT)
         .await?;
-    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    OplogShape::of(&history).assert_settled();
-    let call = history.call(original_start.oplog_index);
-    assert_eq!(
-        history.starts_of("golem::api::create_promise").len(),
-        starts.len()
-    );
-    assert_eq!(
-        *history
-            .starts_of("golem::api::create_promise")
-            .last()
-            .unwrap(),
-        &original_start
-    );
-    assert_eq!(call.ends.len(), 1);
-    assert_eq!(call.deliveries.len(), usize::from(!dropping));
-    assert_eq!(call.discards.len(), usize::from(dropping));
-    assert!(call.cancellations.is_empty());
-    let attempts = before + 1 + usize::from(scenario == "pending-restart");
-    assert_eq!(faults.entity_calls("create", "promise"), attempts);
-    let executor = if scenario == "completed-restart" || dropping {
-        let executor = executor.restart(Teardown::Drop).await?;
+    if let Some(cancel) = &cancel {
+        let dropped: Option<PromiseId> = agent
+            .drop_held_call(
+                &executor,
+                &mut output,
+                cancel,
+                &key,
+                CREATE_PROMISE_METHOD,
+                args.clone(),
+            )
+            .await?;
+        assert_eq!(dropped, None);
         assert_eq!(
-            executor
-                .invoke_and_await_typed::<u64>(&component, &agent, "read_total", data_value!())
-                .await?,
-            7
+            faults.entity_calls("create", "promise"),
+            creations_before + 1
         );
-        assert_eq!(faults.entity_calls("create", "promise"), attempts);
+    }
+
+    let executor = scenario.restart_if_pending(executor).await?;
+    gate.release();
+    let created: Option<PromiseId> = agent
+        .await_result(&executor, &key, CREATE_PROMISE_METHOD, args)
+        .await?;
+
+    // The promise is created once, under its original Start.
+    assert_eq!(
+        created,
+        (!scenario.drops_the_call()).then_some(promise.clone())
+    );
+    let history = agent.settled_history(&executor).await?;
+    let settled_starts = history.starts_of(HOST_CREATE_PROMISE);
+    assert_eq!(settled_starts.len(), creation_starts.len());
+    assert_eq!(*settled_starts.last().unwrap(), &held);
+    assert_held_call_completed(&history.call(held.oplog_index), scenario);
+    let creations = creations_before + scenario.live_attempts();
+    assert_eq!(faults.entity_calls("create", "promise"), creations);
+
+    // Replay of the completed creation does not store the promise again.
+    let executor = if scenario.replays_completed_history() {
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(agent.read_total(&executor).await?, SIBLING_AMOUNT);
+        assert_eq!(faults.entity_calls("create", "promise"), creations);
         executor
     } else {
         executor
     };
+
+    // The created promise delivers its payload.
     let payload = vec![0u8, 255, 19, 128, 3];
     executor
-        .complete_promise(&component.environment_id, &promise, payload.clone())
+        .complete_promise(&agent.component.environment_id, &promise, payload.clone())
         .await?;
-    assert_eq!(
-        executor
-            .invoke_and_await_typed::<Vec<u8>>(
-                &component,
-                &agent,
-                "promise_payload",
-                data_value!(promise)
-            )
-            .await?,
-        payload
-    );
+    let delivered: Vec<u8> = agent
+        .invoke(&executor, None, "promise_payload", data_value!(promise))
+        .await?;
+    assert_eq!(delivered, payload);
     Ok(())
 }
 
-macro_rules! promise_completion_test {
-    ($name:ident, $scenario:literal) => {
-        #[test]
-        #[timeout("180s")]
-        async fn $name(
-            last_unique_id: &LastUniqueId,
-            deps: &WorkerExecutorTestDependencies,
-            #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
-            _tracing: &Tracing,
-        ) -> anyhow::Result<()> {
-            promise_completion_scenario($scenario, last_unique_id, deps, guest).await
-        }
-    };
+rust_guest_test!(
+    promise_completion_live,
+    a_held_promise_completion_yields_and_replays(HeldCallScenario::Live, PromiseOwner::Local)
+);
+rust_guest_test!(
+    promise_completion_pending_restart,
+    a_held_promise_completion_yields_and_replays(
+        HeldCallScenario::PendingRestart,
+        PromiseOwner::Local
+    )
+);
+rust_guest_test!(
+    promise_completion_completed_restart,
+    a_held_promise_completion_yields_and_replays(
+        HeldCallScenario::CompletedRestart,
+        PromiseOwner::Local
+    )
+);
+rust_guest_test!(
+    promise_completion_dropped,
+    a_held_promise_completion_yields_and_replays(HeldCallScenario::Dropped, PromiseOwner::Local)
+);
+rust_guest_test!(
+    promise_completion_remote_live,
+    a_held_promise_completion_yields_and_replays(HeldCallScenario::Live, PromiseOwner::Remote)
+);
+rust_guest_test!(
+    promise_completion_remote_pending_restart,
+    a_held_promise_completion_yields_and_replays(
+        HeldCallScenario::PendingRestart,
+        PromiseOwner::Remote
+    )
+);
+rust_guest_test!(
+    promise_completion_remote_completed_restart,
+    a_held_promise_completion_yields_and_replays(
+        HeldCallScenario::CompletedRestart,
+        PromiseOwner::Remote
+    )
+);
+rust_guest_test!(
+    promise_completion_remote_dropped,
+    a_held_promise_completion_yields_and_replays(HeldCallScenario::Dropped, PromiseOwner::Remote)
+);
+rust_guest_test!(
+    promise_completion_local_to_remote_pending_restart,
+    a_held_promise_completion_yields_and_replays(
+        HeldCallScenario::PendingRestart,
+        PromiseOwner::MovesToRemoteOnRestart
+    )
+);
+
+const HOST_COMPLETE_PROMISE: &str = "golem::api::complete_promise";
+
+/// The agent that owns the promise a held completion completes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromiseOwner {
+    /// The completing agent, which also waits for the promise.
+    Local,
+    /// Another agent, which the shard service reports on another executor, so the completion goes
+    /// through the worker service.
+    Remote,
+    /// Another agent, which the shard service reports on another executor only once the executor
+    /// restarts while the completion is held.
+    MovesToRemoteOnRestart,
 }
 
-promise_completion_test!(promise_completion_live, "live");
-promise_completion_test!(promise_completion_pending_restart, "pending-restart");
-promise_completion_test!(promise_completion_completed_restart, "completed-restart");
-promise_completion_test!(promise_completion_dropped, "dropped");
-promise_completion_test!(promise_completion_remote_live, "remote-live");
-promise_completion_test!(
-    promise_completion_remote_pending_restart,
-    "remote-pending-restart"
-);
-promise_completion_test!(
-    promise_completion_remote_completed_restart,
-    "remote-completed-restart"
-);
-promise_completion_test!(promise_completion_remote_dropped, "remote-dropped");
-promise_completion_test!(
-    promise_completion_local_to_remote_pending_restart,
-    "local-to-remote-pending-restart"
-);
+impl PromiseOwner {
+    fn is_local(self) -> bool {
+        self == Self::Local
+    }
 
-async fn promise_completion_scenario(
-    scenario: &str,
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    guest: &PrecompiledComponent,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let faults = KeyValueStorageFaults::default();
-    let wrapped = faults.clone();
-    let service = EmulatedWorkerService::start(Default::default()).await?;
-    let (mut overrides, ownership) = fake_ownership();
-    overrides.wrap_key_value_storage = Some(Arc::new(move |inner| {
-        Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
-    }));
-    let executor =
-        start_with_overrides(deps, &context, overrides.with_worker_service(&service)).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, guest)
-        .store()
-        .await?;
-    let agent = agent_key!("SharedTally", context.redis_prefix());
-    let worker = executor.start_agent(&component.id, agent.clone()).await?;
-    let remote = scenario.starts_with("remote-");
-    let changes_to_remote = scenario.starts_with("local-to-remote-");
-    let target = if remote || changes_to_remote {
-        agent_key!("SharedTally", format!("{}-target", context.redis_prefix()))
-    } else {
-        agent.clone()
-    };
-    let target_worker = if remote || changes_to_remote {
-        executor.start_agent(&component.id, target.clone()).await?
-    } else {
-        worker.clone()
-    };
-    let promise: PromiseId = executor
-        .invoke_and_await_typed(&component, &target, "create_release", data_value!())
-        .await?;
-    let cancel: PromiseId = executor
-        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
-        .await?;
-    let dropping = scenario.ends_with("dropped");
-    // Hydrate the cancellation signal before arming the completion gate: its first poll
-    // uses the same storage label as completion's existence check.
-    let _cancel_handle = if dropping {
-        Some(
-            executor
-                .active_agent(&worker)
-                .await
-                .expect("started agent must be resident")
-                .primary()
-                .all()
-                .promise_service()
-                .poll(component.environment_id, cancel.clone())
-                .await?,
-        )
-    } else {
-        None
-    };
-    let waiter = IdempotencyKey::fresh();
-    if !remote && !changes_to_remote {
+    fn remote_from_start(self) -> bool {
+        self == Self::Remote
+    }
+
+    fn remote_after_restart(self) -> bool {
+        self == Self::MovesToRemoteOnRestart
+    }
+}
+
+/// The agent that owns the promise.
+struct PromiseTarget {
+    key: ParsedAgentKey,
+    id: OwnedAgentId,
+}
+
+impl PromiseTarget {
+    async fn start(
+        executor: &TestWorkerExecutor,
+        context: &TestContext,
+        agent: &HeldCallAgent,
+        owner: PromiseOwner,
+    ) -> anyhow::Result<Self> {
+        if owner.is_local() {
+            return Ok(Self {
+                key: agent.key.clone(),
+                id: agent.id.clone(),
+            });
+        }
+        let key = agent_key!("SharedTally", format!("{}-target", context.redis_prefix()));
+        let id = executor
+            .start_agent(&agent.component.id, key.clone())
+            .await?;
+        Ok(Self { key, id })
+    }
+
+    /// Starts `promise_payload` under `waiter` and waits until it awaits `promise`.
+    async fn start_waiting(
+        &self,
+        executor: &TestWorkerExecutor,
+        component: &ComponentDto,
+        waiter: &IdempotencyKey,
+        promise: &PromiseId,
+    ) -> anyhow::Result<()> {
         executor
             .invoke_agent_with_key(
-                &component,
-                &target,
-                &waiter,
+                component,
+                &self.key,
+                waiter,
                 "promise_payload",
                 data_value!(promise.clone()),
             )
             .await?;
         poll_until(
             GATE_TIMEOUT,
-            Duration::from_millis(10),
+            POLL_INTERVAL,
             "active promise waiter",
             || async {
-                executor.commit_oplog(&target_worker.agent_id).await?;
-                let history = executor
-                    .get_oplog(&target_worker, OplogIndex::INITIAL)
-                    .await?;
+                executor.commit_oplog(&self.id.agent_id).await?;
+                let history = executor.get_oplog(&self.id, OplogIndex::INITIAL).await?;
                 Ok((!history
                     .starts_of("golem::api::get_promise_result")
                     .is_empty())
@@ -1691,28 +2115,163 @@ async fn promise_completion_scenario(
                 .ok_or_else(|| "promise waiter has not started".to_string()))
             },
         )
+        .await
+    }
+
+    async fn payload(
+        &self,
+        executor: &TestWorkerExecutor,
+        component: &ComponentDto,
+        promise: &PromiseId,
+    ) -> anyhow::Result<Vec<u8>> {
+        executor
+            .invoke_and_await_typed(
+                component,
+                &self.key,
+                "promise_payload",
+                data_value!(promise.clone()),
+            )
+            .await
+    }
+}
+
+/// The guest call that completes the promise: one that completes it beside a sibling task, or
+/// one that races the completion with a cancellation promise and drops it.
+struct CompletionCall {
+    method: &'static str,
+    args: TypedSchemaValue,
+    has_sibling_task: bool,
+}
+
+impl CompletionCall {
+    fn new(
+        scenario: HeldCallScenario,
+        promise: &PromiseId,
+        payload: &[u8],
+        cancel: &PromiseId,
+    ) -> Self {
+        if scenario.drops_the_call() {
+            Self {
+                method: "drop_pending_promise_completion",
+                args: data_value!(promise.clone(), payload.to_vec(), cancel.clone()),
+                has_sibling_task: false,
+            }
+        } else {
+            Self {
+                method: "complete_promise_payload",
+                args: data_value!(promise.clone(), payload.to_vec()),
+                has_sibling_task: true,
+            }
+        }
+    }
+}
+
+/// Checks the request the worker service received to complete `promise` on its remote owner.
+fn assert_remote_completion(
+    request: &CompletePromiseRequest,
+    promise: &PromiseId,
+    payload: &[u8],
+    context: &TestContext,
+    component: &ComponentDto,
+) -> anyhow::Result<()> {
+    assert_eq!(request.agent_id, Some(promise.agent_id.into()));
+    assert_eq!(
+        request.environment_id,
+        Some(component.environment_id.into())
+    );
+    let parameters = request.complete_parameters.as_ref().unwrap();
+    assert_eq!(parameters.oplog_idx, promise.oplog_idx.as_u64());
+    assert_eq!(parameters.fingerprint, Some(promise.fingerprint.0.into()));
+    assert_eq!(parameters.data, payload);
+    let auth = AuthCtx::try_from(request.auth_ctx.clone().unwrap()).map_err(anyhow::Error::msg)?;
+    let AuthCtx::Agent(auth) = auth else {
+        anyhow::bail!("remote completion did not capture agent authority")
+    };
+    assert_eq!(auth.account_id, context.account_id);
+    Ok(())
+}
+
+/// Promise completion held in storage yields to a sibling task and a sibling invocation,
+/// completes the promise once, locally or through the worker service, and replays without
+/// completing it again.
+async fn a_held_promise_completion_yields_and_replays(
+    scenario: HeldCallScenario,
+    owner: PromiseOwner,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    const SIBLING_AMOUNT: u64 = 7;
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let service = EmulatedWorkerService::start(Default::default()).await?;
+    let (overrides, ownership) = fake_ownership();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        with_storage_faults(overrides, &faults).with_worker_service(&service),
+    )
+    .await?;
+    let agent = HeldCallAgent::start(
+        &executor,
+        &context,
+        guest,
+        None,
+        Addressing::ByKey,
+        "promise completion",
+    )
+    .await?;
+    let target = PromiseTarget::start(&executor, &context, &agent, owner).await?;
+    let promise: PromiseId = executor
+        .invoke_and_await_typed(
+            &agent.component,
+            &target.key,
+            "create_release",
+            data_value!(),
+        )
         .await?;
+    let cancel = agent.create_release(&executor).await?;
+    // Hydrate the cancellation signal before arming the completion gate: its first poll
+    // uses the same storage label as completion's existence check.
+    let _cancel_handle = if scenario.drops_the_call() {
+        Some(
+            executor
+                .active_agent(&agent.id)
+                .await
+                .expect("started agent must be resident")
+                .primary()
+                .all()
+                .promise_service()
+                .poll(agent.component.environment_id, cancel.clone())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let waiter = IdempotencyKey::fresh();
+    if owner.is_local() {
+        target
+            .start_waiting(&executor, &agent.component, &waiter, &promise)
+            .await?;
     }
     let payload = vec![0u8, 255, 19, 128, 3];
-    let method = if dropping {
-        "drop_pending_promise_completion"
-    } else {
-        "complete_promise_payload"
-    };
-    let args = if dropping {
-        data_value!(promise.clone(), payload.clone(), cancel.clone())
-    } else {
-        data_value!(promise.clone(), payload.clone())
-    };
-    let before = faults.entity_calls("complete", "promise");
+    let call = CompletionCall::new(scenario, &promise, &payload, &cancel);
+    let completions_before = faults.entity_calls("complete", "promise");
     let gate = faults.pause_next("complete");
     let key = IdempotencyKey::fresh();
-    let mut output = executor.make_worker_log_event_stream(&worker).await?;
-    if remote {
+    let mut output = executor.make_worker_log_event_stream(&agent.id).await?;
+    if owner.remote_from_start() {
         ownership.report_remote_once(promise.agent_id);
     }
+
     executor
-        .invoke_agent_with_key(&component, &agent, &key, method, args.clone())
+        .invoke_agent_with_key(
+            &agent.component,
+            &agent.key,
+            &key,
+            call.method,
+            call.args.clone(),
+        )
         .await?;
     within(
         GATE_TIMEOUT,
@@ -1720,192 +2279,128 @@ async fn promise_completion_scenario(
         gate.entered(),
     )
     .await?;
-    assert_eq!(faults.entity_calls("complete", "promise"), before);
-    executor.commit_oplog(&worker.agent_id).await?;
-    let admitted = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let starts = admitted.starts_of("golem::api::complete_promise");
-    assert_eq!(starts.len(), 1);
-    let original_start = starts[0].clone();
-    let PublicOplogEntry::Start(start) = &original_start.entry else {
-        unreachable!()
-    };
-    let method_start = admitted.method_starts(method)[0].oplog_index;
-    assert_eq!(start.invocation_id.map(|id| id.anchor), Some(method_start));
-    assert!(admitted.call(original_start.oplog_index).ends.is_empty());
-    if !dropping {
-        output
-            .wait_for_stdout("promise completion sibling task progressed\n", GATE_TIMEOUT)
-            .await?;
+    assert_eq!(
+        faults.entity_calls("complete", "promise"),
+        completions_before
+    );
+
+    // The held completion leaves the guest's sibling task and other invocations running.
+    let admitted = agent.admitted_history(&executor).await?;
+    let held = HeldStart::of(&admitted, call.method, HOST_COMPLETE_PROMISE);
+    assert!(admitted.call(held.start.oplog_index).ends.is_empty());
+    if call.has_sibling_task {
+        agent.wait_for_sibling_task(&mut output).await?;
     }
     let requests = service.promise_completions();
-    assert_eq!(requests.len(), usize::from(remote));
+    assert_eq!(requests.len(), usize::from(owner.remote_from_start()));
     if let Some(request) = requests.first() {
-        assert_eq!(request.agent_id, Some(promise.agent_id.into()));
-        assert_eq!(
-            request.environment_id,
-            Some(component.environment_id.into())
-        );
-        let parameters = request.complete_parameters.as_ref().unwrap();
-        assert_eq!(parameters.oplog_idx, promise.oplog_idx.as_u64());
-        assert_eq!(parameters.fingerprint, Some(promise.fingerprint.0.into()));
-        assert_eq!(parameters.data, payload);
-        let auth =
-            AuthCtx::try_from(request.auth_ctx.clone().unwrap()).map_err(anyhow::Error::msg)?;
-        let AuthCtx::Agent(auth) = auth else {
-            anyhow::bail!("remote completion did not capture agent authority")
-        };
-        assert_eq!(auth.account_id, context.account_id);
+        assert_remote_completion(request, &promise, &payload, &context, &agent.component)?;
     }
-    assert_eq!(
-        within(
-            GATE_TIMEOUT,
-            "sibling progresses while promise completion is pending",
-            executor.invoke_and_await_typed::<u64>(
-                &component,
-                &agent,
-                "add_when_released",
-                data_value!(Option::<PromiseId>::None, 7u64),
-            ),
-        )
-        .await??,
-        7
-    );
-    if dropping {
-        executor
-            .complete_promise(&component.environment_id, &cancel, vec![])
-            .await?;
-        output
-            .wait_for_stdout("promise completion future dropped\n", GATE_TIMEOUT)
-            .await?;
-        assert!(
-            !within(
-                GATE_TIMEOUT,
-                "dropped completion returns before its retained effect",
-                executor.invoke_and_await_typed_with_key::<bool>(
-                    &component,
-                    &agent,
-                    &key,
-                    method,
-                    args.clone(),
-                ),
-            )
-            .await??,
-        );
-        assert_eq!(faults.entity_calls("complete", "promise"), before + 1);
-    }
-    let executor = if scenario.ends_with("pending-restart") {
-        if changes_to_remote {
-            ownership.report_remote_once(promise.agent_id);
-        }
-        executor.restart(Teardown::Drop).await?
-    } else {
-        executor
-    };
-    gate.release();
-    assert_eq!(
-        within(
-            GATE_TIMEOUT,
-            "promise completion result",
-            executor.invoke_and_await_typed_with_key::<bool>(
-                &component,
-                &agent,
-                &key,
-                method,
-                args.clone(),
-            ),
-        )
-        .await??,
-        !dropping
-    );
-    if !remote && !changes_to_remote {
-        assert_eq!(
-            executor
-                .invoke_and_await_typed_with_key::<Vec<u8>>(
-                    &component,
-                    &target,
-                    &waiter,
-                    "promise_payload",
-                    data_value!(promise.clone())
-                )
-                .await?,
-            payload,
-        );
-    }
-    executor
-        .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+    agent
+        .assert_sibling_invocation_progresses(&executor, SIBLING_AMOUNT)
         .await?;
-    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    OplogShape::of(&history).assert_settled();
-    let calls = history.starts_of("golem::api::complete_promise");
-    assert_eq!(calls.len(), 1);
-    assert_eq!(*calls[0], original_start);
-    let call = history.call(calls[0].oplog_index);
-    assert_eq!(call.ends.len(), 1);
-    assert_eq!(call.deliveries.len(), usize::from(!dropping));
-    assert_eq!(call.discards.len(), usize::from(dropping));
-    assert!(call.cancellations.is_empty());
-    let effects = before + 1 + usize::from(dropping);
-    assert_eq!(faults.entity_calls("complete", "promise"), effects);
-    assert_eq!(
-        service.promise_completions().len(),
-        usize::from(remote) + usize::from(changes_to_remote)
-    );
-    if scenario.ends_with("completed-restart") || dropping {
-        let before_remote = ownership.agent_moved_reports();
-        if remote {
-            ownership.report_remote_once(promise.agent_id);
-        }
-        let executor = executor.restart(Teardown::Drop).await?;
+    if scenario.drops_the_call() {
+        let completed: bool = agent
+            .drop_held_call(
+                &executor,
+                &mut output,
+                &cancel,
+                &key,
+                call.method,
+                call.args.clone(),
+            )
+            .await?;
+        assert!(!completed);
         assert_eq!(
-            executor
-                .invoke_and_await_typed::<u64>(&component, &agent, "read_total", data_value!())
-                .await?,
-            7
+            faults.entity_calls("complete", "promise"),
+            completions_before + 1
         );
-        assert_eq!(
-            executor
-                .invoke_and_await_typed_with_key::<bool>(&component, &agent, &key, method, args)
-                .await?,
-            !dropping
-        );
-        assert_eq!(faults.entity_calls("complete", "promise"), effects);
-        assert_eq!(service.promise_completions().len(), usize::from(remote));
-        assert_eq!(ownership.agent_moved_reports(), before_remote);
-        let actual: Vec<u8> = executor
-            .invoke_and_await_typed(
-                &component,
-                &target,
+    }
+
+    if scenario.restarts_while_pending() && owner.remote_after_restart() {
+        ownership.report_remote_once(promise.agent_id);
+    }
+    let executor = scenario.restart_if_pending(executor).await?;
+    gate.release();
+    let completed: bool = agent
+        .await_result(&executor, &key, call.method, call.args.clone())
+        .await?;
+
+    // The promise is completed once, under the original Start, and its waiter receives it.
+    assert_eq!(completed, !scenario.drops_the_call());
+    if owner.is_local() {
+        let delivered: Vec<u8> = executor
+            .invoke_and_await_typed_with_key(
+                &agent.component,
+                &target.key,
+                &waiter,
                 "promise_payload",
                 data_value!(promise.clone()),
             )
             .await?;
-        assert_eq!(actual, payload);
-        assert!(
-            !executor
-                .invoke_and_await_typed::<bool>(
-                    &component,
-                    &agent,
-                    "complete_promise_payload",
-                    data_value!(promise.clone(), vec![91u8, 4]),
-                )
-                .await?
+        assert_eq!(delivered, payload);
+    }
+    let history = agent.settled_history(&executor).await?;
+    assert_eq!(history.starts_of(HOST_COMPLETE_PROMISE), vec![&held.start]);
+    assert_held_call_completed(&history.call(held.start.oplog_index), scenario);
+    let storage_completions = completions_before + 1 + usize::from(scenario.drops_the_call());
+    assert_eq!(
+        faults.entity_calls("complete", "promise"),
+        storage_completions
+    );
+    assert_eq!(
+        service.promise_completions().len(),
+        usize::from(owner.remote_from_start()) + usize::from(owner.remote_after_restart())
+    );
+
+    // Replay of the completed call neither completes the promise again nor asks for its owner.
+    if scenario.replays_completed_history() {
+        let moved_reports = ownership.agent_moved_reports();
+        if owner.remote_from_start() {
+            ownership.report_remote_once(promise.agent_id);
+        }
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(agent.read_total(&executor).await?, SIBLING_AMOUNT);
+        let replayed: bool = agent
+            .invoke(&executor, Some(&key), call.method, call.args)
+            .await?;
+        assert_eq!(replayed, !scenario.drops_the_call());
+        assert_eq!(
+            faults.entity_calls("complete", "promise"),
+            storage_completions
         );
-        let actual: Vec<u8> = executor
-            .invoke_and_await_typed(&component, &target, "promise_payload", data_value!(promise))
+        assert_eq!(
+            service.promise_completions().len(),
+            usize::from(owner.remote_from_start())
+        );
+        assert_eq!(ownership.agent_moved_reports(), moved_reports);
+        assert_eq!(
+            target
+                .payload(&executor, &agent.component, &promise)
+                .await?,
+            payload
+        );
+
+        // A second completion of the completed promise is refused and keeps the first payload.
+        let completed_again: bool = agent
+            .invoke(
+                &executor,
+                None,
+                "complete_promise_payload",
+                data_value!(promise.clone(), vec![91u8, 4]),
+            )
             .await?;
-        assert_eq!(actual, payload);
-        executor
-            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
-            .await?;
-        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        OplogShape::of(&history).assert_settled();
-        let calls = history.starts_of("golem::api::complete_promise");
-        assert_eq!(calls.len(), 2);
-        let call = history.call(calls[0].oplog_index);
-        assert_eq!(call.ends.len(), 1);
-        assert_eq!(call.deliveries.len(), usize::from(!dropping));
-        assert_eq!(call.discards.len(), usize::from(dropping));
-        assert!(call.cancellations.is_empty());
+        assert!(!completed_again);
+        assert_eq!(
+            target
+                .payload(&executor, &agent.component, &promise)
+                .await?,
+            payload
+        );
+        let history = agent.settled_history(&executor).await?;
+        let completion_starts = history.starts_of(HOST_COMPLETE_PROMISE);
+        assert_eq!(completion_starts.len(), 2);
+        assert_held_call_completed(&history.call(completion_starts[0].oplog_index), scenario);
     }
     Ok(())
 }
@@ -2479,7 +2974,7 @@ async fn a_pending_keyvalue_delete_many_yields_and_replays_without_redeleting(
         let PublicOplogEntry::Start(start) = &starts[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVBucketAndKeys::from_value(
+        let request = HostRequestKVBucketAndKeys::from_value(
             start
                 .request
                 .as_ref()
@@ -2627,7 +3122,7 @@ async fn a_pending_keyvalue_set_many_yields_and_replays_without_rewriting(
         let PublicOplogEntry::Start(start) = &starts[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVBucketAndKeySizePairs::from_value(
+        let request = HostRequestKVBucketAndKeySizePairs::from_value(
             start.request.as_ref().expect("batch write request").value(),
         )?;
         assert_eq!(request.bucket, "batch-write-store");
@@ -2760,9 +3255,8 @@ async fn a_pending_keyvalue_keys_yields_and_replays_its_recorded_vector(
         let PublicOplogEntry::Start(start) = &starts[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVBucket::from_value(
-            start.request.as_ref().expect("keys request").value(),
-        )?;
+        let request =
+            HostRequestKVBucket::from_value(start.request.as_ref().expect("keys request").value())?;
         assert_eq!(request.bucket, "keys-store");
         assert_eq!(
             start.invocation_id.expect("key listing attribution").anchor,
@@ -2830,7 +3324,7 @@ async fn a_pending_cache_get_admission_yields_and_replays_exact_values(
         let mut output = executor.make_worker_log_event_stream(&worker).await?;
         let (promise_entered, promise_release) = executor.gate_next_oplog_function_end(
             &worker.agent_id,
-            golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+            HostFunctionName::GolemApiGetPromiseResult,
             false,
         );
         executor
@@ -2848,8 +3342,13 @@ async fn a_pending_cache_get_admission_yields_and_replays_exact_values(
         within(GATE_TIMEOUT, "sibling promise End receipt", promise_entered).await??;
         let mut admission = executor
             .gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheGet, .. })
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::P3KeyvalueCacheGet,
+                        ..
+                    }
+                )
             })
             .await;
         let key = IdempotencyKey::fresh();
@@ -2909,7 +3408,7 @@ async fn a_pending_cache_get_admission_yields_and_replays_exact_values(
         let PublicOplogEntry::Start(start) = &starts[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVCacheKey::from_value(
+        let request = HostRequestKVCacheKey::from_value(
             start.request.as_ref().expect("cache get request").value(),
         )?;
         assert_eq!(request.key, "admission-key");
@@ -2987,7 +3486,7 @@ async fn a_pending_cache_exists_admission_yields_and_replays_exact_values(
         let mut output = executor.make_worker_log_event_stream(&worker).await?;
         let (promise_entered, promise_release) = executor.gate_next_oplog_function_end(
             &worker.agent_id,
-            golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+            HostFunctionName::GolemApiGetPromiseResult,
             false,
         );
         executor
@@ -3005,8 +3504,13 @@ async fn a_pending_cache_exists_admission_yields_and_replays_exact_values(
         within(GATE_TIMEOUT, "sibling promise End receipt", promise_entered).await??;
         let mut admission = executor
             .gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheExists, .. })
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::P3KeyvalueCacheExists,
+                        ..
+                    }
+                )
             })
             .await;
         let key = IdempotencyKey::fresh();
@@ -3066,7 +3570,7 @@ async fn a_pending_cache_exists_admission_yields_and_replays_exact_values(
         let PublicOplogEntry::Start(start) = &starts[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVCacheKey::from_value(
+        let request = HostRequestKVCacheKey::from_value(
             start
                 .request
                 .as_ref()
@@ -3155,7 +3659,7 @@ async fn a_pending_cache_get_or_set_admission_yields_and_replays_exact_values(
         let mut output = executor.make_worker_log_event_stream(&worker).await?;
         let (promise_entered, promise_release) = executor.gate_next_oplog_function_end(
             &worker.agent_id,
-            golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+            HostFunctionName::GolemApiGetPromiseResult,
             false,
         );
         executor
@@ -3173,8 +3677,13 @@ async fn a_pending_cache_get_or_set_admission_yields_and_replays_exact_values(
         within(GATE_TIMEOUT, "sibling promise End receipt", promise_entered).await??;
         let mut gate = executor
             .gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheGetOrSet, .. })
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::P3KeyvalueCacheGetOrSet,
+                        ..
+                    }
+                )
             })
             .await;
         let key = IdempotencyKey::fresh();
@@ -3240,7 +3749,7 @@ async fn a_pending_cache_get_or_set_admission_yields_and_replays_exact_values(
         let PublicOplogEntry::Start(start) = &starts[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVCacheKey::from_value(
+        let request = HostRequestKVCacheKey::from_value(
             start
                 .request
                 .as_ref()
@@ -3435,9 +3944,17 @@ async fn a_cache_vacancy_cannot_be_filled_again_after_starting_acquisition(
         executor
             .complete_promise(&component.environment_id, &start, vec![])
             .await?;
-        let mut gate = executor.gate_after_next_append(&worker.agent_id, |entry| {
-            matches!(entry, OplogEntry::Start { function_name: golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheVacancyFill, .. })
-        }).await;
+        let mut gate = executor
+            .gate_after_next_append(&worker.agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::P3KeyvalueCacheVacancyFill,
+                        ..
+                    }
+                )
+            })
+            .await;
         let mut output = executor.make_worker_log_event_stream(&worker).await?;
         let key = IdempotencyKey::fresh();
         let args = data_value!(
@@ -3474,7 +3991,7 @@ async fn a_cache_vacancy_cannot_be_filled_again_after_starting_acquisition(
             dropped?;
             poll_until(
                 GATE_TIMEOUT,
-                Duration::from_millis(10),
+                POLL_INTERVAL,
                 "first fill cancellation recorded",
                 || async {
                     executor.commit_oplog(&worker.agent_id).await?;
@@ -3630,7 +4147,7 @@ async fn a_delivered_cache_fill_writes_only_when_its_outgoing_is_dropped(
         assert_eq!(result, Ok(()));
         poll_until(
             GATE_TIMEOUT,
-            Duration::from_millis(10),
+            POLL_INTERVAL,
             "reconstructed outgoing fill completed",
             || async {
                 executor.commit_oplog(&worker.agent_id).await?;
@@ -3761,7 +4278,7 @@ async fn a_pending_cache_vacancy_fill_admission_yields_and_replays_exact_bytes(
             .await?;
         let sibling_promise_start = poll_until(
             GATE_TIMEOUT,
-            Duration::from_millis(10),
+            POLL_INTERVAL,
             "sibling promise Start",
             || async {
                 executor.commit_oplog(&worker.agent_id).await?;
@@ -3785,7 +4302,7 @@ async fn a_pending_cache_vacancy_fill_admission_yields_and_replays_exact_bytes(
         .await?;
         let (promise_entered, promise_release) = executor.gate_oplog_function_end_at(
             &worker.agent_id,
-            golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+            HostFunctionName::GolemApiGetPromiseResult,
             sibling_promise_start,
             false,
         );
@@ -3795,8 +4312,13 @@ async fn a_pending_cache_vacancy_fill_admission_yields_and_replays_exact_bytes(
         within(GATE_TIMEOUT, "sibling promise End receipt", promise_entered).await??;
         let mut gate = executor
             .gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheVacancyFill, .. })
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::P3KeyvalueCacheVacancyFill,
+                        ..
+                    }
+                )
             })
             .await;
         executor
@@ -3889,7 +4411,7 @@ async fn a_pending_cache_vacancy_fill_admission_yields_and_replays_exact_bytes(
         let PublicOplogEntry::Start(admission) = &admissions[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVCacheKeyAndTtl::from_value(
+        let request = HostRequestKVCacheKeyAndTtl::from_value(
             operation
                 .request
                 .as_ref()
@@ -3926,12 +4448,10 @@ async fn a_pending_websocket_connect_yields_and_replays_without_a_second_handsha
     #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}/", listener.local_addr()?);
     let connections = Arc::new(AtomicUsize::new(0));
-    let _peer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let _peer = AbortOnDropHandle::new(tokio::spawn({
         let connections = connections.clone();
         async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -3983,7 +4503,7 @@ async fn a_pending_websocket_connect_yields_and_replays_without_a_second_handsha
         .await?;
     let sibling_start = poll_until(
         GATE_TIMEOUT,
-        Duration::from_millis(10),
+        POLL_INTERVAL,
         "websocket sibling promise Start",
         || async {
             executor.commit_oplog(&worker.agent_id).await?;
@@ -4100,14 +4620,14 @@ async fn a_pending_websocket_connect_yields_and_replays_without_a_second_handsha
         start.invocation_id.expect("connect attribution").anchor,
         history.method_starts("websocket_connect_after_release")[0].oplog_index
     );
-    let request = golem_common::model::oplog::HostRequestWebsocketConnect::from_value(
+    let request = HostRequestWebsocketConnect::from_value(
         start.request.as_ref().expect("connect request").value(),
     )?;
     assert_eq!(request.url, url);
     assert_eq!(request.headers, None);
     assert_eq!(
         request.reconstruction_policy,
-        golem_common::model::oplog::payload::types::SerializableWebsocketReconstructionPolicy::ReportConnectionLoss
+        SerializableWebsocketReconstructionPolicy::ReportConnectionLoss
     );
     let call = history.call(starts[0].oplog_index);
     assert_eq!(call.ends.len(), 1);
@@ -4126,16 +4646,13 @@ async fn dropping_websocket_connect_releases_its_socket_and_only_pool_permit(
     #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-
     for phase in ["start", "handshake", "end"] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}/", listener.local_addr()?);
-        let (accepted_send, accepted) = tokio::sync::oneshot::channel();
-        let (handshake_send, handshake) = tokio::sync::oneshot::channel();
-        let (closed_send, closed) = tokio::sync::oneshot::channel();
-        let _peer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            use futures::StreamExt;
+        let (accepted_send, accepted) = oneshot::channel();
+        let (handshake_send, handshake) = oneshot::channel();
+        let (closed_send, closed) = oneshot::channel();
+        let _peer = AbortOnDropHandle::new(tokio::spawn(async move {
             let (stream, _) = listener.accept().await?;
             let _ = accepted_send.send(());
             let _ = handshake.await;
@@ -4275,16 +4792,6 @@ async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
     #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
-        AgentSecretRevisionSelector, CanonicalAgentSecretPath,
-    };
-    use golem_common::schema::schema_type::SchemaType;
-    use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
-    use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, build_input_record};
-    use golem_service_base::model::agent_secret::AgentSecret;
-    use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
-
     let context = TestContext::new(last_unique_id);
     let secrets = Arc::new(TestEnvironmentStateService::default());
     let plaintext = "snapshot-secret-value";
@@ -4360,7 +4867,7 @@ async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
         .await?;
     let sibling_start = poll_until(
         GATE_TIMEOUT,
-        Duration::from_millis(10),
+        POLL_INTERVAL,
         "secret sibling promise Start",
         || async {
             executor.commit_oplog(&worker.agent_id).await?;
@@ -4384,7 +4891,7 @@ async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
     .await?;
     let (sibling_entered, sibling_receipt) = executor.gate_oplog_function_end_at(
         &worker.agent_id,
-        golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+        HostFunctionName::GolemApiGetPromiseResult,
         sibling_start,
         false,
     );
@@ -4394,8 +4901,13 @@ async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
     within(GATE_TIMEOUT, "secret sibling End receipt", sibling_entered).await??;
     let mut gate = executor
         .gate_after_next_append(&worker.agent_id, |entry| {
-            matches!(entry, OplogEntry::Start { function_name:
-                golem_common::model::oplog::host_functions::HostFunctionName::GolemSecretsReveal, .. })
+            matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: HostFunctionName::GolemSecretsReveal,
+                    ..
+                }
+            )
         })
         .await;
     executor
@@ -4484,7 +4996,7 @@ async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
     let PublicOplogEntry::Start(start) = &starts[0].entry else {
         unreachable!()
     };
-    let request = golem_common::model::oplog::HostRequestSecretReveal::from_value(
+    let request = HostRequestSecretReveal::from_value(
         start
             .request
             .as_ref()
@@ -4512,7 +5024,7 @@ async fn a_pending_secret_reveal_yields_and_replays_the_selected_revision(
     let PublicOplogEntry::End(end) = &call.ends[0].entry else {
         unreachable!()
     };
-    let response = golem_common::model::oplog::HostResponseSecretRevealed::from_value(
+    let response = HostResponseSecretRevealed::from_value(
         end.response
             .as_ref()
             .expect("secret reveal response")
@@ -4537,16 +5049,6 @@ async fn a_persisted_secret_reveal_selects_only_an_unfinished_revision(
     #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent_secret::{
-        AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
-        AgentSecretRevisionSelector, CanonicalAgentSecretPath,
-    };
-    use golem_common::schema::schema_type::SchemaType;
-    use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
-    use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, build_input_record};
-    use golem_service_base::model::agent_secret::AgentSecret;
-    use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
-
     for prefix in [
         "start-restart",
         "end-live",
@@ -4617,10 +5119,17 @@ async fn a_persisted_secret_reveal_selects_only_an_unfinished_revision(
             "reveal_secret_after_release"
         };
         let mut output = executor.make_worker_log_event_stream(&worker).await?;
-        let mut gate = executor.gate_after_next_append(&worker.agent_id, |entry| {
-            matches!(entry, OplogEntry::Start { function_name:
-                golem_common::model::oplog::host_functions::HostFunctionName::GolemSecretsReveal, .. })
-        }).await;
+        let mut gate = executor
+            .gate_after_next_append(&worker.agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::GolemSecretsReveal,
+                        ..
+                    }
+                )
+            })
+            .await;
         let key = IdempotencyKey::fresh();
         executor
             .invoke_agent_with_key(&component, &agent, &key, method, args.clone())
@@ -4795,7 +5304,7 @@ async fn a_persisted_secret_reveal_selects_only_an_unfinished_revision(
         let PublicOplogEntry::End(end) = &call.ends[0].entry else {
             unreachable!()
         };
-        let response = golem_common::model::oplog::HostResponseSecretRevealed::from_value(
+        let response = HostResponseSecretRevealed::from_value(
             end.response.as_ref().expect("reveal response").value(),
         )?;
         assert_eq!(
@@ -4860,7 +5369,7 @@ async fn a_pending_cache_set_admission_yields_and_replays_exact_bytes(
         let mut output = executor.make_worker_log_event_stream(&worker).await?;
         let (promise_entered, promise_release) = executor.gate_next_oplog_function_end(
             &worker.agent_id,
-            golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+            HostFunctionName::GolemApiGetPromiseResult,
             false,
         );
         executor
@@ -4878,8 +5387,13 @@ async fn a_pending_cache_set_admission_yields_and_replays_exact_bytes(
         within(GATE_TIMEOUT, "sibling promise End receipt", promise_entered).await??;
         let mut gate = executor
             .gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheSet, .. })
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::P3KeyvalueCacheSet,
+                        ..
+                    }
+                )
             })
             .await;
         let key = IdempotencyKey::fresh();
@@ -4952,7 +5466,7 @@ async fn a_pending_cache_set_admission_yields_and_replays_exact_bytes(
         let PublicOplogEntry::Start(operation) = &operations[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVCacheKeyValueAndTtl::from_value(
+        let request = HostRequestKVCacheKeyValueAndTtl::from_value(
             operation
                 .request
                 .as_ref()
@@ -5043,7 +5557,7 @@ async fn a_pending_cache_delete_admission_yields_and_replays_without_redeleting(
         let mut output = executor.make_worker_log_event_stream(&worker).await?;
         let (promise_entered, promise_release) = executor.gate_next_oplog_function_end(
             &worker.agent_id,
-            golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+            HostFunctionName::GolemApiGetPromiseResult,
             false,
         );
         executor
@@ -5061,8 +5575,13 @@ async fn a_pending_cache_delete_admission_yields_and_replays_without_redeleting(
         within(GATE_TIMEOUT, "sibling promise End receipt", promise_entered).await??;
         let mut gate = executor
             .gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheDelete, .. })
+                matches!(
+                    entry,
+                    OplogEntry::Start {
+                        function_name: HostFunctionName::P3KeyvalueCacheDelete,
+                        ..
+                    }
+                )
             })
             .await;
         let key = IdempotencyKey::fresh();
@@ -5136,7 +5655,7 @@ async fn a_pending_cache_delete_admission_yields_and_replays_without_redeleting(
         let PublicOplogEntry::Start(admission) = &admissions[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVCacheKey::from_value(
+        let request = HostRequestKVCacheKey::from_value(
             operation
                 .request
                 .as_ref()
@@ -5208,7 +5727,7 @@ async fn a_pending_cache_set_keeps_its_original_body_snapshot(
         .await?;
     let mutation_start = poll_until(
         GATE_TIMEOUT,
-        Duration::from_millis(10),
+        POLL_INTERVAL,
         "both snapshot promise Starts",
         || async {
             executor.commit_oplog(&worker.agent_id).await?;
@@ -5241,7 +5760,7 @@ async fn a_pending_cache_set_keeps_its_original_body_snapshot(
     .await?;
     let (mutation_entered, mutation_release) = executor.gate_oplog_function_end_at(
         &worker.agent_id,
-        golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
+        HostFunctionName::GolemApiGetPromiseResult,
         mutation_start,
         false,
     );
@@ -5256,8 +5775,13 @@ async fn a_pending_cache_set_keeps_its_original_body_snapshot(
     .await??;
     let mut gate = executor
         .gate_after_next_append(&worker.agent_id, |entry| {
-            matches!(entry, OplogEntry::Start { function_name:
-            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheSet, .. })
+            matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: HostFunctionName::P3KeyvalueCacheSet,
+                    ..
+                }
+            )
         })
         .await;
     let calls_before = faults.entity_calls("set", "custom");
@@ -5310,7 +5834,7 @@ async fn a_pending_cache_set_keeps_its_original_body_snapshot(
     let PublicOplogEntry::Start(operation) = &starts[0].entry else {
         unreachable!()
     };
-    let request = golem_common::model::oplog::HostRequestKVCacheKeyValueAndTtl::from_value(
+    let request = HostRequestKVCacheKeyValueAndTtl::from_value(
         operation
             .request
             .as_ref()
@@ -5410,35 +5934,79 @@ async fn a_persisted_cache_admission_recovers_before_resource_delivery(
             let before = calls();
             let mut gate = if before_operation_start || operation == "vacancy-fill" {
                 if operation == "vacancy-fill" {
-                    executor.gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheVacancyFillAdmission, .. })
-                    }).await
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name:
+                                        HostFunctionName::P3KeyvalueCacheVacancyFillAdmission,
+                                    ..
+                                }
+                            )
+                        })
+                        .await
                 } else if operation == "delete" {
-                    executor.gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheDeleteAdmission, .. })
-                    }).await
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheDeleteAdmission,
+                                    ..
+                                }
+                            )
+                        })
+                        .await
                 } else if operation == "get-or-set" {
-                    executor.gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheGetOrSetAdmission, .. })
-                    }).await
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name:
+                                        HostFunctionName::P3KeyvalueCacheGetOrSetAdmission,
+                                    ..
+                                }
+                            )
+                        })
+                        .await
                 } else if operation == "set" {
-                    executor.gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheSetAdmission, .. })
-                    }).await
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheSetAdmission,
+                                    ..
+                                }
+                            )
+                        })
+                        .await
                 } else if operation == "exists" {
-                    executor.gate_after_next_append(&worker.agent_id, |entry| {
-                    matches!(entry, OplogEntry::Start { function_name:
-                        golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheExistsAdmission, .. })
-                }).await
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheExistsAdmission,
+                                    ..
+                                }
+                            )
+                        })
+                        .await
                 } else {
-                    executor.gate_after_next_append(&worker.agent_id, |entry| {
-            matches!(entry, OplogEntry::Start { function_name:
-                golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheGetAdmission, .. })
-        }).await
+                    executor
+                        .gate_after_next_append(&worker.agent_id, |entry| {
+                            matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::P3KeyvalueCacheGetAdmission,
+                                    ..
+                                }
+                            )
+                        })
+                        .await
                 }
             } else {
                 executor.gate_next_call_end(&worker.agent_id, true).await
@@ -5652,35 +6220,89 @@ async fn dropping_cache_calls_at_each_stage_cancels_without_delivering(
             };
             let mut admission = if phase == "admission" {
                 if operation == "vacancy-fill" {
-                    Some(executor.gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheVacancyFill, .. })
-                    }).await)
+                    Some(
+                        executor
+                            .gate_after_next_append(&worker.agent_id, |entry| {
+                                matches!(
+                                    entry,
+                                    OplogEntry::Start {
+                                        function_name: HostFunctionName::P3KeyvalueCacheVacancyFill,
+                                        ..
+                                    }
+                                )
+                            })
+                            .await,
+                    )
                 } else if operation == "delete" {
-                    Some(executor.gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheDelete, .. })
-                    }).await)
+                    Some(
+                        executor
+                            .gate_after_next_append(&worker.agent_id, |entry| {
+                                matches!(
+                                    entry,
+                                    OplogEntry::Start {
+                                        function_name: HostFunctionName::P3KeyvalueCacheDelete,
+                                        ..
+                                    }
+                                )
+                            })
+                            .await,
+                    )
                 } else if operation == "get-or-set" {
-                    Some(executor.gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheGetOrSet, .. })
-                    }).await)
+                    Some(
+                        executor
+                            .gate_after_next_append(&worker.agent_id, |entry| {
+                                matches!(
+                                    entry,
+                                    OplogEntry::Start {
+                                        function_name: HostFunctionName::P3KeyvalueCacheGetOrSet,
+                                        ..
+                                    }
+                                )
+                            })
+                            .await,
+                    )
                 } else if operation == "set" {
-                    Some(executor.gate_after_next_append(&worker.agent_id, |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                            golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheSet, .. })
-                    }).await)
+                    Some(
+                        executor
+                            .gate_after_next_append(&worker.agent_id, |entry| {
+                                matches!(
+                                    entry,
+                                    OplogEntry::Start {
+                                        function_name: HostFunctionName::P3KeyvalueCacheSet,
+                                        ..
+                                    }
+                                )
+                            })
+                            .await,
+                    )
                 } else if operation == "exists" {
-                    Some(executor.gate_after_next_append(&worker.agent_id, |entry| {
-                    matches!(entry, OplogEntry::Start { function_name:
-                        golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheExists, .. })
-                }).await)
+                    Some(
+                        executor
+                            .gate_after_next_append(&worker.agent_id, |entry| {
+                                matches!(
+                                    entry,
+                                    OplogEntry::Start {
+                                        function_name: HostFunctionName::P3KeyvalueCacheExists,
+                                        ..
+                                    }
+                                )
+                            })
+                            .await,
+                    )
                 } else {
-                    Some(executor.gate_after_next_append(&worker.agent_id, |entry| {
-                matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheGet, .. })
-            }).await)
+                    Some(
+                        executor
+                            .gate_after_next_append(&worker.agent_id, |entry| {
+                                matches!(
+                                    entry,
+                                    OplogEntry::Start {
+                                        function_name: HostFunctionName::P3KeyvalueCacheGet,
+                                        ..
+                                    }
+                                )
+                            })
+                            .await,
+                    )
                 }
             } else {
                 None
@@ -5716,7 +6338,7 @@ async fn dropping_cache_calls_at_each_stage_cancels_without_delivering(
             let cancel_receipt = if cancelling_acquisition {
                 let cancel_start = poll_until(
                     GATE_TIMEOUT,
-                    Duration::from_millis(10),
+                    POLL_INTERVAL,
                     "both cache cancellation promise Starts",
                     || async {
                         executor.commit_oplog(&worker.agent_id).await?;
@@ -5752,11 +6374,11 @@ async fn dropping_cache_calls_at_each_stage_cancels_without_delivering(
                 )
                 .await?;
                 Some(executor.gate_oplog_function_end_at(
-                &worker.agent_id,
-                golem_common::model::oplog::host_functions::HostFunctionName::GolemApiGetPromiseResult,
-                cancel_start,
-                false,
-            ))
+                    &worker.agent_id,
+                    HostFunctionName::GolemApiGetPromiseResult,
+                    cancel_start,
+                    false,
+                ))
             } else {
                 None
             };
@@ -5768,22 +6390,22 @@ async fn dropping_cache_calls_at_each_stage_cancels_without_delivering(
                 within(GATE_TIMEOUT, "cancellation promise End receipt", entered).await??;
                 if phase == "publication" {
                     publication = Some(executor.gate_next_oplog_function_end(
-                    &worker.agent_id,
-                    if operation == "vacancy-fill" {
-                        golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheVacancyFillAdmission
-                    } else if operation == "delete" {
-                        golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheDeleteAdmission
-                    } else if operation == "get-or-set" {
-                        golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheGetOrSetAdmission
-                    } else if operation == "set" {
-                        golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheSetAdmission
-                    } else if operation == "exists" {
-                        golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheExistsAdmission
-                    } else {
-                        golem_common::model::oplog::host_functions::HostFunctionName::P3KeyvalueCacheGetAdmission
-                    },
-                    false,
-                ));
+                        &worker.agent_id,
+                        if operation == "vacancy-fill" {
+                            HostFunctionName::P3KeyvalueCacheVacancyFillAdmission
+                        } else if operation == "delete" {
+                            HostFunctionName::P3KeyvalueCacheDeleteAdmission
+                        } else if operation == "get-or-set" {
+                            HostFunctionName::P3KeyvalueCacheGetOrSetAdmission
+                        } else if operation == "set" {
+                            HostFunctionName::P3KeyvalueCacheSetAdmission
+                        } else if operation == "exists" {
+                            HostFunctionName::P3KeyvalueCacheExistsAdmission
+                        } else {
+                            HostFunctionName::P3KeyvalueCacheGetAdmission
+                        },
+                        false,
+                    ));
                 }
                 executor
                     .complete_promise(
@@ -6055,7 +6677,7 @@ async fn a_pending_keyvalue_get_many_yields_and_replays_positional_values(
         let PublicOplogEntry::Start(start) = &starts[0].entry else {
             unreachable!()
         };
-        let request = golem_common::model::oplog::HostRequestKVBucketAndKeys::from_value(
+        let request = HostRequestKVBucketAndKeys::from_value(
             start.request.as_ref().expect("batch request").value(),
         )?;
         assert_eq!(request.bucket, "batch-store");
@@ -6353,10 +6975,10 @@ async fn cancelling_keyvalue_reads_disposes_the_provider_or_retry_wait(
                         Arc::new(FaultInjectingKeyValueStorage::new(inner, wrapped.clone()))
                     })),
                     configure: Some(Arc::new(|config| {
-                        config.retry.min_delay = Duration::from_secs(30);
-                        config.retry.max_delay = Duration::from_secs(30);
+                        config.retry.min_delay = PARKED_RETRY_DELAY;
+                        config.retry.max_delay = PARKED_RETRY_DELAY;
                         config.retry.max_jitter_factor = None;
-                        config.max_in_function_retry_delay = Duration::from_secs(30);
+                        config.max_in_function_retry_delay = PARKED_RETRY_DELAY;
                     })),
                     ..Default::default()
                 },
@@ -6407,7 +7029,7 @@ async fn cancelling_keyvalue_reads_disposes_the_provider_or_retry_wait(
             .await?;
             if during_backoff {
                 gate.release();
-                poll_until(GATE_TIMEOUT, Duration::from_millis(10), "exists contextual retry backoff", || async {
+                poll_until(GATE_TIMEOUT, POLL_INTERVAL, "exists contextual retry backoff", || async {
                 let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
                 Ok(if history.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::Error(error) if error.retrying_start_index.is_some())) { Ok(()) } else { Err("retry is not recorded".to_string()) })
             }).await?;
@@ -6819,13 +7441,23 @@ async fn a_cancelled_keyvalue_delete_retains_its_retries_and_completion(
             let initiation = if during_start {
                 let predicate: fn(&OplogEntry) -> bool = if operation == "delete_many" {
                     |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::KeyvalueEventualBatchDeleteMany, .. })
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::KeyvalueEventualBatchDeleteMany,
+                                ..
+                            }
+                        )
                     }
                 } else {
                     |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                    golem_common::model::oplog::host_functions::HostFunctionName::KeyvalueEventualDelete, .. })
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::KeyvalueEventualDelete,
+                                ..
+                            }
+                        )
                     }
                 };
                 Some(
@@ -6993,13 +7625,23 @@ async fn a_cancelled_keyvalue_set_retains_its_snapshot_retries_and_completion(
             let initiation = if during_start {
                 let predicate: fn(&OplogEntry) -> bool = if operation == "set_many" {
                     |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                        golem_common::model::oplog::host_functions::HostFunctionName::KeyvalueEventualBatchSetMany, .. })
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::KeyvalueEventualBatchSetMany,
+                                ..
+                            }
+                        )
                     }
                 } else {
                     |entry| {
-                        matches!(entry, OplogEntry::Start { function_name:
-                        golem_common::model::oplog::host_functions::HostFunctionName::KeyvalueEventualSet, .. })
+                        matches!(
+                            entry,
+                            OplogEntry::Start {
+                                function_name: HostFunctionName::KeyvalueEventualSet,
+                                ..
+                            }
+                        )
                     }
                 };
                 Some(
@@ -7074,7 +7716,7 @@ async fn a_cancelled_keyvalue_set_retains_its_snapshot_retries_and_completion(
                         unreachable!()
                     };
                     if operation == "set_many" {
-                        golem_common::model::oplog::HostRequestKVBucketAndKeySizePairs::from_value(
+                        HostRequestKVBucketAndKeySizePairs::from_value(
                             start.request.as_ref().unwrap().value(),
                         )
                         .unwrap()
@@ -7082,7 +7724,7 @@ async fn a_cancelled_keyvalue_set_retains_its_snapshot_retries_and_completion(
                             .0
                             == "original"
                     } else {
-                        golem_common::model::oplog::HostRequestKVBucketKeyAndSize::from_value(
+                        HostRequestKVBucketKeyAndSize::from_value(
                             start.request.as_ref().expect("set request").value(),
                         )
                         .expect("valid set request")
@@ -7094,17 +7736,16 @@ async fn a_cancelled_keyvalue_set_retains_its_snapshot_retries_and_completion(
                 unreachable!()
             };
             if operation == "set_many" {
-                let request =
-                    golem_common::model::oplog::HostRequestKVBucketAndKeySizePairs::from_value(
-                        start.request.as_ref().unwrap().value(),
-                    )?;
+                let request = HostRequestKVBucketAndKeySizePairs::from_value(
+                    start.request.as_ref().unwrap().value(),
+                )?;
                 assert_eq!(
                     request.keys,
                     vec![("original".to_string(), 5), ("second".to_string(), 2)]
                 );
             } else {
                 assert_eq!(
-                    golem_common::model::oplog::HostRequestKVBucketKeyAndSize::from_value(
+                    HostRequestKVBucketKeyAndSize::from_value(
                         start.request.as_ref().unwrap().value(),
                     )?
                     .length,
@@ -7490,7 +8131,7 @@ async fn a_refused_blob_delete_end_returns_a_guest_error(
         .await?;
     let (entered, release) = executor.gate_next_oplog_function_end(
         &worker.agent_id,
-        golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerDeleteObject,
+        HostFunctionName::BlobstoreContainerDeleteObject,
         true,
     );
     let invocation = executor.spawn_invoke_and_await(
@@ -7817,15 +8458,20 @@ async fn a_cancelled_blobstore_mutation_retains_initiation_retries_and_completio
                     .gate_after_next_append(&worker.agent_id, |entry| {
                         matches!(entry, OplogEntry::Start { function_name, .. }
                             if matches!(function_name,
-                                golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreBlobstoreCreateContainer
-                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreBlobstoreDeleteContainer
-                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreBlobstoreCopyObject
-                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreBlobstoreMoveObject))
-                            || matches!(entry, OplogEntry::Start { function_name:
-                                golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerClear
-                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerDeleteObject
-                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerDeleteObjects
-                                | golem_common::model::oplog::host_functions::HostFunctionName::BlobstoreContainerWriteData, .. })
+                                HostFunctionName::BlobstoreBlobstoreCreateContainer
+                                | HostFunctionName::BlobstoreBlobstoreDeleteContainer
+                                | HostFunctionName::BlobstoreBlobstoreCopyObject
+                                | HostFunctionName::BlobstoreBlobstoreMoveObject))
+                            || matches!(
+                                entry,
+                                OplogEntry::Start {
+                                    function_name: HostFunctionName::BlobstoreContainerClear
+                                        | HostFunctionName::BlobstoreContainerDeleteObject
+                                        | HostFunctionName::BlobstoreContainerDeleteObjects
+                                        | HostFunctionName::BlobstoreContainerWriteData,
+                                    ..
+                                }
+                            )
                     })
                     .await,
             )
@@ -8661,7 +9307,7 @@ impl QuotaService for GatedQuotaCommit {
     async fn prepare_commit(
         &self,
         interest: LeaseInterest,
-        reservation: golem_common::model::quota::Reservation,
+        reservation: Reservation,
         used: u64,
     ) -> QuotaSettlement {
         let gate = self.gate.lock().unwrap().take();
@@ -8732,7 +9378,7 @@ async fn a_prepared_quota_commit_does_not_deadlock_a_synchronous_split(
         .await?;
     poll_until(
         GATE_TIMEOUT,
-        Duration::from_millis(10),
+        POLL_INTERVAL,
         "the synchronous split Start",
         || async {
             executor.commit_oplog(&worker.agent_id).await?;
@@ -8827,8 +9473,11 @@ async fn cancelling_quota_commit_refunds_only_after_terminal_acceptance(
             .await?;
         let mut output = executor.make_worker_log_event_stream(&worker).await?;
         let (entered, release) = if accepted {
-            executor.gate_next_oplog_function_end(&worker.agent_id,
-                golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaReservationCommit, false)
+            executor.gate_next_oplog_function_end(
+                &worker.agent_id,
+                HostFunctionName::GolemQuotaReservationCommit,
+                false,
+            )
         } else {
             (entered_rx, release_tx)
         };
@@ -8964,7 +9613,7 @@ async fn a_refused_quota_commit_end_publishes_only_the_repaired_refund(
         .await;
     let (entered, release) = executor.gate_next_oplog_function_end(
         &worker.agent_id,
-        golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaReservationCommit,
+        HostFunctionName::GolemQuotaReservationCommit,
         true,
     );
     let invocation = executor.spawn_invoke_and_await(
@@ -9137,7 +9786,7 @@ async fn dropping_a_quota_reserve_refunds_only_before_publication(
         let gate = during_publication.then(|| {
             executor.gate_next_oplog_function_end(
                 &worker.agent_id,
-                golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaTokenReserve,
+                HostFunctionName::GolemQuotaTokenReserve,
                 false,
             )
         });
@@ -9277,7 +9926,7 @@ async fn a_quota_grant_is_refunded_when_its_end_append_is_refused(
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
     let (entered, release) = executor.gate_next_oplog_function_end(
         &worker.agent_id,
-        golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaTokenReserve,
+        HostFunctionName::GolemQuotaTokenReserve,
         true,
     );
     let invocation = executor.spawn_invoke_and_await(
@@ -9439,7 +10088,7 @@ async fn a_quota_reserve_publication_does_not_deadlock_a_typescript_split(
         .await;
     let (entered, publish) = executor.gate_next_oplog_function_end(
         &worker.agent_id,
-        golem_common::model::oplog::host_functions::HostFunctionName::GolemQuotaTokenReserve,
+        HostFunctionName::GolemQuotaTokenReserve,
         false,
     );
     let key = IdempotencyKey::fresh();
@@ -9458,7 +10107,7 @@ async fn a_quota_reserve_publication_does_not_deadlock_a_typescript_split(
         .await?;
     poll_until(
         GATE_TIMEOUT,
-        Duration::from_millis(10),
+        POLL_INTERVAL,
         "the TypeScript synchronous split Start",
         || async {
             executor.commit_oplog(&worker.agent_id).await?;
@@ -9571,6 +10220,13 @@ async fn a_waiting_quota_reserve_yields_to_a_go_sibling_goroutine(
     check_quota_task_overlap(last_unique_id, deps, guest, true).await
 }
 
+/// The guest call of a quota overlap test and the promise that releases its sibling task.
+struct QuotaOverlapCall {
+    release: PromiseId,
+    args: TypedSchemaValue,
+    method: &'static str,
+}
+
 async fn check_quota_task_overlap(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -9603,23 +10259,30 @@ async fn check_quota_task_overlap(
     );
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     let create = if go_guest { "create" } else { "createRelease" };
-    let (release, args, method) = if go_guest {
+    let QuotaOverlapCall {
+        release,
+        args,
+        method,
+    } = if go_guest {
         let index: i64 = executor
             .invoke_and_await_typed(&component, &agent, create, data_value!())
             .await?;
-        (
-            executor
+        QuotaOverlapCall {
+            release: executor
                 .promise_id(&worker, OplogIndex::from_u64(index as u64))
                 .await?,
-            data_value!(index, resource.0.clone()),
-            "quota-overlap",
-        )
+            args: data_value!(index, resource.0.clone()),
+            method: "quota-overlap",
+        }
     } else {
         let release: PromiseId = executor
             .invoke_and_await_typed(&component, &agent, create, data_value!())
             .await?;
-        let args = data_value!(resource.0.clone(), release.clone());
-        (release, args, "overlapQuota")
+        QuotaOverlapCall {
+            args: data_value!(resource.0.clone(), release.clone()),
+            release,
+            method: "overlapQuota",
+        }
     };
     let key = IdempotencyKey::fresh();
     executor

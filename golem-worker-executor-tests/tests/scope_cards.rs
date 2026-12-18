@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
-use crate::agent::invoke_and_await_agent_by_id;
+use crate::agent::{invoke_and_await_agent_by_id, keyed_agent_id};
 use crate::fork::start_with_local_resume_and;
 use crate::instance_layer::{
     ToolActivation, initialize_entity, invoke_entity_method, middleware_activation,
@@ -25,6 +25,7 @@ use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 
 use crate::rdbms_guest::{Statement, StatementAction};
 use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
+use golem_api_grpc::proto::golem::worker::AgentInvocationMode;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, assign_shards_response,
 };
@@ -55,27 +56,33 @@ use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::{PublicSecretDisguised, SecretEgressError};
 use golem_common::model::oplog::types::{SerializableP3SocketErrorCode, SerializableRpcError};
 use golem_common::model::oplog::{
-    HostRequest, HostRequestBlobStoreWriteData, HostRequestGolemRpcCreate, HostResponse,
-    HostResponseFileSystemStat, HostResponseGolemRpcCreate, HostResponseKVDelete,
-    HostResponseKVGet, HostResponseKVUnit, HostResponseP3FileSystemStat,
-    HostResponseP3FileSystemWriteAdmission, HostResponseP3SocketsTcpConnect,
-    HostResponsePermissionCheck, HostResponseSecretRevealed, OplogEntry, OplogIndex,
-    PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicQueuedCardEvent, PublicSnapshotData,
+    HostRequest, HostRequestBlobStoreWriteData, HostRequestGolemRpcCreate, HostRequestKVBucket,
+    HostRequestKVBucketAndKey, HostRequestKVBucketAndKeySizePairs, HostRequestKVBucketAndKeys,
+    HostRequestKVBucketKeyAndSize, HostRequestKVCacheKey, HostRequestKVCacheKeyValueAndTtl,
+    HostResponse, HostResponseFileSystemStat, HostResponseGolemRpcCreate, HostResponseKVDelete,
+    HostResponseKVGet, HostResponseKVGetMany, HostResponseKVKeys, HostResponseKVUnit,
+    HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
+    HostResponseP3SocketsTcpConnect, HostResponsePermissionCheck, HostResponseSecretRevealed,
+    OplogEntry, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
+    PublicOplogEntryWithIndex, PublicQueuedCardEvent, PublicSnapshotData,
 };
 use golem_common::model::tool::ToolName;
 use golem_common::model::{
     AgentId, AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef,
     PromiseId,
 };
+use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
+    build_input_record,
 };
 use golem_common::{agent_key, data_value};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
-use golem_service_base::storage::blob::{BlobStorageNamespace, ExistsResult, NormalizedBlobPath};
+use golem_service_base::storage::blob::{
+    BlobMetadata, BlobStorageNamespace, ExistsResult, NormalizedBlobPath,
+};
 use golem_test_framework::components::rdb::docker_ignite::DockerIgniteRdb;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
@@ -100,11 +107,11 @@ use golem_worker_executor::storage::keyvalue::fault_injecting::{
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    AgentInitializationEnqueueGateHandle, BlobStorageDecorator, BlobStorageInner, LastUniqueId,
-    PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, WrappedBlobStorage, assert_worker_error,
-    force_oplog_retained_start, initial_card, registry_test_card, start_with_overrides,
-    take_agent_oplog_over_at_epoch,
+    AgentInitializationEnqueueGateHandle, BlobStorageDecorator, BlobStorageInner,
+    ComponentServiceOutage, LastUniqueId, PrecompiledComponent, Teardown, TestContext,
+    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, WrappedBlobStorage,
+    assert_worker_error, force_oplog_retained_start, initial_card, registry_test_card,
+    start_with_overrides, take_agent_oplog_over_at_epoch,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -618,9 +625,7 @@ impl CardService for ScopeCardService {
                 .fail_gated_check_cards
                 .swap(false, Ordering::SeqCst)
         {
-            return Err(WorkerExecutorError::runtime(
-                "injected card service failure",
-            ));
+            return Err(WorkerExecutorError::runtime(INJECTED_CARD_SERVICE_FAILURE));
         }
         let root_card = self.authority.root_card().ok_or_else(|| {
             WorkerExecutorError::runtime("scope-card test root was not configured")
@@ -662,6 +667,23 @@ const RPC_UPSERT: &str = "golem::rpc::wasm-rpc::upsert";
 
 /// The durable function of an awaited outbound RPC invocation.
 const RPC_INVOKE_AND_AWAIT: &str = "golem::rpc::wasm-rpc::invoke_and_await";
+
+/// The durable function that resolves the agent type of an outbound RPC target before it is
+/// created or looked up.
+const RPC_RESOLVE_AGENT_TYPE: &str = "golem::rpc::wasm-rpc::resolve-agent-type";
+
+/// The durable function of a secret reveal, as the public oplog names it.
+const SECRETS_REVEAL: &str = "golem::secrets::reveal::reveal";
+
+/// The value of the string secret that the secret-handle and snapshot tests hold.
+const SNAPSHOT_SECRET_VALUE: &str = "snapshot-secret-value";
+
+/// The SHA-256 digest of [`SNAPSHOT_SECRET_VALUE`] that the guest returns after a reveal.
+const SNAPSHOT_SECRET_DIGEST: &str =
+    "c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490";
+
+/// The failure that the scope-card service injects into a gated `check_cards` call.
+const INJECTED_CARD_SERVICE_FAILURE: &str = "injected card service failure";
 
 /// The durable function of a P3 TCP connect.
 const P3_TCP_CONNECT: &str = "sockets::types::tcp-socket::connect";
@@ -914,6 +936,30 @@ fn assert_guest_error<T: std::fmt::Debug>(
     );
 }
 
+/// The `agent-error` variant of an `RpcError::RemoteAgentError` that a guest returns.
+#[derive(Clone, Copy, Debug)]
+enum RemoteAgentErrorKind {
+    InvalidType,
+    InvalidInput,
+}
+
+/// Asserts that `result` is the `Debug` rendering of `RpcError::RemoteAgentError` with the
+/// `agent-error` variant `kind`, which the host API test guest returns as its error.
+#[track_caller]
+fn assert_remote_agent_error<T: std::fmt::Debug>(
+    result: &Result<T, String>,
+    kind: RemoteAgentErrorKind,
+    what: &str,
+) {
+    let variant = format!("RpcError::RemoteAgentError(AgentError::{kind:?}(");
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.starts_with(&variant) && error.ends_with("))")),
+        "{what} must return {variant}..)): {result:?}"
+    );
+}
+
 fn access_denied(error: &str) -> bool {
     error.contains("AccessDenied")
 }
@@ -1034,7 +1080,6 @@ async fn rpc_upsert_keeps_its_lent_scope_when_the_prelude_outlives_export_return
     #[tagged_as("host_api_tests")] guest: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_worker_executor_test_utils::ComponentServiceOutage;
     let outage = Arc::new(ComponentServiceOutage::default());
     let ScopeCardTest {
         context,
@@ -1104,7 +1149,7 @@ async fn rpc_upsert_keeps_its_lent_scope_when_the_prelude_outlives_export_return
         .input(params.clone())?
         .idempotency_key(&key)
         .with_request_key()
-        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .mode(AgentInvocationMode::Schedule)
         .build()?;
     executor.invoke_agent_session(request).await?;
     output
@@ -1124,7 +1169,7 @@ async fn rpc_upsert_keeps_its_lent_scope_when_the_prelude_outlives_export_return
         "the held prelude precedes connection admission"
     );
     let prelude = prefix
-        .starts_of("golem::rpc::wasm-rpc::resolve-agent-type")
+        .starts_of(RPC_RESOLVE_AGENT_TYPE)
         .last()
         .unwrap()
         .oplog_index;
@@ -3319,7 +3364,6 @@ async fn rpc_upsert_observes_revocation_during_its_type_prelude(
     #[tagged_as("host_api_tests")] guest: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_worker_executor_test_utils::ComponentServiceOutage;
     let outage = Arc::new(ComponentServiceOutage::default());
     let ScopeCardTest {
         context,
@@ -3349,18 +3393,13 @@ async fn rpc_upsert_observes_revocation_during_its_type_prelude(
         .input(params.clone())?
         .idempotency_key(&key)
         .with_request_key()
-        .mode(golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule)
+        .mode(AgentInvocationMode::Schedule)
         .build()?;
     executor.invoke_agent_session(request).await?;
     within(GATE_TIMEOUT, "upsert type prelude", gate.entered).await??;
     executor.commit_oplog(&worker.agent_id).await?;
     let prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        prefix
-            .starts_of("golem::rpc::wasm-rpc::resolve-agent-type")
-            .len(),
-        1
-    );
+    assert_eq!(prefix.starts_of(RPC_RESOLVE_AGENT_TYPE).len(), 1);
     assert!(prefix.starts_of(RPC_UPSERT).is_empty());
     revoke_and_queue(&executor, &authority, &worker, root).await?;
     let _ = gate.release.send(());
@@ -3414,8 +3453,8 @@ async fn rpc_upsert_rejects_invalid_preludes_without_connection(
     let caller = agent_key!("GolemHostApi", "upsert-invalid-preludes");
     let (_, worker) = start_card_agent(&executor, &authority, &component, &caller).await?;
     for (name, expected) in [
-        ("UnknownUpsertType", "InvalidType"),
-        ("TcpGc", "InvalidInput"),
+        ("UnknownUpsertType", RemoteAgentErrorKind::InvalidType),
+        ("TcpGc", RemoteAgentErrorKind::InvalidInput),
     ] {
         let result = executor
             .invoke_and_await_typed::<Result<(), String>>(
@@ -3425,11 +3464,11 @@ async fn rpc_upsert_rejects_invalid_preludes_without_connection(
                 data_value!(name, "missing-early-argument", "get_self_uri"),
             )
             .await?;
-        assert_guest_error(&result, |error| error.contains(expected), expected);
+        assert_remote_agent_error(&result, expected, "an invalid upsert prelude");
     }
     let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert!(history.starts_of(RPC_UPSERT).is_empty());
-    let preludes = history.starts_of("golem::rpc::wasm-rpc::resolve-agent-type");
+    let preludes = history.starts_of(RPC_RESOLVE_AGENT_TYPE);
     assert_eq!(preludes.len(), 2);
     for prelude in preludes {
         let call = history.call(prelude.oplog_index);
@@ -6276,19 +6315,18 @@ async fn keyvalue_eventual_denial_preserves_its_trace_through_repair_and_replay(
                 unreachable!()
             };
             if operation == "cache_set" {
-                let request =
-                    golem_common::model::oplog::HostRequestKVCacheKeyValueAndTtl::from_value(
-                        params
-                            .request
-                            .as_ref()
-                            .expect("denied cache set request")
-                            .value(),
-                    )?;
+                let request = HostRequestKVCacheKeyValueAndTtl::from_value(
+                    params
+                        .request
+                        .as_ref()
+                        .expect("denied cache set request")
+                        .value(),
+                )?;
                 assert_eq!(request.key, "denied-key");
                 assert_eq!(request.length, 3);
                 assert_eq!(request.ttl_ms, Some(73001));
             } else if cache_operation.is_some() {
-                let request = golem_common::model::oplog::HostRequestKVCacheKey::from_value(
+                let request = HostRequestKVCacheKey::from_value(
                     params
                         .request
                         .as_ref()
@@ -6297,14 +6335,13 @@ async fn keyvalue_eventual_denial_preserves_its_trace_through_repair_and_replay(
                 )?;
                 assert_eq!(request.key, "denied-key");
             } else if operation == "set_many" {
-                let request =
-                    golem_common::model::oplog::HostRequestKVBucketAndKeySizePairs::from_value(
-                        params
-                            .request
-                            .as_ref()
-                            .expect("denied batch write request")
-                            .value(),
-                    )?;
+                let request = HostRequestKVBucketAndKeySizePairs::from_value(
+                    params
+                        .request
+                        .as_ref()
+                        .expect("denied batch write request")
+                        .value(),
+                )?;
                 assert_eq!(request.bucket, "denied-store");
                 assert_eq!(
                     request.keys,
@@ -6315,15 +6352,14 @@ async fn keyvalue_eventual_denial_preserves_its_trace_through_repair_and_replay(
                     ]
                 );
             } else if operation == "set" {
-                let request =
-                    golem_common::model::oplog::HostRequestKVBucketKeyAndSize::from_value(
-                        params.request.as_ref().expect("denied set request").value(),
-                    )?;
+                let request = HostRequestKVBucketKeyAndSize::from_value(
+                    params.request.as_ref().expect("denied set request").value(),
+                )?;
                 assert_eq!(request.bucket, "denied-store");
                 assert_eq!(request.key, "denied-key");
                 assert_eq!(request.length, 3);
             } else if operation == "delete" {
-                let request = golem_common::model::oplog::HostRequestKVBucketAndKey::from_value(
+                let request = HostRequestKVBucketAndKey::from_value(
                     params
                         .request
                         .as_ref()
@@ -6333,7 +6369,7 @@ async fn keyvalue_eventual_denial_preserves_its_trace_through_repair_and_replay(
                 assert_eq!(request.bucket, "denied-store");
                 assert_eq!(request.key, "denied-key");
             } else if matches!(operation, "get_many" | "delete_many") {
-                let request = golem_common::model::oplog::HostRequestKVBucketAndKeys::from_value(
+                let request = HostRequestKVBucketAndKeys::from_value(
                     params
                         .request
                         .as_ref()
@@ -6343,7 +6379,7 @@ async fn keyvalue_eventual_denial_preserves_its_trace_through_repair_and_replay(
                 assert_eq!(request.bucket, "denied-store");
                 assert_eq!(request.keys, ["allowed-key", "denied-key", "allowed-key"]);
             } else if operation == "get_keys" {
-                let request = golem_common::model::oplog::HostRequestKVBucket::from_value(
+                let request = HostRequestKVBucket::from_value(
                     params
                         .request
                         .as_ref()
@@ -6438,11 +6474,11 @@ async fn keyvalue_eventual_denial_preserves_its_trace_through_repair_and_replay(
                     .result
                     .expect_err("recorded get denial")
             } else if operation == "get_many" {
-                golem_common::model::oplog::HostResponseKVGetMany::from_value(value)?
+                HostResponseKVGetMany::from_value(value)?
                     .result
                     .expect_err("recorded get-many denial")
             } else if operation == "get_keys" {
-                golem_common::model::oplog::HostResponseKVKeys::from_value(value)?
+                HostResponseKVKeys::from_value(value)?
                     .result
                     .expect_err("recorded keys denial")
             } else {
@@ -6546,7 +6582,7 @@ impl BlobStorageDecorator for BlobContainerAttempts {
         op_label: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<Option<golem_service_base::storage::blob::BlobMetadata>> {
+    ) -> anyhow::Result<Option<BlobMetadata>> {
         if (matches!(
             op_label,
             "copy_object" | "move_object" | "delete_object" | "delete_objects"
@@ -9331,7 +9367,7 @@ async fn assert_protected_oplog_config_and_webhook_imports(
     let promise = executor
         .invoke_and_await_typed::<PromiseId>(component, caller, "create_promise", data_value!())
         .await?;
-    let worker = crate::agent::keyed_agent_id(component.environment_id, caller);
+    let worker = keyed_agent_id(component.environment_id, caller);
     for lose_end in [false, true] {
         let invocation = executor.invoke_and_await_typed::<Result<(), String>>(
             component,
@@ -11136,9 +11172,6 @@ async fn nested_secret_reveal_checks_hold_before_recording_success(
     #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::schema::build_input_record;
-    use golem_common::schema::schema_value::{SecretOwner, SecretValuePayload};
-
     for mode in ["authority-failure", "denied", "allowed"] {
         let context = TestContext::new(last_unique_id);
         let secrets = Arc::new(TestEnvironmentStateService::default());
@@ -11213,7 +11246,7 @@ async fn nested_secret_reveal_checks_hold_before_recording_success(
         assert_eq!(secrets.agent_secret_revision_calls(), 0);
         executor.commit_oplog(&worker.agent_id).await?;
         let prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let starts = prefix.starts_of("golem::secrets::reveal::reveal");
+        let starts = prefix.starts_of(SECRETS_REVEAL);
         assert_eq!(starts.len(), 1);
         let start = starts[0].oplog_index;
         assert_eq!(prefix.call(start).terminal_count(), 0);
@@ -11266,7 +11299,7 @@ async fn nested_secret_reveal_checks_hold_before_recording_success(
             .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
             .await?;
         let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let starts = history.starts_of("golem::secrets::reveal::reveal");
+        let starts = history.starts_of(SECRETS_REVEAL);
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0].oplog_index, start);
         let call = history.call(start);
@@ -11284,16 +11317,22 @@ async fn nested_secret_reveal_checks_hold_before_recording_success(
                     _ => None,
                 })
                 .collect();
+            // The recorded error is the formatted cause chain of the card service's failure; the
+            // public oplog has no typed form of it.
             let (failure_index, failure) = errors
                 .iter()
-                .find(|(_, error)| error.error.contains("injected card service failure"))
+                .find(|(_, error)| error.error.contains(INJECTED_CARD_SERVICE_FAILURE))
                 .expect("the nested Hold failure must preserve the service error");
             assert_eq!(failure.retry_from, start);
             assert!(*failure_index < call.ends[0].oplog_index);
-            assert!(errors.iter().all(|(_, error)| {
-                !error.error.contains("non-cancellable durable call")
-                    && !error.error.contains("dropped without finish/cancel")
-            }));
+            assert!(
+                errors.iter().all(|(_, error)| {
+                    !error.error.contains("non-cancellable durable call")
+                        && !error.error.contains("dropped without finish/cancel")
+                }),
+                "the failed Hold must not drop its non-cancellable durable call:\n{}",
+                history.describe()
+            );
         }
         let PublicOplogEntry::End(end) = &call.ends[0].entry else {
             unreachable!()
@@ -11332,7 +11371,7 @@ async fn nested_secret_reveal_checks_hold_before_recording_success(
         }
         let replayed_history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         OplogShape::of(&replayed_history).assert_settled();
-        let replayed_starts = replayed_history.starts_of("golem::secrets::reveal::reveal");
+        let replayed_starts = replayed_history.starts_of(SECRETS_REVEAL);
         assert_eq!(replayed_starts.len(), 1);
         assert_eq!(replayed_starts[0].oplog_index, start);
         let replayed_call = replayed_history.call(start);
@@ -11682,7 +11721,7 @@ async fn concurrent_reveals_borrow_one_secret_without_serializing_the_guest(
     let secrets = Arc::new(TestEnvironmentStateService::default());
     secrets.set_agent_secret(string_secret(
         context.default_environment_id,
-        "snapshot-secret-value",
+        SNAPSHOT_SECRET_VALUE,
     ));
     let executor = start_with_overrides(
         deps,
@@ -11720,7 +11759,7 @@ async fn concurrent_reveals_borrow_one_secret_without_serializing_the_guest(
     within(GATE_TIMEOUT, "first borrowed reveal Start", gate.entered()).await?;
     executor.commit_oplog(&worker.agent_id).await?;
     let prefix = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let first = prefix.starts_of("golem::secrets::reveal::reveal")[0].oplog_index;
+    let first = prefix.starts_of(SECRETS_REVEAL)[0].oplog_index;
     let (entered, receipt) = executor.gate_oplog_function_end_at(
         &worker.agent_id,
         HostFunctionName::GolemSecretsReveal,
@@ -11736,16 +11775,11 @@ async fn concurrent_reveals_borrow_one_secret_without_serializing_the_guest(
         || async {
             executor.commit_oplog(&worker.agent_id).await?;
             let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            Ok(
-                if history.starts_of("golem::secrets::reveal::reveal").len() == 2 {
-                    Ok(())
-                } else {
-                    Err(
-                        "second reveal has not started while the first borrow is pending"
-                            .to_string(),
-                    )
-                },
-            )
+            Ok(if history.starts_of(SECRETS_REVEAL).len() == 2 {
+                Ok(())
+            } else {
+                Err("second reveal has not started while the first borrow is pending".to_string())
+            })
         },
     )
     .await;
@@ -11760,14 +11794,13 @@ async fn concurrent_reveals_borrow_one_secret_without_serializing_the_guest(
             data_value!(),
         )
         .await?;
-    let expected =
-        vec![Ok("c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490".to_string()); 2];
+    let expected = vec![Ok(SNAPSHOT_SECRET_DIGEST.to_string()); 2];
     assert_eq!(result, expected);
     executor
         .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
         .await?;
     let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let starts = history.starts_of("golem::secrets::reveal::reveal");
+    let starts = history.starts_of(SECRETS_REVEAL);
     assert_eq!(starts.len(), 2);
     let PublicOplogEntry::Start(left) = &starts[0].entry else {
         unreachable!()
@@ -11826,7 +11859,7 @@ async fn concurrent_reveals_borrow_one_secret_without_serializing_the_guest(
         ); 2]
     );
     let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(history.starts_of("golem::secrets::reveal::reveal").len(), 2);
+    assert_eq!(history.starts_of(SECRETS_REVEAL).len(), 2);
     OplogShape::of(&history).assert_settled();
     Ok(())
 }
@@ -11980,7 +12013,7 @@ async fn snapshot_callback_reveals_are_unrecorded_and_recovery_does_not_reauthor
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let secrets = Arc::new(TestEnvironmentStateService::default());
-    let plaintext = "snapshot-secret-value";
+    let plaintext = SNAPSHOT_SECRET_VALUE;
     secrets.set_agent_secret(string_secret(context.default_environment_id, plaintext));
     let ScopeCardTest {
         context,
@@ -12031,11 +12064,7 @@ async fn snapshot_callback_reveals_are_unrecorded_and_recovery_does_not_reauthor
         .wait_for_snapshot_after(&worker, initial, SETTLE_TIMEOUT)
         .await?;
     let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert!(
-        before
-            .starts_of("golem::secrets::reveal::reveal")
-            .is_empty()
-    );
+    assert!(before.starts_of(SECRETS_REVEAL).is_empty());
     OplogShape::of(&before).assert_settled();
     let snapshot = before
         .iter()
@@ -12053,7 +12082,7 @@ async fn snapshot_callback_reveals_are_unrecorded_and_recovery_does_not_reauthor
             .windows(plaintext.len())
             .any(|bytes| bytes == plaintext.as_bytes())
     );
-    let digest = b"c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490";
+    let digest = SNAPSHOT_SECRET_DIGEST.as_bytes();
     assert!(
         !snapshot
             .data
@@ -12081,11 +12110,7 @@ async fn snapshot_callback_reveals_are_unrecorded_and_recovery_does_not_reauthor
         .wait_for_stdout("snapshot load reveal completed\n", SETTLE_TIMEOUT)
         .await?;
     let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert!(
-        history
-            .starts_of("golem::secrets::reveal::reveal")
-            .is_empty()
-    );
+    assert!(history.starts_of(SECRETS_REVEAL).is_empty());
     OplogShape::of(&history).assert_settled();
     assert_eq!(
         secrets.agent_secret_revision_calls(),
@@ -12103,7 +12128,7 @@ async fn snapshot_callback_reveals_are_unrecorded_and_recovery_does_not_reauthor
     assert_eq!(secrets.agent_secret_revision_calls(), 2);
     let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert_eq!(
-        history.starts_of("golem::secrets::reveal::reveal").len(),
+        history.starts_of(SECRETS_REVEAL).len(),
         1,
         "only the new live denial is durable"
     );
@@ -13744,7 +13769,7 @@ async fn golem_host_agent_operations_are_allowed_when_granted(
         Ok(true)
     );
     let absent_agent = agent_key!("GolemHostApi", "lookup-does-not-create");
-    let absent_id = crate::agent::keyed_agent_id(allowed_component.environment_id, &absent_agent);
+    let absent_id = keyed_agent_id(allowed_component.environment_id, &absent_agent);
     assert!(
         executor
             .get_worker_metadata_opt(&absent_id)
@@ -13776,9 +13801,9 @@ async fn golem_host_agent_operations_are_allowed_when_granted(
             data_value!("UnknownLookupType", "unused"),
         )
         .await?;
-    assert_guest_error(
+    assert_remote_agent_error(
         &unknown_type,
-        |error| error.contains("InvalidType"),
+        RemoteAgentErrorKind::InvalidType,
         "an unknown lookup type must return its typed error",
     );
     let invalid_constructor = executor
@@ -13789,9 +13814,9 @@ async fn golem_host_agent_operations_are_allowed_when_granted(
             data_value!("TcpGc", "missing-early-argument"),
         )
         .await?;
-    assert_guest_error(
+    assert_remote_agent_error(
         &invalid_constructor,
-        |error| error.contains("InvalidInput"),
+        RemoteAgentErrorKind::InvalidInput,
         "an invalid lookup constructor must return its typed error",
     );
     assert_eq!(
