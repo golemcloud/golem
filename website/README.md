@@ -1,63 +1,31 @@
 # Golem website
 
-Static [Astro](https://astro.build) site for `golem.cloud`.
+[**golem.cloud**](https://golem.cloud/) is a static Astro site. [Learn](../docs/README.md) lives in the same repository and deploys separately.
 
-Use the [website brand kit](brandkit.md) for new pages and the [design audit](brand-audit.md) for the visual checks across marketing and Learn.
+## Run locally
 
-## Local development
-
-Requires Node ≥ 22.12.0.
+From this directory, use Node.js 22.12.0 or later and npm.
 
 ```sh
-npm install
-npm run dev        # http://localhost:4321
+npm ci
+npm run dev
 ```
 
-## Commands
+Open [localhost:4321](http://localhost:4321). Run `npm run build` and then `npm run preview` to check the production output, including the Pagefind search index.
 
-| Command             | Action                                           |
-| :------------------ | :----------------------------------------------- |
-| `npm run dev`       | Start the dev server at `localhost:4321`         |
-| `npm run build`     | Build the static site and the Pagefind index    |
-| `npm run preview`   | Serve the production build locally               |
-| `npm run format`    | Format source with Prettier                      |
-| `npm run lint:md`   | Lint blog/research markdown with markdownlint    |
-| `npm run lint:md:fix` | Auto-fix markdown lint issues                  |
+## Where to edit
 
-## Project layout
+- Start with the [brand kit](brandkit.md) and [visual audit](brand-audit.md) for layout, typography and responsive checks.
+- Edit [homepage copy](src/data/next.ts) and [shared links and metadata](src/data/site.ts) in `src/data/`. The homepage route is [src/pages/index.astro](src/pages/index.astro).
+- Find routes in [src/pages](src/pages/), shared UI in [src/components](src/components/), and blog posts in [src/content/blog](src/content/blog/).
+- Check the [LLM index](src/pages/llms.txt.ts) and [social card](public/golem-cloud-card.png) when a message or destination changes.
 
-```text
-src/
-├── components/   Astro components used across pages
-├── content/      Content collections (blog posts as .md)
-├── data/         Site copy — single source of truth for visitor-facing text
-├── layouts/      Page shells
-├── pages/        Routes (one file per URL)
-└── styles/       Global CSS
-public/           Static assets served at the site root (favicons, logos, photos)
-```
+Run `npm run format:check` to check source formatting and `npm run lint:md` to lint Markdown.
 
-Editorial copy lives in `src/data/` (not in `.astro` files) — that's where to edit visible text.
+## Deployment and previews
 
-## Deployment (Netlify)
+Netlify builds from the `website/` directory and serves `dist/`. [netlify.toml](netlify.toml) pins Node.js and redirects `/next` to the homepage and `/post/*` to `/blog/*`.
 
-The site is configured for Netlify deployment via [`netlify.toml`](./netlify.toml):
+On a Netlify deploy preview, [middleware](src/middleware.ts) uses the pull request number in `REVIEW_ID` to point Learn links, copied prompts and `/llms.txt` at the matching Vercel preview. Wait for the [Docs workflow](../.github/workflows/docs.yaml) to publish that preview before testing the links. Fork pull requests may lack a Learn preview.
 
-- **Build command:** `npm run build`
-- **Publish directory:** `dist`
-- **Node version:** pinned to `22.12.0`
-- **Redirect:** `/post/*` → `/blog/*` (301), preserving inbound links to the
-  old `golem.cloud/post/<slug>` blog URLs.
-
-To deploy: connect the repo to a Netlify site. No additional configuration in the Netlify UI should be necessary.
-
-## Environment variables
-
-None are currently required for the build. The site has no runtime backend,
-no third-party integrations, and the canonical site URL (`https://golem.cloud`)
-is hardcoded in `astro.config.mjs`.
-
-If you need local-only overrides, create a `.env.local` file (gitignored)
-following [Astro's env conventions](https://docs.astro.build/en/guides/environment-variables/) —
-variables prefixed `PUBLIC_` are exposed to client code; others stay
-server-side at build time.
+Production links go to [learn.golem.cloud](https://learn.golem.cloud/). After a merge, check both domains and follow a link from the homepage into Learn.
