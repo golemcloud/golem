@@ -2741,7 +2741,7 @@ async fn rpc_created_agents_do_not_inherit_the_caller_environment(
     let child_metadata = executor.get_worker_metadata(&child_worker_id).await?;
     let parent_identity = cached_identity(&executor, &worker_id).await;
     let child_identity = cached_identity(&executor, &child_worker_id).await;
-    assert_eq!(parent_identity.component_id, component.id);
+    assert_eq!(parent_identity.component_id, Some(component.id));
     assert_eq!(
         parent_identity
             .agent_type_name
@@ -2750,7 +2750,7 @@ async fn rpc_created_agents_do_not_inherit_the_caller_environment(
         Some("TestAgent")
     );
     assert_eq!(parent_identity.canonical_key, Some(agent_id.to_string()));
-    assert_eq!(child_identity.component_id, component.id);
+    assert_eq!(child_identity.component_id, Some(component.id));
     assert_eq!(
         child_identity
             .agent_type_name
@@ -3112,7 +3112,7 @@ async fn create_oplog_entry_persists_durable_agent_mode(
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.agent_id, worker_id.agent_id);
     let identity = cached_identity(&executor, &worker_id).await;
-    assert_eq!(identity.component_id, component.id);
+    assert_eq!(identity.component_id, Some(component.id));
     assert_eq!(
         identity
             .agent_type_name
@@ -3134,12 +3134,12 @@ async fn create_oplog_entry_persists_durable_agent_mode(
         .await
         .expect("explicitly created durable agent without a key is cached");
     let unkeyed_metadata = unkeyed_worker.get_initial_worker_metadata();
-    assert_eq!(unkeyed_metadata.component_id, component.id);
+    assert_eq!(unkeyed_metadata.component_id, Some(component.id));
     assert_eq!(unkeyed_metadata.agent_type_name, identity.agent_type_name);
     assert_eq!(unkeyed_metadata.agent_mode, AgentMode::Durable);
     assert_eq!(unkeyed_metadata.canonical_key, None);
     let parameters = stored_create(&unkeyed_worker).await?;
-    assert_eq!(parameters.component_id, component.id);
+    assert_eq!(parameters.component_id, Some(component.id));
     assert_eq!(parameters.agent_type_name, unkeyed_metadata.agent_type_name);
     assert_eq!(parameters.canonical_key, None);
 
@@ -3178,7 +3178,7 @@ async fn create_oplog_entry_persists_ephemeral_agent_mode(
     let identity_checked = executor.probe_next_primary_context(&worker_id.agent_id, move |ctx| {
         Box::pin(async move {
             let identity = cached_identity(&identity_executor, ctx.owned_agent_id()).await;
-            assert_eq!(identity.component_id, component_id);
+            assert_eq!(identity.component_id, Some(component_id));
             assert_eq!(
                 identity
                     .agent_type_name
@@ -3609,7 +3609,7 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
     let cut = prefix.last().unwrap().oplog_index;
     let target_id = crate::fork::fresh_fork_target(&source_id);
     let source_metadata = cached_identity(&executor, &source_id).await;
-    assert_eq!(source_metadata.component_id, component.id);
+    assert_eq!(source_metadata.component_id, Some(component.id));
     assert_eq!(
         source_metadata
             .agent_type_name
@@ -3639,7 +3639,7 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
     )
     .await?;
     let fork_metadata = cached_identity(&executor, &target_id).await;
-    assert_eq!(fork_metadata.component_id, component.id);
+    assert_eq!(fork_metadata.component_id, Some(component.id));
     assert_eq!(
         fork_metadata.agent_type_name,
         source_metadata.agent_type_name

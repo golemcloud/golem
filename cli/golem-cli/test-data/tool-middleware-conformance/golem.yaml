@@ -8,13 +8,6 @@ environments:
     componentPresets: release
     tools:
       middleware: []
-      manifest-probe:
-        filesystemAccess: allowed
-      compat-leaf:
-        filesystemAccess: allowed
-        middleware:
-          - name: structural-adapter
-            filesystemAccess: allowed
 
 components:
   conformance:middleware:
@@ -23,20 +16,34 @@ components:
   conformance:caller:
     dir: caller
     templates: rust
-    tools:
-      compat-leaf:
-        filesystemAccess: allowed
-      nominal-leaf:
-        filesystemAccess: allowed
+    tools: [compat-leaf, nominal-leaf]
     dependencies:
       tools:
         - conformance:middleware/manifest-probe
+        - conformance:middleware/isolated-probe
         - conformance:middleware/compat-leaf
 
 tools:
-  manifest-probe: {}
-  compat-leaf: {}
-  nominal-leaf: {}
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: "0.3.2"
+    filesystemAccess: allowed
+  manifest-probe:
+    filesystemAccess: allowed
+  isolated-probe:
+    component: conformance:middleware
+    tool: manifest-probe
+    filesystemAccess: allowed
+  compat-leaf:
+    filesystemAccess: allowed
+    middleware:
+      - name: structural-adapter
+        filesystemAccess: allowed
+    middlewareMergeMode: replace
+  nominal-leaf:
+    filesystemAccess: allowed
   middleware:
     manifest-universal:
       component: conformance:middleware
@@ -53,20 +60,6 @@ tools:
 
 agents:
   MiddlewareConformanceAgent:
-    tools:
-      manifest-probe:
-        filesystemAccess: allowed
-      compat-leaf:
-        middleware:
-          - name: structural-adapter
-            filesystemAccess: allowed
-        middlewareMergeMode: replace
-        filesystemAccess: allowed
+    tools: [manifest-probe, compat-leaf]
   AdapterConformanceAgent:
-    tools:
-      compat-leaf:
-        middleware:
-          - name: structural-adapter
-            filesystemAccess: allowed
-        middlewareMergeMode: replace
-        filesystemAccess: allowed
+    tools: [compat-leaf]

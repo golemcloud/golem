@@ -1394,6 +1394,7 @@ mod tests {
             examples: Vec::new(),
         };
         let body = CommandBody {
+            prompt_hint: None,
             positionals: Positionals {
                 fixed: vec![Positional {
                     name: "message".to_string(),

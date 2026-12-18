@@ -18,6 +18,25 @@ type Administration
 pub fn Administration::administration() -> Unit
 pub fn Administration::purge(String) -> String
 
+type EnvHints
+pub fn EnvHints::env_hints(String, Bool) -> Unit
+pub fn EnvHints::run(String?, Array[String], Map[String, String], Bool, UInt32) -> Unit
+
+pub(all) struct EnvHintsClient {
+  client : @tool.ToolClient
+}
+pub fn EnvHintsClient::drop(Self) -> Unit
+pub async fn EnvHintsClient::env_hints(Self, String, Bool) -> Result[Unit, @tool.ToolError[@tool-core.NoToolError]]
+pub fn EnvHintsClient::get_env_hints_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn EnvHintsClient::get_run_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn EnvHintsClient::new() -> Self
+pub fn EnvHintsClient::new_for(String) -> Self
+pub async fn EnvHintsClient::run(Self, String, Bool, String?, Array[String], Map[String, String], Bool, UInt32) -> Result[Unit, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn EnvHintsClient::schedule_env_hints(Self, @system-clock.Instant, String, Bool) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn EnvHintsClient::schedule_run(Self, @system-clock.Instant, String, Bool, String?, Array[String], Map[String, String], Bool, UInt32) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn EnvHintsClient::trigger_env_hints(Self, String, Bool) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn EnvHintsClient::trigger_run(Self, String, Bool, String?, Array[String], Map[String, String], Bool, UInt32) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+
 type HttpOptions
 pub fn HttpOptions::run(String, String) -> String
 

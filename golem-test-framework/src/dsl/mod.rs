@@ -169,20 +169,28 @@ impl DeploymentBuilder {
         self
     }
 
-    /// Deploys the granted release as `request` describes. The hash input comes from the grant's
-    /// release and owner and from the request's provision and agent bindings. Panics when the
-    /// request has an environment binding or component bindings: the builder supports only agent
-    /// bindings.
+    /// Deploys the selected granted release with one shared declaration configuration and caller
+    /// reachability. Panics if the request selects a different release than the supplied grant.
     pub fn remote_tool(
         mut self,
         grant: &EnvironmentToolGrantWithDetails,
         request: RemoteToolDeployment,
     ) -> Self {
+        use golem_common::model::tool_release::ToolReleaseReference;
+        let selects_grant = match &request.release {
+            ToolReleaseReference::ById(reference) => reference.release_id == grant.release.id,
+            ToolReleaseReference::ByCoordinates(reference) => {
+                reference.account == grant.release_owner.email
+                    && reference.name == grant.release.name
+                    && reference.version == grant.release.version
+            }
+        };
         assert!(
-            request.environment_binding.is_none() && request.component_bindings.is_empty(),
-            "DeploymentBuilder::remote_tool supports only agent bindings"
+            selects_grant,
+            "Remote tool declaration must select the supplied granted release"
         );
         let hash_input = diff::RemoteToolDeployment {
+            tool: grant.release.name.clone(),
             release_id: grant.release.id,
             version: grant.release.version.clone(),
             source_digest: grant.release.source_digest,
@@ -190,28 +198,11 @@ impl DeploymentBuilder {
             owner_account_email: grant.release_owner.email.clone(),
             metadata_version: grant.release.metadata_version.clone(),
             metadata_digest: grant.release.metadata_digest,
-            provision: (&request.provision).into(),
-            component_bindings: BTreeMap::new(),
-            bindings: request
-                .agent_bindings
-                .iter()
-                .filter_map(|(agent, binding)| {
-                    diff::effective_tool_binding(None, Some(binding))
-                        .map(|(effective, _)| (agent.clone(), effective))
-                })
-                .collect(),
-            environment_middleware_binding: None,
-            component_middleware_bindings: BTreeMap::new(),
-            agent_middleware_bindings: request
-                .agent_bindings
-                .iter()
-                .map(|(agent, binding)| {
-                    (
-                        agent.clone(),
-                        diff::ToolMiddlewareBindingInput::from(binding),
-                    )
-                })
-                .collect(),
+            provision: (&request.configuration.provision).into(),
+            initial_permissions: request.configuration.initial_permissions.clone(),
+            binding: request.configuration.binding.clone(),
+            components: request.components.clone(),
+            agents: request.agents.clone(),
         };
         self.hash_input
             .remote_tools
@@ -1631,7 +1622,8 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
         Ok(self)
     }
 
-    /// Makes a discovered tool available to one agent type with the default binding parameters.
+    /// Makes a discovered tool declaration available to one agent type with its shared default
+    /// binding parameters.
     pub fn with_tool_agent_binding(
         mut self,
         tool_name: &str,

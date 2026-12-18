@@ -44,17 +44,19 @@ agents:
         host: "manifest-db.example.com"
         port: 5432
   ScalaToolStreamingCaller:
-    tools:
-      scala-streaming: { }
-      matrix-core: { }
+    tools: [scala-streaming, matrix-core]
   ScalaToolReflectionCaller:
-    tools:
-      scala-reflection-test: { }
+    tools: [scala-reflection-test]
   ScalaGol40ReflectionAcceptance:
-    tools:
-      scala-gol40-reflection-acceptance: { }
+    tools: [scala-gol40-reflection-acceptance]
 
 tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.3.2
+    filesystemAccess: allowed
   git: { }
   grep: { }
   scala-streaming: { }

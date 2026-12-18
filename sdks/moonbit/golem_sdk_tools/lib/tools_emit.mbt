@@ -468,6 +468,9 @@ fn project_command(
 ) -> Array[ProjectedToolArg] raise ToolEmitError {
   let projected : Array[ProjectedToolArg] = []
   let names : Map[String, String] = Map([])
+  if force_globals && command.prompt_hint is Some(_) {
+    emit_fail("prompt_hint is not allowed on a subtree command without a body")
+  }
   let mut optional_positional = false
   let mut saw_tail = false
   if is_unit(command.success_type) && command.result is Some(_) {
@@ -1467,6 +1470,9 @@ fn emit_body(
   }) +
   ", annotations: " +
   annotations +
+  ", prompt_hint: " +
+  // Attribute string values retain their source escapes.
+  command.prompt_hint.map(hint => "Some(\"" + hint + "\")").unwrap_or("None") +
   " })"
 }
 

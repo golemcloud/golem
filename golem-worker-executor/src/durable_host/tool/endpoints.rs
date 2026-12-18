@@ -334,7 +334,7 @@ pub(super) async fn admit_tool_response_secret_holds_owned<Ctx: WorkerCtx>(
             let ctx = access.get();
             (
                 ctx.state.environment_state_service.clone(),
-                ctx.owner_component_metadata().environment_id,
+                ctx.owner_environment_identity().environment_id,
             )
         });
         let (targets, bypass) = match secret_hold_targets_for_value(

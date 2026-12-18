@@ -62,7 +62,7 @@ pub enum FinishedResult {
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct CreateParameters {
-    pub component_id: crate::model::component::ComponentId,
+    pub component_id: Option<crate::model::component::ComponentId>,
     pub agent_type_name: Option<crate::model::agent::AgentTypeName>,
     /// Full structural `Type(params)` text of the key that the agent owns. Only a keyed
     /// durable agent owns its key; agents created without a key, ephemeral agents, forks
@@ -95,6 +95,7 @@ pub struct CreateParameters {
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct StandaloneToolInvocation {
+    pub consumer: crate::model::environment::EnvironmentIdentity,
     pub tool_name: crate::model::tool::ToolName,
     pub command_path: Vec<String>,
     pub invocation_id: crate::model::InvocationId,
@@ -103,6 +104,42 @@ pub struct StandaloneToolInvocation {
 }
 
 impl StandaloneToolInvocation {
+    pub fn executable_component(
+        &self,
+    ) -> Option<(crate::model::component::ComponentId, ComponentRevision)> {
+        match &self.activation.binding.source {
+            crate::model::tool::ToolSource::Component {
+                component_id,
+                component_revision,
+                ..
+            } => Some((*component_id, *component_revision)),
+            crate::model::tool::ToolSource::Host { .. } => None,
+        }
+    }
+
+    pub fn validate_owner(
+        &self,
+        agent_id: AgentId,
+        environment_id: EnvironmentId,
+        component_id: Option<crate::model::component::ComponentId>,
+    ) -> Result<(), String> {
+        let type_id = agent_id
+            .type_id()
+            .ok_or_else(|| "standalone owner requires a tool type ID".to_string())?;
+        if self.consumer.environment_id != environment_id
+            || agent_id
+                != AgentId::standalone_tool_invocation(environment_id, type_id, self.invocation_id)
+            || component_id != self.executable_component().map(|(id, _)| id)
+            || self.tool_name != self.activation.registered_tool.name
+            || self.tool_name != self.activation.binding.tool_name
+            || self.activation.binding.owner != crate::model::tool::ToolBindingOwner::Declaration
+            || self.activation.binding.source != self.activation.registered_tool.source
+        {
+            return Err("standalone tool owner does not match its accepted activation".into());
+        }
+        Ok(())
+    }
+
     pub fn public(
         &self,
         claims: crate::model::caller::ClaimVisibility,

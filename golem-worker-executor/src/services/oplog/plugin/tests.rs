@@ -922,7 +922,7 @@ fn test_worker_metadata(
 
     let metadata = AgentMetadata {
         standalone_tool: None,
-        component_id: ComponentId(uuid::Uuid::from_u128(1)),
+        component_id: Some(ComponentId(uuid::Uuid::from_u128(1))),
         agent_type_name: Some(golem_common::model::agent::AgentTypeName(
             "TestPlugin".into(),
         )),
@@ -2343,12 +2343,10 @@ fn standalone_metadata(
     let mut activation = crate::test_tools::tool_activation(
         "report".try_into().unwrap(),
         source,
-        ToolBindingOwner::ComponentBaseline {
-            component_id: ComponentId::new(),
-        },
+        ToolBindingOwner::Declaration,
         AccountId::new(),
     );
-    activation.registered_tool.provision.plugins = tool_plugins;
+    activation.registered_tool.configuration.provision.plugins = tool_plugins;
     let binding = &activation.binding;
     let definition = &activation.registered_tool.definition;
     let occurrences = middleware_plugins
@@ -2409,6 +2407,7 @@ fn standalone_metadata(
     metadata.canonical_key = None;
     metadata.standalone_tool = Some(Box::new(
         golem_common::model::oplog::StandaloneToolInvocation {
+            consumer: crate::test_tools::consumer_identity(metadata.environment_id),
             tool_name: activation.binding.tool_name.clone(),
             command_path: vec![],
             invocation_id: InvocationId::new(),
@@ -2649,6 +2648,7 @@ async fn standalone_inflight_checkpoint_snapshot_overrides_changed_activation() 
             .unwrap()
             .activation
             .registered_tool
+            .configuration
             .provision
             .plugins[0]
             .parameters

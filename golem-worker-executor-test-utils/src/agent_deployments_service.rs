@@ -21,7 +21,7 @@ use golem_common::model::agent_secret::{
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::environment::EnvironmentId;
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity};
 use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::tool::{ToolBindingOwner, ToolDeploymentState, ToolName};
@@ -138,6 +138,8 @@ struct TestToolDeployment {
 #[derive(Default)]
 pub struct TestEnvironmentStateService {
     retry_policies: RwLock<Vec<NamedRetryPolicy>>,
+    environment_identities: RwLock<HashMap<EnvironmentId, EnvironmentIdentity>>,
+    current_tool_deployments: RwLock<HashMap<EnvironmentId, Arc<ToolDeploymentState>>>,
     environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
     environment_owner_calls: AtomicUsize,
     environment_owner_failures: AtomicUsize,
@@ -177,6 +179,27 @@ pub struct TestEnvironmentStateService {
 }
 
 impl TestEnvironmentStateService {
+    pub fn for_context(context: &crate::TestContext) -> Self {
+        let service = Self::default();
+        service.set_environment_identity(EnvironmentIdentity {
+            environment_id: context.default_environment_id,
+            account_id: context.account_id,
+            account_email: "test@golem".into(),
+            application_id: context.application_id,
+            application_name: "test-app".try_into().unwrap(),
+            environment_name: "test-env".try_into().unwrap(),
+        });
+        service
+    }
+
+    pub fn set_environment_identity(&self, identity: EnvironmentIdentity) {
+        self.set_environment_owner(identity.environment_id, identity.owner_pattern());
+        self.environment_identities
+            .write()
+            .unwrap()
+            .insert(identity.environment_id, identity);
+    }
+
     pub fn set_retry_policies(&self, policies: Vec<NamedRetryPolicy>) {
         *self.retry_policies.write().unwrap() = policies;
     }
@@ -266,11 +289,17 @@ impl TestEnvironmentStateService {
                 for (name, tool) in &deployment.registered_tools {
                     self.set_tool_type_id(environment_id, name.clone(), tool.type_id);
                 }
-                self.tool_deployment_revisions
+                self.current_tool_deployments
                     .write()
                     .unwrap()
-                    .entry((environment_id, deployment.deployment_revision))
-                    .or_insert_with(|| Arc::new(deployment.clone()));
+                    .insert(environment_id, Arc::new(deployment.clone()));
+                // The latest state set for a revision is the registry's answer for it, so a
+                // test that changes a deployment in place also changes what an admitted
+                // standalone start resolves at that revision.
+                self.tool_deployment_revisions.write().unwrap().insert(
+                    (environment_id, deployment.deployment_revision),
+                    Arc::new(deployment.clone()),
+                );
                 deployments.insert(
                     key,
                     TestToolDeployment {
@@ -281,6 +310,10 @@ impl TestEnvironmentStateService {
             }
             None => {
                 deployments.remove(&key);
+                self.current_tool_deployments
+                    .write()
+                    .unwrap()
+                    .remove(&environment_id);
             }
         }
     }
@@ -413,6 +446,31 @@ impl TestEnvironmentStateService {
 
 #[async_trait]
 impl EnvironmentStateService for TestEnvironmentStateService {
+    async fn get_environment_identity(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentIdentity>, WorkerExecutorError> {
+        Ok(self
+            .environment_identities
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .cloned())
+    }
+
+    async fn get_current_tool_deployment_state(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        self.tool_deployment_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .current_tool_deployments
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .cloned())
+    }
+
     async fn get_environment_owner(
         &self,
         environment_id: EnvironmentId,

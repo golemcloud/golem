@@ -78,7 +78,8 @@ final case class ToolArgument(
   required: Boolean,
   default: Option[SchemaValue],
   schema: SchemaRef,
-  optionalCarrier: Boolean
+  optionalCarrier: Boolean,
+  envVar: Option[String] = None
 )
 
 /** One immutable snapshot of an accessible host tool registration. */
@@ -119,7 +120,8 @@ final class ToolType private[reflection] (
       option.required,
       option.default.map(SchemaWire.schemaValueFromWit),
       optionSchema(option.shape),
-      !option.required && option.default.isEmpty && !isRepeatable(option)
+      !option.required && option.default.isEmpty && !isRepeatable(option),
+      envVar = option.envVar
     )
 
   private def argument(flag: FlagSpec): ToolArgument = {
@@ -138,7 +140,8 @@ final class ToolType private[reflection] (
         case FlagShape.CountFlag(_)    => U32Value(0)
       }),
       SchemaRef(SchemaGraph(graph.defs, root)),
-      optionalCarrier = false
+      optionalCarrier = false,
+      envVar = flag.envVar
     )
   }
 
@@ -303,6 +306,7 @@ final class ToolCommand private[reflection] (
 ) {
   private implicit val ec: ExecutionContext = ToolInvokerRuntime.executionContext
 
+  val promptHint: Option[String]                = body.flatMap(_.promptHint)
   val result: Option[SchemaRef]                 = body.flatMap(_.result).map(spec => tool.resultSchema(spec.tpe))
   val errors: List[(String, Option[SchemaRef])] =
     body.toList.flatMap(_.errors).map(error => error.name -> error.payload.map(tool.resultSchema))

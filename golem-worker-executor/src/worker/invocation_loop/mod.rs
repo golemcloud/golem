@@ -684,11 +684,13 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     match &self.parent.parsed_agent_id {
                         // Only a Wasm primary has guest invocations that overlap.
                         Some(agent_id) if runtime.wasm_mut().is_ok() => runtime.with_data(|ctx| {
-                            InvocationOverlap::of_agent_type(
-                                ctx.component_metadata()
-                                    .metadata
-                                    .find_agent_type_by_name_ref(&agent_id.agent_type),
-                            )
+                            InvocationOverlap::of_agent_type(ctx.component_metadata().and_then(
+                                |component| {
+                                    component
+                                        .metadata
+                                        .find_agent_type_by_name_ref(&agent_id.agent_type)
+                                },
+                            ))
                         }),
                         _ => InvocationOverlap::Serial,
                     }

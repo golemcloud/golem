@@ -12,11 +12,10 @@ tools:
 
 agents:
   AssistantAgent:
-    tools:
-      greeter: {}
+    tools: [greeter]
 ```
 
-A binding on a component applies to all of its agents (see [`golem-edit-manifest`](/next/how-to-guides/common/golem-edit-manifest)).
+A component's name list is inherited by its agents. Omission inherits; an explicit list replaces inherited reachability, including defaults. Use `[]` to select no tools. Declaration-owned parameters, middleware, cards, filesystem policy, and key scopes cannot be overridden by a caller list (see [`golem-edit-manifest`](/next/how-to-guides/common/golem-edit-manifest)).
 
 ## A Tool of the Same Component
 
@@ -71,7 +70,7 @@ Names follow the command path: `Tool` (with its identity type, e.g. `GreeterTool
 
 ### An existing built-in tool or MCP import
 
-Load [`golem-generating-tool-clients`](/next/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and bind it separately; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.2.1`:
+Load [`golem-generating-tool-clients`](/next/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and select it in the caller's name list; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.3.2`:
 
 ```yaml
 tools:
@@ -79,7 +78,8 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: bash
-      version: "0.2.1"
+      version: "0.3.2"
+    filesystemAccess: allowed
 
 components:
   example:caller:
@@ -87,9 +87,7 @@ components:
     templates: go
     dependencies:
       tools: [bash]
-    tools:
-      bash:
-        filesystemAccess: allowed
+    tools: [bash]
 ```
 
 Point `go.mod` at `golem.local/bridge/bash-tool-guest-client` as above, then:

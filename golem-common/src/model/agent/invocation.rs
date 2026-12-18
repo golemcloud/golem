@@ -1256,7 +1256,8 @@ mod request_equality_tests {
     use crate::model::entity::FilesystemCapability;
     use crate::model::json::NormalizedJsonValue;
     use crate::model::tool::{
-        CompiledToolBinding, ToolBindingOwner, ToolFilesystemAccess, ToolRegistration, ToolSource,
+        CompiledToolBinding, ToolBindingOwner, ToolDeclarationConfig, ToolFilesystemAccess,
+        ToolRegistration, ToolSource,
     };
     use crate::schema::tool::{CommandTree, Tool};
     use crate::schema::{SchemaGraph, SchemaType, UnionValuePayload, VariantValuePayload};
@@ -1277,7 +1278,10 @@ mod request_equality_tests {
             stdout: false,
             stderr: false,
             activation: Box::new(ToolActivationSnapshot {
+                declaration_revision: crate::model::tool::ToolDeclarationRevision::INITIAL,
                 registered_tool: ToolRegistration {
+                    shell: false,
+                    name: tool_name.clone(),
                     deployment_revision: DeploymentRevision::INITIAL,
                     release_id: None,
                     definition: Tool {
@@ -1287,13 +1291,18 @@ mod request_equality_tests {
                         commands: CommandTree { nodes: Vec::new() },
                         schema: SchemaGraph::empty(),
                     },
-                    provision: Default::default(),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: Default::default(),
+                        binding: Default::default(),
+                        initial_permissions: Default::default(),
+                    },
                     source: source.clone(),
                     owner_account_id: Default::default(),
                     owner_account_email: "owner@example.com".into(),
                     metadata_version: String::new(),
                     metadata_digest: Default::default(),
-                    component_bindings: Default::default(),
+                    initial_card: None,
                 },
                 binding: CompiledToolBinding {
                     deployment_revision: DeploymentRevision::INITIAL,

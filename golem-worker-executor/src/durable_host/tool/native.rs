@@ -75,7 +75,7 @@ pub async fn invoke_external_tool_host<Ctx: WorkerCtx>(
 
 pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
     worker: Arc<crate::worker::Worker<Ctx>>,
-    owner_component_metadata: Arc<golem_service_base::model::component::Component>,
+    owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
     scope: golem_common::model::entity::EntityInvocationScope,
     registration: &crate::worker::entity_slot::EntitySlotRegistration,
     invocation: ToolSidecarInvocation,

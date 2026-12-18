@@ -50,7 +50,11 @@ object ToolReflectionSpec extends ZIOSpecDefault {
     override def cancel(): Future[Unit]                  = Future.successful(())
   }
 
-  private def sample(valueGraph: SchemaGraph = stringGraph, errorName: Option[String] = None): ToolType = {
+  private def sample(
+    valueGraph: SchemaGraph = stringGraph,
+    errorName: Option[String] = None,
+    promptHint: Option[String] = None
+  ): ToolType = {
     val doc    = Doc("", "", Nil)
     val schema = SchemaWire.schemaGraphToWit(valueGraph)
     val body   = WitCommandBody(
@@ -66,7 +70,8 @@ object ToolReflectionSpec extends ZIOSpecDefault {
       None,
       Some(WitResultSpec(schema.root, doc, Nil, "")),
       errorName.toList.map(name => WitErrorCase(name, doc, ErrorKind.RuntimeError, 1, Some(schema.root))),
-      None
+      None,
+      promptHint
     )
     new ToolType(
       "sample",
@@ -195,6 +200,69 @@ object ToolReflectionSpec extends ZIOSpecDefault {
   }
 
   def spec = suite("ToolReflectionSpec")(
+    test("nested prompt hints preserve absent, empty and exact text through JS codecs and reflection") {
+      val hints     = List(None, Some(""), Some("  use this command\nwith care  "))
+      val preserved = hints.forall { hint =>
+        val original = sample(promptHint = hint)
+        val encoded  = ToolWireInterop.toolToJs(original.definition)
+        val decoded  = ToolWireInterop.toolFromJs(encoded)
+        original.command(List("run")).toOption.get.promptHint == hint &&
+        original.command(Nil).toOption.get.promptHint.isEmpty &&
+        encoded.commands.nodes(1).body.get.promptHint.toOption == hint &&
+        decoded == original.definition &&
+        ToolReflection.fromWire(decoded).commands(1).body.get.promptHint == hint
+      }
+      assertTrue(preserved)
+    },
+    test("option and flag env metadata survives JS wire conversion and owned reflection") {
+      val original = sample().definition
+      val node     = original.commands.nodes(1)
+      val body     = node.body.get.copy(
+        options = List(
+          WitOptionSpec(
+            "config",
+            None,
+            Nil,
+            Doc.empty,
+            None,
+            WitOptionShape.Scalar(original.schema.root),
+            None,
+            false,
+            Some("TOOL_CONFIG")
+          )
+        ),
+        flags = List(
+          FlagSpec(
+            "verbose",
+            None,
+            Nil,
+            Doc.empty,
+            FlagShape.BoolFlag(BoolFlagShape(false, false)),
+            Some("TOOL_VERBOSE")
+          )
+        )
+      )
+      val wire = original.copy(commands =
+        original.commands.copy(nodes = original.commands.nodes.updated(1, node.copy(body = Some(body))))
+      )
+      val encoded   = ToolWireInterop.toolToJs(wire)
+      val decoded   = ToolWireInterop.toolFromJs(encoded)
+      val reflected = ToolReflection.fromWire(decoded).commands(1).body.get
+      val jsBody    = encoded.commands.nodes(1).body.get
+      val optionEnv = jsBody.options(0).envVar.toOption
+      val flagEnv   = jsBody.flags(0).envVar.toOption
+      val command   = new ToolType("sample", decoded, sample().implementedBy).command(List("run")).toOption.get
+      assertTrue(
+        optionEnv == Some("TOOL_CONFIG"),
+        flagEnv == Some("TOOL_VERBOSE"),
+        decoded == wire,
+        reflected.options.head.envVar == Some("TOOL_CONFIG"),
+        reflected.flags.head.envVar == Some("TOOL_VERBOSE"),
+        command.arguments.find(_.name == "config").get.envVar == Some("TOOL_CONFIG"),
+        command.arguments.find(_.name == "verbose").get.envVar == Some("TOOL_VERBOSE"),
+        command.arguments.find(_.name == "message").get.envVar.isEmpty
+      )
+    },
     test("JSON packing fills omitted declared and flag defaults") {
       val command = bash().command(Nil).toOption.get
       val input   = Json.Object("script" -> Json.String("echo ok"))

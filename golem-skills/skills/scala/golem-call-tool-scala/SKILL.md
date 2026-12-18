@@ -20,7 +20,7 @@ Compile / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value
   "golem-temp/bridge-sdk/scala/internal/bash-tool-guest-client/src/main/scala"
 ```
 
-Call the built-in `bash` release `0.2.1` inside an agent method:
+Call the built-in `bash` release `0.3.2` inside an agent method:
 
 ```scala
 import golem.bridge.client.bash.BashClient

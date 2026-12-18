@@ -65,12 +65,22 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct HarnessRegistryService {
     environment_id: EnvironmentId,
+    consumer: golem_common::model::environment::EnvironmentIdentity,
+    tool_state: golem_common::model::tool::ToolDeploymentState,
     registered: RegisteredAgentType,
     native_tool_type_id: TypeId,
 }
 
 #[async_trait]
 impl RegistryService for HarnessRegistryService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<golem_common::model::environment::EnvironmentIdentity, RegistryServiceError> {
+        assert_eq!(environment_id, self.environment_id);
+        Ok(self.consumer.clone())
+    }
+
     async fn resolve_tool_type_id(
         &self,
         environment_id: EnvironmentId,
@@ -251,7 +261,12 @@ impl RegistryService for HarnessRegistryService {
         _: EnvironmentId,
     ) -> Result<golem_service_base::model::environment::EnvironmentState, RegistryServiceError>
     {
-        unimplemented!()
+        Ok(golem_service_base::model::environment::EnvironmentState {
+            agent_deployment_details: HashMap::new(),
+            agent_secrets: HashMap::new(),
+            retry_policies: vec![],
+            tool_deployment: Some(self.tool_state.clone()),
+        })
     }
 
     async fn get_resource_definition_by_id(
@@ -298,8 +313,7 @@ impl RegistryService for HarnessRegistryService {
     }
 }
 
-/// The definition of the harness's native tool `native`: one command without input or output
-/// streams.
+/// The implementation behind the declaration `native`: one command without byte streams.
 fn native_tool_definition() -> golem_common::schema::tool::Tool {
     use golem_common::schema::tool::{
         CommandBody, CommandNode, CommandTree, Doc, Positionals, Tool,
@@ -311,13 +325,14 @@ fn native_tool_definition() -> golem_common::schema::tool::Tool {
         schema: SchemaGraph::empty(),
         commands: CommandTree {
             nodes: vec![CommandNode {
-                name: "native".to_string(),
+                name: "native-implementation".to_string(),
                 aliases: vec![],
                 doc: Doc::default(),
                 http: None,
                 globals: Default::default(),
                 subcommands: vec![],
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals::default(),
                     options: vec![],
                     flags: vec![],
@@ -671,10 +686,29 @@ impl WorkerClient for RecordingWorkerClient {
             .map(|metadata| ExistingAgent {
                 state_oplog_index: metadata.last_oplog_index,
                 metadata,
-                component_id: self.component_id,
+                component_id: Some(self.component_id),
+                standalone_tool: None,
+                standalone_tool_input: None,
                 retained_start: None,
             })
             .ok_or(WorkerServiceError::AgentNotFound(*agent_id))
+    }
+
+    async fn get_metadata_with_tool_input(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+        include_retained_start: bool,
+        accepted_tool_input: Option<(AgentFingerprint, golem_common::model::InvocationId)>,
+        auth: AuthCtx,
+    ) -> WorkerResult<ExistingAgent> {
+        if accepted_tool_input.is_some() {
+            return Err(WorkerServiceError::Internal(
+                "MCP test client has no accepted standalone input".into(),
+            ));
+        }
+        self.get_metadata(agent_id, environment_id, include_retained_start, auth)
+            .await
     }
 
     async fn find_metadata(
@@ -1397,8 +1431,26 @@ impl InvocationHarness {
         });
 
         let type_id = TypeId::try_from(42u32).unwrap();
+        let mut tool_state = crate::service::component::tests::tool_deployment_state(
+            &component,
+            "native",
+            native_tool_definition(),
+            [],
+        );
+        tool_state
+            .registered_tools
+            .values_mut()
+            .next()
+            .unwrap()
+            .registration
+            .source = golem_common::model::tool::ToolSource::Host {
+            host_tool_id: "native".to_string().try_into().unwrap(),
+            implementation_version: "1".to_string(),
+        };
         let registry = Arc::new(HarnessRegistryService {
             environment_id,
+            consumer: golem_common::model::environment::EnvironmentIdentity::from(&component),
+            tool_state,
             native_tool_type_id: TypeId::try_from(43u32).unwrap(),
             registered: RegisteredAgentType {
                 type_id,
@@ -1506,20 +1558,16 @@ impl InvocationHarness {
         }
     }
 
-    /// A native tool `native` of the harness's component, without input or output streams.
+    /// The declaration `native`, without input or output streams.
     fn native_export(&self) -> golem_service_base::mcp::CompiledMcpToolExport {
-        let mut export = golem_service_base::mcp::native_tool::compile_native_tool_exports(
-            self.component_id,
-            "test:owner".try_into().unwrap(),
+        golem_service_base::mcp::native_tool::compile_native_tool_exports(
             "native".try_into().unwrap(),
             &native_tool_definition(),
             None,
             None,
         )
         .unwrap()
-        .remove(0);
-        export.owner_component_name = ComponentName("mcp-component".to_string());
-        export
+        .remove(0)
     }
 
     /// Answers the next invocation sessions as `mode` says.

@@ -48,7 +48,7 @@ fn replace_go_component(component: &Path, package: &str, source: &str) {
 /// through the tool's own declaration, and by a Go agent of another component
 /// through the generated guest tool client — a plain command with globals and a
 /// tail, a command with stdout and stderr fed from standard input, and declared
-/// errors matched on the caller's side. The second caller's binding installs a
+/// errors matched on the caller's side. The restricted declaration installs a
 /// typed Go middleware that rewrites one command, refuses a value, and passes
 /// the output command and both its outputs through untouched.
 #[test]
@@ -99,7 +99,17 @@ async fn test_go_tools_e2e() {
               tools:
                 - go-tools:provider/vcs
         tools:
-          vcs: {{}}
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BUILTIN_BASH_TOOL_VERSION}" }}
+            filesystemAccess: allowed
+          vcs:
+            middleware:
+              - name: vcs-policy
+                parameters:
+                  forbidMessage: secret
+          vcs-unrestricted:
+            component: go-tools:provider
+            tool: vcs
           middleware:
             vcs-policy:
               component: go-tools:provider
@@ -107,15 +117,9 @@ async fn test_go_tools_e2e() {
               component: go-tools:provider
         agents:
           VcsSelfCaller:
-            tools:
-              vcs: {{}}
+            tools: [vcs-unrestricted]
           VcsUser:
-            tools:
-              vcs:
-                middleware:
-                  - name: vcs-policy
-                    parameters:
-                      forbidMessage: secret
+            tools: [vcs]
         bridge:
           go:
             internal:
@@ -208,15 +212,14 @@ async fn test_go_builtin_tool_client_from_dependency() {
               account: builtin-tool-owner@golem.cloud
               name: bash
               version: "{bash_version}"
+            filesystemAccess: allowed
         components:
           go-bash:consumer:
             dir: module
             templates: go
             dependencies:
               tools: [bash]
-            tools:
-              bash:
-                filesystemAccess: allowed
+            tools: [bash]
     "#, version = versions::sdk::MANIFEST, bash_version = BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();

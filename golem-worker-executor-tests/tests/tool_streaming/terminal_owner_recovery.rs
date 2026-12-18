@@ -32,17 +32,19 @@ async fn failed_standalone_owner_cold_recovery_finishes_session_without_guest_st
     let StandaloneSetup { fixture, executor } =
         StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
     let tool = ToolName::try_from("streaming").unwrap();
-    let mut call = executor.standalone_tool(
-        &fixture.tools.component,
-        fixture.tools.deployment.registered_tools[&tool].type_id,
-        "streaming",
-        "terminal-owner",
-        &IdempotencyKey::new("cold-failed-session".into()),
-        ToolValueInput {
-            value: "native-order".into(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let mut call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            fixture.tools.deployment.registered_tools[&tool].type_id,
+            "streaming",
+            "terminal-owner",
+            &IdempotencyKey::new("cold-failed-session".into()),
+            ToolValueInput {
+                value: "native-order".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     call.request.external_tool.as_mut().unwrap().stdout = true;
     crash_before_session_finished(fixture, executor, call, AgentStatus::Failed).await
 }
@@ -60,17 +62,19 @@ async fn exited_standalone_owner_cold_recovery_finishes_session_without_guest_st
     let StandaloneSetup { fixture, executor } =
         StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
     let tool = ToolName::try_from("streaming").unwrap();
-    let mut call = executor.standalone_tool(
-        &fixture.tools.component,
-        fixture.tools.deployment.registered_tools[&tool].type_id,
-        "streaming",
-        "terminal-owner",
-        &IdempotencyKey::new("cold-exited-session".into()),
-        ToolValueInput {
-            value: "owner-exit".into(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let mut call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            fixture.tools.deployment.registered_tools[&tool].type_id,
+            "streaming",
+            "terminal-owner",
+            &IdempotencyKey::new("cold-exited-session".into()),
+            ToolValueInput {
+                value: "owner-exit".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     call.request.external_tool.as_mut().unwrap().stdout = true;
     crash_before_session_finished(fixture, executor, call, AgentStatus::Exited).await
 }

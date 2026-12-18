@@ -20,31 +20,42 @@ use crate::worker::ResultOrSubscription;
 use golem_api_grpc::proto::golem::worker::{AgentInvocationMode, ExternalToolInvocation};
 use golem_common::model::RESERVED_TYPE_TAG;
 use golem_common::model::agent::AgentTarget;
+use golem_common::model::environment::EnvironmentIdentity;
+use golem_common::model::tool::ToolActivationSnapshot;
 use golem_common::model::{InvocationRequestKey, OwnedAgentId};
 use golem_common::schema::TypedSchemaValue;
+
+fn require_admitted_activation(
+    admitted: &(EnvironmentIdentity, ToolActivationSnapshot),
+    consumer: &EnvironmentIdentity,
+    activation: &ToolActivationSnapshot,
+) -> Result<(), WorkerExecutorError> {
+    if &admitted.0 != consumer || &admitted.1 != activation {
+        return Err(WorkerExecutorError::invalid_request(
+            "standalone tool activation changed after admission; retry through the worker service",
+        ));
+    }
+    Ok(())
+}
 
 fn standalone_invocation_identity(
     request: &InvocationStart,
     tool: &ExternalToolInvocation,
     agent_id: AgentId,
-) -> Result<
-    Option<(
-        golem_common::model::InvocationId,
-        golem_common::model::component::ComponentId,
-    )>,
-    WorkerExecutorError,
-> {
+) -> Result<Option<golem_common::model::InvocationId>, WorkerExecutorError> {
     if !tool.fresh_owner {
         return Ok(None);
+    }
+    if request.component_id.is_some() {
+        return Err(WorkerExecutorError::invalid_request(
+            "a standalone tool invocation selects a declaration, not a component",
+        ));
     }
     if agent_id.type_tag() == RESERVED_TYPE_TAG {
         return Err(WorkerExecutorError::invalid_request(
             "a standalone owner requires a tool type ID",
         ));
     }
-    let component_id = request.component_id()?.ok_or_else(|| {
-        WorkerExecutorError::invalid_request("a standalone tool owner requires component_id")
-    })?;
     let invocation_id = request
         .idempotency_key
         .as_ref()
@@ -56,7 +67,7 @@ fn standalone_invocation_identity(
         .value
         .parse::<golem_common::model::InvocationId>()
         .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
-    Ok(Some((invocation_id, component_id)))
+    Ok(Some(invocation_id))
 }
 
 fn validate_live_stream_mode(
@@ -111,6 +122,23 @@ where
         .map_err(WorkerExecutorError::invalid_request)?;
     let mode = request.mode();
     let standalone_identity = standalone_invocation_identity(request, tool, agent_id)?;
+    // A lookup only reads the invocation of the incarnation that its fingerprint names, so it
+    // carries no admitted activation.
+    let admitted_activation: Option<(EnvironmentIdentity, ToolActivationSnapshot)> =
+        if tool.fresh_owner && mode != Mode::Lookup {
+            Some(
+                golem_common::serialization::deserialize(
+                    tool.admitted_activation.as_deref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request(
+                            "standalone tool admitted activation is required",
+                        )
+                    })?,
+                )
+                .map_err(WorkerExecutorError::invalid_request)?,
+            )
+        } else {
+            None
+        };
     if owned.agent_id.type_tag() == RESERVED_TYPE_TAG {
         return Err(WorkerExecutorError::invalid_request(
             "tool target requires a registered type ID",
@@ -123,6 +151,9 @@ where
             Some(golem_common::model::AgentFingerprint(fingerprint.into()))
         }
         (true, None) => None,
+        (true, Some(fingerprint)) if mode == Mode::Lookup => {
+            Some(golem_common::model::AgentFingerprint(fingerprint.into()))
+        }
         (true, Some(_)) => {
             return Err(WorkerExecutorError::invalid_request(
                 "a fresh external tool owner cannot have an expected agent fingerprint",
@@ -207,13 +238,16 @@ where
                 .map_err(WorkerExecutorError::runtime)?;
             (worker, metadata, response_lease)
         };
-        response.component_revision = Some(metadata.last_known_status.component_revision);
+        response.component_revision = metadata
+            .component_id
+            .map(|_| metadata.last_known_status.component_revision);
         response.agent_fingerprint = Some(metadata.fingerprint);
         match worker.lookup_invocation_result(&key).await? {
             LookupResult::Complete(Ok(mut output)) => {
                 output.agent_id = response.agent_id;
                 output.idempotency_key = response.idempotency_key;
                 output.invocation_status = Some(InvocationStatus::Complete);
+                output.component_revision = metadata.component_id.and(output.component_revision);
                 response = output;
             }
             LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled)) => {
@@ -279,11 +313,11 @@ where
     } else {
         validate_live_stream_mode(tool, mode, request.schedule_at.is_some())?
     };
-    if let Some((invocation_id, component_id)) = standalone_identity {
+    if let Some(invocation_id) = standalone_identity {
         let existing = Worker::<Ctx>::get_latest_metadata(services, &owned).await?;
         if let Some(existing) = existing {
-            let matches = existing.component_id == component_id
-                && existing.owner_kind == golem_common::model::agent::OwnerKind::StandaloneTool
+            let matches = existing.owner_kind
+                == golem_common::model::agent::OwnerKind::StandaloneTool
                 && existing.standalone_tool.as_ref().is_some_and(|accepted| {
                     accepted.tool_name.as_str() == tool.tool_name
                         && accepted.command_path == tool.command_path
@@ -293,30 +327,38 @@ where
                 return Err(WorkerExecutorError::CreateIdempotencyKeyConflict { agent_id });
             }
         } else {
-            let component = services
-                .component_service()
-                .get_metadata(component_id, None)
-                .await?;
-            if component.environment_id != owned.environment_id {
-                return Err(WorkerExecutorError::invalid_request(
-                    "standalone owner environment does not match the component",
-                ));
-            }
+            let consumer = services
+                .environment_state_service()
+                .get_environment_identity(owned.environment_id)
+                .await?
+                .ok_or_else(|| {
+                    WorkerExecutorError::invalid_request("consumer environment not found")
+                })?;
             let tool_name: golem_common::model::tool::ToolName = tool
                 .tool_name
                 .clone()
                 .try_into()
                 .map_err(WorkerExecutorError::invalid_request)?;
-            let deployment = services
-                .environment_state_service()
-                .get_live_tool_deployment_state(
-                    owned.environment_id,
-                    component.id,
-                    component.revision,
-                )
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-                .ok_or_else(|| WorkerExecutorError::invalid_request("tool is not registered"))?;
+            // An admitted start resolves against the deployment revision that admitted it,
+            // so a cached older current deployment cannot refuse it.
+            let deployment = match &admitted_activation {
+                Some((_, admitted)) => services
+                    .environment_state_service()
+                    .get_tool_deployment_state_at_revision(
+                        owned.environment_id,
+                        admitted.registered_tool.deployment_revision,
+                    )
+                    .await
+                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?,
+                None => services
+                    .environment_state_service()
+                    .get_current_tool_deployment_state(owned.environment_id)
+                    .await
+                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                    .ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("tool is not registered")
+                    })?,
+            };
             let auth = request
                 .auth_ctx
                 .clone()
@@ -325,7 +367,7 @@ where
                 .map_err(WorkerExecutorError::invalid_request)?;
             let (type_id, activation) = services
                 .environment_state_service()
-                .resolve_fresh_tool_activation(&deployment, &component, &tool_name, &auth)
+                .resolve_fresh_tool_activation(&deployment, &consumer, &tool_name, &auth)
                 .await
                 .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
             if agent_id
@@ -362,14 +404,16 @@ where
                 &tool_name,
                 &tool.command_path,
             )?;
+            if let Some(admitted) = &admitted_activation {
+                require_admitted_activation(admitted, &consumer, &activation)?;
+            }
             services
                 .active_agents()
                 .get_or_add_standalone_tool(
                     services,
                     &owned,
-                    component_id,
-                    component.revision,
                     golem_common::model::oplog::StandaloneToolInvocation {
+                        consumer,
                         tool_name,
                         command_path: tool.command_path.clone(),
                         invocation_id,
@@ -394,15 +438,34 @@ where
         .deleted_incarnation_as_not_found(expected_fingerprint, bound)
         .await?;
     let metadata = worker.get_latest_worker_metadata().await;
-    let key = standalone_identity.map(|(id, _)| id).unwrap_or_else(|| {
+    if let Some(admitted) = &admitted_activation {
+        let pin = metadata.standalone_tool.as_ref().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("standalone owner has no admitted activation")
+        })?;
+        pin.validate_owner(agent_id, owned.environment_id, metadata.component_id)
+            .map_err(WorkerExecutorError::invalid_request)?;
+        if Some(pin.invocation_id) != standalone_identity
+            || pin.tool_name.as_str() != tool.tool_name
+            || pin.command_path != tool.command_path
+        {
+            return Err(WorkerExecutorError::CreateIdempotencyKeyConflict { agent_id });
+        }
+        require_admitted_activation(admitted, &pin.consumer, &pin.activation)?;
+    }
+    let key = standalone_identity.unwrap_or_else(|| {
         request_key
             .finalize(owned.agent_id, metadata.fingerprint, &operation)
             .id()
     });
     response.idempotency_key = Some(key);
-    response.component_revision = Some(metadata.last_known_status.component_revision);
+    response.component_revision = metadata
+        .component_id
+        .map(|_| metadata.last_known_status.component_revision);
     response.agent_fingerprint = Some(metadata.fingerprint);
-    if streaming && let Some((prepared, _)) = worker.native_tool_session(&key).await? {
+    if metadata.component_id.is_some()
+        && streaming
+        && let Some((prepared, _)) = worker.native_tool_session(&key).await?
+    {
         response.component_revision = Some(prepared.attempt.invocation.target_component_revision);
     }
     let expected_deployment_revision = tool
@@ -456,23 +519,20 @@ where
             let mut output = worker.await_enqueued_invocation(key).await?;
             output.agent_id = response.agent_id;
             output.idempotency_key = Some(key);
+            output.component_revision = metadata.component_id.and(output.component_revision);
             return Ok(output);
         }
         return Ok(response);
     }
     if streaming {
-        let component = services
-            .component_service()
-            .get_metadata(metadata.component_id, response.component_revision)
-            .await?;
         let mut pinned_request = request.clone();
         pinned_request.expected_callee_fingerprint = Some(metadata.fingerprint.0.into());
         let durable_request = build_durable_streaming_request(
             &pinned_request,
             owned.agent_id,
             None,
-            &component.metadata,
-            component.revision,
+            None,
+            metadata.last_known_status.component_revision,
             metadata.fingerprint,
             invocation,
             encoded_len,
@@ -523,11 +583,6 @@ where
         }
         let at = jiff::Timestamp::new(timestamp.seconds, timestamp.nanos)
             .map_err(|_| WorkerExecutorError::invalid_request("invalid schedule timestamp"))?;
-        let _account_id: golem_common::model::account::AccountId = request
-            .component_owner_account_id
-            .ok_or_else(|| WorkerExecutorError::invalid_request("account_id not found"))?
-            .try_into()
-            .map_err(WorkerExecutorError::invalid_request)?;
         worker.schedule_invocation(invocation, at).await?;
         publish_acceptance(
             acceptance_committed,
@@ -559,6 +614,7 @@ where
     let mut output = worker.await_enqueued_invocation(key).await?;
     output.agent_id = response.agent_id;
     output.idempotency_key = Some(key);
+    output.component_revision = metadata.component_id.and(output.component_revision);
     Ok(output)
 }
 
@@ -594,35 +650,27 @@ mod tests {
     use super::{standalone_invocation_identity, validate_live_stream_mode};
     use crate::grpc::invocation_session::InvocationStart;
     use golem_api_grpc::proto::golem::worker::{AgentInvocationMode, ExternalToolInvocation};
-    use golem_common::model::component::ComponentId;
     use golem_common::model::{AgentId, IdempotencyKey, InvocationId};
     use golem_service_base::error::worker_executor::WorkerExecutorError;
     use test_r::test;
 
     #[test]
-    fn standalone_request_requires_both_component_and_invocation_identity() {
+    fn standalone_request_requires_invocation_identity_without_component_selector() {
         let tool = ExternalToolInvocation {
             fresh_owner: true,
             ..Default::default()
         };
         let agent = AgentId::from_parts(7, 1);
-        let component = ComponentId(uuid::Uuid::from_u128(41));
         let invocation = InvocationId(uuid::Uuid::from_u128(42));
         let valid = InvocationStart {
-            component_id: Some(component.into()),
             idempotency_key: Some(IdempotencyKey::new(invocation.to_string()).into()),
             ..Default::default()
         };
         assert_eq!(
             standalone_invocation_identity(&valid, &tool, agent).unwrap(),
-            Some((invocation, component))
+            Some(invocation)
         );
-        let mut malformed = valid.clone();
-        malformed.component_id = None;
-        assert!(matches!(
-            standalone_invocation_identity(&malformed, &tool, agent),
-            Err(WorkerExecutorError::InvalidRequest { .. })
-        ));
+        assert!(valid.component_id.is_none());
         for key in [None, Some(IdempotencyKey::new("not-a-uuid".into()).into())] {
             let mut malformed = valid.clone();
             malformed.idempotency_key = key;

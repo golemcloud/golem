@@ -51,6 +51,26 @@ type addArgs struct {
 // TestToolSnapshotWalksTheCommandTree — a caller with no Go types for the tool
 // navigates it by name, including through namespace nodes and aliases.
 func TestToolSnapshotWalksTheCommandTree(t *testing.T) {
+	hints := reflection.ToolOf(tool.PromptHintsMetadata(t))
+	for _, tc := range []struct {
+		path []string
+		want string
+		set  bool
+	}{
+		{nil, "Use the parent only.", true},
+		{[]string{"absent"}, "", false},
+		{[]string{"empty"}, "", true},
+		{[]string{"group"}, "", false},
+		{[]string{"group", "nested"}, "  Use the child.\nKeep this text.  ", true},
+	} {
+		cmd, found := hints.Command(tc.path)
+		if !found {
+			t.Fatalf("command %v not found", tc.path)
+		}
+		if got, set := cmd.PromptHint(); got != tc.want || set != tc.set {
+			t.Errorf("command %v hint: (%q, %v), want (%q, %v)", tc.path, got, set, tc.want, tc.set)
+		}
+	}
 	r := reflection.ToolOf(tool.FilesMetadata(t))
 	if r.Name() != "files" || r.Version() != "1.0.0" {
 		t.Errorf("snapshot is %q/%q", r.Name(), r.Version())
@@ -95,6 +115,14 @@ func TestToolInputIsTheCanonicalRecord(t *testing.T) {
 	}
 	if add.Output().IsNone() {
 		t.Error("add declares no output")
+	}
+	for _, tc := range []struct {
+		argument, want string
+		set            bool
+	}{{"retries", "FILES_RETRIES", true}, {"force", "FILES_FORCE", true}, {"path", "", false}} {
+		if got, set := add.EnvVar(tc.argument); got != tc.want || set != tc.set {
+			t.Errorf("EnvVar(%q) = %q, %v; want %q, %v", tc.argument, got, set, tc.want, tc.set)
+		}
 	}
 
 	rendered, err := input.ToJSONSchema(false)

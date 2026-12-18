@@ -769,6 +769,7 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
     nameOverride: Option[String],
     aliases: List[String],
     doc: Doc,
+    promptHint: Option[String],
     annotations: Option[CommandAnnotations],
     params: List[ParamIR],
     constraints: List[ExtendedConstraint],
@@ -997,6 +998,16 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
     val subtreeTrait =
       if (isToolDefinitionTrait(shape.raw)) Some(shape.raw.dealias) else None
 
+    val promptHint = annotationsOf(sym, "golem.runtime.annotations.prompt").headOption.map { annotation =>
+      val value = annotationValues(annotation, List("value"))("value")
+      constString(value, "prompt", annotation.pos)
+    }
+    if (subtreeTrait.isDefined && promptHint.isDefined)
+      report.errorAndAbort(
+        "@prompt is only allowed on callable command bodies, not grouping methods",
+        sym.pos.getOrElse(Position.ofMacroExpansion)
+      )
+
     val isRoot      = kebabCase(sym.name) == toolName
     val commandName = if (isRoot) toolName else nameOverride.getOrElse(kebabCase(sym.name))
 
@@ -1007,6 +1018,7 @@ private[macros] class ToolMacroCore(using val q: Quotes) {
       nameOverride = nameOverride,
       aliases = aliases,
       doc = docOf(sym),
+      promptHint = promptHint,
       annotations = annotations,
       params = paramsWithArgs,
       constraints = constraints,

@@ -122,7 +122,9 @@ fn create_entry(
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id: id.agent_id,
-        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        component_id: Some(golem_common::model::component::ComponentId(
+            uuid::Uuid::nil(),
+        )),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -1526,7 +1528,9 @@ fn agent_metadata_with_identity(
     AgentMetadata {
         standalone_tool: None,
         agent_id: id.agent_id,
-        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        component_id: Some(golem_common::model::component::ComponentId(
+            uuid::Uuid::nil(),
+        )),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,

@@ -172,6 +172,42 @@ func (c Command) Subcommand(name string) (Command, bool) {
 // dispatches to subcommands stays discoverable but cannot be invoked.
 func (c Command) Callable() bool { return c.node().Body.IsSome() }
 
+// PromptHint returns the hint offered to a model choosing this command, if any.
+func (c Command) PromptHint() (string, bool) {
+	if !c.Callable() || c.node().Body.Some().PromptHint.IsNone() {
+		return "", false
+	}
+	return c.node().Body.Some().PromptHint.Some(), true
+}
+
+// EnvVar returns the environment variable that supplies the option or flag
+// with the given long name in the command's input, including one inherited
+// from a parent's globals, if it declares one. The body's own argument takes
+// precedence over an inherited global of the same name.
+func (c Command) EnvVar(argument string) (string, bool) {
+	if !c.Callable() {
+		return "", false
+	}
+	body := c.node().Body.Some()
+	options := append([]toolCommon.OptionSpec(nil), body.Options...)
+	flags := append([]toolCommon.FlagSpec(nil), body.Flags...)
+	for _, idx := range c.chain {
+		options = append(options, c.tree.Nodes[idx].Globals.Options...)
+		flags = append(flags, c.tree.Nodes[idx].Globals.Flags...)
+	}
+	for _, o := range options {
+		if o.Long == argument {
+			return o.EnvVar.SomeOr(""), o.EnvVar.IsSome()
+		}
+	}
+	for _, f := range flags {
+		if f.Long == argument {
+			return f.EnvVar.SomeOr(""), f.EnvVar.IsSome()
+		}
+	}
+	return "", false
+}
+
 // canonicalField is one field of a command's canonical input record: the
 // type node the metadata names, how the record wraps it, and the value an
 // omitted argument takes when it declares one.

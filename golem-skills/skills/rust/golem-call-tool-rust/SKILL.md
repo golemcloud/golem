@@ -18,7 +18,7 @@ to the consumer manifest:
 bash-tool-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/bash-tool-guest-client" }
 ```
 
-Inside an async agent method, call the built-in `bash` release `0.2.1`:
+Inside an async agent method, call the built-in `bash` release `0.3.2`:
 
 ```rust
 use bash_tool_guest_client::BashClient;

@@ -371,14 +371,7 @@ async fn prepare<U: Send + 'static, Ctx: WorkerCtx>(
                 CallReplayOutcome::Incomplete(live) => handle = live,
             }
         }
-        let owner = accessor.with(|mut access| match access.get().owner_context() {
-            ResolvedOwnerContext::Agent(agent) => ToolBindingOwner::AgentType {
-                agent_type_name: agent.agent_type.clone(),
-            },
-            _ => ToolBindingOwner::ComponentBaseline {
-                component_id: access.get().owner_component_metadata().id,
-            },
-        });
+        let owner = accessor.with(|mut access| access.get().tool_binding_owner())?;
         let activation = loop {
             let result = call::resolve_tool_activation(accessor, rpc, &owner).await;
             match handle
@@ -396,6 +389,39 @@ async fn prepare<U: Send + 'static, Ctx: WorkerCtx>(
             }
         }
         .map_err(|error| handle.trap(anyhow!(error.to_string())))?;
+        let activation = if matches!(owner, ToolBindingOwner::ComponentBaseline { .. }) {
+            match activation {
+                ToolActivationOutcome::Ready(activation) => {
+                    let (service, consumer) = accessor.with(|mut access| {
+                        let ctx = access.get();
+                        (
+                            ctx.state.environment_state_service.clone(),
+                            ctx.owner_environment_identity().clone(),
+                        )
+                    });
+                    let deployment = service
+                        .get_tool_deployment_state_at_revision(
+                            rpc.owner.owner_id.environment_id,
+                            activation.registered_tool.deployment_revision,
+                        )
+                        .await
+                        .map_err(|error| handle.trap(anyhow!(error.to_string())))?;
+                    service
+                        .resolve_fresh_tool_activation(
+                            &deployment,
+                            &consumer,
+                            &rpc.tool_name,
+                            handle.agent_auth_ctx(),
+                        )
+                        .await
+                        .map_err(|error| handle.trap(anyhow!(error.to_string())))?
+                        .1
+                }
+                refusal => refusal,
+            }
+        } else {
+            activation
+        };
         let result = match activation {
             ToolActivationOutcome::Ready(activation) => {
                 let service = accessor
@@ -455,7 +481,6 @@ fn start_request<Ctx: WorkerCtx>(
                 golem_api_grpc::proto::golem::worker::agent_target::Target::Id(owner.into()),
             ),
         }),
-        component_id: (!hosted).then(|| ctx.owner_component_metadata().id.into()),
         environment_id: Some(environment.into()),
         idempotency_key: Some(
             if hosted {
@@ -493,6 +518,14 @@ fn start_request<Ctx: WorkerCtx>(
                 activation.registered_tool.deployment_revision.get(),
             ),
             fresh_owner: !hosted,
+            admitted_activation: if hosted {
+                None
+            } else {
+                Some(
+                    serialize(&(ctx.owner_environment_identity(), activation))
+                        .map_err(anyhow::Error::msg)?,
+                )
+            },
             ..Default::default()
         }),
         ..Default::default()

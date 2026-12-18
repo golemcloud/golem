@@ -82,8 +82,7 @@ components:
       - command: cargo build --target wasm32-wasip2
     env:                           # Environment variables
       LOG_LEVEL: info
-    tools:                         # Owner authorization; inherited by the component's agents
-      search: {}
+    tools: [search]                # Declaration names inherited by the component's agents
     plugins:                       # Plugin installations
       - installationName: otlp-exporter
         name: otlp-exporter
@@ -113,8 +112,7 @@ components:
 | `build` | array | Build commands (see Build Commands) |
 | `env` | map | Environment variables (string → string) |
 | `envMergeMode` | enum | `upsert` (default), `replace`, or `remove` |
-| `tools` | map | Tool bindings authorized for component owners and inherited by the component's agents |
-| `toolsMergeMode` | enum | `upsert` (default), `replace`, or `remove` |
+| `tools` | string[] | Declaration names; omission inherits, an explicit list replaces inherited reachability including defaults |
 | `plugins` | array | Plugin installations |
 | `pluginsMergeMode` | enum | `append` (default), `prepend`, or `replace` |
 | `files` | array | Initial filesystem entries |
@@ -173,24 +171,25 @@ agents:
 
 ### Initial permission cards
 
-Use `initialCard` on a component or agent, with `lowerBound` and `upperBound` containing `positive` and `negative` permission-string lists. Tool bindings expose tools but do not grant runtime permission. This fragment assumes the agent already has a Git binding; add its required filesystem permissions separately:
+Use `initialCard` on a component or agent, with `lowerBound` and `upperBound` containing `positive` and `negative` permission-string lists. Caller lists make declarations reachable but do not grant runtime permission. This fragment assumes a `git` declaration exists in the environment; add its required filesystem permissions separately:
 
 ```yaml
 agents:
   RepositoryAgent:
+    tools: [git]
     initialCard:
       lowerBound:
         positive:
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
-          - "tool(?component/git) @ ?agent : invoke : status --cwd=/workspace/**"
+          - "tool(?env/git) @ ?agent : invoke : status --cwd=/workspace/**"
         negative:
-          - "tool(?component/git) @ ?agent : invoke : status --short --null"
+          - "tool(?env/git) @ ?agent : invoke : status --short --null"
       upperBound:
         positive:
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
-          - "tool(?component/git) @ ?agent : invoke : status --cwd=/workspace/**"
+          - "tool(?env/git) @ ?agent : invoke : status --cwd=/workspace/**"
         negative: []
 ```
 
@@ -255,24 +254,42 @@ agent presets.
 | `plugins` | `pluginsMergeMode` | vec | `append` | `append`, `prepend`, `replace` |
 | `files` | `filesMergeMode` | vec | `append` | `append`, `prepend`, `replace` |
 | `build` | `buildMergeMode` | vec | `append` | `append`, `prepend`, `replace` |
-| `tools` | `toolsMergeMode` | map | `upsert` | `upsert`, `replace`, `remove` |
 
-Component tool bindings authorize fresh component owners (including tools-only MCP calls) and default into real agents exported by that component. An agent-only binding does not authorize a fresh component owner. To opt an agent out of an inherited tool, remove it explicitly:
+Tool reachability is a name list, not a map with a merge mode. Omission inherits the previous list; an explicit list replaces it completely, including environment defaults. Component and agent templates and presets follow the same rule. Use `[]` to remove all inherited tools:
 
 ```yaml
 components:
   my-app:service:
-    tools:
-      search: {}
+    tools: [search]
 
 agents:
   RestrictedAgent:
-    toolsMergeMode: remove
-    tools:
-      search: {}
+    tools: []
 ```
 
-When agents should not receive the defaults, prefer a separate component with no agents as the tool owner.
+Top-level `tools.<name>` owns tool-specific binding `parameters`, implementation component local `config`, `initialCard`, filesystem and key scopes, and per-tool middleware. `parameters` and provision `config` are distinct; do not substitute one for the other. Caller lists cannot override those settings. Declare separate names for different configurations of one implementation. Standalone invocation and MCP exports resolve declarations directly and need no caller list. Default Bash reachability requires an explicit `tools.bash.release` with `account: builtin-tool-owner@golem.cloud`, `name: bash`, `version: "0.3.2"`, and `filesystemAccess: allowed` on the consumer declaration. The CLI never adds an implicit release. Opt out with `environments.<environment>.tools.defaults: []` or explicit caller lists that omit Bash.
+
+## Local tool declarations
+
+Tools discovered in application components have implicit declarations under their definition names. An explicit declaration with the same name replaces the implicit declaration. Set `component` to select a local implementation and optional `tool` to select its exported definition; without `tool`, the definition name is the declaration name. `tool` requires `component`. For published implementations, use `release` instead of a local component selector.
+
+Use separate declaration names to configure the same definition independently:
+
+```yaml
+tools:
+  documentation-search:
+    component: my-app:search-implementation
+    tool: search
+    parameters: { index: documentation }
+    config: { region: eu }
+  incident-search:
+    component: my-app:search-implementation
+    tool: search
+    parameters: { index: incidents }
+    config: { region: us }
+```
+
+This assumes that `search` accepts binding parameter `index` and its implementation component accepts local configuration `region`. Caller lists select `documentation-search` or `incident-search`, not the definition name.
 
 ## Presets
 
@@ -490,10 +507,6 @@ Each deployment must define exactly one of:
 components:
   my-app:search-implementation:
     componentWasm: build/search-implementation.wasm
-  my-app:tool-owner:
-    componentWasm: build/tool-owner.wasm
-    tools:
-      search: {}
 
 tools:
   search:
@@ -505,11 +518,10 @@ mcp:
       - subdomain: my-mcp  # resolves to my-mcp.localhost:9007 by default
         tools:
           search:
-            ownerComponent: my-app:tool-owner
             include: [query]
 ```
 
-The MCP tool must also have a top-level implementation declaration and a `components.my-app:tool-owner.tools.search` binding. No agent is required. The implementation and owner components may differ; `include`/`exclude` selects exported commands. A remote declaration requires an environment grant, which application deployment automatically reconciles when the deploy actor has permission.
+The MCP tool selects the top-level declaration `tools.search`. No caller tool list or agent is required. The declaration supplies the implementation, configuration and middleware; `include`/`exclude` selects exported commands. A remote declaration requires an environment grant, which application deployment automatically reconciles when the deploy actor has permission.
 
 ## Tool Client Dependencies
 
@@ -526,8 +538,7 @@ components:
     # Keep the component's existing dir, templates and build settings.
     dependencies:
       tools: [search]
-    tools:
-      search: {}
+    tools: [search]
 ```
 
 The dependency selects client generation, while the component or agent binding

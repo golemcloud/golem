@@ -359,7 +359,19 @@ pub trait WorkerCtx:
     fn executable_component_metadata(&self) -> Option<&Component>;
 
     /// Metadata for the owning component.
-    fn component_metadata(&self) -> &Component;
+    fn component_metadata(&self) -> Option<&Component>;
+
+    fn require_component_metadata(&self) -> Result<&Component, WorkerExecutorError> {
+        self.component_metadata().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("operation requires a component executable")
+        })
+    }
+
+    fn component_revision(&self) -> ComponentRevision {
+        self.component_metadata()
+            .map(|component| component.revision)
+            .unwrap_or(ComponentRevision::INITIAL)
+    }
 
     fn agent_type_provision_config(&self) -> Option<&AgentTypeProvisionConfig>;
 

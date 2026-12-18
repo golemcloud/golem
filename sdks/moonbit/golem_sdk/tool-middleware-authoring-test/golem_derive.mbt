@@ -88,11 +88,10 @@ pub impl @schema.FromWire for RunError with fn read_wire(tree, index) {
   let value = @schema.wire_variant(
     tree, index, 1, "tool-middleware-authoring-test.RunError",
   )
+  let payload = value.payload
   match value.case {
     0 =>
-      Broken(
-        @schema.FromWire::read_wire(tree, @schema.wire_payload(value.payload)),
-      )
+      Broken(@schema.FromWire::read_wire(tree, @schema.wire_payload(payload)))
     _ => {
       let error = @schema.WireError::Invalid(
         "tool-middleware-authoring-test.RunError: variant case out of range",

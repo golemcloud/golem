@@ -217,11 +217,13 @@ pub(crate) fn capture_method_input(
 
 /// `callee` is the agent that the request's target resolved to, and `callee_agent_type` its
 /// agent type, which an agent method invocation requires.
-pub(crate) fn build_durable_streaming_request(
+pub(crate) fn build_durable_streaming_request<'a>(
     request: &InvocationStart,
     callee: AgentId,
     callee_agent_type: Option<&golem_common::model::agent::AgentTypeName>,
-    component_metadata: &golem_common::model::component_metadata::ComponentMetadata,
+    component_metadata: impl Into<
+        Option<&'a golem_common::model::component_metadata::ComponentMetadata>,
+    >,
     component_revision: ComponentRevision,
     callee_fingerprint: golem_common::model::AgentFingerprint,
     invocation: AgentInvocation,
@@ -229,6 +231,7 @@ pub(crate) fn build_durable_streaming_request(
     acceptance_committed: tokio::sync::oneshot::Sender<()>,
     live_join_buffer_events: usize,
 ) -> Result<DurableStreamingInvocationRequest, WorkerExecutorError> {
+    let component_metadata = component_metadata.into();
     let environment_id = request
         .environment_id
         .ok_or_else(|| WorkerExecutorError::invalid_request("environment_id not found"))?
@@ -287,6 +290,9 @@ pub(crate) fn build_durable_streaming_request(
                 let callee_agent_type = callee_agent_type
                     .ok_or_else(|| WorkerExecutorError::invalid_request("agent type not found"))?;
                 let agent_type = component_metadata
+                    .ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("agent method requires a component")
+                    })?
                     .find_agent_type_by_name_ref(callee_agent_type)
                     .ok_or_else(|| WorkerExecutorError::invalid_request("agent type not found"))?;
                 let method = agent_type

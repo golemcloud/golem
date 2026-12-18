@@ -866,7 +866,7 @@ fn create_with_mark(never_live: bool) -> OplogEntry {
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id: AgentId::from_parts(7, 1),
-        component_id,
+        component_id: Some(component_id),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: OwnerKind::ComponentAgent,
@@ -6395,7 +6395,9 @@ impl TestCaseBuilder {
                     golem_common::model::oplog::CreateParameters {
                         standalone_tool: None,
                         agent_id: owned_agent_id.agent_id(),
-                        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+                        component_id: Some(golem_common::model::component::ComponentId(
+                            uuid::Uuid::nil(),
+                        )),
                         agent_type_name: None,
                         canonical_key: None,
                         owner_kind: OwnerKind::ComponentAgent,

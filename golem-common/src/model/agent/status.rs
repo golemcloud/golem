@@ -41,7 +41,7 @@ use crate::model::{
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct AgentMetadata {
-    pub component_id: crate::model::component::ComponentId,
+    pub component_id: Option<crate::model::component::ComponentId>,
     pub agent_type_name: Option<crate::model::agent::AgentTypeName>,
     pub canonical_key: Option<String>,
     /// The canonical constructor parameter text of a component agent, without its type name.

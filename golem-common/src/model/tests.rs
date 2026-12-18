@@ -1765,7 +1765,7 @@ fn worker_filter_matches() {
     let worker_metadata = AgentMetadata {
         standalone_tool: None,
         owner_kind: crate::model::agent::OwnerKind::ComponentAgent,
-        component_id,
+        component_id: Some(component_id),
         agent_type_name: Some(AgentTypeName("Worker".to_string())),
         canonical_key: Some("worker-1".to_string()),
         constructor_parameters: Some("".to_string()),
@@ -1977,7 +1977,7 @@ fn sandbox_metadata(never_live: bool, status: AgentStatus) -> AgentMetadata {
     let component_id = ComponentId(uuid!("15d70aa5-2e23-4ee3-b65c-4e1d702836a3"));
     AgentMetadata {
         standalone_tool: None,
-        component_id,
+        component_id: Some(component_id),
         agent_type_name: None,
         canonical_key: None,
         constructor_parameters: None,

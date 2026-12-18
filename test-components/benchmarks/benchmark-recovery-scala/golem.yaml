@@ -1,6 +1,14 @@
 manifestVersion: 2.0.0
 app: benchmark-recovery-scala
 
+tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.3.2
+    filesystemAccess: allowed
+
 componentTemplates:
   scala-recovery:
     guestLanguage: scala

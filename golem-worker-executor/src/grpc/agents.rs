@@ -370,7 +370,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
-        Self::validate_auth_ctx(&request.auth_ctx)?;
+        let auth_ctx: AuthCtx = request
+            .auth_ctx
+            .ok_or_else(|| WorkerExecutorError::invalid_request("auth_ctx not found"))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
 
         // A cancel without a caller is the worker service's own work.
         let requester = request
@@ -410,6 +414,30 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         worker
             .ensure_management_fingerprint(expected_fingerprint)
             .await?;
+        let metadata = worker.get_initial_worker_metadata();
+        if metadata.owner_kind == golem_common::model::agent::OwnerKind::StandaloneTool {
+            let pin = metadata.standalone_tool.as_deref().ok_or_else(|| {
+                WorkerExecutorError::invalid_request("standalone invocation has no acceptance pin")
+            })?;
+            pin.validate_owner(
+                metadata.agent_id,
+                metadata.environment_id,
+                metadata.component_id,
+            )
+            .map_err(WorkerExecutorError::invalid_request)?;
+            if !auth_ctx.is_system()
+                && !requester
+                    .as_ref()
+                    .is_some_and(|requester| pin.caller.is_same_starter(requester))
+            {
+                return Err(WorkerExecutorError::permission_denied(
+                    "Not allowed to cancel this invocation",
+                ));
+            }
+            if pin.invocation_id != idempotency_key {
+                return Err(WorkerExecutorError::invalid_request("Invocation not found"));
+            }
+        }
         if let Some(decided) =
             Self::cancel_decided(&worker, idempotency_key, requester.as_ref()).await?
         {

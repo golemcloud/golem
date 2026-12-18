@@ -117,7 +117,10 @@ pub(crate) async fn live_permission_decision<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     requests: &[(FilesystemVerb, CanonicalGuestPath)],
 ) -> Result<Result<LiveAuthorizationPermit, String>, WorkerExecutorError> {
-    let targets = filesystem_permission_targets(ctx, requests);
+    let targets = match filesystem_permission_targets(ctx, requests) {
+        Ok(targets) => targets,
+        Err(error) => return Ok(Err(error.to_safe_string())),
+    };
     Ok(ctx
         .authorize_live_permissions(&targets)
         .await?
@@ -148,12 +151,20 @@ pub(crate) fn permission_check_request(
 pub(crate) fn filesystem_permission_targets<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     requests: &[(FilesystemVerb, CanonicalGuestPath)],
-) -> Vec<PermissionTarget> {
-    let owner = agent_owner(ctx);
-    requests
+) -> Result<Vec<PermissionTarget>, WorkerExecutorError> {
+    let owner: golem_common::model::card::owner::FilesystemOwnerPattern = match ctx.owner_context()
+    {
+        golem_common::model::agent::ResolvedOwnerContext::StandaloneTool(invocation) => {
+            crate::durable_host::authorization::context::standalone_permission_context(invocation)
+                .owner_pattern()
+                .into()
+        }
+        _ => agent_owner(ctx)?.into(),
+    };
+    Ok(requests
         .iter()
         .map(|(verb, path)| filesystem_target(owner.clone(), *verb, path))
-        .collect()
+        .collect())
 }
 
 /// Looks up a borrowed P2/P3 descriptor resource and clones its shared agent descriptor.

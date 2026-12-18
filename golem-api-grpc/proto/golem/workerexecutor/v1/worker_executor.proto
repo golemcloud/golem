@@ -286,6 +286,13 @@ message GetAgentMetadataRequest {
   golem.common.EnvironmentId environment_id = 2;
   golem.auth.AuthCtx auth_ctx = 3;
   bool include_retained_start = 4;
+  // Internal opt-in, used only after the service authorizes the retained invocation starter.
+  AcceptedToolInputRequest accepted_tool_input = 5;
+}
+
+message AcceptedToolInputRequest {
+  golem.common.UUID agent_fingerprint = 1;
+  golem.common.UUID invocation_id = 2;
 }
 
 message GetAgentMetadataResponse {
@@ -295,6 +302,19 @@ message GetAgentMetadataResponse {
   }
   // Present only on success when requested.
   optional uint64 retained_start = 3;
+  // Internal accepted standalone activation, never part of the public metadata DTO.
+  optional bytes standalone_tool = 4;
+  // Input of the pin's accepted invocation, read from its authoritative request entry.
+  StandaloneToolInput standalone_tool_input = 5;
+}
+
+message StandaloneToolInput {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.common.UUID agent_fingerprint = 3;
+  golem.common.UUID invocation_id = 4;
+  golem.schema.TypedSchemaValue input = 5;
+  bool stdin = 6;
 }
 
 message LookupAgentRequest {

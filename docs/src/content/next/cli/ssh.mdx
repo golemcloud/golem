@@ -10,7 +10,7 @@ Use `golem ssh` to run shell commands on an agent through its built-in Bash tool
 golem ssh 'MyAgent("m1")'
 ```
 
-`golem deploy` binds the Bash tool to every agent type by default, with access to the agent's files. An existing agent gets the binding on its next call, or when it is updated if the deployment also changes its component. See [Default tools](/next/app-manifest#default-tools).
+Declare `tools.bash.release` explicitly with `account: builtin-tool-owner@golem.cloud`, `name: bash`, and `version: "0.3.2"`. Set `filesystemAccess: allowed` on that consumer declaration for file access. Environment defaults supply Bash reachability only; they never create an implicit release. An explicit caller list replaces inherited reachability, including Bash. See [Default tools](/next/app-manifest#default-tools).
 
 | Option | Purpose |
 | --- | --- |
@@ -26,7 +26,7 @@ golem ssh 'MyAgent("m1")'
   agent environment variables, including secrets stored in those variables.
 </Callout>
 
-To disable default tools for an environment, set `tools.defaults: []` in the application manifest. `golem ssh` then reports that `bash` is not bound, unless you bind it explicitly. To retain shell access without file access, bind `bash` with `filesystemAccess: denied` at the environment or agent-type level. Denying file access does not hide environment variables. See [Default tools](/next/app-manifest#default-tools) for the manifest settings.
+To disable default reachability, set `environments.<environment>.tools.defaults: []`. A caller can still select `tools: [bash]` explicitly when the declaration exists. Set a caller's `tools: []` to remove all inherited tools. To retain shell access without file access, set `filesystemAccess: denied` on `tools.bash`, not on the caller list. Denying file access does not hide environment variables. See [Default tools](/next/app-manifest#default-tools).
 
 ## Work in the shell
 

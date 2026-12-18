@@ -10,7 +10,7 @@ use golem_common::schema::tool::{CommandTree, Tool};
 use test_r::test;
 
 #[test]
-fn plan_exposes_ambient_identity_metadata_and_defaults() {
+fn plan_exposes_native_identity_metadata_and_defaults() {
     let account_id = AccountId::new();
     let release_id = ToolReleaseId::new();
     let name = ToolName::try_from("native-test").unwrap();
@@ -37,7 +37,7 @@ fn plan_exposes_ambient_identity_metadata_and_defaults() {
         immutable: true,
         lifecycle: ToolReleaseLifecycle::Published,
         origin: ToolReleaseOrigin::ProtectedSystem,
-        system_availability: Some(SystemToolAvailability::Ambient),
+        system_availability: Some(SystemToolAvailability::Grantable),
         created_at: now,
         created_by: account_id,
         state_changed_at: now,

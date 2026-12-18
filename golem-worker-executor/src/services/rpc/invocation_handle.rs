@@ -83,7 +83,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         match Worker::get_exact_existing_suspended(self, target).await {
             Ok(worker) => {
                 prove_starter(&worker, key, caller, management_authorization).await?;
-                addresses_invocations(&worker)?;
+                addresses_invocation(&worker, key)?;
                 Ok(HandleAccess::Owner(worker))
             }
             Err(WorkerExecutorError::AgentNotFound { .. }) => managed(management_authorization)
@@ -134,21 +134,34 @@ async fn prove_starter<Ctx: WorkerCtx, A>(
     }
 }
 
-/// Internal owners also have agent-shaped addresses. Refuse oplog processors only after
-/// establishing authority, as with not-found; agents and standalone tools expose invocations.
-fn addresses_invocations<Ctx: WorkerCtx>(
+/// Validates the loaded owner after establishing authority. Processor owners have no public
+/// invocations; a standalone owner addresses only its accepted declaration invocation.
+fn addresses_invocation<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
+    key: &InvocationId,
 ) -> Result<(), WorkerExecutorError> {
-    if matches!(
-        worker.get_initial_worker_metadata().owner_kind,
-        golem_common::model::agent::OwnerKind::ComponentAgent
-            | golem_common::model::agent::OwnerKind::StandaloneTool
-    ) {
-        Ok(())
-    } else {
-        Err(WorkerExecutorError::invalid_request(
+    use golem_common::model::agent::OwnerKind;
+    let metadata = worker.get_initial_worker_metadata();
+    match metadata.owner_kind {
+        OwnerKind::ComponentAgent => Ok(()),
+        OwnerKind::StandaloneTool => {
+            let pin = metadata.standalone_tool.as_deref().ok_or_else(|| {
+                WorkerExecutorError::invalid_request("standalone invocation has no acceptance pin")
+            })?;
+            pin.validate_owner(
+                metadata.agent_id,
+                metadata.environment_id,
+                metadata.component_id,
+            )
+            .map_err(WorkerExecutorError::invalid_request)?;
+            if pin.invocation_id != *key {
+                return Err(WorkerExecutorError::invalid_request("Invocation not found"));
+            }
+            Ok(())
+        }
+        OwnerKind::OplogProcessor => Err(WorkerExecutorError::invalid_request(
             "invocation handles do not address oplog processors",
-        ))
+        )),
     }
 }
 
@@ -238,7 +251,11 @@ async fn awaited<Ctx: WorkerCtx>(
     Ok(match observed {
         Err(error) => invocation_handle_success::Result::InvocationFailure(error.into()),
         Ok(ObservedInvocationResult::NotFound) => not_found_result(),
-        Ok(ObservedInvocationResult::Invocation(output)) => {
+        Ok(ObservedInvocationResult::Invocation(mut output)) => {
+            output.component_revision = worker
+                .get_initial_worker_metadata()
+                .component_id
+                .and(output.component_revision);
             invocation_handle_success::Result::Output(invocation_output(base, output)?)
         }
         Ok(ObservedInvocationResult::Session {
@@ -257,7 +274,7 @@ async fn awaited<Ctx: WorkerCtx>(
 fn session_output(
     base: golem_api_grpc::proto::golem::worker::InvocationSessionResult,
     value: crate::durable_host::durable_session::SessionValue,
-    component_revision: golem_common::model::component::ComponentRevision,
+    component_revision: Option<golem_common::model::component::ComponentRevision>,
     target: golem_common::model::durable_stream::PersistedInvocationTarget,
 ) -> Result<golem_api_grpc::proto::golem::worker::InvocationSessionResult, WorkerExecutorError> {
     use golem_common::model::durable_stream::PersistedInvocationTarget;
@@ -286,7 +303,7 @@ fn session_output(
         golem_api_grpc::proto::golem::worker::InvocationSessionResult {
             new_stream_mappings,
             result: Some(result),
-            component_revision: Some(component_revision.get()),
+            component_revision: component_revision.map(|revision| revision.get()),
             ..base
         },
     )
@@ -586,7 +603,7 @@ mod tests {
                 let output = session_output(
                     base(),
                     value,
-                    ComponentRevision::new(7).unwrap(),
+                    Some(ComponentRevision::new(7).unwrap()),
                     PersistedInvocationTarget::ExternalTool {
                         tool_name: "report".into(),
                         command_path: vec!["generate".into()],

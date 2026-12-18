@@ -125,6 +125,7 @@ fn root(name: &str) -> CommandNode {
 
 fn empty_body() -> CommandBody {
     CommandBody {
+        prompt_hint: None,
         positionals: Positionals::default(),
         options: Vec::new(),
         flags: Vec::new(),
@@ -2564,6 +2565,7 @@ fn arb_command_body() -> impl Strategy<Value = CommandBody> {
         prop::option::of(arb_result_spec()),
         prop::collection::vec(arb_error_case(), 0..2),
         prop::option::of(arb_command_annotations()),
+        prop::option::of(arb_text()),
     )
         .prop_map(
             |(
@@ -2577,8 +2579,10 @@ fn arb_command_body() -> impl Strategy<Value = CommandBody> {
                 result,
                 errors,
                 annotations,
+                prompt_hint,
             )| {
                 CommandBody {
+                    prompt_hint,
                     positionals,
                     options,
                     flags,

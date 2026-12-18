@@ -500,6 +500,10 @@ async fn agent_list_pages_cross_the_components_of_an_application() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: two-component-agent-list
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -547,7 +551,7 @@ async fn agent_list_pages_cross_the_components_of_an_application() {
             config:
               connectionGroup:
                 http2Port: 23
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -702,6 +706,10 @@ async fn external_durable_streams_golem_gateway_e2e() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: external-durable-streams-gateway
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -755,7 +763,7 @@ async fn external_durable_streams_golem_gateway_e2e() {
               - domain: localhost:{port}
                 agents:
                   DurableStreamAgent: {{}}
-    "#, version = versions::sdk::MANIFEST, port = ctx.custom_request_port()},
+    "#, version = versions::sdk::MANIFEST, port = ctx.custom_request_port(), bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -979,6 +987,10 @@ async fn external_durable_streams_reference_server_e2e() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: external-durable-streams-reference
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -988,7 +1000,7 @@ async fn external_durable_streams_reference_server_e2e() {
         components:
           golem-it:external-durable-streams:
             componentWasm: external-durable-streams.wasm
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     ctx.start_server().await;

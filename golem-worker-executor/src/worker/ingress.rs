@@ -173,7 +173,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             }
                             LookupResult::New => {}
                         }
-                        if self.current_component.load().revision == ro.component_revision
+                        if self
+                            .current_component
+                            .load()
+                            .as_ref()
+                            .is_some_and(|component| component.revision == ro.component_revision)
                             && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch
                             && !entry.is_expired(tokio::time::Instant::now())
                         {
@@ -421,17 +425,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let component_revision = self.state_actor.status().await.component_revision;
             let component = self
                 .component_service()
-                .get_metadata(self.component_id(), Some(component_revision))
+                .get_metadata(self.require_component_id()?, Some(component_revision))
                 .await?;
             let owner = match &self.owner_context {
+                ResolvedOwnerContext::StandaloneTool(_) => ToolBindingOwner::Declaration,
                 ResolvedOwnerContext::Agent(agent) => ToolBindingOwner::AgentType {
                     agent_type_name: agent.agent_type.clone(),
                 },
-                ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-                    ToolBindingOwner::ComponentBaseline {
-                        component_id: component.id,
-                    }
-                }
+                ResolvedOwnerContext::OplogProcessor => ToolBindingOwner::ComponentBaseline {
+                    component_id: component.id,
+                },
             };
             match self
                 .environment_state_service()
@@ -653,7 +656,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if let Some(error) = observation_guard.startup_failure() {
                     return Err(error.clone());
                 }
-                if self.current_component.load().revision != ro.component_revision
+                if self
+                    .current_component
+                    .load()
+                    .as_ref()
+                    .is_none_or(|component| component.revision != ro.component_revision)
                     || self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
                 {
                     break 'observation;
@@ -693,7 +700,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             }
                             LookupResult::New => {}
                         }
-                        if self.current_component.load().revision != ro.component_revision
+                        if self
+                            .current_component
+                            .load()
+                            .as_ref()
+                            .is_none_or(|component| component.revision != ro.component_revision)
                             || self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
                             || entry.is_expired(tokio::time::Instant::now())
                         {
@@ -809,8 +820,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 idempotency_key = %idempotency_key,
             ))
             .await;
-                let namespace_current = self.current_component.load().revision
-                    == ro.component_revision
+                let namespace_current = self
+                    .current_component
+                    .load()
+                    .as_ref()
+                    .is_some_and(|component| component.revision == ro.component_revision)
                     && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch;
                 drop(observation_guard);
                 if !namespace_current {
@@ -1181,7 +1195,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let component = self
             .component_service()
-            .get_metadata(self.initial_worker_metadata.component_id, Some(revision))
+            .get_metadata(self.require_component_id()?, Some(revision))
             .await?;
         let Some(agent_type) = component.metadata.find_agent_type_by_name_ref(agent_type) else {
             return Ok(false);
@@ -1215,7 +1229,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let agent_type = &self.parsed_agent_id.as_ref()?.agent_type;
         let component = self.current_component.load();
-        let agent_type = component.metadata.find_agent_type_by_name_ref(agent_type)?;
+        let agent_type = component
+            .as_ref()?
+            .metadata
+            .find_agent_type_by_name_ref(agent_type)?;
         let method = agent_type
             .methods
             .iter()
@@ -1794,12 +1811,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         component_revision: ComponentRevision,
     ) -> Result<crate::durable_host::replay_state::InvocationOverlap, WorkerExecutorError> {
-        Ok(match &self.parsed_agent_id {
-            None => crate::durable_host::replay_state::InvocationOverlap::of_agent_type(None),
-            Some(agent_id) => {
+        Ok(match (&self.parsed_agent_id, self.component_id()) {
+            (None, _) | (_, None) => {
+                crate::durable_host::replay_state::InvocationOverlap::of_agent_type(None)
+            }
+            (Some(agent_id), Some(component_id)) => {
                 let component = self
                     .component_service()
-                    .get_metadata(self.component_id(), Some(component_revision))
+                    .get_metadata(component_id, Some(component_revision))
                     .await?;
                 crate::durable_host::replay_state::InvocationOverlap::of_agent_type(
                     component

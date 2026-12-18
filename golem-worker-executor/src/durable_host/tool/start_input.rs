@@ -46,7 +46,7 @@ pub(super) async fn materialize<U: Send + 'static, Ctx: WorkerCtx>(
             Ok::<_, anyhow::Error>((
                 ctx.public_state.worker(),
                 ctx.entity_parent_start_index(),
-                ctx.owner_component_metadata().revision,
+                ctx.component_revision(),
                 endpoint,
                 relay,
                 ctx.attribution.capture(),

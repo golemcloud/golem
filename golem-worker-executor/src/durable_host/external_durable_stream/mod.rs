@@ -246,7 +246,7 @@ async fn select_stream_auth<Ctx: WorkerCtx>(
                         !scope.activation().policy().secret_keys_revealable().contains(&scope_key)
                     }),
                     ctx.state.environment_state_service.clone(),
-                    ctx.owner_component_metadata().environment_id,
+                    ctx.owner_environment_identity().environment_id,
                 )
             }).await?;
             if scope_denied {
@@ -758,7 +758,7 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         Ok((
             targets,
             ctx.state.environment_state_service.clone(),
-            ctx.owner_component_metadata().environment_id,
+            ctx.owner_environment_identity().environment_id,
         ))
     });
     let (mut permissions, service, holder_environment_id) = match permissions {

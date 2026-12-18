@@ -32,7 +32,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     pub(super) async fn get_agent_metadata_internal(
         &self,
         request: golem::workerexecutor::v1::GetAgentMetadataRequest,
-    ) -> Result<(golem::worker::AgentMetadata, Option<OplogIndex>), WorkerExecutorError> {
+    ) -> Result<
+        (
+            golem::worker::AgentMetadata,
+            Option<OplogIndex>,
+            Option<Vec<u8>>,
+            Option<golem::workerexecutor::v1::StandaloneToolInput>,
+        ),
+        WorkerExecutorError,
+    > {
         let owned_agent_id =
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
@@ -61,10 +69,73 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         )
         .await?;
 
+        let standalone_tool = metadata
+            .standalone_tool
+            .as_ref()
+            .map(golem_common::serialization::serialize)
+            .transpose()
+            .map_err(WorkerExecutorError::runtime)?;
+        let standalone_tool_input = if let Some(evidence_request) = &request.accepted_tool_input {
+            let pin = metadata.standalone_tool.as_ref().ok_or_else(|| {
+                WorkerExecutorError::invalid_request(
+                    "accepted tool input requires a standalone owner",
+                )
+            })?;
+            if evidence_request.agent_fingerprint != Some(metadata.fingerprint.0.into())
+                || evidence_request.invocation_id != Some(pin.invocation_id.0.into())
+            {
+                return Err(WorkerExecutorError::worker_not_found(
+                    owned_agent_id.agent_id(),
+                ));
+            }
+            let (worker, _lease) = Worker::<Ctx>::get_exact_existing_suspended_for_response(
+                self,
+                &owned_agent_id,
+                Some(metadata.fingerprint),
+            )
+            .await?;
+            match worker
+                .accepted_invocation_payload(&pin.invocation_id)
+                .await?
+            {
+                Some(golem_common::model::agent::AgentInvocationPayload::ExternalTool {
+                    tool_name,
+                    command_path,
+                    input,
+                    activation,
+                    stdin,
+                    caller,
+                    ..
+                }) if tool_name == pin.tool_name
+                    && command_path == pin.command_path
+                    && *activation == pin.activation
+                    && caller == pin.caller =>
+                {
+                    Some(golem::workerexecutor::v1::StandaloneToolInput {
+                        agent_id: Some(owned_agent_id.agent_id.into()),
+                        environment_id: Some(owned_agent_id.environment_id.into()),
+                        agent_fingerprint: Some(metadata.fingerprint.0.into()),
+                        invocation_id: Some(pin.invocation_id.0.into()),
+                        input: Some((*input).try_into().map_err(WorkerExecutorError::runtime)?),
+                        stdin,
+                    })
+                }
+                None => None,
+                Some(_) => {
+                    return Err(WorkerExecutorError::runtime(
+                        "accepted tool invocation payload does not match its standalone pin",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let metadata = self.with_expected_requests(metadata).await;
         Ok((
             Self::create_proto_metadata(metadata, last_error_and_retry_count)?,
             retained_start,
+            standalone_tool,
+            standalone_tool_input,
         ))
     }
 
@@ -366,7 +437,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             agent_type_name: metadata.agent_type_name.map(|name| name.0),
             canonical_key: metadata.canonical_key,
             constructor_parameters: metadata.constructor_parameters,
-            component_id: Some(metadata.component_id.into()),
+            component_id: metadata.component_id.map(Into::into),
             environment_id: Some(metadata.environment_id.into()),
             env: HashMap::from_iter(metadata.env.iter().cloned()),
             config: metadata

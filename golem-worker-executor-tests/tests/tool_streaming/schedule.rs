@@ -393,15 +393,17 @@ async fn standalone_tool_schedule_commits_a_fresh_target_and_survives_restart(
         type_id,
     );
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(15);
-    let call = fixture.call(
-        &executor,
-        &IdempotencyKey::fresh().value,
-        &format!(
-            "schedule-native-order:{}:{}",
-            due.as_second(),
-            due.subsec_nanosecond()
-        ),
-    )?;
+    let call = fixture
+        .call(
+            &executor,
+            &IdempotencyKey::fresh().value,
+            &format!(
+                "schedule-native-order:{}:{}",
+                due.as_second(),
+                due.subsec_nanosecond()
+            ),
+        )
+        .await?;
     let result = call.result(&executor).await?;
     let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
         anyhow::bail!("expected standalone tool result")
@@ -724,15 +726,17 @@ async fn repair_schedule_after_target_outcome(
     overrides.wrap_rpc = Some(gate.clone().wrap_rpc());
     let executor = executor.restart_with(Teardown::Drop, overrides).await?;
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(15);
-    let call = fixture.call(
-        &executor,
-        &IdempotencyKey::fresh().value,
-        &format!(
-            "schedule-native-order:{}:{}",
-            due.as_second(),
-            due.subsec_nanosecond()
-        ),
-    )?;
+    let call = fixture
+        .call(
+            &executor,
+            &IdempotencyKey::fresh().value,
+            &format!(
+                "schedule-native-order:{}:{}",
+                due.as_second(),
+                due.subsec_nanosecond()
+            ),
+        )
+        .await?;
     let invoking = tokio::spawn({
         let executor = executor.clone();
         let request = call.request.clone();

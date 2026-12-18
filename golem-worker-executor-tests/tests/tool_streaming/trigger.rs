@@ -676,10 +676,7 @@ async fn repair_pending_acceptance(
                 .get_mut(&tool)
                 .unwrap()
                 .registration
-                .source = replacement.clone();
-            for bindings in deployment.tool_bindings.values_mut() {
-                bindings.get_mut(&tool).unwrap().source = replacement.clone();
-            }
+                .source = replacement;
             fixture.deploy(deployment);
         }
     }
@@ -826,11 +823,13 @@ async fn incomplete_tool_trigger_repairs_acceptance_after_the_target_completed(
     let mut overrides = fixture.overrides.clone();
     overrides.wrap_rpc = Some(gate.clone().wrap_rpc());
     let executor = executor.restart_with(Teardown::Drop, overrides).await?;
-    let call = fixture.call(
-        &executor,
-        &IdempotencyKey::fresh().value,
-        "trigger-native-order",
-    )?;
+    let call = fixture
+        .call(
+            &executor,
+            &IdempotencyKey::fresh().value,
+            "trigger-native-order",
+        )
+        .await?;
     let invoking = tokio::spawn({
         let executor = executor.clone();
         let request = call.request.clone();
@@ -1082,7 +1081,9 @@ async fn standalone_and_nested_descendant_triggers_allocate_fresh_tool_owners(
         .into_iter()
         .enumerate()
     {
-        let call = fixture.call(&executor, &IdempotencyKey::fresh().value, command)?;
+        let call = fixture
+            .call(&executor, &IdempotencyKey::fresh().value, command)
+            .await?;
         let result = call.result(&executor).await?;
         let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
             anyhow::bail!("expected standalone probe tool result");

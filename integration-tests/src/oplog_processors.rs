@@ -186,27 +186,26 @@ impl StandaloneToolProcessors {
                     tool_deployment_config_updates: Some(BTreeMap::from([(
                         TOOL_NAME.try_into().unwrap(),
                         ToolDeploymentConfigUpdate {
+                            tool: None,
                             provision: Some(tool_provision(PluginInstallationAction::Install(
                                 tool_installation.clone(),
                             ))),
-                            environment_binding: Default::default(),
-                            component_bindings: Some(BTreeMap::from([(
-                                caller.component_name.clone(),
-                                ToolBindingInput {
-                                    middleware: Some(vec![ToolMiddlewareInstallation {
-                                        name: MIDDLEWARE_NAME.try_into().unwrap(),
-                                        version: None,
-                                        parameters: NormalizedJsonValue::new(serde_json::json!({})),
-                                        account: None,
-                                        secret_keys_readable: None,
-                                        secret_keys_revealable: None,
-                                        filesystem_access: options.filesystem_access,
-                                    }]),
+                            binding: Some(ToolBindingInput {
+                                middleware: Some(vec![ToolMiddlewareInstallation {
+                                    name: MIDDLEWARE_NAME.try_into().unwrap(),
+                                    version: None,
+                                    parameters: NormalizedJsonValue::new(serde_json::json!({})),
+                                    account: None,
+                                    secret_keys_readable: None,
+                                    secret_keys_revealable: None,
                                     filesystem_access: options.filesystem_access,
-                                    ..Default::default()
-                                },
-                            )])),
-                            agent_bindings: None,
+                                }]),
+                                filesystem_access: options.filesystem_access,
+                                ..Default::default()
+                            }),
+                            initial_permissions: None,
+                            components: Some([caller.component_name.clone()].into()),
+                            agents: None,
                         },
                     )])),
                     ..component_update(provider.revision)
@@ -296,10 +295,12 @@ impl StandaloneToolProcessors {
                     tool_deployment_config_updates: Some(BTreeMap::from([(
                         TOOL_NAME.try_into().unwrap(),
                         ToolDeploymentConfigUpdate {
+                            tool: None,
                             provision: Some(uninstall(&self.tool_installation)),
-                            environment_binding: Default::default(),
-                            component_bindings: None,
-                            agent_bindings: None,
+                            binding: None,
+                            initial_permissions: None,
+                            components: None,
+                            agents: None,
                         },
                     )])),
                     ..component_update(self.provider.revision)

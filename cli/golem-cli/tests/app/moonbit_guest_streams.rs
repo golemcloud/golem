@@ -35,6 +35,10 @@ async fn moonbit_guest_streams_context() -> TestContext {
         formatdoc! {r#"
         manifestVersion: {version}
         app: moonbit-stream-bridge
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -49,7 +53,7 @@ async fn moonbit_guest_streams_context() -> TestContext {
             dependencies:
               agents:
                 - moonbit-stream-bridge:provider/StreamProvider
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     fs::write_str(ctx.cwd_path_join("provider/src/counter_agent.rs"), indoc! {r#"

@@ -677,26 +677,27 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .as_context_mut()
                 .exclusive_ref()?
                 .component_metadata()
-                .metadata
-                .clone();
+                .map(|component| component.metadata.clone());
             let worker = store
                 .as_context_mut()
                 .exclusive_ref()?
                 .get_public_state()
                 .worker();
             let agent_id = store.as_context_mut().exclusive_ref()?.parsed_agent_id();
-            let uses_streams =
-                invocation_uses_streams(&agent_invocation, &component_metadata, agent_id.as_ref())
-                    || worker
-                        .prepared_stream_session(&idempotency_key)
-                        .await?
-                        .is_some();
+            let uses_streams = invocation_uses_streams(
+                &agent_invocation,
+                component_metadata.as_ref(),
+                agent_id.as_ref(),
+            ) || worker
+                .prepared_stream_session(&idempotency_key)
+                .await?
+                .is_some();
             let execution_input = worker
                 .rehydrate_durable_streaming_input(&agent_invocation)
                 .await?;
             let lowered = lower_invocation(
                 agent_invocation,
-                &component_metadata,
+                component_metadata.as_ref(),
                 store
                     .as_context_mut()
                     .exclusive_ref()?
@@ -895,8 +896,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     or_return!(store.as_context_mut().exclusive_ref(), |error| {
                         ReplayedOutcome::Stop(Err(error))
                     })
-                    .component_metadata()
-                    .revision;
+                    .component_revision();
                 let mut output = AgentInvocationOutput {
                     result: *invocation_result,
                     consumed_fuel: Some(consumed_fuel),

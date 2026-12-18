@@ -340,7 +340,7 @@ async fn remote_agent_type<U: Send + 'static, Ctx: WorkerCtx>(
         RemoteAgentType::from_reference(
             reference,
             &remote_component,
-            access.get().owner_component_metadata(),
+            access.get().owner_environment_identity(),
         )
     })
 }
@@ -410,14 +410,14 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
     let (agent_types, environment_id, owner_component_id, owner_revision) =
         accessor.with(|mut access| {
             let ctx = access.get();
-            let owner = ctx.owner_component_metadata();
-            (
+            let owner = ctx.require_owner_component_metadata()?;
+            Ok::<_, WorkerExecutorError>((
                 ctx.agent_types_service(),
                 ctx.owned_agent_id.environment_id,
                 owner.id,
                 owner.revision,
-            )
-        });
+            ))
+        })?;
     let registered = match agent_types
         .get(
             environment_id,
@@ -504,7 +504,7 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
                     .idempotency_key_position(ctx)
                     .derive(handle.start_index()),
                 ctx.clone_as_inherited_stack(span_id),
-                ctx.owner_component_metadata().clone(),
+                ctx.owner_environment_identity().clone(),
             )
         });
     let target = if keyed {
@@ -534,7 +534,7 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
     };
     let agent_id = target.owned_agent_id.agent_id;
     let owner = AgentOwnerPattern::Agent {
-        account: registered.implemented_by.account_email.clone(),
+        account: owner_component.account_email.clone(),
         application: owner_component.application_name.clone(),
         environment: owner_component.environment_name.clone(),
         component: golem_common::model::component::ComponentName(

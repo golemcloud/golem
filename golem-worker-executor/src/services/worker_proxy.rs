@@ -123,7 +123,8 @@ fn launch_target(
         }
         _ => return Err(missing()),
     };
-    Ok((owner.component_id, constructor, unkeyed_id))
+    let component_id = owner.component_id.ok_or_else(missing)?;
+    Ok((component_id, constructor, unkeyed_id))
 }
 
 #[async_trait]

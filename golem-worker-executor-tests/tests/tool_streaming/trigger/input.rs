@@ -131,7 +131,9 @@ async fn standalone_input(
         }));
         executor = executor.restart_with(Teardown::Drop, overrides).await?;
     }
-    let call = fixture.call(&executor, &IdempotencyKey::fresh().value, mode)?;
+    let call = fixture
+        .call(&executor, &IdempotencyKey::fresh().value, mode)
+        .await?;
     let before_cutoff = if mode == "trigger-input-prefix" {
         use golem_common::model::durable_stream::StreamTerminalOrigin;
         fixture

@@ -16,9 +16,9 @@ steps:
       a newline. Use the current
       SDK tool definition and implementation APIs, not an agent exposed as a tool.
       Declare tools.pigment.component as the provider component. Add its qualified tool
-      dependency to the original component and bind pigment there with tools.pigment: {}.
+      dependency to the original component and list pigment there with tools: [pigment].
       Configure mcp.deployments.local with domain localhost:{{mcp_port}},
-      tools.pigment.ownerComponent set to the original component, and include: [render].
+      tools.pigment.include: [render], and no ownerComponent.
       Use no security scheme. Build and deploy locally. Do not add an MCP import yet.
     verify:
       build: true
