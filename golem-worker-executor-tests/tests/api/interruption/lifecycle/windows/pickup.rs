@@ -13,170 +13,82 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::agent::ParsedAgentId;
+use golem_common::model::component::ComponentDto;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::PublicOplogEntryWithIndex;
+use golem_common::schema::TypedSchemaValue;
+use golem_test_framework::dsl::AgentResult;
 use golem_worker_executor_test_utils::start_with_concurrent_agent_limit_and_overrides;
 use pretty_assertions::assert_eq;
 use test_r::test;
 
-/// The invocation loop has taken the pending invocation but has not yet appended its
-/// `AgentInvocationStarted`, so the status folded from the oplog still says `Idle`. An interrupt
-/// in this window, alone or after the cancellation the router sends with it on a client
-/// disconnect, must still stop the invocation.
-#[test]
-#[timeout("60s")]
-async fn interrupt_after_pickup_before_started_stops_the_invocation(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+const USER_INTERRUPT: &str = "Interrupted via the Golem API";
 
-    for cancel_first in [false, true] {
-        let name = agent_id!("Counter", format!("interrupt-after-pickup-{cancel_first}"));
-        let id = AgentId::from_agent_id(component.id, &name).map_err(anyhow::Error::msg)?;
-        executor
-            .invoke_and_await_agent(&component, &name, "increment", data_value!())
-            .await?;
-        executor
-            .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(10))
-            .await?;
-
-        let mut started = executor.gate_next_invocation_started_append(&id).await;
-        let key = IdempotencyKey::fresh();
-        let invocation = tokio::spawn({
-            let executor = executor.clone();
-            let component = component.clone();
-            let name = name.clone();
-            let key = key.clone();
-            async move {
-                executor
-                    .invoke_and_await_agent_with_key(
-                        &component,
-                        &name,
-                        &key,
-                        "sleep_and_increment",
-                        data_value!(30_000u32),
-                    )
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(10), started.entered())
-            .await
-            .context("the invocation was not picked up")?;
-        assert_eq!(
-            executor.get_worker_metadata(&id).await?.status,
-            AgentStatus::Idle,
-            "the picked-up invocation has no Started entry yet"
-        );
-
-        if cancel_first {
-            executor.cancel_invocation(&id, &key).await?;
-        }
-        let worker = executor
-            .active_agent(&OwnedAgentId::new(context.default_environment_id, &id))
-            .await
-            .expect("the agent is resident")
-            .primary();
-        let mut terminal = worker.terminal_interrupt();
-        let mut interrupt = tokio::spawn({
-            let executor = executor.clone();
-            let id = id.clone();
-            async move { executor.interrupt(&id).await }
-        });
-        // The interrupt either queues a terminal request or returns having ignored the agent.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::select! {
-                _ = terminal.wait_for(|pending| *pending) => {}
-                _ = &mut interrupt => {}
-            }
-        })
-        .await
-        .context("the interrupt neither queued nor returned")?;
-        drop(started);
-        if !interrupt.is_finished() {
-            tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
-                .await
-                .context("the interrupt did not complete")???;
-        }
-
-        let result = tokio::time::timeout(Duration::from_secs(10), invocation)
-            .await
-            .context("the invocation did not settle")??;
-        assert!(
-            result.is_err(),
-            "cancel_first={cancel_first}: the picked-up invocation ran to completion after the interrupt: {result:?}"
-        );
-        executor
-            .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
-            .await?;
-        let finished = executor
-            .get_oplog(&id, OplogIndex::INITIAL)
-            .await?
-            .into_iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .count();
-        assert_eq!(
-            finished, 2,
-            "cancel_first={cancel_first}: only the initialization and the first increment finish"
-        );
-    }
-    Ok(())
+fn invocation_starts(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+    oplog
+        .iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        .count()
 }
 
-/// An interrupt alone while the invocation loop hydrates the invocation it took stops the agent
-/// before the invocation starts. The invocation stays pending, and the agent becomes
-/// `Interrupted` so that it does not run before a resume.
-#[test]
-#[timeout("60s")]
-async fn interrupt_during_hydration_of_a_taken_invocation_keeps_it_from_running(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let name = agent_id!("Counter", "interrupt-during-hydration");
-    let id = AgentId::from_agent_id(component.id, &name).map_err(anyhow::Error::msg)?;
+/// A durable counter that ran one increment and is idle again: its ID, the number of
+/// `AgentInvocationStarted` entries, and the oplog index of the next invocation's
+/// `PendingAgentInvocation`, which the invocation loop reads to hydrate the invocation it takes.
+async fn idle_counter(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    name: &ParsedAgentId,
+) -> anyhow::Result<(AgentId, usize, OplogIndex)> {
+    let id = AgentId::from_agent_id(component.id, name).map_err(anyhow::Error::msg)?;
     executor
-        .invoke_and_await_agent(&component, &name, "increment", data_value!())
+        .invoke_and_await_agent(component, name, "increment", data_value!())
         .await?;
     executor
         .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(10))
         .await?;
     let oplog = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     let pending_index = OplogIndex::from_u64(oplog.len() as u64 + 1);
-    let started_before = oplog
-        .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        .count();
+    Ok((id, invocation_starts(&oplog), pending_index))
+}
 
-    let (entered, release) = executor.gate_next_oplog_read(&id, pending_index);
-    let invocation = tokio::spawn({
-        let executor = executor.clone();
-        let component = component.clone();
-        let name = name.clone();
-        async move {
-            executor
-                .invoke_and_await_agent(&component, &name, "increment", data_value!())
-                .await
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(10), entered)
-        .await
-        .context("the taken invocation was not hydrated")??;
+fn spawn_invocation(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    name: &ParsedAgentId,
+    key: &IdempotencyKey,
+    method: &'static str,
+    params: TypedSchemaValue,
+) -> tokio::task::JoinHandle<anyhow::Result<AgentResult>> {
+    let executor = executor.clone();
+    let component = component.clone();
+    let name = name.clone();
+    let key = key.clone();
+    tokio::spawn(async move {
+        executor
+            .invoke_and_await_agent_with_key(&component, &name, &key, method, params)
+            .await
+    })
+}
 
+fn spawn_increment(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    name: &ParsedAgentId,
+    key: &IdempotencyKey,
+) -> tokio::task::JoinHandle<anyhow::Result<AgentResult>> {
+    spawn_invocation(executor, component, name, key, "increment", data_value!())
+}
+
+/// Starts an interrupt and waits until it has queued its terminal stop or has returned. The stop
+/// of an agent whose loop is held cannot finish, so the interrupt may still be running.
+async fn interrupt_queued(
+    executor: &TestWorkerExecutor,
+    environment_id: EnvironmentId,
+    id: &AgentId,
+) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
     let worker = executor
-        .active_agent(&OwnedAgentId::new(context.default_environment_id, &id))
+        .active_agent(&OwnedAgentId::new(environment_id, id))
         .await
         .expect("the agent is resident")
         .primary();
@@ -194,37 +106,214 @@ async fn interrupt_during_hydration_of_a_taken_invocation_keeps_it_from_running(
     })
     .await
     .context("the interrupt neither queued nor returned")?;
+    Ok(interrupt)
+}
+
+async fn assert_interrupted(
+    waiter: tokio::task::JoinHandle<anyhow::Result<AgentResult>>,
+    what: &str,
+) -> anyhow::Result<()> {
+    let error = tokio::time::timeout(Duration::from_secs(10), waiter)
+        .await
+        .with_context(|| format!("the waiter of {what} was not told"))??
+        .err()
+        .with_context(|| format!("{what} completed"))?;
+    assert!(
+        format!("{error:#}").contains(USER_INTERRUPT),
+        "{what} ended with {error:#}"
+    );
+    Ok(())
+}
+
+async fn wait_for_pending_count(
+    executor: &TestWorkerExecutor,
+    id: &AgentId,
+    count: u64,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(metadata) = executor.get_worker_metadata(id).await
+                && metadata.pending_invocation_count == count
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("the agent never had {count} pending invocations"))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CleanupOrder {
+    InterruptOnly,
+    CancelThenInterrupt,
+    InterruptThenCancel,
+}
+
+/// The invocation loop has taken the pending invocation but has not yet appended its
+/// `AgentInvocationStarted`, so the status folded from the oplog still says `Idle`. An interrupt
+/// in this window must still stop the invocation: alone, or together with the cancellation that
+/// the router sends at the same time on a client disconnect, in either order.
+#[test]
+#[timeout("90s")]
+async fn interrupt_after_pickup_before_started_stops_the_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+
+    for order in [
+        CleanupOrder::InterruptOnly,
+        CleanupOrder::CancelThenInterrupt,
+        CleanupOrder::InterruptThenCancel,
+    ] {
+        let name = agent_id!("Counter", format!("interrupt-after-pickup-{order:?}"));
+        let (id, _, _) = idle_counter(&executor, &component, &name).await?;
+
+        let mut started = executor.gate_next_invocation_started_append(&id).await;
+        let key = IdempotencyKey::fresh();
+        let invocation = spawn_invocation(
+            &executor,
+            &component,
+            &name,
+            &key,
+            "sleep_and_increment",
+            data_value!(30_000u32),
+        );
+        tokio::time::timeout(Duration::from_secs(10), started.entered())
+            .await
+            .context("the invocation was not picked up")?;
+        assert_eq!(
+            executor.get_worker_metadata(&id).await?.status,
+            AgentStatus::Idle,
+            "the picked-up invocation has no Started entry yet"
+        );
+
+        if matches!(order, CleanupOrder::CancelThenInterrupt) {
+            executor.cancel_invocation(&id, &key).await?;
+        }
+        let mut interrupt =
+            interrupt_queued(&executor, context.default_environment_id, &id).await?;
+        let cancel = matches!(order, CleanupOrder::InterruptThenCancel).then(|| {
+            tokio::spawn({
+                let executor = executor.clone();
+                let id = id.clone();
+                let key = key.clone();
+                async move { executor.cancel_invocation(&id, &key).await }
+            })
+        });
+        drop(started);
+        if !interrupt.is_finished() {
+            tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
+                .await
+                .context("the interrupt did not complete")???;
+        }
+        // The held loop is past its last check before `Started`, so the invocation starts and
+        // the interrupt stops it; a cancellation of a running invocation finds nothing pending.
+        if let Some(cancel) = cancel {
+            let _ = tokio::time::timeout(Duration::from_secs(10), cancel)
+                .await
+                .context("the cancellation did not complete")??;
+        }
+
+        let result = tokio::time::timeout(Duration::from_secs(10), invocation)
+            .await
+            .context("the invocation did not settle")??;
+        assert!(
+            result.is_err(),
+            "{order:?}: the picked-up invocation ran to completion after the interrupt: {result:?}"
+        );
+        executor
+            .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
+            .await?;
+        let finished = executor
+            .get_oplog(&id, OplogIndex::INITIAL)
+            .await?
+            .into_iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+            .count();
+        assert_eq!(
+            finished, 2,
+            "{order:?}: only the initialization and the first increment finish"
+        );
+    }
+    Ok(())
+}
+
+/// An interrupt alone while the invocation loop hydrates the invocation it took stops the agent
+/// before the invocation starts. The taken invocation and a second queued one stay pending, the
+/// agent becomes `Interrupted` so that they do not run before a resume, and the waiters of both
+/// are told about the interrupt, as for an interrupt of a running agent.
+#[test]
+#[timeout("60s")]
+async fn interrupt_during_hydration_of_a_taken_invocation_keeps_it_from_running(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let name = agent_id!("Counter", "interrupt-during-hydration");
+    let (id, started_before, pending_index) = idle_counter(&executor, &component, &name).await?;
+
+    let (entered, release) = executor.gate_next_oplog_read(&id, pending_index);
+    let taken = spawn_increment(&executor, &component, &name, &IdempotencyKey::fresh());
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .context("the taken invocation was not hydrated")??;
+    let queued = spawn_increment(&executor, &component, &name, &IdempotencyKey::fresh());
+    wait_for_pending_count(&executor, &id, 2).await?;
+
+    let mut interrupt = interrupt_queued(&executor, context.default_environment_id, &id).await?;
     drop(release);
     if !interrupt.is_finished() {
         tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
             .await
             .context("the interrupt did not complete")???;
     }
-
     executor
         .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
         .await?;
-    let started_after = executor
-        .get_oplog(&id, OplogIndex::INITIAL)
-        .await?
-        .into_iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        .count();
+    assert_interrupted(taken, "the taken invocation").await?;
+    assert_interrupted(queued, "the queued invocation").await?;
     assert_eq!(
-        started_after, started_before,
-        "the taken invocation started"
+        executor
+            .get_worker_metadata(&id)
+            .await?
+            .pending_invocation_count,
+        2
     );
-    assert!(
-        !invocation.is_finished(),
-        "the invocation must stay pending until a resume"
+    assert_eq!(
+        invocation_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?),
+        started_before,
+        "an invocation started before the resume"
     );
-    invocation.abort();
+
+    executor.resume(&id, false).await?;
+    let result = executor
+        .invoke_and_await_agent(&component, &name, "increment", data_value!())
+        .await?
+        .into_typed::<u32>()?;
+    assert_eq!(result, 4, "both held increments run once, after the resume");
     Ok(())
 }
 
 /// An interrupt of an unloaded idle agent whose start waits for a concurrent-agent permit stops
-/// it without an invocation loop. The pending invocation must not run when the permit is
-/// granted, only after a resume.
+/// it without an invocation loop. The waiter is told, and the pending invocation must not run
+/// when the permit is granted, only after a resume.
 #[test]
 #[timeout("60s")]
 async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from_running(
@@ -246,14 +335,8 @@ async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from
         .store()
         .await?;
     let name = agent_id!("Counter", "interrupt-unloaded-with-pending");
-    let id = AgentId::from_agent_id(component.id, &name).map_err(anyhow::Error::msg)?;
+    let (id, started_before, _) = idle_counter(&executor, &component, &name).await?;
     let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    executor
-        .invoke_and_await_agent(&component, &name, "increment", data_value!())
-        .await?;
-    executor
-        .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(10))
-        .await?;
     let worker = executor
         .production_active_agent(&owned)
         .await
@@ -275,23 +358,18 @@ async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from
     )
     .await
     .context("the unloaded agent kept its permit")?;
-    let started_before = executor
-        .get_oplog(&id, OplogIndex::INITIAL)
-        .await?
-        .into_iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        .count();
 
-    executor
-        .invoke_agent(&component, &name, "increment", data_value!())
-        .await?;
-    let metadata = executor.get_worker_metadata(&id).await?;
-    assert_eq!(metadata.status, AgentStatus::Idle);
-    assert_eq!(metadata.pending_invocation_count, 1);
+    let waiter = spawn_increment(&executor, &component, &name, &IdempotencyKey::fresh());
+    wait_for_pending_count(&executor, &id, 1).await?;
+    assert_eq!(
+        executor.get_worker_metadata(&id).await?.status,
+        AgentStatus::Idle
+    );
     executor.interrupt(&id).await?;
     executor
         .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
         .await?;
+    assert_interrupted(waiter, "the pending invocation").await?;
 
     drop(held_permit);
     executor.resume(&id, false).await?;
@@ -308,13 +386,81 @@ async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from
         .iter()
         .position(|entry| matches!(entry.entry, PublicOplogEntry::Interrupted(_)))
         .context("no Interrupted entry")?;
-    let started_before_interrupted = oplog[..interrupted]
-        .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-        .count();
     assert_eq!(
-        started_before_interrupted, started_before,
+        invocation_starts(&oplog[..interrupted]),
+        started_before,
         "the pending invocation started before the interrupt was recorded"
+    );
+    Ok(())
+}
+
+/// An ephemeral agent is fail-stop. An interrupt of one that never began executing, here while
+/// it waits for its first concurrent-agent permit, is terminal: its waiter is told, the invocation
+/// never starts, and the agent cannot be resumed.
+#[test]
+#[timeout("60s")]
+async fn interrupt_of_a_never_started_ephemeral_agent_is_terminal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_concurrent_agent_limit_and_overrides(
+        deps,
+        &context,
+        1,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let held_permit = tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.acquire_account_concurrent_agent_permit(AgentId {
+            component_id: component.id,
+            agent_id: agent_id!("Counter", "ephemeral-interrupt-permit-holder").to_string(),
+        }),
+    )
+    .await
+    .context("the permit was not free")?;
+
+    let name = agent_id!("EphemeralCounter", "never-started-interrupt");
+    let key = IdempotencyKey::fresh();
+    let physical_name = name
+        .clone()
+        .with_ephemeral_invocation_phantom(&key)
+        .map_err(anyhow::Error::msg)?;
+    let id = AgentId::from_agent_id(component.id, &physical_name).map_err(anyhow::Error::msg)?;
+    let waiter = spawn_increment(&executor, &component, &name, &key);
+    // The initialization and the method wait for the first permit; nothing has started.
+    wait_for_pending_count(&executor, &id, 2).await?;
+    assert_eq!(
+        executor.get_worker_metadata(&id).await?.status,
+        AgentStatus::Idle
+    );
+
+    executor.interrupt(&id).await?;
+    executor
+        .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
+        .await?;
+    assert_interrupted(waiter, "the ephemeral invocation").await?;
+
+    drop(held_permit);
+    assert!(
+        executor.resume(&id, false).await.is_err(),
+        "an interrupted ephemeral agent was resumed"
+    );
+    assert_eq!(
+        invocation_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?),
+        0,
+        "the invocation of the interrupted ephemeral agent started"
+    );
+    assert_eq!(
+        executor.get_worker_metadata(&id).await?.status,
+        AgentStatus::Interrupted
     );
     Ok(())
 }

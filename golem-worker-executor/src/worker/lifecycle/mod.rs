@@ -193,16 +193,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let metadata = worker.get_latest_worker_metadata().await;
-
         // The status says `Idle` until the invocation loop commits the `AgentInvocationStarted`
         // of the invocation it took, and a cancellation in between also removes it from the
-        // pending invocations. Only the loop's flag still shows that it holds the invocation. A
-        // start that replays the history of an idle agent without pending invocations is not
-        // such work and stays ignored.
+        // pending invocations. Only the loop's flag still shows that it holds the invocation.
+        // The flag is read first: it is cleared only after `Started` is committed, so when it
+        // reads clear, the status read after it already shows such an invocation as running.
+        // The status and the pending invocations come from one snapshot. A start that replays
+        // the history of an idle agent without pending invocations is not such work and stays
+        // ignored.
+        let taken = worker.has_taken_durable_invocation().await;
+        let metadata = worker.get_latest_worker_metadata().await;
         let idle_with_work = metadata.last_known_status.status == AgentStatus::Idle
-            && (!metadata.last_known_status.pending_invocations.is_empty()
-                || worker.has_taken_durable_invocation().await);
+            && (!metadata.last_known_status.pending_invocations.is_empty() || taken);
         let decision = interrupt_decision(
             &metadata.last_known_status.status,
             idle_with_work,

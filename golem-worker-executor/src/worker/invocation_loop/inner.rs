@@ -410,6 +410,27 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         pending_invocation: PendingInvocationRef,
     ) -> CommandOutcome {
         self.durable_invocation_taken.store(true, Ordering::Release);
+        // The selection read the pending invocations before it took the queue lock, so a
+        // cancellation committed in between left this entry stale. An interrupt that read the
+        // status after that cancellation and the flag before it was set found no work; the
+        // invocation must not start then. A cancellation after this check finds the flag set.
+        match self.parent.get_repaired_status().await {
+            Ok(status)
+                if status
+                    .pending_invocations
+                    .iter()
+                    .any(|pending| pending.oplog_index == pending_invocation.oplog_index) => {}
+            Ok(_) => {
+                self.durable_invocation_taken
+                    .store(false, Ordering::Release);
+                return CommandOutcome::Continue;
+            }
+            Err(error) => {
+                self.durable_invocation_taken
+                    .store(false, Ordering::Release);
+                return self.unreadable_oplog_outcome(&error).await;
+            }
+        }
         let idempotency_key = pending_invocation.idempotency_key();
         let origin = match idempotency_key {
             Some(idempotency_key) => self
@@ -485,7 +506,8 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         }
         .instrument(pickup_span)
         .await;
-        // The completion hooks below run for an agent that is idle again.
+        // Committing `Started` cleared the flag; this clears it for an invocation that never
+        // started, before the completion hooks run for an agent that is idle again.
         self.durable_invocation_taken
             .store(false, Ordering::Release);
 

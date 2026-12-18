@@ -11,17 +11,23 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         let status = self.parent.get_last_known_status().await;
         // An interrupt can stop an idle agent after this loop took a pending invocation but
         // before its `AgentInvocationStarted`. The invocation stays pending; the `Interrupted`
-        // entry keeps it from running before a resume.
+        // entry keeps it from running before a resume, and its waiters are told as for an
+        // interrupt of a running agent.
         if status.status == AgentStatus::Idle
             && matches!(kind, InterruptKind::Interrupt(_))
             && !status.pending_invocations.is_empty()
         {
-            if let Err(error) = self
+            match self
                 .parent
                 .add_and_commit_oplog(OplogEntry::interrupted())
                 .await
             {
-                self.parent.terminal_write_failed(error).await;
+                Ok(_) => {
+                    self.parent
+                        .fail_pending_invocations_on_interrupt(kind)
+                        .await
+                }
+                Err(error) => self.parent.terminal_write_failed(error).await,
             }
             return;
         }

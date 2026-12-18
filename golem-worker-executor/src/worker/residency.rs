@@ -289,6 +289,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if running.durable_invocation_taken.load(Ordering::Acquire)
         )
     }
+    /// Clears the flag of [`Self::has_taken_durable_invocation`] once the invocation's
+    /// `AgentInvocationStarted` is committed: from then on the status shows the invocation.
+    pub(crate) async fn release_taken_durable_invocation(&self) {
+        if let WorkerInstance::Running(running) = &*self.instance.lock().await {
+            running
+                .durable_invocation_taken
+                .store(false, Ordering::Release);
+        }
+    }
     pub(in crate::worker) async fn is_running_worker_idle(&self, running: &RunningWorker) -> bool {
         let waiting_for_command = running.waiting_for_command.load(Ordering::Acquire);
         let has_pending_invocations = !self.pending_invocations().await.is_empty();
