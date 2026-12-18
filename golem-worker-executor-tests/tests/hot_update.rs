@@ -68,7 +68,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use test_r::inherit_test_dep;
+use test_r::{inherit_test_dep, test_dep};
 use tokio::spawn;
 use tracing::{Instrument, debug};
 
@@ -113,14 +113,31 @@ mod snapshot_assisted;
 mod snapshot_decline;
 mod snapshot_recovery;
 
-/// The wasm names of the revisions of the update-test component.
 const V1: &str = "it_agent_update_v1_release";
-const V2: &str = "it_agent_update_v2_release";
-const V3: &str = "it_agent_update_v3_release";
-const V4: &str = "it_agent_update_v4_release";
-/// The wasm names of the revisions of the counters component.
 const COUNTERS: &str = "it_agent_counters_release";
-const COUNTERS_V2: &str = "it_agent_counters_v2_release";
+
+// Unlike test_component!, an update target must not warm the analysis cache before the update.
+macro_rules! update_target {
+    ($name:ident, $ty:ident, $wasm:literal) => {
+        #[derive(Debug)]
+        struct $ty(&'static str);
+
+        #[test_dep(scope = Shared, label("golem.wasm", $wasm))]
+        fn $name() -> $ty {
+            $ty($wasm)
+        }
+    };
+}
+
+update_target!(update_v2_wasm, UpdateV2, "it_agent_update_v2_release");
+update_target!(update_v3_wasm, UpdateV3, "it_agent_update_v3_release");
+update_target!(update_v4_wasm, UpdateV4, "it_agent_update_v4_release");
+update_target!(counters_v2_wasm, CountersV2, "it_agent_counters_v2_release");
+update_target!(
+    http_timeout_wasm,
+    HttpTimeout,
+    "golem_it_http_update_effect_timeout"
+);
 
 const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };
 const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
@@ -507,6 +524,7 @@ async fn assert_automatic_update_rejects_agent_mode_change(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v3: &UpdateV3,
     snapshot_policy: SnapshotPolicy,
 ) -> anyhow::Result<()> {
     let expect_snapshot = !matches!(snapshot_policy, SnapshotPolicy::Disabled);
@@ -536,7 +554,7 @@ async fn assert_automatic_update_rejects_agent_mode_change(
             .await?;
     }
 
-    let target = executor.update_component(&component.id, V3).await?;
+    let target = executor.update_component(&component.id, v3.0).await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;

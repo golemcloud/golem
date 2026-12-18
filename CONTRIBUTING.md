@@ -95,10 +95,10 @@ in `~/.cargo/config.toml`. For other options and possibilities check [the cargo 
 
 Tests are using the [test-r library](https://test-r.vigoo.dev).
 
-During development you can run the involved tests in the usual ways: from the IDE, or using `cargo test` command selecting a specific crate and test module, for example:
+Run a specific test from the IDE or pass its filter after `--`. Check that at least one test ran:
 
 ```shell
-cargo test -p golem-worker-executor api::promise -- --report-time
+cargo test -p golem-service-base --lib -- copy_missing_source_gives_typed_error_and_preserves_target --report-time
 ```
 
 #### Running all unit tests
@@ -176,6 +176,21 @@ cargo make generate-configs
 ```
 
 ### Preparing the pull request
+
+From the repository root, use `cargo make affected` with Bun installed to see suggested checks for staged, unstaged and non-ignored untracked paths. `cargo make affected --base origin/main` also includes changes committed since the merge base with that local ref. The command does not fetch. A missing ref or merge base is an error.
+
+The report reads Git, the WIT mirror rules and locked offline Cargo metadata. It runs no builds, generators or tests. A partial report lists paths or inputs that need manual review. Even when every path maps, choose tests that exercise the actual change and its callers.
+
+To find test components, run a trusted test binary separately. Discovery runs registration and test generators, so use the same checkout, features and environment as the test run. Choose a new absolute file path each time. For example:
+
+```shell
+report="$(mktemp -d)/selection.json"
+cargo test -p golem-worker-executor-tests --test integration -- --discover-to "$report" auto_update_on_idle_after_manual_update
+cargo make affected --discovery "$report"
+```
+
+Omit the filter to find candidate tests for changed inputs in that binary. Then discover again with the filters you intend to run. The report only knows declared dependencies. A present export can be stale. Build the suggested apps separately, keep any manifest migrations, and run the selected tests without `--discover-to`.
+
 Run the format, lint and tests for the affected packages before opening a pull request. For example, for a root Rust package:
 
 ```shell

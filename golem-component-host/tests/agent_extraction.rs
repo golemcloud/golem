@@ -20,10 +20,34 @@ use golem_component_host::extraction::{
 };
 use golem_schema::http::FileMapping;
 use std::path::PathBuf;
-use std::str::FromStr;
-use test_r::test;
+use test_r::{test, test_dep};
 
 test_r::enable!();
+
+struct WasmPath(PathBuf);
+
+macro_rules! wasm_path {
+    ($name:ident, $wasm:literal) => {
+        #[test_dep(scope = Shared, tagged_as = $wasm, label("golem.wasm", $wasm))]
+        fn $name() -> WasmPath {
+            WasmPath(PathBuf::from(concat!(
+                "../test-components/",
+                $wasm,
+                ".wasm"
+            )))
+        }
+    };
+}
+
+wasm_path!(agent_rpc_rust, "golem_it_agent_rpc_rust_release");
+wasm_path!(agent_rpc, "golem_it_agent_rpc");
+wasm_path!(agent_sdk_rust, "golem_it_agent_sdk_rust_release");
+wasm_path!(agent_sdk_ts, "golem_it_agent_sdk_ts");
+wasm_path!(http_tests, "golem_it_http_tests_release");
+wasm_path!(
+    tool_streaming,
+    "golem_it_tool_streaming_rust_provider_release"
+);
 
 fn assert_valid_regular_agent_types(agent_types: &[AgentTypeSchema]) {
     assert!(!agent_types.is_empty());
@@ -44,13 +68,10 @@ fn assert_valid_regular_agent_types(agent_types: &[AgentTypeSchema]) {
 }
 
 #[test]
-async fn can_extract_agent_type_schemas_from_component_with_dynamic_rpc() -> anyhow::Result<()> {
-    let agent_types = extract_agent_type_schemas(
-        &PathBuf::from_str("../test-components/golem_it_agent_rpc_rust_release.wasm")?,
-        false,
-        false,
-    )
-    .await?;
+async fn can_extract_agent_type_schemas_from_component_with_dynamic_rpc(
+    #[tagged_as("golem_it_agent_rpc_rust_release")] wasm: &WasmPath,
+) -> anyhow::Result<()> {
+    let agent_types = extract_agent_type_schemas(&wasm.0, false, false).await?;
     let (routers, regular): (Vec<_>, Vec<_>) = agent_types
         .into_iter()
         .partition(|agent| agent.kind == AgentTypeKind::HttpRouter);
@@ -75,29 +96,21 @@ async fn can_extract_agent_type_schemas_from_component_with_dynamic_rpc() -> any
 }
 
 #[test]
-async fn can_extract_agent_type_schemas_2() -> anyhow::Result<()> {
-    let agent_types = extract_agent_type_schemas(
-        &PathBuf::from_str("../test-components/golem_it_agent_rpc.wasm")?,
-        false,
-        false,
-    )
-    .await?;
+async fn can_extract_agent_type_schemas_2(
+    #[tagged_as("golem_it_agent_rpc")] wasm: &WasmPath,
+) -> anyhow::Result<()> {
+    let agent_types = extract_agent_type_schemas(&wasm.0, false, false).await?;
     assert_valid_regular_agent_types(&agent_types);
     Ok(())
 }
 
 #[test]
-async fn can_extract_http_mounts_from_rust_and_typescript_components() -> anyhow::Result<()> {
-    for artifact in [
-        "golem_it_agent_sdk_rust_release.wasm",
-        "golem_it_agent_sdk_ts.wasm",
-    ] {
-        let agent_types = extract_agent_type_schemas(
-            &PathBuf::from("../test-components").join(artifact),
-            false,
-            false,
-        )
-        .await?;
+async fn can_extract_http_mounts_from_rust_and_typescript_components(
+    #[tagged_as("golem_it_agent_sdk_rust_release")] rust: &WasmPath,
+    #[tagged_as("golem_it_agent_sdk_ts")] typescript: &WasmPath,
+) -> anyhow::Result<()> {
+    for wasm in [rust, typescript] {
+        let agent_types = extract_agent_type_schemas(&wasm.0, false, false).await?;
         assert_valid_regular_agent_types(&agent_types);
         let agent = agent_types
             .iter()
@@ -119,30 +132,31 @@ async fn can_extract_http_mounts_from_rust_and_typescript_components() -> anyhow
 }
 
 #[test]
-async fn can_extract_agent_type_schemas_from_component_importing_p3_http() -> anyhow::Result<()> {
-    let wasm_path = PathBuf::from_str("../test-components/golem_it_http_tests_release.wasm")?;
-
+async fn can_extract_agent_type_schemas_from_component_importing_p3_http(
+    #[tagged_as("golem_it_http_tests_release")] wasm: &WasmPath,
+) -> anyhow::Result<()> {
     // Guard: the fixture must actually import P3 `wasi:http`, otherwise a
     // future rebuild of the component would silently defeat the purpose of
     // this regression test.
     let config = create_wasmtime_config_without_fs_cache();
     let engine = wasmtime::Engine::new(&config)?;
-    let component = wasmtime::component::Component::from_file(&engine, &wasm_path)?;
+    let component = wasmtime::component::Component::from_file(&engine, &wasm.0)?;
     let imports_p3_http = component
         .component_type()
         .imports(&engine)
         .any(|(name, _)| name.starts_with("wasi:http/") && name.contains("@0.3."));
     assert!(imports_p3_http);
 
-    let agent_types = extract_agent_type_schemas(&wasm_path, false, false).await?;
+    let agent_types = extract_agent_type_schemas(&wasm.0, false, false).await?;
     assert_valid_regular_agent_types(&agent_types);
     Ok(())
 }
 
 #[test]
-async fn can_extract_tool_metadata_from_component_bytes() -> anyhow::Result<()> {
-    let wasm =
-        std::fs::read("../test-components/golem_it_tool_streaming_rust_provider_release.wasm")?;
+async fn can_extract_tool_metadata_from_component_bytes(
+    #[tagged_as("golem_it_tool_streaming_rust_provider_release")] provider: &WasmPath,
+) -> anyhow::Result<()> {
+    let wasm = std::fs::read(&provider.0)?;
     let metadata = extract_component_metadata_from_bytes(&wasm, true, false).await?;
     assert!(!metadata.tools.is_empty());
     Ok(())

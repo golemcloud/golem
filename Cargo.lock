@@ -11434,14 +11434,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "test-r"
-version = "3.0.16"
+version = "3.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f02019b816d7fb30f18bd8ab81361273859a06d074a4501994067d915bd6ef"
+checksum = "b0a080f9e2f3b0e4c1ce37d75eeedcd3085addcfab4a962ed00bb81c2f78e745"
 dependencies = [
  "ctor",
  "test-r-core",
@@ -11451,9 +11451,9 @@ dependencies = [
 
 [[package]]
 name = "test-r-core"
-version = "13.0.1"
+version = "14.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d68c77cba28737717a37b50ece6a782bdd732df07c76ad3118c8dba57ce92f7f"
+checksum = "46c50974f0d5526cc3bca0fd66d7be02bd960a90d330ad604fc7812cb3a17d08"
 dependencies = [
  "anstream",
  "anstyle",
@@ -11479,9 +11479,9 @@ dependencies = [
 
 [[package]]
 name = "test-r-macro"
-version = "1.4.16"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26bfc55e063ee27811817ab6da918f2691553e264696ee7a243f0673cccf0335"
+checksum = "b787f223472d71a31071b0cab2e6d1156c49e9d3b2f059f97473ef54ae7d0ea4"
 dependencies = [
  "darling 0.21.3",
  "fundu",

@@ -21,6 +21,7 @@ async fn manual_periodic_snapshot_valid_tail_recovers(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -30,7 +31,7 @@ async fn manual_periodic_snapshot_valid_tail_recovers(
         agent_id,
         worker_id,
         snapshot_index,
-    } = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1).await?;
+    } = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1, v2).await?;
     let tail = executor
         .invoke_and_await_typed::<u32>(&component, &agent_id, "revision_two_only", data_value!())
         .await?;
@@ -72,6 +73,7 @@ async fn manual_periodic_snapshot_result_divergence_uses_manual_baseline(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -81,7 +83,7 @@ async fn manual_periodic_snapshot_result_divergence_uses_manual_baseline(
         agent_id,
         worker_id,
         snapshot_index,
-    } = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1).await?;
+    } = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1, v2).await?;
     let tail = executor
         .invoke_and_await_typed::<u32>(
             &component,
@@ -151,6 +153,7 @@ async fn assert_manual_periodic_snapshot_rejection(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     newer_snapshot: bool,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -164,7 +167,7 @@ async fn assert_manual_periodic_snapshot_rejection(
         agent_id,
         worker_id,
         snapshot_index: rejected_index,
-    } = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1).await?;
+    } = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1, v2).await?;
     executor
         .return_empty_snapshot_payload(&worker_id.agent_id, rejected_index)
         .await?;
@@ -267,9 +270,11 @@ async fn manual_periodic_snapshot_rejection_survives_executor_restart(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    assert_manual_periodic_snapshot_rejection(last_unique_id, deps, agent_update_v1, false).await
+    assert_manual_periodic_snapshot_rejection(last_unique_id, deps, agent_update_v1, v2, false)
+        .await
 }
 
 #[test]
@@ -278,7 +283,8 @@ async fn manual_periodic_snapshot_rejection_allows_newer_snapshot_after_unload(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    assert_manual_periodic_snapshot_rejection(last_unique_id, deps, agent_update_v1, true).await
+    assert_manual_periodic_snapshot_rejection(last_unique_id, deps, agent_update_v1, v2, true).await
 }
