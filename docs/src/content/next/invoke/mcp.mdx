@@ -78,7 +78,7 @@ mcp:
               - list **
 ```
 
-The top-level declaration selects and provisions the `file-tools` implementation. The MCP export resolves that declaration by its consumer-local name and uses its configuration and middleware. No component or agent needs to list the declaration merely to export it. `ownerComponent` is not supported.
+The top-level declaration selects and provisions the `file-tools` implementation. The MCP export resolves that declaration by its consumer-local name and uses its configuration and middleware. No component or agent needs to list the declaration merely to export it.
 
 Finally, `mcp.deployments.local[].tools.file-tools` exports the selected executable commands. The deployment must contain at least one agent or tool. All security scheme references in it must agree; that scheme protects the whole domain.
 

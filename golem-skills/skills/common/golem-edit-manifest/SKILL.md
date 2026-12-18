@@ -526,7 +526,7 @@ mcp:
             include: [query]
 ```
 
-The MCP tool selects the top-level declaration `tools.search`. No caller tool list or agent is required. The declaration supplies the implementation, configuration and middleware; `include`/`exclude` selects exported commands. Do not set `ownerComponent`. A remote declaration requires an environment grant, which application deployment automatically reconciles when the deploy actor has permission.
+The MCP tool selects the top-level declaration `tools.search`. No caller tool list or agent is required. The declaration supplies the implementation, configuration and middleware; `include`/`exclude` selects exported commands. A remote declaration requires an environment grant, which application deployment automatically reconciles when the deploy actor has permission.
 
 ## Tool Client Dependencies
 
