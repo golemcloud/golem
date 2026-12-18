@@ -1823,6 +1823,7 @@ fn charge_card(order: &amp;Order) -&gt; Result&lt;Receipt, PaymentError&gt; {
 </div>
 
 <h3>What this means for a new durable function</h3>
+<p id="http-retry-handoff">A transport retry gives an open request body one second to finish. A writer that waits for the response can keep the body open, so the send settles accepted recordings. A durable agent restarts with its <code>Start</code> incomplete; reconstruction resends the recorded prefix without charging another retry. An ephemeral agent cannot reconstruct: its next attempt replays the settled prefix and continues with the live writer in the same Store. Finite uploads can still retry inline. An observational HTTP send cannot retry inline: it carries the selected status policy's verdict and state into trap recovery, with the original HTTP properties. A non-matching body filter or an exhausted status policy exposes the response without selecting the default policy.</p>
 <ul>
   <li>Choose one of the four function types for the effect, and record nesting only through <code>parent_start_index</code>. A <code>WriteRemote</code> repairs its existing <code>Start</code>; an external peer must deduplicate ambiguous writes.</li>
   <li>Keep explicit protocol recovery authorization separate from ordinary ambient entity lineage. Lost TCP returns <code>ConnectionBroken</code>; UDP receive re-executes after rebind. Lost RDBMS streams and transactions return <code>ResourceLost</code>. Sagas compensate completed steps and append policy-authorized attempts rather than rewinding history.</li>

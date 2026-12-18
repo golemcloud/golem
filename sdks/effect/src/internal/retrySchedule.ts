@@ -277,8 +277,8 @@ const nanosToDuration = (n: bigint): Duration.Duration => Duration.nanos(n)
  * - `periodic(d)` → `Schedule.spaced(d)`
  * - `exponential(b, k)` → `Schedule.exponential(b, k)`
  * - `fibonacci(a, b)` → custom step seeded with both values
- * - `count-box(n, inner)` → `Schedule.both(inner, Schedule.recurs(n))`
- * - `time-box(d, inner)` → `Schedule.both(inner, Schedule.during(d))`
+ * - `count-box(n, inner)` → check the count before stepping `inner`
+ * - `time-box(d, inner)` → check elapsed time before stepping `inner`
  * - `clamp-delay(lo, hi, inner)` → `Schedule.modifyDelay(inner, clamp(lo, hi))`
  * - `add-delay(d, inner)` → `Schedule.addDelay(inner, () => d)`
  * - `jitter(f, inner)` → `Schedule.modifyDelay(inner, scale ∈ [1-f, 1+f))`
@@ -290,7 +290,7 @@ const nanosToDuration = (n: bigint): Duration.Duration => Duration.nanos(n)
  * **Approximations vs. host execution** (the host is the canonical
  * truth; this is a JS-side transliteration):
  *
- * - `time-box(limit, inner)` is bounded by *elapsed* time (`elapsed <= limit`).
+ * - `time-box(limit, inner)` is bounded by *elapsed* time (`elapsed < limit`).
  *   The next attempt may therefore start AFTER the box expires when
  *   `inner`'s next delay overshoots the remaining budget. The host may
  *   choose to skip such attempts; this implementation does not.
@@ -362,7 +362,17 @@ const buildSchedule = <In>(
       return erase(makeFibonacciSchedule(node.val.first, node.val.second))
     case "count-box": {
       const inner = buildSchedule<In>(policy, node.val.inner, props)
-      return erase(Schedule.max([inner, Schedule.recurs(node.val.maxRetries)]))
+      return Schedule.fromStep(
+        Effect.map(Schedule.toStep(inner), (step) => {
+          let attempts = 0
+          return (now: number, input: In) =>
+            Effect.suspend(() => {
+              if (attempts >= node.val.maxRetries) return Cause.done(undefined)
+              attempts++
+              return step(now, input)
+            })
+        }),
+      )
     }
     case "time-box": {
       const inner = buildSchedule<In>(policy, node.val.inner, props)
@@ -444,7 +454,7 @@ const withinElapsed = <Out, In, E, R>(
       let start: number | undefined
       return (now: number, input: In) => {
         if (start === undefined) start = now
-        return now - start > limitMillis ? Cause.done(undefined as Out) : step(now, input)
+        return now - start >= limitMillis ? Cause.done(undefined as Out) : step(now, input)
       }
     }),
   )

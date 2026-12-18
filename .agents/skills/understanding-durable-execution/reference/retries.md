@@ -50,6 +50,19 @@ Transport retries, opt-in `status-code` retries, request-body reconstruction and
 resumption remain host responsibilities. Status retries require a predicate that explicitly
 references `status-code`; a catch-all policy does not retry HTTP responses.
 
+An observational send evaluates the selected status policy with the original HTTP properties
+and carries its verdict and state into trap recovery. It does not resolve the policies again
+with a generic transient error. A non-matching body filter or an exhausted status policy returns
+the response to the guest.
+
+A transport retry gives an open request body one second to finish. A writer can wait for the
+response before closing. If the body stays open, the send settles accepted frame recordings.
+A durable agent then restarts with its `Start` incomplete. Reconstruction resends the recorded
+prefix and resumes the writer; the already-recorded retry pays for that attempt. An ephemeral
+agent cannot reconstruct: its next send attempt replays the settled prefix and continues with
+the live writer in the same Store. Finite uploads can still retry inline. Guest body errors and
+recording failures keep their existing handling.
+
 An incomplete eligible send repairs its own recorded `Start` with the same derived idempotency
 key. Body resumption preserves bytes already observed by the guest. A Range response must start
 at the delivered offset, or a full response must match the delivered prefix before any new bytes
