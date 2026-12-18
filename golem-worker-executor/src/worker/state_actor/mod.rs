@@ -49,6 +49,7 @@
 //! (`last_known_status`, an `ArcSwap`) and its `detached` flag; every other component reads them
 //! lock-free.
 
+use super::lifecycle::UpdateRefusal;
 use super::owner_wallet::{CardEventBoundary, OwnerWallet, WalletCommit, WalletPublicationFailure};
 use super::snapshot_selection::{kept_rejections, persisted_rejections};
 use super::status::{
@@ -494,6 +495,8 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         let status_lifecycle_jobs = lifecycle_jobs.clone();
         let status_notification_queued = notification_queued.clone();
         let status_task = tokio::spawn(async move {
+            let notify_status =
+                || queue_status_notification(&status_lifecycle_jobs, &status_notification_queued);
             while let Some(job) = status_rx.recv().await {
                 match job {
                     StatusJob::Stop => break,
@@ -504,29 +507,10 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         complete_status_job(
                             async {
-                                let changed = state
-                                    .commit_and_update_state(level, committed)
-                                    .await
-                                    .inspect_err(|refusal| {
-                                        // The entries are stored, but the status was not rebuilt.
-                                        // A caller that took the receipt may no longer wait for
-                                        // this reply, so the owner is woken to repair the detached
-                                        // status itself before it chooses more work.
-                                        if matches!(refusal, OplogRefusal::Unreadable(_)) {
-                                            queue_status_notification(
-                                                &status_lifecycle_jobs,
-                                                &status_notification_queued,
-                                            );
-                                        }
-                                    })?;
-                                let index = state.oplog.current_oplog_index().await;
-                                if changed {
-                                    queue_status_notification(
-                                        &status_lifecycle_jobs,
-                                        &status_notification_queued,
-                                    );
-                                }
-                                Ok(index)
+                                state
+                                    .commit_and_notify(level, committed, notify_status)
+                                    .await?;
+                                Ok(state.oplog.current_oplog_index().await)
                             },
                             done,
                         )
@@ -591,13 +575,8 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         complete_status_job(
                             async {
-                                // A detached status is not a fold of the oplog, so the key is
-                                // checked only against a repaired one.
-                                if state.detached.load(Ordering::Acquire) {
-                                    state
-                                        .commit_and_update_state(CommitLevel::Always, None)
-                                        .await?;
-                                }
+                                // The key is checked only against a repaired status.
+                                state.repair_detached_status().await?;
                                 let status = state.last_known_status.load();
                                 if !can_append_invocation(
                                     &status,
@@ -628,11 +607,8 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 } else {
                                     state.oplog.add(*entry).await
                                 };
-                                let index = appended.inspect_err(|error| {
-                                    if let OplogError::Fenced(fence) = error {
-                                        state.retire_fenced_agent(fence.clone());
-                                    }
-                                })?;
+                                let index =
+                                    appended.inspect_err(|error| state.retire_if_fenced(error))?;
                                 // This commit establishes storage even if its report or fold fails.
                                 let stored = StoredAppend::of_commit(
                                     index,
@@ -656,24 +632,23 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         complete_status_job(
                             async {
-                                if state.detached.load(Ordering::Acquire) {
-                                    state
-                                        .commit_and_update_state(CommitLevel::Always, None)
-                                        .await?;
+                                // A failure stored before this job refuses the update, also
+                                // when the request decided on the status before the failure.
+                                state.repair_detached_status().await?;
+                                if let Some(refusal) = UpdateRefusal::of_manual_update(
+                                    state.last_known_status.load().status,
+                                ) {
+                                    return Err(refusal.error());
                                 }
-                                let status = state.last_known_status.load().status;
-                                if matches!(status, AgentStatus::Failed | AgentStatus::Exited) {
-                                    return Err(super::lifecycle::update_refusal(status));
-                                }
-                                let index = state.oplog.add(*entry).await.inspect_err(|error| {
-                                    if let OplogError::Fenced(fence) = error {
-                                        state.retire_fenced_agent(fence.clone());
-                                    }
-                                })?;
+                                let index = state
+                                    .oplog
+                                    .add(*entry)
+                                    .await
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
                                 let stored = StoredAppend::of_commit(
                                     index,
                                     state
-                                        .commit_and_update_state(CommitLevel::Always, None)
+                                        .commit_and_notify(CommitLevel::Always, None, notify_status)
                                         .await,
                                 )?;
                                 if let WorkerInstance::Running(running) = instance_guard.state() {
@@ -688,28 +663,14 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     StatusJob::AppendFailure { entry, done } => {
                         complete_status_job(
                             async {
-                                let index = state.oplog.add(*entry).await.inspect_err(|error| {
-                                    if let OplogError::Fenced(fence) = error {
-                                        state.retire_fenced_agent(fence.clone());
-                                    }
-                                })?;
-                                let changed = state
-                                    .commit_and_update_state(CommitLevel::Always, None)
+                                let index = state
+                                    .oplog
+                                    .add(*entry)
                                     .await
-                                    .inspect_err(|refusal| {
-                                        if matches!(refusal, OplogRefusal::Unreadable(_)) {
-                                            queue_status_notification(
-                                                &status_lifecycle_jobs,
-                                                &status_notification_queued,
-                                            );
-                                        }
-                                    })?;
-                                if changed {
-                                    queue_status_notification(
-                                        &status_lifecycle_jobs,
-                                        &status_notification_queued,
-                                    );
-                                }
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
+                                state
+                                    .commit_and_notify(CommitLevel::Always, None, notify_status)
+                                    .await?;
                                 Ok(index)
                             },
                             done,
@@ -1292,38 +1253,6 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
     }
 }
 
-#[cfg(feature = "test-utils")]
-impl<Ctx: WorkerCtx> Worker<Ctx> {
-    /// Prepares the real manual-admission job and its lifecycle guard without submitting it.
-    /// The returned future first suspends on the actor's reply, after the job is sent.
-    #[doc(hidden)]
-    pub async fn prepare_manual_update_admission_for_test(
-        &self,
-        target_revision: super::ComponentRevision,
-        requester: super::Caller,
-    ) -> Result<BoxFuture<'static, Result<(), WorkerExecutorError>>, WorkerExecutorError> {
-        let (_, entry) = self
-            .pending_invocation_entry(
-                &self.oplog,
-                super::AgentInvocation::ManualUpdate {
-                    target_revision,
-                    requester,
-                },
-                None,
-            )
-            .await?;
-        let instance_guard = self.lock_non_stopping_worker_owned().await;
-        let actor = self.state_actor.clone();
-        Ok(async move {
-            actor
-                .append_manual_update(entry, instance_guard)
-                .await
-                .map(|_| ())
-        }
-        .boxed())
-    }
-}
-
 impl OwnerCommitController {
     pub(crate) async fn repaired_status(&self) -> Result<Arc<AgentStatusRecord>, OplogRefusal> {
         self.run_status_job(|done| StatusJob::RepairedStatus { done })
@@ -1606,6 +1535,47 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
                     &name,
                 )
             }
+        }
+    }
+
+    /// Rebuilds a detached status before a job decides on it: a detached status is not a fold of
+    /// the oplog.
+    async fn repair_detached_status(&self) -> Result<(), OplogRefusal> {
+        if self.detached.load(Ordering::Acquire) {
+            self.commit_and_update_state(CommitLevel::Always, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Commits and folds, and calls `notify` when the status changed or was not rebuilt. When
+    /// the entries are stored but the status was not rebuilt, a caller that took the receipt may
+    /// no longer wait for the reply, so the owner is woken to repair the detached status itself
+    /// before it chooses more work.
+    async fn commit_and_notify(
+        &self,
+        commit_level: CommitLevel,
+        committed: Option<CommitReceipt>,
+        notify: impl Fn(),
+    ) -> Result<(), OplogRefusal> {
+        let changed = self
+            .commit_and_update_state(commit_level, committed)
+            .await
+            .inspect_err(|refusal| {
+                if matches!(refusal, OplogRefusal::Unreadable(_)) {
+                    notify();
+                }
+            })?;
+        if changed {
+            notify();
+        }
+        Ok(())
+    }
+
+    /// Retires the agent when an append was refused because its shard moved.
+    fn retire_if_fenced(&self, error: &OplogError) {
+        if let OplogError::Fenced(fence) = error {
+            self.retire_fenced_agent(fence.clone());
         }
     }
 

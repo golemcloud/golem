@@ -21,6 +21,7 @@ use crate::worker::*;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
+use super::lifecycle::UpdateRefusal;
 use super::state_actor::{InvocationAppendOutcome, StoredAppend};
 
 fn invocation_wake_time(deadline: Timestamp) -> Result<jiff::Timestamp, WorkerExecutorError> {
@@ -1432,11 +1433,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
             if let Some(err) = instance_guard.startup_failure().cloned() {
                 drop(instance_guard);
-                if matches!(invocation, AgentInvocation::ManualUpdate { .. }) {
-                    let status = self.try_get_repaired_status().await?.status;
-                    if matches!(status, AgentStatus::Failed | AgentStatus::Exited) {
-                        return Err(lifecycle::update_refusal(status));
-                    }
+                if matches!(invocation, AgentInvocation::ManualUpdate { .. })
+                    && let Some(refusal) = UpdateRefusal::of_manual_update(
+                        self.try_get_repaired_status().await?.status,
+                    )
+                {
+                    return Err(refusal.error());
                 }
                 if self.agent_mode() == AgentMode::Ephemeral {
                     crate::metrics::ephemeral::record_inactive_invocation_failure();
@@ -1489,9 +1491,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 | read_only_cache::InvocationEffect::UnknownAssumeMutating => None,
             };
 
-            let mut caller_instance_guard = Some(instance_guard);
             let stored = if let Some(idempotency_key) = semantic_idempotency_key.as_ref() {
-                drop(caller_instance_guard.take());
+                drop(instance_guard);
                 loop {
                     let status = self.state_actor.try_status().await?;
                     let recorded = self.try_lookup_invocation_result(idempotency_key).await?;
@@ -1574,7 +1575,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 // A keyless update has no key to look up after a failed report, so the stored
                 // entry is reported as stored, and the loop is woken for it.
                 self.state_actor
-                    .append_manual_update(entry, caller_instance_guard.take().unwrap())
+                    .append_manual_update(entry, instance_guard)
                     .await
                     .inspect_err(|error| {
                         self.retire_if_shard_lost(error);
@@ -1602,8 +1603,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                     .insert(idempotency_key, origin);
             }
-
-            drop(caller_instance_guard);
 
             Ok(EnqueueInvocationOutcome::Appended {
                 stored,
