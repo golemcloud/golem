@@ -568,13 +568,15 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
     async fn native_filesystem_roundtrip(&self, uri: String) -> String {
         let rpc = ToolRpc::create("native-streaming").unwrap();
         let (target, stdout) = tool_host::create_output().await;
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input(&format!("filesystem-overlap:{uri}")),
-            Some(closed_raw_stdin()),
-            Some(target),
-            None,
-        );
+        let invocation = rpc
+            .async_invoke_and_await(
+                vec!["run".to_string()],
+                raw_input(&format!("filesystem-overlap:{uri}")),
+                Some(closed_raw_stdin()),
+                Some(target),
+                None,
+            )
+            .await;
         raw_result(&invocation).await.unwrap();
         assert_eq!(read_all(stdout).await, b"native-prefix/guest-29/");
         self.read_native_file()
