@@ -23,7 +23,9 @@ use crate::services::oplog::UnreadableOplog;
 use crate::services::oplog::{Oplog, OplogService, ScanPage};
 use crate::services::{HasComponentService, HasConfig, HasOplogService};
 use crate::worker::snapshot_selection::names_in_use;
-use crate::worker::state_actor::{SendOutcome, SendRefusal, SendTarget, send_decision};
+use crate::worker::state_actor::{
+    SendOutcome, SendRefusal, SendTarget, send_decision, send_starts_tracking,
+};
 use crate::worker::status::fields::RunningAfter;
 use crate::worker::status::{
     InvocationRequests, StatusOplogReader, calculate_last_known_status,
@@ -703,6 +705,115 @@ fn a_reverted_start_drops_a_delivery_and_a_reverted_finish_keeps_it() {
         ("POST".len() + b"de".len()) as u64,
         "only the request that runs again counts"
     );
+}
+
+#[test]
+fn a_send_starts_recovery_tracking_exactly_when_the_status_after_it_is_tracked() {
+    use crate::services::worker::DefaultWorkerService;
+    use golem_common::base_model::webhook::{WebhookKind, WebhookOptions};
+
+    let tracked = DefaultWorkerService::should_track_for_assignment_recovery;
+    let delivery_id = InvocationId(Uuid::from_u128(32));
+    let webhook = || {
+        OplogEntry::webhook_created(
+            0,
+            WebhookKind::Multishot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".into()],
+                max_body_bytes: 1024,
+                buffered_count: 8,
+            }),
+            None,
+        )
+    };
+    let promise = || {
+        OplogEntry::promise_created(
+            1,
+            OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::empty())),
+            InvocationId(Uuid::from_u128(31)),
+            None,
+        )
+    };
+    let failure = || {
+        OplogEntry::error(
+            None,
+            OplogErrorKind::Invocation,
+            None,
+            AgentError::DeterministicTrap("boom".to_string()),
+            OplogIndex::from_u64(1),
+            None,
+            None,
+            None,
+        )
+    };
+    let delivery = || webhook_delivery_entry(delivery_id, 0, b"body");
+    let value =
+        || OplogEntry::promise_completed(1, OplogPayload::Inline(Box::new(promise_value(5))));
+    let to_promise = SendTarget::Promise { number: 1 };
+    let to_webhook = SendTarget::Webhook {
+        number: 0,
+        invocation_id: delivery_id,
+    };
+
+    let cases = [
+        (
+            "a suspended owner gets a promise value",
+            vec![webhook(), promise(), OplogEntry::suspend()],
+            value(),
+            &to_promise,
+            true,
+        ),
+        (
+            "an idle owner gets a promise value",
+            vec![webhook(), promise()],
+            value(),
+            &to_promise,
+            false,
+        ),
+        (
+            "a failed owner gets a delivery",
+            vec![webhook(), promise(), failure()],
+            delivery(),
+            &to_webhook,
+            false,
+        ),
+        (
+            "a suspended owner gets a delivery",
+            vec![webhook(), promise(), OplogEntry::suspend()],
+            delivery(),
+            &to_webhook,
+            true,
+        ),
+    ];
+    for (case, history, send, target, expected) in cases {
+        let send_index = OplogIndex::from_u64(history.len() as u64 + 1);
+        let before = update_status_with_new_entries(
+            AgentMode::Durable,
+            AgentStatusRecord::default(),
+            history
+                .into_iter()
+                .zip(1..)
+                .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+                .collect(),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(send_decision(&before, target), None, "{case}: admitted");
+        let after = update_status_with_new_entries(
+            AgentMode::Durable,
+            before.clone(),
+            BTreeMap::from([(send_index, send)]),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(send_starts_tracking(&before, target), expected, "{case}");
+        assert_eq!(
+            !tracked(&before) && tracked(&after),
+            expected,
+            "{case}: the fold after the send agrees"
+        );
+    }
 }
 
 /// The region fold of `entries` from `baseline` and its pending updates.

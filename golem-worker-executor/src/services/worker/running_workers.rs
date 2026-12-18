@@ -198,6 +198,75 @@ impl DefaultWorkerService {
             })
     }
 
+    /// The shard of the agent and the recovery-index member of its incarnation `fingerprint`.
+    fn running_worker_member(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> (ShardId, RunningWorker) {
+        let shard_assignment = self
+            .shard_service
+            .current_assignment()
+            .expect("sharding assignment is not ready");
+        let shard_id =
+            ShardId::from_agent_id(&owned_agent_id.agent_id, shard_assignment.number_of_shards);
+        let running_worker = RunningWorker {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        };
+        (shard_id, running_worker)
+    }
+
+    /// Adds the incarnation `fingerprint` of the agent to the recovery index of its shard.
+    /// `api_name` labels the write.
+    pub(super) async fn add_running_worker(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        api_name: &'static str,
+    ) -> Result<(), String> {
+        let (shard_id, running_worker) = self.running_worker_member(owned_agent_id, fingerprint);
+        debug!("Adding worker to the set of running workers in shard {shard_id}");
+
+        self.key_value_storage
+            .with_entity("worker", api_name, "agent_id")
+            .add_to_set(
+                KeyValueStorageNamespace::RunningWorkers,
+                &Self::running_in_shard_key(&shard_id),
+                &running_worker,
+            )
+            .await
+            .map_err(|err| {
+                format!(
+                    "failed to add worker to the set of running workers per shard ids on KV storage: {err}"
+                )
+            })
+    }
+
+    /// Removes the incarnation `fingerprint` of the agent from the recovery index of its shard.
+    pub(super) async fn remove_running_worker(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), String> {
+        let (shard_id, running_worker) = self.running_worker_member(owned_agent_id, fingerprint);
+        debug!("Removing worker from the set of running workers in shard {shard_id}");
+
+        self.key_value_storage
+            .with_entity("worker", "remove", "agent_id")
+            .remove_from_set(
+                KeyValueStorageNamespace::RunningWorkers,
+                &Self::running_in_shard_key(&shard_id),
+                &running_worker,
+            )
+            .await
+            .map_err(|err| {
+                format!(
+                    "failed to remove worker from the set of running worker ids per shard on KV storage: {err}"
+                )
+            })
+    }
+
     pub(super) fn running_in_shard_key(shard_id: &ShardId) -> String {
         format!("worker:running_in_shard:{shard_id}")
     }

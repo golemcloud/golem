@@ -40,6 +40,9 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
 use golem_test_framework::dsl::{TestDsl, poll_until, within};
 use golem_worker_executor::services::golem_config::OplogConfig;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
 use golem_worker_executor::worker::{OwnerSend, SendOutcome, SendRefusal};
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, LastUniqueId, PrecompiledComponent, TestContext,
@@ -237,6 +240,19 @@ impl Owner {
             }
         }
         values
+    }
+
+    /// The index of the first value sent to the promise, in the stored oplog.
+    async fn stored_promise_value_index(&self) -> Option<OplogIndex> {
+        self.executor
+            .stored_oplog(&self.id.agent_id)
+            .await
+            .iter()
+            .zip(1..)
+            .find_map(|(entry, position)| {
+                matches!(entry, OplogEntry::PromiseCompleted { number, .. } if *number == PROMISE)
+                    .then(|| OplogIndex::from_u64(position))
+            })
     }
 
     /// Fails the owner, then stores the delivery of `invocation_id` and the send of `value` to
@@ -1187,25 +1203,8 @@ async fn suspended_after(owner: &Owner, index: OplogIndex) -> bool {
         })
 }
 
-/// The owner suspends while it awaits a guest promise. Its promise value is committed without the
-/// start that a send requests, as after a crash between the commit and the start.
-#[test]
-#[timeout("4m")]
-async fn recovery_starts_a_suspended_owner_whose_promise_value_lost_its_start(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    _tracing: &Tracing,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let owner = Owner::create(
-        deps,
-        &context,
-        host_api_tests,
-        "suspended-owner",
-        TestExecutorOverrides::default(),
-    )
-    .await?;
+/// Makes the owner await a guest promise, and waits until it is suspended and unloaded.
+async fn suspend_on_a_guest_promise(owner: &Owner) -> anyhow::Result<()> {
     let awaited = owner
         .executor
         .invoke_and_await_agent(
@@ -1245,6 +1244,47 @@ async fn recovery_starts_a_suspended_owner_whose_promise_value_lost_its_start(
     )
     .await?;
     assert_eq!(owner.status().await?.status, AgentStatus::Suspended);
+    Ok(())
+}
+
+/// Waits until recovery runs the owner again: its guest promise is still open, so it suspends
+/// again after the promise value.
+async fn wait_until_suspended_after(owner: &Owner, value_index: OplogIndex) -> anyhow::Result<()> {
+    poll_until(
+        WAIT,
+        Duration::from_millis(100),
+        "the recovery to run the owner again",
+        || async {
+            Ok(if suspended_after(owner, value_index).await {
+                Ok(())
+            } else {
+                Err("no Suspend after the promise value".to_string())
+            })
+        },
+    )
+    .await
+}
+
+/// The owner suspends while it awaits a guest promise. Its promise value is committed without the
+/// start that a send requests, as after a crash between the commit and the start.
+#[test]
+#[timeout("4m")]
+async fn recovery_starts_a_suspended_owner_whose_promise_value_lost_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "suspended-owner",
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    suspend_on_a_guest_promise(&owner).await?;
     let value_index = owner
         .executor
         .add_and_commit_oplog_entry(
@@ -1265,19 +1305,64 @@ async fn recovery_starts_a_suspended_owner_whose_promise_value_lost_its_start(
 
     let owner = owner.restart(deps, &context).await?;
 
-    poll_until(
-        WAIT,
-        Duration::from_millis(100),
-        "the recovery to run the owner again",
-        || async {
-            Ok(if suspended_after(&owner, value_index).await {
-                Ok(())
-            } else {
-                Err("no Suspend after the promise value".to_string())
-            })
+    wait_until_suspended_after(&owner, value_index).await?;
+    assert_eq!(
+        owner.stored_promise_values().await,
+        vec![SchemaValue::U64(17)]
+    );
+    Ok(())
+}
+
+/// The owner suspends while it awaits a guest promise, and its promise value comes through the
+/// send path. The executor stops while the recovery index write that follows the commit waits,
+/// as after a crash between the commit and the publication of the status.
+#[test]
+#[timeout("4m")]
+async fn recovery_starts_a_suspended_owner_whose_send_lost_the_index_write_after_its_commit(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "index-write-lost-owner",
+        TestExecutorOverrides {
+            wrap_key_value_storage: Some(Arc::new({
+                let faults = faults.clone();
+                move |inner| Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
+            })),
+            ..Default::default()
         },
     )
     .await?;
+    suspend_on_a_guest_promise(&owner).await?;
+
+    // The publication of a status that the recovery index must track adds the owner with the
+    // write labelled `add`. The paused write never ends: the executor stops before it.
+    let index_write = faults.pause_next("add");
+    let send = owner.send(promise_value(17));
+    within(WAIT, "the index write after the commit", async {
+        tokio::select! {
+            outcome = send => Err(anyhow::anyhow!(
+                "the send answered before the index write: {outcome:?}"
+            )),
+            () = index_write.entered() => Ok(()),
+        }
+    })
+    .await??;
+    let value_index = owner
+        .stored_promise_value_index()
+        .await
+        .expect("the commit stored the value");
+
+    let owner = owner.restart(deps, &context).await?;
+
+    wait_until_suspended_after(&owner, value_index).await?;
     assert_eq!(
         owner.stored_promise_values().await,
         vec![SchemaValue::U64(17)]

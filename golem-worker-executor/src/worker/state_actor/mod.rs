@@ -64,6 +64,7 @@ use crate::services::linear_memory::LinearMemoryTracker;
 use crate::services::oplog::{
     CommitLevel, Oplog, OplogError, OplogFence, OplogRefusal, UnreadableOplog,
 };
+use crate::services::worker::DefaultWorkerService;
 use crate::services::{
     All, HasActiveAgents, HasConfig, HasSchedulerService, HasShardService, HasWorkerService,
 };
@@ -339,6 +340,27 @@ pub(super) fn send_decision(
             }
             Some(_) => None,
         },
+    }
+}
+
+/// Whether a send to `target` that `send_decision` admits makes the recovery index track the
+/// owner, when its `status` does not. The send keeps the folded status of the owner. A delivery
+/// adds pending work that is due at once, and a promise value counts only after a `Suspend`
+/// entry. A failed or exited owner is not started for either, and a never-live owner is started
+/// only for a pending update.
+pub(super) fn send_starts_tracking(status: &AgentStatusRecord, target: &SendTarget) -> bool {
+    if status.never_live
+        || matches!(
+            status.status,
+            golem_common::model::AgentStatus::Failed | golem_common::model::AgentStatus::Exited
+        )
+        || DefaultWorkerService::should_track_for_assignment_recovery(status)
+    {
+        return false;
+    }
+    match target {
+        SendTarget::Webhook { .. } => true,
+        SendTarget::Promise { .. } => status.suspend_index.is_some(),
     }
 }
 
@@ -783,7 +805,18 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     }
                                     return Ok(DeliveryAppendOutcome::Decided(outcome));
                                 }
+                                // The index takes the owner before the send is stored, so a crash
+                                // before the commit publishes its status does not hide the send
+                                // from recovery. A failed write stores nothing.
+                                let track = send_starts_tracking(&status, &target);
                                 drop(status);
+                                if track {
+                                    state
+                                        .status_flusher
+                                        .track_before_send()
+                                        .await
+                                        .map_err(WorkerExecutorError::runtime)?;
+                                }
                                 let index = state.oplog.add(*entry).await.inspect_err(|error| {
                                     if let OplogError::Fenced(fence) = error {
                                         state.retire_fenced_agent(fence.clone());

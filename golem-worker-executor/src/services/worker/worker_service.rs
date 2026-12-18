@@ -968,51 +968,23 @@ impl WorkerService for DefaultWorkerService {
             return Ok(());
         }
 
-        let shard_assignment = self
-            .shard_service
-            .current_assignment()
-            .expect("sharding assignment is not ready");
-
-        let shard_id =
-            ShardId::from_agent_id(&owned_agent_id.agent_id, shard_assignment.number_of_shards);
-        let running_worker = RunningWorker {
-            owned_agent_id: owned_agent_id.clone(),
-            fingerprint,
-        };
-
         if Self::should_track_for_assignment_recovery(status_value) {
-            debug!("Adding worker to the set of running workers in shard {shard_id}");
-
-            self.key_value_storage
-                .with_entity("worker", "add", "agent_id")
-                .add_to_set(
-                    KeyValueStorageNamespace::RunningWorkers,
-                    &Self::running_in_shard_key(&shard_id),
-                    &running_worker,
-                )
+            self.add_running_worker(owned_agent_id, fingerprint, "add")
                 .await
-                .map_err(|err| {
-                    format!(
-                        "failed to add worker to the set of running workers per shard ids on KV storage: {err}"
-                    )
-                })
         } else {
-            debug!("Removing worker from the set of running workers in shard {shard_id}");
-
-            self.key_value_storage
-                .with_entity("worker", "remove", "agent_id")
-                .remove_from_set(
-                    KeyValueStorageNamespace::RunningWorkers,
-                    &Self::running_in_shard_key(&shard_id),
-                    &running_worker,
-                )
+            self.remove_running_worker(owned_agent_id, fingerprint)
                 .await
-                .map_err(|err| {
-                    format!(
-                        "failed to remove worker from the set of running worker ids per shard on KV storage: {err}"
-                    )
-                })
         }
+    }
+
+    async fn track_for_assignment_recovery(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), String> {
+        record_worker_call("track_for_assignment_recovery");
+        self.add_running_worker(owned_agent_id, fingerprint, "add_before_commit")
+            .await
     }
 
     async fn remove_if_stale(

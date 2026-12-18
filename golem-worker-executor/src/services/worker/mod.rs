@@ -428,6 +428,16 @@ pub trait WorkerService: Send + Sync {
         status_value: &AgentStatusRecord,
     ) -> Result<(), String>;
 
+    /// Adds the durable worker to the `RunningWorkers` recovery index before a commit that makes
+    /// `should_track_for_assignment_recovery` hold, so a crash between that commit and the
+    /// publication of its status cannot hide the worker from recovery. A commit that fails after
+    /// it leaves a stale member: recovery folds the oplog and skips a worker with no work.
+    async fn track_for_assignment_recovery(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), String>;
+
     /// Removes the recovery-index member of the incarnation `fingerprint` of the agent when it
     /// is stale: when the agent has no oplog, or its oplog belongs to another incarnation. It
     /// calls `on_stale` before the removal, so a removal that fails leaves the member for the next
