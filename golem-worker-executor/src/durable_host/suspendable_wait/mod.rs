@@ -78,7 +78,9 @@ pub(crate) async fn wait_for_ready<R: Future<Output = ()>>(
     };
     promise.begin_wait();
     let _promise_waiting = PromiseWaiting::new();
+    // A promise that is already complete is read even when the cap has already expired.
     tokio::select! {
+        biased;
         _ = ready => ParkOutcome::Ready,
         kind = &mut interrupt => ParkOutcome::Interrupted(kind),
         _ = max_sleep_after_latest_wait(promise, max_sleep) => ParkOutcome::EphemeralTooLong {
@@ -92,7 +94,10 @@ async fn max_sleep_after_latest_wait(promise: &PromiseHandle, max_sleep: Duratio
     loop {
         // Sample now first so a refresh before the expiry check cannot be missed.
         let now = Instant::now();
-        let deadline = promise.latest_wait() + max_sleep;
+        // A cap too large to represent as an instant never expires, as Tokio's `sleep` treats it.
+        let Some(deadline) = promise.latest_wait().checked_add(max_sleep) else {
+            return std::future::pending().await;
+        };
         if now >= deadline {
             return;
         }
