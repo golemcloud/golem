@@ -16,9 +16,16 @@
 //! read lists, and a card event that reaches the agent while the read holds the boundary.
 
 use super::*;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    DeliverCardTransferRequest, deliver_card_transfer_response,
+};
+use golem_service_base::model::auth::AuthCtx;
 use test_r::{test, timeout};
 
 const SELF_WALLET: &str = "golem::permissions::wallet::self-wallet";
+
+/// How long a card transfer gets to finish while a wallet read holds the card-event boundary.
+const TRANSFER_WAIT: Duration = Duration::from_millis(500);
 
 /// The read lists the lent scope card, and the test holds the read's `End`. A sibling invocation
 /// of the `serial = false` target then crosses a card-event boundary that applies the revocation
@@ -127,10 +134,11 @@ async fn lent_scope_handle_is_created_retired_when_its_scope_ends_before_deliver
 }
 
 /// The test pauses the card check that a `self-wallet` read makes while it holds the agent's
-/// card-event boundary, and delivers a card transfer to the agent meanwhile. The transfer waits
-/// for the boundary, so the read lists the wallet without the received card and the next read
-/// lists it. A read that released the boundary before its card check would let the transfer
-/// commit inside the read.
+/// card-event boundary, and delivers a card transfer to the agent meanwhile through the
+/// executor's card-transfer API, as the worker service does for the source of an install. The
+/// transfer waits for the boundary, so the read lists the wallet without the received card and
+/// the next read lists it. A read that released the boundary before its card check would let the
+/// transfer commit inside the read.
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
@@ -166,21 +174,36 @@ async fn card_transfer_received_during_a_wallet_read_applies_after_the_read(
 
     let received = concrete_card(Vec::new(), "inspect", None);
     authority.add_card(received.clone());
-    let transfer = executor.receive_card_transfer(
-        &worker.agent_id,
-        uuid::Uuid::new_v4(),
-        received.card_id(),
-        received.clone(),
-    );
-    tokio::pin!(transfer);
+    let request = DeliverCardTransferRequest {
+        target_agent_id: Some(worker.agent_id.into()),
+        environment_id: Some(context.default_environment_id.into()),
+        transfer_id: Some(Uuid::new_v4().into()),
+        card: desert_rust::serialize_to_byte_vec(&received)?,
+        auth_ctx: Some(AuthCtx::System.into()),
+        source_card_id: Some(received.card_id().0.into()),
+    };
+    let mut client = executor.client.clone();
+    let mut transfer = tokio::spawn(async move { client.deliver_card_transfer(request).await });
+    // No executor signal marks a transfer waiting for the boundary, so the test gives it
+    // TRANSFER_WAIT to finish while the read holds the boundary. A read that released the
+    // boundary would let it finish; a slow delivery only makes the check pass vacuously.
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), &mut transfer)
+        tokio::time::timeout(TRANSFER_WAIT, &mut transfer)
             .await
             .is_err(),
         "the transfer must wait for the boundary that the read holds"
     );
     gate.release();
-    within(GATE_TIMEOUT, "the transfer after the read", transfer).await??;
+    let delivered = within(GATE_TIMEOUT, "the transfer after the read", transfer)
+        .await???
+        .into_inner();
+    assert!(
+        matches!(
+            delivered.result,
+            Some(deliver_card_transfer_response::Result::Success(_))
+        ),
+        "the agent receives the transfer: {delivered:?}"
+    );
 
     let during = executor
         .invoke_and_await_typed_with_key::<u32>(

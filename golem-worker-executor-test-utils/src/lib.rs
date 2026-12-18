@@ -2415,27 +2415,6 @@ impl TestWorkerExecutor {
         Ok(())
     }
 
-    /// Delivers the card transfer `transfer_id` of `card` to the loaded agent `agent_id`, as the
-    /// source of an `install-card` does. It waits for the agent's card-event boundary.
-    pub async fn receive_card_transfer(
-        &self,
-        agent_id: &AgentId,
-        transfer_id: Uuid,
-        source_card_id: CardId,
-        card: StoredCard,
-    ) -> anyhow::Result<()> {
-        let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
-        let worker = self
-            .additional_test_deps
-            .try_get_worker(&owned_agent_id)
-            .await
-            .ok_or_else(|| anyhow!("worker is not loaded: {owned_agent_id}"))?;
-        worker
-            .receive_card_transfer(transfer_id, source_card_id, card)
-            .await?;
-        Ok(())
-    }
-
     /// Returns the real interest-routing service for executor instance-layer tests.
     pub fn active_agents(&self) -> Arc<ActiveAgents<TestWorkerCtx>> {
         self.additional_test_deps
