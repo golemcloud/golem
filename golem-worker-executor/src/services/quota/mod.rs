@@ -218,8 +218,13 @@ pub trait QuotaService: Send + Sync {
     /// the caller's token — callers should persist `last_credit_value` to
     /// the oplog for replay continuity.
     ///
-    /// This will wait internally up until `inline_wait_threshold` without failing the reservation
-    /// if there is a chance the reservation can be completed successfully.
+    /// The `inline_wait_threshold` timer starts at the first `Pending` arbitration
+    /// on a `Bounded` lease. Initial lease acquisition and claim-lock waits before
+    /// the deadline starts are excluded.
+    ///
+    /// Immediately available reservations are granted even with a zero threshold.
+    /// Once started, the deadline survives notifications and lease changes.
+    /// A renewal RPC that has already started runs to completion.
     async fn try_reserve(&self, interest: &mut LeaseInterest, amount: u64) -> ReserveResult;
 
     /// Commit actual usage after a reservation.
