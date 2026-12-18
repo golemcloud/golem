@@ -39,7 +39,7 @@ export const templateGeneratorArgs = [
   "--dependency",
   `wit-bindgen-p3=${witBindgenP3}`,
   "--dependency",
-  'golem-websocket={ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "3d76356ac2b506f885e32d405845799ef5bc1b0e", default-features = false, optional = true }',
+  'golem-websocket={ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "8148b87ee54d34cc64d8627d60da40cd73819ee1", default-features = false, optional = true }',
   "--drain-before-return",
   "golem:tool/guest",
   "--drain-before-return",
