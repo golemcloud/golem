@@ -87,7 +87,7 @@ golem output-schema
 
 Most structured commands emit exactly one document to stdout.
 
-Some commands emit a finite set of structured documents during one command run. Different `$type`s may appear conditionally, and not every possible document appears every time. For example, `golem deploy` may emit `deploy.diff`, `deploy.plan`, `deploy.environment-setup-plan`, `deploy.environment-tool-grants`, and/or `deploy.deployment`, followed by a final `deploy` success document. Another example: `golem agent oplog --obfuscate` emits one `agent.oplog-export-header` first, one `agent.oplog-export-entry` per oplog entry in index order, and one `agent.oplog-export-coverage` last; a sequence without the coverage document is from a failed export. The schemas mark these types `multi-document`.
+Some commands emit a finite set of structured documents during one command run. Different `$type`s may appear conditionally, and not every possible document appears every time. For example, `golem deploy` may emit `deploy.diff`, `deploy.plan`, `deploy.environment-setup-plan`, `deploy.environment-tool-grants`, and/or `deploy.deployment`, followed by a final `deploy` success document. Another example: `golem actor oplog --obfuscate` emits one `agent.oplog-export-header` first, one `agent.oplog-export-entry` per oplog entry in index order, and one `agent.oplog-export-coverage` last; a sequence without the coverage document is from a failed export. The schemas mark these types `multi-document`.
 
 Some commands emit a stream of documents:
 

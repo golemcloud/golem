@@ -1,57 +1,57 @@
-# Resuming an Agent
+# Resuming an Actor
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
-## `agent resume` — Continue an Agent at Once
+## `agent resume` — Continue an Actor at Once
 
-Continues a durable agent that is `Suspended`, `Interrupted`, `Retrying`, or `Idle`, without waiting for its next invocation or its next retry. Golem interrupts an agent on its own, for example to clean up an unfinished HTTP request; an interrupted agent also continues when it is next used. Explicit resume fails for ephemeral agents. After resume, the status depends on the work: it can be `Running`, `Idle`, or `Suspended`.
+Continues a durable actor that is `Suspended`, `Interrupted`, `Retrying`, or `Idle`, without waiting for its next invocation or its next retry. Golem interrupts an actor on its own, for example to clean up an unfinished HTTP request; an interrupted actor also continues when it is next used. Explicit resume fails for ephemeral actors. After resume, the status depends on the work: it can be `Running`, `Idle`, or `Suspended`.
 
 ```shell
-golem agent resume <AGENT_ID>
+golem actor resume <AGENT_ID>
 ```
 
-**Note:** A resume of a `Running` agent is refused. A resume of a `Failed` or `Exited` agent fails.
+**Note:** A resume of a `Running` actor is refused. A resume of a `Failed` or `Exited` actor fails.
 
 ### Examples
 
-Resume a specific agent instance:
+Resume a specific actor instance:
 ```shell
-golem agent resume 'CounterAgent("my-counter")'
+golem actor resume 'CounterAgent("my-counter")'
 ```
 
-Resume an agent in a specific environment:
+Resume an actor in a specific environment:
 ```shell
-golem agent resume 'my-env/CounterAgent("my-counter")'
+golem actor resume 'my-env/CounterAgent("my-counter")'
 ```
 
-## Stopping or Restarting an Agent
+## Stopping or Restarting an Actor
 
-There is no command that interrupts or pauses an agent. Instead:
+There is no command that interrupts or pauses an actor. Instead:
 
-- To stop an agent's work for good, delete the agent (see [`golem-delete-agent`](/next/how-to-guides/common/golem-delete-agent)):
+- To stop an actor's work for good, delete the actor (see [`golem-delete-agent`](/next/how-to-guides/common/golem-delete-agent)):
   ```shell
-  golem agent delete 'CounterAgent("my-counter")' --yes
+  golem actor delete 'CounterAgent("my-counter")' --yes
   ```
-- To restart an agent from its oplog, as after a real crash, simulate a crash (see [`golem-test-crash-recovery`](/next/how-to-guides/common/golem-test-crash-recovery)):
+- To restart an actor from its oplog, as after a real crash, simulate a crash (see [`golem-test-crash-recovery`](/next/how-to-guides/common/golem-test-crash-recovery)):
   ```shell
-  golem agent simulate-crash 'CounterAgent("my-counter")' --yes
+  golem actor simulate-crash 'CounterAgent("my-counter")' --yes
   ```
 
-## Typical Workflow (Durable Agents)
+## Typical Workflow (Durable Actors)
 
-1. **Check** the agent's status (`Suspended`, `Interrupted`, `Retrying`, or `Idle`):
+1. **Check** the actor's status (`Suspended`, `Interrupted`, `Retrying`, or `Idle`):
    ```shell
-   golem agent get 'CounterAgent("my-counter")'
+   golem actor get 'CounterAgent("my-counter")'
    ```
 
-2. **Resume** the agent:
+2. **Resume** the actor:
    ```shell
-   golem agent resume 'CounterAgent("my-counter")'
+   golem actor resume 'CounterAgent("my-counter")'
    ```
 
-3. **Verify** the agent has resumed; expect `Running`, `Idle`, or `Suspended` depending on its work:
+3. **Verify** the actor has resumed; expect `Running`, `Idle`, or `Suspended` depending on its work:
    ```shell
-   golem agent get 'CounterAgent("my-counter")'
+   golem actor get 'CounterAgent("my-counter")'
    ```

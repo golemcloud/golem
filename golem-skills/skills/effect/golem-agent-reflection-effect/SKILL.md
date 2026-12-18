@@ -8,7 +8,7 @@ description: Composes caller-defined static, discovered, and fully dynamic Golem
 Normal RPC is the non-reflective baseline and uses the ordinary client from a shared source
 definition. Reflection adds caller-defined static, discovered, and fully dynamic clients. Import
 `Reflection` from `@golemcloud/effect-golem`. Reflection operations are Effects and their host
-requirements flow through the agent dispatcher; compose them in `Effect.gen` rather than running
+requirements flow through the actor dispatcher; compose them in `Effect.gen` rather than running
 them as promises.
 
 ```ts
@@ -32,8 +32,8 @@ const callEcho = Effect.gen(function* () {
 
 `getAgentType` and `getAgentTypeByAgentId` return `undefined` when the type is not visible in the
 current environment; `getAgentTypeByAgentId` reads the type from the type tag of the ID and does
-not check that the agent exists. Host and malformed-schema discovery failures are typed Effect
-errors. Agent IDs are opaque UUIDs that Golem issues: parse ID text once with `AgentId.parse` and
+not check that the actor exists. Host and malformed-schema discovery failures are typed Effect
+errors. Actor IDs are opaque UUIDs that Golem issues: parse ID text once with `AgentId.parse` and
 pass the typed `AgentId` to discovery and binding. Use `constructorInput` and method
 `input`/`output` `SchemaRef` values to validate, pack, unpack, or render JSON schemas. Normal
 reflected calls use JSON; use the `*Value` variants only for schema-native values. Durable
@@ -43,17 +43,17 @@ invocation runs on a new one-shot instance whose ID arrives in invocation metada
 invocation results include host metadata and a `value` except for unit-returning methods, which
 omit it.
 
-`upsert` takes no overrides. Pass creation-time overrides in the options of `create`: `{ keyed, config, env }`, where `config` holds `{ path, value }` entries containing canonical JSON; `createValue` takes schema-native entries. Without `keyed`, `create` makes a new agent without a key, with a new agent ID; with `keyed: true` it creates the keyed agent and fails with a `conflict` cause when it exists. These operations remain Effects and require a scope. Known declarations reject unknown paths, secret fields, and invalid values before opening RPC. An existing agent keeps its initial configuration.
+`upsert` takes no overrides. Pass creation-time overrides in the options of `create`: `{ keyed, config, env }`, where `config` holds `{ path, value }` entries containing canonical JSON; `createValue` takes schema-native entries. Without `keyed`, `create` makes a new actor without a key, with a new actor ID; with `keyed: true` it creates the keyed actor and fails with a `conflict` cause when it exists. These operations remain Effects and require a scope. Known declarations reject unknown paths, secret fields, and invalid values before opening RPC. An existing actor keeps its initial configuration.
 
 Use `defineAgentClient({ name, id, methods, mode?, config? })` for a caller-defined static full client.
 Its `client` has the same lifecycle factories as a `defineAgent` spec (`upsert`, `create`,
 `getById`, and `bindSelf` for a durable mode; only `upsert` for an ephemeral mode) and encodes the
 constructor input through the caller's schemas before opening RPC. A caller-defined static
 method-only `defineAgentClient({ methods })` has no lifecycle factory or discovery; bind it with
-`Client.bind(id, definition)`, which reads the agent type from the host by the ID, connects through
+`Client.bind(id, definition)`, which reads the actor type from the host by the ID, connects through
 `getById`, and assumes durable result semantics. An unimplemented `defineAgent` spec is also a full
 client definition, and durable reflected types bind through the same function. `Client.bind`
-rejects a full definition of another agent type, and ephemeral specs, ephemeral client
+rejects a full definition of another actor type, and ephemeral specs, ephemeral client
 definitions, and reflected ephemeral types, with `ClientBindingError`.
 
 ```ts
@@ -85,10 +85,10 @@ const program = (text: string, inputTree: CoreTypes.SchemaValueTree) => Effect.s
 
 Effect errors preserve the boundary that failed:
 
-- Client definition compilation and the lifecycle factories encode caller-owned schemas. A full client validates the constructor value and config overrides before opening RPC, and `Client.bind` checks its declared name against the agent type of the ID. A method-only client owns only method schemas.
+- Client definition compilation and the lifecycle factories encode caller-owned schemas. A full client validates the constructor value and config overrides before opening RPC, and `Client.bind` checks its declared name against the actor type of the ID. A method-only client owns only method schemas.
 - Reflected `SchemaRef` packing and invocation apply all discovered restrictions and command constraints locally. Discovery returns immutable metadata and schema snapshots.
-- The host remains authoritative for visibility, authorization, resolution of the agent by its key or ID within the environment, effective configuration, and the deployed input schema.
-- Awaited calls verify unit/non-unit cardinality and declared output shape. `RemoteCallError`, `ToolRuntimeError`, custom agent errors, and custom tool payloads remain tagged values in the Effect error channel.
+- The host remains authoritative for visibility, authorization, resolution of the actor by its key or ID within the environment, effective configuration, and the deployed input schema.
+- Awaited calls verify unit/non-unit cardinality and declared output shape. `RemoteCallError`, `ToolRuntimeError`, custom actor errors, and custom function payloads remain tagged values in the Effect error channel.
 
 In Normal RPC and caller-defined static inputs, use `Schema.optional(...)` in a struct and omit the property. Reflected JSON accepts either an omitted `option<T>` record field or an explicit `null` as absent; re-encoding may include the field with `null`. Reflection JSON Schema does not list that field in `required`:
 
@@ -113,7 +113,7 @@ Capabilities, futures, and streams cannot be packed or unpacked as reflected JSO
 
 ## Cancellation, streams, and cleanup
 
-Agent calls are Effects: interrupting an awaited call withdraws the invocation on a best-effort basis while it has not started, and only stops waiting after it started, so remote side effects may already have happened. `trigger` and `schedule` (and `triggerValue` / `scheduleValue`) succeed with an `Invocation` handle once the target accepted the invocation. The current scope owns the handle; closing the scope only detaches. Use its `status`, `awaitResult` and `cancel` Effects while the scope is open:
+Actor calls are Effects: interrupting an awaited call withdraws the invocation on a best-effort basis while it has not started, and only stops waiting after it started, so remote side effects may already have happened. `trigger` and `schedule` (and `triggerValue` / `scheduleValue`) succeed with an `Invocation` handle once the target accepted the invocation. The current scope owns the handle; closing the scope only detaches. Use its `status`, `awaitResult` and `cancel` Effects while the scope is open:
 
 ```ts
 import { Effect } from "effect"
@@ -129,9 +129,9 @@ const scheduled = Effect.scoped(Effect.gen(function* () {
 }))
 ```
 
-Streams and opaque capabilities have no canonical JSON form. Use the `*Value` APIs, transfer an owned handle once, and consume returned streams inside the scope. Reflected tool `startJson`/`startValue` exposes independent `stdout`, `stderr`, `result`, `collect`, and `cancel` Effects. `collect` concurrently waits for the result and both outputs and gives the result error precedence. Scope closure releases observers and owned handles; invoke `cancel` when the remote operation itself must be cancelled.
+Streams and opaque capabilities have no canonical JSON form. Use the `*Value` APIs, transfer an owned handle once, and consume returned streams inside the scope. Reflected function `startJson`/`startValue` exposes independent `stdout`, `stderr`, `result`, `collect`, and `cancel` Effects. `collect` concurrently waits for the result and both outputs and gives the result error precedence. Scope closure releases observers and owned handles; invoke `cancel` when the remote operation itself must be cancelled.
 
-## Discovery to a fully dynamic agent
+## Discovery to a fully dynamic actor
 
 Retain the discovered method snapshot and apply it explicitly around the
 dynamic call. `DynamicClient.bind(id)` does not inherit the snapshot's validation

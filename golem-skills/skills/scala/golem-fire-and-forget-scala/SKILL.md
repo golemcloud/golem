@@ -1,13 +1,13 @@
 ---
 name: golem-fire-and-forget-scala
-description: "Triggering an agent invocation without waiting for the result in a Scala Golem project. Use when the user asks about fire-and-forget calls, async triggers, or enqueuing agent work."
+description: "Triggering an actor (agent) invocation without waiting for the result in a Scala Golem project. Use when the user asks about fire-and-forget calls, async triggers, or enqueuing actor work."
 ---
 
-# Fire-and-Forget Agent Invocation (Scala)
+# Fire-and-Forget Actor Invocation (Scala)
 
 ## Overview
 
-A **fire-and-forget** call enqueues a method invocation on the target agent and returns its handle once the target has durably accepted the invocation, without waiting for the result. The target agent processes the invocation asynchronously.
+A **fire-and-forget** call enqueues a method invocation on the target actor and returns its handle once the target has durably accepted the invocation, without waiting for the result. The target actor processes the invocation asynchronously.
 
 ## Usage
 
@@ -43,18 +43,18 @@ for {
 } yield result
 ```
 
-- The ID only locates the invocation; it is not authority. Only the agent that started the invocation, or a caller with the applicable management permission, can observe or cancel it; others fail with `AgentRpcError.Denied`.
-- Store `invocation.id` to await the result in a later invocation of the same agent: `Invocation.get[Out](id).awaitResult()`. `Invocation.get` makes no remote call; `Out` must have a `Schema`.
+- The ID only locates the invocation; it is not authority. Only the actor that started the invocation, or a caller with the applicable management permission, can observe or cancel it; others fail with `AgentRpcError.Denied`.
+- Store `invocation.id` to await the result in a later invocation of the same actor: `Invocation.get[Out](id).awaitResult()`. `Invocation.get` makes no remote call; `Out` must have a `Schema`.
 - Dropping the handle, or not awaiting `awaitResult()`, only detaches: the invocation keeps running.
 - `cancel()` withdraws the invocation if it has not started and returns `true`; it returns `false` when the invocation already finished or was already cancelled. Cancelling a running invocation is not supported: it fails with `AgentRpcError.CannotCancelRunning`.
 - `awaitResult()` of a cancelled invocation fails with `AgentRpcError.Cancelled`; unknown or deleted work fails with `AgentRpcError.NotFound`.
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `.trigger` for the callback; an awaited callback fails with `reentrant-call`
-- **Background work**: Enqueue work on another agent without blocking the current agent
-- **Fan-out**: Trigger work on many agents in parallel without waiting for all results
-- **Event-driven patterns**: Notify other agents about events without coupling to their processing time
+- **Breaking RPC cycles**: If actor A calls actor B and B needs to call back to A, use `.trigger` for the callback; an awaited callback fails with `reentrant-call`
+- **Background work**: Enqueue work on another actor without blocking the current actor
+- **Fan-out**: Trigger work on many actors in parallel without waiting for all results
+- **Event-driven patterns**: Notify other actors about events without coupling to their processing time
 
 ## Example: Calling Back the Caller
 
@@ -80,5 +80,5 @@ The direction matters. If A *triggers* B instead, an awaited call from B back to
 From the command line, use `--trigger`:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("my-counter")' increment
+golem actor invoke --trigger 'CounterAgent("my-counter")' increment
 ```

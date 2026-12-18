@@ -1,25 +1,25 @@
 ---
 name: golem-parallel-workers-moonbit
-description: "Fan out work to multiple parallel agents and collect results in a MoonBit Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning child agents for parallel work, forking, or aggregating results from multiple agents."
+description: "Fan out work to multiple parallel actors (agents) and collect results in a MoonBit Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning child actors for parallel work, forking, or aggregating results from multiple actors."
 ---
 
 # Parallel Workers — Fan-Out / Fan-In (MoonBit)
 
 ## Overview
 
-Golem agents process invocations **sequentially**. Async work within one invocation can overlap cooperatively, but this does not provide CPU-thread parallelism. Distribute independent CPU work across **multiple agent instances**. This skill covers two approaches:
+Golem actors process invocations **sequentially**. Async work within one invocation can overlap cooperatively, but this does not provide CPU-thread parallelism. Distribute independent CPU work across **multiple actor instances**. This skill covers two approaches:
 
-1. **Child agents via `AgentClient::scoped_upsert`** — spawn separate agent instances, dispatch work, and collect results
-2. **`@api.fork()`** — clone the current agent at the current execution point for lightweight parallel execution
+1. **Child actors via `AgentClient::scoped_upsert`** — spawn separate actor instances, dispatch work, and collect results
+2. **`@api.fork()`** — clone the current actor at the current execution point for lightweight parallel execution
 
-## Approach 1: Child Agent Fan-Out
+## Approach 1: Child Actor Fan-Out
 
-Spawn child agents, dispatch work via fire-and-forget triggers, and collect results via Golem promises.
+Spawn child actors, dispatch work via fire-and-forget triggers, and collect results via Golem promises.
 
 Import `"moonbitlang/core/encoding/utf8" @utf8` in `moon.pkg`.
 Raw `@types.PromiseId` has no `IntoWire` implementation. Transport its primitive
-fields (agent ID, fingerprint and oplog index) across RPC, then
-reconstruct the host record in the worker. The fingerprint identifies the agent
+fields (actor ID, fingerprint and oplog index) across RPC, then
+reconstruct the host record in the worker. The fingerprint identifies the actor
 incarnation that created the promise, so carry it unchanged.
 
 ### Basic Pattern with Promises
@@ -32,7 +32,7 @@ struct Coordinator {
 
 fn Coordinator::new(batch_name : String) -> Coordinator { { batch_name } }
 
-/// Fan out work to child agents and collect results
+/// Fan out work to child actors and collect results
 pub async fn Coordinator::fan_out(self : Self, items : Array[String]) -> Array[String] {
   // Create one promise per child
   let promise_ids : Array[@types.PromiseId] = []
@@ -57,7 +57,7 @@ pub async fn Coordinator::fan_out(self : Self, items : Array[String]) -> Array[S
     })
   }
 
-  // Collect all results (agent suspends on each until completed)
+  // Collect all results (actor suspends on each until completed)
   let results : Array[String] = []
   for pid in promise_ids {
     let bytes = @api.await_promise(pid)
@@ -139,7 +139,7 @@ pub async fn Coordinator::fan_out_chunked(
 
 ## Approach 2: `@api.fork()`
 
-`@api.fork()` clones the current agent at the current execution point, creating a new agent instance with the same state, a new agent ID and no key. Only a durable agent can fork, and the forked agent is durable too. Use Golem promises to synchronize between the original and forked agents.
+`@api.fork()` clones the current actor at the current execution point, creating a new actor instance with the same state, a new actor ID and no key. Only a durable actor can fork, and the forked actor is durable too. Use Golem promises to synchronize between the original and forked actors.
 
 ### Basic Fork Pattern
 
@@ -151,13 +151,13 @@ struct ForkAgent {
 
 fn ForkAgent::new() -> ForkAgent { { result: "" } }
 
-/// Fork the agent and collect result via a promise
+/// Fork the actor and collect result via a promise
 pub async fn ForkAgent::parallel_compute(self : Self) -> String {
   let promise_id = @api.create_promise()
 
   match @api.fork() {
     Original(_details) => {
-      // Wait for the forked agent to complete the promise
+      // Wait for the forked actor to complete the promise
       let bytes = @api.await_promise(promise_id)
       let forked_result = @utf8.decode_lossy(bytes[:])
       "Combined: original + \{forked_result}"
@@ -167,7 +167,7 @@ pub async fn ForkAgent::parallel_compute(self : Self) -> String {
       let computed = "forked-result"
       let payload = @utf8.encode(computed[:])
       let _ = @api.complete_promise(promise_id, payload)
-      "forked done" // Only seen by the forked agent
+      "forked done" // Only seen by the forked actor
     }
   }
 }
@@ -190,16 +190,16 @@ pub async fn ForkAgent::multi_fork(self : Self, n : UInt64) -> Array[String] {
         () // Continue to next fork
       }
       Forked(_) => {
-        // Each forked agent does its slice of work
+        // Each forked actor does its slice of work
         let output = "result-from-fork-\{i}"
         let payload = @utf8.encode(output[:])
         let _ = @api.complete_promise(promise_ids[i], payload)
-        return [] // Forked agent exits here
+        return [] // Forked actor exits here
       }
     }
   }
 
-  // Original agent collects all results
+  // Original actor collects all results
   let results : Array[String] = []
   for pid in promise_ids {
     let bytes = @api.await_promise(pid)
@@ -211,19 +211,19 @@ pub async fn ForkAgent::multi_fork(self : Self, n : UInt64) -> Array[String] {
 
 ## When to Use Which Approach
 
-| Criteria | Child Agents | `@api.fork()` |
+| Criteria | Child Actors | `@api.fork()` |
 |----------|-------------|---------------|
 | Work is **independent** and stateless | ✅ Best fit | Works but overkill |
 | Need to **share current state** with workers | ❌ Must pass via args | ✅ Forked copy inherits state |
-| Workers need **persistent identity** | ✅ Each has own ID | ❌ Each forked agent gets a new agent ID and no key |
+| Workers need **persistent identity** | ✅ Each has own ID | ❌ Each forked actor gets a new actor ID and no key |
 | Number of parallel tasks is **dynamic** | ✅ Spawn as many as needed | ✅ Fork in a loop |
-| Need **simple error isolation** | ✅ Child failure doesn't crash parent | ⚠️ Forked agent shares oplog lineage |
+| Need **simple error isolation** | ✅ Child failure doesn't crash parent | ⚠️ Forked actor shares oplog lineage |
 
 ## Key Points
 
-- **No threads**: Golem is single-threaded per agent — parallelism is achieved by distributing across agent instances
+- **No threads**: Golem is single-threaded per actor — parallelism is achieved by distributing across actor instances
 - **Durability**: All RPC calls, promises, and fork operations are durably recorded — work survives crashes
-- **Call cycles**: Two agents awaiting each other get a `reentrant-call` RPC error for the call back — use `trigger_` for it
-- **Cleanup**: Child agents persist after the coordinator finishes; delete them explicitly if they hold unwanted state
+- **Call cycles**: Two actors awaiting each other get a `reentrant-call` RPC error for the call back — use `trigger_` for it
+- **Cleanup**: Child actors persist after the coordinator finishes; delete them explicitly if they hold unwanted state
 - **Scoped clients**: Always prefer `AgentClient::scoped_upsert` over manual `upsert`/`drop` for client lifecycle management
 - **Aggregation**: Collect results by iterating over promise IDs and calling `@api.await_promise` for each

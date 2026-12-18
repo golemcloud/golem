@@ -7,7 +7,7 @@ import { Tabs } from "@/components/tabs"
 
 Golem provides a function to generate an idempotency key (a UUID) which can be passed to external systems to ensure that the same request is not processed multiple times.
 
-It is guaranteed that this idempotency key will always be the same (per occurrence) even if the agent is restarted due to a crash.
+It is guaranteed that this idempotency key will always be the same (per occurrence) even if the actor is restarted due to a crash.
 
 To generate an idempotency key:
 
@@ -76,44 +76,44 @@ Use a different key for a different operation. A retry that your guest code make
 
 The remote service must support the header, apply the effect once and return the original result for the same key. A stable key alone cannot prevent duplicate effects at a service that ignores it.
 
-### Get agent metadata
+### Get actor metadata
 
-It is possible to query **metadata** for Golem agents. This metadata is defined by the `AgentMetadata` interface:
+It is possible to query **metadata** for Golem actors. This metadata is defined by the `AgentMetadata` interface:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
     ```typescript
     /**
-     * Metadata about an agent
+     * Metadata about an actor
      */
     export type AgentMetadata = {
-      /** The agent ID, a UUID that Golem issues */
+      /** The actor ID, a UUID that Golem issues */
       agentId: AgentId;
-      /** The name of the agent's type. Owners without an agent type have none. */
+      /** The name of the actor's type. Owners without an actor type have none. */
       agentTypeName?: string;
-      /** The incarnation of the agent: a deleted and re-created agent keeps its ID but gets a new fingerprint */
+      /** The incarnation of the actor: a deleted and re-created actor keeps its ID but gets a new fingerprint */
       fingerprint: Uuid;
-      /** Command line arguments seen by the agent */
+      /** Command line arguments seen by the actor */
       args: string[];
-      /** Environment variables seen by the agent */
+      /** Environment variables seen by the actor */
       env: [string, string][];
-      /** Configuration variables seen by the agent */
+      /** Configuration variables seen by the actor */
       config: [string, string][];
-      /** The current agent status */
+      /** The current actor status */
       status: AgentStatus;
-      /** The component revision the agent is running with */
+      /** The component revision the actor is running with */
       componentRevision: bigint;
-      /** The agent's current retry count */
+      /** The actor's current retry count */
       retryCount: bigint;
-      /** The environment the agent belongs to */
+      /** The environment the actor belongs to */
       environmentId: EnvironmentId;
     };
     ```
 
-    There are two exported functions to query agent metadata:
+    There are two exported functions to query actor metadata:
 
-    - `getSelfMetadata()` returns the metadata for the current agent
-    - `getAgentMetadata(agentId: AgentId)` returns the metadata for a specific agent given by its `AgentId`, or `undefined` if it does not exist
+    - `getSelfMetadata()` returns the metadata for the current actor
+    - `getAgentMetadata(agentId: AgentId)` returns the metadata for a specific actor given by its `AgentId`, or `undefined` if it does not exist
 
     </Tabs.Tab>
     <Tabs.Tab>
@@ -122,68 +122,68 @@ It is possible to query **metadata** for Golem agents. This metadata is defined 
     ```typescript
     import type { Agents } from "@golemcloud/effect-golem"
 
-    /** Metadata about an agent */
+    /** Metadata about an actor */
     export type AgentMetadata = {
-      /** The agent ID, a UUID that Golem issues */
+      /** The actor ID, a UUID that Golem issues */
       agentId: Agents.AgentId;
-      /** The name of the agent's type. Owners without an agent type have none. */
+      /** The name of the actor's type. Owners without an actor type have none. */
       agentTypeName?: string;
-      /** The incarnation of the agent: a deleted and re-created agent keeps its ID but gets a new fingerprint */
+      /** The incarnation of the actor: a deleted and re-created actor keeps its ID but gets a new fingerprint */
       fingerprint: Agents.Uuid;
-      /** Command line arguments seen by the agent */
+      /** Command line arguments seen by the actor */
       args: string[];
-      /** Environment variables seen by the agent */
+      /** Environment variables seen by the actor */
       env: [string, string][];
-      /** Configuration variables seen by the agent */
+      /** Configuration variables seen by the actor */
       config: [string, string][];
-      /** The current agent status */
+      /** The current actor status */
       status: Agents.AgentStatus;
-      /** The component revision the agent is running with */
+      /** The component revision the actor is running with */
       componentRevision: bigint;
-      /** The agent's current retry count */
+      /** The actor's current retry count */
       retryCount: bigint;
-      /** The environment the agent belongs to */
+      /** The environment the actor belongs to */
       environmentId: Agents.EnvironmentId;
     };
     ```
 
-    There are two exported operations to query agent metadata:
+    There are two exported operations to query actor metadata:
 
-    - `Agents.getSelfMetadata` is an Effect that returns the metadata for the current agent
-    - `Agents.getAgentMetadata(agentId: Agents.AgentId)` returns an Effect containing the metadata for a specific agent, or `undefined` if it does not exist
+    - `Agents.getSelfMetadata` is an Effect that returns the metadata for the current actor
+    - `Agents.getAgentMetadata(agentId: Agents.AgentId)` returns an Effect containing the metadata for a specific actor, or `undefined` if it does not exist
 
     </Tabs.Tab>
     <Tabs.Tab>
     ```rust
-    /// Metadata about an agent
+    /// Metadata about an actor
     pub struct AgentMetadata {
-      /// The agent ID, a UUID that Golem issues
+      /// The actor ID, a UUID that Golem issues
       pub agent_id: AgentId,
-      /// The name of the agent's type. Owners without an agent type have none.
+      /// The name of the actor's type. Owners without an actor type have none.
       pub agent_type_name: Option<String>,
-      /// The incarnation of the agent: a deleted and re-created agent keeps its ID but gets a new fingerprint
+      /// The incarnation of the actor: a deleted and re-created actor keeps its ID but gets a new fingerprint
       pub fingerprint: Uuid,
-      /// Command line arguments seen by the agent
+      /// Command line arguments seen by the actor
       pub args: Vec<String>,
-      /// Environment variables seen by the agent
+      /// Environment variables seen by the actor
       pub env: Vec<(String, String)>,
-      /// Configuration variables seen by the agent
+      /// Configuration variables seen by the actor
       pub config: Vec<(String, String)>,
-      /// The current agent status
+      /// The current actor status
       pub status: AgentStatus,
-      /// The component revision the agent is running with
+      /// The component revision the actor is running with
       pub component_revision: u64,
-      /// The agent's current retry count
+      /// The actor's current retry count
       pub retry_count: u64,
-      /// The environment the agent belongs to
+      /// The environment the actor belongs to
       pub environment_id: EnvironmentId,
     }
     ```
 
-    There are two exported functions to query agent metadata:
+    There are two exported functions to query actor metadata:
 
-    - `get_self_metadata()` returns `Result<AgentMetadata, AgentOperationError>` for the current agent
-    - `get_agent_metadata(agent_id: &AgentId)` returns `Some(AgentMetadata)` for a specific agent given by its `AgentId`, or `None` if it does not exist
+    - `get_self_metadata()` returns `Result<AgentMetadata, AgentOperationError>` for the current actor
+    - `get_agent_metadata(agent_id: &AgentId)` returns `Some(AgentMetadata)` for a specific actor given by its `AgentId`, or `None` if it does not exist
 
     </Tabs.Tab>
     <Tabs.Tab>
@@ -206,17 +206,17 @@ It is possible to query **metadata** for Golem agents. This metadata is defined 
     )
     ```
 
-    There are two exported functions to query agent metadata:
+    There are two exported functions to query actor metadata:
 
-    - `HostApi.getSelfMetadata()` returns the metadata for the current agent
-    - `HostApi.getAgentMetadata(agentId: golem.AgentId)` returns `Some(HostApi.AgentMetadata)` for a specific agent given by its `AgentId`, or `None` if it does not exist
+    - `HostApi.getSelfMetadata()` returns the metadata for the current actor
+    - `HostApi.getAgentMetadata(agentId: golem.AgentId)` returns `Some(HostApi.AgentMetadata)` for a specific actor given by its `AgentId`, or `None` if it does not exist
 
     </Tabs.Tab>
     <Tabs.Tab>
     Assuming the `golemcloud/golem_sdk/api` package is imported as `@api` and `golemcloud/golem_sdk/interface/golem/core/types` is imported as `@rpcTypes`:
 
     ```moonbit
-    /// Metadata about an agent
+    /// Metadata about an actor
     pub(all) struct AgentMetadata {
       agent_id : @rpcTypes.AgentId
       agent_type_name : String?
@@ -231,59 +231,59 @@ It is possible to query **metadata** for Golem agents. This metadata is defined 
     }
     ```
 
-    There are two exported functions to query agent metadata:
+    There are two exported functions to query actor metadata:
 
-    - `@api.get_self_metadata()` returns the metadata for the current agent
-    - `@api.get_agent_metadata(agent_id : @schema.AgentId)` returns `Some(@api.AgentMetadata)` for a specific agent given by its `AgentId`, or `None` if it does not exist
+    - `@api.get_self_metadata()` returns the metadata for the current actor
+    - `@api.get_agent_metadata(agent_id : @schema.AgentId)` returns `Some(@api.AgentMetadata)` for a specific actor given by its `AgentId`, or `None` if it does not exist
 
     </Tabs.Tab>
 
 
     <Tabs.Tab>
     ```go
-    // AgentMetadata describes an agent as the host sees it.
+    // AgentMetadata describes an actor as the host sees it.
     type AgentMetadata struct {
-      // The agent ID, a UUID that Golem issues
+      // The actor ID, a UUID that Golem issues
       AgentID           AgentID
-      // The name of the agent's type. Owners without an agent type have none.
+      // The name of the actor's type. Owners without an actor type have none.
       AgentTypeName     Option[string]
-      // The incarnation of the agent: a deleted and re-created agent keeps its ID
+      // The incarnation of the actor: a deleted and re-created actor keeps its ID
       // but gets a new fingerprint
       Fingerprint       UUID
-      // Command line arguments seen by the agent
+      // Command line arguments seen by the actor
       Args              []string
-      // Environment variables seen by the agent
+      // Environment variables seen by the actor
       Env               map[string]string
-      // Configuration variables seen by the agent
+      // Configuration variables seen by the actor
       Config            map[string]string
-      // The current agent status
+      // The current actor status
       Status            AgentStatus
-      // The component revision the agent is running with
+      // The component revision the actor is running with
       ComponentRevision uint64
-      // The agent's current retry count
+      // The actor's current retry count
       RetryCount        uint64
-      // The environment the agent belongs to
+      // The environment the actor belongs to
       EnvironmentID     UUID
     }
     ```
 
-    There are two exported functions in the `golem` package to query agent metadata:
+    There are two exported functions in the `golem` package to query actor metadata:
 
-    - `golem.GetSelfMetadata()` returns `(golem.AgentMetadata, error)` for the current agent; `golem.MustGetSelfMetadata()` panics on failure instead
-    - `golem.GetAgentMetadata(id golem.AgentID)` returns the metadata for a specific agent given by its `AgentID`, and `false` if it does not exist
+    - `golem.GetSelfMetadata()` returns `(golem.AgentMetadata, error)` for the current actor; `golem.MustGetSelfMetadata()` panics on failure instead
+    - `golem.GetAgentMetadata(id golem.AgentID)` returns the metadata for a specific actor given by its `AgentID`, and `false` if it does not exist
 
     </Tabs.Tab>
 </Tabs>
 
-### Enumerate agents
+### Enumerate actors
 
-Agent enumeration is a feature of Golem available both through the public HTTP API and using the SDK.
+Actor enumeration is a feature of Golem available both through the public HTTP API and using the SDK.
 
 <Callout type="warning">
-    Enumerating agents of an agent type is a slow operation and should not be used as part of the application logic.
+    Enumerating actors of an actor type is a slow operation and should not be used as part of the application logic.
 </Callout>
 
-The following example demonstrates how to use the agent enumeration API:
+The following example demonstrates how to use the actor enumeration API:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
@@ -435,13 +435,13 @@ for md, err := range golem.GetAgents("CounterAgent", golem.GetAgentsOptions{
     </Tabs.Tab>
 </Tabs>
 
-The `precise` parameter or option enables precise mode. In this mode, Golem calculates the latest metadata for each returned agent; otherwise, it uses only the last cached values.
+The `precise` parameter or option enables precise mode. In this mode, Golem calculates the latest metadata for each returned actor; otherwise, it uses only the last cached values.
 
-### Update an agent
+### Update an actor
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
-To trigger an update for a given agent from one component version to another, use the `updateAgent` function:
+To trigger an update for a given actor from one component version to another, use the `updateAgent` function:
 
 ```typescript
 import {
@@ -460,7 +460,7 @@ updateAgent(agentId, targetRevision, "automatic")
     </Tabs.Tab>
 
     <Tabs.Tab>
-To update an agent from Effect TypeScript, pass the target revision and mode to `Agents.updateAgent`:
+To update an actor from Effect TypeScript, pass the target revision and mode to `Agents.updateAgent`:
 
 ```typescript
 import { Effect } from "effect"
@@ -478,7 +478,7 @@ const updateSelf = Effect.gen(function* () {
     </Tabs.Tab>
 
     <Tabs.Tab>
-To trigger an update for a given agent from one component version to another, use the `update_agent` function:
+To trigger an update for a given actor from one component version to another, use the `update_agent` function:
 
 ```rust
 use golem_rust::{get_self_metadata, update_agent, UpdateMode};
@@ -491,7 +491,7 @@ update_agent(&agent_id, target_component_revision, UpdateMode::Automatic)?;
     </Tabs.Tab>
 
     <Tabs.Tab>
-To trigger an update for a given agent from one component version to another, use the `updateAgent` function:
+To trigger an update for a given actor from one component version to another, use the `updateAgent` function:
 
 ```scala
 import golem.HostApi
@@ -504,7 +504,7 @@ HostApi.updateAgent(agentId, targetRevision, HostApi.UpdateMode.Automatic)
     </Tabs.Tab>
 
     <Tabs.Tab>
-To trigger an update for a given agent from one component version to another, use the `update_agent` function. Assuming the `golemcloud/golem_sdk/api` package is imported as `@api`:
+To trigger an update for a given actor from one component version to another, use the `update_agent` function. Assuming the `golemcloud/golem_sdk/api` package is imported as `@api`:
 
 ```moonbit
 let agent_id = @api.get_self_metadata().agent_id
@@ -515,7 +515,7 @@ let target_revision : UInt64 = 1
     </Tabs.Tab>
 
     <Tabs.Tab>
-To trigger an update for a given agent from one component version to another, use the `golem.UpdateAgent` function:
+To trigger an update for a given actor from one component version to another, use the `golem.UpdateAgent` function:
 
 ```go
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -530,10 +530,10 @@ if err := golem.UpdateAgent(agentID, targetRevision, golem.UpdateModeAutomatic);
     </Tabs.Tab>
 </Tabs>
 
-To learn more about updating agents, see the Agent Update section of the [agents page](/next/concepts/agents).
+To learn more about updating actors, see the Actor Update section of the [actors page](/next/concepts/agents).
 
 ### Oplog search and query
-Golem provides APIs to read and search an agent's persisted oplog.
+Golem provides APIs to read and search an actor's persisted oplog.
 
 Each oplog entry describes a recorded operation or lifecycle event. You can either read all entries or supply a search expression to return only matching entries.
 
@@ -541,7 +541,7 @@ Results are paginated. Read successive batches until `get-next` returns no batch
 
 ### Invocation context
 
-Golem associates an **invocation context** with each invocation, which contains various information depending on how the exported function was called. This context gets inherited when making further invocations via agent-to-agent communication, and it is also possible to define custom **spans** and associate custom **attributes** to it.
+Golem associates an **invocation context** with each invocation, which contains various information depending on how the exported function was called. This context gets inherited when making further invocations via actor-to-actor communication, and it is also possible to define custom **spans** and associate custom **attributes** to it.
 
 The spans are not automatically sent to any tracing system but they can be reconstructed from the oplog, for example using **oplog processor plugins**, to provide real-time tracing information.
 
@@ -566,7 +566,7 @@ const operation = Effect.gen(function* () {
 
 Use `Tracing.traceContextHeaders`, `withForwardedHeaders`, and `withInvocationParent` for explicit propagation.
 
-These Effects are intended to run inside an Effect agent handler, where the dispatcher installs the required host services.
+These Effects are intended to run inside an Effect actor handler, where the dispatcher installs the required host services.
 </Tabs.Tab>
 
     <Tabs.Tab>
@@ -737,9 +737,9 @@ To export traces, logs, and metrics to an external system, see the [Observabilit
 
 ### Key-value store
 
-Although Golem agents can store their state completely in their own memory, they can also store key-value pairs in Golem-managed storage.
+Although Golem actors can store their state completely in their own memory, they can also store key-value pairs in Golem-managed storage.
 
-This can be useful if state needs to be shared between different agents or if the size of this state is too large to be stored in memory. Storage is shared across agents and components within the same environment.
+This can be useful if state needs to be shared between different actors or if the size of this state is too large to be stored in memory. Storage is shared across actors and components within the same environment.
 
 Use a small value for shared settings. A missing key is distinct from a storage failure; do not turn every failure into a default value. The examples below write and read one greeting. Separate calls do not form a transaction.
 
@@ -924,7 +924,7 @@ Use `defer bucket.Close()` to release the handle. Closing the bucket does not de
 
 ### Blob store
 
-The blob store provides a way to store and retrieve large binary data. This can be useful for storing large files or other binary data that is too large to be stored in the agent's memory. Storage is shared across agents and components within the same environment.
+The blob store provides a way to store and retrieve large binary data. This can be useful for storing large files or other binary data that is too large to be stored in the actor's memory. Storage is shared across actors and components within the same environment.
 
 Read a bounded range instead of loading a large object into memory. Each example below opens the existing `documents` container and reads the first five bytes of `hello.txt`, which must contain at least five bytes. Start and end offsets are inclusive. Releasing a handle does not delete the stored data.
 

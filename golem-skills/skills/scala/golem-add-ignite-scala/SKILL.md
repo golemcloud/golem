@@ -1,9 +1,9 @@
 ---
 name: golem-add-ignite-scala
-description: "Using Apache Ignite from a Scala Golem agent through golem.host.Rdbms.Ignite. Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from Scala agent code."
+description: "Using Apache Ignite from a Scala Golem actor (agent) through golem.host.Rdbms.Ignite. Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from Scala actor code."
 ---
 
-# Using Apache Ignite from a Scala Agent
+# Using Apache Ignite from a Scala Actor
 
 The Scala SDK already wraps `golem:rdbms/ignite2@1.5.0` in `golem.host.Rdbms`.
 

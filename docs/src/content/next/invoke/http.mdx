@@ -2,14 +2,14 @@ import { Callout } from "nextra/components"
 
 # Invoke through the REST API
 
-The Golem REST API has endpoints for creating agents and for invoking agent methods and native tools. Each endpoint names the environment by its ID in the path. See the [Agent REST API reference](/next/rest-api/agent) for every field.
-These endpoints are direct, low-level APIs: arguments and results travel in the REST wire form described below. To expose agents to the world, define [custom HTTP APIs](/next/invoke/making-custom-apis), or call them from a program through a [bridge library](/next/invoke/bridge-libraries), which builds these requests for you.
+The Golem REST API has endpoints for creating actors and for invoking actor methods and native functions. Each endpoint names the environment by its ID in the path. See the [Agent REST API reference](/next/rest-api/agent) for every field.
+These endpoints are direct, low-level APIs: arguments and results travel in the REST wire form described below. To expose actors to the world, define [custom HTTP APIs](/next/invoke/making-custom-apis), or call them from a program through a [bridge library](/next/invoke/bridge-libraries), which builds these requests for you.
 
-## Agent IDs and keys
+## Actor IDs and keys
 
-Every agent has an agent ID, a UUID that Golem issues. The constructor parameters of an agent are its key. One key names at most one current agent of a type, the keyed agent of that key. An agent that Golem created without a key is reached only by its ID.
+Every actor has an actor ID, a UUID that Golem issues. The constructor parameters of an actor are its key. One key names at most one current actor of a type, the keyed actor of that key. An actor that Golem created without a key is reached only by its ID.
 
-## Create an agent
+## Create an actor
 
 ```
 POST /v1/runtime/envs/{environment_id}/agent-types/{agent_type_name}/agents
@@ -24,28 +24,28 @@ POST /v1/runtime/envs/{environment_id}/agent-types/{agent_type_name}/agents
 }
 ```
 
-- Without `keyed`, Golem creates a new agent without a key on each request. A request with the same `Idempotency-Key` header from the same caller returns the agent of the first request.
-- With `"keyed": true`, Golem creates the keyed agent of the parameters. The request fails with 409 when that agent already exists.
-- `config` sets local agent configuration and `env` sets environment variables of the new agent.
+- Without `keyed`, Golem creates a new actor without a key on each request. A request with the same `Idempotency-Key` header from the same caller returns the actor of the first request.
+- With `"keyed": true`, Golem creates the keyed actor of the parameters. The request fails with 409 when that actor already exists.
+- `config` sets local actor configuration and `env` sets environment variables of the new actor.
 
-The response is `201` with the `agentId` and the `agentFingerprint` of the new agent.
+The response is `201` with the `agentId` and the `agentFingerprint` of the new actor.
 
-## Upsert and look up a keyed agent
+## Upsert and look up a keyed actor
 
 ```
 POST /v1/runtime/envs/{environment_id}/agent-types/{agent_type_name}/agents/upsert
 POST /v1/runtime/envs/{environment_id}/agent-types/{agent_type_name}/agents/lookup
 ```
 
-Both take `{"parameters": …}`. `upsert` returns the keyed agent of the parameters and creates it when it does not exist. `lookup` returns the keyed agent, or 404 when it does not exist. Both return the `agentId` and the `agentFingerprint`.
+Both take `{"parameters": …}`. `upsert` returns the keyed actor of the parameters and creates it when it does not exist. `lookup` returns the keyed actor, or 404 when it does not exist. Both return the `agentId` and the `agentFingerprint`.
 
-## Invoke an agent
+## Invoke an actor
 
 ```
 POST /v1/runtime/envs/{environment_id}/agent-types/{agent_type_name}/invoke
 ```
 
-The request body selects the agent by exactly one of `agentId` or `parameters`, and names the method to call:
+The request body selects the actor by exactly one of `agentId` or `parameters`, and names the method to call:
 
 ```json
 {
@@ -56,17 +56,17 @@ The request body selects the agent by exactly one of `agentId` or `parameters`, 
 }
 ```
 
-- `parameters` are the constructor parameters and `methodParameters` the method parameters, each a record of the parameter values in declaration order. With `parameters`, the invocation upserts the keyed agent of the parameters.
-- `agentId` selects an existing agent. The invocation never creates an agent for an ID, and an unknown ID gives 404.
-- `expectedFingerprint` makes the invocation fail with 404, and run nothing, when the agent at the target is not that incarnation.
+- `parameters` are the constructor parameters and `methodParameters` the method parameters, each a record of the parameter values in declaration order. With `parameters`, the invocation upserts the keyed actor of the parameters.
+- `agentId` selects an existing actor. The invocation never creates an actor for an ID, and an unknown ID gives 404.
+- `expectedFingerprint` makes the invocation fail with 404, and run nothing, when the actor at the target is not that incarnation.
 - `mode` is `await` to wait for the method to finish, or `schedule` to enqueue the invocation and return at once. With `schedule`, `scheduleAt` (an RFC 3339 date-time) delays the invocation.
 - The `Idempotency-Key` header identifies the invocation. Golem runs an invocation with the same key once. Without a key, Golem generates one.
 
 The response carries the `agentId`, the `idempotencyKey` and, for `await`, the `result`: the method's result together with its schema graph.
 
-## Manage an agent
+## Manage an actor
 
-The management endpoints address one agent by its ID:
+The management endpoints address one actor by its ID:
 
 ```
 /v1/runtime/envs/{environment_id}/agents/{agent_id}/…
@@ -76,21 +76,21 @@ Each one takes an optional `expectedFingerprint` query parameter, with the same 
 
 ## Cancel a pending invocation
 
-Golem runs the invocations of one agent in sequence, so an invocation that has not started yet can be cancelled, identified by its idempotency key:
+Golem runs the invocations of one actor in sequence, so an invocation that has not started yet can be cancelled, identified by its idempotency key:
 
 ```
 DELETE /v1/runtime/envs/{environment_id}/agents/{agent_id}/invocations/{idempotency_key}
 ```
 
-## Invoke a native tool
+## Invoke a native function
 
 ```
 POST /v1/runtime/envs/{environment_id}/invoke-tool
 ```
 
-Select the deployed declaration with `toolName`. Omit `agentId` for a standalone invocation using the declaration's configuration. Supply an existing `agentId` to host the invocation on that agent. No consumer component or agent constructor is needed for a standalone call. The endpoint requires a bearer token and permission to invoke the declaration; a caller reachability list does not grant that permission.
+Select the deployed declaration with `toolName`. Omit `agentId` for a standalone invocation using the declaration's configuration. Supply an existing `agentId` to host the invocation on that actor. No consumer component or actor constructor is needed for a standalone call. The endpoint requires a bearer token and permission to invoke the declaration; a caller reachability list does not grant that permission.
 
-For example, suppose the declared `search` tool has a `query` command with a required `query` string positional argument and a `limit` option of type `u32` with a default. It has no other inputs or inherited options:
+For example, suppose the declared `search` function has a `query` command with a required `query` string positional argument and a `limit` option of type `u32` with a default. It has no other inputs or inherited options:
 
 ```json
 {
@@ -122,21 +122,21 @@ For example, suppose the declared `search` tool has a `query` command with a req
 }
 ```
 
-### Describe the tool and encode its input
+### Describe the function and encode its input
 
-Use `POST /v1/runtime/envs/{environment_id}/describe-tool` with `toolName` and the same optional `agentId` to get the effective deployed definition, including middleware. `commandPath` selects subcommands without the tool name; use `[]` for the root command.
+Use `POST /v1/runtime/envs/{environment_id}/describe-tool` with `toolName` and the same optional `agentId` to get the effective deployed definition, including middleware. `commandPath` selects subcommands without the function name; use `[]` for the root command.
 
-Unlike agent method parameters, a tool's `input` contains both a schema `graph` and a `value`. The input is one flat record: inherited global options and flags come first, followed by positional arguments, the tail positional list, command options, and command flags. Preserve declaration order within each group. The graph must include any referenced type definitions.
+Unlike actor method parameters, a function's `input` contains both a schema `graph` and a `value`. The input is one flat record: inherited global options and flags come first, followed by positional arguments, the tail positional list, command options, and command flags. Preserve declaration order within each group. The graph must include any referenced type definitions.
 
 Supply all fields, including defaults and absent optional values. An optional scalar option without a default uses an `option` value, even when supplied. A command with no inputs still needs a typed empty record for `await` or `schedule`. Do not send CLI argument strings or a plain JSON object such as `{"query": "durable streams", "limit": 10}`.
 
 ### Invocation modes and results
 
-- `await` waits for the tool to complete.
+- `await` waits for the function to complete.
 - `schedule` enqueues the invocation and returns without waiting. Set `scheduleAt` to an RFC 3339 date-time to delay it.
-- `lookup` observes an existing invocation without starting it. Supply its `idempotencyKey` and the same owner, tool, and command path, but omit `input` and `scheduleAt`.
+- `lookup` observes an existing invocation without starting it. Supply its `idempotencyKey` and the same owner, function, and command path, but omit `input` and `scheduleAt`.
 
-Use the `Idempotency-Key` header to identify the invocation. The response carries `agentId` and `idempotencyKey`. A completed tool result has `type: "Success"` with an optional typed `result`, or `type: "Failure"` with an `error`. Check this discriminator: a tool failure is not necessarily an HTTP error. A scheduled or pending invocation can have no result yet.
+Use the `Idempotency-Key` header to identify the invocation. The response carries `agentId` and `idempotencyKey`. A completed function result has `type: "Success"` with an optional typed `result`, or `type: "Failure"` with an `error`. Check this discriminator: a function failure is not necessarily an HTTP error. A scheduled or pending invocation can have no result yet.
 
 This endpoint does not attach byte stdin, stdout, or stderr. Use the [streaming invocation protocol](/next/stream-session-public-protocol-v1) for those streams, or the [CLI](/next/invoke/cli#byte-streams-and-invocation-controls).
 
@@ -159,4 +159,4 @@ Every value is a JSON object with a `kind` and a `value`:
     The file `test-data/rest-wire-form/v1.json` in the Golem repository lists a wire-form example of every kind, and the values that must be rejected.
 </Callout>
 
-For agent methods, the agent type's metadata supplies the parameter and result schemas. Read it with `golem agent-type get`, or through the REST API. Tool inputs and typed results carry their schema in the `graph` field alongside the encoded `value`.
+For actor methods, the actor type's metadata supplies the parameter and result schemas. Read it with `golem actor-type get`, or through the REST API. Function inputs and typed results carry their schema in the `graph` field alongside the encoded `value`.

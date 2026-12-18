@@ -1,17 +1,17 @@
 ---
 name: golem-add-secret-ts
-description: "Adding secrets to TypeScript Golem agents. Use when the user asks to add secrets, store API keys, manage sensitive config values, or use Secret<T> in TypeScript agents."
+description: "Adding secrets to TypeScript Golem actors (agents). Use when the user asks to add secrets, store API keys, manage sensitive config values, or use Secret<T> in TypeScript actors."
 ---
 
-# Adding Secrets to TypeScript Golem Agents
+# Adding Secrets to TypeScript Golem Actors
 
 ## Overview
 
-Secrets are sensitive configuration values (API keys, passwords, tokens) stored per-environment. In the TypeScript SDK a secret is just a config field marked with the `s.secret(...)` schema marker. The config value carries an opaque, log-safe `Secret<T>` handle; the plaintext is revealed only when agent code calls `.get()`.
+Secrets are sensitive configuration values (API keys, passwords, tokens) stored per-environment. In the TypeScript SDK a secret is just a config field marked with the `s.secret(...)` schema marker. The config value carries an opaque, log-safe `Secret<T>` handle; the plaintext is revealed only when actor code calls `.get()`.
 
 ## Declaring Secrets in the Config Record
 
-Wrap a sensitive field's schema with `s.secret(inner)` in the agent's `config` record. Secret markers work at any depth — including a whole nested object:
+Wrap a sensitive field's schema with `s.secret(inner)` in the actor's `config` record. Secret markers work at any depth — including a whole nested object:
 
 ```typescript
 import { z } from 'zod';
@@ -40,7 +40,7 @@ export const MyAgent = defineAgent({
 
 `this.config` is statically typed from the record: `greeting` is a `string`, `apiKey` is a `Secret<string>`, and `db.password` is a `Secret<string>` (a secret wrapping a whole object would surface as `Secret<{...}>`).
 
-## Using Secrets in Agent Code
+## Using Secrets in Actor Code
 
 Call `.get()` on a `Secret<T>` field to explicitly reveal the current plaintext:
 
@@ -99,8 +99,8 @@ secretDefaults:
 - Mark a config field secret with `s.secret(inner)` — no separate declaration; the field becomes a `Secret<T>` on `this.config`.
 - `Secret<T>` values are **not** revealed eagerly — call `.get()` to read the current plaintext (it re-reads the live value each call).
 - `Secret` handles refuse serialization, so a stray log of `this.config` cannot leak a secret.
-- Secret values are stored **per-environment**, not per-agent-instance.
+- Secret values are stored **per-environment**, not per-actor-instance.
 - Secrets are **not** stored in the `config` section of `golem.yaml` — use `secretDefaults` for dev environments only.
-- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at agent startup.
+- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at actor startup.
 - The `--type` flag accepts TypeScript type names: `string`, `s32`, `boolean`, `string[]` (if parsing as TypeScript fails, the other supported languages' type syntax is tried).
-- If the agent also needs non-secret typed config guidance, use `golem-add-config-ts` alongside this skill.
+- If the actor also needs non-secret typed config guidance, use `golem-add-config-ts` alongside this skill.

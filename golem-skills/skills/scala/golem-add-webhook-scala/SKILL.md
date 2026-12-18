@@ -1,22 +1,22 @@
 ---
 name: golem-add-webhook-scala
-description: "Using webhooks in a Scala Golem agent. Use when the user asks to create webhooks, receive webhook callbacks, integrate with webhook-driven external APIs, or generate temporary callback URLs for external services."
+description: "Using webhooks in a Scala Golem actor (agent). Use when the user asks to create webhooks, receive webhook callbacks, integrate with webhook-driven external APIs, or generate temporary callback URLs for external services."
 ---
 
-# Using Webhooks in a Scala Golem Agent
+# Using Webhooks in a Scala Golem Actor
 
 ## Overview
 
-Golem webhooks let an agent generate a public URL that, when POSTed to by an external system, delivers the request body to the agent. Under the hood, a webhook is backed by a Golem promise. Creation does not suspend the agent. For durable agents awaiting a callback, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
+Golem webhooks let an actor generate a public URL that, when POSTed to by an external system, delivers the request body to the actor. Under the hood, a webhook is backed by a Golem promise. Creation does not suspend the actor. For durable actors awaiting a callback, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
 
 This is useful for:
 - Integrating with webhook-driven APIs (payment gateways, CI/CD, GitHub, Stripe, etc.)
 - Receiving asynchronous callbacks from external services
-- Building event-driven workflows where an external system notifies the agent
+- Building event-driven workflows where an external system notifies the actor
 
 ### Prerequisites
 
-The agent type **must** be deployed via an HTTP API mount (`mount = "/..."` on `@agentDefinition` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
+The actor type **must** be deployed via an HTTP API mount (`mount = "/..."` on `@agentDefinition` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
 
 ### Related Skills
 
@@ -66,12 +66,12 @@ https://<domain>/<prefix>/<suffix>/<id>
         agents:
           OrderAgent: {}
   ```
-- **`<suffix>`** — defaults to the agent type name in `kebab-case` (e.g., `OrderAgent` → `order-agent`), customizable via `webhookSuffix`
+- **`<suffix>`** — defaults to the actor type name in `kebab-case` (e.g., `OrderAgent` → `order-agent`), customizable via `webhookSuffix`
 - **`<id>`** — a unique identifier for the specific webhook instance
 
 ## Webhook Suffix
 
-You can configure a `webhookSuffix` on the `@agentDefinition` annotation to override the default kebab-case agent name in the webhook URL:
+You can configure a `webhookSuffix` on the `@agentDefinition` annotation to override the default kebab-case actor name in the webhook URL:
 
 ```scala
 @agentDefinition(mount = "/api/orders/{id}", webhookSuffix = "/workflow-hooks")
@@ -96,7 +96,7 @@ val webhook = HostApi.createWebhook()
 val url = webhook.url
 
 // Share `url` with an external service (e.g., register it as a callback URL)
-// Awaiting can suspend the durable agent after the suspension policy delay
+// Awaiting can suspend the durable actor after the suspension policy delay
 
 val payload: Future[WebhookRequestPayload] = webhook.await()
 ```
@@ -184,9 +184,9 @@ class IntegrationAgentImpl(private val name: String) extends IntegrationAgent {
 
 ## Key Constraints
 
-- The agent **must** have an HTTP mount (`mount = "..."` on `@agentDefinition`) and be deployed via `httpApi` in `golem.yaml`
+- The actor **must** have an HTTP mount (`mount = "..."` on `@agentDefinition`) and be deployed via `httpApi` in `golem.yaml`
 - Completion is first-write-wins: duplicate POSTs return HTTP 204 without replacing the first payload; completion does not immediately invalidate the URL
 - Only `POST` requests to the webhook URL will complete the promise
-- Return the `Future` from `await()` (or a `map`/`flatMap` of it) from the agent method; do not block or detach the wait
-- A durable agent can suspend after the suspension policy delay while waiting — it survives failures, restarts, and updates
+- Return the `Future` from `await()` (or a `map`/`flatMap` of it) from the actor method; do not block or detach the wait
+- A durable actor can suspend after the suspension policy delay while waiting — it survives failures, restarts, and updates
 - JSON decoding requires an implicit `zio.blocks.schema.Schema[A]` instance (use `derives Schema` in Scala 3)

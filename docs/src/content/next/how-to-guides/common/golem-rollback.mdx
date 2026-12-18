@@ -33,7 +33,7 @@ Looks up the deployment whose version label matches `<VERSION_STRING>` and rolls
 3. **Confirm** — the CLI prompts before proceeding unless `--yes` is passed or the selected manifest environment sets `cli.autoConfirm: true`.
 4. **Apply** — the CLI sends a `DeploymentRollback` request to the server containing the current revision and the target revision. The server atomically switches the environment to the target state.
 
-If the target revision is identical to the current deployment (same deployment hash), the CLI reports "up to date" and sends no rollback request. Unless `--plan` is set, post-deploy actions still run, including actions selected by environment defaults. In particular, `--reset` can delete agents and `--redeploy-agents` can delete and recreate them even when there is no deployment diff.
+If the target revision is identical to the current deployment (same deployment hash), the CLI reports "up to date" and sends no rollback request. Unless `--plan` is set, post-deploy actions still run, including actions selected by environment defaults. In particular, `--reset` can delete actors and `--redeploy-actors` can delete and recreate them even when there is no deployment diff.
 
 ## Combining Rollback with Post-Deploy Actions
 
@@ -41,24 +41,24 @@ Rollback supports the same post-deploy flags as a normal deploy:
 
 | Flag | Description |
 |------|-------------|
-| `--update-agents <MODE>` | Update existing agents to the rolled-back component version (`auto` or `manual`) |
-| `--redeploy-agents` | Delete and recreate existing agents using the rolled-back version |
-| `--reset` | Roll back, then delete existing agents of the components in the target deployment; their state is lost, and the environment is retained |
+| `--update-actors <MODE>` | Update existing actors to the rolled-back component version (`auto` or `manual`) |
+| `--redeploy-actors` | Delete and recreate existing actors using the rolled-back version |
+| `--reset` | Roll back, then delete existing actors of the components in the target deployment; their state is lost, and the environment is retained |
 
-`--reset` does not clear guest KV buckets, domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. Application KV cleanup is separate. The rollback still restores the target deployment's component versions and API configuration. Agents are created again on invocation rather than recreated by the command.
+`--reset` does not clear guest KV buckets, domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. Application KV cleanup is separate. The rollback still restores the target deployment's component versions and API configuration. Actors are created again on invocation rather than recreated by the command.
 
 ### Examples
 
-Roll back and update all running agents automatically:
+Roll back and update all running actors automatically:
 
 ```shell
-golem deploy --revision 3 --update-agents auto --yes
+golem deploy --revision 3 --update-actors auto --yes
 ```
 
-Roll back by version and redeploy agents:
+Roll back by version and redeploy actors:
 
 ```shell
-golem deploy --version "v1.2.0" --redeploy-agents --yes
+golem deploy --version "v1.2.0" --redeploy-actors --yes
 ```
 
 ## Planning a Rollback (Dry Run)

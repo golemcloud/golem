@@ -1,13 +1,13 @@
 ---
 name: golem-add-secret-scala
-description: "Adding secrets to Scala Golem agents. Use when the user asks to add secret values, API keys, passwords, or sensitive configuration to a Scala Golem agent."
+description: "Adding secrets to Scala Golem actors (agents). Use when the user asks to add secret values, API keys, passwords, or sensitive configuration to a Scala Golem actor."
 ---
 
-# Adding Secrets to a Scala Golem Agent
+# Adding Secrets to a Scala Golem Actor
 
 ## Overview
 
-**Secrets** are sensitive configuration values (API keys, passwords, tokens) stored per-environment and accessed via `Secret[T]` from `golem.config`. They are declared inside config case classes alongside regular config fields, but the config value carries an opaque secret handle; plaintext is revealed only when agent code calls `.get`.
+**Secrets** are sensitive configuration values (API keys, passwords, tokens) stored per-environment and accessed via `Secret[T]` from `golem.config`. They are declared inside config case classes alongside regular config fields, but the config value carries an opaque secret handle; plaintext is revealed only when actor code calls `.get`.
 
 ## Declaring Secrets
 
@@ -92,10 +92,10 @@ secretDefaults:
 
 - `Secret[T]` is lazy — call `.get` to reveal the actual value
 - Each reveal pins the resolved secret revision for deterministic retries and replay; fresh `.get` calls can observe runtime updates
-- Secret values are stored per-environment, not per-agent-instance
+- Secret values are stored per-environment, not per-actor-instance
 - The `Secret[T]` companion provides an implicit `Schema` so `Schema.derived` works on parent case classes
-- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at agent startup.
+- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at actor startup.
 - Secret paths use camelCase (matching Scala field names)
 - The `--type` argument accepts Scala type names: `String`, `Int`, `Boolean`, `List[String]`, `Option[Int]` (if parsing as Scala fails, the other supported languages' type syntax is tried)
 - Use `secretDefaults` in `golem.yaml` only for development; manage production secrets via CLI
-- If the agent also needs non-secret typed config guidance, use `golem-add-config-scala` alongside this skill
+- If the actor also needs non-secret typed config guidance, use `golem-add-config-scala` alongside this skill

@@ -1,6 +1,6 @@
 ---
 name: golem-unit-test-go
-description: "Unit tests a Go Golem component natively with go test, without building or deploying. Use when adding tests to a Go agent or tool, checking agent and tool definitions for mistakes, testing agent streams, or round-tripping values through Golem's schema."
+description: "Unit tests a Go Golem component natively with go test, without building or deploying. Use when adding tests to a Go actor (agent) or function (tool), checking actor and function definitions for mistakes, testing actor streams, or round-tripping values through Golem's schema."
 ---
 
 # Unit Testing a Go Golem Component
@@ -8,7 +8,7 @@ description: "Unit tests a Go Golem component natively with go test, without bui
 A Go component's packages build natively as well as for WebAssembly, so `go test ./...` runs
 ordinary Go tests against them on the development machine. There is no Golem host in a native
 test: test the definitions, the logic and the values, and leave what talks to Golem (RPC,
-durability, key-value, blobstore, agent management, tool calls) to the integration tests (see
+durability, key-value, blobstore, actor management, function calls) to the integration tests (see
 `golem-integration-test-setup`).
 
 ```shell
@@ -17,7 +17,7 @@ go test ./...
 
 ## Check the definitions
 
-Mistakes in agent and tool declarations — an unsupported type, a bad HTTP route, an unbound tool
+Mistakes in actor and function declarations — an unsupported type, a bad HTTP route, an unbound function
 argument, a method handled twice — are reported by `golem.DefinitionErrors()`. Asserting it is
 empty catches them before `golem build`:
 
@@ -38,8 +38,8 @@ func TestDefinitionsAreValid(t *testing.T) {
 ```
 
 The check covers what the test binary registers, so it runs in the package that implements the
-agents (or one that imports it). An agent's methods are the ones it handles: a method descriptor
-without a handler is not part of the agent and is not checked.
+actors (or one that imports it). An actor's methods are the ones it handles: a method descriptor
+without a handler is not part of the actor and is not checked.
 
 ## Test the logic
 
@@ -72,7 +72,7 @@ func TestAdd(t *testing.T) {
 ## Test streams
 
 `golem.AgentStream` runs natively as an in-memory pipe, so a producer and its consumer work in a
-test as they do between agents:
+test as they do between actors:
 
 ```go
 func countUp(total int64) golem.AgentStream[string] {
@@ -116,7 +116,7 @@ func TestStateRoundTrips(t *testing.T) {
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-add-agent-go` | Declaring agents, methods and their types |
-| `golem-define-tool-go` | Declaring tools, whose mistakes `DefinitionErrors` also reports |
+| `golem-add-agent-go` | Declaring actors, methods and their types |
+| `golem-define-tool-go` | Declaring functions, whose mistakes `DefinitionErrors` also reports |
 | `golem-integration-test-setup` | Testing against a running Golem server |
 | `golem-test-crash-recovery` | Testing durable behavior across crashes and restarts |
