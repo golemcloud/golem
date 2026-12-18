@@ -1610,40 +1610,21 @@ async fn spawned_failure_removes_pending_and_allows_retry() {
 #[test]
 async fn cancelled_inline_fill_does_not_strand_waiters_or_later_callers() {
     let cache: Cache<u64, (), u64, String> = test_cache("cancelled_inline_fill");
-    let started = Arc::new(tokio::sync::Notify::new());
 
-    let owner = tokio::spawn({
-        let cache = cache.clone();
-        let started = started.clone();
-        async move {
-            cache
-                .get_or_insert_simple(&5, async move || {
-                    started.notify_one();
-                    futures::future::pending::<Result<u64, String>>().await
-                })
-                .await
-        }
-    });
-    started.notified().await;
+    let mut owner = Box::pin(cache.get_or_insert_simple(&5, async || {
+        futures::future::pending::<Result<u64, String>>().await
+    }));
+    assert!(futures::poll!(owner.as_mut()).is_pending());
 
-    // A waiter that joins the owner's fill before the owner is cancelled.
-    let waiter = tokio::spawn({
-        let cache = cache.clone();
-        async move {
-            cache
-                .get_or_insert_simple(&5, async || Ok::<u64, String>(7))
-                .await
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Polled to `Pending` while the owner's fill is running, so it waits on that fill.
+    let mut waiter = Box::pin(cache.get_or_insert_simple(&5, async || Ok::<u64, String>(7)));
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
 
-    owner.abort();
-    assert!(owner.await.unwrap_err().is_cancelled());
+    drop(owner);
 
     let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
-        .expect("a waiter must not hang on a fill whose owner was cancelled")
-        .unwrap();
+        .expect("a waiter must not hang on a fill whose owner was cancelled");
     assert_eq!(waited, Ok(7));
 
     let later = tokio::time::timeout(
@@ -1658,38 +1639,87 @@ async fn cancelled_inline_fill_does_not_strand_waiters_or_later_callers() {
 #[test]
 async fn spawned_waiter_refills_after_cancelled_inline_owner() {
     let cache: Cache<u64, (), u64, String> = test_cache("spawned_waiter_inline_owner");
-    let started = Arc::new(tokio::sync::Notify::new());
 
-    let owner = tokio::spawn({
-        let cache = cache.clone();
-        let started = started.clone();
-        async move {
-            cache
-                .get_or_insert_simple(&6, async move || {
-                    started.notify_one();
-                    futures::future::pending::<Result<u64, String>>().await
-                })
-                .await
-        }
-    });
-    started.notified().await;
+    let mut owner = Box::pin(cache.get_or_insert_simple(&6, async || {
+        futures::future::pending::<Result<u64, String>>().await
+    }));
+    assert!(futures::poll!(owner.as_mut()).is_pending());
 
-    let waiter = tokio::spawn({
-        let cache = cache.clone();
-        async move {
-            cache
-                .get_or_insert_simple_spawned(&6, || async { Ok::<u64, String>(11) })
-                .await
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut waiter =
+        Box::pin(cache.get_or_insert_simple_spawned(&6, || async { Ok::<u64, String>(11) }));
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
 
-    owner.abort();
-    assert!(owner.await.unwrap_err().is_cancelled());
+    drop(owner);
 
     let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
-        .expect("a spawned waiter must not hang on a cancelled inline fill")
-        .unwrap();
+        .expect("a spawned waiter must not hang on a cancelled inline fill");
     assert_eq!(waited, Ok(11));
+}
+
+#[test]
+async fn cancelled_inline_fill_keeps_a_newer_fill_for_the_same_key() {
+    let cache: Cache<u64, (), u64, String> = test_cache("cancelled_fill_replacement");
+
+    let mut first = Box::pin(cache.get_or_insert_simple(&8, async || {
+        futures::future::pending::<Result<u64, String>>().await
+    }));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+
+    cache.remove(&8).await;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut second = Box::pin(
+        cache.get_or_insert_simple(&8, async move || Ok::<u64, String>(rx.await.unwrap())),
+    );
+    assert!(futures::poll!(second.as_mut()).is_pending());
+
+    drop(first);
+    assert!(
+        cache.contains_key(&8).await,
+        "a cancelled fill must not remove the newer fill of the same key"
+    );
+
+    let mut later = Box::pin(cache.get_or_insert_simple(&8, async || Ok::<u64, String>(0)));
+    assert!(futures::poll!(later.as_mut()).is_pending());
+
+    tx.send(7).unwrap();
+    let (second, later) =
+        tokio::time::timeout(Duration::from_secs(5), futures::future::join(second, later))
+            .await
+            .expect("the newer fill must complete");
+    assert_eq!(second, Ok(7));
+    assert_eq!(later, Ok(7));
+}
+
+#[test]
+async fn waiters_of_a_cancelled_inline_fill_share_one_refill() {
+    let cache: Cache<u64, (), u64, String> = test_cache("cancelled_fill_coalescing");
+
+    let mut owner = Box::pin(cache.get_or_insert_simple(&9, async || {
+        futures::future::pending::<Result<u64, String>>().await
+    }));
+    assert!(futures::poll!(owner.as_mut()).is_pending());
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut first = Box::pin(
+        cache.get_or_insert_simple(&9, async move || Ok::<u64, String>(rx.await.unwrap())),
+    );
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let mut second = Box::pin(cache.get_or_insert_simple(&9, async || Ok::<u64, String>(0)));
+    assert!(futures::poll!(second.as_mut()).is_pending());
+
+    drop(owner);
+
+    // The first waiter starts the refill, and the second waits for it instead of filling.
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+
+    tx.send(7).unwrap();
+    let (first, second) =
+        tokio::time::timeout(Duration::from_secs(5), futures::future::join(first, second))
+            .await
+            .expect("the refill must complete");
+    assert_eq!(first, Ok(7));
+    assert_eq!(second, Ok(7));
 }

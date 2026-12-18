@@ -261,7 +261,9 @@ impl<
     }
 
     /// Gets a cached value for the given key. If the value is pending, it awaits it.
-    /// If the pending value fails, it returns None.
+    /// If the pending value fails, or its fill is abandoned without a result (for example
+    /// because the inline owner of the fill was cancelled), it returns None. It does not start
+    /// a fill of its own.
     pub async fn get(&self, key: &K) -> Option<V> {
         let entry = self
             .state
@@ -293,8 +295,11 @@ impl<
     /// Gets a cached value for a given key, or inserts a new one with the given async function. If a value is pending,
     /// it is awaited instead of recreating it.
     ///
-    /// The fill runs in the caller's future. When that caller is cancelled during the fill, its
-    /// pending entry is removed, and callers that were waiting for it start their own fill.
+    /// The fill runs in the caller's future. When that caller is cancelled during the fill, or
+    /// the fill panics, its pending entry is removed. Callers of this method or of
+    /// [`Self::get_or_insert_spawned`] that were waiting for it then fill again, and one of them
+    /// owns the new fill. Other ways to wait for the pending entry do not fill again; see
+    /// [`Self::get`] and [`Self::get_or_insert_pending`].
     pub async fn get_or_insert<F1, F2>(&self, key: &K, f1: F1, f2: F2) -> Result<V, E>
     where
         F1: FnOnce() -> PV,
@@ -374,9 +379,10 @@ impl<
         }
     }
 
-    /// Waits for the result of another caller's fill. Returns `None` when that fill was
-    /// abandoned without a result, for example because its inline owner was cancelled or its
-    /// fill panicked.
+    /// Waits for the result of another caller's fill. Returns `None` when an inline fill was
+    /// abandoned without a result, because its owner was cancelled or the fill panicked. A
+    /// spawned fill that panics leaves its pending entry in place, so this keeps waiting
+    /// until the entry is removed.
     ///
     /// Only the receiver is kept while waiting. The pending entry and the owner hold the
     /// remaining senders, so the channel closes once an abandoned entry is removed.
@@ -404,6 +410,14 @@ impl<
     /// Without this guarantee, a cancelled caller could leave the pending
     /// entry in the map forever, permanently blocking subsequent callers
     /// for the same key.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the spawned fill ends without a result after its pending
+    /// entry was removed, for example when the fill panics after
+    /// [`Self::remove`] removed the entry. A spawned fill that panics while
+    /// its entry is still in the map leaves that entry pending, and callers
+    /// for the key wait until the entry is removed.
     pub async fn get_or_insert_spawned<F1, F2>(&self, key: &K, f1: F1, f2: F2) -> Result<V, E>
     where
         F1: FnOnce() -> PV,
@@ -520,6 +534,9 @@ impl<
 
     /// Gets a cached value for a given key, or inserts a new one with the given async function but immediately
     /// returns the pending value. If a value is pending, it's pending value is returned immediately.
+    ///
+    /// The returned completion watch closes without a value when the fill is abandoned, for example when the
+    /// inline owner of a fill from [`Self::get_or_insert`] is cancelled. This method does not fill again.
     pub async fn get_or_insert_pending<F1, F2>(
         &self,
         key: &K,
