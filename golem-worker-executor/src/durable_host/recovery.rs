@@ -617,11 +617,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             invocation_payload,
             invocation_context,
             wallet_pin,
+            ancestors,
         } = entry;
         let agent_invocation = AgentInvocation::from_parts(
             idempotency_key,
             invocation_payload,
             invocation_context.clone(),
+            ancestors,
         );
         let kind = agent_invocation.kind();
         if agent_mode == AgentMode::Ephemeral
@@ -1147,7 +1149,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                     .exclusive_ref()?
                                     .get_public_state()
                                     .event_service()
-                                    .get_last_invocation_errors(),
+                                    .get_invocation_errors(idempotency_key),
                             },
                         });
                     }
@@ -1204,7 +1206,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                 .exclusive_ref()?
                                 .get_public_state()
                                 .event_service()
-                                .get_last_invocation_errors();
+                                .get_invocation_errors(idempotency_key);
                             return Err(WorkerExecutorError::PreviousInvocationFailed {
                                 error,
                                 stderr,

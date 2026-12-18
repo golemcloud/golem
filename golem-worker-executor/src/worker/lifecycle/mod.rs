@@ -378,6 +378,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// Starts or wakes the agent for a management resume by `requester`. The start runs in its
+    /// own task, so a request dropped once it is polled still finishes it: a stored `Resumed` or
+    /// `ResumeRequested` always gets its effect, the publish of the resume and the start or wake.
+    pub(in crate::worker) async fn start_for_resume(
+        self: Arc<Self>,
+        requester: Caller,
+    ) -> Result<(), WorkerExecutorError> {
+        tokio::spawn(Self::start_if_needed_by(self, 0, None, Some(requester)))
+            .await
+            .map_err(|error| WorkerExecutorError::runtime(format!("Resume failed: {error}")))?
+            .map(|_| ())
+    }
+
     pub async fn resume<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -444,8 +457,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     ),
                     _ => unreachable!(),
                 }
-                Self::start_if_needed_by(worker, 0, None, Some(requester)).await?;
-                Ok(())
+                worker.start_for_resume(requester).await
             }
             ResumeDecision::Reject => Err(WorkerExecutorError::invalid_request(format!(
                 "Worker {agent_id} is not suspended, interrupted, idle, or retrying",
@@ -1422,6 +1434,81 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         for key in withdrawn {
             self.publish_completion(key, Err(WorkerExecutorError::InvocationCancelled));
         }
+    }
+
+    /// Ends each due pending invocation of `keys` whose caller waits for it and whose call tree
+    /// lists an invocation that occupies the agent, as the invocation loop found them waiting:
+    /// records its cancellation
+    /// with the `ReentrantCall` rejection and gives its waiters the `reentrant-call` error. Each
+    /// key is checked again against a repaired status under the instance lock, so an entry that a
+    /// cancel withdrew or the loop started meanwhile is left alone.
+    pub(in crate::worker) async fn end_reentrant_pending_invocations(
+        &self,
+        keys: &[InvocationId],
+    ) -> Result<(), WorkerExecutorError> {
+        let ended = {
+            // The running loop must not wait for a stopping instance to join this loop.
+            let instance = self.instance.lock().await;
+            if !matches!(instance.state(), super::WorkerInstance::Running(_))
+                || self.owner_retirement_requested.is_cancelled()
+            {
+                return Ok(());
+            }
+            let status = self.get_repaired_status().await?;
+            let now = Timestamp::now_utc();
+            let agent_work_runs = self.agent_work_runs();
+            let error = WorkerExecutorError::reentrant_call(&self.owned_agent_id.agent_id);
+            let mut ended = Vec::new();
+            for key in keys {
+                let reentrant = status.pending_invocations.iter().any(|pending| {
+                    pending.has_idempotency_key(key)
+                        && pending.is_due(now)
+                        && pending.caller_waits
+                        && super::invocation_loop::occupies(
+                            &pending.ancestors_here,
+                            &status.running,
+                            agent_work_runs,
+                        )
+                });
+                if !reentrant {
+                    continue;
+                }
+                // The pair of a request that never started, as a rejection records it.
+                self.add_to_oplog(OplogEntry::cancel_pending_invocation(*key, None))
+                    .await?;
+                self.add_and_commit_oplog_internal(
+                    &instance,
+                    OplogEntry::error(
+                        None,
+                        OplogErrorKind::Invocation,
+                        Some(*key),
+                        super::outcome::recovery_agent_error(&error),
+                        OplogIndex::INITIAL,
+                        None,
+                        None,
+                        None,
+                    ),
+                    Some(WorkerCommand::WorkAvailable),
+                )
+                .await?;
+                ended.push(*key);
+            }
+            if ended.is_empty() {
+                return Ok(());
+            }
+            (ended, error)
+        };
+        let (ended, error) = ended;
+        {
+            let mut hydrated = self.hydrated_invocation_results.write().await;
+            for key in &ended {
+                hydrated.remove(key);
+            }
+        }
+        for key in &ended {
+            self.publish_completion(key, Err(error.clone()));
+        }
+        Ok(())
     }
 
     /// Withdraws validated pending work while its instance is locked against starting. A scheduled

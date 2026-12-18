@@ -131,7 +131,10 @@ impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
                 TrapType::Error { error, .. } => {
                     return Err(WorkerExecutorError::PreviousInvocationFailed {
                         error,
-                        stderr: worker.event_service().get_last_invocation_errors(),
+                        stderr: match &self.settlement.key {
+                            Some(key) => worker.event_service().get_invocation_errors(key),
+                            None => worker.event_service().get_last_invocation_errors(),
+                        },
                     });
                 }
                 TrapType::Interrupt(_) => {}
@@ -966,6 +969,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 ..
             } => Some(RetryDecision::None),
             TrapType::Error {
+                error: AgentError::ReentrantCall(_),
+                ..
+            } => Some(RetryDecision::None),
+            TrapType::Error {
                 error: AgentError::StackOverflow,
                 ..
             } => Some(RetryDecision::None),
@@ -1039,6 +1046,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             AgentError::EphemeralCannotSuspend(_) => "ephemeral-cannot-suspend",
             AgentError::ReadOnlyViolation(_) => "read-only-violation",
             AgentError::PermissionDenied(_) => "permission-denied",
+            AgentError::ReentrantCall(_) => "reentrant-call",
         }
     }
 
@@ -1527,7 +1535,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .worker()
                 .selected_method_preparation(&invocation, input, &self.state.component_metadata)
                 .await?;
-            let (idempotency_key, _, _) = invocation.into_parts();
+            let (idempotency_key, _, _, ancestors) = invocation.into_parts();
             let _boundary = self.lock_synchronized_card_event_boundary().await?;
             let wallet = self.state.owner_wallet.snapshot();
             let start_index = self
@@ -1546,6 +1554,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                         pinned_card_ids: wallet.cards.keys().copied().collect(),
                         scope_card_id: scope_card.map(|card| card.scope_card_id),
                     },
+                    ancestors,
                     selected_preparation,
                 )
                 .await?;

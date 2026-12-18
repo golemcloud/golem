@@ -137,6 +137,12 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
         result.contains(AgentRpcError.Cancelled("withdrawn")),
         cancel.contains(AgentRpcError.CannotCancelRunning("running"))
       )
+    },
+    test("an await that would wait for its own ancestor fails with reentrant-call") {
+      val invocation = handle(rawInvocation(awaitResult = () => rejected("reentrant-call", "self")))
+      for {
+        result <- failure(invocation.awaitResult())
+      } yield assertTrue(result.contains(AgentRpcError.ReentrantCall("self")))
     }
   )
 }

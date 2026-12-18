@@ -488,6 +488,7 @@ fn invoke_request(target: u128, key: u128) -> HostRequest {
         remote_agent_type: None,
         remote_agent_parameters: None,
         scope_card: None,
+        ancestors: Default::default(),
     })
 }
 
@@ -622,6 +623,7 @@ fn started(index: u64, invocation_id: InvocationId) -> FakeEntry {
                 },
                 scope_card_id: None,
             },
+            ancestors: vec![],
         }),
     )
 }

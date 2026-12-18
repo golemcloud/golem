@@ -28,6 +28,8 @@ pub struct InvocationWallet {
 pub enum InvocationWalletError {
     #[error("the child must have a lent card ID of the invocation and be bound and confined to it")]
     Child,
+    #[error("a time bound of the child has digits below a millisecond")]
+    ChildTimeBound,
     #[error("an agent invocation installs into the agent's wallet")]
     AgentInstall,
     #[error("an agent invocation holds only the issued cards that are confined to it")]
@@ -47,19 +49,8 @@ impl InvocationWallet {
         unpersisted: Vec<Card>,
         issued: Vec<Card>,
     ) -> Result<Self, InvocationWalletError> {
-        match &child {
-            Some(Card {
-                id: CardId::Lent { invocation: of, .. },
-                confinement: Some(confined),
-                bounds,
-                ..
-            }) if *of == invocation
-                && *confined == invocation
-                && bounds
-                    .iter()
-                    .any(|bound| matches!(bound, Bound::Invocation(to) if *to == invocation)) => {}
-            Some(_) => return Err(InvocationWalletError::Child),
-            None => {}
+        if let Some(child) = &child {
+            Self::check_child(&invocation, child)?;
         }
         match invocation {
             InvocationRef::Agent { .. } => {
@@ -85,6 +76,32 @@ impl InvocationWallet {
             unpersisted,
             issued,
         })
+    }
+
+    /// Whether `child` can be the child in the wallet of `invocation`: it has a lent card ID of
+    /// that invocation, it is bound and confined to it, and each of its time bounds has whole
+    /// milliseconds, the precision that the stores keep.
+    pub fn check_child(
+        invocation: &InvocationRef,
+        child: &Card,
+    ) -> Result<(), InvocationWalletError> {
+        match child {
+            Card {
+                id: CardId::Lent { invocation: of, .. },
+                confinement: Some(confined),
+                bounds,
+                ..
+            } if of == invocation
+                && confined == invocation
+                && bounds
+                    .iter()
+                    .any(|bound| matches!(bound, Bound::Invocation(to) if to == invocation)) => {}
+            _ => return Err(InvocationWalletError::Child),
+        }
+        if !child.has_whole_millisecond_time_bounds() {
+            return Err(InvocationWalletError::ChildTimeBound);
+        }
+        Ok(())
     }
 
     pub fn invocation(&self) -> &InvocationRef {

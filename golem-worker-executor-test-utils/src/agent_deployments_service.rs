@@ -26,7 +26,11 @@ use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::tool::{ToolBindingOwner, ToolDeploymentState, ToolName};
 use golem_common::model::type_id::TypeId;
+use golem_common::schema::schema_value::SecretOwner;
 use golem_common::schema::tool::DiscoveredTool;
+use golem_common::schema::{
+    NamedFieldType, SchemaGraph, SchemaType, SchemaValue, SecretValuePayload, TypedSchemaValue,
+};
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::AgentDeploymentDetails;
@@ -214,6 +218,28 @@ impl TestEnvironmentStateService {
             .entry(secret.environment_id)
             .or_default()
             .insert(secret.path.clone(), secret);
+    }
+
+    /// Deletes the secret at `path` with all its revisions, as the registry does.
+    pub fn remove_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) {
+        let removed = self
+            .agent_secrets
+            .write()
+            .unwrap()
+            .get_mut(&environment_id)
+            .and_then(|secrets| secrets.remove(path));
+        if let Some(secret) = removed {
+            self.agent_secret_history
+                .write()
+                .unwrap()
+                .retain(|(environment, id, _), _| {
+                    *environment != environment_id || *id != secret.id
+                });
+        }
     }
 
     pub fn agent_secret_revision_calls(&self) -> usize {
@@ -644,4 +670,26 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .map(|deployment| deployment.discovery.clone());
         get_accessible_tool_from_snapshot(snapshot.as_deref(), owner, tool_name)
     }
+}
+
+/// The argument `{ secret }` of a test agent method that takes a handle of the environment
+/// secret `secret`, such as `SecretHandleAgent::set_secret`.
+pub fn environment_secret_argument(secret: &AgentSecret) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
+            name: "secret".into(),
+            body: SchemaType::secret(Default::default()),
+            metadata: Default::default(),
+        }])),
+        SchemaValue::Record {
+            fields: vec![SchemaValue::Secret(SecretValuePayload {
+                secret_id: secret.id.0,
+                environment_id: secret.environment_id.0.into(),
+                owner: SecretOwner::Environment,
+                config_key: Some(secret.path.0.clone()),
+                resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                category: None,
+            })],
+        },
+    )
 }

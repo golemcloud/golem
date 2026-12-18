@@ -3985,8 +3985,11 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
         context.trace_id.clone(),
         context.trace_states.clone(),
         context.to_oplog_data(),
+        Default::default(),
+        true,
     );
     let started = OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: key,
         operation: Box::new(operation),
@@ -5365,6 +5368,7 @@ async fn add_invocation_entries(
         let bytes = golem_common::serialization::serialize(&stored).unwrap();
         let index = oplog
             .add(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::from(1_000),
                 invocation_id: Uuid::from_u128(0x100 + ordinal as u128).into(),
                 operation: Box::new(operation.clone()),
@@ -5389,6 +5393,7 @@ async fn add_invocation_entries(
         started.push(index);
         oplog
             .add(OplogEntry::PendingAgentInvocation {
+                ancestors: Default::default(),
                 timestamp: Timestamp::from(1_000),
                 not_before: None,
                 invocation_id: Uuid::from_u128(0x200 + ordinal as u128).into(),
@@ -5400,6 +5405,7 @@ async fn add_invocation_entries(
                 trace_id: golem_common::model::invocation_context::TraceId::generate(),
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
+                caller_waits: true,
             })
             .await
             .unwrap();
@@ -5628,6 +5634,7 @@ async fn pending_update_public_form_shows_the_requester() {
     .into_stored();
     raw_oplog
         .add(OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(1_000),
             not_before: None,
             invocation_id: Uuid::from_u128(0x300).into(),
@@ -5639,6 +5646,7 @@ async fn pending_update_public_form_shows_the_requester() {
             trace_id: golem_common::model::invocation_context::TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         })
         .await
         .unwrap();
@@ -5962,6 +5970,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
     }
     .into_stored();
     let raw_started = OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::from(1_000),
         invocation_id: Uuid::from_u128(0x100).into(),
         operation: Box::new(operation),

@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tracing::Instrument;
+use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -841,6 +842,7 @@ async fn slot_fork_refuses_a_missing_caller(
             target_agent_id: Some(target_id.agent_id.into()),
             environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(AuthCtx::System.into()),
+            session: Uuid::new_v4().to_string(),
             caller: None,
             ..Default::default()
         })

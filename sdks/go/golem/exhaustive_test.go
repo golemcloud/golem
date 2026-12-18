@@ -73,7 +73,7 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// client.go agentErrorToGo.
 		{"golem_agent_common", "AgentError", "client.go agentErrorToGo", 5},
 		// rpc.go rpcErrorToGo.
-		{"golem_agent_host", "RpcError", "rpc.go rpcErrorToGo", 8},
+		{"golem_agent_host", "RpcError", "rpc.go rpcErrorToGo", 9},
 		// invocation_handle.go invocationStatusFromWit.
 		{"golem_agent_host", "InvocationStatus", "invocation_handle.go invocationStatusFromWit", 10},
 		// caller.go principalFromWit: an unknown principal must never pass as anonymous.

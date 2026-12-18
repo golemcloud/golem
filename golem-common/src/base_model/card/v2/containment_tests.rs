@@ -1076,6 +1076,34 @@ fn lifetimes_flow_down_and_never_restart() {
         derive(&revoked, None, NOW, 8),
         Err(ContainmentError::SourceEnded)
     ));
+
+    let instant = |text: &str| text.parse::<Timestamp>().unwrap();
+    let whole = w
+        .card(9, &[grant], &[])
+        .derive(
+            Derivation {
+                bounds: vec![
+                    Bound::Time(instant("2030-01-02T05:06:07.008999Z")),
+                    Bound::Time(instant("1969-12-31T23:59:59.999500Z")),
+                ],
+                expires_in: Some(Duration::from_secs(3_600)),
+                ..w.derivation(&[grant], &[])
+            },
+            CardId::Stored(Uuid::from_u128(10)),
+            instant("2030-01-02T02:04:05.006789Z"),
+            &w,
+        )
+        .unwrap();
+    assert_eq!(
+        ends(&whole),
+        [
+            instant("2030-01-02T05:06:07.008Z"),
+            instant("1970-01-01T00:00:00Z"),
+            instant("2030-01-02T03:04:05.006Z"),
+        ]
+    );
+    let bytes = desert_rust::serialize_to_byte_vec(&whole).unwrap();
+    assert_eq!(desert_rust::deserialize::<Card>(&bytes).unwrap(), whole);
 }
 
 #[test]
