@@ -10,6 +10,12 @@ The homepage pairs a hand-drawn Golem with a working app. It feels like a carefu
 4. **Use contrast sparingly.** Reserve saturated orange for a decision, a small marker or a change of state. Use ink on orange. Dark panels can focus attention on a system diagram or code. Avoid glows and stacks of floating panels.
 5. **Keep the task in charge.** A product page can fill the frame. Prose sits in a centered reading column. Learn can use up to 1440px for two navigation rails and the article. Keep its search, version and theme controls visible or reachable from the mobile menu. Use the breadcrumb as its label.
 
+## Align the row
+
+Whenever two or more items sit side by side, align the first lines of their headings. Align the first lines of their body copy on a second shared line. Give corresponding actions a common baseline. Break the grid only to draw attention to something specific.
+
+Edit parallel headings together. If one wraps, try a shorter phrase that keeps the meaning. Let the tallest heading in each row determine where every body starts, so a change in screen width or font cannot stagger the copy. Once the items stack, let each heading take only the space it needs.
+
 ## Working values
 
 | Role                  | Light     | Dark      |
@@ -27,6 +33,8 @@ The homepage pairs a hand-drawn Golem with a working app. It feels like a carefu
 - On narrow screens collapse the menu at 860px and stack comparisons before text pinches. Let code and tables scroll within their own bounds. Keep reading order, theme choice and version status intact.
 
 ## Review a change
+
+Scan across each row at the headings, then again at the first line of body copy. Narrow the screen until one heading wraps. Check that the bodies and actions still line up before the layout stacks.
 
 Check that primary destinations still have direct links in the header and that the footer lists the rest of the site. A teaser on the homepage should lead to the complete page.
 
