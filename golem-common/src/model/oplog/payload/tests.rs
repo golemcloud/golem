@@ -1377,7 +1377,7 @@ fn agent_type_by_agent_id_host_payload_pair_roundtrips() {
 }
 
 #[test]
-fn rpc_agent_type_resolution_records_only_the_implementer() {
+fn rpc_agent_type_resolution_payloads_roundtrip() {
     let implemented_by = crate::model::agent::RegisteredAgentTypeImplementer {
         component_id: ComponentId::new(),
         component_revision: ComponentRevision::try_from(3_u64).unwrap(),
@@ -1389,9 +1389,22 @@ fn rpc_agent_type_resolution_records_only_the_implementer() {
         crate::model::oplog::HostRequestGolemAgentGetAgentType {
             agent_type_name: crate::model::agent::AgentTypeName("Counter".to_string()),
         },
-        crate::model::oplog::HostResponseGolemRpcAgentTypeImplementer {
-            result: Ok(Some(implemented_by)),
+        crate::model::oplog::HostResponseGolemRpcAgentTypeResolution::Implementer(
+            crate::model::oplog::HostResponseGolemRpcAgentTypeImplementer {
+                result: Ok(Some(implemented_by)),
+            },
+        ),
+    );
+    // The `End` of a resolution that a 1.6.4 executor recorded under `golem::agent::get_agent_type`.
+    assert_host_payload_pair_roundtrip::<host_functions::GolemRpcWasmRpcResolveAgentType>(
+        crate::model::oplog::HostRequestGolemAgentGetAgentType {
+            agent_type_name: crate::model::agent::AgentTypeName("Counter".to_string()),
         },
+        crate::model::oplog::HostResponseGolemRpcAgentTypeResolution::Legacy(Box::new(
+            crate::model::oplog::HostResponseGolemAgentAgentType {
+                result: Err("discovery failed".to_string()),
+            },
+        )),
     );
 }
 

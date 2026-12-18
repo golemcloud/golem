@@ -53,8 +53,10 @@ async fn restore_from_recovery_golden_file(
         if idx == 0 {
             executor
                 .store_component_with_id(
+                    &Path::new("../test-components").join(format!("{component_name}.wasm")),
                     component_name,
                     &agent_id.component_id,
+                    BTreeMap::new(),
                     &context.default_environment_id,
                 )
                 .await?;

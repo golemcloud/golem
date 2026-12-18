@@ -48,7 +48,6 @@ use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::InvocationFreshnessDisposition;
 use golem_common::model::agent::ParsedAgentId;
-use golem_common::model::agent::RegisteredAgentTypeImplementer;
 use golem_common::model::card::AgentVerb;
 use golem_common::model::card::owner::AgentOwnerLeafPattern;
 use golem_common::model::card::owner::AgentOwnerPattern;
@@ -64,8 +63,10 @@ use golem_common::model::oplog::HostPayloadPair;
 use golem_common::model::oplog::HostRequest;
 use golem_common::model::oplog::HostRequestGolemAgentGetAgentType;
 use golem_common::model::oplog::HostRequestGolemRpcActivate;
+use golem_common::model::oplog::HostResponseGolemAgentAgentType;
 use golem_common::model::oplog::HostResponseGolemRpcActivate;
 use golem_common::model::oplog::HostResponseGolemRpcAgentTypeImplementer;
+use golem_common::model::oplog::HostResponseGolemRpcAgentTypeResolution;
 use golem_common::model::oplog::HostResponseGolemRpcCreate;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::SpanFinished;
@@ -75,12 +76,13 @@ use golem_common::model::oplog::SpanStarted;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcActivate;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcNew;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcResolveAgentType;
+use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::HostRequestGolemRpcCreate;
 use golem_common::model::oplog::types::SerializableRpcError;
 use golem_common::schema::agent::AgentTypeSchema;
+use golem_common::schema::agent::RegisteredAgentTypeSchema;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
-use golem_service_base::model::component::Component;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -854,22 +856,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 }
 
-/// The target an RPC client resolved for an agent type: the recorded implementer, and the agent
-/// type schema and component metadata of the implementing component revision.
-pub(crate) struct ResolvedRpcAgentType {
-    pub implemented_by: RegisteredAgentTypeImplementer,
-    pub agent_type: AgentTypeSchema,
-    pub component: Component,
-}
-
-/// Durably selects the implementer of `agent_type_name` for an RPC client or agent id. The `End` records
-/// only the implementer, never the agent type schema. Live and replay both load the schema from
-/// the metadata of the recorded component revision, so a completed resolution never consults
+/// Durably selects the implementer of `agent_type_name` for an RPC client or agent id. The `End`
+/// records only the implementer, never the agent type schema. Live and replay both load the schema
+/// from the metadata of the recorded component revision, so a completed resolution never consults
 /// current discovery again.
+///
+/// 1.6.4 executors recorded this resolution as the reflection call
+/// `golem::agent::get_agent_type`, with the full schema in its `End`. Replay claims such a `Start`
+/// too and returns its recorded schema, and the live completion of an incomplete one records the
+/// full schema again, so the history stays in the shape its `Start` names.
 pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     agent_type_name: &AgentTypeName,
-) -> anyhow::Result<Option<ResolvedRpcAgentType>> {
+) -> anyhow::Result<Option<RegisteredAgentTypeSchema>> {
     let mut handle = DurableCallSession::<GolemRpcWasmRpcResolveAgentType, NotCancellable>::start(
         ctx,
         HostRequestGolemAgentGetAgentType {
@@ -880,10 +879,20 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
     .await?;
 
     let response = 'result: {
+        let mut legacy_start = false;
         if !handle.is_live() {
             match handle.replay(ctx).await? {
                 CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                CallReplayOutcome::Incomplete(live) => handle = live,
+                CallReplayOutcome::Incomplete(live) => {
+                    handle = live;
+                    legacy_start = matches!(
+                        ctx.state.oplog.read(handle.start_index()).await?,
+                        OplogEntry::Start {
+                            function_name: HostFunctionName::GolemAgentGetAgentType,
+                            ..
+                        }
+                    );
+                }
             }
         }
 
@@ -899,7 +908,6 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
                     agent_type_name,
                 )
                 .await
-                .map(|registered| registered.map(|registered| registered.implemented_by))
                 .map_err(|err| err.to_string());
             match handle
                 .try_trigger_retry_or_loop(ctx, &result, |_| HostFailureKind::Transient)
@@ -909,13 +917,44 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
                 InternalRetryResult::RetryInternally => continue,
             }
         };
-        handle
-            .complete(ctx, HostResponseGolemRpcAgentTypeImplementer { result })
-            .await?
+        let response = if legacy_start {
+            HostResponseGolemRpcAgentTypeResolution::Legacy(Box::new(
+                HostResponseGolemAgentAgentType { result },
+            ))
+        } else {
+            HostResponseGolemRpcAgentTypeResolution::Implementer(
+                HostResponseGolemRpcAgentTypeImplementer {
+                    result: result
+                        .map(|registered| registered.map(|registered| registered.implemented_by)),
+                },
+            )
+        };
+        handle.complete(ctx, response).await?
     };
 
-    let Some(implemented_by) = response.result.map_err(|err| anyhow::anyhow!(err))? else {
-        return Ok(None);
+    let implemented_by = match response {
+        HostResponseGolemRpcAgentTypeResolution::Legacy(legacy) => {
+            let registered = legacy.result.map_err(|err| anyhow::anyhow!(err))?;
+            if let Some(registered) = &registered
+                && registered.agent_type.type_name != *agent_type_name
+            {
+                return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    format!("End of the {agent_type_name} agent type resolution"),
+                    format!(
+                        "End with the {} agent type schema",
+                        registered.agent_type.type_name
+                    ),
+                )
+                .into());
+            }
+            return Ok(registered);
+        }
+        HostResponseGolemRpcAgentTypeResolution::Implementer(implementer) => {
+            match implementer.result.map_err(|err| anyhow::anyhow!(err))? {
+                Some(implemented_by) => implemented_by,
+                None => return Ok(None),
+            }
+        }
     };
     let component = ctx
         .component_service()
@@ -934,9 +973,8 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
                 implemented_by.component_revision
             )
         })?;
-    Ok(Some(ResolvedRpcAgentType {
-        implemented_by,
+    Ok(Some(RegisteredAgentTypeSchema {
         agent_type,
-        component,
+        implemented_by,
     }))
 }

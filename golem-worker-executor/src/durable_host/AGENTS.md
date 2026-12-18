@@ -25,7 +25,9 @@ name, owner, optional request payload). *Observe* is the guest reading the resul
   claiming exists only to route concurrent completions to the right awaiter; a `Start` that does
   not exist in history is a divergence error, not something to skip past. Actual protocol
   parents retain their own identities, including `<scope:transaction>` for RDBMS; generic
-  batched scopes do not exist. A claim never falls back to a differently named sibling.
+  batched scopes do not exist. A claim never falls back to a differently named sibling. The
+  only exception is the RPC agent type resolution, which also claims the
+  `golem::agent::get_agent_type` `Start` that 1.6.4 executors recorded for it.
 - **Observe**: the guest's consumption of a completion is recorded by `CompletionDelivered` /
   `CompletionDiscarded` as the tail operation of the host function
   (`supersede_prior_completion_delivery` hard-errors otherwise). This applies to accessor

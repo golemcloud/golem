@@ -854,6 +854,51 @@ impl TryFrom<HostResponse> for HostResponseGolemRpcScheduledInvocationCompat {
     }
 }
 
+/// The recorded result of an RPC agent type resolution. 1.6.4 executors recorded
+/// the resolution as the reflection call `golem::agent::get_agent_type`, whose `End` holds the full
+/// agent type schema (`Legacy`). Later executors record only the selected implementer
+/// (`Implementer`). Replay accepts both; a new resolution always records `Implementer`, and the
+/// live completion of an incomplete legacy `Start` records `Legacy`, so each `End` matches its
+/// `Start`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostResponseGolemRpcAgentTypeResolution {
+    Implementer(HostResponseGolemRpcAgentTypeImplementer),
+    Legacy(Box<HostResponseGolemAgentAgentType>),
+}
+
+impl From<HostResponseGolemRpcAgentTypeResolution> for HostResponse {
+    fn from(value: HostResponseGolemRpcAgentTypeResolution) -> Self {
+        match value {
+            HostResponseGolemRpcAgentTypeResolution::Implementer(value) => value.into(),
+            HostResponseGolemRpcAgentTypeResolution::Legacy(value) => (*value).into(),
+        }
+    }
+}
+
+impl TryFrom<HostResponse> for HostResponseGolemRpcAgentTypeResolution {
+    type Error = String;
+
+    fn try_from(value: HostResponse) -> Result<Self, Self::Error> {
+        match value {
+            HostResponse::GolemRpcAgentTypeImplementer(value) => Ok(Self::Implementer(value)),
+            HostResponse::GolemAgentAgentType(value) => Ok(Self::Legacy(Box::new(value))),
+            other => Err(format!(
+                "Expected GolemRpcAgentTypeImplementer or GolemAgentAgentType, got {other:?}"
+            )),
+        }
+    }
+}
+
+impl crate::schema::FromSchema for HostResponseGolemRpcAgentTypeResolution {
+    fn from_value(
+        value: &crate::schema::SchemaValue,
+    ) -> Result<Self, crate::schema::FromSchemaError> {
+        // A typed value arrives under the `resolve-agent-type` function name, which only ever
+        // records the implementer. Legacy values arrive under `golem::agent::get_agent_type`.
+        HostResponseGolemRpcAgentTypeImplementer::from_value(value).map(Self::Implementer)
+    }
+}
+
 pub trait HostPayloadPair: Send + 'static {
     type Req: Into<HostRequest> + TryFrom<HostRequest, Error = String> + Send + 'static;
     type Resp: Into<HostResponse> + TryFrom<HostResponse, Error = String> + Send + 'static;
@@ -1087,7 +1132,7 @@ pub mod host_functions {
         (SocketsUdpPermissionCheck => "sockets::udp::permissions", "check", SocketsUdpPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (GolemPermissionsSelfWallet => "golem::permissions::wallet", "self-wallet", NoInput, PermissionWallet),
         (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion),
-        (GolemRpcWasmRpcResolveAgentType => "golem::rpc::wasm-rpc", "resolve-agent-type", GolemAgentGetAgentType, GolemRpcAgentTypeImplementer)
+        (GolemRpcWasmRpcResolveAgentType => "golem::rpc::wasm-rpc", "resolve-agent-type", GolemAgentGetAgentType, GolemRpcAgentTypeResolution)
     }
 }
 

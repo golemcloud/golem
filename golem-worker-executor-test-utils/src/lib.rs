@@ -1744,19 +1744,27 @@ impl TestWorkerExecutor {
             .await
     }
 
+    /// Stores the component at `source_path` under `name` with the given id, as the first
+    /// revision. Agent types without an entry in `agent_type_provision_configs` get the default
+    /// test provisioning, with a new initial permission card.
     pub async fn store_component_with_id(
         &self,
+        source_path: &Path,
         name: &str,
         component_id: &ComponentId,
+        agent_type_provision_configs: BTreeMap<
+            golem_common::model::agent::AgentTypeName,
+            golem_common::base_model::component_metadata::AgentTypeProvisionConfig,
+        >,
         environment_id: &EnvironmentId,
     ) -> anyhow::Result<Component> {
-        let source_path = self.deps.component_directory.join(format!("{name}.wasm"));
         self.deps
             .component_writer
             .add_component_with_id(
-                &source_path,
+                source_path,
                 component_id,
                 name,
+                agent_type_provision_configs,
                 *environment_id,
                 self.context.application_id,
                 self.context.account_id,
@@ -2949,6 +2957,63 @@ pub async fn agent_oplog_length(
             &owned_agent_id.agent_id.to_redis_key(),
         )
         .await?)
+}
+
+/// The entries of the agent's durable oplog as stored, with their oplog indexes, read without
+/// going through any executor.
+pub async fn agent_oplog_entries(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    Ok(storage
+        .read(
+            "oplog",
+            "test_read",
+            "entry",
+            IndexedStorageNamespace::OpLog {
+                agent_id: owned_agent_id.agent_id(),
+                agent_mode: AgentMode::Durable,
+            },
+            &owned_agent_id.agent_id.to_redis_key(),
+            0,
+            i64::MAX as u64,
+        )
+        .await?)
+}
+
+/// Writes `entries`, as [`agent_oplog_entries`] returns them, into the agent's empty durable
+/// oplog. It restores the entries only: no shard epoch, no status record and no payload stored
+/// outside the oplog, so the executor rebuilds the agent's state from the entries. The storage
+/// is reached as by [`take_agent_oplog_over_at_epoch`], so no executor may run on it meanwhile.
+pub async fn restore_agent_oplog(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    entries: &[(u64, Vec<u8>)],
+) -> anyhow::Result<()> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    let namespace = IndexedStorageNamespace::OpLog {
+        agent_id: owned_agent_id.agent_id(),
+        agent_mode: AgentMode::Durable,
+    };
+    let key = owned_agent_id.agent_id.to_redis_key();
+    for (id, entry) in entries {
+        storage
+            .append(
+                "oplog",
+                "test_restore",
+                "entry",
+                namespace.clone(),
+                &key,
+                *id,
+                entry.clone(),
+                None,
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 fn apply_sqlite_storage_config(

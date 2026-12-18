@@ -19,6 +19,12 @@ explicitly revised, **do not perform backward-compatibility work**.
   data. If a task appears to require backward compatibility, treat it as conflicting with this
   repository policy rather than implementing it.
 
+One approved exception exists on the 1.6.x branch: the worker executor replays the RPC agent type
+resolution that 1.6.4 executors recorded as `golem::agent::get_agent_type`, so histories that
+contain it keep replaying after a 1.6.x patch upgrade. It covers this one contract and upgrades
+only, not rollback or executors of mixed versions. Do not extend it to other contracts without a
+new approval.
+
 ## Prerequisites
 
 - **Rust**: Latest stable toolchain via rustup, with `wasm32-wasip2` target
