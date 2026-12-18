@@ -5,7 +5,7 @@ import { processOutput } from "./process.ts"
 
 export const packageRoot = fileURLToPath(new URL(".", import.meta.url))
 export const setupInstruction =
-  "Run npm --prefix semantic-lint ci from the repository root (or cargo make setup-semantic-lint), then reload Amp configuration."
+  "Run npm --prefix semantic-lint ci from the repository root (or cargo make semantic-lint-setup), then reload Amp configuration."
 export const astGrepVersion = "ast-grep 0.51.4"
 
 export async function checkSetup(root = packageRoot): Promise<void> {

@@ -11,10 +11,13 @@ extend = [{ path = "Makefile.sdk-validation.toml" }, { path = "Makefile.main-val
 # - `cargo make clean --dry-run`: previews cache cleanup without running golem clean or deleting files
 # - `cargo make check`: runs rustfmt and clippy checks without applying any fix
 # - `cargo make fix`: runs rustfmt and clippy checks and applies fixes
-# - `cargo make setup-semantic-lint`: installs the locked local Node dependencies and verifies ast-grep
-# - `cargo make semantic-lint prepare`: prepares scoped lint evidence without model calls; see semantic-lint/README.md
-# - `cargo make check-semantic-lint`: validates the semantic linter, rules and fixtures without model calls
-# - `cargo make check-semantic-lint-plugin`: checks the Amp adapter types and loads plugins in a fresh CLI process
+# - `cargo make semantic-lint-setup`: installs the locked local Node dependencies and verifies ast-grep
+# - `cargo make semantic-lint-validate-rules`: validates YAML configuration and syntax selectors
+# - `cargo make semantic-lint-explain --file PATH`: explains applicable rules and resolved settings
+# - `cargo make semantic-lint-test-rules`: tests selectors and evidence completeness against fixtures
+# - `cargo make semantic-lint-prepare`: prepares scoped lint evidence without model calls; see semantic-lint/README.md
+# - `cargo make semantic-lint-test-tooling`: checks the implementation, rules and fixtures without model calls
+# - `cargo make semantic-lint-verify-amp`: checks the Amp adapter types and loads plugins in a fresh CLI process
 # - `cargo make unit-tests`: runs unit tests only
 # - `cargo make js-guest-tests`: bundles fresh SDK fixture sources and runs process-free JS guest tests; see golem-js-guest-tests/README.md
 # - `cargo make prepare-js-guest-tests`: prepares only the JS bundles for native test iteration
@@ -3246,7 +3249,7 @@ description = "Builds representative components and assembles a local size and r
 command = "cargo"
 args = ["run", "--package", "golem-size-analysis", "--", "report", "--out", "tmp/component-size-report", "${@}"]
 
-[tasks.setup-semantic-lint]
+[tasks.semantic-lint-setup]
 description = "Install locked semantic-lint dependencies and verify local ast-grep; no inference"
 script_runner = "@duckscript"
 script = '''
@@ -3255,20 +3258,35 @@ exec --fail-on-error node semantic-lint/setup.ts
 echo "In Amp, use Reload Configuration (thread: reload configuration). Setup does not reload an existing session."
 '''
 
-[tasks.semantic-lint]
-description = "Prepare scoped lint evidence without model calls (use --help for options)"
+[tasks.semantic-lint-validate-rules]
+description = "Validate semantic lint YAML configuration and syntax selectors; no inference"
 command = "node"
-args = ["semantic-lint/cli.ts", "${@}"]
+args = ["semantic-lint/cli.ts", "validate", "${@}"]
 
-[tasks.check-semantic-lint]
-description = "Validate semantic lint rules, fixtures and orchestration without model calls"
+[tasks.semantic-lint-explain]
+description = "Explain applicable semantic lint rules and resolved settings (requires --file PATH); no inference"
+command = "node"
+args = ["semantic-lint/cli.ts", "explain", "${@}"]
+
+[tasks.semantic-lint-test-rules]
+description = "Test semantic lint selectors and evidence completeness against fixtures; no inference"
+command = "node"
+args = ["semantic-lint/cli.ts", "fixtures", "${@}"]
+
+[tasks.semantic-lint-prepare]
+description = "Prepare scoped semantic lint evidence from a Git snapshot; no inference"
+command = "node"
+args = ["semantic-lint/cli.ts", "prepare", "${@}"]
+
+[tasks.semantic-lint-test-tooling]
+description = "Check implementation types, formatting, lint and tests, plus rules and fixtures; no inference"
 script_runner = "@duckscript"
 script = '''
 exec --fail-on-error node semantic-lint/setup.ts
 exec --fail-on-error npm --prefix semantic-lint run check
 '''
 
-[tasks.check-semantic-lint-plugin]
+[tasks.semantic-lint-verify-amp]
 description = "Check the Amp adapter against installed API types and load plugins in a fresh CLI process; no lint inference"
 script_runner = "@duckscript"
 script = '''

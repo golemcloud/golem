@@ -19,13 +19,18 @@ The pinned `@ast-grep/cli` npm package supplies ast-grep 0.51.4 locally. Keep np
 The repository's cargo-make tasks are optional wrappers:
 
 ```sh
-cargo make setup-semantic-lint
-cargo make semantic-lint prepare --mode staged
-cargo make check-semantic-lint
-cargo make check-semantic-lint-plugin
+cargo make semantic-lint-setup
+cargo make semantic-lint-validate-rules
+cargo make semantic-lint-explain --file cli/golem-cli/src/command_handler/deploy.rs
+cargo make semantic-lint-test-rules
+cargo make semantic-lint-prepare --mode staged
+cargo make semantic-lint-test-tooling
+cargo make semantic-lint-verify-amp
 ```
 
-`setup-semantic-lint` runs the locked npm install and verifies the scanner. `semantic-lint` forwards arguments to the Node CLI. `check-semantic-lint` checks types, formatting, lint, tests, YAML and fixtures. `check-semantic-lint-plugin` requires Amp, checks the adapter against the installed Plugin API declarations and loads plugins in a fresh CLI process. Neither setup nor that fresh process reloads a running Amp session: use **Reload Configuration** (`thread: reload configuration`) there. The equivalent direct plugin check is `node semantic-lint/check-plugin.ts --load`.
+Each action is an explicit task in `Makefile.toml`, grouped by the `semantic-lint-` prefix. `semantic-lint-setup` runs the locked npm install and verifies the scanner. `semantic-lint-validate-rules` checks YAML and selectors; `semantic-lint-explain` shows resolved settings; `semantic-lint-test-rules` tests selection and completeness against fixtures; `semantic-lint-prepare` collects source evidence. These tasks bridge to the Node CLI and forward additional arguments.
+
+`semantic-lint-test-tooling` checks implementation types, formatting, lint and tests, and also runs rule validation and fixtures. `semantic-lint-verify-amp` requires Amp, checks the adapter against the installed Plugin API declarations and loads plugins in a fresh CLI process. Neither setup nor that fresh process reloads a running Amp session: use **Reload Configuration** (`thread: reload configuration`) there. The equivalent direct plugin check is `node semantic-lint/check-plugin.ts --load`.
 
 These commands make **no model calls**. The CLI commands print JSON. `explain` shows applicability, expanded context definitions, resolved execution settings and calibration hashes without collecting source. `prepare` collects evidence; redirect stdout to retain the bundle. The Amp tool saves it automatically before inference. Plugin discovery does not install dependencies or require them to register the tool; execution reports the setup command if dependencies are missing or stale.
 
@@ -34,10 +39,10 @@ Both `cli.ts` and `amp.ts` call `prepare.ts` and use the same configuration, sel
 ## Select a source snapshot
 
 ```sh
-cargo make semantic-lint prepare --mode worktree
-cargo make semantic-lint prepare --mode staged
-cargo make semantic-lint prepare --mode range --base HEAD~3 --head HEAD
-cargo make semantic-lint prepare --mode pr --pr 4951
+cargo make semantic-lint-prepare --mode worktree
+cargo make semantic-lint-prepare --mode staged
+cargo make semantic-lint-prepare --mode range --base HEAD~3 --head HEAD
+cargo make semantic-lint-prepare --mode pr --pr 4951
 ```
 
 - `worktree` compares HEAD (or `--base`) with working-tree contents, including staged, unstaged and untracked files. It reads the final working-tree version, not an intermediate staged version.
@@ -168,4 +173,4 @@ Jev consumes Amp usage/credits; reasoning follows normal linked-subscription/cre
 
 Add fixtures under `fixtures/` with `name`, `rule`, candidate `path`, `sources`, optional `baseSources`, expected `candidates`, expected `incomplete` and provisional `policyLabel`. Source maps are the complete fixture filesystem; undeclared source is never read from disk. Include compliance, violations, justified exceptions and insufficient evidence. Fixture commands exercise selectors and completeness, not semantic accuracy. Have a human validate labels before model evaluation.
 
-Run `cargo make check-semantic-lint` (or `npm --prefix semantic-lint run check`) after changes. It covers real selectors/fixtures, disposable Git snapshot tests and mocked model orchestration. Run `cargo make check-semantic-lint-plugin` when changing the adapter to check the installed Amp API too. All dependencies belong to this private npm package; production and the std-only dev-tools workspace remain unaffected. Paid inference and agent-skill evaluations require separate explicit authorization.
+Run `cargo make semantic-lint-test-rules` for rule selection and completeness checks. After implementation changes, run `cargo make semantic-lint-test-tooling` (or `npm --prefix semantic-lint run check`); it also covers disposable Git snapshot tests and mocked model orchestration. Run `cargo make semantic-lint-verify-amp` when changing the adapter to check the installed Amp API too. All dependencies belong to this private npm package; production and the std-only dev-tools workspace remain unaffected. Paid inference and agent-skill evaluations require separate explicit authorization.
