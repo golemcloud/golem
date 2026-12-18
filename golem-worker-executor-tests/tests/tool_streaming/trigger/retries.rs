@@ -241,7 +241,6 @@ async fn pending_bound_tool_trigger_retries_and_repairs_with_the_same_identity(
     assert_eq!(http.effects.load(Ordering::SeqCst), 0);
     let child: InvocationId = gate.accepted.lock().unwrap()[0]
         .idempotency_key
-        .clone()
         .unwrap()
         .into();
     assert!(before.invocation(&child).started.is_empty());
@@ -364,8 +363,23 @@ async fn pending_bound_tool_trigger_exhaustion_leaves_start_incomplete(
     );
     assert!(gate.accepted.lock().unwrap().is_empty());
     assert_eq!(http.effects.load(Ordering::SeqCst), 0);
+    let method_starts = history.method_starts("trigger_scalar");
+    assert_eq!(method_starts.len(), 1);
+    let PublicOplogEntry::AgentInvocationStarted(started) = &method_starts[0].entry else {
+        unreachable!()
+    };
+    let invocation = history.invocation(&started.invocation_id);
+    assert!(
+        invocation.terminals.is_empty(),
+        "a host-call trap does not record a method terminal"
+    );
+    assert!(
+        invocation.settled.is_empty(),
+        "the trapped invocation remains unfinished for reconstruction"
+    );
     OplogShape::of(&history)
         .crashed_during(start)
+        .in_flight(&started.invocation_id)
         .ensure_settled()?;
     Ok(())
 }

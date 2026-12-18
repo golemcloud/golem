@@ -2138,14 +2138,14 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
 
     assert_eq!(
         service
-            .read_cached_status(&owned_agent_id, first)
+            .read_cached_status(&owned_agent_id, first, AgentMode::Durable)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         service
-            .read_cached_status(&owned_agent_id, second)
+            .read_cached_status(&owned_agent_id, second, AgentMode::Durable)
             .await
             .unwrap(),
         Some(second_status.clone())
@@ -2367,7 +2367,7 @@ fn stream_session_completion_survives_recent_invocation_result_eviction() {
         (OplogIndex::INITIAL, OplogEntry::recovery_succeeded()),
         (
             OplogIndex::from_u64(2),
-            OplogEntry::cancel_pending_invocation(key),
+            OplogEntry::cancel_pending_invocation(key, None),
         ),
     ]);
     invocation_pair(&mut entries, 3, &test_invocation_id("later-one".into()));

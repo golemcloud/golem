@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, HashMap};
 use crate::base_model::OplogIndex;
 use crate::model::component::PluginPriority;
 use crate::model::oplog::{
-    HostStreamKind, LogLevel, OplogCursor, OplogErrorKind, OplogScan, OplogScanAllowance,
-    PluginInstallationDescription, PublicTypedAgentConfigEntry,
+    HostStreamKind, LogLevel, OplogCursor, OplogErrorKind, OplogRevisionScan, OplogScan,
+    OplogScanAllowance, PluginInstallationDescription, PublicTypedAgentConfigEntry,
 };
 
 fn decode_attachment_observation(
@@ -94,6 +94,30 @@ impl From<OplogCursor> for golem_api_grpc::proto::golem::worker::OplogCursor {
             next_oplog_index: value.next_oplog_index,
             current_component_revision: value.current_component_revision,
             query_hash: value.query_hash,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::OplogRevisionScan> for OplogRevisionScan {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::worker::OplogRevisionScan,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            next_oplog_index: OplogIndex::from_u64(value.next_oplog_index),
+            component_revision: value.component_revision.try_into().map_err(|error| {
+                format!("Invalid component revision in the revision scan: {error}")
+            })?,
+        })
+    }
+}
+
+impl From<OplogRevisionScan> for golem_api_grpc::proto::golem::worker::OplogRevisionScan {
+    fn from(value: OplogRevisionScan) -> Self {
+        Self {
+            next_oplog_index: value.next_oplog_index.as_u64(),
+            component_revision: value.component_revision.get(),
         }
     }
 }

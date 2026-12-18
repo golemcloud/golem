@@ -65,7 +65,8 @@ use golem_common::model::environment::{
 };
 use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::oplog::{
-    AgentLogLine, AgentLogPageEntry, OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    AgentLogLine, AgentLogPageEntry, OplogInclude, OplogRevisionScan, PublicOplogEntryWithIndex,
+    PublicOplogPageEntry,
 };
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
@@ -884,22 +885,9 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 match entry {
                     AgentLogPageEntry::Line(line) => result.push(line),
                     AgentLogPageEntry::Omitted(omitted) => {
-                        let entry = client
-                            .get_oplog_entry(
-                                &agent_id.environment_id.0,
-                                &agent_id.agent_id.0,
-                                omitted.oplog_index.as_u64(),
-                                None,
-                                None,
-                                None,
-                            )
-                            .await
-                            .map_err(|e| {
-                                anyhow!(
-                                    "get_oplog_entry failed for agent {agent_id}, oplog index {}: {e}",
-                                    omitted.oplog_index
-                                )
-                            })?;
+                        let entry =
+                            read_oplog_entry(&client, agent_id, omitted.oplog_index, None, None)
+                                .await?;
                         result.extend(AgentLogLine::from_oplog_entry(entry));
                     }
                 }
@@ -1528,26 +1516,55 @@ async fn full_oplog_entries(
         match page_entry {
             PublicOplogPageEntry::Included(entry) => result.push(entry),
             PublicOplogPageEntry::Omitted(omitted) => result.push(
-                client
-                    .get_oplog_entry(
-                        &agent_id.environment_id.0,
-                        &agent_id.agent_id.0,
-                        omitted.oplog_index.as_u64(),
-                        Some(omitted.component_revision.into()),
-                        include,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| {
-                        anyhow!(
-                            "get_oplog_entry failed for agent {agent_id}, oplog index {}: {e}",
-                            omitted.oplog_index
-                        )
-                    })?,
+                read_oplog_entry(
+                    client,
+                    agent_id,
+                    omitted.oplog_index,
+                    Some(omitted.component_revision),
+                    include,
+                )
+                .await?,
             ),
         }
     }
     Ok(result)
+}
+
+/// Reads one oplog entry in full. A read whose scan for the component revision spends the
+/// server's allowance gives no entry; the next read continues the scan where it stopped.
+async fn read_oplog_entry(
+    client: &impl WorkerClient,
+    agent_id: &OwnedAgentId,
+    oplog_index: OplogIndex,
+    component_revision: Option<ComponentRevision>,
+    include: Option<&OplogInclude>,
+) -> anyhow::Result<PublicOplogEntryWithIndex> {
+    let mut revision_scan: Option<OplogRevisionScan> = None;
+    loop {
+        let point = revision_scan.map(|point| point.to_string());
+        let read = client
+            .get_oplog_entry(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                oplog_index.as_u64(),
+                component_revision.map(Into::into),
+                include,
+                None,
+                point.as_deref(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "get_oplog_entry failed for agent {agent_id}, oplog index {oplog_index}: {e}"
+                )
+            })?;
+        match read.entry {
+            Some(entry) => return Ok(entry),
+            None => revision_scan = Some(read.revision_scan),
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

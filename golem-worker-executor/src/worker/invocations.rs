@@ -76,14 +76,21 @@ pub struct InvocationListEntry {
 }
 
 impl InvocationListEntry {
-    /// The entry of an invocation with a result. A retry marker of an invocation that no longer
-    /// runs is the result of exhausted retries.
-    fn of_result(key: InvocationId, position: InvocationResultPosition) -> Self {
+    /// The entry of an invocation with a result. A retry marker only proves exhausted retries
+    /// when the status includes it and the invocation no longer runs.
+    fn of_result(
+        key: InvocationId,
+        position: InvocationResultPosition,
+        status: &AgentStatusRecord,
+    ) -> Self {
         Self {
             key,
             request_index: position.request,
             state: match position.end {
                 InvocationEnd::Completed => InvocationState::Completed,
+                InvocationEnd::Retrying if position.terminal > status.oplog_idx => {
+                    InvocationState::Retrying
+                }
                 InvocationEnd::Failed | InvocationEnd::Retrying => InvocationState::Failed,
                 InvocationEnd::Cancelled => InvocationState::Cancelled,
                 InvocationEnd::BackgroundFailed { .. } => InvocationState::BackgroundFailed,
@@ -763,7 +770,7 @@ pub(crate) fn merge_invocations(
 ) -> Vec<InvocationListEntry> {
     let mut entries: Vec<InvocationListEntry> = Vec::new();
     for running in status.running.executing() {
-        if answered(&results, running.key()) {
+        if answered(&results, running.key(), status.oplog_idx) {
             continue;
         }
         results.remove(running.key());
@@ -771,8 +778,8 @@ pub(crate) fn merge_invocations(
             entries.push(entry);
         }
     }
-    // Any result of a key that does not run answers for it, a retry marker included: that
-    // marker is the result of exhausted retries, and the queued duplicate is discarded.
+    // An indexed result also supersedes a queued duplicate. A retry marker newer than the
+    // status describes a retry in progress, not the exhaustion of its retries.
     for pending in &status.pending_invocations {
         if let Some(key) = pending.idempotency_key
             && !results.contains_key(&key)
@@ -782,7 +789,7 @@ pub(crate) fn merge_invocations(
         }
     }
     for (key, position) in results {
-        entries.push(InvocationListEntry::of_result(key, position));
+        entries.push(InvocationListEntry::of_result(key, position, status));
     }
     // A standalone owner's permanent startup failure can precede the invocation's start.
     // Unlike an ordinary agent, it cannot recover to execute the accepted work later.
@@ -809,11 +816,15 @@ pub(crate) fn merge_invocations(
     entries
 }
 
-/// Whether `key` has a result other than a retry marker.
-fn answered(results: &HashMap<InvocationId, InvocationResultPosition>, key: &InvocationId) -> bool {
-    results
-        .get(key)
-        .is_some_and(|position| position.end != InvocationEnd::Retrying)
+/// Whether the indexed entry supersedes the running state of `key` in this status.
+fn answered(
+    results: &HashMap<InvocationId, InvocationResultPosition>,
+    key: &InvocationId,
+    status_index: OplogIndex,
+) -> bool {
+    results.get(key).is_some_and(|position| {
+        position.end != InvocationEnd::Retrying || position.terminal > status_index
+    })
 }
 
 /// Keeps the position of the latest change of `key`. A withdrawal never replaces a result: a key

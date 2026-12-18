@@ -62,8 +62,8 @@ use golem_common::model::filesystem::{
     FileReadMode, FileReadSource, validate_file_read_path,
 };
 use golem_common::model::oplog::{
-    OplogCursor, OplogIndex, OplogScan, OplogScanAllowance, PublicOplogEntryWithIndex,
-    PublicOplogPageEntry,
+    OplogCursor, OplogIndex, OplogRevisionScan, OplogScan, OplogScanAllowance,
+    PublicOplogEntryRead, PublicOplogEntryWithIndex, PublicOplogPageEntry,
 };
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
@@ -828,18 +828,22 @@ pub trait WorkerClient: Send + Sync {
     ) -> Result<GetOplogResponse, WorkerServiceError>;
 
     /// Reads one oplog entry in full. The executor streams the entry in chunks, so the entry
-    /// can be larger than the gRPC message size limit. `claims` is as for
-    /// [`WorkerClient::get_oplog`].
+    /// can be larger than the gRPC message size limit. Without `component_revision`, the
+    /// executor scans for the revision from `revision_scan`, or else from the retained start,
+    /// within `allowance` or else its configured allowance, and gives no entry when the scan
+    /// spends it. `claims` is as for [`WorkerClient::get_oplog`].
     async fn get_oplog_entry(
         &self,
         agent_id: &AgentId,
         oplog_index: OplogIndex,
         component_revision: Option<ComponentRevision>,
+        revision_scan: Option<OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
-    ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError>;
+    ) -> Result<PublicOplogEntryRead, WorkerServiceError>;
 
     /// Lists the node at `path` of the agent in `mode`, as a file read in that mode finds the
     /// files, and gives where the listing found them.
@@ -2165,11 +2169,13 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         oplog_index: OplogIndex,
         component_revision: Option<ComponentRevision>,
+        revision_scan: Option<OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
-    ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError> {
+    ) -> Result<PublicOplogEntryRead, WorkerServiceError> {
         let _admission = self
             .oplog_entry_reads
             .acquire()
@@ -2188,6 +2194,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     component_revision: component_revision.map(Into::into),
                     claims: claims.to_protobuf(),
                     expected_fingerprint: Some(expected_fingerprint.0.into()),
+                    revision_scan: revision_scan.map(Into::into),
+                    scan_allowance: allowance.map(Into::into),
                 };
                 Box::pin(async move {
                     use workerexecutor::v1::get_oplog_entry_response::Result as Frame;
@@ -2196,29 +2204,51 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         .get_oplog_entry(request)
                         .await?
                         .into_inner();
+                    let mut scan = None;
                     let mut encoded = Vec::new();
                     while let Some(response) = stream.message().await? {
                         match response.result {
+                            Some(Frame::Scan(frame)) => scan = Some(frame),
                             Some(Frame::Chunk(chunk)) => encoded.extend(chunk),
                             Some(Frame::Failure(error)) => return Ok(Err(error)),
                             None => return Err(Status::internal("Empty oplog entry response")),
                         }
                     }
-                    Ok(Ok(encoded))
+                    let scan =
+                        scan.ok_or_else(|| Status::internal("Oplog entry response without scan"))?;
+                    Ok(Ok((scan, encoded)))
                 })
             },
             |result| match result {
-                Ok(encoded) => {
-                    let entry: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex =
-                        prost::Message::decode(encoded.as_slice()).map_err(|err| {
-                            WorkerExecutorError::unknown(format!(
-                                "Failed to decode oplog entry: {err}"
-                            ))
-                        })?;
-                    drop(encoded);
-                    Ok(entry.try_into().map_err(|err| {
-                        WorkerExecutorError::unknown(format!("Unexpected oplog entry: {err}"))
-                    })?)
+                Ok((scan, encoded)) => {
+                    let unexpected = |err: String| {
+                        WorkerExecutorError::unknown(format!("Unexpected oplog entry read: {err}"))
+                    };
+                    let entry = if encoded.is_empty() {
+                        None
+                    } else {
+                        let entry: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex =
+                            prost::Message::decode(encoded.as_slice()).map_err(|err| {
+                                WorkerExecutorError::unknown(format!(
+                                    "Failed to decode oplog entry: {err}"
+                                ))
+                            })?;
+                        drop(encoded);
+                        Some(PublicOplogEntryWithIndex::try_from(entry).map_err(unexpected)?)
+                    };
+                    Ok(PublicOplogEntryRead {
+                        entry,
+                        revision_scan: scan
+                            .revision_scan
+                            .ok_or("Missing revision_scan field".to_string())
+                            .and_then(TryInto::try_into)
+                            .map_err(unexpected)?,
+                        scan: scan
+                            .scan
+                            .ok_or("Missing scan field".to_string())
+                            .and_then(TryInto::try_into)
+                            .map_err(unexpected)?,
+                    })
                 }
                 Err(error) => Err(error.into()),
             },
@@ -5118,10 +5148,32 @@ mod rejection_mapping_tests {
                 }
                 .try_into()
                 .unwrap();
-            let frame = GetOplogEntryResponse {
-                result: Some(Frame::Chunk(prost::Message::encode_to_vec(&entry))),
+            let scan = golem_api_grpc::proto::golem::workerexecutor::v1::OplogEntryScan {
+                revision_scan: Some(golem_api_grpc::proto::golem::worker::OplogRevisionScan {
+                    next_oplog_index: request.oplog_index,
+                    component_revision: 0,
+                }),
+                scan: Some(golem_api_grpc::proto::golem::worker::OplogScan {
+                    limit: Some(golem_api_grpc::proto::golem::worker::OplogScanAllowance {
+                        entries: 1,
+                        millis: 1,
+                    }),
+                    charged_entries: 0,
+                    charged_millis: 0,
+                    exhausted: false,
+                }),
             };
-            Ok(Response::new(Box::pin(futures::stream::iter([Ok(frame)]))))
+            let frames = [
+                GetOplogEntryResponse {
+                    result: Some(Frame::Scan(scan)),
+                },
+                GetOplogEntryResponse {
+                    result: Some(Frame::Chunk(prost::Message::encode_to_vec(&entry))),
+                },
+            ];
+            Ok(Response::new(Box::pin(futures::stream::iter(
+                frames.map(Ok),
+            ))))
         }
 
         async fn invoke_agent_session(
@@ -6091,6 +6143,8 @@ mod rejection_mapping_tests {
                     &agent_id,
                     OplogIndex::INITIAL,
                     None,
+                    None,
+                    None,
                     ClaimVisibility::Hidden,
                     environment_id,
                     fingerprint,
@@ -6360,13 +6414,15 @@ mod rejection_mapping_tests {
                         &agent_id,
                         OplogIndex::from_u64(oplog_index),
                         None,
+                        None,
+                        None,
                         ClaimVisibility::Hidden,
                         EnvironmentId::new(),
                         golem_common::model::AgentFingerprint(uuid::Uuid::new_v4()),
                         AuthCtx::System,
                     )
                     .await
-                    .map(|entry| entry.oplog_index)
+                    .map(|read| read.entry.unwrap().oplog_index)
             })
         };
         let wait_for_calls = |expected: usize| {

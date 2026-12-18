@@ -91,7 +91,9 @@ use golem_common::model::invocation_session_public::{
     PublicNativeToolTarget, PublicTypedValue,
 };
 use golem_common::model::oplog::OplogCursor;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{
+    OplogIndex, OplogRevisionScan, OplogScanAllowance, PublicOplogEntryRead,
+};
 use golem_common::model::tool::{ToolBindingOwner, ToolName};
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
@@ -2518,18 +2520,22 @@ impl WorkerService {
 
     /// Reads one oplog entry in full. Oplog pages omit the entries that are too large for them;
     /// this returns such an entry. `component_revision` is the revision that the page reported
-    /// for the omitted entry; without it, the executor scans the oplog for it. `claims`
-    /// reaches the executor only after the oplog read check.
+    /// for the omitted entry; without it, the executor scans the oplog for it from
+    /// `revision_scan`, or else from the retained start, within `allowance`, and gives no entry
+    /// when the scan spends the allowance. `claims` reaches the executor only after the oplog
+    /// read check.
     pub async fn get_oplog_entry(
         &self,
         agent_id: &OwnedAgentId,
         oplog_index: OplogIndex,
         component_revision: Option<ComponentRevision>,
+        revision_scan: Option<OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
         expected_fingerprint: Option<AgentFingerprint>,
         claims: ClaimVisibility,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError> {
+    ) -> Result<PublicOplogEntryRead, WorkerServiceError> {
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2552,6 +2558,8 @@ impl WorkerService {
                 &agent_id.agent_id,
                 oplog_index,
                 component_revision,
+                revision_scan,
+                allowance,
                 claims,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
@@ -7576,18 +7584,35 @@ mod tests {
             agent_id: &AgentId,
             oplog_index: OplogIndex,
             component_revision: Option<ComponentRevision>,
+            _: Option<golem_common::model::oplog::OplogRevisionScan>,
+            _: Option<golem_common::model::oplog::OplogScanAllowance>,
             claims: ClaimVisibility,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
-        ) -> Result<golem_common::model::oplog::PublicOplogEntryWithIndex, super::WorkerServiceError>
+        ) -> Result<golem_common::model::oplog::PublicOplogEntryRead, super::WorkerServiceError>
         {
             self.oplog_entry_reads
                 .lock()
                 .unwrap()
                 .push((oplog_index, component_revision, claims));
             self.check_incarnation(agent_id, expected_fingerprint)?;
-            Ok(self.incarnation_entry(oplog_index))
+            Ok(golem_common::model::oplog::PublicOplogEntryRead {
+                entry: Some(self.incarnation_entry(oplog_index)),
+                revision_scan: golem_common::model::oplog::OplogRevisionScan {
+                    next_oplog_index: oplog_index,
+                    component_revision: component_revision.unwrap_or(ComponentRevision::INITIAL),
+                },
+                scan: golem_common::model::oplog::OplogScan {
+                    limit: golem_common::model::oplog::OplogScanAllowance {
+                        entries: 1,
+                        millis: 1,
+                    },
+                    charged_entries: 0,
+                    charged_millis: 0,
+                    exhausted: false,
+                },
+            })
         }
 
         async fn get_agent_log(
@@ -9586,18 +9611,22 @@ mod tests {
                 OplogIndex::from_u64(6),
                 Some(ComponentRevision::new(3).unwrap()),
                 None,
+                None,
+                None,
                 ClaimVisibility::Hidden,
                 auth_ctx.clone(),
                 Surface::Rest,
             )
             .await
             .unwrap();
-        assert_eq!(entry.oplog_index, OplogIndex::from_u64(6));
+        assert_eq!(entry.entry.unwrap().oplog_index, OplogIndex::from_u64(6));
         harness
             .worker_service
             .get_oplog_entry(
                 &owned,
                 OplogIndex::from_u64(6),
+                None,
+                None,
                 None,
                 None,
                 ClaimVisibility::Shown,
@@ -9614,6 +9643,8 @@ mod tests {
                     .get_oplog_entry(
                         &owned,
                         OplogIndex::from_u64(7),
+                        None,
+                        None,
                         None,
                         None,
                         claims,

@@ -136,6 +136,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "invocation.trace",
         arb_invocation_trace_result
     ),
+    registry_entry!(
+        "InvocationTimelineView",
+        "invocation.timeline",
+        arb_invocation_timeline_result
+    ),
     registry_entry!("AgentDeleteView", "agent.delete", arb_agent_delete_result),
     registry_entry!(
         "AgentDeleteAllView",
@@ -209,6 +214,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "AgentOplogPageView",
         "agent.oplog-page",
         arb_agent_oplog_page_result
+    ),
+    registry_entry!(
+        "AgentTimelineView",
+        "agent.timeline",
+        arb_agent_timeline_result
     ),
     registry_entry!(
         "AgentProcessorToggleResult",
@@ -2803,6 +2813,67 @@ fn cli_output_schema_rejects_invalid_tool_definition() {
         assert!(
             !validator.is_valid(&invalid),
             "schema must reject an untyped definition at {path}"
+        );
+    }
+}
+
+/// Only Golem interrupts an agent, so a timeline has no `interrupt` control.
+#[test]
+fn cli_output_schema_rejects_an_interrupt_control_on_a_timeline() {
+    use crate::model::timeline::{AgentTimelineView, InvocationTimelineView, TimelinePageView};
+    use crate::timeline::{TimelineEntry, TimelineEvent};
+    use golem_common::model::caller::{
+        AccountAuthentication, Pair, PublicAccountPrincipal, PublicCaller, PublicPrincipal,
+    };
+
+    let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
+    let account = PublicPrincipal::Account(PublicAccountPrincipal {
+        pair: Pair::new("https://golem.example", "account:acc0"),
+        account_id: golem_common::model::account::AccountId(uuid::Uuid::from_u128(0xacc0)),
+        authentication: AccountAuthentication::ApiToken,
+    });
+    let page = || TimelinePageView {
+        entries: vec![TimelineEntry {
+            oplog_index: golem_common::model::oplog::OplogIndex::from_u64(4),
+            timestamp: "2026-12-15T10:00:00Z"
+                .parse()
+                .expect("the sample timestamp should parse"),
+            invocation_id: None,
+            event: TimelineEvent::Control {
+                action: "simulate-crash".to_string(),
+                actor: PublicCaller {
+                    original: account.clone(),
+                    immediate: account.clone(),
+                    tokens: Vec::new(),
+                },
+            },
+        }],
+        cursor: None,
+        incomplete: false,
+    };
+    let documents = [
+        to_structured_output_value(AgentTimelineView(page()))
+            .expect("agent.timeline should serialize"),
+        to_structured_output_value(InvocationTimelineView(page()))
+            .expect("invocation.timeline should serialize"),
+    ];
+
+    for document in documents {
+        assert!(
+            validator.is_valid(&document),
+            "schema should accept a simulated crash control: {:?}",
+            validator
+                .iter_errors(&document)
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+        );
+        let mut interrupt = document.clone();
+        *interrupt
+            .pointer_mut("/entries/0/action")
+            .expect("the document should contain the control action") = json!("interrupt");
+        assert!(
+            !validator.is_valid(&interrupt),
+            "schema must reject an interrupt control in {document}"
         );
     }
 }
@@ -7073,6 +7144,103 @@ fn arb_invocation_trace_result() -> OutputDocumentStrategy {
             })
         }),
     )
+}
+
+fn arb_timeline_event() -> BoxedStrategy<crate::timeline::TimelineEvent> {
+    use crate::timeline::{InvocationPhase, TimelineEvent};
+    prop_oneof![
+        (
+            prop_oneof![
+                Just(InvocationPhase::Pending),
+                Just(InvocationPhase::Scheduled),
+                Just(InvocationPhase::Started),
+                Just(InvocationPhase::Returned),
+                Just(InvocationPhase::Finished),
+                Just(InvocationPhase::Failed),
+                Just(InvocationPhase::Settled),
+                Just(InvocationPhase::Cancelled),
+            ],
+            proptest::option::of(arb_small_string()),
+            proptest::option::of(arb_public_caller()),
+            proptest::option::of(arb_small_string()),
+        )
+            .prop_map(|(phase, operation, caller, error)| {
+                TimelineEvent::Invocation {
+                    phase,
+                    operation,
+                    caller,
+                    error,
+                }
+            }),
+        (arb_small_string(), proptest::option::of(arb_small_string()))
+            .prop_map(|(function, denial)| TimelineEvent::Wait { function, denial }),
+        (arb_small_string(), proptest::option::of(arb_small_string()))
+            .prop_map(|(function, denial)| TimelineEvent::Call { function, denial }),
+        (arb_small_string(), proptest::option::of(arb_small_string()))
+            .prop_map(|(function, denial)| TimelineEvent::RejectedCall { function, denial }),
+        (
+            prop_oneof![
+                Just("simulate-crash"),
+                Just("resume"),
+                Just("cancel-invocation"),
+                Just("update"),
+                Just("revert"),
+                Just("activate-processor"),
+                Just("deactivate-processor"),
+            ],
+            arb_public_caller(),
+        )
+            .prop_map(|(action, actor)| TimelineEvent::Control {
+                action: action.to_string(),
+                actor,
+            }),
+        arb_small_string().prop_map(|error| TimelineEvent::Error { error }),
+    ]
+    .boxed()
+}
+
+fn arb_timeline_page() -> BoxedStrategy<crate::model::timeline::TimelinePageView> {
+    let entry = (
+        arb_small_u64(),
+        arb_timestamp(),
+        proptest::option::of((arb_uuid(), arb_uuid())),
+        arb_timeline_event(),
+    )
+        .prop_map(
+            |(index, timestamp, invocation, event)| crate::timeline::TimelineEntry {
+                oplog_index: golem_common::model::oplog::OplogIndex::from_u64(index),
+                timestamp,
+                invocation_id: invocation.map(|(agent, invocation)| {
+                    golem_common::model::OwnedInvocationId::new(
+                        golem_common::model::AgentId(agent),
+                        golem_common::model::InvocationId(invocation),
+                    )
+                    .to_string()
+                }),
+                event,
+            },
+        );
+    (
+        proptest::collection::vec(entry, 0..6),
+        proptest::option::of(arb_small_string()),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(entries, cursor, incomplete)| crate::model::timeline::TimelinePageView {
+                entries,
+                cursor,
+                incomplete,
+            },
+        )
+        .boxed()
+}
+
+fn arb_agent_timeline_result() -> OutputDocumentStrategy {
+    serialized_output(arb_timeline_page().prop_map(crate::model::timeline::AgentTimelineView))
+}
+
+fn arb_invocation_timeline_result() -> OutputDocumentStrategy {
+    serialized_output(arb_timeline_page().prop_map(crate::model::timeline::InvocationTimelineView))
 }
 
 fn arb_invocation_cancel_result() -> OutputDocumentStrategy {

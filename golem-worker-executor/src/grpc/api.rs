@@ -684,7 +684,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         use golem::workerexecutor::v1::get_oplog_entry_response::Result as Frame;
         let stream: Self::GetOplogEntryStream = match result {
-            Ok((encoded, admission)) => record.succeed(Box::pin(oplog_entry_frames(
+            Ok((scan, encoded, admission)) => record.succeed(Box::pin(oplog_entry_frames(
+                scan,
                 encoded,
                 OPLOG_ENTRY_CHUNK_SIZE,
                 admission,

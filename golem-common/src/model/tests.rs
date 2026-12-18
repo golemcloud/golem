@@ -678,7 +678,7 @@ fn durable_stream_session_index_distinguishes_invocation_end_from_success() {
         ("failure", failed(None), true, false),
         (
             "cancel",
-            OplogEntry::cancel_pending_invocation(key),
+            OplogEntry::cancel_pending_invocation(key, None),
             true,
             false,
         ),

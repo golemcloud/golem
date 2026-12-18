@@ -1032,14 +1032,14 @@ async fn get_oplog_range(
         .ok_or_else(|| anyhow::anyhow!("the oplog range read has no result"))
 }
 
-/// The first frame of a read of the first oplog entry of the incarnation of `worker_id` that
-/// `fingerprint` names.
+/// The first frame after the `scan` frame of a read of the first oplog entry of the incarnation
+/// of `worker_id` that `fingerprint` names: a chunk of the entry, or the failure of the read.
 async fn get_oplog_entry(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
     fingerprint: AgentFingerprint,
 ) -> anyhow::Result<get_oplog_entry_response::Result> {
-    executor
+    let mut frames = executor
         .client
         .clone()
         .get_oplog_entry(GetOplogEntryRequest {
@@ -1050,13 +1050,21 @@ async fn get_oplog_entry(
             component_revision: None,
             claims: ClaimVisibility::Hidden.to_protobuf(),
             expected_fingerprint: Some(fingerprint.0.into()),
+            revision_scan: None,
+            scan_allowance: None,
         })
         .await?
-        .into_inner()
-        .message()
-        .await?
-        .and_then(|frame| frame.result)
-        .ok_or_else(|| anyhow::anyhow!("the oplog entry read has no result"))
+        .into_inner();
+    while let Some(frame) = frames.message().await? {
+        match frame.result {
+            Some(get_oplog_entry_response::Result::Scan(_)) => continue,
+            result => {
+                return result
+                    .ok_or_else(|| anyhow::anyhow!("the oplog entry read has an empty frame"));
+            }
+        }
+    }
+    Err(anyhow::anyhow!("the oplog entry read has no result"))
 }
 
 /// An oplog read names the incarnation that its caller authorized. When the agent was deleted
