@@ -30,6 +30,13 @@
 //!
 //! Each step needs `oplog : read` on its agent. A read that the server refuses or does not find
 //! makes the node opaque: the walk shows how the parent called it and nothing below it.
+//!
+//! [`CallTreeWalk::walk_from_root`] first climbs from an invocation to the root of its tree, and
+//! then walks down from there. Each invocation records its parent invocation in its
+//! `AgentInvocationStarted` entry, and also in its `PendingAgentInvocation` entry while it waits.
+//! One step up reads the agent's `Create` entry and does the search of a step down, and reads
+//! the parent from the entry that it finds. The climb stops below the first parent that it
+//! cannot read, so it shows no node that the reader may not read.
 
 use crate::error::service::MapServiceError;
 use golem_client::api::{WorkerClient, WorkerError};
@@ -39,10 +46,11 @@ use golem_common::model::oplog::host_functions::GolemEntityInvoke;
 use golem_common::model::oplog::{
     HostPayloadPair, OplogCursor, OplogScanAllowance, PublicAgentEntityKind, PublicAgentInvocation,
     PublicEntityInvocationOperation, PublicOplogEntry, PublicOplogEntryAttribution,
-    PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    PublicOplogEntryWithIndex, PublicOplogPageEntry, PublicParentInvocation,
 };
 use golem_common::model::{
     AgentFingerprint, AgentId, InvocationId, InvocationOperation, OwnedInvocationId,
+    ParentInvocation,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -56,6 +64,36 @@ pub struct CallTree {
     /// `false` when the tree reached its node limit: a node in state `partial` can have more calls
     /// than it shows.
     pub complete: bool,
+    /// Where the climb to the root stopped before it reached an invocation without a parent;
+    /// absent when the walk did not climb, or when `root` has no parent.
+    pub stopped_at: Option<CallTreeStop>,
+}
+
+/// Where the climb stopped: the parent of `root` that it did not pass, or `root` itself when the
+/// climb could not read the entry of `root`, which happens only for the traced invocation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallTreeStop {
+    /// Absent for a standalone tool invocation, which has no agent.
+    pub agent_id: Option<AgentId>,
+    /// `<agent ID>.<UUID>` or `<tool name>.<UUID>`; absent for agent work.
+    pub invocation_id: Option<String>,
+    pub reason: CallTreeStopReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallTreeStopReason {
+    /// The reader may not read the oplog of the node's agent, or the agent does not exist.
+    Opaque,
+    /// The walk did not find the start or the pending entry of the invocation, for one of the
+    /// reasons that leave a node `partial`; or the climb reached `--max-nodes`, or an invocation
+    /// that it already passed.
+    Partial,
+    /// A snapshot save, a snapshot load or one of their hooks made the call. It is no invocation.
+    AgentWork,
+    /// A standalone tool invocation made the call. It has no agent oplog to walk.
+    StandaloneTool,
 }
 
 /// One invocation, or one tool invocation, in a call tree.
@@ -74,6 +112,8 @@ pub struct CallTreeNode {
     /// invocation's `Start` entry.
     pub start_index: Option<u64>,
     pub state: CallTreeNodeState,
+    /// The node is the invocation that the command traces.
+    pub traced: bool,
     pub children: Vec<CallTreeNode>,
 }
 
@@ -115,8 +155,9 @@ pub struct CallTreeWalk<'a, C: WorkerClient> {
     pub reads: &'a C,
     pub range_reads: &'a C,
     pub environment_id: Uuid,
-    /// The largest number of nodes in the tree. The walk stops reading the calls of a node when
-    /// the tree is full.
+    /// The largest number of nodes in the tree, besides the tool invocations that hold a call on
+    /// the path to the traced invocation. The walk stops reading the calls of a node when the
+    /// tree is full, unless the node can still have a call on that path.
     pub max_nodes: usize,
     /// The number of oplog entries per page of a range read.
     pub page_size: u64,
@@ -158,15 +199,134 @@ struct Incarnation {
     fingerprint: Uuid,
 }
 
+/// The invocations below the root on the path to the traced invocation, each with the fingerprint
+/// of its agent, that the walk down has not placed yet. The tree keeps room for them.
+#[derive(Default)]
+struct Path {
+    unplaced: Vec<(OwnedInvocationId, AgentFingerprint)>,
+    traced: Option<OwnedInvocationId>,
+}
+
+impl Path {
+    /// Removes the invocation that `call` requested from the path, and gives it when it was there.
+    /// The callee of an agent call derives its invocation ID from the call's request key.
+    fn place(&mut self, call: &AgentCall) -> Option<OwnedInvocationId> {
+        let position = self.unplaced.iter().position(|(id, fingerprint)| {
+            id.agent_id() == Some(&call.agent_id) && call.awaited_invocation_id(*fingerprint) == *id
+        })?;
+        Some(self.unplaced.remove(position).0)
+    }
+
+    /// The node limit for a node that is not on the path.
+    fn limit(&self, max_nodes: usize) -> usize {
+        max_nodes - self.unplaced.len()
+    }
+}
+
+/// The node that a `Start` index numbers calls for.
+#[derive(Clone, Copy)]
+enum Anchor {
+    Slot(usize),
+    /// The held tool invocation whose `Start` has this index.
+    Held(u64),
+}
+
+/// What the search for the entry of an invocation found.
+struct Search {
+    /// The index of the entry, and the invocation that it records.
+    found: Option<(u64, PublicAgentInvocation)>,
+    /// The search did not find the entry, and the oplog can have it: the search stopped before
+    /// the end of the oplog, or it did not read an entry that can be it.
+    incomplete: bool,
+    last_index: u64,
+}
+
+/// What one step up learned about an invocation.
+struct Link {
+    fingerprint: AgentFingerprint,
+    parent: Option<ParentInvocation>,
+}
+
 impl<C: WorkerClient> CallTreeWalk<'_, C> {
     pub async fn walk(&self, root: &OwnedInvocationId) -> anyhow::Result<CallTree> {
-        let Some(agent_id) = root.agent_id() else {
-            anyhow::bail!(
-                "a standalone tool invocation has no agent oplog to walk; trace an invocation of an agent"
-            );
+        self.walk_down(root, Path::default()).await
+    }
+
+    /// The whole call tree of `traced`: the climb follows the parent of each invocation up to the
+    /// root, or to the highest invocation that it can read, and the walk down starts there. The
+    /// nodes of the path count toward `max_nodes`, and the walk down keeps room for them.
+    pub async fn walk_from_root(&self, traced: &OwnedInvocationId) -> anyhow::Result<CallTree> {
+        standalone_tool_check(traced)?;
+        let mut path = vec![];
+        let mut current = traced.clone();
+        let mut at_limit = false;
+        let stop = loop {
+            let link = match self.climb_step(&current).await? {
+                Ok(link) => link,
+                Err(reason) => {
+                    let stop = CallTreeStop {
+                        agent_id: current.agent_id().copied(),
+                        invocation_id: Some(current.to_string()),
+                        reason,
+                    };
+                    // `current` stays the root when the walk read none of its oplog.
+                    if let Some((child, _)) = path.pop() {
+                        current = child;
+                    }
+                    break Some(stop);
+                }
+            };
+            let parent = match link.parent {
+                None => break None,
+                Some(ParentInvocation::AgentWork(agent_id)) => {
+                    break Some(CallTreeStop {
+                        agent_id: Some(agent_id),
+                        invocation_id: None,
+                        reason: CallTreeStopReason::AgentWork,
+                    });
+                }
+                Some(ParentInvocation::Invocation(parent)) => parent,
+            };
+            let reason = if parent.agent_id().is_none() {
+                Some(CallTreeStopReason::StandaloneTool)
+            } else if path.len() + 2 > self.max_nodes {
+                // The tree has no room for the path, `current` and `parent`.
+                at_limit = true;
+                Some(CallTreeStopReason::Partial)
+            } else if parent == current || path.iter().any(|(id, _)| *id == parent) {
+                Some(CallTreeStopReason::Partial)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                break Some(CallTreeStop {
+                    agent_id: parent.agent_id().copied(),
+                    invocation_id: Some(parent.to_string()),
+                    reason,
+                });
+            }
+            path.push((current, link.fingerprint));
+            current = parent;
         };
+        let path = Path {
+            unplaced: path,
+            traced: Some(traced.clone()),
+        };
+        let mut tree = self.walk_down(&current, path).await?;
+        tree.complete &= !at_limit;
+        tree.stopped_at = stop;
+        Ok(tree)
+    }
+
+    async fn walk_down(
+        &self,
+        root: &OwnedInvocationId,
+        mut path: Path,
+    ) -> anyhow::Result<CallTree> {
+        let agent_id = standalone_tool_check(root)?;
         let mut root_node = node(None, *agent_id, None);
         root_node.invocation_id = Some(root.to_string());
+        root_node.traced = path.traced.as_ref() == Some(root);
         let mut slots = vec![Slot {
             node: root_node,
             target: Target::Invocation(root.clone()),
@@ -191,21 +351,27 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
                 _ => {}
             }
-            self.read_node(&mut slots, index).await?;
+            self.read_node(&mut slots, &mut path, index).await?;
             queue.extend(slots[index].children.iter().copied());
         }
         Ok(CallTree {
             complete: !slots.iter().any(|slot| slot.truncated),
             root: assemble(&mut slots, 0),
+            stopped_at: None,
         })
     }
 
     /// Reads one node. A refused read makes the node opaque: it shows only what its parent
     /// recorded about the call, and nothing that the step learned before the refusal.
-    async fn read_node(&self, slots: &mut Vec<Slot>, index: usize) -> anyhow::Result<()> {
+    async fn read_node(
+        &self,
+        slots: &mut Vec<Slot>,
+        path: &mut Path,
+        index: usize,
+    ) -> anyhow::Result<()> {
         let as_called = slots[index].node.clone();
         let len = slots.len();
-        let state = match self.read_step(slots, index).await? {
+        let state = match self.read_step(slots, path, index).await? {
             Ok(state) => state,
             Err(Denied) => {
                 slots.truncate(len);
@@ -224,6 +390,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
     async fn read_step(
         &self,
         slots: &mut Vec<Slot>,
+        path: &mut Path,
         index: usize,
     ) -> anyhow::Result<Result<CallTreeNodeState, Denied>> {
         let agent_id = slots[index].node.agent_id;
@@ -257,59 +424,11 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         if !derived {
             slots[index].node.invocation_id = Some(invocation_id.to_string());
         }
-        let Ok(search) = self
-            .reads
-            .get_oplog(
-                &self.environment_id,
-                &agent_id.0,
-                None,
-                self.page_size,
-                None,
-                Some(&format!(
-                    "agent-invocation-started AND \"{}\"",
-                    invocation_id.uuid()
-                )),
-                None,
-                Some(&incarnation.fingerprint),
-                None,
-                None,
-                None,
-            )
-            .await
-            .map(Ok)
-            .or_else(denied)?
-        else {
+        let Ok(search) = self.search(&incarnation, &invocation_id, false).await? else {
             return Ok(Err(Denied));
         };
-        // The search matches its terms in any text of an entry, such as the request of a host
-        // call, so the walk takes only the start entry with the invocation's ID.
-        let mut started = None;
-        // A start entry that the walk did not read can be the invocation's.
-        let mut unread = false;
-        for page_entry in &search.entries {
-            if let PublicOplogPageEntry::Omitted(omitted) = page_entry
-                && omitted.entry_type != "AgentInvocationStarted"
-            {
-                continue;
-            }
-            let entry = match self.full_entry(&incarnation, page_entry).await? {
-                Ok(Some(entry)) => entry,
-                Ok(None) => {
-                    unread = true;
-                    continue;
-                }
-                Err(Denied) => return Ok(Err(Denied)),
-            };
-            if let PublicOplogEntry::AgentInvocationStarted(params) = &entry.entry
-                && let Some((id, operation)) = started_invocation(&params.invocation)
-                && id == invocation_id.id()
-            {
-                started = Some((entry.oplog_index.as_u64(), operation));
-                break;
-            }
-        }
-        let Some((start_index, operation)) = started else {
-            if derived || earlier_incarnation || unread || search.next.is_some() {
+        let Some((start_index, invocation)) = search.found else {
+            if derived || earlier_incarnation || search.incomplete {
                 return Ok(Ok(CallTreeNodeState::Partial));
             }
             return Ok(
@@ -323,6 +442,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 },
             );
         };
+        let operation = started_invocation(&invocation).and_then(|(_, operation)| operation);
         slots[index].node.invocation_id = Some(invocation_id.to_string());
         slots[index].node.start_index = Some(start_index);
         if operation.is_some() {
@@ -331,6 +451,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         if search.last_index > start_index {
             self.read_calls(
                 slots,
+                path,
                 index,
                 &incarnation,
                 &invocation_id,
@@ -348,6 +469,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
     async fn read_calls(
         &self,
         slots: &mut Vec<Slot>,
+        path: &mut Path,
         index: usize,
         incarnation: &Incarnation,
         invocation_id: &OwnedInvocationId,
@@ -357,7 +479,14 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let agent_id = &incarnation.agent_id;
         // The node that each `Start` index numbers calls for: the invocation, its tool
         // invocations, and the custom durable invocations of both.
-        let mut anchors = HashMap::from([(start_index, index)]);
+        let mut anchors = HashMap::from([(start_index, Anchor::Slot(index))]);
+        // The tool invocations that did not fit in the tree, by the index of their `Start`, with
+        // their owner. The tree shows one when a call on the path to the traced invocation
+        // turns out to be below it.
+        let mut held = HashMap::<u64, (Anchor, CallTreeNode)>::new();
+        // A call or a tool invocation did not fit in the tree, and the step read on, because the
+        // path has a callee that it did not place yet.
+        let mut overflowed = false;
         // The trigger and schedule calls whose `End` the walk has not read yet.
         let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
         let mut allowance: Option<OplogScanAllowance> = None;
@@ -449,7 +578,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         // observational owner is the `Start` of the operation. A call that a host
                         // task makes, such as the tool body of an external tool invocation, has
                         // neither; its `parent_start_index` names the scope that it runs in.
-                        let Some(parent) = start
+                        let Some(owner) = start
                             .invocation_id
                             .map(|id| id.anchor)
                             .or(start.observational_owner)
@@ -461,9 +590,23 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         if let Some(call) = AgentCall::from_start(start).map_err(|error| {
                             anyhow::anyhow!("oplog entry {entry_index}: {error}")
                         })? {
+                            // A callee on the path to the traced invocation takes the place
+                            // that the tree kept for it, below the tool invocations that hold
+                            // it.
+                            let placed = path.place(&call);
+                            let (parent, limit) = match (owner, &placed) {
+                                (Anchor::Slot(parent), None) => {
+                                    (parent, path.limit(self.max_nodes))
+                                }
+                                (Anchor::Slot(parent), Some(_)) => (parent, usize::MAX),
+                                (Anchor::Held(tool), Some(_)) => {
+                                    (show_held(slots, &mut anchors, &mut held, tool), usize::MAX)
+                                }
+                                (Anchor::Held(_), None) => continue,
+                            };
                             let Some(child) = push_child(
                                 slots,
-                                self.max_nodes,
+                                limit,
                                 parent,
                                 node(
                                     Some(match call.kind {
@@ -476,8 +619,13 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 ),
                                 Target::Unresolved,
                             ) else {
-                                return Ok(Ok(CallTreeNodeState::Partial));
+                                if path.unplaced.is_empty() {
+                                    return Ok(Ok(CallTreeNodeState::Partial));
+                                }
+                                overflowed = true;
+                                continue;
                             };
+                            slots[child].node.traced = placed.is_some() && placed == path.traced;
                             if start.denial.is_some() {
                                 // The host denied the call before it ran, so the callee never
                                 // received it. A denial in the `End` alone is no such proof: the
@@ -492,14 +640,31 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             let (call, operation) = entity_operation(&entry.attribution);
                             let mut tool = node(Some(call), *agent_id, operation);
                             tool.start_index = Some(entry_index);
-                            let Some(child) =
-                                push_child(slots, self.max_nodes, parent, tool, Target::Tool)
-                            else {
-                                return Ok(Ok(CallTreeNodeState::Partial));
+                            let shown = match owner {
+                                Anchor::Slot(parent) => push_child(
+                                    slots,
+                                    path.limit(self.max_nodes),
+                                    parent,
+                                    tool.clone(),
+                                    Target::Tool,
+                                ),
+                                Anchor::Held(_) => None,
                             };
-                            anchors.insert(entry_index, child);
+                            match shown {
+                                Some(child) => {
+                                    anchors.insert(entry_index, Anchor::Slot(child));
+                                }
+                                None if path.unplaced.is_empty() => {
+                                    return Ok(Ok(CallTreeNodeState::Partial));
+                                }
+                                None => {
+                                    overflowed = true;
+                                    held.insert(entry_index, (owner, tool));
+                                    anchors.insert(entry_index, Anchor::Held(entry_index));
+                                }
+                            }
                         } else {
-                            anchors.insert(entry_index, parent);
+                            anchors.insert(entry_index, owner);
                         }
                     }
                     PublicOplogEntry::End(end) => {
@@ -520,7 +685,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         match terminal_awaits_settlement(&entry, invocation_id.id()) {
                             // A terminal that awaits no settlement comes after all the work of
                             // the invocation.
-                            Some(false) => return Ok(Ok(read(unread))),
+                            Some(false) => return Ok(Ok(read(unread || overflowed))),
                             Some(true) => awaits_settlement = true,
                             None => {}
                         }
@@ -528,7 +693,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     PublicOplogEntry::AgentInvocationSettled(settled)
                         if settled.invocation_id == invocation_id.id() =>
                     {
-                        return Ok(Ok(read(unread)));
+                        return Ok(Ok(read(unread || overflowed)));
                     }
                     _ => {}
                 }
@@ -545,7 +710,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 None if scan.exhausted || awaits_settlement => {
                     return Ok(Ok(CallTreeNodeState::Partial));
                 }
-                None => return Ok(Ok(read(unread))),
+                None => return Ok(Ok(read(unread || overflowed))),
                 Some(_) if scan.exhausted || remaining.is_spent() => {
                     return Ok(Ok(CallTreeNodeState::Partial));
                 }
@@ -555,6 +720,116 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
             }
         }
+    }
+
+    /// One step up: the parent of `invocation_id`, from its start entry, or from its pending entry
+    /// when it did not start yet. The step does the reads of a step down without the range read.
+    async fn climb_step(
+        &self,
+        invocation_id: &OwnedInvocationId,
+    ) -> anyhow::Result<Result<Link, CallTreeStopReason>> {
+        let agent_id = standalone_tool_check(invocation_id)?;
+        let Ok(fingerprint) = self.fingerprint(agent_id).await? else {
+            return Ok(Err(CallTreeStopReason::Opaque));
+        };
+        let incarnation = Incarnation {
+            agent_id: *agent_id,
+            fingerprint: fingerprint.0,
+        };
+        let Ok(search) = self.search(&incarnation, invocation_id, true).await? else {
+            return Ok(Err(CallTreeStopReason::Opaque));
+        };
+        // The walk does not tell an expired or a missing entry from one that the search did not
+        // reach: each one stops the climb at a partial node.
+        let Some((_, invocation)) = search.found else {
+            return Ok(Err(CallTreeStopReason::Partial));
+        };
+        let parent = parent_invocation(&invocation)
+            .map(ParentInvocation::try_from)
+            .transpose()
+            .map_err(|error| {
+                anyhow::anyhow!("the parent of invocation {invocation_id}: {error}")
+            })?;
+        Ok(Ok(Link {
+            fingerprint,
+            parent,
+        }))
+    }
+
+    /// Searches the oplog of the incarnation for the `AgentInvocationStarted` entry of
+    /// `invocation_id`, and also for its `PendingAgentInvocation` entry when `pending` is true.
+    async fn search(
+        &self,
+        incarnation: &Incarnation,
+        invocation_id: &OwnedInvocationId,
+        pending: bool,
+    ) -> anyhow::Result<Result<Search, Denied>> {
+        let kinds = if pending {
+            "(agent-invocation-started OR pending-agent-invocation)"
+        } else {
+            "agent-invocation-started"
+        };
+        let Ok(page) = self
+            .reads
+            .get_oplog(
+                &self.environment_id,
+                &incarnation.agent_id.0,
+                None,
+                self.page_size,
+                None,
+                Some(&format!("{kinds} AND \"{}\"", invocation_id.uuid())),
+                None,
+                Some(&incarnation.fingerprint),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map(Ok)
+            .or_else(denied)?
+        else {
+            return Ok(Err(Denied));
+        };
+        // The search matches its terms in any text of an entry, such as the request of a host
+        // call, so the walk takes only an entry of the wanted type with the invocation's ID.
+        let wanted = |entry_type: &str| {
+            entry_type == "AgentInvocationStarted"
+                || (pending && entry_type == "PendingAgentInvocation")
+        };
+        // An entry that the walk did not read can be the invocation's.
+        let mut unread = false;
+        for page_entry in &page.entries {
+            if let PublicOplogPageEntry::Omitted(omitted) = page_entry
+                && !wanted(&omitted.entry_type)
+            {
+                continue;
+            }
+            let entry = match self.full_entry(incarnation, page_entry).await? {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    unread = true;
+                    continue;
+                }
+                Err(Denied) => return Ok(Err(Denied)),
+            };
+            let invocation = match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => &params.invocation,
+                PublicOplogEntry::PendingAgentInvocation(params) if pending => &params.invocation,
+                _ => continue,
+            };
+            if started_invocation(invocation).is_some_and(|(id, _)| id == invocation_id.id()) {
+                return Ok(Ok(Search {
+                    found: Some((entry.oplog_index.as_u64(), invocation.clone())),
+                    incomplete: false,
+                    last_index: page.last_index,
+                }));
+            }
+        }
+        Ok(Ok(Search {
+            found: None,
+            incomplete: unread || page.next.is_some(),
+            last_index: page.last_index,
+        }))
     }
 
     /// Whether entries of the agent's history expired. A search without a cursor starts at the
@@ -687,6 +962,29 @@ fn started_invocation(
     }
 }
 
+/// The parent invocation that an invocation records; `None` for a request from outside Golem, and
+/// for an invocation that records no parent.
+fn parent_invocation(invocation: &PublicAgentInvocation) -> Option<&PublicParentInvocation> {
+    match invocation {
+        PublicAgentInvocation::AgentInitialization(params) => params.parent_invocation.as_ref(),
+        PublicAgentInvocation::AgentMethodInvocation(params) => params.parent_invocation.as_ref(),
+        PublicAgentInvocation::ExternalTool(params) => params.parent_invocation.as_ref(),
+        PublicAgentInvocation::ProcessOplogEntries(_)
+        | PublicAgentInvocation::SaveSnapshot(_)
+        | PublicAgentInvocation::LoadSnapshot(_)
+        | PublicAgentInvocation::ManualUpdate(_) => None,
+    }
+}
+
+/// The agent of an invocation; a standalone tool invocation has no agent oplog to walk.
+fn standalone_tool_check(invocation_id: &OwnedInvocationId) -> anyhow::Result<&AgentId> {
+    invocation_id.agent_id().ok_or_else(|| {
+        anyhow::anyhow!(
+            "a standalone tool invocation has no agent oplog to walk; trace an invocation of an agent"
+        )
+    })
+}
+
 /// Whether `entry`, the terminal of `invocation_id`, awaits a settlement; `None` when `entry` is not
 /// that terminal. An entity body records its own `AgentInvocationFailed`, which is not the
 /// terminal of the invocation.
@@ -726,6 +1024,7 @@ fn node(call: Option<CallTreeCall>, agent_id: AgentId, operation: Option<String>
         operation,
         start_index: None,
         state: CallTreeNodeState::Partial,
+        traced: false,
         children: vec![],
     }
 }
@@ -740,15 +1039,40 @@ fn set_tool_states(slots: &mut [Slot], index: usize, state: CallTreeNodeState) {
     }
 }
 
-/// Adds a child to `parent`, or `None` when the tree has `max_nodes` nodes.
+/// Shows the held tool invocation whose `Start` has the index `tool`, and the held ones above it,
+/// so that a call on the path to the traced invocation can be placed below it. A tool invocation
+/// costs no reads, so the node limit does not bound the ones that hold the path.
+fn show_held(
+    slots: &mut Vec<Slot>,
+    anchors: &mut HashMap<u64, Anchor>,
+    held: &mut HashMap<u64, (Anchor, CallTreeNode)>,
+    tool: u64,
+) -> usize {
+    let Some((owner, node)) = held.remove(&tool) else {
+        let Some(Anchor::Slot(shown)) = anchors.get(&tool) else {
+            unreachable!("a held anchor names a held or a shown tool invocation")
+        };
+        return *shown;
+    };
+    let parent = match owner {
+        Anchor::Slot(parent) => parent,
+        Anchor::Held(owner) => show_held(slots, anchors, held, owner),
+    };
+    let child = push_child(slots, usize::MAX, parent, node, Target::Tool)
+        .expect("a push without a limit adds the child");
+    anchors.insert(tool, Anchor::Slot(child));
+    child
+}
+
+/// Adds a child to `parent`, or `None` when the tree has `limit` nodes.
 fn push_child(
     slots: &mut Vec<Slot>,
-    max_nodes: usize,
+    limit: usize,
     parent: usize,
     node: CallTreeNode,
     target: Target,
 ) -> Option<usize> {
-    if slots.len() >= max_nodes {
+    if slots.len() >= limit {
         slots[parent].truncated = true;
         return None;
     }

@@ -7347,19 +7347,40 @@ fn arb_call_tree_leaf() -> BoxedStrategy<crate::call_tree::CallTreeNode> {
         proptest::option::of(arb_small_string()),
         proptest::option::of(any::<u64>()),
         state,
+        any::<bool>(),
     )
         .prop_map(
-            |(call, agent, invocation_id, operation, start_index, state)| CallTreeNode {
+            |(call, agent, invocation_id, operation, start_index, state, traced)| CallTreeNode {
                 call,
                 agent_id: golem_common::model::AgentId(uuid::Uuid::from_u128(agent)),
                 invocation_id,
                 operation,
                 start_index,
                 state,
+                traced,
                 children: vec![],
             },
         )
         .boxed()
+}
+
+fn arb_call_tree_stop() -> impl Strategy<Value = crate::call_tree::CallTreeStop> {
+    use crate::call_tree::{CallTreeStop, CallTreeStopReason};
+    (
+        proptest::option::of(arb_agent_id()),
+        proptest::option::of(arb_small_string()),
+        proptest::sample::select(vec![
+            CallTreeStopReason::Opaque,
+            CallTreeStopReason::Partial,
+            CallTreeStopReason::AgentWork,
+            CallTreeStopReason::StandaloneTool,
+        ]),
+    )
+        .prop_map(|(agent_id, invocation_id, reason)| CallTreeStop {
+            agent_id,
+            invocation_id,
+            reason,
+        })
 }
 
 fn arb_call_tree_node() -> impl Strategy<Value = crate::call_tree::CallTreeNode> {
@@ -7375,12 +7396,18 @@ fn arb_call_tree_node() -> impl Strategy<Value = crate::call_tree::CallTreeNode>
 
 fn arb_invocation_trace_result() -> OutputDocumentStrategy {
     serialized_output(
-        (arb_call_tree_node(), any::<bool>()).prop_map(|(root, complete)| {
-            crate::model::invocation::InvocationTraceView(crate::call_tree::CallTree {
-                root,
-                complete,
-            })
-        }),
+        (
+            arb_call_tree_node(),
+            any::<bool>(),
+            proptest::option::of(arb_call_tree_stop()),
+        )
+            .prop_map(|(root, complete, stopped_at)| {
+                crate::model::invocation::InvocationTraceView(crate::call_tree::CallTree {
+                    root,
+                    complete,
+                    stopped_at,
+                })
+            }),
     )
 }
 

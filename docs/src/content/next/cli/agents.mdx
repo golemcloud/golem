@@ -396,6 +396,14 @@ The trace follows the calls that each oplog records, one agent at a time. Each a
 
 A tool that agent code calls runs in the oplog of the agent that hosts it, and shows as a node of that agent with the index of its `Start` entry.
 
+`--from-root` shows the whole tree that the invocation is part of. Each invocation records its parent: the invocation whose code made the call, also when a tool body made it. The trace follows the parents up to the root, and then shows the tree from the root. The traced invocation has `traced: true`:
+
+```shell copy
+golem invocation trace '<agent ID>.<UUID>' --from-root
+```
+
+The climb reads the oplog of each parent, and it stops below a parent that it cannot read. The tree then starts at the highest invocation that it read, and `stoppedAt` names the parent where the climb stopped, with the reason: `opaque` when you may not read the oplog of its agent, `partial` when the trace did not find its start or pending entry, or when the climb reached `--max-nodes` or an invocation that it already passed, `agent-work` when a snapshot save or load made the call, and `standalone-tool` when a standalone tool invocation made it. The trace shows no node of an agent whose oplog you may not read. The nodes of the path from the root to the traced invocation count toward `--max-nodes`, and the trace keeps room for them.
+
 ## Shell access
 
 Use `golem ssh` to run shell commands on an agent. See [Agent Shell Access](/next/cli/ssh) for interactive sessions, scripts, access controls, and recovery after a disconnect.
