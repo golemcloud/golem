@@ -204,7 +204,9 @@ struct Incarnation {
 /// of its agent, that the walk down has not placed yet. The tree keeps room for them.
 #[derive(Default)]
 struct Path {
-    unplaced: Vec<(OwnedInvocationId, AgentFingerprint)>,
+    /// The invocations of the path that the tree did not place yet, with the fingerprint of their
+    /// agent and their parent.
+    unplaced: Vec<(OwnedInvocationId, AgentFingerprint, OwnedInvocationId)>,
     traced: Option<OwnedInvocationId>,
 }
 
@@ -212,10 +214,17 @@ impl Path {
     /// Removes the invocation that `call` requested from the path, and gives it when it was there.
     /// The callee of an agent call derives its invocation ID from the call's request key.
     fn place(&mut self, call: &AgentCall) -> Option<OwnedInvocationId> {
-        let position = self.unplaced.iter().position(|(id, fingerprint)| {
+        let position = self.unplaced.iter().position(|(id, fingerprint, _)| {
             id.agent_id() == Some(&call.agent_id) && call.awaited_invocation_id(*fingerprint) == *id
         })?;
         Some(self.unplaced.remove(position).0)
+    }
+
+    /// The path has a callee of `invocation` that the tree did not place yet.
+    fn holds(&self, invocation: &OwnedInvocationId) -> bool {
+        self.unplaced
+            .iter()
+            .any(|(_, _, parent)| parent == invocation)
     }
 
     /// The node limit for a node that is not on the path.
@@ -274,7 +283,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         reason,
                     };
                     // `current` stays the root when the walk read none of its oplog.
-                    if let Some((child, _)) = path.pop() {
+                    if let Some((child, _, _)) = path.pop() {
                         current = child;
                     }
                     break Some(stop);
@@ -299,7 +308,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 Some(CallTreeStopReason::Partial)
             } else if link.constructor
                 || parent == current
-                || path.iter().any(|(id, _)| *id == parent)
+                || path.iter().any(|(id, _, _)| *id == parent)
             {
                 Some(CallTreeStopReason::Partial)
             } else {
@@ -312,7 +321,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     reason,
                 });
             }
-            path.push((current, link.fingerprint));
+            path.push((current, link.fingerprint, parent.clone()));
             current = parent;
         };
         let path = Path {
@@ -511,6 +520,10 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // make more calls until its `AgentInvocationSettled`; or the walk did not read a terminal
         // that can be the one of the invocation.
         let mut awaits_settlement = false;
+        // The walk read the end of the invocation. It reads on while the path has a callee of the
+        // invocation that it did not place yet: a task that the invocation left running can call
+        // after the invocation settled.
+        let mut ended = false;
         loop {
             let Ok(page) = self
                 .range_reads
@@ -692,7 +705,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         match terminal_awaits_settlement(&entry, invocation_id.id()) {
                             // A terminal that awaits no settlement comes after all the work of
                             // the invocation.
-                            Some(false) => return Ok(Ok(read(unread || overflowed))),
+                            Some(false) => ended = true,
                             Some(true) => awaits_settlement = true,
                             None => {}
                         }
@@ -700,9 +713,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     PublicOplogEntry::AgentInvocationSettled(settled)
                         if settled.invocation_id == invocation_id.id() =>
                     {
-                        return Ok(Ok(read(unread || overflowed)));
+                        ended = true;
                     }
                     _ => {}
+                }
+                if ended && !path.holds(invocation_id) {
+                    return Ok(Ok(read(unread || overflowed)));
                 }
             }
             let granted = match allowance {
@@ -714,7 +730,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             };
             let remaining = granted.after(&scan);
             match page.next {
-                None if scan.exhausted || awaits_settlement => {
+                None if scan.exhausted || awaits_settlement || ended => {
                     return Ok(Ok(CallTreeNodeState::Partial));
                 }
                 None => return Ok(Ok(read(unread || overflowed))),
