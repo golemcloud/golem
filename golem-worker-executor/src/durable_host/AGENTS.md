@@ -136,13 +136,16 @@ admission. A trigger returns a handle that observes its invocation by ID, so it 
 
 Every outgoing call carries the call tree from `outgoing_ancestors()`: an awaited call, a trigger
 and a create extend the calling invocation's `InvocationAncestors` with (own agent, own
-invocation), or with `AgentWork` from a snapshot save or load; a tool body's call uses its owner
-invocation's tree; a schedule sends an empty tree. The tree is recorded in the call's `Start`
-request, so replay and repair resend the recorded tree. There is no self-call trap: a self-call
+invocation), or with `AgentWork` from a snapshot save or load, after dropping from the own agent's
+entry the invocations that the published status shows ended (`AgentStatusRecord::has_ended`); a
+tool body's call uses its owner invocation's tree; a schedule sends an empty tree. The tree is
+recorded in the call's `Start` request. A resend after replay builds the tree again from a status
+that can show more ends; the target's idempotency check does not compare trees, and an ended
+invocation never occupies the target again. There is no self-call trap: a self-call
 reaches the target's admission like any call, which refuses it with `reentrant-call` where it
 would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous_owner_call`
 stays. A synchronous import that waits for another agent must hold the calling invocation for its
-wait (`Worker::hold_invocation`), as the creating path of `upsert` does
+wait (`AgentCallTree::hold`), as the creating path of `upsert` does
 (`construct_wasm_rpc_resource`), so a call back from that agent is refused and not left to hang.
 `reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
 `rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the

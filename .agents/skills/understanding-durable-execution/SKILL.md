@@ -3061,16 +3061,18 @@ decides admission once, live, after the dedupe (`AdmissionPolicy::check_append`)
 tree lists the agent and whose caller does not wait (a trigger, `requires_own_record`) is appended
 on every agent and waits for its turn; a serial agent refuses any other request whose tree lists
 it with `ReentrantCall`; any agent refuses one whose tree lists an invocation held in a
-synchronous import (`HeldInvocations`, held by `upsert` while the created agent's constructor
+synchronous import (`AgentCallTree::hold`, held by `upsert` while the created agent's constructor
 runs); an agent that is not serial refuses one only while a listed invocation runs or settles there
-(or listed agent work runs, `AgentWorkWindow`) and the request would wait. Other immediate method
-and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when the due pending
-invocations reach the bound. The refusal stores nothing, so replay never decides again. Besides
-the folded status, the only inputs are the resident `AgentWorkWindow` and `HeldInvocations`. Both
-describe the running Store, and a reconstructed Store starts with neither a window nor a hold.
-The selection-time guard ends only a pending entry that a caller waits for (`Worker::waited_for`:
-the entry's `caller_waits`, or a resident mark of an `await()` on its handle, taken before the
-await's own check), so a pending trigger nobody awaits waits for its turn.
+(or listed agent work runs, `AgentCallTree::begin_agent_work`) and the request would wait. Other
+immediate method and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when
+the due pending invocations reach the bound. The refusal stores nothing, so replay never decides
+again. Besides the folded status, the only input is the agent's resident `AgentCallTree`
+(`invocation_loop/call_tree.rs`): the agent-work window, the held invocations and the marked
+awaits. It describes the running Store, and a reconstructed Store starts with none of them.
+The selection-time guard (`AgentCallTree::sweep`) ends only a due pending entry whose caller waits
+for it (the entry's `caller_waits`) while a listed invocation occupies the agent. It refuses alone
+each `await()` on a pending handle whose call tree the entry waits for (the await is marked before
+its own check), so a pending trigger nobody awaits waits for its turn.
 
 Method Pending and Started share the original `AgentMethodInput` payload: Native values with
 request-local stream ordinals and foreign handles, or PublicJson. HTTP routes encode Native values
@@ -3500,7 +3502,7 @@ Start and key. Completed replay returns the recorded success or failure without 
 child; a reconstructed successful handle retains that fingerprint for existing-only reactivation.
 `wasm-rpc.bind-self()` binds the current durable incarnation without creating, starting or waiting for it. It takes no type argument: the host derives self from the owner context and records a separate local binding call. Its Start records the ID, environment and fingerprint. Completed replay and incomplete repair reconstruct that same binding without target contact, even when a fork changes the current owner.
 
-Outgoing calls record the caller's call tree in their `Start` request (`outgoing_ancestors`: the calling invocation's tree plus itself; a schedule sends an empty tree), so replay and repair resend the recorded tree. A self-call is not trapped: it reaches the target's admission and gets the typed, permanent `reentrant-call` where it would wait. A target's `PendingBoundFull` is retried with the same key, never sooner than its `Retry-After` (`rpc_retry_floor`).
+Outgoing calls record the caller's call tree in their `Start` request (`outgoing_ancestors`: the calling invocation's tree plus itself, without the invocations of the calling agent that its published status shows ended, `AgentStatusRecord::has_ended`; a schedule sends an empty tree). A resend after replay builds the tree again from a status that can show more ends; same-key matching does not compare trees, and an ended invocation never occupies the target again. A self-call is not trapped: it reaches the target's admission and gets the typed, permanent `reentrant-call` where it would wait. A target's `PendingBoundFull` is retried with the same key, never sooner than its `Retry-After` (`rpc_retry_floor`).
 
 Typed clients in every SDK validate the type parsed from the returned recorded ID before constructing the client. They reuse the returned connection rather than creating another target. Rust and MoonBit expose fallible `bind_self()`, TypeScript and Effect expose `bindSelf()`, Go exposes `BindSelf()`, and Scala generates `bindSelf()`. Use these for constructor self-scheduling. Do not replace the returned recorded ID with a separate current-environment read. Later scheduling still checks the exact method authority. Ephemeral clients without a fixed target remain
 logical per-invocation proxies. Fixed ephemeral handles remain observation/control identities,

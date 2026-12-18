@@ -1006,7 +1006,6 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
 fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
     use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
     use golem_common::model::{InvocationRequestOperation, StoredAgentInvocationPayload};
-    use std::collections::BTreeSet;
 
     let retry = RetryConfig::default();
     let here = AgentId::from_parts(7, 1);
@@ -1052,12 +1051,83 @@ fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
 
     assert_eq!(
         status.pending_invocations[0].ancestors_here,
-        BTreeSet::from([
+        [
             AncestorInvocation::Invocation(own_invocation),
             AncestorInvocation::AgentWork,
-        ]),
+        ]
+        .into_iter()
+        .collect(),
         "the entry keeps the target's own ancestors and drops the other agent's"
     );
+}
+
+/// An invocation ends only when it can never run or settle again: a retry or an agent trap
+/// records a result for an invocation that keeps running, and a finish that awaits settlement
+/// keeps it settling.
+#[test]
+fn an_invocation_ends_only_when_it_neither_runs_nor_settles() {
+    let retrying = InvocationId(Uuid::from_u128(1));
+    let finished = InvocationId(Uuid::from_u128(2));
+    let in_function_retry = OplogEntry::error(
+        None,
+        OplogErrorKind::Invocation,
+        Some(retrying),
+        AgentError::TransientError("retried in the call".to_string()),
+        OplogIndex::from_u64(2),
+        Some(RetryPolicyState::Counter(1)),
+        Some(Timestamp::from(2_000)),
+        None,
+    );
+    let agent_trap = OplogEntry::error(
+        None,
+        OplogErrorKind::Invocation,
+        Some(retrying),
+        AgentError::TransientError("trapped".to_string()),
+        OplogIndex::from_u64(2),
+        Some(RetryPolicyState::Counter(1)),
+        None,
+        None,
+    );
+    let settled = OplogEntry::AgentInvocationSettled {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: retrying,
+        consumed_fuel: 0,
+    };
+    let steps = [
+        (started_invocation(&retrying), false),
+        (in_function_retry, false),
+        (agent_trap, false),
+        (finished_awaiting(&retrying), false),
+        (settled, true),
+    ];
+
+    let mut status = AgentStatusRecord::default();
+    for (offset, (entry, ended)) in steps.into_iter().enumerate() {
+        status = update_status_with_new_entries(
+            AgentMode::Durable,
+            status,
+            BTreeMap::from([(OplogIndex::from_u64(offset as u64 + 1), entry)]),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            status.invocation_results.contains_key(&retrying) || offset == 0,
+            "step {offset} records a result"
+        );
+        assert_eq!(status.has_ended(&retrying), ended, "step {offset}");
+    }
+
+    let status = update_status_with_new_entries(
+        AgentMode::Durable,
+        status,
+        BTreeMap::from([
+            (OplogIndex::from_u64(6), started_invocation(&finished)),
+            (OplogIndex::from_u64(7), finished_invocation(&finished)),
+        ]),
+        &RetryConfig::default(),
+    )
+    .unwrap();
+    assert!(status.has_ended(&finished));
 }
 
 fn fold_marked_method_failure(recovery_error: Option<OplogEntry>) -> AgentStatusRecord {
@@ -6504,7 +6574,9 @@ impl TestCaseBuilder {
                 expect_started(&mut status, idempotency_key, operation, timestamp);
                 status.status = AgentStatus::Running;
                 if !status.pending_invocations.is_empty() {
-                    status.pending_invocations.pop();
+                    status
+                        .pending_invocations
+                        .remove(status.pending_invocations.len() - 1);
                 }
                 status
             },
@@ -6788,11 +6860,7 @@ impl TestCaseBuilder {
             _ => None,
         };
         let operation = invocation.clone().into_parts().1.operation();
-        let ancestors_here = invocation
-            .ancestors()
-            .on(&self.owned_agent_id.agent_id())
-            .cloned()
-            .collect();
+        let ancestors_here = invocation.ancestors().on(&self.owned_agent_id.agent_id());
         self.add(entry.clone(), move |mut status| {
             status.pending_invocations.push(PendingInvocationRef {
                 ancestors_here,
@@ -11563,7 +11631,7 @@ mod update_entry_sequences {
             status.successful_updates.clone(),
             status.skipped_regions.clone(),
             status.deleted_regions.clone(),
-            status.pending_invocations.clone(),
+            status.pending_invocations.to_vec(),
             status.authoritative_snapshot.clone(),
             (
                 status.component_revision,

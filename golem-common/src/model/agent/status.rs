@@ -21,7 +21,7 @@ use desert_rust::{
 };
 use im::{OrdMap, Vector};
 
-use super::{AgentMode, OwnedAgentId, PendingInvocationRef};
+use super::{AgentMode, OwnedAgentId, PendingInvocations};
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
@@ -965,7 +965,7 @@ pub struct AgentStatusRecord {
     pub terminal_failure_index: Option<OplogIndex>,
     pub skipped_regions: DeletedRegions,
     pub overridden_retry_config: Option<RetryConfig>,
-    pub pending_invocations: Vec<PendingInvocationRef>,
+    pub pending_invocations: PendingInvocations,
     pub pending_card_events: Vec<PendingCardEventRef>,
     pub pending_updates: VecDeque<PendingUpdateRef>,
     pub failed_updates: Vec<FailedUpdateRecord>,
@@ -1077,7 +1077,7 @@ impl Default for AgentStatusRecord {
             terminal_failure_index: None,
             skipped_regions: DeletedRegions::new(),
             overridden_retry_config: None,
-            pending_invocations: Vec::new(),
+            pending_invocations: PendingInvocations::default(),
             pending_card_events: Vec::new(),
             pending_updates: VecDeque::new(),
             failed_updates: Vec::new(),
@@ -1673,6 +1673,13 @@ impl AgentStatusRecord {
     /// Whether the invocation `key` started and has no result yet.
     pub fn is_executing(&self, key: &InvocationId) -> bool {
         self.running.is_executing(key)
+    }
+
+    /// Whether the invocation `key` ended for good: its result is recorded, and it neither runs
+    /// nor settles. A later status says the same unless a revert removes the result, so an older
+    /// status can only miss an end.
+    pub fn has_ended(&self, key: &InvocationId) -> bool {
+        self.invocation_results.contains_key(key) && self.running.get(key).is_none()
     }
 
     /// Whether a start of the agent may run. A never-live agent runs only to replay its history

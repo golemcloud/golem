@@ -212,7 +212,7 @@ async fn awaited<Ctx: WorkerCtx>(
     state: InvocationState,
     ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
-    let mut awaiting = worker.await_invocation(key, ancestors);
+    let mut awaiting = worker.call_tree().await_pending(key, ancestors);
     let reentrant_call = || {
         invocation_handle_success::Result::InvocationFailure(
             WorkerExecutorError::reentrant_call(&target.agent_id).into(),

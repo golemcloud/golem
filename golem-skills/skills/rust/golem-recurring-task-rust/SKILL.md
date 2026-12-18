@@ -87,8 +87,9 @@ PollerAgentClient::upsert(self.name.clone())
 ```
 
 Use `schedule_<method>`, not `trigger_<method>`, for a self-loop, even to run the next step at once
-(`after(Duration::ZERO)`). Every step of a trigger chain carries the full list of its predecessors in
-its call tree, so the list grows with every step. A scheduled invocation starts a new call tree.
+(`after(Duration::ZERO)`). A trigger chain stays in the call tree of the call that started it, so
+every step lists the agents above the loop, and a serial agent among them refuses an awaited call
+from the loop with `reentrant-call`. A scheduled invocation starts a new call tree.
 
 ## Cancel the pending tick
 

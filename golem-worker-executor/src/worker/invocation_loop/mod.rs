@@ -116,6 +116,7 @@ macro_rules! agent_phase_span {
 
 mod admission;
 mod busy_period;
+mod call_tree;
 mod commands;
 mod inner;
 mod invocation;
@@ -128,11 +129,9 @@ pub use startup::{EphemeralStart, ephemeral_inspection_may_start, ephemeral_star
 mod unload;
 
 use admission::{Admission, Occupancy};
-pub(crate) use admission::{
-    AdmissionPolicy, AppendCheck, AppendRequest, AwaitedInvocations, Awaiting, HeldInvocation,
-    HeldInvocations, occupies, pending_bound_full,
-};
+pub(crate) use admission::{AdmissionPolicy, AppendCheck, AppendRequest, pending_bound_full};
 use busy_period::BusyPeriod;
+pub(crate) use call_tree::{AgentCallTree, AgentWorkWindow, occupies, waits_for_own_tree};
 use commands::apply_delayed_retry_commands_after_unload;
 use commands::coalesce_delayed_retry_prefix;
 use commands::coalesce_filesystem_limit_update;

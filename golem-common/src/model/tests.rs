@@ -1946,7 +1946,8 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
             manual_update_target_revision: None,
             operation: None,
             caller_waits: true,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
 

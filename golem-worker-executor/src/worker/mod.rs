@@ -752,15 +752,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
-    /// Set while a snapshot load or save of the agent, with its hooks, runs. A call that its
-    /// call tree makes on the agent then waits for that work, which waits for the call.
-    agent_work_window: Arc<AtomicBool>,
-    /// The invocations of the running Store that wait in a synchronous import that waits for
-    /// another agent, such as `upsert` waiting for the constructor of the agent it creates.
-    held_invocations: Arc<invocation_loop::HeldInvocations>,
-    /// The `await()` calls on invocation handles that wait for pending invocations of the agent,
-    /// with the call tree of each awaiter.
-    awaited_invocations: Arc<invocation_loop::AwaitedInvocations>,
+    /// The resident call-tree state that admission reads besides the status: agent work, held
+    /// invocations and awaits on pending invocations.
+    call_tree: Arc<invocation_loop::AgentCallTree>,
     /// The read-only cache misses that callers watch, and whether each one ran alone.
     read_only_misses: Arc<read_only_cache::ReadOnlyMisses>,
     /// The filesystem generation that external file reads and listings use while the agent is
@@ -879,15 +873,6 @@ pub struct HydratedInvocation {
     pub(crate) payload: OplogPayload<StoredAgentInvocationPayload>,
 }
 
-/// The agent's own work while it runs; see [`Worker::begin_agent_work`].
-pub(crate) struct AgentWorkWindow(Arc<AtomicBool>);
-
-impl Drop for AgentWorkWindow {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn is_resolved(&self) -> bool {
         self.resolved.get().is_some()
@@ -1002,54 +987,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )
     }
 
-    /// Marks the agent's own work as running until the returned guard drops: a snapshot load or
-    /// save with its hooks. Admission reads it with [`Self::agent_work_runs`].
-    pub(crate) fn begin_agent_work(&self) -> AgentWorkWindow {
-        self.agent_work_window.store(true, Ordering::Release);
-        AgentWorkWindow(self.agent_work_window.clone())
-    }
-
-    /// Whether a snapshot load or save of the agent, with its hooks, runs now.
-    pub(crate) fn agent_work_runs(&self) -> bool {
-        self.agent_work_window.load(Ordering::Acquire)
-    }
-
-    /// Marks `invocation` as waiting in a synchronous import until the returned guard drops.
-    /// Admission refuses a call that descends from it with `reentrant-call`: the invocation's
-    /// Store runs nothing else until the import returns, so such a call would never start.
-    pub(crate) fn hold_invocation(
-        &self,
-        invocation: InvocationId,
-    ) -> invocation_loop::HeldInvocation {
-        self.held_invocations.hold(invocation)
-    }
-
-    /// Marks an `await()` on the handle of the pending invocation `invocation`, from the call
-    /// tree `ancestors`, until the returned guard drops. The invocation loop refuses the await
-    /// through the guard when the invocation waits for an invocation of that call tree.
-    pub(crate) fn await_invocation(
-        &self,
-        invocation: InvocationId,
-        ancestors: &golem_common::base_model::InvocationAncestors,
-    ) -> invocation_loop::Awaiting {
-        let ancestors_here = ancestors
-            .on(&self.owned_agent_id.agent_id)
-            .cloned()
-            .collect();
-        self.awaited_invocations.begin(invocation, ancestors_here)
-    }
-
-    /// Refuses each `await()` on the handle of the pending invocation `invocation` whose call
-    /// tree `reenters` reports as occupying the agent.
-    pub(in crate::worker) fn refuse_reentrant_awaits(
-        &self,
-        invocation: &InvocationId,
-        reenters: impl Fn(
-            &std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
-        ) -> bool,
-    ) {
-        self.awaited_invocations
-            .refuse_reentrant(invocation, reenters);
+    /// The resident call-tree state of the agent.
+    pub(crate) fn call_tree(&self) -> &Arc<invocation_loop::AgentCallTree> {
+        &self.call_tree
     }
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {

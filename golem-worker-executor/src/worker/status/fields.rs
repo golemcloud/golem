@@ -41,11 +41,11 @@ pub(super) fn calculate_revoked_cards(
 /// The list keeps a lightweight reference to the originating oplog entry; the full invocation
 /// payload stays in the oplog and is hydrated on demand by the paths that execute the invocation.
 pub(super) fn calculate_pending_invocations(
-    initial: Vec<PendingInvocationRef>,
+    initial: PendingInvocations,
     agent_id: Option<&AgentId>,
     steps: &BTreeMap<OplogIndex, UpdateStep>,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> Vec<PendingInvocationRef> {
+) -> PendingInvocations {
     entries
         .iter()
         .fold(initial, |mut result, (oplog_idx, entry)| {
@@ -81,7 +81,7 @@ pub(super) fn calculate_pending_invocations(
                         manual_update_target_revision,
                         operation: request_operation(entry),
                         ancestors_here: agent_id
-                            .map(|agent_id| ancestors.on(agent_id).cloned().collect())
+                            .map(|agent_id| ancestors.on(agent_id))
                             .unwrap_or_default(),
                         caller_waits: *caller_waits,
                     });
