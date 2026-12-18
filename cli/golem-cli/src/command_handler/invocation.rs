@@ -76,7 +76,8 @@ impl InvocationCommandHandler {
             InvocationSubcommand::Trace {
                 invocation_id,
                 max_nodes,
-            } => self.cmd_trace(invocation_id, max_nodes).await,
+                from_root,
+            } => self.cmd_trace(invocation_id, max_nodes, from_root).await,
             InvocationSubcommand::Timeline {
                 invocation_id,
                 cursor,
@@ -93,7 +94,12 @@ impl InvocationCommandHandler {
         }
     }
 
-    async fn cmd_trace(&self, invocation_id: String, max_nodes: u32) -> anyhow::Result<()> {
+    async fn cmd_trace(
+        &self,
+        invocation_id: String,
+        max_nodes: u32,
+        from_root: bool,
+    ) -> anyhow::Result<()> {
         let invocation_id = invocation_id
             .parse::<OwnedInvocationId>()
             .map_err(|error| anyhow!(error))?;
@@ -103,16 +109,19 @@ impl InvocationCommandHandler {
             .resolve_environment(EnvironmentResolveMode::Any)
             .await?;
         let clients = self.ctx.golem_clients().await?;
-        let tree = CallTreeWalk {
+        let walk = CallTreeWalk {
             reads: &clients.worker,
             range_reads: &clients.worker_range_reads,
             environment_id: environment.environment_id.0,
             max_nodes: max_nodes as usize,
             page_size: self.ctx.http_batch_size(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
-        }
-        .walk(&invocation_id)
-        .await?;
+        };
+        let tree = if from_root {
+            walk.walk_from_root(&invocation_id).await?
+        } else {
+            walk.walk(&invocation_id).await?
+        };
         self.ctx
             .log_handler()
             .log_output(InvocationTraceView(tree))?;
