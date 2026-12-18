@@ -1286,7 +1286,35 @@ pub enum AncestorInvocation {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 pub struct InvocationAncestors {
-    by_agent: BTreeMap<AgentId, BTreeSet<AncestorInvocation>>,
+    by_agent: BTreeMap<AgentId, LocalAncestors>,
+}
+
+/// The invocations of one agent that a call descends from: the entry of
+/// [`InvocationAncestors`] that names that agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(transparent))]
+pub struct LocalAncestors(BTreeSet<AncestorInvocation>);
+
+impl LocalAncestors {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &AncestorInvocation> {
+        self.0.iter()
+    }
+
+    pub fn contains(&self, ancestor: &AncestorInvocation) -> bool {
+        self.0.contains(ancestor)
+    }
+}
+
+impl FromIterator<AncestorInvocation> for LocalAncestors {
+    fn from_iter<T: IntoIterator<Item = AncestorInvocation>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
 }
 
 impl InvocationAncestors {
@@ -1297,13 +1325,14 @@ impl InvocationAncestors {
             .by_agent
             .entry(agent)
             .or_default()
+            .0
             .insert(invocation);
         extended
     }
 
     /// The listed invocations on `agent`, empty when the map does not list it.
-    pub fn on(&self, agent: &AgentId) -> impl Iterator<Item = &AncestorInvocation> {
-        self.by_agent.get(agent).into_iter().flatten()
+    pub fn on(&self, agent: &AgentId) -> LocalAncestors {
+        self.by_agent.get(agent).cloned().unwrap_or_default()
     }
 
     pub fn lists(&self, agent: &AgentId) -> bool {
@@ -1314,16 +1343,16 @@ impl InvocationAncestors {
         self.by_agent.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&AgentId, &BTreeSet<AncestorInvocation>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&AgentId, &LocalAncestors)> {
         self.by_agent.iter()
     }
 }
 
 impl FromIterator<(AgentId, AncestorInvocation)> for InvocationAncestors {
     fn from_iter<T: IntoIterator<Item = (AgentId, AncestorInvocation)>>(iter: T) -> Self {
-        let mut map: BTreeMap<AgentId, BTreeSet<AncestorInvocation>> = BTreeMap::new();
+        let mut map: BTreeMap<AgentId, LocalAncestors> = BTreeMap::new();
         for (agent, invocation) in iter {
-            map.entry(agent).or_default().insert(invocation);
+            map.entry(agent).or_default().0.insert(invocation);
         }
         Self { by_agent: map }
     }

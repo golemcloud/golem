@@ -1006,7 +1006,6 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
 fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
     use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
     use golem_common::model::{InvocationRequestOperation, StoredAgentInvocationPayload};
-    use std::collections::BTreeSet;
 
     let retry = RetryConfig::default();
     let here = AgentId::from_parts(7, 1);
@@ -1052,10 +1051,12 @@ fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
 
     assert_eq!(
         status.pending_invocations[0].ancestors_here,
-        BTreeSet::from([
+        [
             AncestorInvocation::Invocation(own_invocation),
             AncestorInvocation::AgentWork,
-        ]),
+        ]
+        .into_iter()
+        .collect(),
         "the entry keeps the target's own ancestors and drops the other agent's"
     );
 }
@@ -6790,11 +6791,7 @@ impl TestCaseBuilder {
             _ => None,
         };
         let operation = invocation.clone().into_parts().1.operation();
-        let ancestors_here = invocation
-            .ancestors()
-            .on(&self.owned_agent_id.agent_id())
-            .cloned()
-            .collect();
+        let ancestors_here = invocation.ancestors().on(&self.owned_agent_id.agent_id());
         self.add(entry.clone(), move |mut status| {
             status.pending_invocations.push(PendingInvocationRef {
                 ancestors_here,

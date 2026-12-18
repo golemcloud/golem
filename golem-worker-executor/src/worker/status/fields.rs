@@ -81,7 +81,7 @@ pub(super) fn calculate_pending_invocations(
                         manual_update_target_revision,
                         operation: request_operation(entry),
                         ancestors_here: agent_id
-                            .map(|agent_id| ancestors.on(agent_id).cloned().collect())
+                            .map(|agent_id| ancestors.on(agent_id))
                             .unwrap_or_default(),
                         caller_waits: *caller_waits,
                     });

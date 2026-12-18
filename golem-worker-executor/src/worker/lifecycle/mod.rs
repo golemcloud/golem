@@ -1456,19 +1456,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             let status = self.get_repaired_status().await?;
             let now = Timestamp::now_utc();
-            let agent_work_runs = self.agent_work_runs();
+            let agent_work_runs = self.call_tree().agent_work_runs();
             let error = WorkerExecutorError::reentrant_call(&self.owned_agent_id.agent_id);
             let mut ended = Vec::new();
             for key in keys {
-                let reentrant = status.pending_invocations.iter().any(|pending| {
-                    pending.has_idempotency_key(key)
-                        && pending.is_due(now)
-                        && pending.caller_waits
-                        && super::invocation_loop::occupies(
-                            &pending.ancestors_here,
-                            &status.running,
-                            agent_work_runs,
-                        )
+                let reentrant = status.pending_invocations.get(key).is_some_and(|pending| {
+                    super::invocation_loop::waits_for_own_tree(
+                        pending,
+                        &status.running,
+                        agent_work_runs,
+                        now,
+                    )
                 });
                 if !reentrant {
                     continue;

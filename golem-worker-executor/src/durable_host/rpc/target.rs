@@ -208,7 +208,7 @@ where
     // the target's constructor ends, so a call back from that constructor must be refused.
     let _held = ctx
         .current_invocation_id()
-        .map(|invocation| ctx.public_state.worker().hold_invocation(invocation.id()));
+        .map(|invocation| ctx.public_state.worker().call_tree().hold(invocation.id()));
     let stack = ctx.clone_as_inherited_stack(span.span_id());
     let key = handle
         .idempotency_key_position(ctx)

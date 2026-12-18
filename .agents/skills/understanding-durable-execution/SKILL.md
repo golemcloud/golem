@@ -3061,16 +3061,18 @@ decides admission once, live, after the dedupe (`AdmissionPolicy::check_append`)
 tree lists the agent and whose caller does not wait (a trigger, `requires_own_record`) is appended
 on every agent and waits for its turn; a serial agent refuses any other request whose tree lists
 it with `ReentrantCall`; any agent refuses one whose tree lists an invocation held in a
-synchronous import (`HeldInvocations`, held by `upsert` while the created agent's constructor
+synchronous import (`AgentCallTree::hold`, held by `upsert` while the created agent's constructor
 runs); an agent that is not serial refuses one only while a listed invocation runs or settles there
-(or listed agent work runs, `AgentWorkWindow`) and the request would wait. Other immediate method
-and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when the due pending
-invocations reach the bound. The refusal stores nothing, so replay never decides again. Besides
-the folded status, the only inputs are the resident `AgentWorkWindow` and `HeldInvocations`. Both
-describe the running Store, and a reconstructed Store starts with neither a window nor a hold.
-The selection-time guard ends only a pending entry that a caller waits for (`Worker::waited_for`:
-the entry's `caller_waits`, or a resident mark of an `await()` on its handle, taken before the
-await's own check), so a pending trigger nobody awaits waits for its turn.
+(or listed agent work runs, `AgentCallTree::begin_agent_work`) and the request would wait. Other
+immediate method and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when
+the due pending invocations reach the bound. The refusal stores nothing, so replay never decides
+again. Besides the folded status, the only input is the agent's resident `AgentCallTree`
+(`invocation_loop/call_tree.rs`): the agent-work window, the held invocations and the marked
+awaits. It describes the running Store, and a reconstructed Store starts with none of them.
+The selection-time guard (`AgentCallTree::sweep`) ends only a due pending entry whose caller waits
+for it (the entry's `caller_waits`) while a listed invocation occupies the agent. It refuses alone
+each `await()` on a pending handle whose call tree the entry waits for (the await is marked before
+its own check), so a pending trigger nobody awaits waits for its turn.
 
 Method Pending and Started share the original `AgentMethodInput` payload: Native values with
 request-local stream ordinals and foreign handles, or PublicJson. HTTP routes encode Native values

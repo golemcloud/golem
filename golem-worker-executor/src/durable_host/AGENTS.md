@@ -142,7 +142,7 @@ request, so replay and repair resend the recorded tree. There is no self-call tr
 reaches the target's admission like any call, which refuses it with `reentrant-call` where it
 would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous_owner_call`
 stays. A synchronous import that waits for another agent must hold the calling invocation for its
-wait (`Worker::hold_invocation`), as the creating path of `upsert` does
+wait (`AgentCallTree::hold`), as the creating path of `upsert` does
 (`construct_wasm_rpc_resource`), so a call back from that agent is refused and not left to hang.
 `reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
 `rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the

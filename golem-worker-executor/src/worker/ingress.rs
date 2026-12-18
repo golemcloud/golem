@@ -1536,14 +1536,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             | golem_common::model::InvocationOperation::Tool(_)
                     )
                 })
-                .map(|operation| {
-                    let ancestors_here = invocation
-                        .ancestors()
-                        .on(&self.owned_agent_id.agent_id)
-                        .cloned()
-                        .collect::<std::collections::BTreeSet<_>>();
-                    (ancestors_here, operation)
-                });
+                .map(|operation| (self.call_tree.local(&invocation.ancestors()), operation));
             // Advisory: refuses a request to a full agent before its payload is uploaded, so
             // retries against a full agent upload nothing. The append job decides, so the
             // published status is enough here: waiting for the state actor's current status
@@ -1727,7 +1720,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     async fn append_admission(
         &self,
         component_revision: ComponentRevision,
-        ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+        ancestors_here: golem_common::base_model::LocalAncestors,
         operation: golem_common::model::InvocationOperation,
         caller_waits: bool,
     ) -> Result<super::state_actor::AppendAdmission, WorkerExecutorError> {
@@ -1748,8 +1741,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ancestors_here,
             operation,
             caller_waits,
-            agent_work_runs: self.agent_work_window.clone(),
-            held: self.held_invocations.clone(),
+            call_tree: self.call_tree.clone(),
             pending_bound: limits.max_pending_invocations_per_agent,
             pending_bound_retry_after: limits.pending_bound_retry_after,
         })
@@ -1763,14 +1755,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         key: &InvocationId,
         ancestors: &golem_common::base_model::InvocationAncestors,
     ) -> Result<bool, WorkerExecutorError> {
-        let ancestors_here = ancestors
-            .on(&self.owned_agent_id.agent_id)
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        let agent_work_runs = self.agent_work_runs();
+        let ancestors_here = self.call_tree.local(ancestors);
+        let agent_work_runs = self.call_tree.agent_work_runs();
         let status = self.state_actor.try_status().await?;
         if !super::invocation_loop::occupies(&ancestors_here, &status.running, agent_work_runs)
-            && !self.held_invocations.holds_any(&ancestors_here)
+            && !self.call_tree.held().holds_any(&ancestors_here)
         {
             return Ok(false);
         }
@@ -1784,7 +1773,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             key,
             &ancestors_here,
             agent_work_runs,
-            &self.held_invocations,
+            self.call_tree.held(),
             Timestamp::now_utc(),
         ))
     }

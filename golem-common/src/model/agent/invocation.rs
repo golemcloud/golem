@@ -15,8 +15,8 @@
 use desert_rust::BinaryCodec;
 
 use super::{AgentMethodInput, InvocationOperation, InvocationStatus, TypedAgentConfigEntry};
-use crate::base_model::InvocationAncestors;
 use crate::base_model::caller::Caller;
+use crate::base_model::{InvocationAncestors, LocalAncestors};
 use crate::model::account::AccountId;
 use crate::model::card::ScopeCard;
 use crate::model::component::ComponentRevision;
@@ -1224,9 +1224,9 @@ pub struct PendingInvocationRef {
     pub manual_update_target_revision: Option<ComponentRevision>,
     /// What the invocation runs. `None` for a manual update.
     pub operation: Option<InvocationOperation>,
-    /// The invocations of this agent that the request's call tree lists: the subset of its
+    /// The invocations of this agent that the request's call tree lists: the entry of its
     /// [`InvocationAncestors`] that names the agent holding the pending entry.
-    pub ancestors_here: std::collections::BTreeSet<crate::base_model::AncestorInvocation>,
+    pub ancestors_here: LocalAncestors,
     /// Whether the caller that appended the entry waits for its result. A trigger does not.
     pub caller_waits: bool,
 }
@@ -1956,7 +1956,7 @@ mod pending_invocations_tests {
                 .into_iter()
                 .collect()
             } else {
-                Default::default()
+                LocalAncestors::default()
             },
             caller_waits: true,
         }
