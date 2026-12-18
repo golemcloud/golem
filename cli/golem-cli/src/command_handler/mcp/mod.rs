@@ -41,6 +41,7 @@ use crate::error::{
     ContextInitHintError, HintError, InputRequired, LoginRequired, NonSuccessfulExit,
     OutsideEnvironment, PipedExitCode, ProfileMissing, PromptAnswer,
 };
+use crate::invocation_retry::RetryError;
 use crate::log::{
     LogColorize, LogOutput, OUTPUT_CAPTURE_LIMIT, Output, OutputCapture, TracingSuppression,
     discard_held_log, error_message_for_output, log_action, log_error, log_warn,
@@ -632,6 +633,9 @@ fn classify(error: &anyhow::Error, tool: Option<&ManagementTool>) -> ToolError {
                 .insert("stderr".to_string(), json!(stderr));
         }
         return tool_error;
+    }
+    if let Some(retry) = find_cause::<RetryError>(error) {
+        return ToolError::new(retry.code());
     }
     if let Some(HintError::EnvironmentHasNoDeployment) = find_cause::<HintError>(error) {
         return ToolError::new(platform_error_id(error_code::ENVIRONMENT_NOT_DEPLOYED));

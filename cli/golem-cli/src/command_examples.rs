@@ -442,6 +442,13 @@ pub const INVOCATION_TRACE: &str = "Examples:
   # Read at most 20 invocations of the tree
   golem-cli invocation trace '<agent ID>.<UUID>' --max-nodes 20";
 
+pub const INVOCATION_RETRY: &str = "Examples:
+  # Invoke the request of a failed invocation again
+  golem-cli invocation retry '<agent ID>.<UUID>'
+
+  # Retry under an idempotency key of your own
+  golem-cli invocation retry '<agent ID>.<UUID>' --idempotency-key retry-1";
+
 pub const AGENT_FILES: &str = "Examples:
   # List the agent's root filesystem
   golem-cli agent files 'CounterAgent(\"c1\")'

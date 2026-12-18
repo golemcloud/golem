@@ -389,6 +389,24 @@ The trace follows the calls that each oplog records, one agent at a time. Each a
 
 A tool that agent code calls runs in the oplog of the agent that hosts it, and shows as a node of that agent with the index of its `Start` entry.
 
+### Retrying an invocation
+
+`golem invocation retry` invokes the recorded request of a finished invocation again, as a new invocation:
+
+```shell copy
+golem invocation retry '<agent ID>.<UUID>'
+```
+
+You can retry a completed, background-failed or failed invocation of an agent method, and one that was cancelled after it started. The retry gets a new invocation ID, and the original keeps its state and result. The retry runs under your own authority, not the original caller's. It uses the idempotency key of `--idempotency-key`, or a fresh key, and never the key of the original.
+
+The retry needs `invocation : read` on the original and every check of the new request, such as `agent : invoke` on the method. The CLI reads the recorded request from the oplog of the agent, so it also needs `oplog : read` on the agent. The request is what the original received when it started: input that was streamed to it after it started is not part of the request.
+
+You cannot retry a pending, scheduled or running invocation, the constructor run of an agent, or a standalone tool invocation.
+
+The record of an invocation does not keep the values of permission cards, secrets, quota tokens and stream inputs. So before it sends anything, the retry refuses a request that carried permission cards (`retry-needs-cards`), secrets or quota tokens (`retry-needs-host-values`), or stream inputs (`retry-needs-stream-input`). The record keeps such a value as a placeholder string, such as `<redacted: secret>`, so a request with a string argument equal to a placeholder is refused too. The retry also refuses an idempotency key that names the original (`retry-reuses-original-key`), because the invoke would return the original instead of making a new invocation. This check reads the invocations of the agent under the key, so it needs `agent : view` on the agent.
+
+The retry of a tool invocation that an agent hosts is refused before it sends anything (`retry-hosted-tool-unsupported`). The server cannot yet bind the new invocation to the deployment revision and the agent incarnation that the CLI checked, and the start of a tool that reads static `File` config needs a decision that does not exist yet.
+
 ## Shell access
 
 Use `golem ssh` to run shell commands on an agent. See [Agent Shell Access](/next/cli/ssh) for interactive sessions, scripts, access controls, and recovery after a disconnect.

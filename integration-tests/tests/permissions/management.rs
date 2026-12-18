@@ -228,6 +228,11 @@ const INVOKE_ADD: (Grant, LooksLike) = (
     grant("agent", "invoke", On::Target, "add"),
     LooksLike::UnknownAgent,
 );
+/// The invoke of the method that the original's record holds, on the agent that owns it.
+const RETRY_INVOKE: (Grant, LooksLike) = (
+    grant("agent", "invoke", On::Target, "fail_once"),
+    LooksLike::MissingAgent,
+);
 /// The owner's simulated crash of a missing agent succeeds and changes
 /// nothing. It moves to `MissingAgent` when the server answers it with the
 /// `404`.
@@ -592,6 +597,13 @@ const CASES: &[Case] = &[
         ManagementRead,
         "read-agent-oplog @agent",
         &[OPLOG_READ],
+    ),
+    case(
+        &["invocation", "retry"],
+        "method",
+        InvocationGrant,
+        "retry-agent-invocation @invocation:id @agent",
+        &[INVOCATION_READ, RETRY_INVOKE],
     ),
     case(&["ssh"], "session", ExecClass, HOSTED_START, SESSION_EXEC),
     selected(

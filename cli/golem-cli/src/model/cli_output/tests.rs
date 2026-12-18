@@ -136,6 +136,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "invocation.trace",
         arb_invocation_trace_result
     ),
+    registry_entry!(
+        "InvocationRetryView",
+        "invocation.retry",
+        arb_invocation_retry_result
+    ),
     registry_entry!("AgentDeleteView", "agent.delete", arb_agent_delete_result),
     registry_entry!(
         "AgentDeleteAllView",
@@ -6977,6 +6982,29 @@ fn arb_invocation_get_result() -> OutputDocumentStrategy {
                     caller,
                 })
             }),
+    )
+}
+
+fn arb_invocation_retry_result() -> OutputDocumentStrategy {
+    serialized_output(
+        (
+            arb_small_string(),
+            arb_small_string(),
+            arb_small_string(),
+            proptest::option::of(arb_invocation_outcome()),
+        )
+            .prop_map(
+                |(original_invocation_id, invocation_id, idempotency_key, result)| {
+                    crate::model::invocation::InvocationRetryView(
+                        crate::invocation_retry::RetriedInvocation {
+                            original_invocation_id,
+                            invocation_id,
+                            idempotency_key,
+                            result,
+                        },
+                    )
+                },
+            ),
     )
 }
 

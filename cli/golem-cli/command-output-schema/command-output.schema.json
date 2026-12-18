@@ -70,6 +70,9 @@
       "$ref": "#/definitions/invocation.trace"
     },
     {
+      "$ref": "#/definitions/invocation.retry"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -1923,6 +1926,26 @@
         "$type": { "const": "invocation.list" },
         "invocations": { "type": "array", "items": { "$ref": "#/definitions/InvocationSummary" } },
         "nextCursor": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "invocation.retry": {
+      "type": "object",
+      "description": "The new invocation that `golem invocation retry` made from the recorded request of a finished invocation, with its result. The original keeps its own state and result.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation retry",
+      "required": ["$type", "originalInvocationId", "invocationId", "idempotencyKey", "result"],
+      "properties": {
+        "$type": { "const": "invocation.retry" },
+        "originalInvocationId": { "type": "string" },
+        "invocationId": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "result": {
+          "oneOf": [
+            { "$ref": "#/definitions/InvocationOutcome" },
+            { "type": "null" }
+          ]
+        }
       },
       "additionalProperties": false
     },
@@ -13028,6 +13051,10 @@
     {
       "type": "invocation.trace",
       "rustType": "InvocationTraceView"
+    },
+    {
+      "type": "invocation.retry",
+      "rustType": "InvocationRetryView"
     },
     {
       "type": "agent.create",
