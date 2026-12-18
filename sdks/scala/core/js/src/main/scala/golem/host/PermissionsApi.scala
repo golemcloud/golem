@@ -231,6 +231,9 @@ object PermissionsApi {
     final case class App(appId: UUID)              extends Holder
     final case class Agent(agentId: golem.AgentId) extends Holder
 
+    type Actor = Agent
+    val Actor: Agent.type = Agent
+
     private[PermissionsApi] def toJs(holder: Holder): JsHolder =
       holder match {
         case Account(uuid) => JsHolder.account(JsUuid.fromUuid(uuid))

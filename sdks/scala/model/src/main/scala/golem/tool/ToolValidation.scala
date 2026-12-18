@@ -31,6 +31,8 @@ import scala.collection.mutable
  */
 object ToolValidation {
 
+  def validateFunction(function: ExtendedToolType): Either[ToolBuildError, Unit] = validateTool(function)
+
   /**
    * Validate the whole tool. Runs the structural command-tree check first so
    * the subsequent recursive traversal can index the tree without bounds/cycle

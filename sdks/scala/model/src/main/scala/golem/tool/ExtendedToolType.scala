@@ -38,6 +38,10 @@ final case class ExtendedToolType(
   /** The tool's identity: its root command name. */
   def toolName: String = commands.headOption.map(_.name).getOrElse("")
 
+  def functionName: String                           = toolName
+  def toFunction: WitTool                            = toTool
+  def tryToFunction: Either[ToolBuildError, WitTool] = tryToTool
+
   /** Like [[tryToTool]] but throws on failure. */
   def toTool: WitTool =
     tryToTool.fold(e => throw ToolBuildException(e), identity)

@@ -12,7 +12,9 @@ package golem.runtime.rpc
 
 import golem.{AgentId, InvocationId}
 
-final case class InvocationMetadata(agentId: AgentId, invocationId: InvocationId)
+final case class InvocationMetadata(agentId: AgentId, invocationId: InvocationId) {
+  def actorId: AgentId = agentId
+}
 
 /** The result of an awaited invocation together with its final identity. */
 final case class InvocationResult[+A](metadata: InvocationMetadata, value: A)

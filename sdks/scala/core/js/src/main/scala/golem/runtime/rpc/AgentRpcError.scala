@@ -22,6 +22,9 @@ import scala.scalajs.js
 sealed trait AgentRpcError extends Product with Serializable { def message: String }
 
 object AgentRpcError {
+  type InvalidActorId = InvalidAgentId
+  val InvalidActorId: InvalidAgentId.type = InvalidAgentId
+
   final case class Protocol(detail: String) extends AgentRpcError { val message = s"protocol-error: $detail" }
   final case class Denied(detail: String)   extends AgentRpcError { val message = s"denied: $detail"         }
 
