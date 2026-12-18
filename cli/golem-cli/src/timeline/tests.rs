@@ -111,6 +111,7 @@ fn started(index: u64, id: u128, name: &str) -> (OplogIndex, PublicOplogEntry) {
             },
             scope_card_id: None,
         },
+        ancestors: vec![],
     });
     (at(index), entry)
 }
@@ -120,6 +121,7 @@ fn scheduled(index: u64, id: u128, name: &str) -> (OplogIndex, PublicOplogEntry)
         timestamp: timestamp(index),
         invocation: method(id, name),
         not_before: Some(timestamp(1_000_000)),
+        ancestors: vec![],
     });
     (at(index), entry)
 }
@@ -341,6 +343,7 @@ async fn the_start_of_a_snapshot_run_carries_its_invocation() {
             },
             scope_card_id: None,
         },
+        ancestors: vec![],
     });
     let page = vec![
         (at(1), snapshot),
