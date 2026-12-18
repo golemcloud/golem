@@ -2582,3 +2582,59 @@ async fn from_root_reads_past_the_settlement_of_a_parent_whose_late_task_made_th
         "the walk read the acceptance of the late trigger, and the tree shows B and C"
     );
 }
+
+#[test]
+async fn from_root_reads_on_to_the_acceptance_of_a_trigger_on_the_path_in_a_full_tree() {
+    let (a, b, d) = (agent(1), agent(2), agent(4));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    for sibling in ["call", "tool"] {
+        // A triggers B, and starts another call or a tool before the `End` of the trigger. The
+        // tree has room for A and B only.
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        let trigger = a_oplog.agent_call(
+            GolemRpcWasmRpcTrigger::FQFN,
+            Owner::Anchor(started),
+            b,
+            "run",
+            0x21,
+        );
+        if sibling == "call" {
+            a_oplog.awaited_call(Owner::Anchor(started), d, "log", 0x41);
+        } else {
+            a_oplog.start(
+                GolemEntityInvoke::FQFN,
+                Owner::Anchor(started),
+                "tool".to_string().into_typed_schema_value().unwrap(),
+            );
+        }
+        a_oplog.trigger_end(trigger, Ok(ib.clone()));
+        a_oplog.settled(ia.uuid());
+        let mut b_oplog = Oplog::new(b);
+        b_oplog.started_by(
+            ib.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        b_oplog.settled(ib.uuid());
+        let server = FakeServer::new([
+            (a, a_oplog),
+            (b, b_oplog),
+            (d, callee_oplog(d, "log", 0x41)),
+        ]);
+
+        let tree = server.trace_from_root(&ib, 2).await;
+        assert_eq!(
+            ids(&tree.root),
+            vec![(Some(ia.to_string()), false), (Some(ib.to_string()), true)],
+            "the walk read the acceptance of the trigger past the {sibling} that did not fit"
+        );
+        assert_eq!(tree.root.state, CallTreeNodeState::Partial, "{sibling}");
+        assert_eq!(
+            tree.root.children[0].state,
+            CallTreeNodeState::Read,
+            "{sibling}"
+        );
+    }
+}

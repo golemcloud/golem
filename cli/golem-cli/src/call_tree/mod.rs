@@ -501,11 +501,16 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // turns out to be below it.
         let mut held = HashMap::<u64, (Anchor, CallTreeNode)>::new();
         // A call or a tool invocation did not fit in the tree, and the step read on, because the
-        // path has a callee that it did not place yet.
+        // path has a callee that it did not place yet, or a trigger or a schedule on the path has
+        // no `End` yet.
         let mut overflowed = false;
         // The trigger and schedule calls whose `End` the walk has not read yet, and whether each
         // is on the path: only its `End` gives the invocation that the walk reads next.
         let mut unresolved = HashMap::<u64, (usize, AgentCall, bool)>::new();
+        // A trigger or a schedule on the path has no `End` yet.
+        let acceptance_pending = |unresolved: &HashMap<u64, (usize, AgentCall, bool)>| {
+            unresolved.values().any(|(_, _, on_path)| *on_path)
+        };
         let mut allowance: Option<OplogScanAllowance> = None;
         let mut cursor: Option<OplogCursor> = None;
         // An entry that the walk needed but did not read can be a call of the invocation.
@@ -641,7 +646,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 ),
                                 Target::Unresolved,
                             ) else {
-                                if path.unplaced.is_empty() {
+                                if path.unplaced.is_empty() && !acceptance_pending(&unresolved) {
                                     return Ok(Ok(CallTreeNodeState::Partial));
                                 }
                                 overflowed = true;
@@ -676,7 +681,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 Some(child) => {
                                     anchors.insert(entry_index, Anchor::Slot(child));
                                 }
-                                None if path.unplaced.is_empty() => {
+                                None if path.unplaced.is_empty()
+                                    && !acceptance_pending(&unresolved) =>
+                                {
                                     return Ok(Ok(CallTreeNodeState::Partial));
                                 }
                                 None => {
@@ -720,10 +727,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     }
                     _ => {}
                 }
-                if ended
-                    && !path.holds(invocation_id)
-                    && !unresolved.values().any(|(_, _, on_path)| *on_path)
-                {
+                if ended && !path.holds(invocation_id) && !acceptance_pending(&unresolved) {
                     return Ok(Ok(read(unread || overflowed)));
                 }
             }
