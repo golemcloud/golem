@@ -17,7 +17,7 @@ use super::{
     IndexedStorageNamespace, ScanResume,
 };
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
-use crate::storage::{MULTI_SQLITE_IDLE_DATABASE_TTL, MULTI_SQLITE_MAX_OPEN_DATABASES};
+use crate::storage::{MULTI_SQLITE_CACHED_DATABASES, MULTI_SQLITE_IDLE_DATABASE_TTL};
 use async_trait::async_trait;
 use bytes::Bytes;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
@@ -215,6 +215,9 @@ type Epochs = Vec<(String, String, i64)>;
 enum Access {
     Create,
     Read,
+    /// A read of a maintenance scan. A pool that the scan opens is closed after the read and is
+    /// not cached, so that a scan over many cold files does not evict the pools of active agents.
+    Scan,
     Move,
     PlainDelete,
     ArchiveClaim {
@@ -248,7 +251,7 @@ enum Access {
 
 impl Access {
     fn exclusive(&self) -> bool {
-        !matches!(self, Self::Create | Self::Read | Self::Move)
+        !matches!(self, Self::Create | Self::Read | Self::Scan | Self::Move)
     }
 
     fn reclaims(&self) -> bool {
@@ -315,7 +318,7 @@ impl Access {
                     "source index is missing, empty, gapped, or has an unexpected tip".into(),
                 ));
             }
-            Self::Read | Self::Create | Self::PlainDelete => {
+            Self::Read | Self::Scan | Self::Create | Self::PlainDelete => {
                 return Ok(());
             }
         };
@@ -379,7 +382,7 @@ impl MultiSqliteIndexedStorage {
         let root = Arc::new(DatabaseRoot {
             epochs: OnceCell::new(),
             cache: Cache::new(
-                Some(MULTI_SQLITE_MAX_OPEN_DATABASES),
+                Some(MULTI_SQLITE_CACHED_DATABASES),
                 FullCacheEvictionMode::LeastRecentlyUsed(1),
                 BackgroundEvictionMode::OlderThan {
                     ttl: MULTI_SQLITE_IDLE_DATABASE_TTL,
@@ -620,6 +623,22 @@ impl MultiSqliteIndexedStorage {
         F: FnOnce(Arc<ManagedStorage>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, IndexedStorageError>> + Send + 'static,
     {
+        self.with_existing_as(db, Access::Read, operation).await
+    }
+
+    /// Uses the cached pool of an existing database, or opens one with `access`, which is
+    /// `Read` or `Scan`.
+    async fn with_existing_as<T, F, Fut>(
+        &self,
+        db: String,
+        access: Access,
+        operation: F,
+    ) -> Result<Option<T>, IndexedStorageError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<ManagedStorage>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, IndexedStorageError>> + Send + 'static,
+    {
         let file = FileLifetime::get(self.root.root_dir.join(&db));
         let lease = file.gate.clone().read_owned().await;
         // Cancellation after admission can abandon pooled I/O. Publish uncertainty before
@@ -641,7 +660,7 @@ impl MultiSqliteIndexedStorage {
         completion.complete = true;
         drop(completion);
         drop(lease);
-        self.with_access(db, Access::Read, operation).await
+        self.with_access(db, access, operation).await
     }
 
     async fn with_access<T, F, Fut>(
@@ -758,10 +777,13 @@ impl MultiSqliteIndexedStorage {
                         if created {
                             root.invalidate_creation(&db).await;
                         }
-                        let storage = root
-                            .cache
-                            .get_or_insert_simple(&db, async || Ok(storage))
-                            .await?;
+                        let storage = if matches!(access, Access::Scan) {
+                            storage
+                        } else {
+                            root.cache
+                                .get_or_insert_simple(&db, async || Ok(storage))
+                                .await?
+                        };
                         authority_transfer = false;
                         storage
                     }
@@ -1108,7 +1130,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
             let ns = namespace.clone();
             let prefix = prefix.map(str::to_string);
             let chunk = self
-                .with_existing(file.clone(), move |s| async move {
+                .with_existing_as(file.clone(), Access::Scan, move |s| async move {
                     let mut keys = Vec::new();
                     let mut within = None;
                     loop {
