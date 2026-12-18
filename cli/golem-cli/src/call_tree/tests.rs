@@ -2537,4 +2537,48 @@ async fn from_root_reads_past_the_settlement_of_a_parent_whose_late_task_made_th
         "the walk did not find the call on the path"
     );
     assert_eq!(ids(&tree.root), vec![(Some(ia.to_string()), false)]);
+
+    // The late task triggers B, and B calls C. Only the `End` of the trigger gives the
+    // invocation of B, so the walk reads on to it.
+    let ic = awaited_id(c, "run", 0x31);
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    a_oplog.finished(ia.uuid(), true);
+    a_oplog.settled(ia.uuid());
+    let trigger = a_oplog.agent_call(
+        GolemRpcWasmRpcTrigger::FQFN,
+        Owner::Anchor(started),
+        b,
+        "run",
+        0x21,
+    );
+    a_oplog.trigger_end(trigger, Ok(ib.clone()));
+    let mut b_oplog = Oplog::new(b);
+    let b_started = b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.awaited_call(Owner::Anchor(b_started), c, "run", 0x31);
+    b_oplog.settled(ib.uuid());
+    let mut c_oplog = Oplog::new(c);
+    c_oplog.started_by(
+        ic.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ib.clone())),
+    );
+    c_oplog.settled(ic.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog), (c, c_oplog)]);
+
+    let tree = server.trace_from_root(&ic, 10).await;
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(
+        ids(&tree.root),
+        vec![
+            (Some(ia.to_string()), false),
+            (Some(ib.to_string()), false),
+            (Some(ic.to_string()), true)
+        ],
+        "the walk read the acceptance of the late trigger, and the tree shows B and C"
+    );
 }

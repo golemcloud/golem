@@ -503,8 +503,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // A call or a tool invocation did not fit in the tree, and the step read on, because the
         // path has a callee that it did not place yet.
         let mut overflowed = false;
-        // The trigger and schedule calls whose `End` the walk has not read yet.
-        let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
+        // The trigger and schedule calls whose `End` the walk has not read yet, and whether each
+        // is on the path: only its `End` gives the invocation that the walk reads next.
+        let mut unresolved = HashMap::<u64, (usize, AgentCall, bool)>::new();
         let mut allowance: Option<OplogScanAllowance> = None;
         let mut cursor: Option<OplogCursor> = None;
         // An entry that the walk needed but did not read can be a call of the invocation.
@@ -521,8 +522,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // that can be the one of the invocation.
         let mut awaits_settlement = false;
         // The walk read the end of the invocation. It reads on while the path has a callee of the
-        // invocation that it did not place yet: a task that the invocation left running can call
-        // after the invocation settled.
+        // invocation that it did not place yet, or a trigger or schedule on the path whose `End`
+        // it did not read yet: a task that the invocation left running can call after the
+        // invocation settled.
         let mut ended = false;
         loop {
             let Ok(page) = self
@@ -654,7 +656,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             } else if call.kind == AgentCallKind::Await {
                                 slots[child].target = Target::Awaited(call);
                             } else {
-                                unresolved.insert(entry_index, (child, call));
+                                unresolved.insert(entry_index, (child, call, placed.is_some()));
                             }
                         } else if start.function_name == GolemEntityInvoke::FQFN {
                             let (call, operation) = entity_operation(&entry.attribution);
@@ -688,7 +690,8 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         }
                     }
                     PublicOplogEntry::End(end) => {
-                        if let Some((child, call)) = unresolved.remove(&end.start_index.as_u64()) {
+                        if let Some((child, call, _)) = unresolved.remove(&end.start_index.as_u64())
+                        {
                             match call.accepted_invocation_id(end).map_err(|error| {
                                 anyhow::anyhow!("oplog entry {entry_index}: {error}")
                             })? {
@@ -717,7 +720,10 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     }
                     _ => {}
                 }
-                if ended && !path.holds(invocation_id) {
+                if ended
+                    && !path.holds(invocation_id)
+                    && !unresolved.values().any(|(_, _, on_path)| *on_path)
+                {
                     return Ok(Ok(read(unread || overflowed)));
                 }
             }
