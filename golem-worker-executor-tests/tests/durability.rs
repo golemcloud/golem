@@ -2982,7 +2982,7 @@ async fn periodic_snapshot_save_refuses_write_http_and_rpc(
             "golem::rpc::wasm-rpc::upsert",
         ),
     ] {
-        let agent_id = agent_key!("SnapshotSaveProbe", mode, peer.clone());
+        let agent_id = agent_key!("SnapshotSaveProbe", mode, peer.clone(), 256u32);
         let worker_id = executor
             .start_agent(&component.id, agent_id.clone())
             .await?;

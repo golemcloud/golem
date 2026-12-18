@@ -4,9 +4,10 @@ use golem_rust::{agent_definition, agent_implementation, create_promise};
 /// An agent whose save hook makes the side effect that `mode` names: "write" creates a promise,
 /// "http" sends a GET request to the URL `peer`, and "rpc" increments the `ReadonlyAgent` whose
 /// key is `peer`. The executor runs the save hook read-only, so it must refuse each of them.
+/// Before the side effect, the save hook writes `stderr_lines` lines of stderr.
 #[agent_definition(snapshotting = "enabled")]
 pub trait SnapshotSaveProbe {
-    fn new(mode: String, peer: String) -> Self;
+    fn new(mode: String, peer: String, stderr_lines: u32) -> Self;
 
     fn increment(&mut self) -> u64;
 
@@ -17,15 +18,17 @@ struct SnapshotSaveProbeImpl {
     value: u64,
     mode: String,
     peer: String,
+    stderr_lines: u32,
 }
 
 #[agent_implementation]
 impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
-    fn new(mode: String, peer: String) -> Self {
+    fn new(mode: String, peer: String, stderr_lines: u32) -> Self {
         Self {
             value: 0,
             mode,
             peer,
+            stderr_lines,
         }
     }
 
@@ -39,7 +42,7 @@ impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
-        for line in 0..256 {
+        for line in 0..self.stderr_lines {
             eprintln!("periodic snapshot save stderr {line}");
         }
         match self.mode.as_str() {
@@ -70,11 +73,13 @@ impl SnapshotSaveProbe for SnapshotSaveProbeImpl {
             .map_err(|e| e.to_string())?;
         let mode = parameters.take::<String>().map_err(|e| e.to_string())?;
         let peer = parameters.take::<String>().map_err(|e| e.to_string())?;
+        let stderr_lines = parameters.take::<u32>().map_err(|e| e.to_string())?;
         parameters.finish().map_err(|e| e.to_string())?;
         Ok(Self {
             value: u64::from_be_bytes(bytes),
             mode,
             peer,
+            stderr_lines,
         })
     }
 }

@@ -1048,10 +1048,12 @@ async fn a_manual_update_whose_save_hook_trapped_keeps_the_instance(
     Ok(())
 }
 
-/// A `SnapshotSaveProbe` agent of the read-only test: the call its save hook makes and the host
-/// function that the read-only check names when it refuses that call.
+/// A `SnapshotSaveProbe` agent of the read-only test: the call its save hook makes, the host
+/// function that the read-only check names when it refuses that call, and the lines of stderr
+/// the save hook writes before it.
 struct SaveHookSideEffect {
     mode: &'static str,
+    stderr_lines: u32,
     host_function: &'static str,
     agent_id: ParsedAgentKey,
     worker_id: OwnedAgentId,
@@ -1059,7 +1061,8 @@ struct SaveHookSideEffect {
 
 /// The save hook of a manual update runs read-only: a write, an HTTP request and an RPC call in
 /// it are refused before they reach their peer, so the update fails and the agent keeps its
-/// revision and its state.
+/// revision and its state. The save's stderr stays out of the failed update's details, also when
+/// the event history still holds the save's start.
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
@@ -1088,28 +1091,32 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
     .await?;
 
     let mut agents = Vec::new();
-    for (mode, peer, host_function) in [
-        ("write", String::new(), "golem::api::create_promise"),
-        ("http", http_peer.url("/"), "http::client::send"),
-        (
-            "rpc",
-            "manual-update-save-rpc-peer".to_string(),
-            "golem::rpc::wasm-rpc::upsert",
-        ),
-    ] {
-        let agent_id = agent_key!("SnapshotSaveProbe", mode, peer);
-        let worker_id = executor
-            .start_agent(&component.id, agent_id.clone())
-            .await?;
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-        agents.push(SaveHookSideEffect {
-            mode,
-            host_function,
-            agent_id,
-            worker_id,
-        });
+    // Three lines keep the save's start in the event history; 256 lines evict it.
+    for stderr_lines in [3u32, 256] {
+        for (mode, peer, host_function) in [
+            ("write", String::new(), "golem::api::create_promise"),
+            ("http", http_peer.url("/"), "http::client::send"),
+            (
+                "rpc",
+                "manual-update-save-rpc-peer".to_string(),
+                "golem::rpc::wasm-rpc::upsert",
+            ),
+        ] {
+            let agent_id = agent_key!("SnapshotSaveProbe", mode, peer, stderr_lines);
+            let worker_id = executor
+                .start_agent(&component.id, agent_id.clone())
+                .await?;
+            executor
+                .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+                .await?;
+            agents.push(SaveHookSideEffect {
+                mode,
+                stderr_lines,
+                host_function,
+                agent_id,
+                worker_id,
+            });
+        }
     }
     let target = executor
         .update_component(&component.id, &agent_sdk_rust.wasm_name)
@@ -1117,6 +1124,7 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
 
     for SaveHookSideEffect {
         mode,
+        stderr_lines,
         host_function,
         agent_id,
         worker_id,
@@ -1136,15 +1144,15 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
                 && details.contains(&format!(
                     "Read-only agent method 'save-snapshot' attempted side effect via '{host_function}'"
                 )),
-            "{mode}: {details}"
+            "{mode}, {stderr_lines} lines: {details}"
         );
         assert!(
             !details.contains("periodic snapshot save stderr"),
-            "{mode}: the failed update keeps the save's stderr out: {details}"
+            "{mode}, {stderr_lines} lines: the failed update keeps the save's stderr out: {details}"
         );
         assert_ne!(
             failed.component_revision, target.revision,
-            "{mode}: the agent keeps its revision"
+            "{mode}, {stderr_lines} lines: the agent keeps its revision"
         );
         let value = executor
             .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
@@ -1152,7 +1160,7 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
         assert_eq!(
             value.into_typed::<u64>()?,
             1,
-            "{mode}: the agent keeps its state"
+            "{mode}, {stderr_lines} lines: the agent keeps its state"
         );
     }
 
