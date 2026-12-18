@@ -11,7 +11,7 @@ const guide = `${learn}/deploy/golem-cloud`;
 export const meta = {
   title: "Golem Cloud — Managed hosting and pricing",
   description:
-    "A secure, scalable cloud for untrusted apps. Set permissions, recover interrupted work and scale idle compute to zero. Explore the Developer Preview and planned pricing.",
+    "Golem Cloud runs apps written by you or your AI. You set the permissions. Golem recovers interrupted work and scales idle compute to zero. Explore the Developer Preview and planned pricing.",
 };
 export const hero = {
   eyebrow: "Golem Cloud",

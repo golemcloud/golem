@@ -78,7 +78,7 @@ export const model = {
   label: "The programming model",
   title: "A whole app from two building blocks.",
   intro:
-    "Each time you pick a month, a function asks the household actor to import it. The actor reads the transactions from a file and remembers them without a separate database.",
+    "Each time the tracker requests a month, a function asks the household actor to import it. The actor reads the transactions from a file and remembers them without a separate database.",
   blocks: [
     {
       title: "Actors remember.",
@@ -106,9 +106,9 @@ export const uses = {
     "When idle apps give up their compute, even software that one person opens once a month is worth keeping.",
   items: [
     [
-      "Personal apps",
-      "Track your household’s spending on a private dashboard without setting up a database.",
-      `${learn}/workloads#personal-apps`,
+      "Disposable apps",
+      "Put a check-in desk online for one afternoon’s workshop. Take it down after the event or bring it back next year.",
+      "/use-cases/#disposable",
     ],
     [
       "Distributed services",
@@ -131,7 +131,7 @@ export const uses = {
 export const start = {
   label: "Get started",
   title: "What will you run?",
-  copy: "Start with one executable. Run Golem yourself or let us host your app.",
+  copy: "Try Golem on your laptop with a single download. Host it yourself or let us run your app.",
   promptLabel: "Build the tracker with AI",
   prompt: `Build a TypeScript spending tracker using the tutorial at ${urls.tracker}. Use a function to handle browser requests and a durable actor for the demo household. Give the actor read-only access to the sample CSV and block outbound HTTP. Import all three months and show October’s $1,240 total. Verify that Golem blocks a test upload. Add a $1,500 budget without losing any transactions. Use only sample data and deploy only locally.`,
   quick: "Run the recovery tutorial",

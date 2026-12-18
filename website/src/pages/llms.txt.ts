@@ -5,9 +5,9 @@ import { publicOrigin } from "../deployment";
 export const GET: APIRoute = ({ site }) => {
   const origin = publicOrigin(site!).origin;
   return new Response(
-    `# Golem Cloud
+    `# Golem
 
-> Golem is a WebAssembly runtime for apps, services and AI workflows. Golem Cloud is the managed service. You can also run Golem locally or host it yourself.
+> Golem is an application cloud for apps, services and AI workflows, built on a WebAssembly runtime. Run it locally, host it yourself or use Golem Cloud, the managed service.
 
 Use an actor for state that must survive restarts, such as a household budget or a conversation. Use a function for an independent job, such as handling an HTTP request. Put work that must recover in a durable actor method. Golem enforces permissions outside the application. Set explicit grants and review default shell bindings before running untrusted code.
 

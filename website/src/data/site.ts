@@ -2,7 +2,7 @@
 // Keep this file small — section-specific copy lives in `homepage.ts`.
 
 export const site = {
-  title: "Golem Cloud — Secure, durable hosting for apps and AI agents",
+  title: "Golem — A cloud for every app, whoever wrote it",
   description:
     "Run apps written by you or your AI. Golem resumes interrupted work after a crash and enforces the permissions you set, even for code you’ve never read.",
   brand: {
