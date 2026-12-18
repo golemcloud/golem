@@ -205,10 +205,25 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// The parent that an outgoing call of the code of this Store gives the invocation it
-    /// requests: the invocation that [`Self::current_invocation_id`] gives, which for a tool
-    /// body is its owner invocation, or the agent's own work when no invocation ID applies, as
-    /// in a snapshot save or load.
+    /// requests: the invocation whose numbering the call's `Start` takes
+    /// ([`Self::numbering_root`]). That is a closed invocation whose task still runs, or the
+    /// invocation that [`Self::current_invocation_id`] gives, which for a tool body is its owner
+    /// invocation; or the agent's own work when no invocation ID applies, as in a snapshot save
+    /// or load.
     pub(crate) fn outgoing_parent_invocation(&self) -> ParentInvocation {
+        let attributed = self.attribution.resolve();
+        if self.entity_parent_start_index().is_none()
+            && self
+                .state
+                .invocations
+                .closed_numbering(attributed)
+                .is_some()
+            && let Some(closed) = attributed
+                .and_then(|key| key.invocation_id())
+                .and_then(|id| self.public_state.worker().public_invocation_id(id).ok())
+        {
+            return ParentInvocation::Invocation(closed);
+        }
         match self.current_invocation_id() {
             Some(invocation_id) => ParentInvocation::Invocation(invocation_id),
             None => ParentInvocation::AgentWork(*self.agent_id()),
