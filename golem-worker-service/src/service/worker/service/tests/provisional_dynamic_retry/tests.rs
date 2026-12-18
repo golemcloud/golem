@@ -129,14 +129,7 @@ async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatche
                 assert_eq!(records[0].operation, CatalogOperation::InvokeTool.name());
                 assert_ne!(records[0].outcome, AuditOutcome::Allowed);
             }
-            assert!(
-                harness
-                    .worker_client
-                    .invocation_session_starts
-                    .lock()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert_eq!(harness.worker_client.invocation_session_start_count(), 0);
             if ordinary_allows {
                 let lookup = harness
                     .worker_service

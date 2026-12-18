@@ -117,65 +117,6 @@ impl SqliteKeyValueStorage {
         run_expiry_sweep_loop(|now_millis, limit| self.remove_expired_namespaces(now_millis, limit))
             .await
     }
-
-    fn namespace(ns: KeyValueStorageNamespace) -> String {
-        match ns {
-            KeyValueStorageNamespace::Worker { .. } => "worker".to_string(),
-            // agent_id embedded so each agent's split status fields are an isolated key space
-            // (per-agent `keys`/`del_many` select only that agent's rows).
-            KeyValueStorageNamespace::AgentStatus {
-                owned_agent_id,
-                fingerprint,
-            } => {
-                format!(
-                    "agent-status:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentInvocationResultIndex {
-                owned_agent_id,
-                fingerprint,
-            } => {
-                format!(
-                    "agent-invocation-result-index:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentStatusCheckpoint {
-                owned_agent_id,
-                fingerprint,
-            } => {
-                format!(
-                    "agent-status-checkpoint:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
-                owned_agent_id,
-                fingerprint,
-            } => {
-                format!(
-                    "agent:durable_stream_session_index:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id } => {
-                format!("agent:oplog_retention:{}", owned_agent_id.storage_key())
-            }
-            KeyValueStorageNamespace::Promise {
-                owned_agent_id,
-                fingerprint,
-            } => format!("promises:{}:{fingerprint}", owned_agent_id.storage_key()),
-            KeyValueStorageNamespace::Schedule => "schedule".to_string(),
-            KeyValueStorageNamespace::UserDefined {
-                environment_id,
-                bucket,
-            } => {
-                format!("user-defined:{environment_id}:{bucket}")
-            }
-            KeyValueStorageNamespace::RunningWorkers => "running-workers".to_string(),
-        }
-    }
 }
 
 #[async_trait]
@@ -196,7 +137,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         )
         .bind(key)
         .bind(value)
-        .bind(Self::namespace(namespace));
+        .bind(namespace.sql_name());
 
         self.pool
             .with_rw(svc_name, api_name)
@@ -239,7 +180,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
                 )
                 .bind(field_key)
                 .bind(field_value)
-                .bind(Self::namespace(namespace.clone())),
+                .bind(namespace.sql_name()),
             )
             .await
             .map_err(KeyValueStorageError::from)?;
@@ -262,7 +203,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         for (_, value) in pairs {
             record_db_serialized_size(DB_TYPE, svc_name, entity_name, value.len());
         }
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let api = self.pool.with_rw(svc_name, api_name);
         let mut tx = api.begin().await.map_err(KeyValueStorageError::from)?;
         // SQLite transactions are deferred. A write statement before the read prevents two
@@ -329,7 +270,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         let expires_at = namespace
             .expires_as_a_whole()
             .then(|| expiry_deadline_millis(expiry));
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let api = self.pool.with_rw(svc_name, api_name);
         let mut tx = api.begin().await.map_err(KeyValueStorageError::from)?;
         tx.execute(
@@ -411,7 +352,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         )
         .bind(key)
         .bind(value)
-        .bind(Self::namespace(namespace));
+        .bind(namespace.sql_name());
 
         self.pool
             .with_rw(svc_name, api_name)
@@ -431,7 +372,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
     ) -> Result<Option<Bytes>, KeyValueStorageError> {
         let query = sqlx::query_as("SELECT value FROM kv_storage WHERE key = ? AND namespace = ?;")
             .bind(key)
-            .bind(Self::namespace(namespace));
+            .bind(namespace.sql_name());
 
         self.pool
             .with_ro(svc_name, api_name)
@@ -459,7 +400,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         for key in keys.iter() {
             query = query.bind(key);
         }
-        query = query.bind(Self::namespace(namespace));
+        query = query.bind(namespace.sql_name());
 
         let results: Vec<DBKeyValue> = self
             .pool
@@ -489,7 +430,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         namespace: KeyValueStorageNamespace,
     ) -> Result<Vec<(String, Bytes)>, KeyValueStorageError> {
         let query = sqlx::query_as("SELECT key, value FROM kv_storage WHERE namespace = ?;")
-            .bind(Self::namespace(namespace));
+            .bind(namespace.sql_name());
 
         let results: Vec<DBKeyValue> = self
             .pool
@@ -510,7 +451,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
     ) -> Result<(), KeyValueStorageError> {
         let query = sqlx::query("DELETE FROM kv_storage WHERE key = ? AND namespace = ?;")
             .bind(key)
-            .bind(Self::namespace(namespace));
+            .bind(namespace.sql_name());
         self.pool
             .with_rw(svc_name, api_name)
             .execute(query)
@@ -529,7 +470,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         let api = self.pool.with_rw(svc_name, api_name);
         let mut tx = api.begin().await.map_err(KeyValueStorageError::from)?;
         let expires_as_a_whole = namespace.expires_as_a_whole();
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         for key in keys.iter() {
             tx.execute(
                 sqlx::query("DELETE FROM kv_storage WHERE key = ? AND namespace = ?;")
@@ -562,7 +503,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
     ) -> Result<bool, KeyValueStorageError> {
         let query = sqlx::query("SELECT 1 FROM kv_storage WHERE key = ? AND namespace = ?")
             .bind(key)
-            .bind(Self::namespace(namespace));
+            .bind(namespace.sql_name());
 
         self.pool
             .with_ro(svc_name, api_name)
@@ -579,7 +520,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         namespace: KeyValueStorageNamespace,
     ) -> Result<Vec<String>, KeyValueStorageError> {
         let query = sqlx::query_as("SELECT key FROM kv_storage WHERE namespace = ?;")
-            .bind(Self::namespace(namespace));
+            .bind(namespace.sql_name());
 
         self.pool
             .with_ro(svc_name, api_name)
@@ -601,7 +542,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         let query = sqlx::query(
             "INSERT OR REPLACE INTO set_storage (namespace, key, value) VALUES (?, ?, ?);",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key)
         .bind(value);
 
@@ -626,7 +567,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
             sqlx::query("DELETE FROM set_storage WHERE key = ? AND value = ? AND namespace = ?;")
                 .bind(key)
                 .bind(value)
-                .bind(Self::namespace(namespace));
+                .bind(namespace.sql_name());
 
         self.pool
             .with_rw(svc_name, api_name)
@@ -647,7 +588,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         let query =
             sqlx::query_as("SELECT value FROM set_storage WHERE key = ? AND namespace = ?;")
                 .bind(key)
-                .bind(Self::namespace(namespace));
+                .bind(namespace.sql_name());
 
         self.pool
             .with_ro(svc_name, api_name)
@@ -679,7 +620,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
                 )
                 .bind(key)
                 .bind(value)
-                .bind(Self::namespace(namespace))
+                .bind(namespace.sql_name())
                 .bind(score);
 
         self.pool
@@ -704,7 +645,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         )
         .bind(key)
         .bind(value)
-        .bind(Self::namespace(namespace));
+        .bind(namespace.sql_name());
 
         self.pool
             .with_rw(svc_name, api_name)
@@ -725,7 +666,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         let query =
                     sqlx::query_as("SELECT score, value FROM sorted_set_storage WHERE key = ? AND namespace = ? ORDER BY score ASC;")
                         .bind(key)
-                        .bind(Self::namespace(namespace));
+                        .bind(namespace.sql_name());
 
         self.pool
             .with_ro(svc_name, api_name)
@@ -752,7 +693,7 @@ impl KeyValueStorage for SqliteKeyValueStorage {
         let query =
             sqlx::query_as("SELECT value, score FROM sorted_set_storage WHERE key = ? AND namespace = ? AND score BETWEEN ? AND ? ORDER BY score ASC;")
                 .bind(key)
-                .bind(Self::namespace(namespace))
+                .bind(namespace.sql_name())
                 .bind(min)
                 .bind(max);
 

@@ -242,18 +242,12 @@ pub(crate) struct PreparedContextStart<Pair: HostPayloadPair, P: DropPolicy, Ctx
 }
 
 /// The request of an accessor call's `Start`.
-enum AccessRequest<
-    Req,
-    T: 'static,
-    D: HasData + ?Sized + 'static,
-    Ctx: WorkerCtx,
-    E = WorkerExecutorError,
-> {
+enum AccessRequest<Req, T: 'static, D: HasData + ?Sized + 'static, Ctx: WorkerCtx> {
     /// A request known when the call is made.
     Ready(Req),
     /// A request built between the durable-scope open and the `Start` write or claim; see
     /// [`DurableCallSession::start_access_with`].
-    Built(AccessRequestBuilder<Req, T, D, Ctx, E>),
+    Built(AccessRequestBuilder<Req, T, D, Ctx>),
     /// A request derived from the call's own `Start` index; see
     /// [`DurableCallSession::start_access_with_agent_authority_and_indexed_request`].
     Indexed(BuildIndexedRequestCallback<Req>),
@@ -279,11 +273,11 @@ type BuildIndexedRequestCallback<Req> = Box<
         > + Send,
 >;
 
-type AccessRequestBuilder<Req, T, D, Ctx, E> = Box<
+type AccessRequestBuilder<Req, T, D, Ctx> = Box<
     dyn for<'a> FnOnce(
             AccessStartContext,
             super::initiation_owner::InitiationRequestContext<'a, T, D, Ctx>,
-        ) -> BoxFuture<'a, Result<Req, E>>
+        ) -> BoxFuture<'a, wasmtime::Result<Req>>
         + Send,
 >;
 
@@ -316,15 +310,14 @@ struct OwnedAccessStart<
     T: 'static,
     D: HasData + ?Sized + 'static,
     Ctx: WorkerCtx,
-    E,
 > {
     stage: OwnedStartStage<Pair, P, Ctx>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     requires_agent_authority: bool,
-    request: AccessRequest<Pair::Req, T, D, Ctx, E>,
+    request: AccessRequest<Pair::Req, T, D, Ctx>,
     build_span: Option<BuildSpanCallback>,
     span_observer: Option<Arc<dyn CallSpanObserver>>,
-    started: oneshot::Sender<Result<DurableCallSession<Pair, P>, E>>,
+    started: oneshot::Sender<wasmtime::Result<DurableCallSession<Pair, P>>>,
     _activity: crate::durable_host::tail_work::TailActivity,
 }
 
@@ -823,20 +816,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     pub(crate) fn close_span_on_cancellation(&mut self, span_id: SpanId) {
         self.cancellation_span_id = Some(span_id);
     }
-
-    fn ensure_accessor_terminal_supported(
-        &self,
-        operation: &str,
-    ) -> Result<(), WorkerExecutorError> {
-        if is_accessor_terminal_supported_function_type(self.retry.function_type()) {
-            Ok(())
-        } else {
-            Err(WorkerExecutorError::runtime(format!(
-                "{operation} supports only ReadLocal/WriteLocal/ReadRemote/WriteRemote durable calls, got {:?}",
-                self.retry.function_type()
-            )))
-        }
-    }
 }
 
 /// The recorded response payload a replayed delivery decodes.
@@ -911,21 +890,6 @@ async fn download_recorded_request(
 
 #[cfg(test)]
 mod response_encoding_tests;
-
-fn is_accessor_supported_function_type(function_type: &DurableFunctionType) -> bool {
-    matches!(
-        function_type,
-        DurableFunctionType::ReadLocal
-            | DurableFunctionType::WriteLocal
-            | DurableFunctionType::ReadRemote
-            | DurableFunctionType::WriteRemote
-    )
-}
-
-fn is_accessor_terminal_supported_function_type(function_type: &DurableFunctionType) -> bool {
-    is_accessor_supported_function_type(function_type)
-        || matches!(function_type, DurableFunctionType::WriteRemote)
-}
 
 #[cfg(test)]
 mod tests;

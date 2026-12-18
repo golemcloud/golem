@@ -59,7 +59,7 @@ use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, ExecutorTest, FetchGate,
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, WrappedBlobStorage, assert_snapshot_recovery_failed,
-    assert_snapshot_recovery_loaded, start, start_customized, start_with_overrides,
+    assert_snapshot_recovery_loaded, start, start_with_oplog_config, start_with_overrides,
     start_with_snapshot_policy,
 };
 use http::StatusCode;

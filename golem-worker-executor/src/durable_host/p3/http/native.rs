@@ -208,7 +208,7 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
         span: impl FnOnce(OplogIndex) -> Result<SpanStarted, WorkerExecutorError> + Send + 'static,
         observer: Arc<dyn CallSpanObserver>,
     ) -> anyhow::Result<DurableCallSession<P3HttpClientSend, P>> {
-        DurableCallSession::start_access_with_options_and_span_builder(
+        DurableCallSession::start_context_with_options_and_span_builder(
             self,
             durable_worker_ctx::<Ctx, Ctx>,
             function_type,

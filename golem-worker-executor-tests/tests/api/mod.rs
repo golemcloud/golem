@@ -80,8 +80,7 @@ use golem_worker_executor_test_utils::{
     EmulatedWorkerService, LastUniqueId, PrecompiledComponent, RecordedCardTransfer, TestContext,
     TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
     WorkerServiceOptions, agent_oplog_length, fake_ownership, registry_test_card, start,
-    start_customized, start_with_overrides, start_with_resource_limits_and_configure,
-    take_agent_oplog_over_at_epoch,
+    start_with_overrides, start_with_resource_limits_and_configure, take_agent_oplog_over_at_epoch,
 };
 use golem_worker_service::custom_api::oidc::DefaultIdentityProvider;
 use golem_worker_service::custom_api::oidc::handler::OidcHandler;
