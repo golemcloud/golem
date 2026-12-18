@@ -2612,6 +2612,7 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
                             .unwrap(),
                         allow_streams: false,
                         caller: Caller::anonymous(),
+                        parent_invocation: None,
                         scope_card: None,
                     },
                 )),
@@ -3466,6 +3467,7 @@ fn recovery_errors_are_not_invocation_results() {
                             .unwrap(),
                         allow_streams: false,
                         caller: Caller::anonymous(),
+                        parent_invocation: None,
                         scope_card: None,
                     },
                 )),
@@ -3522,6 +3524,7 @@ fn started_invocation(key: &InvocationId) -> OplogEntry {
                 .unwrap(),
             allow_streams: false,
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })),
         trace_id: TraceId::generate(),
@@ -3594,6 +3597,7 @@ fn pending_invocation_entry(key: &InvocationId) -> OplogEntry {
                 .unwrap(),
             allow_streams: false,
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })),
         TraceId::generate(),
@@ -3918,6 +3922,7 @@ fn a_constructor_give_up_while_it_settles_is_its_background_failure() {
             StoredAgentInvocationPayload::AgentInitialization {
                 input: SchemaValue::Record { fields: Vec::new() },
                 caller: Caller::anonymous(),
+                parent_invocation: None,
             },
         ));
     }
@@ -5391,6 +5396,7 @@ async fn multiple_reverts() {
             .unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })
         .agent_invocation_finished(
@@ -5440,6 +5446,7 @@ async fn cancel_pending_invocation() {
             .unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })
         .pending_invocation(AgentInvocation::AgentMethod {
@@ -5450,6 +5457,7 @@ async fn cancel_pending_invocation() {
             input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })
         .cancel_pending_invocation(k1)
@@ -5470,6 +5478,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
             input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })
         .rejected_pending_invocation(
@@ -5522,6 +5531,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
             input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
             invocation_context: InvocationContextStack::fresh(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })
         .rejected_pending_invocation(
@@ -7215,6 +7225,7 @@ impl TestCaseBuilder {
             allow_streams: false,
             input: SchemaValue::Record { fields: request }.try_into().unwrap(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         };
         let operation = InvocationOperation::Method(function_name.to_string());
@@ -12035,6 +12046,7 @@ mod invocation_payloads {
                 .try_into()
                 .unwrap(),
                 caller: Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
             })),
             trace_id: TraceId::generate(),

@@ -683,6 +683,7 @@ fn create_promise(idempotency_key: InvocationId) -> AgentInvocation {
         input: data_value!().into_parts().1.try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: callers::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     }
 }

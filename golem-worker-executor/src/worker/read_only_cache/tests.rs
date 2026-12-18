@@ -607,6 +607,7 @@ fn classify_unknown_metadata_is_unknown_assume_mutating() {
         input: tuple(vec![]).try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     };
     assert_eq!(

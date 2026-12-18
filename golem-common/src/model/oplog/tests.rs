@@ -996,6 +996,10 @@ fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
             creator.clone(),
             &creator_context,
         );
+        let request = CreateRequest {
+            parent_invocation: sample_parent_invocations()[index].clone(),
+            ..request
+        };
         if index % 2 == 1 {
             request.with_ancestors(sample_ancestors())
         } else {
@@ -1804,6 +1808,7 @@ fn agent_invocation_started_serialization_poem_serde_equivalence() {
                 inherited: true,
             })]],
             caller: public_sample_caller(),
+            parent_invocation: None,
         }),
         wallet_pin: PublicInvocationWalletPin {
             wallet_token: WalletVersionToken {
@@ -2106,6 +2111,7 @@ fn agent_invocation_started_with_initialization_serialization_poem_serde_equival
                 inherited: false,
             })]],
             caller: public_sample_caller(),
+            parent_invocation: None,
         }),
         wallet_pin: PublicInvocationWalletPin {
             wallet_token: WalletVersionToken {
@@ -2145,6 +2151,7 @@ fn pending_agent_invocation_with_initialization_serialization_poem_serde_equival
                 inherited: false,
             })]],
             caller: public_sample_caller(),
+            parent_invocation: None,
         }),
     });
     let serialized = entry.to_json_string();
@@ -2194,6 +2201,7 @@ fn pending_worker_invocation_serialization_poem_serde_equivalence() {
                 inherited: true,
             })]],
             caller: public_sample_caller(),
+            parent_invocation: None,
         }),
     });
     let serialized = entry.to_json_string();
@@ -2657,12 +2665,14 @@ fn request_entries_keep_their_operation_outside_the_payload() {
         AgentInvocationPayload::AgentInitialization {
             input: SchemaValue::Record { fields: vec![] },
             caller: caller.clone(),
+            parent_invocation: None,
         },
         AgentInvocationPayload::AgentMethod {
             method_name: "a-removed-method".to_string(),
             input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
             allow_streams: false,
             caller: caller.clone(),
+            parent_invocation: None,
             scope_card: None,
         },
         AgentInvocationPayload::LoadSnapshot {
@@ -3717,6 +3727,7 @@ fn invocation_wallet_pin_protobuf_roundtrip_and_required_validation() {
                 .unwrap(),
             allow_streams: false,
             caller: caller.clone(),
+            parent_invocation: None,
             scope_card: None,
         })),
         trace_id: TraceId::generate(),
@@ -4649,6 +4660,7 @@ fn public_invocations_with_caller(caller: PublicCaller) -> Vec<PublicAgentInvoca
             trace_states: vec![],
             invocation_context: vec![vec![]],
             caller: caller.clone(),
+            parent_invocation: None,
         }),
         PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
             invocation_id: Uuid::from_u128(0x2).into(),
@@ -4663,6 +4675,7 @@ fn public_invocations_with_caller(caller: PublicCaller) -> Vec<PublicAgentInvoca
             trace_states: vec![],
             invocation_context: vec![vec![]],
             caller: caller.clone(),
+            parent_invocation: None,
         }),
         PublicAgentInvocation::ExternalTool(
             crate::model::oplog::ExternalToolInvocationParameters {
@@ -4679,6 +4692,7 @@ fn public_invocations_with_caller(caller: PublicCaller) -> Vec<PublicAgentInvoca
                 trace_states: vec![],
                 invocation_context: vec![vec![]],
                 caller: caller.clone(),
+                parent_invocation: None,
             },
         ),
         PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
@@ -5708,4 +5722,124 @@ fn sample_ancestors() -> crate::base_model::InvocationAncestors {
     ]
     .into_iter()
     .collect()
+}
+
+/// The parents that a request records: an agent invocation, a standalone tool invocation, agent
+/// work, and none for a request from outside Golem.
+fn sample_parent_invocations() -> Vec<Option<crate::base_model::ParentInvocation>> {
+    use crate::base_model::{InvocationOwner, OwnedInvocationId, ParentInvocation};
+    vec![
+        Some(ParentInvocation::Invocation(OwnedInvocationId::new(
+            AgentId::from_parts(7, 5),
+            InvocationId(Uuid::from_u128(0x51)),
+        ))),
+        Some(ParentInvocation::Invocation(OwnedInvocationId::new(
+            InvocationOwner::Tool(crate::model::tool::ToolName::try_from("report").unwrap()),
+            InvocationId(Uuid::from_u128(0x52)),
+        ))),
+        Some(ParentInvocation::AgentWork(AgentId::from_parts(7, 6))),
+        None,
+    ]
+}
+
+#[test]
+fn parent_invocation_roundtrips_through_request_payloads_and_public_invocations() {
+    let caller = Caller::anonymous();
+    let empty = || SchemaValue::Record { fields: vec![] };
+    for parent in sample_parent_invocations() {
+        // A request entry stores its payload without the operation.
+        for payload in [
+            AgentInvocationPayload::AgentInitialization {
+                input: empty(),
+                caller: caller.clone(),
+                parent_invocation: parent.clone(),
+            },
+            AgentInvocationPayload::AgentMethod {
+                method_name: "charge".to_string(),
+                input: empty().try_into().unwrap(),
+                allow_streams: false,
+                caller: caller.clone(),
+                parent_invocation: parent.clone(),
+                scope_card: None,
+            },
+        ] {
+            let invocation = crate::model::AgentInvocation::from_parts(
+                InvocationId(Uuid::from_u128(0x60)),
+                payload.clone(),
+                crate::model::invocation_context::InvocationContextStack::fresh(),
+                Default::default(),
+            );
+            let (_, from_invocation, _, _) = invocation.into_parts();
+            assert_eq!(from_invocation, payload, "the invocation keeps its parent");
+            let (operation, stored) = payload.clone().into_stored();
+            let bytes = crate::serialization::serialize(&stored).unwrap();
+            let decoded: StoredAgentInvocationPayload =
+                crate::serialization::deserialize(&bytes).unwrap();
+            assert_eq!(decoded.with_operation(operation).unwrap(), payload);
+        }
+
+        // The public form names the same parent, through protobuf and JSON.
+        let public_parent = parent
+            .as_ref()
+            .map(crate::model::oplog::PublicParentInvocation::from);
+        assert_eq!(
+            public_parent
+                .as_ref()
+                .map(|public| crate::base_model::ParentInvocation::try_from(public).unwrap()),
+            parent
+        );
+        let publics = [
+            PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
+                invocation_id: InvocationId(Uuid::from_u128(0x61)),
+                constructor_parameters: typed(
+                    SchemaType::tuple(Vec::new()),
+                    SchemaValue::Tuple { elements: vec![] },
+                ),
+                trace_id: TraceId::generate(),
+                trace_states: vec![],
+                invocation_context: vec![vec![]],
+                caller: public_sample_caller(),
+                parent_invocation: public_parent.clone(),
+            }),
+            PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
+                invocation_id: InvocationId(Uuid::from_u128(0x62)),
+                method_name: "charge".to_string(),
+                function_input: typed(
+                    SchemaType::tuple(Vec::new()),
+                    SchemaValue::Tuple { elements: vec![] },
+                ),
+                trace_id: TraceId::generate(),
+                trace_states: vec![],
+                invocation_context: vec![vec![]],
+                caller: public_sample_caller(),
+                parent_invocation: public_parent.clone(),
+            }),
+            PublicAgentInvocation::ExternalTool(
+                crate::model::oplog::ExternalToolInvocationParameters {
+                    invocation_id: InvocationId(Uuid::from_u128(0x63)),
+                    tool_name: "report".to_string(),
+                    command_path: vec!["run".to_string()],
+                    input: typed(
+                        SchemaType::tuple(Vec::new()),
+                        SchemaValue::Tuple { elements: vec![] },
+                    ),
+                    trace_id: TraceId::generate(),
+                    trace_states: vec![],
+                    invocation_context: vec![vec![]],
+                    caller: public_sample_caller(),
+                    parent_invocation: public_parent.clone(),
+                },
+            ),
+        ];
+        for public in publics {
+            let proto: golem_api_grpc::proto::golem::worker::PublicAgentInvocation =
+                public.clone().try_into().unwrap();
+            assert_eq!(PublicAgentInvocation::try_from(proto).unwrap(), public);
+            let json = serde_json::to_string(&public).unwrap();
+            assert_eq!(
+                serde_json::from_str::<PublicAgentInvocation>(&json).unwrap(),
+                public
+            );
+        }
+    }
 }

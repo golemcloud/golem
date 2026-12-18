@@ -717,6 +717,7 @@ fn builder_fixture_for(
         allow_streams: true,
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     };
     (request, metadata, invocation)

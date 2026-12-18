@@ -175,6 +175,7 @@ fn agent_method_invocation() -> AgentInvocation {
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     }
 }

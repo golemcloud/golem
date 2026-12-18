@@ -1242,6 +1242,7 @@ async fn a_result_lookup_on_a_detached_status_gives_the_read_error() {
             allow_streams: false,
             input: SchemaValue::Tuple { elements: vec![] }.try_into().unwrap(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })
         .await
@@ -2230,6 +2231,7 @@ async fn a_terminal_standalone_owner_with_an_unanswered_error_history_has_no_com
             allow_streams: false,
             input: SchemaValue::Tuple { elements: vec![] }.try_into().unwrap(),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
         })
         .await
@@ -2709,6 +2711,7 @@ async fn a_repeated_queued_stream_method_reuses_its_attachment_and_refuses_anoth
         invocation_context: golem_common::model::invocation_context::InvocationContextStack::fresh(
         ),
         caller: golem_common::model::caller::Caller::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     };
     let acceptance = crate::grpc::capture_session_acceptance(
@@ -2841,6 +2844,7 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
                 invocation_context:
                     golem_common::model::invocation_context::InvocationContextStack::fresh(),
                 caller: golem_common::model::caller::Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
             };
             let (committed, notified) = tokio::sync::oneshot::channel();
@@ -2972,6 +2976,7 @@ async fn prepared_streaming_tool_retries_must_match_the_accepted_overlay() {
                 golem_common::model::invocation_context::InvocationContextStack::fresh(),
             ancestors: Default::default(),
             caller: golem_common::model::caller::Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             env_overlay: entries
                 .into_iter()

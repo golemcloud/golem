@@ -824,6 +824,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 ancestors: ancestors.clone(),
                 invocation_context: self_stack,
                 caller,
+                parent_invocation: None,
                 scope_card,
             };
 
@@ -1000,6 +1001,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             ancestors: ancestors.clone(),
             invocation_context: self_stack,
             caller,
+            parent_invocation: None,
             scope_card,
         };
         let (acceptance_committed, accepted) = tokio::sync::oneshot::channel();
@@ -1322,6 +1324,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 ancestors: ancestors.clone(),
                 invocation_context: self_stack,
                 caller,
+                parent_invocation: None,
                 scope_card: None,
             };
 

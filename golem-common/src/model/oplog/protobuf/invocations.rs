@@ -30,9 +30,9 @@ use crate::model::oplog::{
     MultipartSnapshotPart, ProcessOplogEntriesParameters, ProcessOplogEntriesResultParameters,
     PublicAgentEntity, PublicAgentEntityKind, PublicAgentInvocation, PublicAgentInvocationResult,
     PublicEntityCallMode, PublicEntityInvocation, PublicEntityInvocationContext,
-    PublicEntityInvocationOperation, PublicExternalToolResult, PublicSnapshotData,
-    PublicToolInvocationOperation, RawSnapshotData, ReadOnlyViolationError, SaveSnapshotParameters,
-    SaveSnapshotResultParameters,
+    PublicEntityInvocationOperation, PublicExternalToolResult, PublicParentInvocation,
+    PublicSnapshotData, PublicToolInvocationOperation, RawSnapshotData, ReadOnlyViolationError,
+    SaveSnapshotParameters, SaveSnapshotResultParameters,
 };
 use crate::model::quota::ResourceName;
 use golem_schema::Empty;
@@ -170,6 +170,27 @@ impl From<AgentError> for golem_api_grpc::proto::golem::worker::AgentError {
     }
 }
 
+fn parent_invocation_from_protobuf(
+    parent: Option<golem_api_grpc::proto::golem::worker::ParentInvocation>,
+) -> Result<Option<PublicParentInvocation>, String> {
+    parent
+        .map(|parent| {
+            crate::base_model::ParentInvocation::try_from(parent)
+                .map(|parent| PublicParentInvocation::from(&parent))
+        })
+        .transpose()
+}
+
+fn parent_invocation_to_protobuf(
+    parent: Option<PublicParentInvocation>,
+) -> Result<Option<golem_api_grpc::proto::golem::worker::ParentInvocation>, String> {
+    parent
+        .map(|parent| {
+            crate::base_model::ParentInvocation::try_from(&parent).map(|parent| (&parent).into())
+        })
+        .transpose()
+}
+
 /// Every recorded invocation has a caller, so a public invocation without one does not decode.
 fn caller_from_protobuf(
     caller: Option<golem_api_grpc::proto::golem::component::PublicCaller>,
@@ -204,6 +225,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                         trace_states: init.trace_states,
                         invocation_context,
                         caller: caller_from_protobuf(init.caller)?,
+                        parent_invocation: parent_invocation_from_protobuf(init.parent_invocation)?,
                     },
                 ))
             }
@@ -225,6 +247,9 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                         trace_states: method.trace_states,
                         invocation_context,
                         caller: caller_from_protobuf(method.caller)?,
+                        parent_invocation: parent_invocation_from_protobuf(
+                            method.parent_invocation,
+                        )?,
                     },
                 ))
             }
@@ -244,6 +269,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                         trace_states: tool.trace_states,
                         invocation_context,
                         caller: caller_from_protobuf(tool.caller)?,
+                        parent_invocation: parent_invocation_from_protobuf(tool.parent_invocation)?,
                     },
                 ))
             }
@@ -370,6 +396,7 @@ impl TryFrom<PublicAgentInvocation>
                         trace_states: init.trace_states,
                         invocation_context,
                         caller: Some(init.caller.into()),
+                        parent_invocation: parent_invocation_to_protobuf(init.parent_invocation)?,
                     },
                 )
             }
@@ -384,6 +411,7 @@ impl TryFrom<PublicAgentInvocation>
                         trace_states: method.trace_states,
                         invocation_context,
                         caller: Some(method.caller.into()),
+                        parent_invocation: parent_invocation_to_protobuf(method.parent_invocation)?,
                     },
                 )
             }
@@ -399,6 +427,7 @@ impl TryFrom<PublicAgentInvocation>
                         trace_states: tool.trace_states,
                         invocation_context,
                         caller: Some(tool.caller.into()),
+                        parent_invocation: parent_invocation_to_protobuf(tool.parent_invocation)?,
                     },
                 )
             }
