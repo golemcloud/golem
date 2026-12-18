@@ -4641,6 +4641,7 @@ fn the_acceptance_and_the_start_of_an_invocation_match_its_id() {
             timestamp: Timestamp::from(1),
             not_before: None,
             invocation: invocation.clone(),
+            ancestors: vec![],
         });
         let started = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(2),
@@ -4653,6 +4654,7 @@ fn the_acceptance_and_the_start_of_an_invocation_match_its_id() {
                 },
                 scope_card_id: None,
             },
+            ancestors: vec![],
         });
         for entry in [accepted, started] {
             assert!(entry.matches(&query), "{entry:?}");

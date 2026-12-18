@@ -89,6 +89,7 @@ fn started(index: u64, id: u128, input: &str) -> (OplogIndex, PublicOplogEntry) 
             },
             scope_card_id: None,
         },
+        ancestors: vec![],
     });
     (at(index), entry)
 }
