@@ -4,6 +4,11 @@ app: moonbit-tool-middleware-roles
 
 version: v0.0.0
 
+tools:
+  bash:
+    release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.3.2" }
+    filesystemAccess: allowed
+
 environments:
   local:
     server: local

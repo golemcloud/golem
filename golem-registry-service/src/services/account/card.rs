@@ -386,7 +386,7 @@ fn add_account_grants(
         }),
         PermissionPattern::Filesystem(ClassPermissionPattern {
             verb: None,
-            owner: agent_owner.clone(),
+            owner: agent_owner.clone().into(),
             recipient: RecipientPattern::Any,
             resource: FilesystemResourcePattern::any(),
         }),

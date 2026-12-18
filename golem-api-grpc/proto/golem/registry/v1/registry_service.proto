@@ -23,6 +23,7 @@ import "golem/common/quota.proto";
 import "golem/registry/resource_usage_update.proto";
 import "golem/registry/v1/registry_service_error.proto";
 import "golem/worker/worker_id.proto";
+import "golem/schema/schema.proto";
 
 service RegistryService {
   // auth api
@@ -507,13 +508,11 @@ message ResolveToolTypeIdRequest {
 
 message AllocateImportedToolTypeIdRequest {
   golem.common.EnvironmentId environment_id = 1;
-  golem.component.ComponentId component_id = 2;
-  uint64 component_revision = 3;
-  string tool_name = 4;
-  repeated string command_path = 5;
-  golem.common.UUID unique = 6;
-  optional string method_name = 7;
-  golem.auth.AuthCtx auth_ctx = 8;
+  string tool_name = 2;
+  repeated string command_path = 3;
+  golem.common.UUID unique = 4;
+  golem.schema.TypedSchemaValue input = 5;
+  golem.auth.AuthCtx auth_ctx = 6;
 }
 
 message AllocateImportedToolTypeIdResponse {
@@ -641,6 +640,8 @@ message GetEnvironmentOwnerSuccessResponse {
   string account = 1;
   string application = 2;
   string environment = 3;
+  golem.common.AccountId account_id = 4;
+  golem.common.ApplicationId application_id = 5;
 }
 
 message GetAgentSecretRevisionRequest {

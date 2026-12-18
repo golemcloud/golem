@@ -94,6 +94,7 @@ pub(crate) fn invocation_started() -> OplogEntry {
 
     OplogEntry::AgentInvocationStarted {
         timestamp: Timestamp::from(1),
+        ancestors: Default::default(),
         invocation_id: uuid::Uuid::from_u128(1).into(),
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),
         payload: golem_common::model::oplog::payload::OplogPayload::Inline(Box::new(
@@ -219,7 +220,7 @@ impl RetainedOplog {
 
     pub fn metadata(&self) -> AgentMetadata {
         AgentMetadata {
-            component_id: self.component_id,
+            component_id: Some(self.component_id),
             agent_type_name: None,
             canonical_key: None,
             constructor_parameters: None,

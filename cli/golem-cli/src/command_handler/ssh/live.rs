@@ -251,9 +251,7 @@ mod tests {
                 idempotency_key: "key".to_string(),
                 tool_name: "bash".to_string(),
                 command_path: vec!["run".to_string()],
-                target: PublicNativeToolTarget::Component {
-                    component_id: uuid::Uuid::new_v4(),
-                },
+                target: PublicNativeToolTarget::Standalone {},
                 input: Box::new(PublicTypedValue {
                     graph: SchemaGraph::anonymous(SchemaType::string()),
                     value: serde_json::json!({"kind": "string", "value": "true"}),

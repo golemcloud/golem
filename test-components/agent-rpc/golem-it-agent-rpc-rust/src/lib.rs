@@ -2136,6 +2136,7 @@ pub enum RpcCallOutcome {
     Conflict { details: String },
     Cancelled { details: String },
     CannotCancelRunning { details: String },
+    ReentrantCall { details: String },
 }
 
 impl From<RpcError> for RpcCallOutcome {
@@ -2151,6 +2152,7 @@ impl From<RpcError> for RpcCallOutcome {
             RpcError::Conflict(details) => Self::Conflict { details },
             RpcError::Cancelled(details) => Self::Cancelled { details },
             RpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
+            RpcError::ReentrantCall(details) => Self::ReentrantCall { details },
         }
     }
 }

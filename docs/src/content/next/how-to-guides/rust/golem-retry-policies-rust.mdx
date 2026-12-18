@@ -107,8 +107,9 @@ Context-specific properties:
 
 | Property                | Populated in                                          |
 |-------------------------|-------------------------------------------------------|
-| `status-code`           | outgoing HTTP **response** only                       |
+| `status-code`           | outgoing HTTP **response**; RPC call refused by a full pending bound (`429`) |
 | `error-type`            | outgoing HTTP **response** only                       |
+| `error-kind`            | RPC call refused by a full pending bound (`pending-bound-full`) |
 | `function`              | worker-to-worker RPC call                             |
 | `target-component-id`   | worker-to-worker RPC call                             |
 | `target-agent-type`     | worker-to-worker RPC call                             |
@@ -120,6 +121,13 @@ fires for HTTP responses. The trap path **does not** see `status-code` and silen
 policy — it does **not** error out. Likewise, a `trap-type`-keyed policy only fires from the
 trap path. Design one policy per context (or use `or`/`and` to make a policy explicitly match
 multiple contexts) rather than expecting a single policy to apply everywhere.
+
+**Back pressure of an RPC target.** When the target agent of an RPC call has too many pending
+invocations, it refuses the call, and the caller retries it with the same idempotency key under its
+retry policy. Such a refusal sets `status-code` to `429` and `error-kind` to `pending-bound-full`.
+The default policy stops after a few attempts; a policy that matches `error-kind` =
+`pending-bound-full` with no `countBox` or `timeBox` (for example a `periodic` policy) keeps
+retrying until the target has room, so the call is never lost to a full queue.
 
 ### `error-type` values
 

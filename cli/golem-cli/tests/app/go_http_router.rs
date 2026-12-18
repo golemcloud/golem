@@ -65,6 +65,10 @@ async fn test_go_http_router_deployed() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: http-routers
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -94,7 +98,7 @@ async fn test_go_http_router_deployed() {
                   StaticRouter: {{}}
                   ConfiguredRouter: {{}}
                   Files: {{}}
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());

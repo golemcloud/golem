@@ -23,13 +23,13 @@ use crate::model::component::{ComponentId, ComponentName, ComponentRevision};
 use crate::model::deployment::DeploymentRevision;
 use crate::model::json::NormalizedJsonValue;
 use crate::model::tool::{
-    CompiledToolBinding, RegisteredTool, SecretKeyScope, ToolBindingInput, ToolBindingOwner,
-    ToolDeploymentMetadata, ToolDeploymentState, ToolFilesystemAccess, ToolName,
-    ToolProvisionConfig, ToolSource,
+    RegisteredTool, SecretKeyScope, ToolBindingInput, ToolBindingOwner, ToolDeclarationConfig,
+    ToolDeclarationRevision, ToolDeploymentMetadata, ToolDeploymentState, ToolFilesystemAccess,
+    ToolName, ToolProvisionConfig, ToolSource,
 };
 use crate::model::tool_middleware::{
-    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
-    ToolMiddlewareInstallation, ToolMiddlewareName, ToolMiddlewareSource,
+    CompiledToolDeclarationMiddlewareChain, CompiledToolMiddlewareOccurrence,
+    RegisteredToolMiddleware, ToolMiddlewareInstallation, ToolMiddlewareName, ToolMiddlewareSource,
 };
 use crate::schema::tool::{
     CommandNode, CommandTree, Doc, Globals, Tool, ToolMiddleware, ToolMiddlewareScope,
@@ -344,11 +344,6 @@ fn metadata_with_tool() -> ComponentMetadata {
         ]),
         middleware_merge_mode: Default::default(),
     };
-    let component_binding = ToolBindingInput {
-        parameters: NormalizedJsonValue::new(serde_json::json!({ "root": "/component" })),
-        ..binding.clone()
-    };
-
     ComponentMetadata::from_parts_with_tools(
         KnownExports {
             tool_guest_interface: Some("golem:tool/guest@0.1.0".to_string()),
@@ -361,23 +356,27 @@ fn metadata_with_tool() -> ComponentMetadata {
             tool_name,
             ToolDeploymentMetadata {
                 definition: sample_tool(),
-                provision: ToolProvisionConfig {
-                    config: NormalizedJsonValue::new(serde_json::json!({
-                        "logLevel": "debug"
-                    })),
-                    env: BTreeMap::from([("RUST_LOG".to_string(), "debug".to_string())]),
-                    plugins: Vec::new(),
-                    files: Vec::new(),
-                },
-                environment_binding: Some(binding.clone()),
-                component_bindings: BTreeMap::from([(
-                    ComponentName("CallerComponent".to_string()),
-                    component_binding,
-                )]),
-                agent_bindings: BTreeMap::from([(
-                    AgentTypeName("CoderAgent".to_string()),
+                configuration: ToolDeclarationConfig {
+                    tools: BTreeSet::from([
+                        ToolName::try_from("nested-search").unwrap(),
+                        ToolName::try_from("nested-audit").unwrap(),
+                    ]),
+                    provision: ToolProvisionConfig {
+                        config: NormalizedJsonValue::new(serde_json::json!({
+                            "logLevel": "debug"
+                        })),
+                        env: BTreeMap::from([("RUST_LOG".to_string(), "debug".to_string())]),
+                        plugins: Vec::new(),
+                        files: Vec::new(),
+                    },
                     binding,
-                )]),
+                    initial_permissions:
+                        crate::model::component::AgentTypeInitialPermissions::default_for_recipient(
+                            crate::model::card::recipient::RecipientPattern::Any,
+                        ),
+                },
+                components: BTreeSet::from([ComponentName("CallerComponent".to_string())]),
+                agents: BTreeSet::from([AgentTypeName("CoderAgent".to_string())]),
             },
         )]),
     )
@@ -445,7 +444,10 @@ fn component_metadata_grpc_roundtrip_preserves_tool_envelope() {
         .values_mut()
         .next()
         .unwrap()
-        .environment_binding
+        .configuration
+        .as_mut()
+        .unwrap()
+        .binding
         .as_mut()
         .unwrap()
         .config_keys_readable = None;
@@ -493,10 +495,14 @@ fn component_metadata_response_pairs_declarations_with_optional_type_ids() {
     let unallocated_agent = agent("unallocated");
     let tool = ToolDeploymentMetadata {
         definition: sample_tool(),
-        provision: ToolProvisionConfig::default(),
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::new(),
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: Default::default(),
+            initial_permissions: Default::default(),
+        },
+        components: BTreeSet::new(),
+        agents: BTreeSet::new(),
     };
     let tools = BTreeMap::from([
         (ToolName::try_from("grep").unwrap(), tool.clone()),
@@ -622,12 +628,19 @@ fn component_metadata_binary_roundtrip_preserves_tool_envelope() {
 fn tool_deployment_state_proto_rejects_registered_tool_from_another_revision() {
     let registered_tool = RegisteredTool {
         type_id: crate::model::type_id::TypeId::try_from(1_u32).unwrap(),
+        declaration_revision: ToolDeclarationRevision::INITIAL,
         registration: crate::model::tool::ToolRegistration {
+            shell: false,
+            name: ToolName::try_from("grep").unwrap(),
             deployment_revision: DeploymentRevision::try_from(1_u64).unwrap(),
             release_id: None,
             definition: sample_tool(),
-            provision: ToolProvisionConfig::default(),
-            component_bindings: BTreeMap::new(),
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
             source: ToolSource::Component {
                 component_id: ComponentId::new(),
                 component_revision: ComponentRevision::try_from(1_u64).unwrap(),
@@ -637,6 +650,7 @@ fn tool_deployment_state_proto_rejects_registered_tool_from_another_revision() {
             owner_account_email: AccountEmail::new("owner@example.com"),
             metadata_version: "0.1.0".to_string(),
             metadata_digest: Default::default(),
+            initial_card: None,
         },
     };
     let proto = golem_api_grpc::proto::golem::registry::ToolDeploymentState {
@@ -649,7 +663,7 @@ fn tool_deployment_state_proto_rejects_registered_tool_from_another_revision() {
         )
         .unwrap(),
         registered_tool_middlewares: Vec::new(),
-        tool_middleware_chains: Vec::new(),
+        tool_declaration_middleware_chains: Vec::new(),
     };
 
     let decoded = ToolDeploymentState::try_from(proto);
@@ -677,59 +691,56 @@ fn tool_deployment_state_proto_rejects_revealable_secrets_outside_readable_scope
         crate::model::tool_release::tool_metadata_digest("0.1.0", &definition).unwrap();
     let registered = RegisteredTool {
         type_id: crate::model::type_id::TypeId::try_from(1_u32).unwrap(),
+        declaration_revision: ToolDeclarationRevision::INITIAL,
         registration: crate::model::tool::ToolRegistration {
+            shell: false,
+            name: tool_name.clone(),
             deployment_revision,
             release_id: None,
             definition,
-            provision: ToolProvisionConfig::default(),
-            component_bindings: BTreeMap::new(),
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
             source: source.clone(),
             owner_account_id,
             owner_account_email: owner_account_email.clone(),
             metadata_version: "0.1.0".to_string(),
             metadata_digest,
+            initial_card: None,
         },
     };
-    let binding = CompiledToolBinding {
-        deployment_revision,
-        release_id: None,
-        owner: ToolBindingOwner::AgentType {
-            agent_type_name: agent_type_name.clone(),
-        },
-        tool_name: tool_name.clone(),
-        version: registered.registration.definition.version.clone(),
-        metadata_version: registered.registration.metadata_version.clone(),
-        metadata_digest,
-        account_id: owner_account_id,
-        account_email: owner_account_email,
-        parameters: NormalizedJsonValue::new(serde_json::json!({})),
-        config_keys_readable: crate::model::tool::ConfigKeyScope::All,
-        secret_keys_readable: SecretKeyScope::Keys(BTreeSet::new()),
-        secret_keys_revealable: SecretKeyScope::All,
-        filesystem_access: crate::model::tool::ToolFilesystemAccess::Unset,
-        source,
-        shell: false,
-    };
+    let mut registered = registered;
+    registered
+        .registration
+        .configuration
+        .binding
+        .secret_keys_readable = SecretKeyScope::Keys(BTreeSet::new());
+    registered
+        .registration
+        .configuration
+        .binding
+        .secret_keys_revealable = SecretKeyScope::All;
     let component_id = ComponentId::new();
-    let mut component_binding = binding.clone();
-    component_binding.owner = ToolBindingOwner::ComponentBaseline { component_id };
     let state = ToolDeploymentState {
         deployment_revision,
         registered_tools: BTreeMap::from([(tool_name.clone(), registered)]),
         tool_bindings: BTreeMap::from([
             (
                 ToolBindingOwner::AgentType { agent_type_name },
-                BTreeMap::from([(tool_name, binding)]),
+                BTreeSet::from([tool_name.clone()]),
             ),
             (
                 ToolBindingOwner::ComponentBaseline { component_id },
-                BTreeMap::from([(component_binding.tool_name.clone(), component_binding)]),
+                BTreeSet::from([tool_name]),
             ),
         ]),
         mcp_imports: Vec::new(),
         tool_middleware_configuration: Default::default(),
         registered_tool_middlewares: BTreeMap::new(),
-        tool_middleware_chains: BTreeMap::new(),
+        tool_declaration_middleware_chains: BTreeMap::new(),
     };
     let proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState = state.into();
 
@@ -737,14 +748,14 @@ fn tool_deployment_state_proto_rejects_revealable_secrets_outside_readable_scope
 
     assert!(
         decoded.is_err(),
-        "compiled revealable secret keys must remain a subset of readable keys"
+        "declaration revealable secret keys must remain a subset of readable keys"
     );
 }
 
 #[test]
 fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
     let deployment_revision = DeploymentRevision::try_from(1_u64).unwrap();
-    let tool_name = ToolName::try_from("grep").unwrap();
+    let tool_name = ToolName::try_from("workspace-search").unwrap();
     let agent_type_name = AgentTypeName("Agent".to_string());
     let source = ToolSource::Component {
         component_id: ComponentId::new(),
@@ -758,53 +769,57 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
         crate::model::tool_release::tool_metadata_digest("0.1.0", &definition).unwrap();
     let registered = RegisteredTool {
         type_id: crate::model::type_id::TypeId::try_from(73_u32).unwrap(),
+        declaration_revision: ToolDeclarationRevision::try_from(7_u64).unwrap(),
         registration: crate::model::tool::ToolRegistration {
+            shell: false,
+            name: tool_name.clone(),
             deployment_revision,
             release_id: None,
             definition,
-            provision: ToolProvisionConfig::default(),
-            component_bindings: BTreeMap::new(),
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig {
+                    env: BTreeMap::from([("LOG_LEVEL".into(), "debug".into())]),
+                    ..Default::default()
+                },
+                binding: ToolBindingInput {
+                    parameters: NormalizedJsonValue::new(serde_json::json!({"root": "/workspace"})),
+                    ..Default::default()
+                },
+                initial_permissions:
+                    crate::model::component::AgentTypeInitialPermissions::default_for_recipient(
+                        crate::model::card::recipient::RecipientPattern::Any,
+                    ),
+            },
             source: source.clone(),
             owner_account_id,
             owner_account_email: owner_account_email.clone(),
             metadata_version: "0.1.0".to_string(),
             metadata_digest,
+            initial_card: Some({
+                let mut card =
+                    crate::model::component::AgentTypeInitialPermissions::default_for_recipient(
+                        crate::model::card::recipient::RecipientPattern::Any,
+                    )
+                    .to_polymorphic_card();
+                card.system_card = false;
+                card.parent_ids = vec![crate::model::card::CardId::new()];
+                card
+            }),
         },
-    };
-    let binding = CompiledToolBinding {
-        deployment_revision,
-        release_id: None,
-        owner: ToolBindingOwner::AgentType {
-            agent_type_name: agent_type_name.clone(),
-        },
-        tool_name: tool_name.clone(),
-        version: registered.registration.definition.version.clone(),
-        metadata_version: registered.registration.metadata_version.clone(),
-        metadata_digest,
-        account_id: owner_account_id,
-        account_email: owner_account_email,
-        parameters: NormalizedJsonValue::new(serde_json::json!({ "root": "/workspace" })),
-        config_keys_readable: crate::model::tool::ConfigKeyScope::All,
-        secret_keys_readable: SecretKeyScope::All,
-        secret_keys_revealable: SecretKeyScope::All,
-        filesystem_access: crate::model::tool::ToolFilesystemAccess::Allowed,
-        source,
-        shell: false,
     };
     let component_id = ComponentId::new();
-    let mut component_binding = binding.clone();
-    component_binding.owner = ToolBindingOwner::ComponentBaseline { component_id };
     let state = ToolDeploymentState {
         deployment_revision,
         registered_tools: BTreeMap::from([(tool_name.clone(), registered)]),
         tool_bindings: BTreeMap::from([
             (
                 ToolBindingOwner::AgentType { agent_type_name },
-                BTreeMap::from([(tool_name, binding)]),
+                BTreeSet::from([tool_name.clone()]),
             ),
             (
                 ToolBindingOwner::ComponentBaseline { component_id },
-                BTreeMap::from([(component_binding.tool_name.clone(), component_binding)]),
+                BTreeSet::from([tool_name]),
             ),
         ]),
         mcp_imports: Vec::new(),
@@ -824,44 +839,57 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
             ..Default::default()
         },
         registered_tool_middlewares: BTreeMap::new(),
-        tool_middleware_chains: BTreeMap::new(),
+        tool_declaration_middleware_chains: BTreeMap::new(),
     };
 
-    let mut mismatched_binding_proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
+    let mut unknown_tool_proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
         state.clone().into();
-    mismatched_binding_proto.tool_bindings[0].deployment_revision = 2;
+    unknown_tool_proto.tool_bindings[0]
+        .tool_names
+        .push("unknown-tool".into());
     assert!(
-        ToolDeploymentState::try_from(mismatched_binding_proto).is_err(),
-        "a coherent deployment snapshot must reject bindings from another revision"
+        ToolDeploymentState::try_from(unknown_tool_proto).is_err(),
+        "reachability must reference a registered declaration"
     );
 
-    let mut mismatched_release_proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
+    let mut duplicate_owner_proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
         state.clone().into();
-    mismatched_release_proto.tool_bindings[0].tool_release_id =
-        Some(crate::model::tool_release::ToolReleaseId::new().0.into());
+    duplicate_owner_proto
+        .tool_bindings
+        .push(duplicate_owner_proto.tool_bindings[0].clone());
     assert!(
-        ToolDeploymentState::try_from(mismatched_release_proto).is_err(),
-        "a coherent deployment snapshot must reject mismatched release identities"
+        ToolDeploymentState::try_from(duplicate_owner_proto).is_err(),
+        "reachability owners must be unique"
     );
 
-    let mut mismatched_digest_proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
+    let mut duplicate_tool_proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
         state.clone().into();
-    mismatched_digest_proto.tool_bindings[0].metadata_digest =
-        Some(crate::model::diff::Hash::empty().into());
+    let duplicate = duplicate_tool_proto.tool_bindings[0].tool_names[0].clone();
+    duplicate_tool_proto.tool_bindings[0]
+        .tool_names
+        .push(duplicate);
     assert!(
-        ToolDeploymentState::try_from(mismatched_digest_proto).is_err(),
-        "a coherent deployment snapshot must reject mismatched metadata digests"
+        ToolDeploymentState::try_from(duplicate_tool_proto).is_err(),
+        "reachable names must be unique"
     );
 
     let proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState = state.clone().into();
     assert_eq!(proto.registered_tools[0].type_id, 73);
+    assert_eq!(proto.registered_tools[0].name, "workspace-search");
+    assert_eq!(proto.registered_tools[0].declaration_revision, 7);
     assert!(proto.registered_tools[0].source.is_some());
     assert!(proto.registered_tools[0].tagged_source.is_some());
-    assert!(proto.tool_bindings[0].source.is_some());
-    assert!(proto.tool_bindings[0].tagged_source.is_some());
+    assert_eq!(proto.tool_bindings[0].tool_names, vec!["workspace-search"]);
     let decoded = ToolDeploymentState::try_from(proto.clone()).unwrap();
 
     assert_eq!(decoded, state);
+    let decoded_tool = &decoded.registered_tools[&ToolName::try_from("workspace-search").unwrap()];
+    assert_eq!(decoded_tool.registration.definition.name(), Some("grep"));
+    let bytes = crate::serialization::serialize(decoded_tool).unwrap();
+    assert_eq!(
+        crate::serialization::deserialize::<RegisteredTool>(&bytes).unwrap(),
+        *decoded_tool
+    );
 
     let mut zero_id_proto = proto.clone();
     zero_id_proto.registered_tools[0].type_id = 0;
@@ -870,6 +898,8 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
     let registered = state.registered_tools.values().next().unwrap();
     let mut json = serde_json::to_value(registered).unwrap();
     assert_eq!(json["typeId"], 73);
+    assert_eq!(json["name"], "workspace-search");
+    assert_eq!(json["declarationRevision"], 7);
     assert!(json.get("registration").is_none());
     assert!(json.get("definition").is_some());
     assert_eq!(
@@ -887,18 +917,19 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
         .unwrap()
         .clone();
     let tool_name = middleware_state.tool_bindings[&owner]
-        .keys()
+        .iter()
         .next()
         .unwrap()
         .clone();
     let key = CanonicalAgentSecretPath(vec!["allowed".to_string()]);
     let allowed = SecretKeyScope::Keys(BTreeSet::from([key]));
-    let binding = middleware_state
-        .tool_bindings
-        .get_mut(&owner)
-        .unwrap()
+    let binding = &mut middleware_state
+        .registered_tools
         .get_mut(&tool_name)
-        .unwrap();
+        .unwrap()
+        .registration
+        .configuration
+        .binding;
     binding.secret_keys_readable = allowed.clone();
     binding.secret_keys_revealable = allowed.clone();
     let middleware_name = ToolMiddlewareName::try_from("audit").unwrap();
@@ -936,43 +967,56 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
         .registration
         .definition
         .clone();
-    middleware_state.tool_middleware_chains.insert(
-        owner.clone(),
-        BTreeMap::from([(
-            tool_name.clone(),
-            CompiledToolMiddlewareChain {
-                deployment_revision,
-                owner: owner.clone(),
-                tool_name: tool_name.clone(),
-                effective_definition: effective_definition.clone(),
-                occurrences: vec![CompiledToolMiddlewareOccurrence {
-                    middleware,
-                    parameters: TypedSchemaValue::new(
-                        SchemaGraph::empty(),
-                        SchemaValue::Record { fields: Vec::new() },
-                    ),
-                    provision: ToolProvisionConfig::default(),
-                    config_keys_readable: Default::default(),
-                    secret_keys_readable: allowed.clone(),
-                    secret_keys_revealable: allowed.clone(),
-                    filesystem_access: ToolFilesystemAccess::Unset,
-                    expected_definition: None,
-                    presented_definition: None,
-                    next_effective_definition: effective_definition,
-                    compatibility: None,
-                }],
-            },
-        )]),
+    middleware_state.tool_declaration_middleware_chains.insert(
+        tool_name.clone(),
+        CompiledToolDeclarationMiddlewareChain {
+            deployment_revision,
+            tool_name: tool_name.clone(),
+            effective_definition: effective_definition.clone(),
+            occurrences: vec![CompiledToolMiddlewareOccurrence {
+                middleware,
+                parameters: TypedSchemaValue::new(
+                    SchemaGraph::empty(),
+                    SchemaValue::Record { fields: Vec::new() },
+                ),
+                provision: ToolProvisionConfig::default(),
+                config_keys_readable: Default::default(),
+                secret_keys_readable: allowed.clone(),
+                secret_keys_revealable: allowed.clone(),
+                filesystem_access: ToolFilesystemAccess::Unset,
+                expected_definition: None,
+                presented_definition: None,
+                next_effective_definition: effective_definition,
+                compatibility: None,
+            }],
+        },
     );
     let valid_middleware_proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
         middleware_state.clone().into();
     assert!(ToolDeploymentState::try_from(valid_middleware_proto).is_ok());
 
+    let hosted = middleware_state
+        .declaration_activation(&tool_name, &owner)
+        .unwrap()
+        .unwrap();
+    let mut no_callers = middleware_state.clone();
+    no_callers.tool_bindings.clear();
+    let standalone = no_callers
+        .declaration_activation(&tool_name, &ToolBindingOwner::Declaration)
+        .unwrap()
+        .unwrap();
+    assert_eq!(standalone.registered_tool, hosted.registered_tool);
+    assert_eq!(standalone.binding.parameters, hosted.binding.parameters);
+    assert_eq!(standalone.binding.secret_keys_readable, allowed);
+    assert_eq!(standalone.binding.secret_keys_revealable, allowed);
+    assert_eq!(
+        standalone.middleware_chain.as_ref().unwrap().occurrences,
+        hosted.middleware_chain.as_ref().unwrap().occurrences
+    );
+
     let mut excessive_readable = middleware_state.clone();
     excessive_readable
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
+        .tool_declaration_middleware_chains
         .get_mut(&tool_name)
         .unwrap()
         .occurrences[0]
@@ -986,11 +1030,12 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
 
     let mut excessive_revealable = middleware_state.clone();
     excessive_revealable
-        .tool_bindings
-        .get_mut(&owner)
-        .unwrap()
+        .registered_tools
         .get_mut(&tool_name)
         .unwrap()
+        .registration
+        .configuration
+        .binding
         .secret_keys_revealable = SecretKeyScope::Keys(BTreeSet::new());
     assert!(
         ToolDeploymentState::try_from(
@@ -1001,9 +1046,7 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
 
     let mut revealable_outside_readable = middleware_state;
     revealable_outside_readable
-        .tool_middleware_chains
-        .get_mut(&owner)
-        .unwrap()
+        .tool_declaration_middleware_chains
         .get_mut(&tool_name)
         .unwrap()
         .occurrences[0]
@@ -1017,19 +1060,10 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
         .is_err()
     );
 
-    let mut missing_scope_proto = proto.clone();
-    missing_scope_proto.tool_bindings[0].config_keys_readable = None;
-    let error = ToolDeploymentState::try_from(missing_scope_proto).unwrap_err();
-    assert!(error.contains("missing CompiledToolBinding.config_keys_readable"));
-
-    let mut legacy_proto = proto;
-    legacy_proto.registered_tools[0].tagged_source = None;
-    legacy_proto.registered_tools[0].metadata_digest = None;
-    legacy_proto.tool_bindings[0].tagged_source = None;
-    legacy_proto.tool_bindings[0].metadata_digest = None;
-    let decoded_legacy = ToolDeploymentState::try_from(legacy_proto).unwrap();
-
-    assert_eq!(decoded_legacy, state);
+    let mut missing_owner_proto = proto;
+    missing_owner_proto.tool_bindings[0].owner = None;
+    let error = ToolDeploymentState::try_from(missing_owner_proto).unwrap_err();
+    assert!(error.contains("missing tool reachability owner"));
 }
 
 #[test]
@@ -1041,10 +1075,13 @@ fn tool_deployment_state_proto_roundtrip_preserves_host_source() {
     let state = ToolDeploymentState {
         deployment_revision,
         registered_tools: BTreeMap::from([(
-            tool_name,
+            tool_name.clone(),
             RegisteredTool {
                 type_id: crate::model::type_id::TypeId::try_from(1_u32).unwrap(),
+                declaration_revision: ToolDeclarationRevision::INITIAL,
                 registration: crate::model::tool::ToolRegistration {
+                    shell: false,
+                    name: tool_name,
                     deployment_revision,
                     release_id: None,
                     metadata_digest: crate::model::tool_release::tool_metadata_digest(
@@ -1053,8 +1090,12 @@ fn tool_deployment_state_proto_roundtrip_preserves_host_source() {
                     )
                     .unwrap(),
                     definition,
-                    provision: ToolProvisionConfig::default(),
-                    component_bindings: BTreeMap::new(),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: ToolProvisionConfig::default(),
+                        binding: Default::default(),
+                        initial_permissions: Default::default(),
+                    },
                     source: ToolSource::Host {
                         host_tool_id: crate::model::tool::HostToolId::try_from(
                             "host-search".to_string(),
@@ -1065,6 +1106,7 @@ fn tool_deployment_state_proto_roundtrip_preserves_host_source() {
                     owner_account_id: AccountId::SYSTEM,
                     owner_account_email: AccountEmail::new("system@golem.cloud"),
                     metadata_version,
+                    initial_card: None,
                 },
             },
         )]),
@@ -1080,10 +1122,29 @@ fn tool_deployment_state_proto_roundtrip_preserves_host_source() {
             include: Some(Vec::new()),
             exclude: None,
             version: Some(crate::base_model::mcp_import::PROTOCOL_VERSION.to_string()),
+            initial_card: Some(
+                crate::model::component::AgentTypeInitialPermissions::from_patterns(
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+            ),
+            issued_initial_card: Some({
+                let mut card = crate::model::component::AgentTypeInitialPermissions::from_patterns(
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+                .to_polymorphic_card();
+                card.parent_ids = vec![crate::model::card::CardId::new()];
+                card
+            }),
         }],
         tool_middleware_configuration: Default::default(),
         registered_tool_middlewares: BTreeMap::new(),
-        tool_middleware_chains: BTreeMap::new(),
+        tool_declaration_middleware_chains: BTreeMap::new(),
     };
 
     let proto: golem_api_grpc::proto::golem::registry::ToolDeploymentState = state.clone().into();
@@ -1091,4 +1152,14 @@ fn tool_deployment_state_proto_roundtrip_preserves_host_source() {
     assert!(proto.registered_tools[0].tagged_source.is_some());
 
     assert_eq!(ToolDeploymentState::try_from(proto).unwrap(), state);
+    let bytes = crate::serialization::serialize(&state).unwrap();
+    assert_eq!(
+        crate::serialization::deserialize::<ToolDeploymentState>(&bytes).unwrap(),
+        state
+    );
+    let json = serde_json::to_string(&state).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ToolDeploymentState>(&json).unwrap(),
+        state
+    );
 }

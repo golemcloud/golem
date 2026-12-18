@@ -389,6 +389,9 @@ const (
 	// RemoteCannotCancelRunning means a cancellation found the invocation
 	// already running, which cannot be withdrawn.
 	RemoteCannotCancelRunning
+	// RemoteReentrantCall means the call would wait for an invocation of its
+	// target that the call itself descends from, so it would never run.
+	RemoteReentrantCall
 )
 
 func (k RemoteCallErrorKind) String() string {
@@ -397,6 +400,8 @@ func (k RemoteCallErrorKind) String() string {
 		return "cancelled"
 	case RemoteCannotCancelRunning:
 		return "cannot cancel running"
+	case RemoteReentrantCall:
+		return "reentrant call"
 	case RemoteDenied:
 		return "denied"
 	case RemoteNotFound:
@@ -458,6 +463,8 @@ func rpcErrorToGo(target, method string, e host.RpcError) error {
 		err.Kind, err.Message = RemoteCancelled, e.Cancelled()
 	case host.RpcErrorCannotCancelRunning:
 		err.Kind, err.Message = RemoteCannotCancelRunning, e.CannotCancelRunning()
+	case host.RpcErrorReentrantCall:
+		err.Kind, err.Message = RemoteReentrantCall, e.ReentrantCall()
 	default:
 		panic(fmt.Sprintf("golem: unhandled rpc-error case %d", e.Tag()))
 	}

@@ -111,6 +111,15 @@ impl AgentTypeResolver {
             .tool_deployment)
     }
 
+    pub async fn environment_identity(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<golem_common::model::environment::EnvironmentIdentity, RegistryServiceError> {
+        self.registry_service
+            .get_environment_owner(environment_id)
+            .await
+    }
+
     pub async fn tool_type_id(
         &self,
         environment_id: EnvironmentId,

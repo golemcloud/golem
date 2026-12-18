@@ -113,7 +113,7 @@ impl NativeToolCatalog {
                 },
                 definition: descriptor.definition.tool,
                 metadata_version: descriptor.definition.metadata_version,
-                availability: SystemToolAvailability::Ambient,
+                availability: SystemToolAvailability::Grantable,
             };
             let release = releases.provision_system_release(release).await?;
             if release.origin != ToolReleaseOrigin::ProtectedSystem {

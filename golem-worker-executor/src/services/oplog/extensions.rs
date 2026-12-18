@@ -366,7 +366,7 @@ pub trait OplogOps: Oplog {
         ctx: InvocationContextStack,
         wallet_pin: InvocationWalletPin,
     ) -> Result<OplogEntry, String> {
-        let (idempotency_key, invocation_payload, _) = invocation.into_parts();
+        let (idempotency_key, invocation_payload, _, ancestors) = invocation.into_parts();
         let (operation, payload) = self.upload_request(invocation_payload).await?;
         Ok(self.agent_invocation_started_entry_from_payload(
             idempotency_key,
@@ -374,6 +374,7 @@ pub trait OplogOps: Oplog {
             payload,
             ctx,
             wallet_pin,
+            ancestors,
         ))
     }
 
@@ -384,6 +385,7 @@ pub trait OplogOps: Oplog {
         payload: OplogPayload<StoredAgentInvocationPayload>,
         ctx: InvocationContextStack,
         wallet_pin: InvocationWalletPin,
+        ancestors: InvocationAncestors,
     ) -> Result<OplogIndex, OplogError> {
         let entry = self.agent_invocation_started_entry_from_payload(
             idempotency_key,
@@ -391,6 +393,7 @@ pub trait OplogOps: Oplog {
             payload,
             ctx,
             wallet_pin,
+            ancestors,
         );
         self.add(entry).await
     }
@@ -402,6 +405,7 @@ pub trait OplogOps: Oplog {
         payload: OplogPayload<StoredAgentInvocationPayload>,
         ctx: InvocationContextStack,
         wallet_pin: InvocationWalletPin,
+        ancestors: InvocationAncestors,
     ) -> OplogEntry {
         let invocation_context = ctx.to_oplog_data();
         OplogEntry::AgentInvocationStarted {
@@ -413,6 +417,7 @@ pub trait OplogOps: Oplog {
             trace_states: ctx.trace_states,
             invocation_context,
             wallet_pin: Box::new(wallet_pin),
+            ancestors: Box::new(ancestors),
         }
     }
 

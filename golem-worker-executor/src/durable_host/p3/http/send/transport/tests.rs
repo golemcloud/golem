@@ -95,6 +95,7 @@ fn physical_request(
         uri: head.uri,
         version: head.version,
         headers: head.headers,
+        secrets: None,
         body: DurableRequestBody::new(
             body,
             FrameTestOplog::new(),

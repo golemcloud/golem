@@ -14,7 +14,7 @@
 
 //! Creation of the one-shot instance that runs one invocation of an ephemeral agent type.
 
-use super::execution::classify_rpc_error;
+use super::execution::{add_rpc_error_retry_properties, classify_rpc_error};
 use super::{
     PreparedRpcInvocation, RemoteCall, interruptible, known_fresh_dispatch_allowed,
     permanent_refusal,
@@ -94,6 +94,7 @@ pub async fn prepare_ephemeral_identity<
     span_id: &SpanId,
     freshness: InvocationFreshnessDisposition,
     verb: &str,
+    ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> anyhow::Result<Result<AgentFingerprint, InternalRpcError>> {
     let owner = handle.host_internal_owner();
     let request = preparation_request(
@@ -126,19 +127,24 @@ pub async fn prepare_ephemeral_identity<
                     invocation.clone(),
                     idempotency_key,
                     freshness,
+                    ancestors,
                     &auth_ctx,
                 );
                 let result = interruptible(accessor, handle, demand)
                     .await?
                     .map(|demand| demand.fingerprint());
                 freshness = InvocationFreshnessDisposition::MayExist;
+                let mut properties = prepared.retry_properties(verb, remote_agent_id);
+                if let Err(error) = &result {
+                    add_rpc_error_retry_properties(error, &mut properties);
+                }
                 match handle
                     .try_trigger_retry_or_loop_context(
                         accessor,
                         accessor.getter(),
                         &result,
                         classify_rpc_error,
-                        prepared.retry_properties(verb, remote_agent_id),
+                        properties,
                     )
                     .await?
                 {
@@ -194,12 +200,16 @@ where
     )
     .map_err(|error| handle.trap(anyhow::Error::from(error)))?;
     let auth_ctx = handle.agent_auth_ctx().clone();
+    // A scheduled invocation runs on its own, so the instance it creates descends from no
+    // running call.
+    let ancestors = golem_common::base_model::InvocationAncestors::default();
     let demand = remote.create_demand(
         prepared,
         remote_agent_id,
         invocation,
         idempotency_key,
         freshness,
+        &ancestors,
         &auth_ctx,
     );
     let result = interruptible(accessor, handle, demand).await?;

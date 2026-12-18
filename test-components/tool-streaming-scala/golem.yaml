@@ -30,6 +30,12 @@ components:
     templates: scala-test-component
 
 tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.3.2
+    filesystemAccess: allowed
   scala-streaming: {}
   matrix-core: {}
   matrix-resource: {}
@@ -37,13 +43,9 @@ tools:
 
 agents:
   ScalaToolStreamingCaller:
-    tools:
-      scala-streaming: {}
-      matrix-core: {}
+    tools: [scala-streaming, matrix-core]
   ScalaResourceToolStreamingCaller:
-    tools:
-      matrix-resource: {}
-      matrix-permission-issuer: {}
+    tools: [matrix-resource, matrix-permission-issuer]
 
 environments:
   local:

@@ -999,6 +999,7 @@ async fn gol838_accepted_scope_interest_survives_observer_detachment_before_stor
     let input = b"retained-before-store".to_vec();
     let (_, value) = data_value!(input.clone()).into_parts();
     let request = InvocationStart {
+        ancestors: Default::default(),
         requires_own_record: false,
         target: Some(id_target(&worker)),
         constructor: None,
@@ -1970,10 +1971,8 @@ async fn start_suspending_filesystem_fixture(
     )
     .await?;
     let mut deployment = fixture.provider_deployment();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
+    for tool in deployment.registered_tools.values_mut() {
+        tool.registration.configuration.binding.filesystem_access = ToolFilesystemAccess::Allowed;
     }
     fixture.deploy(deployment);
     Ok(fixture)

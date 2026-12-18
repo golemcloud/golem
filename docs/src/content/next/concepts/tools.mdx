@@ -67,8 +67,8 @@ A tool call runs to completion and leaves nothing running: no process survives b
 <ThemedImage
   lightSrc="/images/getting-started/tool-boundary-light.webp"
   darkSrc="/images/getting-started/tool-boundary-dark.webp"
-  alt={`What a tool call shares with the agent ReportAgent("acme", "q3"). Memory: never; the tool instance has its own memory, discarded after the call. Filesystem: shared only when the binding sets filesystemAccess: allowed. Cards: the tool acts with the agent's cards, narrowed by the binding. Environment variables: filtered by the agent's cards. Config and secrets: only the keys the binding lists. Oplog: the tool's durable host calls are recorded in the agent's oplog.`}
-  caption="A tool call can use the agent's files and permissions, narrowed by its binding, but never the agent's memory."
+  alt={`What a tool call shares with the agent ReportAgent("acme", "q3"). Memory: never; the tool instance has its own memory, discarded after the call. Filesystem: shared only when the declaration sets filesystemAccess: allowed. Cards: authority is narrowed by declaration policy. Environment variables: filtered by permissions. Config and secrets: only the keys the declaration allows. Oplog: the tool's durable host calls are recorded in the agent's oplog.`}
+  caption="A tool call can use the agent's files and permissions, narrowed by declaration policy, but never the agent's memory."
   width={1536}
   height={1024}
 />
@@ -248,22 +248,21 @@ A tool can be written in any Golem SDK language, and an agent can call tools wri
 
 ## Giving an agent a tool
 
-An application declares the tools it uses, and an agent can only call tools that are **bound** to it in `golem.yaml`. The binding also decides what the tool may access on the agent's behalf:
+An application declares each tool's implementation, configuration, and policy. Caller `tools` lists select names, not settings:
 
 ```yaml
 # golem.yaml (excerpt)
 tools:
   bash: # the built-in bash tool, provisioned in every Golem installation
     release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.4.0" }
+    filesystemAccess: allowed # the tool may use the agent's filesystem
+    secretKeysRevealable: [] # the tool may not reveal any secret values
 agents:
   ReportAgent:
-    tools:
-      bash:
-        filesystemAccess: allowed # the tool may use the agent's filesystem
-        secretKeysRevealable: [] # the tool may not reveal any secret values
+    tools: [bash]
 ```
 
-A binding can also list the configuration keys and secrets a tool may read (`configKeysReadable`, `secretKeysReadable`). A binding can only narrow access. The tool acts with the calling agent's [permissions](/next/concepts/permissions), its permission cards, and a call succeeds only if the agent is both bound to the tool and permitted to use it.
+A declaration can also list the configuration keys and secrets a tool may read (`configKeysReadable`, `secretKeysReadable`). Policy only narrows authority; reachability does not grant [permissions](/next/concepts/permissions). Omission of a caller list inherits the previous list. An explicit list replaces inherited reachability, including default Bash; `tools: []` selects none. Templates and presets follow the same rule. Default reachability never creates an implicit Bash release: declare the pinned release or opt out.
 
 ## Middleware
 
@@ -279,9 +278,7 @@ The build compiles local middleware components and extracts their metadata befor
 
 Middleware scope is available only after compilation. If a component needs a presented client to compile, but that client's middleware metadata can only be extracted from the same blocked component, the build reports an unresolved metadata or build dependency cycle. It does not assume that the middleware is Universal or generate a raw fallback client. A `gen-bridge`-only build requires existing artifacts for its metadata sources and reports missing artifacts instead of silently retaining old clients.
 
-After compilation, the build validates component-baseline bindings and agent overrides, including callers that reach the client through declared tool dependencies. Nested tool calls keep the caller's owner and bindings; an agent RPC starts a new owner. An override must preserve the environment's presented definition. Logging or policy middleware that leaves the definition unchanged is allowed. An override that changes the definition causes the build to fail with the owner, component, and tool names.
-
-For example, suppose the environment wraps `search` with an adapter that presents `find(query: string)` instead of `search(pattern: string)`. The generated dependency client exposes `find`, but calls the tool bound as `search`. An agent override that removes the adapter with `middleware: []` and `middlewareMergeMode: replace` is rejected: that agent would receive `search`, while the generated client expects `find`. A second build does not change this restriction. Put the presentation adapter in the environment binding and keep any component or agent overrides consistent with it.
+The declaration supplies the presented definition for every caller. For example, if `tools.search.middleware` presents `find(query: string)` instead of `search(pattern: string)`, the generated dependency client exposes `find` and invokes the declaration `search`. Caller reachability lists cannot remove the adapter or change its settings. Declare a separate name when another caller needs a different presentation, and generate that caller's client from the corresponding declaration.
 
 ## Choosing where code runs
 

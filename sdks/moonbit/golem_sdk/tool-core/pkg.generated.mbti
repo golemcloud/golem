@@ -212,6 +212,7 @@ pub(all) struct CommandBodyDef {
   result : ResultSpecDef?
   errors : Array[ErrorCaseDef]
   annotations : @common.CommandAnnotations?
+  prompt_hint : String?
 }
 
 pub(all) struct CommandNodeDef {

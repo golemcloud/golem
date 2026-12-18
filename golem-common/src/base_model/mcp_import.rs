@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::card::PolymorphicCard;
+use super::component::AgentTypeInitialPermissions;
 use super::deployment::DeploymentRevision;
 use super::diff::Hash;
 use super::environment::EnvironmentId;
@@ -54,6 +56,8 @@ pub struct McpImportDeployment {
     pub exclude: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_card: Option<AgentTypeInitialPermissions>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +95,42 @@ pub struct McpImport {
     pub include: Option<Vec<String>>,
     pub exclude: Option<Vec<String>>,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_card: Option<AgentTypeInitialPermissions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_initial_card: Option<PolymorphicCard>,
+}
+
+impl McpImport {
+    pub fn authored(&self) -> Self {
+        Self {
+            issued_initial_card: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn validate_initial_card(&self) -> Result<(), String> {
+        match (&self.initial_card, &self.issued_initial_card) {
+            (None, None) => Ok(()),
+            (Some(spec), Some(card)) => {
+                if card.system_card {
+                    return Err("MCP import issued initial card must not be a system card".into());
+                }
+                if spec.lower_bound.positive != card.lower_positive
+                    || spec.lower_bound.negative != card.lower_negative
+                    || spec.upper_bound.positive != card.upper_positive
+                    || spec.upper_bound.negative != card.upper_negative
+                {
+                    return Err(
+                        "MCP import issued initial card bounds do not match initialCard".into(),
+                    );
+                }
+                Ok(())
+            }
+            (Some(_), None) => Err("MCP import initialCard requires an issued initial card".into()),
+            (None, Some(_)) => Err("MCP import issued initial card requires initialCard".into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -257,6 +297,8 @@ impl McpImportDeployment {
                 include: self.include,
                 exclude: self.exclude,
                 version: self.version,
+                initial_card: self.initial_card,
+                issued_initial_card: None,
             },
             credential,
         ))
@@ -280,7 +322,78 @@ mod tests {
             include: Some(vec!["read-*".to_string()]),
             exclude: None,
             version: Some(PROTOCOL_VERSION.to_string()),
+            initial_card: None,
         }
+    }
+
+    #[test]
+    fn validates_initial_card_pair_bounds_and_non_system_issuance() {
+        let (legacy, _) = deployment().into_parts(EnvironmentId::new()).unwrap();
+        assert!(legacy.validate_initial_card().is_ok());
+        let permissions =
+            AgentTypeInitialPermissions::from_patterns(vec![], vec![], vec![], vec![]);
+        let mut resolved = legacy.clone();
+        resolved.initial_card = Some(permissions.clone());
+        assert!(resolved.validate_initial_card().is_err());
+        let mut card = permissions.to_polymorphic_card();
+        card.parent_ids = vec![super::super::card::CardId::new()];
+        resolved.issued_initial_card = Some(card.clone());
+        assert!(resolved.validate_initial_card().is_ok());
+        let mut orphan = legacy;
+        orphan.issued_initial_card = Some(card.clone());
+        assert!(orphan.validate_initial_card().is_err());
+
+        for bound in 0..4 {
+            let mut changed = resolved.clone();
+            let issued = changed.issued_initial_card.as_mut().unwrap();
+            let grants = match bound {
+                0 => &mut issued.lower_positive,
+                1 => &mut issued.lower_negative,
+                2 => &mut issued.upper_positive,
+                _ => &mut issued.upper_negative,
+            };
+            grants.push(
+                super::super::card::parse_polymorphic_permission(
+                    "filesystem(?agent) @ * : read : /data/**",
+                )
+                .unwrap(),
+            );
+            assert!(changed.validate_initial_card().is_err(), "bound {bound}");
+        }
+        card.system_card = true;
+        resolved.issued_initial_card = Some(card);
+        assert!(resolved.validate_initial_card().is_err());
+    }
+
+    #[test]
+    fn initial_card_is_optional_authored_input_and_cannot_supply_issued_card() {
+        let legacy = serde_json::to_value(deployment()).unwrap();
+        assert!(legacy.get("initialCard").is_none());
+        assert!(
+            serde_json::from_value::<McpImportDeployment>(legacy.clone())
+                .unwrap()
+                .initial_card
+                .is_none()
+        );
+
+        let permissions =
+            AgentTypeInitialPermissions::from_patterns(vec![], vec![], vec![], vec![]);
+        let mut input = deployment();
+        input.initial_card = Some(permissions.clone());
+        let json = serde_json::to_value(&input).unwrap();
+        assert_eq!(
+            json["initialCard"],
+            serde_json::to_value(&permissions).unwrap()
+        );
+        let decoded: McpImportDeployment = serde_json::from_value(json).unwrap();
+        let (resolved, _) = decoded.into_parts(EnvironmentId::new()).unwrap();
+        assert_eq!(resolved.initial_card, Some(permissions.clone()));
+        assert!(resolved.issued_initial_card.is_none());
+
+        let mut injected = legacy;
+        injected["issuedInitialCard"] =
+            serde_json::to_value(permissions.to_polymorphic_card()).unwrap();
+        assert!(serde_json::from_value::<McpImportDeployment>(injected).is_err());
     }
 
     #[test]
@@ -433,6 +546,7 @@ mod tests {
             include: None,
             exclude: None,
             version: None,
+            initial_card: None,
         };
 
         assert!(input.into_parts(EnvironmentId::new()).is_err());

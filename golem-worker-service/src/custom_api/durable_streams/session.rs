@@ -151,6 +151,7 @@ impl DurableStreamsHandler {
             durable_input_mappings: vec![],
             scope_card: None,
             origin_invocation: None,
+            ancestors: None,
         };
         target.apply(&mut start);
         Ok(start)

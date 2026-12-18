@@ -92,6 +92,10 @@ async fn moonbit_http_router(_tracing: &Tracing) {
         formatdoc! {r#"
         manifestVersion: {version}
         app: moonbit-http
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -118,7 +122,7 @@ async fn moonbit_http_router(_tracing: &Tracing) {
           DocumentOnly:
             config:
               title: configured-provider
-    "#, version = versions::sdk::MANIFEST, port = ctx.custom_request_port()},
+    "#, version = versions::sdk::MANIFEST, port = ctx.custom_request_port(), bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     let output = ctx.cli([cmd::DEPLOY, flag::YES]).await;

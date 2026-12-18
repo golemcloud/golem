@@ -16,11 +16,10 @@ use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::tool::{
-    CompiledToolBinding, ConfigKeyScope, RegisteredTool, SecretKeyScope, ToolBindingOwner,
-    ToolDeploymentState, ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolRegistration,
-    ToolSource,
+    ConfigKeyScope, RegisteredTool, SecretKeyScope, ToolBindingInput, ToolBindingOwner,
+    ToolDeclarationConfig, ToolDeclarationRevision, ToolDeploymentState, ToolFilesystemAccess,
+    ToolName, ToolProvisionConfig, ToolRegistration, ToolSource,
 };
 use golem_common::model::type_id::TypeId;
 use golem_common::schema::tool::Tool;
@@ -152,13 +151,30 @@ impl ToolDeployment {
                 let name = ToolName::try_from(root_name).expect("valid discovered tool name");
                 let tool = RegisteredTool {
                     type_id: TypeId::try_from(u32::try_from(index + 1).unwrap()).unwrap(),
+                    declaration_revision: ToolDeclarationRevision::INITIAL,
                     registration: ToolRegistration {
+                        shell: self.shell.contains(name.as_str()),
+                        name: name.clone(),
                         deployment_revision,
                         release_id: None,
                         metadata_digest: Default::default(),
                         definition,
-                        provision: provision.clone(),
-                        component_bindings: Default::default(),
+                        configuration: ToolDeclarationConfig {
+                            tools: Default::default(),
+                            provision: provision.clone(),
+                            binding: ToolBindingInput {
+                                config_keys_readable: self.config_keys_readable.clone(),
+                                secret_keys_readable: SecretKeyScope::All,
+                                secret_keys_revealable: SecretKeyScope::All,
+                                filesystem_access: self
+                                    .filesystem_access
+                                    .get(name.as_str())
+                                    .copied()
+                                    .unwrap_or(ToolFilesystemAccess::Unset),
+                                ..Default::default()
+                            },
+                            initial_permissions: Default::default(),
+                        },
                         source: ToolSource::Component {
                             component_id: self.provider_id,
                             component_revision: self.provider_revision,
@@ -167,6 +183,7 @@ impl ToolDeployment {
                         owner_account_id: self.account_id,
                         owner_account_email: self.account_email.clone(),
                         metadata_version: "0.1.0".to_string(),
+                        initial_card: None,
                     },
                 };
                 (name, tool)
@@ -175,32 +192,19 @@ impl ToolDeployment {
         let owner = ToolBindingOwner::AgentType {
             agent_type_name: agent_type,
         };
-        let bindings = registered_tools
+        let bindings = registered_tools.keys().cloned().collect();
+        let tool_declaration_middleware_chains = registered_tools
             .iter()
             .map(|(name, tool)| {
-                let binding = CompiledToolBinding {
-                    deployment_revision,
-                    release_id: tool.registration.release_id,
-                    metadata_digest: tool.registration.metadata_digest,
-                    owner: owner.clone(),
-                    tool_name: name.clone(),
-                    version: tool.registration.definition.version.clone(),
-                    metadata_version: tool.registration.metadata_version.clone(),
-                    account_id: self.account_id,
-                    account_email: self.account_email.clone(),
-                    parameters: NormalizedJsonValue::new(serde_json::json!({})),
-                    config_keys_readable: self.config_keys_readable.clone(),
-                    secret_keys_readable: SecretKeyScope::All,
-                    secret_keys_revealable: SecretKeyScope::All,
-                    filesystem_access: self
-                        .filesystem_access
-                        .get(name.as_str())
-                        .cloned()
-                        .unwrap_or(ToolFilesystemAccess::Unset),
-                    source: tool.registration.source.clone(),
-                    shell: self.shell.contains(name.as_str()),
-                };
-                (name.clone(), binding)
+                (
+                    name.clone(),
+                    golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain {
+                        deployment_revision,
+                        tool_name: name.clone(),
+                        effective_definition: tool.registration.definition.clone(),
+                        occurrences: Vec::new(),
+                    },
+                )
             })
             .collect();
         ToolDeploymentState {
@@ -210,7 +214,7 @@ impl ToolDeployment {
             mcp_imports: Vec::new(),
             tool_middleware_configuration: Default::default(),
             registered_tool_middlewares: BTreeMap::new(),
-            tool_middleware_chains: BTreeMap::new(),
+            tool_declaration_middleware_chains,
         }
     }
 }

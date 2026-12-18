@@ -41,9 +41,15 @@ they do not call the MCP server directly.
 
 Build a definition with `Tool.toolDefinition(name).body(...)`. A provider finishes it with `.implement({ camelCaseName: handler })`; a caller uses `Tool.client(definition)`. Handlers and clients return Effects and stream stdin/stdout/stderr with independent Effect `Stream` values. Drain both outputs concurrently when both are declared.
 
-Use `Middleware.typed({ name, parameters: Middleware.NoParameters, presented, handler })` when the presented tool shape is known. Use the universal middleware API for schema-agnostic, shape-preserving policy. Universal middleware can be installed environment-wide or on selected tool bindings; typed (monomorphic) middleware can only be installed on tool bindings. Per-tool merge modes never remove environment-wide middleware. Forward input, output, permission cards, and streams at most once; capability handles are affine. Golem checks each underlying call against the calling agent's tool permissions, using the command and arguments the next layer receives, so an adapter that changes them needs the agent to hold grants for both forms.
+Use `Middleware.typed({ name, parameters: Middleware.NoParameters, presented, handler })` when the presented tool shape is known. Use the universal middleware API for schema-agnostic, shape-preserving policy. Universal middleware can be installed environment-wide or on selected declarations; typed (monomorphic) middleware can only be installed on declarations. Caller name lists cannot override middleware. Forward input, output, permission cards, and streams at most once; capability handles are affine. Golem checks each underlying call against the calling agent's tool permissions, using the command and arguments the next layer receives, so an adapter that changes them needs the agent to hold grants for both forms.
 
 The default world supports ordinary, standalone-middleware, and combined components. Standalone middleware can be attached and deployed independently; unused agent and tool discovery returns empty lists.
+
+## Prompt hints and environment defaults
+
+Set `.promptHint('Use this command to report status.')` on the command body builder. The hint belongs only to that body; it does not inherit from a parent or apply to siblings. Bodyless groups cannot carry a hint. Omission differs from an explicitly empty string. This is discovery metadata, not MCP prompt serving.
+
+Use `.option('cwd', Schema.String, { env: 'PWD', default: '/' })` and `.flag('verbose', { env: 'VERBOSE' })` on the body builder; `.globalOption` and `.globalFlag` accept the same environment annotation. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
 
 ## Declare tool HTTP routes
 

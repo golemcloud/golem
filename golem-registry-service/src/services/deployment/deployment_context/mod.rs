@@ -36,7 +36,7 @@ use golem_common::model::agent::{
     AgentConfigSource, AgentTypeName, RegisteredAgentTypeImplementer,
 };
 use golem_common::model::agent_secret::CanonicalAgentSecretPath;
-use golem_common::model::component::ComponentName;
+use golem_common::model::component::{ComponentId, ComponentName, ComponentRevision};
 use golem_common::model::deployment::{DeploymentAgentSecretDefault, DeploymentRetryPolicyDefault};
 use golem_common::model::diff::{self, HashOf, Hashable};
 use golem_common::model::domain_registration::Domain;
@@ -57,7 +57,6 @@ use golem_common::model::tool_middleware::{
 use golem_common::model::tool_middleware_release::{
     ToolMiddlewareReleaseSource, tool_middleware_metadata_digest,
 };
-use golem_common::model::tool_release::ToolReleaseId;
 use golem_common::schema::agent::agent_secret_value_schema;
 use golem_common::schema::config::{ConfigOrigin, ConfigSchema};
 use golem_common::schema::graph::SchemaGraph;
@@ -97,6 +96,7 @@ impl From<InProgressDeployedRegisteredAgentType> for PreparedAgentType {
 pub struct DeploymentContext {
     pub environment: Environment,
     pub components: BTreeMap<ComponentName, Component>,
+    pub executable_revisions: BTreeMap<ComponentId, ComponentRevision>,
     pub http_api_deployments: BTreeMap<Domain, HttpApiDeployment>,
     pub mcp_deployments: BTreeMap<Domain, golem_common::model::mcp_deployment::McpDeployment>,
     pub registered_agent_types: HashMap<AgentTypeName, InProgressDeployedRegisteredAgentType>,
@@ -225,7 +225,7 @@ impl DeploymentContext {
                     provision: metadata.provision.clone(),
                     source: ToolMiddlewareSource::Component {
                         component_id: component.id,
-                        component_revision: component.revision,
+                        component_revision: self.executable_revisions[&component.id],
                         component_name: component.component_name.clone(),
                     },
                     owner_account_id: component.account_id,
@@ -315,32 +315,15 @@ impl DeploymentContext {
         BTreeMap<AgentTypeName, BTreeMap<ToolName, ToolBindingInput>>,
     ) {
         let mut environment = BTreeMap::new();
-        let mut agents = BTreeMap::new();
         for component in self.components.values() {
             for (name, metadata) in component.metadata.tools() {
-                if let Some(binding) = &metadata.environment_binding {
-                    environment.insert(name.clone(), binding.clone());
-                }
-                for (agent, binding) in &metadata.agent_bindings {
-                    agents
-                        .entry(agent.clone())
-                        .or_insert_with(BTreeMap::new)
-                        .insert(name.clone(), binding.clone());
-                }
+                environment.insert(name.clone(), metadata.configuration.binding.clone());
             }
         }
         for remote in remote_tools {
-            if let Some(binding) = &remote.environment_binding {
-                environment.insert(remote.name.clone(), binding.clone());
-            }
-            for (agent, binding) in &remote.agent_bindings {
-                agents
-                    .entry(agent.clone())
-                    .or_insert_with(BTreeMap::new)
-                    .insert(remote.name.clone(), binding.clone());
-            }
+            environment.insert(remote.name.clone(), remote.configuration.binding.clone());
         }
-        (environment, agents)
+        (environment, BTreeMap::new())
     }
 
     pub fn new(
@@ -349,6 +332,10 @@ impl DeploymentContext {
         http_api_deployments: Vec<HttpApiDeployment>,
         mcp_deployments: Vec<golem_common::model::mcp_deployment::McpDeployment>,
     ) -> Result<Self, DeploymentWriteError> {
+        let executable_revisions = components
+            .iter()
+            .map(|component| (component.id, component.revision))
+            .collect();
         let components = components
             .into_iter()
             .map(|c| (c.component_name.clone(), c))
@@ -370,6 +357,7 @@ impl DeploymentContext {
         Ok(Self {
             environment,
             components,
+            executable_revisions,
             http_api_deployments,
             mcp_deployments,
             registered_agent_types,
@@ -465,7 +453,7 @@ impl DeploymentContext {
         deployment_revision: golem_common::model::deployment::DeploymentRevision,
         remote_tools: &[(RemoteToolDeployment, Option<ResolvedGrantedToolRelease>)],
         errors: &mut Vec<DeployValidationError>,
-        warnings: &mut Vec<super::DeployValidationWarning>,
+        _warnings: &mut Vec<super::DeployValidationWarning>,
     ) -> CompiledTools {
         let mut implementations =
             BTreeMap::<ToolName, Vec<(&Component, &ToolDeploymentMetadata, bool)>>::new();
@@ -490,16 +478,6 @@ impl DeploymentContext {
             }
 
             for (tool_name, metadata) in component.metadata.tools() {
-                let definition_name = metadata.definition.name().map(ToOwned::to_owned);
-                let name_matches = definition_name.as_deref() == Some(tool_name.as_str());
-                if !name_matches {
-                    errors.push(DeployValidationError::ToolDefinitionNameMismatch {
-                        component_name: component.component_name.clone(),
-                        tool_name: tool_name.clone(),
-                        definition_name,
-                    });
-                }
-
                 let definition_valid = match validate_tool(&metadata.definition) {
                     Ok(()) => true,
                     Err(validation_errors) => {
@@ -518,7 +496,7 @@ impl DeploymentContext {
                 implementations.entry(tool_name.clone()).or_default().push((
                     component,
                     metadata,
-                    supported_guest && name_matches && definition_valid,
+                    supported_guest && definition_valid,
                 ));
             }
         }
@@ -567,10 +545,26 @@ impl DeploymentContext {
         for (tool_name, implementations) in implementations {
             let mut implementations = implementations
                 .into_iter()
-                .map(|(component, metadata, valid)| {
-                    let bindings =
-                        self.validate_tool_bindings(&tool_name, component, metadata, errors);
-                    (component, metadata, valid, bindings)
+                .map(|(component, metadata, definition_valid)| {
+                    let binding_valid = validate_tool_binding(
+                        &tool_name,
+                        None,
+                        &metadata.configuration.binding,
+                        &component.account_email,
+                        &metadata.definition.version,
+                        errors,
+                    )
+                    .is_some();
+                    for agent_type in &metadata.agents {
+                        if !self.registered_agent_types.contains_key(agent_type) {
+                            errors.push(DeployValidationError::ToolBindingUnknownAgent {
+                                component_name: component.component_name.clone(),
+                                tool_name: tool_name.clone(),
+                                agent_type: agent_type.clone(),
+                            });
+                        }
+                    }
+                    (component, metadata, definition_valid && binding_valid)
                 })
                 .collect::<Vec<_>>();
 
@@ -579,7 +573,7 @@ impl DeploymentContext {
                     tool_name,
                     components: implementations
                         .iter()
-                        .map(|(component, _, _, _)| component.component_name.clone())
+                        .map(|(component, _, _)| component.component_name.clone())
                         .collect(),
                 });
                 continue;
@@ -588,12 +582,7 @@ impl DeploymentContext {
                 continue;
             }
 
-            let (
-                component,
-                metadata,
-                valid,
-                (environment_binding, valid_component_bindings, valid_agent_bindings),
-            ) = implementations
+            let (component, metadata, valid) = implementations
                 .pop()
                 .expect("tool implementation list is never empty");
             if !valid {
@@ -602,7 +591,7 @@ impl DeploymentContext {
 
             let source = ToolSource::Component {
                 component_id: component.id,
-                component_revision: component.revision,
+                component_revision: self.executable_revisions[&component.id],
                 component_name: component.component_name.clone(),
             };
             let metadata_digest = match golem_common::model::tool_release::tool_metadata_digest(
@@ -619,71 +608,44 @@ impl DeploymentContext {
                     continue;
                 }
             };
-            registered_tools.push(ToolRegistration {
+            let mut registration = ToolRegistration {
+                name: tool_name.clone(),
+                shell: false,
                 deployment_revision,
                 release_id: None,
                 definition: metadata.definition.clone(),
-                provision: metadata.provision.clone(),
-                component_bindings: valid_component_bindings.clone(),
+                configuration: metadata.configuration.clone(),
                 source: source.clone(),
                 owner_account_id: component.account_id,
                 owner_account_email: component.account_email.clone(),
                 metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
                 metadata_digest,
-            });
+                initial_card: None,
+            };
+            normalize_declaration_binding(&mut registration);
 
-            let mut agent_types = self.registered_agent_types.keys().collect::<Vec<_>>();
-            agent_types.sort();
-            for agent_type in agent_types {
-                let agent_binding = valid_agent_bindings.get(agent_type).copied();
-
-                let Some(binding) = compile_tool_binding(
-                    deployment_revision,
+            for agent_type in &metadata.agents {
+                agent_tool_bindings.push(project_tool_binding(
+                    &registration,
                     ToolBindingOwner::AgentType {
                         agent_type_name: agent_type.clone(),
                     },
-                    &tool_name,
-                    environment_binding,
-                    agent_binding,
-                    None,
-                    component.account_id,
-                    &component.account_email,
-                    source.clone(),
-                    &metadata.definition.version,
-                    TOOL_METADATA_WIT_VERSION,
-                    metadata_digest,
                     false,
-                    warnings,
-                ) else {
-                    continue;
-                };
-                agent_tool_bindings.push(binding);
+                ));
             }
-            for (component_name, component_binding) in &valid_component_bindings {
+            for component_name in &metadata.components {
                 let Some(owner_component) = self.components.get(component_name) else {
                     continue;
                 };
-                if let Some(binding) = compile_tool_binding(
-                    deployment_revision,
+                agent_tool_bindings.push(project_tool_binding(
+                    &registration,
                     ToolBindingOwner::ComponentBaseline {
                         component_id: owner_component.id,
                     },
-                    &tool_name,
-                    environment_binding,
-                    Some(component_binding),
-                    None,
-                    component.account_id,
-                    &component.account_email,
-                    source.clone(),
-                    &metadata.definition.version,
-                    TOOL_METADATA_WIT_VERSION,
-                    metadata_digest,
                     false,
-                    warnings,
-                ) {
-                    agent_tool_bindings.push(binding);
-                }
+                ));
             }
+            registered_tools.push(registration);
         }
 
         for (deployment, resolved) in remote_tools {
@@ -695,13 +657,6 @@ impl DeploymentContext {
             };
             let release = &resolved.release;
             let mut valid = true;
-            if deployment.name != release.name {
-                valid = false;
-                errors.push(DeployValidationError::RemoteToolNameMismatch {
-                    tool_name: deployment.name.clone(),
-                    release_name: release.name.clone(),
-                });
-            }
             if release.definition.name() != Some(release.name.as_str()) {
                 valid = false;
                 errors.push(DeployValidationError::RemoteToolDefinitionNameMismatch {
@@ -749,130 +704,89 @@ impl DeploymentContext {
                 });
             }
 
-            let environment_binding = deployment.environment_binding.as_ref().and_then(|binding| {
-                validate_tool_binding(
-                    &deployment.name,
-                    None,
-                    binding,
-                    &resolved.owner.email,
-                    &release.version,
-                    errors,
-                )
-            });
-            let valid_component_bindings: BTreeMap<ComponentName, ToolBindingInput> = deployment
-                .component_bindings
-                .iter()
-                .filter_map(|(component_name, binding)| {
-                    validate_tool_binding(
-                        &deployment.name,
-                        None,
-                        binding,
-                        &resolved.owner.email,
-                        &release.version,
-                        errors,
-                    )
-                    .map(|binding| (component_name.clone(), binding.clone()))
-                })
-                .collect();
-            let mut valid_agent_bindings = BTreeMap::new();
-            for (agent_type, binding) in &deployment.agent_bindings {
+            valid &= validate_tool_binding(
+                &deployment.name,
+                None,
+                &deployment.configuration.binding,
+                &resolved.owner.email,
+                &release.version,
+                errors,
+            )
+            .is_some();
+            for agent_type in &deployment.agents {
                 if !self.registered_agent_types.contains_key(agent_type) {
                     errors.push(DeployValidationError::RemoteToolBindingUnknownAgent {
                         tool_name: deployment.name.clone(),
                         agent_type: agent_type.clone(),
                     });
                 }
-                if let Some(binding) = validate_tool_binding(
-                    &deployment.name,
-                    Some(agent_type),
-                    binding,
-                    &resolved.owner.email,
-                    &release.version,
-                    errors,
-                ) {
-                    valid_agent_bindings.insert(agent_type.clone(), binding);
-                }
             }
 
             if !valid || rejected_tools.contains(&deployment.name) {
                 continue;
             }
-            registered_tools.push(ToolRegistration {
+            let mut registration = ToolRegistration {
+                name: deployment.name.clone(),
+                shell: release.is_builtin_shell(),
                 deployment_revision,
                 release_id: Some(release.id),
                 definition: release.definition.clone(),
-                provision: deployment.provision.clone(),
-                component_bindings: valid_component_bindings.clone(),
+                configuration: deployment.configuration.clone(),
                 source: release.source.clone(),
                 owner_account_id: release.owner_account_id,
                 owner_account_email: resolved.owner.email.clone(),
                 metadata_version: release.metadata_version.clone(),
                 metadata_digest: release.metadata_digest,
-            });
+                initial_card: None,
+            };
+            normalize_declaration_binding(&mut registration);
 
-            let mut agent_types = self.registered_agent_types.keys().collect::<Vec<_>>();
-            agent_types.sort();
-            for agent_type in agent_types {
-                let Some(binding) = compile_tool_binding(
-                    deployment_revision,
+            for agent_type in &deployment.agents {
+                agent_tool_bindings.push(project_tool_binding(
+                    &registration,
                     ToolBindingOwner::AgentType {
                         agent_type_name: agent_type.clone(),
                     },
-                    &deployment.name,
-                    environment_binding,
-                    valid_agent_bindings.get(agent_type).copied(),
-                    Some(release.id),
-                    release.owner_account_id,
-                    &resolved.owner.email,
-                    release.source.clone(),
-                    &release.version,
-                    &release.metadata_version,
-                    release.metadata_digest,
                     release.is_builtin_shell(),
-                    warnings,
-                ) else {
-                    continue;
-                };
-                agent_tool_bindings.push(binding);
+                ));
             }
-            for (component_name, component_binding) in &valid_component_bindings {
+            for component_name in &deployment.components {
                 let Some(owner_component) = self.components.get(component_name) else {
                     continue;
                 };
-                if let Some(binding) = compile_tool_binding(
-                    deployment_revision,
+                agent_tool_bindings.push(project_tool_binding(
+                    &registration,
                     ToolBindingOwner::ComponentBaseline {
                         component_id: owner_component.id,
                     },
-                    &deployment.name,
-                    environment_binding,
-                    Some(component_binding),
-                    Some(release.id),
-                    release.owner_account_id,
-                    &resolved.owner.email,
-                    release.source.clone(),
-                    &release.version,
-                    &release.metadata_version,
-                    release.metadata_digest,
                     release.is_builtin_shell(),
-                    warnings,
-                ) {
-                    agent_tool_bindings.push(binding);
-                }
+                ));
             }
+            registered_tools.push(registration);
         }
 
-        for binding in &agent_tool_bindings {
-            if let Some(tool) = registered_tools.iter().find(|tool| {
-                tool.definition.name() == Some(binding.tool_name.as_str())
-                    && tool.deployment_revision == binding.deployment_revision
-            }) && let Err(error) = golem_common::model::tool::filesystem_capability(
-                binding.filesystem_access,
-                &tool.provision,
+        for tool in &mut registered_tools {
+            tool.configuration.tools = match &tool.source {
+                ToolSource::Component { component_id, .. } => agent_tool_bindings
+                    .iter()
+                    .filter(|binding| {
+                        matches!(
+                            &binding.owner,
+                            ToolBindingOwner::ComponentBaseline { component_id: owner }
+                                if owner == component_id
+                        )
+                    })
+                    .map(|binding| binding.tool_name.clone())
+                    .collect(),
+                ToolSource::Host { .. } => Default::default(),
+            };
+            if let Err(error) = golem_common::model::tool::filesystem_capability(
+                tool.configuration.binding.filesystem_access,
+                &tool.configuration.provision,
                 tool.definition.requires_filesystem,
             ) {
                 errors.push(DeployValidationError::ToolFilesystemRequirement {
-                    tool_name: binding.tool_name.clone(),
+                    tool_name: tool.name.clone(),
                     error,
                 });
             }
@@ -882,65 +796,6 @@ impl DeploymentContext {
             registered_tools,
             agent_tool_bindings,
         }
-    }
-
-    fn validate_tool_bindings<'a>(
-        &self,
-        tool_name: &ToolName,
-        component: &Component,
-        metadata: &'a ToolDeploymentMetadata,
-        errors: &mut Vec<DeployValidationError>,
-    ) -> (
-        Option<&'a ToolBindingInput>,
-        BTreeMap<ComponentName, ToolBindingInput>,
-        BTreeMap<AgentTypeName, &'a ToolBindingInput>,
-    ) {
-        let environment_binding = metadata.environment_binding.as_ref().and_then(|binding| {
-            validate_tool_binding(
-                tool_name,
-                None,
-                binding,
-                &component.account_email,
-                &metadata.definition.version,
-                errors,
-            )
-        });
-        let component_bindings = metadata
-            .component_bindings
-            .iter()
-            .filter_map(|(component_name, binding)| {
-                validate_tool_binding(
-                    tool_name,
-                    None,
-                    binding,
-                    &component.account_email,
-                    &metadata.definition.version,
-                    errors,
-                )
-                .map(|binding| (component_name.clone(), binding.clone()))
-            })
-            .collect();
-        let mut agent_bindings = BTreeMap::new();
-        for (agent_type, binding) in &metadata.agent_bindings {
-            if !self.registered_agent_types.contains_key(agent_type) {
-                errors.push(DeployValidationError::ToolBindingUnknownAgent {
-                    component_name: component.component_name.clone(),
-                    tool_name: tool_name.clone(),
-                    agent_type: agent_type.clone(),
-                });
-            }
-            if let Some(binding) = validate_tool_binding(
-                tool_name,
-                Some(agent_type),
-                binding,
-                &component.account_email,
-                &metadata.definition.version,
-                errors,
-            ) {
-                agent_bindings.insert(agent_type.clone(), binding);
-            }
-        }
-        (environment_binding, component_bindings, agent_bindings)
     }
 
     pub fn compile_http_api_routes(
@@ -1146,7 +1001,10 @@ impl DeploymentContext {
         deployment_revision: golem_common::model::deployment::DeploymentRevision,
         security_schemes: &HashMap<SecuritySchemeName, SecuritySchemeDetails>,
         compiled_tools: &CompiledTools,
-        middleware_chains: &[golem_common::model::tool_middleware::CompiledToolMiddlewareChain],
+        middleware_chains: &BTreeMap<
+            ToolName,
+            golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain,
+        >,
         errors: &mut Vec<DeployValidationError>,
     ) -> Vec<golem_service_base::mcp::CompiledMcp> {
         let mut all_compiled_mcps = Vec::new();
@@ -1199,64 +1057,30 @@ impl DeploymentContext {
                     });
                     continue;
                 }
-                let Some(component) = self.components.get(&options.owner_component) else {
-                    errors.push(DeployValidationError::McpDeploymentInvalidTool {
-                        mcp_deployment_domain: domain.clone(),
-                        tool_name: tool_name.clone(),
-                        error: format!(
-                            "owner component {} is not in this deployment",
-                            options.owner_component.0
-                        ),
-                    });
-                    continue;
-                };
-                let bound = compiled_tools.agent_tool_bindings.iter().any(|binding| {
-                    binding.tool_name == *tool_name
-                        && binding.owner
-                            == ToolBindingOwner::ComponentBaseline {
-                                component_id: component.id,
-                            }
-                        && binding.deployment_revision == deployment_revision
-                });
-                if !bound {
-                    errors.push(DeployValidationError::McpDeploymentInvalidTool {
-                        mcp_deployment_domain: domain.clone(),
-                        tool_name: tool_name.clone(),
-                        error: "effective component-baseline binding is missing".to_string(),
-                    });
-                    continue;
-                }
                 let Some(tool) = compiled_tools.registered_tools.iter().find(|tool| {
-                    tool.deployment_revision == deployment_revision
-                        && tool
-                            .definition
-                            .name()
-                            .is_some_and(|name| name == tool_name.as_str())
+                    tool.deployment_revision == deployment_revision && tool.name == *tool_name
                 }) else {
                     errors.push(DeployValidationError::McpDeploymentInvalidTool {
                         mcp_deployment_domain: domain.clone(),
                         tool_name: tool_name.clone(),
-                        error: "compiled tool definition is missing".to_string(),
+                        error: "tool declaration is missing".to_string(),
                     });
                     continue;
                 };
-                let definition = middleware_chains
-                    .iter()
-                    .find(|chain| {
-                        chain.owner
-                            == ToolBindingOwner::ComponentBaseline {
-                                component_id: component.id,
-                            }
-                            && chain.tool_name == *tool_name
-                            && chain.deployment_revision == deployment_revision
-                    })
-                    .map(|chain| &chain.effective_definition)
-                    .unwrap_or(&tool.definition);
+                let Some(chain) = middleware_chains
+                    .get(tool_name)
+                    .filter(|chain| chain.deployment_revision == deployment_revision)
+                else {
+                    errors.push(DeployValidationError::McpDeploymentInvalidTool {
+                        mcp_deployment_domain: domain.clone(),
+                        tool_name: tool.name.clone(),
+                        error: "compiled tool declaration middleware chain is missing".to_string(),
+                    });
+                    continue;
+                };
                 match golem_service_base::mcp::native_tool::compile_native_tool_exports(
-                    component.id,
-                    component.component_name.clone(),
                     tool_name.clone(),
-                    definition,
+                    &chain.effective_definition,
                     options.include.as_deref(),
                     options.exclude.as_deref(),
                 ) {
@@ -1635,14 +1459,6 @@ fn validate_tool_binding<'a>(
     errors: &mut Vec<DeployValidationError>,
 ) -> Option<&'a ToolBindingInput> {
     let mut valid = true;
-    if agent_type.is_none() && binding.middleware_merge_mode.is_some() {
-        valid = false;
-        errors.push(
-            DeployValidationError::ToolBindingEnvironmentMiddlewareMergeMode {
-                tool_name: tool_name.clone(),
-            },
-        );
-    }
     if let Some(version) = &binding.version
         && version != tool_version
     {
@@ -1675,51 +1491,37 @@ fn validate_tool_binding<'a>(
     valid.then_some(binding)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_tool_binding(
-    deployment_revision: golem_common::model::deployment::DeploymentRevision,
-    owner: ToolBindingOwner,
-    tool_name: &ToolName,
-    environment: Option<&ToolBindingInput>,
-    agent: Option<&ToolBindingInput>,
-    release_id: Option<ToolReleaseId>,
-    owner_account_id: AccountId,
-    owner_account_email: &AccountEmail,
-    source: ToolSource,
-    version: &str,
-    metadata_version: &str,
-    metadata_digest: golem_common::model::diff::Hash,
-    shell: bool,
-    warnings: &mut Vec<super::DeployValidationWarning>,
-) -> Option<CompiledToolBinding> {
-    let (binding, revealable_scope_narrowed) = diff::effective_tool_binding(environment, agent)?;
-    if revealable_scope_narrowed && let ToolBindingOwner::AgentType { agent_type_name } = &owner {
-        warnings.push(super::DeployValidationWarning::ToolRevealableSecretKeysDropped(
-            golem_common::base_model::deploy_validation_warning::ToolRevealableSecretKeysDropped {
-                agent_type: agent_type_name.clone(),
-                tool_name: tool_name.clone(),
-            },
-        ));
-    }
+fn normalize_declaration_binding(registration: &mut ToolRegistration) {
+    let binding = &mut registration.configuration.binding;
+    binding.secret_keys_revealable = binding
+        .secret_keys_revealable
+        .intersection(&binding.secret_keys_readable);
+}
 
-    Some(CompiledToolBinding {
-        deployment_revision,
-        release_id,
+fn project_tool_binding(
+    registration: &ToolRegistration,
+    owner: ToolBindingOwner,
+    shell: bool,
+) -> CompiledToolBinding {
+    let binding = &registration.configuration.binding;
+    CompiledToolBinding {
+        deployment_revision: registration.deployment_revision,
+        release_id: registration.release_id,
         owner,
-        tool_name: tool_name.clone(),
-        version: version.to_string(),
-        metadata_version: metadata_version.to_string(),
-        metadata_digest,
-        account_id: owner_account_id,
-        account_email: owner_account_email.clone(),
-        parameters: binding.parameters,
-        config_keys_readable: binding.config_keys_readable,
-        secret_keys_readable: binding.secret_keys_readable,
-        secret_keys_revealable: binding.secret_keys_revealable,
+        tool_name: registration.name.clone(),
+        version: registration.definition.version.clone(),
+        metadata_version: registration.metadata_version.clone(),
+        metadata_digest: registration.metadata_digest,
+        account_id: registration.owner_account_id,
+        account_email: registration.owner_account_email.clone(),
+        parameters: binding.parameters.clone(),
+        config_keys_readable: binding.config_keys_readable.clone(),
+        secret_keys_readable: binding.secret_keys_readable.clone(),
+        secret_keys_revealable: binding.secret_keys_revealable.clone(),
         filesystem_access: binding.filesystem_access,
-        source,
+        source: registration.source.clone(),
         shell,
-    })
+    }
 }
 
 /// Parse the optional JSON-encoded default for an agent secret against the

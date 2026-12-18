@@ -188,7 +188,7 @@ Fork in a loop for N-way fan-out: each iteration's copy takes slice `i` and retu
 - An awaited `Call` cannot be withdrawn by abandoning its goroutine: Go cannot cancel one call in flight. To withdraw work before it starts, `Trigger` it and call the handle's `Cancel()`, which returns `false` when the invocation already finished and fails with kind `golem.RemoteCannotCancelRunning` while it runs.
 - Don't keep a `*golem.Invocation` handle across invocations — store its `ID()` and rebuild it with `Method.Invocation(id)`.
 - `Call` and `AwaitResult` return a remote failure as an error, and `Promise.Await` returns an error only for a payload that does not decode; their `Must` forms panic. Model expected outcomes as a `golem.Result` in the method output.
-- Avoid a **synchronous** cycle: two agents each blocking in `Call` / `MustCall` on the other deadlocks. Break cycles with `Trigger` / promises.
+- Avoid a **synchronous** cycle: two agents each blocking in `Call` / `MustCall` on the other get a `reentrant-call` RPC error for the call back. Break cycles with `Trigger` / promises.
 - Worker instances persist after the coordinator finishes (they are durable by default); give them stable keys you can address again, or make them ephemeral (see [`golem-stateless-agent-go`](/next/how-to-guides/go/golem-stateless-agent-go)).
 
 ### Related Guides

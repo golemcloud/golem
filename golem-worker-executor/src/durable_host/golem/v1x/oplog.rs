@@ -35,8 +35,7 @@ use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::worker::ResolvedAgentIdentity;
-use crate::worker::status::calculate_last_known_status_with_checkpoint;
-use crate::worker::status::decoding_revision_at;
+use crate::worker::status::{component_revision_at, latest_agent_status};
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::base_model::caller::ClaimVisibility;
@@ -502,33 +501,22 @@ async fn status_revision_lookup<Ctx: WorkerCtx>(
     let create_revision = identity.create_parameters().component_revision;
     let status = match continued {
         Some(_) => None,
-        None => {
-            let missing = || OPLOG_AGENT_NOT_FOUND.to_string();
-            let cached = ctx
-                .state
-                .worker_service
-                .get(owned_agent_id)
-                .await
-                .map_err(|err| err.to_string())?
-                .ok_or_else(missing)?;
-            Some(
-                calculate_last_known_status_with_checkpoint(
-                    &ctx.state,
-                    owned_agent_id,
-                    identity.fingerprint,
-                    identity.agent_mode,
-                    cached.last_known_status,
-                )
-                .await
-                .map_err(|error| WorkerExecutorError::from(error).to_string())?
-                .ok_or_else(missing)?,
+        None => Some(
+            latest_agent_status(
+                &ctx.state,
+                owned_agent_id,
+                identity.fingerprint,
+                identity.agent_mode,
             )
-        }
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| OPLOG_AGENT_NOT_FOUND.to_string())?,
+        ),
     };
     Ok(move |start: OplogIndex| {
-        std::future::ready(Ok(status
-            .and_then(|status| decoding_revision_at(&status, start))
-            .unwrap_or(create_revision)))
+        std::future::ready(Ok(status.map_or(create_revision, |status| {
+            component_revision_at(&status, create_revision, start)
+        })))
     })
 }
 
@@ -732,12 +720,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
         // The oplog starts at index 1, and a read from 0 reads from 1. The resource starts at the
         // first index that it reads, so the grant check of a batch covers the indexes it reads.
         let start = OplogIndex::from_u64(start).max(OplogIndex::INITIAL);
-        let entry = GetOplogEntry::new(
-            owned_agent_id,
-            start,
-            self.component_metadata().revision,
-            100,
-        );
+        let entry = GetOplogEntry::new(owned_agent_id, start, self.component_revision(), 100);
         let resource = self.as_wasi_view().table().push(entry)?;
         Ok(resource)
     }
@@ -939,13 +922,8 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
         let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id(), &agent_id);
 
         let start = OplogIndex::INITIAL;
-        let entry = SearchOplogEntry::new(
-            owned_agent_id,
-            start,
-            self.component_metadata().revision,
-            100,
-            text,
-        );
+        let entry =
+            SearchOplogEntry::new(owned_agent_id, start, self.component_revision(), 100, text);
         let resource = self.as_wasi_view().table().push(entry)?;
         Ok(resource)
     }

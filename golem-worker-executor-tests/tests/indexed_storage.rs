@@ -315,7 +315,7 @@ define_matrix_dimension!(persistent_is: Arc<dyn GetIndexedStorage + Send + Sync>
 fn test_agent_metadata() -> AgentMetadata {
     let component_id = ComponentId::new();
     AgentMetadata {
-        component_id,
+        component_id: Some(component_id),
         agent_type_name: None,
         canonical_key: None,
         agent_id: crate::fresh_owned_agent_id().agent_id,
