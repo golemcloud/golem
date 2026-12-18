@@ -1159,14 +1159,12 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         debug!(target = %target, "Routing durable stream attachment control within the local shard");
 
-        self.authorize(
-            auth_ctx.actor_account_id(),
-            &ResolvedTarget::existing(target.clone()),
-            AgentVerb::Invoke,
-            AgentResourcePattern::Any,
-            auth_ctx,
-        )
-        .await?;
+        if !matches!(auth_ctx, AuthCtx::System | AuthCtx::Agent(_)) {
+            return Err(RpcError::from(WorkerExecutorError::invalid_request(
+                "durable stream attachment control requires an authenticated internal caller",
+            ))
+            .into());
+        }
         let (worker, _response_lease) = Worker::find_durable_stream_worker(self, &target)
             .await
             .map_err(|error| error.map_other(RpcError::from))?
@@ -1209,14 +1207,12 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         match &request {
             DurableStreamReadRequest::AttachedConsumer(_) => {
-                self.authorize(
-                    auth_ctx.actor_account_id(),
-                    &ResolvedTarget::existing(producer.clone()),
-                    AgentVerb::View,
-                    AgentResourcePattern::Any,
-                    auth_ctx,
-                )
-                .await?;
+                if !matches!(auth_ctx, AuthCtx::System | AuthCtx::Agent(_)) {
+                    return Err(RpcError::from(WorkerExecutorError::invalid_request(
+                        "durable stream segment reads require an authenticated internal caller",
+                    ))
+                    .into());
+                }
             }
             DurableStreamReadRequest::AuthorizedExport(_) => auth_ctx
                 .authorize_system_only("read authorized durable stream export")

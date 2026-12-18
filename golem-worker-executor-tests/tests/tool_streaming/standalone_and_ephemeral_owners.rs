@@ -17,6 +17,7 @@
 use super::standalone_fixture::BaselineOwnerComponentService;
 use super::*;
 use crate::rpc::guest_invocation_handles::HandleAnswer;
+use golem_common::model::card::EffectiveSurface;
 use golem_common::model::environment::EnvironmentIdentity;
 use golem_common::model::tool::ToolActivationSnapshot;
 use golem_test_framework::dsl::invocation_session::SessionTerminal;
@@ -64,9 +65,19 @@ async fn a_pending_standalone_tool_wakes_its_suspended_handle_waiter(
     let waiter = executor
         .start_agent(&probe_component.id, probe_key.clone())
         .await?;
-    let call = fixture
+    let fingerprint = executor.get_worker_metadata(&waiter).await?.fingerprint;
+    let mut call = fixture
         .call(&executor, &IdempotencyKey::fresh().value, "native-order")
         .await?;
+    call.request.caller = Some(
+        golem_worker_executor_test_utils::callers::agent_in(
+            waiter.agent_id,
+            AgentTypeName("HandleProbe".into()),
+            fingerprint,
+            waiter.environment_id,
+        )
+        .into(),
+    );
     fixture.environment.set_tool_type_id(
         fixture.context.default_environment_id,
         ToolName::try_from("streaming").unwrap(),
@@ -222,6 +233,18 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
             .shard_service(),
         environment_state.clone(),
     );
+    let AuthCtx::User(user) = executor.auth_ctx() else {
+        anyhow::bail!("expected user auth")
+    };
+    let unprivileged_auth = AuthCtx::agent_with_effective_surface(
+        user.account_id,
+        user.account_email,
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: Vec::new(),
+            upper: Vec::new(),
+        },
+    );
     for standalone in [true, false] {
         let key = IdempotencyKey::fresh();
         let request_key = InvocationRequestKey::external(executor.idempotency_scope(), Some(&key));
@@ -286,7 +309,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                     &observer,
                     &Default::default(),
                     Operation::Status,
-                    &AuthCtx::System,
+                    &unprivileged_auth,
                 )
                 .await
                 .unwrap_err();
@@ -305,7 +328,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
                         &observer,
                         &Default::default(),
                         Operation::Status,
-                        &AuthCtx::System,
+                        &unprivileged_auth,
                     )
                     .await
                     .unwrap_err();

@@ -316,9 +316,9 @@ async fn denied_trigger(
     )
     .await?;
     let denial = if argument_only {
-        "tool(?component/streaming) @ * : invoke : no-stream native-order"
+        "tool(?env/streaming) @ * : invoke : no-stream native-order"
     } else {
-        "tool(?component/streaming) @ * : invoke : no-stream *"
+        "tool(?env/streaming) @ * : invoke : no-stream *"
     };
     fixture.caller = fixture
         .executor

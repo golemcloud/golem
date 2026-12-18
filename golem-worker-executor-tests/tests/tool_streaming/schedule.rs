@@ -7,6 +7,7 @@
 use super::support::{RustProviderFixture, set_tool_filesystem_access};
 use super::*;
 use golem_api_grpc::proto::golem::worker::InvocationAccepted;
+use golem_common::model::caller::Caller;
 use golem_common::model::oplog::payload::types::SerializableRpcError;
 use golem_common::model::oplog::{
     HostRequestGolemToolSchedule, HostResponseGolemToolInvocationAccepted,
@@ -496,7 +497,7 @@ async fn rejected_schedule(
             .update_agent_provision_config("ToolStreamingCaller", |config| {
                 config.initial_permissions.lower_bound.negative.push(
                     golem_common::model::card::parse_polymorphic_permission(
-                        "tool(?component/streaming) @ * : invoke : no-stream native-order",
+                        "tool(?env/streaming) @ * : invoke : no-stream native-order",
                     )
                     .unwrap(),
                 );
@@ -766,7 +767,19 @@ async fn repair_schedule_after_target_outcome(
     );
     match outcome {
         TargetOutcome::Cancelled => {
-            assert!(executor.cancel_invocation(&target, &child).await?);
+            let starter: Caller = gate.accepted.lock().unwrap()[0]
+                .0
+                .caller
+                .clone()
+                .expect("the child admission records its starter")
+                .try_into()
+                .map_err(anyhow::Error::msg)?;
+            assert!(
+                executor
+                    .as_requester(starter)
+                    .cancel_invocation(&target, &child)
+                    .await?
+            );
             assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
         }
         TargetOutcome::Completed => {

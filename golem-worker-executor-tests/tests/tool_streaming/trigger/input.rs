@@ -6,6 +6,7 @@
 
 use super::*;
 use golem_common::model::durable_stream::{
+    AttachedStreamSegmentRequest, DurableStreamReadRequest, SessionStreamRole,
     StreamAttachmentControlOperation, StreamAttachmentControlRequest, StreamItemsRecord,
     StreamSessionRecord,
 };
@@ -416,6 +417,171 @@ async fn standalone_stdin_trigger_uses_a_fresh_owner_and_preserves_bytes(
         false,
     )
     .await
+}
+
+#[test]
+#[timeout("3m")]
+async fn local_stream_rpc_requires_internal_auth_and_the_exact_session_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let rpc = Arc::new(std::sync::Mutex::new(None));
+    let mut overrides = fixture.overrides.clone();
+    overrides.wrap_rpc = Some(Arc::new({
+        let rpc = rpc.clone();
+        move |inner| {
+            *rpc.lock().unwrap() = Some(inner.clone());
+            inner
+        }
+    }));
+    let executor = executor.restart_with(Teardown::Drop, overrides).await?;
+    let call = fixture
+        .call(
+            &executor,
+            &IdempotencyKey::fresh().value,
+            "trigger-input-native-order",
+        )
+        .await?;
+    let result = call.result(&executor).await?;
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("expected standalone result")
+    };
+    let result: PublicExternalToolResult = result.try_into().map_err(anyhow::Error::msg)?;
+    let PublicExternalToolResult::Success(result) = result else {
+        anyhow::bail!("starter failed: {result:?}")
+    };
+    let Some(SchemaValue::String(id)) = result.result.map(|value| value.into_parts().1) else {
+        anyhow::bail!("expected handle ID")
+    };
+    let id: OwnedInvocationId = id.parse().map_err(anyhow::Error::msg)?;
+    let tool = ToolName::try_from("streaming").unwrap();
+    assert_eq!(id.owner(), &InvocationOwner::Tool(tool.clone()));
+    let target = OwnedAgentId::new(
+        fixture.context.default_environment_id,
+        &golem_common::model::AgentId::standalone_tool_invocation(
+            fixture.context.default_environment_id,
+            fixture.tools.deployment.registered_tools[&tool].type_id,
+            id.id(),
+        ),
+    );
+    assert_ne!(target, call.owned);
+    spin_until(SETTLE_TIMEOUT, "standalone stdin completion", || async {
+        let history = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+        Ok(OplogShape::of(&history)
+            .invocations(&[id.id()])
+            .ensure_settled()
+            .map_err(|error| error.to_string()))
+    })
+    .await?;
+    let history = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+    assert!(matches!(
+        &history.invocation(&id.id()).terminals[0].entry,
+        PublicOplogEntry::AgentInvocationFinished(_)
+    ));
+    let topologies = history
+        .stream_session_records()?
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            StreamSessionRecord::TopologyPrepared(record)
+                if record.attachment.producer_environment_id == call.owned.environment_id
+                    && record.attachment.producer == call.owned.agent_id
+                    && record.attachment.consumer_environment_id == target.environment_id
+                    && record.attachment.consumer == target.agent_id
+                    && record.attachment.consumer_invocation.idempotency_key == id.id()
+                    && record.mapping.role == SessionStreamRole::ToolStdin =>
+            {
+                Some(record)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(topologies.len(), 1, "one committed stdin attachment");
+    let topology = &topologies[0];
+    let mut control = StreamAttachmentControlRequest {
+        format_version: topology.format_version,
+        mapping: Some(topology.mapping.clone()),
+        operation: StreamAttachmentControlOperation::Prepare {
+            key: topology.attachment.clone(),
+            now_millis: Timestamp::now_utc().to_millis(),
+        },
+    };
+    let user_auth = executor.auth_ctx();
+    let AuthCtx::User(user) = &user_auth else {
+        anyhow::bail!("expected user auth")
+    };
+    assert!(user.effective_surface.lower.is_empty());
+    assert!(user.effective_surface.upper.is_empty());
+    let agent_auth = AuthCtx::agent_with_effective_surface(
+        user.account_id,
+        user.account_email.clone(),
+        user.effective_surface.clone(),
+    );
+    let rpc = rpc.lock().unwrap().clone().unwrap();
+    let mut read = AttachedStreamSegmentRequest {
+        format_version: control.format_version,
+        attachment: control.operation.key().clone(),
+        mapping: control.mapping.clone().unwrap(),
+        after: None,
+        through: None,
+        wait_for_events: false,
+    };
+
+    let error = rpc
+        .control_durable_stream_attachment(control.clone(), &user_auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        DurableStreamRemoteError::Other(RpcError::from(WorkerExecutorError::invalid_request(
+            "durable stream attachment control requires an authenticated internal caller"
+        )))
+    );
+    let error = rpc
+        .read_durable_stream_segment(
+            DurableStreamReadRequest::AttachedConsumer(Box::new(read.clone())),
+            &user_auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        DurableStreamRemoteError::Other(RpcError::from(WorkerExecutorError::invalid_request(
+            "durable stream segment reads require an authenticated internal caller"
+        )))
+    );
+
+    control.mapping = None;
+    let error = rpc
+        .control_durable_stream_attachment(control, &agent_auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        DurableStreamRemoteError::Other(RpcError::from(WorkerExecutorError::invalid_request(
+            "routed durable stream attachment control requires the exact session mapping"
+        )))
+    );
+    read.mapping.handle.expected_producer_fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
+    let error = rpc
+        .read_durable_stream_segment(
+            DurableStreamReadRequest::AttachedConsumer(Box::new(read)),
+            &agent_auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        DurableStreamRemoteError::Other(RpcError::from(WorkerExecutorError::invalid_request(
+            "malformed durable stream segment request"
+        )))
+    );
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    Ok(())
 }
 
 #[test]
