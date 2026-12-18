@@ -1,5 +1,6 @@
 ---
 title: "Worker-to-Worker Communication"
+description: "Learn how Golem workers call each other through WebAssembly RPC and how those calls fit into a distributed application."
 date: "2024-03-14"
 # date sourced from site-deploy timestamp "Thu Mar 14 2024" embedded in first /post/ wayback snapshot (web.archive.org/web/20240407005816/https://www.golem.cloud/post/worker-to-worker-communication); post first appeared in blog index snapshot 2024-03-10, absent from 2024-03-01 snapshot
 author: "Daniel Vigovszky"

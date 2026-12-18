@@ -3,54 +3,127 @@ import "../styles/global.css";
 import Nav from "../components/Nav.astro";
 import Footer from "../components/Footer.astro";
 import Analytics from "../components/Analytics.astro";
-import { site } from "../data/site";
+import { site, urls } from "../data/site";
+import { isPreview, publicOrigin } from "../deployment";
 
 interface Props {
   title?: string;
   description?: string;
   image?: string;
-  frontmatter?: { title?: string };
-  preview?: boolean;
+  article?: { title: string; date?: Date; author?: string };
 }
 
-const { title, description, image, frontmatter, preview = false } = Astro.props;
-const pageTitle = title ?? frontmatter?.title ?? site.title;
-const pageDescription = description ?? site.description;
-const canonicalURL = new URL(Astro.url.pathname, Astro.site).href;
-const ogImage = new URL(image ?? "/og-image.jpg", Astro.site).href;
+const {
+  title: pageTitle = site.title,
+  description: pageDescription = site.description,
+  image,
+  article,
+} = Astro.props;
+const path = Astro.url.pathname;
+const canonicalURL = new URL(path, Astro.site).href;
+const origin = publicOrigin(Astro.site!);
+const noIndex = isPreview || ["/search/", "/404/", "/404.html"].includes(path);
+const cardPath = image ?? "/golem-cloud-card.png";
+const ogImage = new URL(cardPath, origin).href;
+const imageAlt = image
+  ? article?.title
+  : "Golem holds an orange cube. A cloud for every app, whoever wrote it.";
+const publisher = {
+  "@type": "Organization",
+  "@id": new URL("/#organization", Astro.site).href,
+  name: site.brand.name,
+  legalName: "Golem Cloud, Inc.",
+  url: Astro.site,
+  logo: new URL("/favicon.png", Astro.site),
+  sameAs: [urls.github, "https://x.com/golemcloud"],
+};
+const schema =
+  path === "/"
+    ? {
+        "@type": "WebSite",
+        name: site.brand.name,
+        alternateName: "Golem",
+        url: canonicalURL,
+        description: pageDescription,
+        publisher,
+      }
+    : article && {
+        "@type": "BlogPosting",
+        headline: article.title,
+        description: pageDescription,
+        mainEntityOfPage: canonicalURL,
+        image: new URL(cardPath, Astro.site),
+        datePublished: article.date,
+        author: article.author
+          ?.split(", ")
+          .map((name) => (name === site.brand.name ? publisher : { "@type": "Person", name })),
+        publisher,
+      };
 ---
 
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    {preview && <meta name="robots" content="noindex, nofollow" />}
-    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-    <link rel="icon" type="image/png" sizes="192x192" href="/favicon.png" />
+    <meta name="robots" content={noIndex ? "noindex" : "max-image-preview:large"} />
+    <link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48 64x64" href="/favicon.ico?v=2" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon.png?v=2" />
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="canonical" href={canonicalURL} />
+    <link rel="alternate" type="application/rss+xml" title="Golem Blog" href="/rss.xml" />
+    <link rel="describedby" type="text/plain" href="/llms.txt" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="generator" content={Astro.generator} />
     <meta name="google-site-verification" content="KAcSFOLtxxv0lh8e1l9qZuyIkzGg9CpWHnfeUH5UNrk" />
     <meta name="description" content={pageDescription} />
+    {
+      schema && (
+        <script
+          type="application/ld+json"
+          set:html={JSON.stringify({ "@context": "https://schema.org", ...schema }).replaceAll(
+            "<",
+            "\\u003c"
+          )}
+        />
+      )
+    }
 
     <!-- Open Graph -->
     <meta property="og:title" content={pageTitle} />
     <meta property="og:description" content={pageDescription} />
-    <meta property="og:type" content="website" />
-    <meta property="og:url" content={canonicalURL} />
+    <meta property="og:type" content={article ? "article" : "website"} />
+    {
+      article?.date && (
+        <meta property="article:published_time" content={article.date.toISOString()} />
+      )
+    }
+    <meta property="og:url" content={new URL(path, origin).href} />
     <meta property="og:image" content={ogImage} />
+    <meta property="og:image:alt" content={imageAlt} />
+    {
+      !image && (
+        <Fragment>
+          <meta property="og:image:type" content="image/png" />
+          <meta property="og:image:width" content="1200" />
+          <meta property="og:image:height" content="630" />
+        </Fragment>
+      )
+    }
     <meta property="og:site_name" content={site.brand.name} />
 
     <!-- Twitter card -->
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:site" content="@golemcloud" />
     <meta name="twitter:title" content={pageTitle} />
     <meta name="twitter:description" content={pageDescription} />
     <meta name="twitter:image" content={ogImage} />
+    <meta name="twitter:image:alt" content={imageAlt} />
 
     <title>{pageTitle}</title>
 
-    {!preview && <Analytics />}
+    {!isPreview && <Analytics />}
   </head>
-  <body data-pagefind-ignore={preview || undefined}>
+  <body>
     <Nav />
     <slot />
     <Footer />

@@ -58,3 +58,9 @@ NODE_PATH="$tools/node_modules" node scripts/brand-qa.cjs
 The check reads both build directories. It opens every marketing and versioned Learn page in headless Chromium at 320, 390, 768 and 1440px. It checks the server-rendered page, SVG, font, background and document width. It checks aligned rows at extra widths near the breakpoints and verifies each distinct Learn destination and section ID against the local build. Follow up with the visual and interactive review above with JavaScript enabled.
 
 To check the preview links locally, build marketing with `CONTEXT=deploy-preview REVIEW_ID=123 npm run build`. Run the same check with `LEARN_ORIGIN=https://golem-learn-pr-123.vercel.app`. Both servers still run locally. The Vercel alias is published only for same-repository PRs after the docs workflow succeeds.
+
+### Browser tabs and shared links
+
+Use the white Golem on solid black for the favicon. A transparent background loses the white shape on light browser tabs. Keep the SVG, PNG, multi-size ICO and Apple touch icon in `public/` in sync.
+
+The default 1200 × 630 card pairs the homepage headline and guardian with the original light-background wordmark. Keep the headline clear of the illustration and legible at half size. With the same Playwright setup, run `NODE_PATH="$tools/node_modules" node scripts/share-card.cjs` from `website/` to render `public/golem-cloud-card.png`. Check the result before committing it. Each post needs its own short `description` in frontmatter. Use `image` for a dedicated article cover.

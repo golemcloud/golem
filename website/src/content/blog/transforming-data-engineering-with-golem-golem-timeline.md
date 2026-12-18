@@ -1,5 +1,6 @@
 ---
 title: "Transforming Data Engineering with Golem & Golem-TimeLine"
+description: "Explore how Golem and Golem-TimeLine apply durable execution to data engineering and the problems that arise in data pipelines."
 date: "2024-06-05"
 # date sourced from site-deploy timestamp "Wed Jun 05 2024" embedded in first wayback snapshot of post (web.archive.org/web/20240625*/https://www.golem.cloud/post/transforming-data-engineering-with-golem-golem-timeline)
 author: "Afsal Thaj"

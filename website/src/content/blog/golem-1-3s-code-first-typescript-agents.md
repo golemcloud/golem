@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.3's Code-first TypeScript agents"
+description: "See how Golem 1.3 lets you define a component’s interface directly in TypeScript and how that changes the development workflow."
 date: "2025-10-04"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Announcements"]

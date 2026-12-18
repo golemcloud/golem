@@ -4,18 +4,18 @@ import BaseLayout from "./BaseLayout.astro";
 interface Props {
   title: string;
   description?: string;
-  eyebrow?: string;
+  eyebrow: string;
   lead?: string;
 }
 
 const { title, description, eyebrow, lead } = Astro.props;
 ---
 
-<BaseLayout title={`${title} — Golem`} description={description}>
+<BaseLayout title={`${eyebrow} — Golem Cloud`} description={description}>
   <main id="main" class="frame interior editorial">
     <div class="container reading">
       <header class="content-header">
-        {eyebrow && <span class="eyebrow">{eyebrow}</span>}
+        <span class="eyebrow">{eyebrow}</span>
         <h1>{title}</h1>
         {lead && <p class="content-lead">{lead}</p>}
       </header>

@@ -1,5 +1,6 @@
 ---
 title: "Exploring the Potential of Stonebraker's New DBOS"
+description: "Explore Michael Stonebraker’s DBOS project, the idea behind transactional serverless computing and its implications for cloud applications."
 author: "John A. De Goes"
 slug: "exploring-the-potential-of-stonebreaker-s-new-dbos"
 originalUrl: "https://golem.cloud/post/exploring-the-potential-of-stonebreaker-s-new-dbos"

@@ -6,7 +6,7 @@ interface Props {
   date?: Date;
   author?: string;
   tags?: string[];
-  description?: string;
+  description: string;
   image?: string;
 }
 
@@ -21,7 +21,7 @@ const formattedDate = date
   : null;
 ---
 
-<BaseLayout title={`${title} — Golem`} description={description ?? title} {image}>
+<BaseLayout title={`${title} — Golem`} {description} {image} article={{ title, date, author }}>
   <main id="main" class="frame interior editorial">
     <div class="container reading">
       <header class="post-header">
