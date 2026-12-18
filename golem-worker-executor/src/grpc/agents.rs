@@ -114,6 +114,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let caller = extract_caller(&request.caller)?;
         let ancestors = super::extract_ancestors(&request.ancestors)?;
+        let parent_invocation = super::extract_parent_invocation(&request.parent_invocation)?;
 
         let env: Vec<(String, String)> = request
             .env
@@ -152,6 +153,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     idempotency_key: request.idempotency_key.map(Into::into),
                     invocation: request.invocation.map(Box::new),
                     ancestors,
+                    parent_invocation,
                 }
             } else {
                 CreateIntent::Create {
@@ -159,6 +161,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     exclusive: !request.ignore_already_existing,
                     idempotency_key: request.idempotency_key.clone().map(Into::into),
                     ancestors,
+                    parent_invocation,
                 }
             },
         )

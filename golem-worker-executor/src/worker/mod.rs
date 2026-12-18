@@ -362,6 +362,9 @@ pub enum CreateIntent {
         /// The ancestry of the invocation, which the Create entry records for the
         /// initialization it starts.
         ancestors: golem_common::base_model::InvocationAncestors,
+        /// The invocation whose code made the call, which the Create entry records as the
+        /// parent of the initialization it starts.
+        parent_invocation: Option<golem_common::base_model::ParentInvocation>,
     },
     /// An explicit create request.
     Create {
@@ -370,6 +373,8 @@ pub enum CreateIntent {
         idempotency_key: Option<IdempotencyKey>,
         /// The ancestry of the creating call, which the Create entry records.
         ancestors: golem_common::base_model::InvocationAncestors,
+        /// The invocation whose code made the creating call, which the Create entry records.
+        parent_invocation: Option<golem_common::base_model::ParentInvocation>,
     },
 }
 
@@ -413,9 +418,19 @@ impl CreateIntent {
         let request = CreateRequest::new(kind, idempotency_key, caller, invocation_context);
         match self {
             Self::Existing => request,
-            Self::Invocation { ancestors, .. } | Self::Create { ancestors, .. } => {
-                request.with_ancestors(ancestors.clone())
+            Self::Invocation {
+                ancestors,
+                parent_invocation,
+                ..
             }
+            | Self::Create {
+                ancestors,
+                parent_invocation,
+                ..
+            } => CreateRequest {
+                parent_invocation: parent_invocation.clone(),
+                ..request.with_ancestors(ancestors.clone())
+            },
         }
     }
 }

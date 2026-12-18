@@ -297,6 +297,7 @@ pub(super) async fn upsert_access<U: Send + 'static, Ctx: WorkerCtx>(
         owner_environment,
         captured,
         activity,
+        parent_invocation,
         constructor,
     ) = with_import_access(accessor, |mut access| {
         let ctx = access.get();
@@ -318,6 +319,7 @@ pub(super) async fn upsert_access<U: Send + 'static, Ctx: WorkerCtx>(
             ctx.owner_environment_identity().clone(),
             ctx.attribution.capture(),
             ctx.tail_work_tracker().activity(),
+            ctx.outgoing_parent_invocation(),
             constructor,
         ))
     })?;
@@ -594,6 +596,7 @@ pub(super) async fn upsert_access<U: Send + 'static, Ctx: WorkerCtx>(
                                     stack,
                                     &caller,
                                     &ancestors,
+                                    &parent_invocation,
                                     vec![],
                                     &auth_ctx,
                                     key,

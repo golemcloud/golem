@@ -115,6 +115,7 @@ async fn invoke_agent_method(
             None,
             None,
             None,
+            None,
             false,
         )
         .await

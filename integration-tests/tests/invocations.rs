@@ -14,8 +14,14 @@
 
 use crate::Tracing;
 use anyhow::anyhow;
+use golem_api_grpc::proto::golem::registry::v1::registry_service_client::RegistryServiceClient as RegistryGrpcClient;
+use golem_api_grpc::proto::golem::registry::v1::{
+    AuthenticateTokenRequest, authenticate_token_response,
+};
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
-use golem_api_grpc::proto::golem::worker::v1::{InvokeAgentRequest, invoke_agent_response};
+use golem_api_grpc::proto::golem::worker::v1::{
+    InvokeAgentRequest, LaunchNewWorkerRequest, invoke_agent_response, launch_new_worker_response,
+};
 use golem_client::api::{
     AgentClient, AgentError, InvocationClient, InvocationClientLive, InvocationError,
     RegistryServiceClient,
@@ -33,8 +39,13 @@ use golem_common::model::caller::{
 };
 use golem_common::model::component::{ComponentUpdate, ToolDeploymentConfigUpdate};
 use golem_common::model::environment::Environment;
-use golem_common::model::oplog::OplogInclude;
-use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId, Timestamp};
+use golem_common::model::oplog::{
+    OplogInclude, PublicAgentInvocation, PublicOplogEntry, PublicParentInvocation,
+};
+use golem_common::model::{
+    AgentId, AgentStatus, IdempotencyKey, InvocationId, OplogIndex, OwnedInvocationId,
+    ParentInvocation, PromiseId, Timestamp,
+};
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, IntoSchema, IntoTypedSchemaValue,
     TypedSchemaValue,
@@ -46,7 +57,9 @@ use golem_test_framework::components::worker_service::{
 };
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::invocation_session::id_target;
+use golem_test_framework::dsl::invocation_session::{
+    InvocationStartBuilder, SessionTerminal, id_target, proto_agent_key,
+};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{env_path, share_permissions};
@@ -1256,5 +1269,191 @@ async fn a_background_failure_keeps_the_recorded_result(
         "the outcome names the background failure: {}",
         outcome.error
     );
+    Ok(())
+}
+
+/// The parent invocation that each `get_value` and each constructor of `agent` records, in
+/// oplog order.
+async fn recorded_parent_invocations(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<Vec<Option<PublicParentInvocation>>> {
+    Ok(user
+        .get_oplog(agent, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter_map(|entry| match entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match started.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == "get_value" =>
+                {
+                    Some(call.parent_invocation)
+                }
+                PublicAgentInvocation::AgentInitialization(init) => Some(init.parent_invocation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect())
+}
+
+/// Each gRPC entry point of the worker service keeps the parent invocation of a request only
+/// from a trusted internal caller. A request with the authority of an account carries a forged
+/// parent, and the invocation records none; the same request with the system authority records
+/// it.
+#[test]
+#[timeout("6m")]
+async fn only_trusted_grpc_callers_set_the_parent_invocation(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_rpc_rust_release")
+        .store()
+        .await?;
+    let forged = ParentInvocation::Invocation(OwnedInvocationId::new(
+        AgentId(Uuid::new_v4()),
+        InvocationId(Uuid::new_v4()),
+    ));
+    // The authority that the worker service gets for a request with the user's token.
+    let registry = deps.registry_service();
+    let response = RegistryGrpcClient::connect(format!(
+        "http://{}:{}",
+        registry.grpc_host(),
+        registry.grpc_port(),
+    ))
+    .await?
+    .authenticate_token(AuthenticateTokenRequest {
+        secret: user.token.secret().to_string(),
+    })
+    .await?
+    .into_inner();
+    let Some(authenticate_token_response::Result::Success(success)) = response.result else {
+        anyhow::bail!(
+            "the registry did not authenticate the token: {:?}",
+            response.result
+        );
+    };
+    let account: AuthCtx = success
+        .auth_ctx
+        .ok_or_else(|| anyhow!("no auth context"))?
+        .try_into()
+        .map_err(|e| anyhow!("{e:?}"))?;
+    anyhow::ensure!(
+        matches!(account, AuthCtx::User(_)),
+        "the token authenticates an account"
+    );
+    let no_input: golem_schema::proto::golem::schema::SchemaValue = data_value!()
+        .into_parts()
+        .1
+        .try_into()
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let service = deps.worker_service();
+    let mut grpc = WorkerServiceClient::connect(format!(
+        "http://{}:{}",
+        service.grpc_host(),
+        service.gprc_port(),
+    ))
+    .await?;
+
+    for (label, auth, expected) in [
+        ("account", account, None),
+        (
+            "system",
+            AuthCtx::System,
+            Some(PublicParentInvocation::from(&forged)),
+        ),
+    ] {
+        // LaunchNewWorker: the constructor records the parent.
+        let key = agent_key!("RpcBlockingCounter", format!("parent-launch-{label}"));
+        let response = grpc
+            .launch_new_worker(LaunchNewWorkerRequest {
+                component_id: Some(component.id.into()),
+                constructor: Some(proto_agent_key(&key)?),
+                auth_ctx: Some(auth.clone().into()),
+                caller: Some(Caller::anonymous().into()),
+                parent_invocation: Some((&forged).into()),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let Some(launch_new_worker_response::Result::Success(success)) = response.result else {
+            anyhow::bail!("the {label} launch failed: {:?}", response.result);
+        };
+        let launched = OwnedAgentId::new(
+            env.id,
+            &AgentId::try_from(success.agent_id.ok_or_else(|| anyhow!("no agent ID"))?)
+                .map_err(|e| anyhow!("{e:?}"))?,
+        );
+        assert_eq!(
+            recorded_parent_invocations(&user, &launched).await?,
+            vec![expected.clone()],
+            "LaunchNewWorker with the {label} authority"
+        );
+
+        // InvokeAgent: the method invocation records the parent.
+        let unary = user
+            .start_agent(
+                &component.id,
+                agent_key!("RpcBlockingCounter", format!("parent-unary-{label}")),
+            )
+            .await?;
+        let response = grpc
+            .invoke_agent(InvokeAgentRequest {
+                target: Some(id_target(&unary)),
+                method_name: Some("get_value".into()),
+                method_parameters: Some(no_input.clone()),
+                mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+                idempotency_key: Some(IdempotencyKey::fresh().into()),
+                environment_id: Some(env.id.into()),
+                caller: Some(Caller::anonymous().into()),
+                auth_ctx: Some(auth.clone().into()),
+                parent_invocation: Some((&forged).into()),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        anyhow::ensure!(
+            matches!(
+                response.result,
+                Some(invoke_agent_response::Result::Success(_))
+            ),
+            "the {label} invocation failed: {:?}",
+            response.result
+        );
+        assert_eq!(
+            recorded_parent_invocations(&user, &unary).await?,
+            vec![None, expected.clone()],
+            "InvokeAgent with the {label} authority; the test created the agent"
+        );
+
+        // InvocationSession: the `Start` frame carries the parent.
+        let session = user
+            .start_agent(
+                &component.id,
+                agent_key!("RpcBlockingCounter", format!("parent-session-{label}")),
+            )
+            .await?;
+        let mut start = InvocationStartBuilder::new(&component, "get_value", auth)
+            .on_agent(&session)
+            .input_value(no_input.clone())
+            .caller(Caller::anonymous())
+            .fresh_attempt()
+            .build()?;
+        start.parent_invocation = Some((&forged).into());
+        let outcome = user.open_session(start).await?.collect().await?;
+        anyhow::ensure!(
+            matches!(outcome.terminal, SessionTerminal::Succeeded),
+            "the {label} session failed: {:?}",
+            outcome.terminal
+        );
+        assert_eq!(
+            recorded_parent_invocations(&user, &session).await?,
+            vec![None, expected],
+            "InvocationSession with the {label} authority; the test created the agent"
+        );
+    }
     Ok(())
 }
