@@ -24,7 +24,7 @@
 use crate::Tracing;
 
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::agent::{PromiseState, WebhookState};
+use golem_common::model::agent::{FinishedTarget, PromiseRecord, PromiseState, WebhookState};
 use golem_common::model::caller::Caller;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::invocation_context::InvocationContextStack;
@@ -330,9 +330,19 @@ fn assert_holds_the_delivery_and_the_sent_promise(
             .any(|pending| pending.has_idempotency_key(&invocation_id)),
         "the delivery is a pending invocation of the owner"
     );
+    assert!(
+        !status.promises.contains_key(&PROMISE),
+        "the first send finishes the promise"
+    );
     assert!(matches!(
-        status.promises[&PROMISE].state,
-        PromiseState::Sent(_)
+        status
+            .finished_targets
+            .get(PROMISE)
+            .map(|record| &record.target),
+        Some(FinishedTarget::Promise(PromiseRecord {
+            state: PromiseState::Sent(_),
+            ..
+        }))
     ));
     assert_eq!(status.next_webhook_or_promise_number, Some(PROMISE + 1));
 }
@@ -342,6 +352,8 @@ fn assert_same_webhooks_and_promises(before: &AgentStatusRecord, after: &AgentSt
     assert_eq!(after.webhooks, before.webhooks);
     assert_eq!(after.promises, before.promises);
     assert_eq!(after.webhook_deliveries, before.webhook_deliveries);
+    assert_eq!(after.finished_targets, before.finished_targets);
+    assert_eq!(after.latest_promise_send, before.latest_promise_send);
     assert_eq!(
         after.next_webhook_or_promise_number,
         before.next_webhook_or_promise_number
@@ -590,6 +602,7 @@ async fn deleting_the_owner_removes_its_webhook_and_promise_records(
     assert!(status.webhooks.is_empty());
     assert!(status.promises.is_empty());
     assert!(status.webhook_deliveries.is_empty());
+    assert!(status.finished_targets.is_empty());
     assert_eq!(status.next_webhook_or_promise_number, Some(0));
     assert!(
         owner.send(promise_value(43)).await.is_err(),
@@ -1299,8 +1312,13 @@ async fn recovery_starts_a_suspended_owner_whose_promise_value_lost_its_start(
         )
         .await?;
     assert_eq!(
-        owner.status().await?.promises[&PROMISE].state,
-        PromiseState::Sent(value_index)
+        owner
+            .status()
+            .await?
+            .finished_targets
+            .get(PROMISE)
+            .map(|record| record.finished_at),
+        Some(value_index)
     );
 
     let owner = owner.restart(deps, &context).await?;

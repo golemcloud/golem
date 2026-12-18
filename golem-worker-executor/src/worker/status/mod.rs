@@ -277,7 +277,10 @@ fn update_status_with_precomputed_regions(
         webhooks: last_known.webhooks,
         promises: last_known.promises,
         webhook_deliveries: last_known.webhook_deliveries,
+        finished: last_known.finished_targets,
+        latest_promise_send: last_known.latest_promise_send,
         next_number: last_known.next_webhook_or_promise_number,
+        evicts: agent_mode == AgentMode::Durable,
     }
     .fold(&new_entries, deleted_regions);
     let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
@@ -533,6 +536,8 @@ fn update_status_with_precomputed_regions(
         webhooks: webhooks_and_promises.webhooks,
         promises: webhooks_and_promises.promises,
         webhook_deliveries: webhooks_and_promises.webhook_deliveries,
+        finished_targets: webhooks_and_promises.finished,
+        latest_promise_send: webhooks_and_promises.latest_promise_send,
         next_webhook_or_promise_number: webhooks_and_promises.next_number,
         withdrawn_again: requests.withdrawn_again,
         component_revision,

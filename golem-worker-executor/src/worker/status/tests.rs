@@ -319,7 +319,7 @@ fn promise_value(value: u64) -> golem_common::schema::TypedSchemaValue {
 #[test]
 fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
     use golem_common::base_model::webhook::{WebhookKind, WebhookOptions};
-    use golem_common::model::agent::{PromiseState, WebhookState};
+    use golem_common::model::agent::{FinishedTarget, PromiseState, WebhookState};
 
     let creator = InvocationId(Uuid::from_u128(11));
     let card = Box::new(golem_common::model::card::StoredCard::from(test_card(
@@ -362,18 +362,42 @@ fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
         .unwrap()
     };
     let whole = fold(AgentStatusRecord::default(), entries.clone());
-    assert_eq!(whole.webhooks[&3].state, WebhookState::Closed);
-    assert!(!whole.webhooks[&3].gate_open);
-    assert_eq!(
-        whole.promises[&4].state,
-        PromiseState::Sent(OplogIndex::from_u64(5))
+    assert!(
+        whole.webhooks.is_empty() && whole.promises.is_empty(),
+        "the closing finishes the webhook, and the first send finishes the promise"
     );
-    assert_eq!(whole.promises[&4].creating_invocation_id, creator);
-    assert_eq!(whole.promises[&4].schema_entry, OplogIndex::from_u64(2));
+    let webhook = whole.finished_targets.get(3).unwrap();
+    assert_eq!(webhook.finished_at, OplogIndex::from_u64(7));
+    let FinishedTarget::Webhook(webhook) = &webhook.target else {
+        panic!("number 3 is a webhook");
+    };
+    assert_eq!(webhook.state, WebhookState::Closed);
+    assert!(!webhook.gate_open);
+    let promise = whole.finished_targets.get(4).unwrap();
+    assert_eq!(promise.finished_at, OplogIndex::from_u64(5));
+    let FinishedTarget::Promise(promise) = &promise.target else {
+        panic!("number 4 is a promise");
+    };
+    assert_eq!(promise.state, PromiseState::Sent(OplogIndex::from_u64(5)));
+    assert_eq!(promise.creating_invocation_id, creator);
+    assert_eq!(promise.schema_entry, OplogIndex::from_u64(2));
+    assert_eq!(whole.latest_promise_send, Some(OplogIndex::from_u64(5)));
     assert_eq!(whole.next_webhook_or_promise_number, Some(5));
     assert_eq!(
         send_decision(&whole, &SendTarget::Promise { number: 4 }),
         Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
+    );
+    assert_eq!(
+        send_decision(
+            &whole,
+            &SendTarget::Webhook {
+                number: 3,
+                invocation_id: InvocationId(Uuid::from_u128(12)),
+            }
+        ),
+        Some(SendOutcome::Refused(SendRefusal::WebhookNotOpen(
+            WebhookState::Closed
+        )))
     );
     assert_eq!(
         send_decision(&whole, &SendTarget::Promise { number: 3 }),
@@ -814,6 +838,182 @@ fn a_send_starts_recovery_tracking_exactly_when_the_status_after_it_is_tracked()
             "{case}: the fold after the send agrees"
         );
     }
+}
+
+#[test]
+fn finished_webhooks_and_promises_leave_the_status_for_a_bounded_recent_set() {
+    use golem_common::base_model::webhook::{WebhookKind, WebhookOptions};
+    use golem_common::model::agent::{FinishedTargets, WebhookState};
+
+    let multishot = |number| {
+        OplogEntry::webhook_created(
+            number,
+            WebhookKind::Multishot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".into()],
+                max_body_bytes: 1024,
+                buffered_count: 8,
+            }),
+            None,
+        )
+    };
+    let promise = |number| {
+        OplogEntry::promise_created(
+            number,
+            OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::empty())),
+            InvocationId(Uuid::from_u128(40)),
+            None,
+        )
+    };
+    let draining = InvocationId(Uuid::from_u128(41));
+    // Promises 0 to 5 and webhooks 6 to 11 finish in turns at the indexes 18 to 29. Promise 12
+    // and webhook 14 stay open. Webhook 13 is closed at 17 with a queued delivery, which
+    // finishes at 31.
+    let mut history: Vec<OplogEntry> = (0..6).map(promise).collect();
+    history.extend((6..12).map(multishot));
+    history.extend([
+        promise(12),
+        multishot(13),
+        multishot(14),
+        webhook_delivery_entry(draining, 13, b"late"),
+        OplogEntry::webhook_closed(13),
+    ]);
+    for number in 0..6 {
+        history.push(OplogEntry::promise_completed(
+            number,
+            OplogPayload::Inline(Box::new(promise_value(number))),
+        ));
+        history.push(OplogEntry::webhook_closed(number + 6));
+    }
+    history.extend([
+        started_invocation(&draining),
+        finished_invocation(&draining),
+    ]);
+    let entries: BTreeMap<_, _> = history
+        .into_iter()
+        .zip(1..)
+        .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+        .collect();
+    let fold = |agent_mode, baseline, entries| {
+        update_status_with_new_entries(agent_mode, baseline, entries, &RetryConfig::default())
+            .unwrap()
+    };
+    let start = || AgentStatusRecord {
+        finished_targets: FinishedTargets::new(4),
+        ..AgentStatusRecord::default()
+    };
+    let finished = |status: &AgentStatusRecord| {
+        status
+            .finished_targets
+            .iter()
+            .map(|record| (record.number, u64::from(record.finished_at)))
+            .collect::<Vec<_>>()
+    };
+    let webhook = |number| SendTarget::Webhook {
+        number,
+        invocation_id: InvocationId(Uuid::from_u128(42)),
+    };
+    let closed = Some(SendOutcome::Refused(SendRefusal::WebhookNotOpen(
+        WebhookState::Closed,
+    )));
+
+    let before_the_delivery = fold(
+        AgentMode::Durable,
+        start(),
+        entries
+            .range(..=OplogIndex::from_u64(29))
+            .map(|(index, entry)| (*index, entry.clone()))
+            .collect(),
+    );
+    assert_eq!(
+        before_the_delivery
+            .promises
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![12],
+        "only the open promise stays"
+    );
+    assert_eq!(
+        before_the_delivery
+            .webhooks
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![13, 14],
+        "the closed webhook with a queued delivery stays"
+    );
+    assert_eq!(before_the_delivery.webhooks[&13].pending_count, 1);
+    assert_eq!(
+        send_decision(&before_the_delivery, &webhook(13)),
+        closed,
+        "the draining webhook is closed"
+    );
+    assert_eq!(
+        finished(&before_the_delivery),
+        vec![(4, 26), (10, 27), (5, 28), (11, 29)],
+        "the four latest finished targets, by the entry that finished them"
+    );
+    assert!(before_the_delivery.finished_targets.evicted());
+    assert_eq!(
+        before_the_delivery.latest_promise_send,
+        Some(OplogIndex::from_u64(28))
+    );
+    assert_eq!(
+        send_decision(&before_the_delivery, &SendTarget::Promise { number: 5 }),
+        Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
+    );
+    assert_eq!(send_decision(&before_the_delivery, &webhook(11)), closed);
+
+    let whole = fold(AgentMode::Durable, start(), entries.clone());
+    assert_eq!(
+        whole.webhooks.keys().copied().collect::<Vec<_>>(),
+        vec![14],
+        "the closed webhook finishes with its last delivery"
+    );
+    assert!(whole.webhook_deliveries.is_empty());
+    assert_eq!(
+        finished(&whole),
+        vec![(10, 27), (5, 28), (11, 29), (13, 31)]
+    );
+    assert_eq!(send_decision(&whole, &webhook(13)), closed);
+
+    // The checkpoint keeps the entry timestamps in milliseconds, so the comparison covers the
+    // webhook and promise fields only.
+    let records = |status: AgentStatusRecord| {
+        (
+            status.webhooks,
+            status.promises,
+            status.webhook_deliveries,
+            status.finished_targets,
+            status.latest_promise_send,
+            status.next_webhook_or_promise_number,
+        )
+    };
+    for at in 1..31 {
+        let (prefix, tail) = entries
+            .clone()
+            .into_iter()
+            .partition(|(index, _)| *index <= OplogIndex::from_u64(at));
+        let baseline: AgentStatusRecord = golem_common::serialization::decode(
+            &golem_common::serialization::serialize(&fold(AgentMode::Durable, start(), prefix))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            records(fold(AgentMode::Durable, baseline, tail)),
+            records(whole.clone()),
+            "checkpoint at {at}"
+        );
+    }
+
+    let ephemeral = fold(AgentMode::Ephemeral, start(), entries);
+    assert_eq!(
+        ephemeral.finished_targets.len(),
+        13,
+        "no index holds the finished records of an ephemeral agent, so it keeps them all"
+    );
+    assert!(!ephemeral.finished_targets.evicted());
 }
 
 /// The region fold of `entries` from `baseline` and its pending updates.

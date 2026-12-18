@@ -76,7 +76,7 @@ use futures::future::{BoxFuture, Shared};
 use golem_common::model::InterruptKind;
 use golem_common::model::InvocationId;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::{AgentMode, PromiseState, WebhookState};
+use golem_common::model::agent::{AgentMode, FinishedTarget, WebhookState};
 use golem_common::model::oplog::{
     DurableStreamEventSummary, FilesystemSnapshotName, OplogEntry, OplogIndex,
 };
@@ -325,21 +325,35 @@ pub(super) fn send_decision(
             {
                 return Some(SendOutcome::AlreadyAccepted);
             }
-            match status.webhooks.get(number) {
-                None => Some(SendOutcome::Refused(SendRefusal::UnknownWebhook)),
-                Some(webhook) if webhook.state != WebhookState::Open => Some(SendOutcome::Refused(
-                    SendRefusal::WebhookNotOpen(webhook.state),
-                )),
-                Some(_) => None,
+            let state = match status.webhooks.get(number) {
+                Some(webhook) => webhook.state,
+                None => match status
+                    .finished_targets
+                    .get(*number)
+                    .map(|record| &record.target)
+                {
+                    Some(FinishedTarget::Webhook(webhook)) => webhook.state,
+                    _ => return Some(SendOutcome::Refused(SendRefusal::UnknownWebhook)),
+                },
+            };
+            (state != WebhookState::Open)
+                .then_some(SendOutcome::Refused(SendRefusal::WebhookNotOpen(state)))
+        }
+        SendTarget::Promise { number } => {
+            if status.promises.contains_key(number) {
+                return None;
+            }
+            match status
+                .finished_targets
+                .get(*number)
+                .map(|record| &record.target)
+            {
+                Some(FinishedTarget::Promise(_)) => {
+                    Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
+                }
+                _ => Some(SendOutcome::Refused(SendRefusal::UnknownPromise)),
             }
         }
-        SendTarget::Promise { number } => match status.promises.get(number) {
-            None => Some(SendOutcome::Refused(SendRefusal::UnknownPromise)),
-            Some(promise) if matches!(promise.state, PromiseState::Sent(_)) => {
-                Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
-            }
-            Some(_) => None,
-        },
     }
 }
 

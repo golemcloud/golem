@@ -44,7 +44,9 @@ use desert_rust::BinarySerializer;
 use futures::future::BoxFuture;
 use golem_common::base_model::durable_stream::StreamSessionKey;
 use golem_common::model::InvocationEnd;
-use golem_common::model::agent::AgentMode;
+use golem_common::model::agent::{
+    AgentMode, FinishedTargets, PromiseRecord, QueuedWebhookDelivery, WebhookRecord,
+};
 use golem_common::model::card::CardTransferIndex;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
@@ -57,7 +59,7 @@ use golem_common::model::{
 };
 use golem_common::serialization::{decode, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{debug, error};
@@ -132,6 +134,10 @@ struct SplitStatusParts {
     component_revision_switches: Vec<(OplogIndex, ComponentRevision)>,
     skipped_regions: DeletedRegions,
     deleted_regions: DeletedRegions,
+    webhooks: BTreeMap<u64, WebhookRecord>,
+    promises: BTreeMap<u64, PromiseRecord>,
+    webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    finished_targets: FinishedTargets,
 }
 
 #[derive(Debug, Clone)]

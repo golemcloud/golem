@@ -33,6 +33,7 @@ use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::Timestamp;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::{FinishedTarget, PromiseState};
 use golem_common::model::application::ApplicationId;
 use golem_common::model::card::{
     Card, CardId, InvocationWalletPin, StoredCard, WalletVersionToken,
@@ -1041,7 +1042,137 @@ fn sample_status() -> AgentStatusRecord {
         },
         bootstrap: None,
     });
+    status.webhooks.insert(
+        3,
+        WebhookRecord {
+            kind: golem_common::model::webhook::WebhookKind::Multishot,
+            options: golem_common::model::webhook::WebhookOptions {
+                methods: vec!["POST".to_string()],
+                max_body_bytes: 1024,
+                buffered_count: 4,
+            },
+            state: golem_common::model::agent::WebhookState::Closed,
+            pending_count: 1,
+            pending_bytes: 9,
+            gate_open: false,
+            removed_by_age: 0,
+            removed_after_failure: 0,
+        },
+    );
     status
+        .promises
+        .insert(4, promise_record(PromiseState::Open));
+    status.webhook_deliveries.insert(
+        idempotency_key("delivery"),
+        QueuedWebhookDelivery {
+            webhook_number: 3,
+            request_bytes: 9,
+        },
+    );
+    status.finished_targets.insert(
+        2,
+        OplogIndex::from_u64(12),
+        FinishedTarget::Promise(promise_record(PromiseState::Sent(OplogIndex::from_u64(12)))),
+        true,
+    );
+    status.latest_promise_send = Some(OplogIndex::from_u64(12));
+    status
+}
+
+fn promise_record(state: PromiseState) -> PromiseRecord {
+    PromiseRecord {
+        schema_entry: OplogIndex::from_u64(11),
+        state,
+        creating_invocation_id: idempotency_key("creator"),
+    }
+}
+
+/// Each open webhook, open promise and queued delivery has a field of its own, and the finished
+/// records share one field. So the core does not grow with them, and a status change that
+/// touches none of them writes the core only.
+#[test]
+fn webhook_and_promise_records_stay_out_of_the_core() {
+    let previous = sample_status();
+    let mut crowded = previous.clone();
+    for number in 100..300 {
+        crowded
+            .promises
+            .insert(number, promise_record(PromiseState::Open));
+        crowded.finished_targets.insert(
+            number + 1000,
+            OplogIndex::from_u64(number),
+            FinishedTarget::Promise(promise_record(PromiseState::Sent(OplogIndex::from_u64(
+                number,
+            )))),
+            true,
+        );
+    }
+    assert_eq!(
+        serialize(&status_core(&crowded)).unwrap().len(),
+        serialize(&status_core(&previous)).unwrap().len(),
+        "the core does not grow with the records"
+    );
+
+    let mut store = HashMap::new();
+    {
+        let mut core = previous.clone();
+        let parts = split_status(&mut core);
+        let (sets, _) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+        for (field, bytes) in sets {
+            store.insert(field, bytes);
+        }
+    }
+    let written = |previous: &AgentStatusRecord, new: &AgentStatusRecord| {
+        let mut core = new.clone();
+        let parts = split_status(&mut core);
+        compute_status_field_writes(Some(previous), &[], &core, &parts).unwrap()
+    };
+
+    let mut unrelated = previous.clone();
+    unrelated.oplog_idx = OplogIndex::from_u64(50);
+    unrelated.status = AgentStatus::Idle;
+    let (sets, dels) = written(&previous, &unrelated);
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.as_str())
+            .collect::<Vec<_>>(),
+        vec![STATUS_CORE_FIELD],
+        "an unrelated change writes the core only"
+    );
+    assert!(dels.is_empty());
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&unrelated)
+    );
+
+    let mut finished = unrelated.clone();
+    finished.oplog_idx = OplogIndex::from_u64(51);
+    finished.promises.remove(&4);
+    finished.finished_targets.insert(
+        4,
+        OplogIndex::from_u64(51),
+        FinishedTarget::Promise(promise_record(PromiseState::Sent(OplogIndex::from_u64(51)))),
+        true,
+    );
+    finished.latest_promise_send = Some(OplogIndex::from_u64(51));
+    finished.webhooks.get_mut(&3).unwrap().gate_open = true;
+    let (sets, dels) = written(&unrelated, &finished);
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.as_str())
+            .collect::<HashSet<_>>(),
+        HashSet::from([STATUS_CORE_FIELD, STATUS_FINISHED_TARGETS_FIELD, "wh:3"]),
+        "a changed record writes its own field"
+    );
+    assert_eq!(
+        dels,
+        vec!["pr:4".to_string()],
+        "a finished promise leaves its field"
+    );
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&finished)
+    );
 }
 
 /// Applies a computed `(sets, dels)` to a field map simulating the per-worker hash, then

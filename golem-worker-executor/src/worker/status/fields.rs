@@ -4,7 +4,8 @@ use golem_common::model::InvocationId;
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::agent::RpcWaiter;
 use golem_common::model::agent::{
-    PromiseRecord, PromiseState, QueuedWebhookDelivery, WebhookRecord, WebhookState,
+    FinishedTarget, FinishedTargets, PromiseRecord, PromiseState, QueuedWebhookDelivery,
+    WebhookRecord, WebhookState,
 };
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
@@ -1266,11 +1267,20 @@ pub(super) fn calculate_plugin_status(
 /// A delivery's request counts against its webhook until the delivery finishes, which buffers
 /// the request, or until a `CancelPendingInvocation` removes it. A failed delivery runs again,
 /// so its request still counts. Only the first send to a promise is kept.
+///
+/// A promise finishes at its first send, and a webhook when it is closed or used and no delivery
+/// of it is queued. The finished record leaves `webhooks` or `promises` for `finished`, by the
+/// entry that finished it.
 pub(super) struct WebhookAndPromiseFields {
     pub webhooks: BTreeMap<u64, WebhookRecord>,
     pub promises: BTreeMap<u64, PromiseRecord>,
     pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    pub finished: FinishedTargets,
+    pub latest_promise_send: Option<OplogIndex>,
     pub next_number: Option<u64>,
+    /// Whether a finished record can leave `finished`. An ephemeral agent keeps every one,
+    /// because no index holds the records that leave it.
+    pub evicts: bool,
 }
 
 impl WebhookAndPromiseFields {
@@ -1295,7 +1305,7 @@ impl WebhookAndPromiseFields {
                     // The start took the delivery out of the pending invocations, and the
                     // revert drops the start, so the delivery never runs.
                     OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
-                        self.dequeue(invocation_id, None);
+                        self.dequeue(invocation_id, None, *index);
                         continue;
                     }
                     _ => {}
@@ -1335,6 +1345,9 @@ impl WebhookAndPromiseFields {
                 OplogEntry::WebhookClosed { number, .. } => {
                     if let Some(webhook) = self.webhooks.get_mut(number) {
                         webhook.state = WebhookState::Closed;
+                        self.finish_drained_webhook(*number, *index);
+                    } else {
+                        self.finished.close_webhook(*number);
                     }
                 }
                 OplogEntry::WebhookGate { number, open, .. } => {
@@ -1343,10 +1356,15 @@ impl WebhookAndPromiseFields {
                     }
                 }
                 OplogEntry::PromiseCompleted { number, .. } => {
-                    if let Some(promise) = self.promises.get_mut(number)
-                        && promise.state == PromiseState::Open
-                    {
+                    if let Some(mut promise) = self.promises.remove(number) {
                         promise.state = PromiseState::Sent(*index);
+                        self.latest_promise_send = Some(*index);
+                        self.finished.insert(
+                            *number,
+                            *index,
+                            FinishedTarget::Promise(promise),
+                            self.evicts,
+                        );
                     }
                 }
                 OplogEntry::PendingAgentInvocation {
@@ -1379,14 +1397,14 @@ impl WebhookAndPromiseFields {
                     }
                 }
                 OplogEntry::AgentInvocationFinished { invocation_id, .. } => {
-                    self.dequeue(invocation_id, None);
+                    self.dequeue(invocation_id, None, *index);
                 }
                 OplogEntry::CancelPendingInvocation {
                     invocation_id,
                     removal_reason,
                     ..
                 } => {
-                    self.dequeue(invocation_id, *removal_reason);
+                    self.dequeue(invocation_id, *removal_reason, *index);
                 }
                 _ => {}
             }
@@ -1401,10 +1419,12 @@ impl WebhookAndPromiseFields {
         }
     }
 
+    /// Takes the delivery `invocation_id` out of the queue of its webhook at the entry `index`.
     fn dequeue(
         &mut self,
         invocation_id: &InvocationId,
         removal_reason: Option<PendingInvocationRemovalReason>,
+        index: OplogIndex,
     ) {
         let Some(delivery) = self.webhook_deliveries.remove(invocation_id) else {
             return;
@@ -1416,6 +1436,20 @@ impl WebhookAndPromiseFields {
                 Some(PendingInvocationRemovalReason::Age) => webhook.removed_by_age += 1,
                 Some(PendingInvocationRemovalReason::Failed) => webhook.removed_after_failure += 1,
                 None => {}
+            }
+            self.finish_drained_webhook(delivery.webhook_number, index);
+        }
+    }
+
+    /// Moves the webhook `number` to the finished records at the entry `index` when it is closed
+    /// or used and no delivery of it is queued.
+    fn finish_drained_webhook(&mut self, number: u64, index: OplogIndex) {
+        if let Some(webhook) = self.webhooks.remove(&number) {
+            if webhook.state != WebhookState::Open && webhook.pending_count == 0 {
+                self.finished
+                    .insert(number, index, FinishedTarget::Webhook(webhook), self.evicts);
+            } else {
+                self.webhooks.insert(number, webhook);
             }
         }
     }

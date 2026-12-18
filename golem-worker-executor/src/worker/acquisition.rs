@@ -1710,6 +1710,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     },
                     active_plugins,
                     invocation_results: this.config().invocation_results.membership(),
+                    finished_targets: this.config().invocation_results.finished_targets(),
                     export_fork_admissions: golem_common::model::ExportForkAdmissions {
                         owner_fingerprint: Some(AgentFingerprint(instance_id)),
                         ..Default::default()

@@ -122,6 +122,7 @@ multiplier = 3.0
 [advanced.worker_executor.invocation_results]
 bloom_bits = 1048576
 bloom_hashes = 4
+finished_webhooks_and_promises_capacity = 128
 hydrated_cache_capacity = 1024
 physical_index_catch_up_chunk_size = 1024
 recent_capacity = 1024
@@ -580,6 +581,7 @@ username = "golem"
 # [advanced.worker_executor.invocation_results]
 # bloom_bits = 1048576
 # bloom_hashes = 4
+# finished_webhooks_and_promises_capacity = 128
 # hydrated_cache_capacity = 1024
 # physical_index_catch_up_chunk_size = 1024
 # recent_capacity = 1024
@@ -1050,6 +1052,7 @@ username = "golem"
 # [advanced.worker_executor.invocation_results]
 # bloom_bits = 1048576
 # bloom_hashes = 4
+# finished_webhooks_and_promises_capacity = 128
 # hydrated_cache_capacity = 1024
 # physical_index_catch_up_chunk_size = 1024
 # recent_capacity = 1024
@@ -1515,6 +1518,7 @@ username = "golem"
 # [advanced.worker_executor.invocation_results]
 # bloom_bits = 1048576
 # bloom_hashes = 4
+# finished_webhooks_and_promises_capacity = 128
 # hydrated_cache_capacity = 1024
 # physical_index_catch_up_chunk_size = 1024
 # recent_capacity = 1024

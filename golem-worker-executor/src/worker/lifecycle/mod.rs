@@ -1731,6 +1731,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             );
             let retained_status = AgentStatusRecord {
                 invocation_results: self.config().invocation_results.membership(),
+                finished_targets: self.config().invocation_results.finished_targets(),
                 ..Default::default()
             };
             // The entries come from storage, where an external payload keeps no decoded value.

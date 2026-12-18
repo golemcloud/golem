@@ -172,6 +172,7 @@ impl AgentFilter {
     }
 }
 pub const DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY: usize = 1024;
+pub const DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY: usize = 128;
 // Four probes keep the false-positive rate below 2% through 100 times the default exact capacity.
 pub const DEFAULT_INVOCATION_RESULT_BLOOM_BITS: usize = 1 << 20;
 pub const DEFAULT_INVOCATION_RESULT_BLOOM_HASHES: u8 = 4;
@@ -1002,6 +1003,107 @@ pub struct QueuedWebhookDelivery {
     pub request_bytes: u64,
 }
 
+/// A webhook or a promise that takes no more sends. A promise finishes at its first send. A
+/// webhook finishes when it is closed or used and no delivery of it is queued.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub enum FinishedTarget {
+    Webhook(WebhookRecord),
+    Promise(PromiseRecord),
+}
+
+/// A finished webhook or promise of the owner, with the entry that finished it.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct FinishedTargetRecord {
+    pub number: u64,
+    pub finished_at: OplogIndex,
+    pub target: FinishedTarget,
+}
+
+/// The webhooks and promises of the owner that finished most recently, in the order of the
+/// entries that finished them. Above the capacity, the oldest record leaves the set.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct FinishedTargets {
+    recent: VecDeque<FinishedTargetRecord>,
+    capacity: usize,
+    /// Whether a record left the set because of the capacity.
+    evicted: bool,
+}
+
+impl FinishedTargets {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            recent: VecDeque::new(),
+            capacity,
+            evicted: false,
+        }
+    }
+
+    pub fn get(&self, number: u64) -> Option<&FinishedTargetRecord> {
+        self.recent.iter().find(|record| record.number == number)
+    }
+
+    /// Adds the target `number`, which the entry `finished_at` finished. With `evicts`, the
+    /// oldest record leaves the set when it is full.
+    pub fn insert(
+        &mut self,
+        number: u64,
+        finished_at: OplogIndex,
+        target: FinishedTarget,
+        evicts: bool,
+    ) {
+        self.recent.push_back(FinishedTargetRecord {
+            number,
+            finished_at,
+            target,
+        });
+        while evicts && self.recent.len() > self.capacity {
+            self.recent.pop_front();
+            self.evicted = true;
+        }
+    }
+
+    /// Closes the finished webhook `number` when the set holds it: a used one-shot webhook can
+    /// be closed after its delivery.
+    pub fn close_webhook(&mut self, number: u64) {
+        if let Some(FinishedTargetRecord {
+            target: FinishedTarget::Webhook(webhook),
+            ..
+        }) = self
+            .recent
+            .iter_mut()
+            .find(|record| record.number == number)
+        {
+            webhook.state = WebhookState::Closed;
+        }
+    }
+
+    /// Whether a record left the set because of the capacity. Only then can a number below the
+    /// next number belong to a finished target that the set does not hold.
+    pub fn evicted(&self) -> bool {
+        self.evicted
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &FinishedTargetRecord> {
+        self.recent.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.recent.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recent.is_empty()
+    }
+}
+
+impl Default for FinishedTargets {
+    fn default() -> Self {
+        Self::new(DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY)
+    }
+}
+
 /// Contains status information about a worker according to a given oplog index.
 ///
 /// This status is just cached information, all fields must be computable by the oplog alone.
@@ -1062,12 +1164,17 @@ pub struct AgentStatusRecord {
     /// A registration recorded after a result position that the invocation results still hold is
     /// not added: the waiter learns the result from its registration.
     pub rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
-    /// The owner's webhooks, by number.
+    /// The owner's open webhooks, and its closed or used webhooks with a queued delivery, by
+    /// number.
     pub webhooks: BTreeMap<u64, WebhookRecord>,
-    /// The owner's promises, by number.
+    /// The owner's open promises, by number.
     pub promises: BTreeMap<u64, PromiseRecord>,
     /// The webhook deliveries whose request is still queued or not yet buffered, by invocation.
     pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    /// The webhooks and promises that finished most recently.
+    pub finished_targets: FinishedTargets,
+    /// The `PromiseCompleted` entry of the latest first send to a promise.
+    pub latest_promise_send: Option<OplogIndex>,
     /// The number of the next webhook or promise of the owner. `None` once the owner has used
     /// the number `u64::MAX`: no number is ever given to a second webhook or promise.
     pub next_webhook_or_promise_number: Option<u64>,
@@ -1166,6 +1273,8 @@ impl Default for AgentStatusRecord {
             webhooks: BTreeMap::new(),
             promises: BTreeMap::new(),
             webhook_deliveries: BTreeMap::new(),
+            finished_targets: FinishedTargets::default(),
+            latest_promise_send: None,
             next_webhook_or_promise_number: Some(0),
             withdrawn_again: None,
             component_revision: ComponentRevision::INITIAL,
@@ -1767,9 +1876,8 @@ impl AgentStatusRecord {
         if !matches!(self.status, AgentStatus::Failed | AgentStatus::Exited) {
             return self.has_pending_work(now)
                 || self.suspend_index.is_some_and(|suspended_at| {
-                    self.promises.values().any(|promise| {
-                        matches!(promise.state, PromiseState::Sent(sent_at) if sent_at > suspended_at)
-                    })
+                    self.latest_promise_send
+                        .is_some_and(|sent_at| sent_at > suspended_at)
                 });
         }
         self.pending_invocations.iter().any(|pending| {

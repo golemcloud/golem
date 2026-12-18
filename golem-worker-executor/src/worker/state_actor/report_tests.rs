@@ -1095,10 +1095,17 @@ async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins(
         oplog.download_payload(value.clone()).await.unwrap().value(),
         &SchemaValue::U64(winner)
     );
-    let promise = actor.status().await.promises[&1].clone();
+    let status = actor.status().await;
+    assert!(
+        !status.promises.contains_key(&1),
+        "the first send finishes the promise"
+    );
     assert_eq!(
-        promise.state,
-        PromiseState::Sent(OplogIndex::from_u64(*completion_index))
+        status
+            .finished_targets
+            .get(1)
+            .map(|finished| finished.finished_at),
+        Some(OplogIndex::from_u64(*completion_index))
     );
     assert_eq!(
         send(1, 5).await,
@@ -1232,7 +1239,7 @@ async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins(
     let status = actor.status().await;
     assert_eq!(status.status, AgentStatus::Failed, "the owner stays failed");
     assert!(
-        matches!(status.promises[&2].state, PromiseState::Sent(_)),
+        status.finished_targets.get(2).is_some(),
         "a failed owner keeps the send"
     );
 }

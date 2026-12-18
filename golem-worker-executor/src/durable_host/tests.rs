@@ -2652,19 +2652,30 @@ fn owner_with_promise(
     status: AgentStatus,
     state: golem_common::model::agent::PromiseState,
 ) -> AgentStatusRecord {
+    use golem_common::model::agent::{FinishedTarget, PromiseRecord, PromiseState};
+
     let mut record = AgentStatusRecord {
         status,
         suspend_index: (status == AgentStatus::Suspended).then_some(OplogIndex::from_u64(5)),
         ..AgentStatusRecord::default()
     };
-    record.promises.insert(
-        0,
-        golem_common::model::agent::PromiseRecord {
-            schema_entry: OplogIndex::from_u64(2),
-            state,
-            creating_invocation_id: InvocationId(uuid::Uuid::from_u128(1)),
-        },
-    );
+    let promise = PromiseRecord {
+        schema_entry: OplogIndex::from_u64(2),
+        state,
+        creating_invocation_id: InvocationId(uuid::Uuid::from_u128(1)),
+    };
+    match state {
+        PromiseState::Open => {
+            record.promises.insert(0, promise);
+        }
+        // The first send finishes the promise.
+        PromiseState::Sent(sent_at) => {
+            record.latest_promise_send = Some(sent_at);
+            record
+                .finished_targets
+                .insert(0, sent_at, FinishedTarget::Promise(promise), true);
+        }
+    }
     record
 }
 
