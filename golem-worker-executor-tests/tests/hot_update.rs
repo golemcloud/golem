@@ -31,7 +31,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{AgentEvent, AgentId, AgentStatus, OwnedAgentId, ScanCursor};
 use golem_common::{agent_id, data_value, phantom_agent_id};
-use golem_test_framework::dsl::{TestDsl, update_counts};
+use golem_test_framework::dsl::{AgentResult, TestDsl, update_counts};
 
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -60,7 +60,9 @@ use log::info;
 use pretty_assertions::{assert_eq, assert_ne};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::spawn;
@@ -395,352 +397,227 @@ async fn wait_for_update_counts(
     .await?
 }
 
-#[test]
-#[timeout("120s")]
-async fn a_manual_update_racing_a_terminal_failure_is_rejected_without_pending_work(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    terminal_failure_refuses_manual_admission(
-        last_unique_id,
-        deps,
-        agent_update_v2,
-        "suffix_trap",
-        AgentStatus::Failed,
-    )
-    .await
+/// How long a terminal-update test waits for one step, such as a gate or a status.
+const TERMINAL_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The refusal of a manual update of a failed agent.
+const FAILED_REFUSAL: &str =
+    "Cannot manually update a failed worker. Use revert or an automatic update to recover it";
+/// The refusal of a manual update of an exited agent.
+const EXITED_REFUSAL: &str = "Cannot update an exited worker";
+
+/// A `SnapshotUpdateTest` agent that completed one invocation, on an executor whose component
+/// service the test can gate, and the stored revision that its updates target.
+struct TerminalUpdateTest {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    outage: Arc<Outage>,
+    agent: ParsedAgentId,
+    worker_id: AgentId,
+    owned_id: OwnedAgentId,
+    target: ComponentDto,
 }
 
-#[test]
-#[timeout("120s")]
-async fn a_manual_update_racing_an_exit_is_rejected_without_pending_work(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    terminal_failure_refuses_manual_admission(
-        last_unique_id,
-        deps,
-        agent_update_v2,
-        "suffix_exit",
-        AgentStatus::Exited,
-    )
-    .await
-}
-
-async fn terminal_failure_refuses_manual_admission(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    agent_update_v2: &PrecompiledComponent,
+/// A method that ends the agent, and the status it leaves the agent in.
+struct AgentEnd {
     method: &'static str,
-    terminal_status: AgentStatus,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
-    let agent = agent_id!("SnapshotUpdateTest");
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
-    let timeout = Duration::from_secs(10);
-    executor
-        .invoke_and_await_agent(&component, &agent, "stable_value", data_value!())
-        .await?;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
-        .await?;
-    let (failure_entered, failure_release) = executor
-        .gate_next_invocation_outcome_append(&worker_id)
-        .await;
-    let invocation = {
-        let executor = executor.clone();
-        let component = component.clone();
-        spawn(async move {
-            executor
-                .invoke_and_await_agent(&component, &agent, method, data_value!())
-                .await
-        })
-    };
-    tokio::time::timeout(timeout, failure_entered).await??;
-    let admission = tokio::time::timeout(
-        timeout,
-        executor.prepare_manual_update_admission(&owned, target.revision),
-    )
-    .await??;
-    // Entry preparation and lifecycle locking have completed. The real actor method sends
-    // synchronously before its first await, so this poll proves submission behind the failure.
-    let mut update = Box::pin(tokio::task::unconstrained(admission));
-    assert!(futures::poll!(update.as_mut()).is_pending());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut update)
-            .await
-            .is_err(),
-        "manual admission must wait for terminal failure publication"
-    );
-    failure_release.send(false).unwrap();
-
-    assert!(tokio::time::timeout(timeout, invocation).await??.is_err());
-    let error = tokio::time::timeout(timeout, update)
-        .await?
-        .expect_err("an earlier failure must refuse manual admission");
-    let expected = if terminal_status == AgentStatus::Failed {
-        "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
-    } else {
-        "Cannot update an exited worker"
-    };
-    assert!(
-        matches!(&error, WorkerExecutorError::InvalidRequest { details } if details == expected),
-        "{error:?}"
-    );
-    let after = executor.get_worker_metadata(&worker_id).await?;
-    assert_eq!(after.status, terminal_status);
-    assert_eq!(after.component_revision, component.revision);
-    assert_eq!(after.pending_invocation_count, 0);
-    assert_eq!(update_counts(&after), (0, 0, 0));
-    Ok(())
+    status: AgentStatus,
 }
 
-#[test]
-#[timeout("120s")]
-async fn a_manual_update_request_racing_a_terminal_failure_is_refused_at_admission(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    terminal_failure_refuses_manual_update_request(
-        last_unique_id,
-        deps,
-        agent_update_v2,
-        "suffix_trap",
-        AgentStatus::Failed,
-    )
-    .await
-}
-
-#[test]
-#[timeout("120s")]
-async fn a_manual_update_request_racing_an_exit_is_refused_at_admission(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    terminal_failure_refuses_manual_update_request(
-        last_unique_id,
-        deps,
-        agent_update_v2,
-        "suffix_exit",
-        AgentStatus::Exited,
-    )
-    .await
-}
-
-/// A real update request decides on a healthy status while the terminal failure append holds the
-/// state actor. The failure job is already inside the actor, so the request's admission job runs
-/// after it whenever the request sends it, and only the admission's recheck can refuse it.
-async fn terminal_failure_refuses_manual_update_request(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    agent_update_v2: &PrecompiledComponent,
-    method: &'static str,
-    terminal_status: AgentStatus,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapped_outage = outage.clone();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapped_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
+impl TerminalUpdateTest {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        component: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let outage = Arc::new(Outage::default());
+        let wrapped_outage = outage.clone();
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_component_service: Some(Arc::new(move |inner| {
+                    Arc::new(FlakyComponentService {
+                        inner,
+                        outage: wrapped_outage.clone(),
+                    })
+                })),
+                ..Default::default()
+            },
+        )
         .await?;
-    let agent = agent_id!("SnapshotUpdateTest");
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let timeout = Duration::from_secs(10);
-    executor
-        .invoke_and_await_agent(&component, &agent, "stable_value", data_value!())
-        .await?;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
-        .await?;
-
-    // The request has read the healthy status and fetches the target's metadata to decide.
-    let (deciding, release_decision) = outage.gate_metadata(target.revision);
-    let update = {
-        let executor = executor.clone();
-        let worker_id = worker_id.clone();
-        spawn(async move {
-            executor
-                .manual_update_worker(&worker_id, target.revision, false)
-                .await
+        let component = executor
+            .component_dep(&context.default_environment_id, component)
+            .store()
+            .await?;
+        let agent = agent_id!("SnapshotUpdateTest");
+        let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+        let owned_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+        executor
+            .invoke_and_await_agent(&component, &agent, "stable_value", data_value!())
+            .await?;
+        let target = executor
+            .update_component(&component.id, "it_agent_update_v1_release")
+            .await?;
+        Ok(Self {
+            executor,
+            component,
+            outage,
+            agent,
+            worker_id,
+            owned_id,
+            target,
         })
-    };
-    tokio::time::timeout(timeout, deciding).await??;
-
-    let (failure_entered, failure_release) = executor
-        .gate_next_invocation_outcome_append(&worker_id)
-        .await;
-    let invocation = {
-        let executor = executor.clone();
-        let component = component.clone();
-        spawn(async move {
-            executor
-                .invoke_and_await_agent(&component, &agent, method, data_value!())
-                .await
-        })
-    };
-    tokio::time::timeout(timeout, failure_entered).await??;
-
-    release_decision.send(()).unwrap();
-    failure_release.send(false).unwrap();
-
-    assert!(tokio::time::timeout(timeout, invocation).await??.is_err());
-    let error = tokio::time::timeout(timeout, update)
-        .await??
-        .expect_err("a failure before the admission must refuse it");
-    let expected = if terminal_status == AgentStatus::Failed {
-        "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
-    } else {
-        "Cannot update an exited worker"
-    };
-    assert!(
-        matches!(
-            error.downcast_ref::<WorkerExecutorError>(),
-            Some(WorkerExecutorError::InvalidRequest { details }) if details == expected
-        ),
-        "{error:?}"
-    );
-    let after = executor.get_worker_metadata(&worker_id).await?;
-    assert_eq!(after.status, terminal_status);
-    assert_eq!(after.component_revision, component.revision);
-    assert_eq!(after.pending_invocation_count, 0);
-    assert_eq!(update_counts(&after), (0, 0, 0));
-    Ok(())
-}
-
-#[test]
-#[timeout("120s")]
-async fn a_manual_update_racing_a_failed_reconstruction_returns_the_terminal_refusal(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapped_outage = outage.clone();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapped_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
-    let agent = agent_id!("SnapshotUpdateTest");
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
-    let timeout = Duration::from_secs(10);
-    executor
-        .invoke_and_await_agent(&component, &agent, "stable_value", data_value!())
-        .await?;
-    tokio::time::timeout(timeout, async {
-        while !executor.stop_worker_if_idle(&owned).await? {
-            tokio::task::yield_now().await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
-        .await?;
-    let (entered, release) = outage.gate_metadata(target.revision);
-    let update = {
-        let executor = executor.clone();
-        let worker_id = worker_id.clone();
-        spawn(async move {
-            executor
-                .manual_update_worker(&worker_id, target.revision, true)
-                .await
-        })
-    };
-    tokio::time::timeout(timeout, entered).await??;
-    *outage.get_failure.lock().unwrap() = Some((
-        component.revision,
-        WorkerExecutorError::ComponentParseFailed {
-            component_id: component.id,
-            component_revision: component.revision,
-            reason: "injected source reconstruction failure".into(),
-        },
-    ));
-    executor
-        .invoke_and_await_agent(&component, &agent, "stable_value", data_value!())
-        .await
-        .expect_err("reconstruction must fail");
-    // The reconstructing invocation stays pending; the refused update must add nothing to it.
-    let failed = executor
-        .wait_for_status(&worker_id, AgentStatus::Failed, timeout)
-        .await?;
-    tokio::time::timeout(timeout, async {
-        while executor.worker_is_loaded(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
-    release.send(()).unwrap();
-
-    let original = tokio::time::timeout(timeout, update)
-        .await??
-        .expect_err("the original update must report the terminal refusal");
-    let repeated = executor
-        .manual_update_worker(&worker_id, target.revision, true)
-        .await
-        .expect_err("the repeated update must report the same refusal");
-    for error in [original, repeated] {
-        assert!(
-            matches!(error.downcast_ref::<WorkerExecutorError>(),
-                Some(WorkerExecutorError::InvalidRequest { details })
-                if details == "Cannot manually update a failed worker. Use revert or an automatic update to recover it"),
-            "{error:?}"
-        );
     }
-    let after = executor.get_worker_metadata(&worker_id).await?;
-    assert_eq!(after.status, AgentStatus::Failed);
-    assert_eq!(after.component_revision, component.revision);
-    assert_eq!(
-        after.pending_invocation_count,
-        failed.pending_invocation_count
-    );
-    assert_eq!(update_counts(&after), (0, 0, 0));
+
+    /// Starts the invocation of `method` in a background task.
+    fn spawn_invoke(&self, method: &'static str) -> JoinHandle<anyhow::Result<AgentResult>> {
+        let executor = self.executor.clone();
+        let component = self.component.clone();
+        let agent = self.agent.clone();
+        spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &agent, method, data_value!())
+                .await
+        })
+    }
+
+    /// Starts a manual update to the target in a background task.
+    fn spawn_manual_update(&self, disable_wakeup: bool) -> JoinHandle<anyhow::Result<()>> {
+        let executor = self.executor.clone();
+        let worker_id = self.worker_id.clone();
+        let target_revision = self.target.revision;
+        spawn(async move {
+            executor
+                .manual_update_worker(&worker_id, target_revision, disable_wakeup)
+                .await
+        })
+    }
+
+    /// Ends the agent with `end` and waits until it reports the end's status.
+    async fn end_agent(&self, end: &AgentEnd) -> anyhow::Result<()> {
+        self.executor
+            .invoke_and_await_agent(&self.component, &self.agent, end.method, data_value!())
+            .await
+            .expect_err("the method ends the agent");
+        self.executor
+            .wait_for_status(&self.worker_id, end.status, TERMINAL_STEP_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// Checks that `error` is `refusal`, and that the refused update left the agent `status` on
+    /// its revision, with `pending_invocations` pending invocations and no update.
+    async fn assert_refused(
+        &self,
+        error: &anyhow::Error,
+        status: AgentStatus,
+        refusal: &str,
+        pending_invocations: u64,
+    ) -> anyhow::Result<()> {
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::InvalidRequest { details }) if details == refusal
+            ),
+            "expected the refusal {refusal:?}, found {error:?}"
+        );
+        let after = self.executor.get_worker_metadata(&self.worker_id).await?;
+        assert_eq!(after.status, status);
+        assert_eq!(
+            after.component_revision, self.component.revision,
+            "a refused update keeps the revision"
+        );
+        assert_eq!(
+            after.pending_invocation_count, pending_invocations,
+            "a refused update queues no invocation"
+        );
+        assert_eq!(
+            update_counts(&after),
+            (0, 0, 0),
+            "a refused update records no update"
+        );
+        Ok(())
+    }
+}
+
+/// Ends the agent, then requests a manual update with and without wakeup. No target can make an
+/// ended agent run a manual update, so each request is refused before it fetches the target's
+/// metadata, and leaves no pending work.
+async fn manual_updates_of_an_ended_agent_are_refused(
+    test: TerminalUpdateTest,
+    end: AgentEnd,
+    refusal: &str,
+) -> anyhow::Result<()> {
+    test.end_agent(&end).await?;
+    let before = test.executor.get_worker_metadata(&test.worker_id).await?;
+    // The gate is never released: a request that reaches it fails the test.
+    let (mut entered, _release) = test.outage.gate_metadata(test.target.revision);
+
+    for disable_wakeup in [false, true] {
+        let error = tokio::select! {
+            biased;
+            _ = &mut entered => panic!("the manual update fetched target metadata before its refusal"),
+            result = tokio::time::timeout(
+                TERMINAL_STEP_TIMEOUT,
+                test.executor.manual_update_worker(&test.worker_id, test.target.revision, disable_wakeup),
+            ) => result?.expect_err("an ended agent cannot run a manual update"),
+        };
+
+        test.assert_refused(&error, end.status, refusal, before.pending_invocation_count)
+            .await?;
+    }
     Ok(())
+}
+
+/// A manual update request decides on the healthy status, and is held at its target metadata
+/// fetch while `end` ends the agent. The terminal append is held as well.
+///
+/// A status read queued behind the held append must report the end: the append and the
+/// publication of its status are one transaction of the state actor. The request is released
+/// after the end, so only the recheck of its admission in the state actor can refuse it.
+async fn a_manual_update_request_racing_the_end_is_refused_at_admission(
+    test: TerminalUpdateTest,
+    end: AgentEnd,
+    refusal: &str,
+) -> anyhow::Result<()> {
+    let (deciding, release_decision) = test.outage.gate_metadata(test.target.revision);
+    let update = test.spawn_manual_update(false);
+    tokio::time::timeout(TERMINAL_STEP_TIMEOUT, deciding).await??;
+    let (ending, release_end) = test
+        .executor
+        .gate_next_invocation_outcome_append(&test.worker_id)
+        .await;
+    let invocation = test.spawn_invoke(end.method);
+    tokio::time::timeout(TERMINAL_STEP_TIMEOUT, ending).await??;
+
+    let worker = test
+        .executor
+        .active_agent(&test.owned_id)
+        .await
+        .expect("the ending agent is resident")
+        .primary();
+    let mut status_read = pin!(worker.get_last_known_status());
+    // The first poll queues the read in the state actor, behind the held append.
+    let first_poll = futures::poll!(status_read.as_mut());
+    release_end.send(false).unwrap();
+    let published = match first_poll {
+        Poll::Ready(status) => status,
+        Poll::Pending => tokio::time::timeout(TERMINAL_STEP_TIMEOUT, status_read).await?,
+    };
+    tokio::time::timeout(TERMINAL_STEP_TIMEOUT, invocation)
+        .await??
+        .expect_err("the method ends the agent");
+    release_decision.send(()).unwrap();
+    let error = tokio::time::timeout(TERMINAL_STEP_TIMEOUT, update)
+        .await??
+        .expect_err("the admission must refuse an update of an ended agent");
+
+    assert_eq!(
+        published.status, end.status,
+        "a status read queued behind the terminal append reports it"
+    );
+    test.assert_refused(&error, end.status, refusal, 0).await
 }
 
 #[test]
@@ -751,71 +628,12 @@ async fn a_manual_update_of_a_failed_agent_is_rejected_without_pending_work(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapped_outage = outage.clone();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapped_outage.clone(),
-                })
-            })),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
-    let agent = agent_id!("SnapshotUpdateTest");
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-    executor
-        .invoke_and_await_agent(&component, &agent, "suffix_trap", data_value!())
-        .await
-        .expect_err("the source invocation traps");
-    let before = executor
-        .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(10))
-        .await?;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
-        .await?;
-    // No target can make a terminal source run a manual update, so the refusal must not wait on
-    // the target's metadata. The gate is never released.
-    let (mut entered, _release) = outage.gate_metadata(target.revision);
-
-    for disable_wakeup in [false, true] {
-        let error = tokio::select! {
-            biased;
-            _ = &mut entered => panic!("the manual update fetched target metadata before its refusal"),
-            result = tokio::time::timeout(
-                Duration::from_secs(10),
-                executor.manual_update_worker(&worker_id, target.revision, disable_wakeup),
-            ) => result?.expect_err("a failed agent cannot save a snapshot for a manual update"),
-        };
-
-        assert!(
-            matches!(
-                error.downcast_ref::<WorkerExecutorError>(),
-                Some(WorkerExecutorError::InvalidRequest { details })
-                    if details == "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
-            ),
-            "{error:?}"
-        );
-        let after = executor.get_worker_metadata(&worker_id).await?;
-        assert_eq!(after.status, AgentStatus::Failed);
-        assert_eq!(after.component_revision, component.revision);
-        assert_eq!(
-            after.pending_invocation_count,
-            before.pending_invocation_count
-        );
-        assert_eq!(update_counts(&after), (0, 0, 0));
-    }
-    Ok(())
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let end = AgentEnd {
+        method: "suffix_trap",
+        status: AgentStatus::Failed,
+    };
+    manual_updates_of_an_ended_agent_are_refused(test, end, FAILED_REFUSAL).await
 }
 
 #[test]
@@ -826,69 +644,107 @@ async fn a_manual_update_of_an_exited_agent_is_rejected_without_pending_work(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(Outage::default());
-    let wrapped_outage = outage.clone();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(FlakyComponentService {
-                    inner,
-                    outage: wrapped_outage.clone(),
-                })
-            })),
-            ..Default::default()
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let end = AgentEnd {
+        method: "suffix_exit",
+        status: AgentStatus::Exited,
+    };
+    manual_updates_of_an_ended_agent_are_refused(test, end, EXITED_REFUSAL).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_request_racing_a_terminal_failure_is_refused_at_admission(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let end = AgentEnd {
+        method: "suffix_trap",
+        status: AgentStatus::Failed,
+    };
+    a_manual_update_request_racing_the_end_is_refused_at_admission(test, end, FAILED_REFUSAL).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_request_racing_an_exit_is_refused_at_admission(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let end = AgentEnd {
+        method: "suffix_exit",
+        status: AgentStatus::Exited,
+    };
+    a_manual_update_request_racing_the_end_is_refused_at_admission(test, end, EXITED_REFUSAL).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_racing_a_failed_reconstruction_returns_the_terminal_refusal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    tokio::time::timeout(TERMINAL_STEP_TIMEOUT, async {
+        while !test.executor.stop_worker_if_idle(&test.owned_id).await? {
+            tokio::task::yield_now().await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    let (entered, release) = test.outage.gate_metadata(test.target.revision);
+    let update = test.spawn_manual_update(true);
+    tokio::time::timeout(TERMINAL_STEP_TIMEOUT, entered).await??;
+
+    *test.outage.get_failure.lock().unwrap() = Some((
+        test.component.revision,
+        WorkerExecutorError::ComponentParseFailed {
+            component_id: test.component.id,
+            component_revision: test.component.revision,
+            reason: "injected source reconstruction failure".into(),
         },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
-    let agent = agent_id!("SnapshotUpdateTest");
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-    executor
-        .invoke_and_await_agent(&component, &agent, "suffix_exit", data_value!())
+    ));
+    test.executor
+        .invoke_and_await_agent(&test.component, &test.agent, "stable_value", data_value!())
         .await
-        .expect_err("the source invocation exits");
-    let before = executor
-        .wait_for_status(&worker_id, AgentStatus::Exited, Duration::from_secs(10))
+        .expect_err("reconstruction must fail");
+    // The reconstructing invocation stays pending; the refused updates must add nothing to it.
+    let failed = test
+        .executor
+        .wait_for_status(&test.worker_id, AgentStatus::Failed, TERMINAL_STEP_TIMEOUT)
         .await?;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
+    tokio::time::timeout(TERMINAL_STEP_TIMEOUT, async {
+        while test.executor.worker_is_loaded(&test.owned_id).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    release.send(()).unwrap();
+    let original = tokio::time::timeout(TERMINAL_STEP_TIMEOUT, update)
+        .await??
+        .expect_err("the original update must report the terminal refusal");
+    let repeated = test
+        .executor
+        .manual_update_worker(&test.worker_id, test.target.revision, true)
+        .await
+        .expect_err("the repeated update must report the same refusal");
+
+    for error in [original, repeated] {
+        test.assert_refused(
+            &error,
+            AgentStatus::Failed,
+            FAILED_REFUSAL,
+            failed.pending_invocation_count,
+        )
         .await?;
-    // No target can make a terminal source run a manual update, so the refusal must not wait on
-    // the target's metadata. The gate is never released.
-    let (mut entered, _release) = outage.gate_metadata(target.revision);
-
-    for disable_wakeup in [false, true] {
-        let error = tokio::select! {
-            biased;
-            _ = &mut entered => panic!("the manual update fetched target metadata before its refusal"),
-            result = tokio::time::timeout(
-                Duration::from_secs(10),
-                executor.manual_update_worker(&worker_id, target.revision, disable_wakeup),
-            ) => result?.expect_err("an exited agent cannot run a manual update"),
-        };
-
-        assert!(
-            matches!(
-                error.downcast_ref::<WorkerExecutorError>(),
-                Some(WorkerExecutorError::InvalidRequest { details })
-                    if details == "Cannot update an exited worker"
-            ),
-            "{error:?}"
-        );
-        let after = executor.get_worker_metadata(&worker_id).await?;
-        assert_eq!(after.status, AgentStatus::Exited);
-        assert_eq!(after.component_revision, component.revision);
-        assert_eq!(
-            after.pending_invocation_count,
-            before.pending_invocation_count
-        );
-        assert_eq!(update_counts(&after), (0, 0, 0));
     }
     Ok(())
 }
@@ -901,40 +757,28 @@ async fn an_automatic_update_of_a_failed_agent_recovers_it(
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_update_v2)
-        .store()
-        .await?;
-    let agent = agent_id!("SnapshotUpdateTest");
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-    executor
-        .invoke_and_await_agent(&component, &agent, "suffix_trap", data_value!())
-        .await
-        .expect_err("the source invocation traps");
-    executor
-        .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(10))
-        .await?;
-    let target = executor
-        .update_component(&component.id, "it_agent_update_v1_release")
-        .await?;
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    test.end_agent(&AgentEnd {
+        method: "suffix_trap",
+        status: AgentStatus::Failed,
+    })
+    .await?;
 
-    executor
-        .auto_update_worker(&worker_id, target.revision, false)
+    test.executor
+        .auto_update_worker(&test.worker_id, test.target.revision, false)
         .await?;
-    let recovered = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let recovered = wait_for_update_counts(&test.executor, &test.worker_id, (0, 1, 0)).await?;
 
-    assert_eq!(recovered.component_revision, target.revision);
+    assert_eq!(recovered.component_revision, test.target.revision);
     assert_eq!(
-        executor
-            .invoke_and_await_agent(&target, &agent, "stable_value", data_value!())
+        test.executor
+            .invoke_and_await_agent(&test.target, &test.agent, "stable_value", data_value!())
             .await?
             .into_typed::<u32>()?,
         7
     );
-    executor
-        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(10))
+    test.executor
+        .wait_for_status(&test.worker_id, AgentStatus::Idle, TERMINAL_STEP_TIMEOUT)
         .await?;
     Ok(())
 }

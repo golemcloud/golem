@@ -18,6 +18,7 @@
 //! that hits it follows a commit whose caller already took the acknowledgement.
 
 use crate::Tracing;
+use crate::hot_update::{FlakyComponentService, Outage};
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -29,6 +30,7 @@ use golem_common::model::{
     AgentId, AgentStatus, IdempotencyKey, OwnedAgentId, ShardAssignment, ShardId,
 };
 use golem_common::{agent_id, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::replayable_stream::ErasedReplayableStream;
 use golem_service_base::storage::blob::{
     BlobMetadata, BlobMissingError, BlobRangeStream, BlobStorage, BlobStorageBackend,
@@ -642,6 +644,7 @@ impl BlobStorageBackend for FlakyArchiveStorage {
 struct ArchiveFaultAgent {
     context: TestContext,
     fault: Arc<ArchiveFault>,
+    component_outage: Arc<Outage>,
     executor: TestWorkerExecutor,
     component: ComponentDto,
     agent: ParsedAgentId,
@@ -659,6 +662,8 @@ impl ArchiveFaultAgent {
         let context = TestContext::new(last_unique_id);
         let fault = Arc::new(ArchiveFault::default());
         let wrapper_fault = fault.clone();
+        let component_outage = Arc::new(Outage::default());
+        let wrapped_outage = component_outage.clone();
         let executor = start_with_overrides(
             deps,
             &context,
@@ -675,6 +680,12 @@ impl ArchiveFaultAgent {
                         fault: wrapper_fault.clone(),
                     })
                 })),
+                wrap_component_service: Some(Arc::new(move |inner| {
+                    Arc::new(FlakyComponentService {
+                        inner,
+                        outage: wrapped_outage.clone(),
+                    })
+                })),
                 ..Default::default()
             },
         )
@@ -689,6 +700,7 @@ impl ArchiveFaultAgent {
         let this = Self {
             context,
             fault,
+            component_outage,
             executor,
             component,
             agent,
@@ -850,6 +862,10 @@ async fn a_corrupt_archive_after_an_early_commit_receipt_fails_the_agent(
             .try_get(&owned_agent_id)
             .await
             .expect("the agent is loaded after its first invocation");
+        let target = agent
+            .executor
+            .update_component(&agent.component.id, "golem_it_host_api_tests_release")
+            .await?;
 
         let (result, before_failure) = agent
             .succeed_over_a_failing_rebuild(deps, mode, async |_| Ok(()))
@@ -896,6 +912,29 @@ async fn a_corrupt_archive_after_an_early_commit_receipt_fails_the_agent(
         assert!(!worker.is_loaded().await);
 
         agent.fault.restore();
+        // The cached worker still publishes its healthy status from before the failed rebuild.
+        // A manual update decides on the repaired status, so it is refused before it fetches the
+        // target's metadata. The healthy agent below starts on the target revision, so the gate
+        // is released after the refusal.
+        let (mut fetching_target, release_target) =
+            agent.component_outage.gate_metadata(target.revision);
+        let error = tokio::select! {
+            biased;
+            _ = &mut fetching_target => panic!("the manual update fetched target metadata before its refusal"),
+            result = tokio::time::timeout(
+                Duration::from_secs(10),
+                agent.executor.manual_update_worker(&agent.agent_id, target.revision, false),
+            ) => result?.expect_err("a failed agent cannot run a manual update"),
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::InvalidRequest { details })
+                    if details == "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+            ),
+            "{error:?}"
+        );
+        release_target.send(()).unwrap();
         assert_eq!(
             agent
                 .executor
