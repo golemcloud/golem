@@ -1156,8 +1156,10 @@ pub mod shared_args {
     pub struct OplogViewerArgs {
         /// Write the oplog into a self-contained interactive HTML viewer at the given path instead of printing it.
         /// The page embeds every selected entry; use `--serve` for very large oplogs.
+        /// With `--follow-rpc`, the page embeds every exported agent; `--serve` does not support `--follow-rpc`.
         /// Structured formats still emit one output document per oplog entry.
         /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
+        /// With `--follow-rpc`, they also emit the agent and link documents.
         #[arg(long, value_name = "FILE", conflicts_with = "serve")]
         pub html: Option<std::path::PathBuf>,
         /// Serve the interactive oplog viewer on a local port. The viewer loads the oplog page by page
@@ -1205,27 +1207,29 @@ pub mod shared_args {
             requires = "export"
         )]
         pub max_entry_bytes: u64,
-        /// Follow the agent calls that the oplog records, up to DEPTH calls deep (1 without a
-        /// value). At each followed call, the export shows the invocation that the call started in
-        /// the callee, nested at the call. Without `--obfuscate`, the report shows the values in
-        /// clear.
+        /// Follow the agent calls that the oplog records, up to DEPTH calls deep:
+        /// `--follow-rpc` follows one call deep, `--follow-rpc=N` follows N calls deep. For each
+        /// followed call, the export also shows the invocation that the call started in the
+        /// callee. `--query` and `--from` select only the entries of the root, and
+        /// only these entries give calls to follow. Without `--obfuscate`, the report shows the
+        /// values in clear. Agent IDs and agent type names are in clear in both cases. Use
+        /// `--html FILE` to view the report; `--serve` does not support it.
         #[arg(
             long,
             num_args = 0..=1,
             default_missing_value = "1",
             require_equals = true,
-            value_name = "DEPTH",
-            conflicts_with_all = ["html", "serve"],
-            hide = true
+            value_name = "DEPTH"
         )]
         pub follow_rpc: Option<u32>,
-        /// The largest number of agents that `--follow-rpc` exports, the root included. Default: 20.
+        /// The largest number of agents that `--follow-rpc` exports, the root included (default
+        /// 20, at most 100). The report lists the calls to the agents over it as not exported,
+        /// with the reason `limit`.
         #[arg(
             long,
             value_name = "N",
             requires = "follow_rpc",
-            value_parser = clap::value_parser!(u32).range(1..=100),
-            hide = true
+            value_parser = clap::value_parser!(u32).range(1..=100)
         )]
         pub max_agents: Option<u32>,
     }
@@ -3879,21 +3883,23 @@ mod test {
     }
 
     #[test]
-    fn oplog_follow_rpc_conflicts_with_html_and_serve() {
-        for extra in [vec!["--html", "report.html"], vec!["--serve"]] {
-            for obfuscate in [false, true] {
-                let mut args = vec!["--follow-rpc"];
-                args.extend(extra.iter().copied());
-                if obfuscate {
-                    args.push("--obfuscate");
-                }
-                let error = parse_oplog(&args).unwrap_err();
-                assert_eq!(
-                    error.kind(),
-                    clap::error::ErrorKind::ArgumentConflict,
-                    "{args:?}"
-                );
-            }
+    fn oplog_graph_flags_are_documented() {
+        let mut command = <GolemCliCommand as clap::CommandFactory>::command();
+        let oplog = command
+            .find_subcommand_mut("agent")
+            .and_then(|agent| agent.find_subcommand_mut("oplog"))
+            .expect("agent oplog");
+        let help = oplog.render_long_help().to_string();
+        for text in ["--follow-rpc[=<DEPTH>]", "--max-agents <N>"] {
+            assert!(help.contains(text), "{text} missing from:\n{help}");
+        }
+        let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [
+            "(default 20, at most 100)",
+            "with the reason `limit`",
+            "`--serve` does not support it",
+        ] {
+            assert!(words.contains(text), "{text} missing from:\n{help}");
         }
     }
 

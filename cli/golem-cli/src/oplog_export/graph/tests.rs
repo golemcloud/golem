@@ -1261,6 +1261,64 @@ async fn a_cut_callee_continues_the_walk_and_makes_the_report_incomplete() {
     assert_eq!(graph.reads_of(1).len(), 1);
 }
 
+/// The graph of a root with two followed calls, whose second callee is `1`.
+fn two_callees(failing_status: Option<u16>) -> Graph {
+    let graph = Graph::default();
+    graph.add(
+        ROOT,
+        vec![invoke(2, 1, 0x10), invoke(3, 2, 0x20), log(4, "after")],
+    );
+    graph.add(1, invocation(2, 1, 0x10));
+    graph.set(1, |a| a.status = failing_status);
+    graph.add(2, invocation(2, 2, 0x20));
+    graph
+}
+
+async fn export_page(graph: &Graph, path: &std::path::Path) -> anyhow::Result<(usize, usize)> {
+    use crate::command_handler::agent::oplog_export::{
+        CliGraphSink, GraphPrint, export_graph_page,
+    };
+    let environment_id = graph.agents.lock().unwrap()[&agent(ROOT)].environment;
+    let mut sink = CliGraphSink::new(GraphPrint::Nothing, true);
+    export_graph_page(
+        graph,
+        environment_id,
+        agent(ROOT),
+        ExportMode::Tokens(key()),
+        options(),
+        follow(1),
+        &mut sink,
+        Some(path),
+    )
+    .await
+}
+
+#[test]
+async fn failed_graph_export_leaves_html_file_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph.html");
+    std::fs::write(&path, b"OLD").unwrap();
+    let error = export_page(&two_callees(Some(500)), &path)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<OplogExportError>(),
+        Some(&OplogExportError::GraphReadsFailed { count: 1 })
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"OLD");
+    let files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(files, vec!["graph.html"]);
+
+    let (agents, entries) = export_page(&two_callees(None), &path).await.unwrap();
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html.contains(r#""agents":[{"agent":{"agent":{"agentId":""#));
+    assert_eq!(agents, 3);
+    assert!(entries > 3, "{entries}");
+}
+
 #[test]
 async fn an_unexpected_read_failure_fails_after_the_coverage() {
     let graph = Graph::default();

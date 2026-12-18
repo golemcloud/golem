@@ -391,7 +391,13 @@ pub const AGENT_OPLOG: &str = "Examples:
   golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")' --obfuscate
 
   # Write the obfuscated report into an HTML viewer and open it
-  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --obfuscate --html report.html --open";
+  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --obfuscate --html report.html --open
+
+  # Follow the agent calls one call deep, obfuscated, into an HTML viewer of every agent
+  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --obfuscate --follow-rpc --html graph.html
+
+  # Follow the agent calls two calls deep, with the values in clear, as JSON documents
+  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")' --follow-rpc=2";
 
 pub const AGENT_REVERT: &str = "Examples:
   # Undo the agent's last N invocations

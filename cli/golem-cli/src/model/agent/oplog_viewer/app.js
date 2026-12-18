@@ -82,15 +82,19 @@ function renderExportBanner(header, coverage) {
     header.keepShape && 'shape',
     header.keepErrorText && 'error text',
   ].filter(Boolean);
+  // A graph export without `--obfuscate` shows customer values in clear.
+  const obfuscated = header.obfuscate !== false;
   b.append(
     h(
       'div',
       null,
-      h('b', null, 'Obfuscated report'),
-      ' · customer values are tokens, equal only inside this ' +
-        (LIVE ? 'viewer process' : 'export') +
-        ' · kept: ' +
-        (kept.length ? kept.join(', ') : 'none') +
+      h('b', null, obfuscated ? 'Obfuscated report' : 'Report in clear'),
+      (obfuscated
+        ? ' · customer values are tokens, equal only inside this ' +
+          (LIVE ? 'viewer process' : 'export') +
+          ' · kept: ' +
+          (kept.length ? kept.join(', ') : 'none')
+        : ' · customer values are shown as recorded') +
         (header.filtered ? ' · filtered by a query' : '')
     )
   );
@@ -106,6 +110,9 @@ function renderExportBanner(header, coverage) {
       row.append(h('span', { class: 'muted' }, `… ${l.discovered - l.shown.length} more`));
     return row;
   };
+  // In a graph export, an item names its agent, and its index links open that agent.
+  const at = (x, i) =>
+    GRAPH ? [GRAPH.label(x.agentId), ' ', agentIndexLink(x.agentId, i)] : [indexLink(i)];
   b.append(
     list(
       LIVE ? 'omitted entries (loaded pages)' : 'omitted entries',
@@ -114,20 +121,28 @@ function renderExportBanner(header, coverage) {
         h(
           'span',
           null,
-          indexLink(x.index),
+          at(x, x.index),
           ` ${x.kind} · ${fmtBytes(x.size)} · ${x.reason === 'tooLarge' ? 'too large' : 'read failed'}`
         )
     ),
     list('results with an unknown Start', coverage.startUnknown, (x) =>
-      h('span', null, indexLink(x.index), ' ← ', indexLink(x.startIndex))
+      h(
+        'span',
+        null,
+        at(x, x.index),
+        ' ← ',
+        GRAPH ? agentIndexLink(x.agentId, x.startIndex) : indexLink(x.startIndex)
+      )
     ),
     list('RPC values without a schema', coverage.schemaLessRpcValues, (x) =>
-      h('span', null, indexLink(x.index), ' ' + x.path)
+      h('span', null, at(x, x.index), ' ' + x.path)
     ),
     list('host payloads with another type', coverage.hostTypeMismatches, (x) =>
-      h('span', null, indexLink(x.index), ' ' + x.direction)
+      h('span', null, at(x, x.index), ' ' + x.direction)
     )
   );
+  // The graph lists are fields of the coverage of a graph export.
+  if (GRAPH && coverage.followRpc) renderGraphCoverage(b, coverage, list);
   for (const note of coverage.notes || []) b.append(h('div', { class: 'muted' }, 'note: ' + note));
   if (coverage.incomplete)
     b.append(h('div', { class: 'err' }, 'Some entries are not in the report in full.'));
@@ -141,8 +156,261 @@ function initExport(doc) {
   state.exportHeader = doc.header || {};
   state.meta = exportMeta(state.exportHeader);
   state.openKeys.clear();
-  setEntries(normalize({ entries: exportEntries(doc.entries) }, { exportMode: true }));
+  if (Array.isArray(doc.agents)) {
+    GRAPH = buildGraph(doc.agents);
+    renderAgentPicker();
+    selectAgent(shownAgent(location.search));
+  } else setEntries(normalize({ entries: exportEntries(doc.entries) }, { exportMode: true }));
   renderExportBanner(state.exportHeader, doc.coverage || null);
+}
+
+// ---------------------------------------------------------------------------
+// Graph exports (`--follow-rpc --html`): one agent at a time, with chips for the links that
+// its entries record and for the paired callee invocations. The marks come only from the links
+// of the agents, never from the capped coverage lists.
+// ---------------------------------------------------------------------------
+let GRAPH = null;
+// The `Start` index of an `End` whose body the report holds.
+function reportEndStart(r) {
+  if (r.kind !== 'End' || !r.body || r.body.kind !== 'record') return null;
+  const f = r.body.fields.find((x) => x.name === 'startIndex');
+  return f && f.value && f.value.kind === 'number' ? f.value.value : null;
+}
+function buildGraph(agents) {
+  const idOf = (a) => a.agent.agent.agentId;
+  const labels = new Map(agents.map((a) => [idOf(a), agentLabel(a.agent.agent)]));
+  const position = new Map(agents.map((a, i) => [idOf(a), i]));
+  const marks = agents.map(() => new Map());
+  const mark = (i, index, m) => {
+    if (i == null) return;
+    const list = marks[i].get(index) || [];
+    if (!list.some((x) => x.key === m.key)) list.push(m);
+    marks[i].set(index, list);
+  };
+  agents.forEach((a, i) => {
+    const ends = new Map();
+    for (const r of a.entries) {
+      const start = reportEndStart(r);
+      if (start == null) continue;
+      if (!ends.has(start)) ends.set(start, []);
+      ends.get(start).push(r.index);
+    }
+    for (const link of a.links || []) {
+      const target = position.get(link.target);
+      mark(i, link.oplogIndex, {
+        key: `link ${link.kind} ${link.target}`,
+        type: 'link',
+        link,
+        target: link.notExported ? null : target,
+      });
+      const p = link.pairing;
+      if (p && p.kind === 'paired') {
+        const out = {
+          key: `paired ${link.target} ${p.calleeIndex}`,
+          type: 'paired',
+          link,
+          target,
+          index: p.calleeIndex,
+        };
+        mark(i, link.oplogIndex, out);
+        for (const end of ends.get(link.oplogIndex) || []) mark(i, end, out);
+        mark(target, p.calleeIndex, {
+          key: `caller ${idOf(a)} ${link.oplogIndex}`,
+          type: 'caller',
+          link,
+          target: i,
+          index: link.oplogIndex,
+        });
+      } else if (p && p.kind === 'notPaired')
+        mark(i, link.oplogIndex, { key: `notPaired ${link.target}`, type: 'notPaired', link });
+    }
+  });
+  const label = (id) => labels.get(id) || id;
+  return {
+    agents,
+    marks,
+    position,
+    selected: null,
+    label,
+    // The label in a chip: the agent type and the end of the UUID. The tooltip has it in full.
+    short: (id) => {
+      const full = label(id);
+      const tail = '…' + id.slice(-8);
+      return full.endsWith(']') ? full.slice(0, full.lastIndexOf('[') + 1) + tail + ']' : tail;
+    },
+  };
+}
+// The agent that the URL names: the URL keeps the shown agent, so a reload or a bookmark opens it
+// again. The root without one.
+function shownAgent(search) {
+  const shown = GRAPH.position.get(new URLSearchParams(search).get('agent'));
+  return shown == null ? 0 : shown;
+}
+function renderAgentPicker() {
+  const pick = h(
+    'select',
+    {
+      id: 'h-agentpick',
+      title: 'Exported agent',
+      'aria-label': 'Exported agent',
+      onchange: (ev) => selectAgent(Number(ev.target.value)),
+    },
+    GRAPH.agents.map((a, i) =>
+      h('option', { value: String(i) }, GRAPH.label(a.agent.agent.agentId))
+    )
+  );
+  $('header h1').after(pick);
+}
+// Shows the agent at `i` of the graph, and selects its entry at `index`, if any.
+function selectAgent(i, index) {
+  const a = GRAPH.agents[i];
+  if (!a) return;
+  if (GRAPH.selected !== i) {
+    if (GRAPH.selected != null) {
+      const url = new URL(location.href);
+      url.searchParams.set('agent', a.agent.agent.agentId);
+      url.hash = '';
+      history.replaceState(null, '', url);
+    }
+    GRAPH.selected = i;
+    $('#h-agentpick').value = String(i);
+    state.meta = Object.assign(exportMeta(state.exportHeader), {
+      agentId: GRAPH.label(a.agent.agent.agentId),
+    });
+    state.openKeys.clear();
+    setEntries(normalize({ entries: exportEntries(a.entries) }, { exportMode: true }));
+    document.title = 'Golem oplog · ' + agentLabel(state.exportHeader.root);
+  }
+  if (index != null) goTo(index);
+}
+// A link to the entry at `index` of the agent `agentId` of a graph export.
+function agentIndexLink(agentId, index) {
+  if (!GRAPH) return indexLink(index);
+  return h(
+    'button',
+    {
+      class: 'idxlink',
+      type: 'button',
+      onclick: (ev) => {
+        ev.stopPropagation();
+        const i = GRAPH.position.get(agentId);
+        if (i != null) selectAgent(i, index);
+        else toast('Agent ' + agentId + ' is not in this report');
+      },
+    },
+    '#' + index
+  );
+}
+// The chips of the entries at `indices` of the selected agent of a graph export.
+function graphChips(indices) {
+  if (!GRAPH) return [];
+  const marks = GRAPH.marks[GRAPH.selected];
+  const seen = new Set();
+  const out = [];
+  for (const index of indices)
+    for (const m of marks.get(index) || []) {
+      if (seen.has(m.key)) continue;
+      seen.add(m.key);
+      out.push(graphChip(m));
+    }
+  return out;
+}
+function graphChip(m) {
+  const go = (target, index, text, title) =>
+    target == null
+      ? h('span', { class: 'tag graph', title }, text)
+      : h(
+          'button',
+          {
+            class: 'tag graph go',
+            title,
+            'aria-label': title,
+            onclick: (ev) => {
+              ev.stopPropagation();
+              selectAgent(target, index);
+            },
+          },
+          text
+        );
+  const target = m.link.target;
+  switch (m.type) {
+    case 'link': {
+      const reason = m.link.notExported ? ` · not exported: ${m.link.notExported}` : '';
+      return go(
+        m.target,
+        null,
+        `${m.link.kind} → ${GRAPH.short(target)}${reason}`,
+        `${m.link.kind} → ${GRAPH.label(target)}${reason}` +
+          (m.target == null ? '' : ' · show this agent')
+      );
+    }
+    case 'paired':
+      return go(
+        m.target,
+        m.index,
+        `→ ${GRAPH.short(target)} #${m.index}`,
+        `→ ${GRAPH.label(target)} #${m.index} · go to the callee invocation`
+      );
+    case 'caller': {
+      const caller = GRAPH.agents[m.target].agent.agent.agentId;
+      return go(
+        m.target,
+        m.index,
+        `← ${GRAPH.short(caller)} #${m.index}`,
+        `← ${GRAPH.label(caller)} #${m.index} · go to the call in the caller`
+      );
+    }
+    default:
+      return h('span', { class: 'tag graph' }, 'not paired: ' + m.link.pairing.reason);
+  }
+}
+function renderGraphCoverage(b, graph, list) {
+  const label = (id) => GRAPH.label(id);
+  b.append(
+    h(
+      'div',
+      { class: 'cov' },
+      'followed RPC depth: ',
+      h('b', null, graph.followRpc.reached),
+      ' of ',
+      h('b', null, graph.followRpc.requested)
+    ),
+    list('truncated agents', graph.truncatedAgents, (x) =>
+      h(
+        'span',
+        null,
+        label(x.agentId),
+        ' ',
+        x.lastExportedIndex != null
+          ? ['to ', agentIndexLink(x.agentId, x.lastExportedIndex)]
+          : 'no entries',
+        ` (${x.reason})`
+      )
+    ),
+    list('links not exported', graph.notExported, (x) =>
+      h(
+        'span',
+        null,
+        label(x.sourceAgentId),
+        ' ',
+        agentIndexLink(x.sourceAgentId, x.oplogIndex),
+        ` ${x.kind} → ${label(x.target)} (${x.reason})`
+      )
+    ),
+    list('entries with unknown links', graph.linksUnknown, (x) =>
+      h('span', null, label(x.agentId), ' ', agentIndexLink(x.agentId, x.index), ' ' + x.kind)
+    ),
+    list('calls not paired', graph.notPaired, (x) =>
+      h(
+        'span',
+        null,
+        label(x.callerAgentId),
+        ' ',
+        agentIndexLink(x.callerAgentId, x.callerIndex),
+        ` (${x.reason})`
+      )
+    )
+  );
 }
 function docMeta(doc) {
   return {
@@ -603,6 +871,10 @@ function loadFile(file) {
     }
     EXPORT = false;
     hideExportBanner();
+    if (GRAPH) {
+      GRAPH = null;
+      $('#h-agentpick').remove();
+    }
     state.meta = { agentId: file.name };
     load(doc);
     toast(`Loaded ${n} entries from ${file.name}`);

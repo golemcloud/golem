@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::model::agent::oplog::AgentOplogEntryView;
+use crate::model::agent::oplog_export_view::OplogGraphAgent;
 use crate::oplog_export::model::{OplogExportCoverage, OplogExportHeader, ReportEntry};
 use anyhow::{Context, anyhow};
 use serde::Serialize;
@@ -128,6 +129,7 @@ pub struct OplogExportHtmlWriter {
     file: tempfile::NamedTempFile,
     suffix: &'static str,
     entries: usize,
+    graph: bool,
 }
 
 #[cfg(unix)]
@@ -188,6 +190,7 @@ impl OplogExportHtmlWriter {
             file,
             suffix,
             entries: 0,
+            graph: false,
         })
     }
 
@@ -200,23 +203,37 @@ impl OplogExportHtmlWriter {
 
     pub fn header(&mut self, header: &OplogExportHeader) -> anyhow::Result<()> {
         self.file.write_all(br#"{"mode":"export","header":"#)?;
-        self.write_json(header)?;
-        self.file.write_all(br#","entries":["#)?;
-        Ok(())
+        self.write_json(header)
     }
 
     pub fn entry(&mut self, entry: &ReportEntry) -> anyhow::Result<()> {
-        if self.entries > 0 {
-            self.file.write_all(b",")?;
-        }
+        self.file.write_all(if self.entries == 0 {
+            br#","entries":["#
+        } else {
+            b","
+        })?;
         self.write_json(entry)?;
         self.entries += 1;
         Ok(())
     }
 
+    /// Writes the agents of a graph export, each with its entries and links. A page holds either
+    /// the agents of a graph export or the entries of one agent.
+    pub fn agents(&mut self, agents: &[OplogGraphAgent]) -> anyhow::Result<()> {
+        self.file.write_all(br#","agents":"#)?;
+        self.write_json(&agents)?;
+        self.graph = true;
+        Ok(())
+    }
+
     /// Writes the coverage and the rest of the page, then replaces the target file.
     pub fn finish(mut self, coverage: &OplogExportCoverage) -> anyhow::Result<()> {
-        self.file.write_all(br#"],"coverage":"#)?;
+        if self.entries > 0 {
+            self.file.write_all(b"]")?;
+        } else if !self.graph {
+            self.file.write_all(br#","entries":[]"#)?;
+        }
+        self.file.write_all(br#","coverage":"#)?;
         self.write_json(coverage)?;
         self.file.write_all(b"}")?;
         self.file.write_all(self.suffix.as_bytes())?;
@@ -474,6 +491,82 @@ mod tests {
         assert!(!html.contains(DATA_PLACEHOLDER));
         assert!(!html.contains(TITLE_PLACEHOLDER));
         assert_eq!(files_in(path.parent().unwrap()), vec!["report.html"]);
+    }
+
+    #[test]
+    fn export_viewer_embeds_every_agent() {
+        use crate::oplog_export::model::{
+            Pairing, ReportAgentDocument, ReportAgentRef, ReportCallRef, ReportLink, ReportLinkKind,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.html");
+        let mut header = export_header();
+        header.root.agent_type = Some(golem_common::model::agent::AgentTypeName(
+            "Root<b>&\"".to_string(),
+        ));
+        let agent = |n: u128, agent_type: Option<&str>, depth: u32, indices: &[u64]| {
+            let agent_id = golem_common::model::AgentId::from_parts(0x2a, n);
+            OplogGraphAgent {
+                agent: ReportAgentDocument {
+                    agent: ReportAgentRef {
+                        agent_id,
+                        agent_type: agent_type
+                            .map(|t| golem_common::model::agent::AgentTypeName(t.to_string())),
+                    },
+                    depth,
+                    call: (depth > 0).then_some(ReportCallRef {
+                        caller_agent_id: header.root.agent_id,
+                        caller_index: 3,
+                    }),
+                },
+                entries: indices
+                    .iter()
+                    .map(|i| (*i, export_entry(*i, &format!("agent {n} entry {i}"))))
+                    .collect(),
+                links: vec![ReportLink {
+                    target: golem_common::model::AgentId::from_parts(0x2a, n + 1),
+                    oplog_index: indices[0],
+                    kind: ReportLinkKind::RpcInvoke,
+                    not_exported: None,
+                    pairing: Some(Pairing::Paired { callee_index: 2 }),
+                }],
+            }
+        };
+        let mut root = agent(0xab, None, 0, &[3, 4]);
+        root.agent.agent = header.root.clone();
+        let agents = vec![
+            root,
+            agent(0xac, Some("Relay"), 1, &[2, 5, 9]),
+            agent(0xad, None, 2, &[2]),
+        ];
+        let mut writer = OplogExportHtmlWriter::create(&path, &header.root.label()).unwrap();
+        writer.header(&header).unwrap();
+        writer.agents(&agents).unwrap();
+        writer
+            .finish(&OplogExportCoverage::new(vec!["a note".to_string()]))
+            .unwrap();
+        let html = std::fs::read_to_string(&path).unwrap();
+        assert!(html.contains(&format!(
+            "<title>Golem oplog · {}</title>",
+            escape_html_text(&header.root.label())
+        )));
+        assert!(!html.contains("<title>Golem oplog · Root<b>"));
+        let doc = embedded(&html);
+        assert_eq!(doc["mode"], "export");
+        assert_eq!(doc["header"], serde_json::to_value(&header).unwrap());
+        assert_eq!(doc["agents"], serde_json::to_value(&agents).unwrap());
+        assert_eq!(doc["agents"][1]["entries"][2]["index"], 9);
+        assert_eq!(doc["coverage"]["notes"][0], "a note");
+        for key in [
+            "agentId",
+            "componentName",
+            "componentId",
+            "query",
+            "entries",
+        ] {
+            assert!(doc.get(key).is_none(), "{key}");
+        }
+        assert_eq!(files_in(dir.path()), vec!["graph.html"]);
     }
 
     #[test]

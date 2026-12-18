@@ -526,6 +526,45 @@ header .tools {
 .tag.hint {
   color: var(--fg3);
 }
+.row .graphchips {
+  grid-column: 4 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tag.graph {
+  color: var(--c-invocation);
+  max-width: 60ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+button.idxlink {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline dotted;
+}
+button.tag.graph.go {
+  cursor: pointer;
+}
+button.tag.graph.go:hover,
+button.tag.graph.go:focus-visible {
+  border-color: currentColor;
+}
+#h-agentpick {
+  max-width: 72ch;
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--bg3);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 2px 4px;
+}
 .caret {
   display: inline-block;
   width: 14px;

@@ -74,7 +74,7 @@ use tracing::debug;
 pub(crate) use app::tool_middleware::ResolvedToolMiddlewareGrants;
 
 mod account;
-mod agent;
+pub(crate) mod agent;
 mod api;
 mod api_token;
 mod app;

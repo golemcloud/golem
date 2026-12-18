@@ -1399,6 +1399,20 @@ async fn graph_export(ctx: &TestContext, agent: &str, extra: &[&str]) -> Vec<Val
     outputs.stdout_json::<Value>()
 }
 
+/// The text output of a graph export of the root.
+async fn graph_text(ctx: &TestContext, extra: &[&str]) -> String {
+    let mut args = vec![cmd::AGENT, "oplog", GRAPH_ROOT];
+    args.extend(extra);
+    args.extend([flag::FORMAT, "text"]);
+    let outputs = ctx.cli(args).await;
+    assert!(outputs.success_or_dump());
+    outputs.stdout_text()
+}
+
+fn count_lines(text: &str, needle: &str) -> usize {
+    text.lines().filter(|line| line.contains(needle)).count()
+}
+
 /// The agents of the agent documents, each once, in the order of their first document.
 fn exported_agents(documents: &[Value]) -> Vec<String> {
     let mut agents = Vec::new();
@@ -1685,19 +1699,133 @@ async fn oplog_export_follows_the_agent_graph() {
     );
     assert_eq!(up.last().unwrap()["incomplete"], false);
 
-    // A graph export cannot write the single-agent HTML viewer or serve, and leaves the file.
-    let html = ctx.cwd_path_join("graph.html");
-    fs::write_str(&html, "unchanged").unwrap();
-    for extra in [
-        vec!["--html", html.to_str().unwrap()],
-        vec!["--serve", "--no-open"],
+    // The text output prints each agent with its label, its links and the marks of the call.
+    let root_label = format!("GraphRoot[{root}]");
+    let relay_label = format!("GraphRelay[{relay}]");
+    let leaf_label = format!("GraphLeaf[{leaf}]");
+    let call = link(&deep, &root, &relay, "rpcInvoke")["oplogIndex"]
+        .as_u64()
+        .unwrap();
+    let text = graph_text(&ctx, &["--obfuscate", "--follow-rpc=2"]).await;
+    for heading in [
+        format!("AGENT {root_label} (depth 0)"),
+        format!("AGENT {relay_label} (depth 1)"),
+        format!("AGENT {leaf_label} (depth 2)"),
     ] {
-        let mut args = vec![cmd::AGENT, "oplog", GRAPH_ROOT, "--follow-rpc"];
-        args.extend(extra.iter().copied());
-        let outputs = ctx.cli(args).await;
-        assert!(!outputs.success(), "{extra:?} must be rejected");
+        assert_eq!(count_lines(&text, &heading), 1, "{heading} in {text}");
     }
-    assert_eq!(fs::read_to_string(&html).unwrap(), "unchanged");
+    let paired = format!(
+        "link #{call} rpcInvoke → {relay_label}, paired → {relay_label} #{}",
+        relay_started[0]
+    );
+    assert_eq!(count_lines(&text, &paired), 1, "{paired} in {text}");
+    let called_as = format!("called as {relay_label} #{}", relay_started[0]);
+    assert_eq!(count_lines(&text, &called_as), 2, "{called_as} in {text}");
+    let called_by = format!("called by {root_label} #{call}");
+    assert_eq!(count_lines(&text, &called_by), 1, "{called_by} in {text}");
+    assert!(!text.contains("GraphRelay(\"relay\")"), "{text}");
+    assert!(!text.contains(MARKER), "{text}");
+    let shallow = graph_text(&ctx, &["--obfuscate", "--follow-rpc"]).await;
+    assert_eq!(
+        shallow
+            .lines()
+            .filter(|line| line.contains(&format!("rpcInvoke → {leaf_label}"))
+                || line.contains(&format!("rpcInvoke → {leaf}")))
+            .filter(|line| line.contains("not exported: depth, not paired: notExported"))
+            .count(),
+        1,
+        "{shallow}"
+    );
+    let unselected = graph_text(
+        &ctx,
+        &[
+            "--obfuscate",
+            "--follow-rpc",
+            "--query",
+            "no-such-entry-text",
+        ],
+    )
+    .await;
+    assert!(
+        unselected.contains("callees can be missing"),
+        "{unselected}"
+    );
+
+    // `--html` writes the page of every agent, obfuscated or in clear.
+    let html = ctx.cwd_path_join("graph.html");
+    let page = |extra: &[&str]| {
+        let mut args = vec![cmd::AGENT, "oplog", GRAPH_ROOT, "--follow-rpc=2"];
+        args.extend(extra.iter().copied());
+        args.extend(["--html", html.to_str().unwrap()]);
+        args.into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+    let forbidden = forbidden_texts(&ctx, GRAPH_ROOT).await;
+    let mut token_agents = None;
+    for keep in [&[][..], &["--keep-scalars"][..]] {
+        let mut extra = vec!["--obfuscate"];
+        extra.extend(keep);
+        let outputs = ctx.cli(page(&extra)).await;
+        assert!(outputs.success_or_dump());
+        let page_text = fs::read_to_string(&html).unwrap();
+        assert!(
+            page_text.contains(&format!("<title>Golem oplog · {root_label}</title>")),
+            "{keep:?}"
+        );
+        assert_no_leak(&page_text, &forbidden, &format!("graph page {keep:?}"));
+        let document = super::agents::embedded_oplog_viewer_document(&page_text);
+        let agents: Vec<&Value> = document["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|agent| &agent["agent"]["agent"])
+            .collect();
+        assert_eq!(
+            agents
+                .iter()
+                .map(|agent| agent["agentId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![root.as_str(), relay.as_str(), leaf.as_str()]
+        );
+        for key in ["agentId", "componentName", "componentId", "entries"] {
+            assert!(document.get(key).is_none(), "{key}");
+        }
+        token_agents = Some(document["agents"].clone());
+    }
+    let outputs = ctx.cli(page(&[])).await;
+    assert!(outputs.success_or_dump());
+    let raw_page = fs::read_to_string(&html).unwrap();
+    assert!(raw_page.contains(MARKER));
+    let raw_agents = super::agents::embedded_oplog_viewer_document(&raw_page)["agents"].clone();
+    let graph_of = |agents: &Value| -> Vec<(Value, Value)> {
+        agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|agent| (agent["agent"].clone(), agent["links"].clone()))
+            .collect()
+    };
+    assert_eq!(graph_of(&raw_agents), graph_of(&token_agents.unwrap()));
+
+    // `--serve` refuses `--follow-rpc` before it reads or serves.
+    let outputs = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            GRAPH_ROOT,
+            "--follow-rpc",
+            "--serve",
+            "--no-open",
+        ])
+        .await;
+    assert!(!outputs.success());
+    assert!(
+        outputs.stderr_text().contains(
+            "`--serve` does not support `--follow-rpc`. Use `--html FILE` to view a graph export."
+        ),
+        "{}",
+        outputs.stderr_text()
+    );
+    assert!(!outputs.stdout_text().contains("Serving"));
 
     // A relay that was deleted and created again is not the one that the root reached.
     let outputs = ctx

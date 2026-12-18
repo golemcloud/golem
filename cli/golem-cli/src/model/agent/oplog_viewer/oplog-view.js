@@ -288,6 +288,9 @@ function renderNodeEl(n, prev) {
       h('span', { class: 'right' }, ...right)
     );
   }
+  // The chips of a graph export go on a line of their own, so that the summary keeps its width.
+  const chips = e ? graphChips(n.end ? [e.index, n.end.index] : [e.index]) : [];
+  if (chips.length) row.append(h('span', { class: 'graphchips' }, ...chips));
   el.append(row);
   if (e) prev.ts = e.ts;
   row.addEventListener('click', (ev) => {
