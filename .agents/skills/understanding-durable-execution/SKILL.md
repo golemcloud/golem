@@ -285,6 +285,13 @@ reclaimed bytes but the reservation still does not fit, admission re-checks the 
 every 10 ms until one 150 ms deadline after the eviction, without evicting again. A rejected
 start then backs off for `acquire_retry_delay`; a memory grow (`ActiveAgents::try_acquire`) can
 await the same window but has no backoff loop, and its rejection traps with `WorkerOutOfMemory`.
+Each victim's stop (`stop_if_evictable`: fence entity admission, stop, then reopen or restart)
+runs in its own task, so a caller that cancels the admission, such as a durable-stream attempt
+whose deadline passed, cannot leave the victim fenced or half stopped. A durable-stream attempt
+checks its deadline again after admission returns, before it reads the result or charges HTTP
+quota, because `timeout_at` polls admission before its timer. A tool attachment write keeps one
+memory reservation while it stays accepted, so a consumed chunk or Pending → Live does not start
+its admission again.
 Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`).

@@ -459,7 +459,19 @@ async fn evict_at_most_memory<Ctx: WorkerCtx>(
         candidates.into_iter().take(planned_stops)
     {
         debug!("Trying to stop {target_class:?} {agent_id} to free up memory");
-        if worker.stop_if_evictable(target_class).await {
+        // The stop fences the victim's entity admission before it unloads, then reopens or
+        // restarts it. It runs in its own task so that cancelling the admission that asked for
+        // it, as a timed-out or interrupted caller does, cannot leave the victim half stopped.
+        let stop = tokio::spawn(async move { worker.stop_if_evictable(target_class).await });
+        let stopped = match stop.await {
+            Ok(stopped) => stopped,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // Only a runtime shutdown cancels the stop task; no further stop can run.
+                Err(_) => return freed,
+            },
+        };
+        if stopped {
             debug!("Stopped {target_class:?} {agent_id} to free up {mem} memory");
             crate::metrics::workers::record_worker_eviction(match priority {
                 EvictionPriority::Idle => "LoadedIdle",
