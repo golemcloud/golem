@@ -226,6 +226,7 @@ impl Oplog {
                     },
                     scope_card_id: None,
                 },
+                ancestors: vec![],
             },
         ))
     }
@@ -398,6 +399,7 @@ impl Oplog {
             remote_agent_type: None,
             remote_agent_parameters: None,
             scope_card: None,
+            ancestors: Default::default(),
         });
         self.start(
             function_name,

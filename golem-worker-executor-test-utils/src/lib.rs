@@ -11034,6 +11034,7 @@ impl RpcDecorator for FailingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
@@ -11060,6 +11061,7 @@ impl RpcDecorator for FailingRpc {
                     self_env,
                     self_stack,
                     caller,
+                    ancestors,
                     config,
                     auth_ctx,
                     scope_card,
@@ -11135,6 +11137,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -11149,6 +11152,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -11167,6 +11171,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -11183,6 +11188,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -11205,6 +11211,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
@@ -11226,6 +11233,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 scope_card,
@@ -11247,6 +11255,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -11264,6 +11273,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
             )
@@ -11322,6 +11332,7 @@ impl RpcDecorator for WakeRecording {
         inner: &dyn Rpc,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -11335,7 +11346,7 @@ impl RpcDecorator for WakeRecording {
             std::future::pending::<()>().await;
         }
         inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 }

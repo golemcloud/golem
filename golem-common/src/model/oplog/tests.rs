@@ -1081,12 +1081,17 @@ fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
     .into_iter()
     .enumerate()
     .map(|(index, kind)| {
-        CreateRequest::new(
+        let request = CreateRequest::new(
             kind,
             (index % 2 == 0).then(|| IdempotencyKey::new(format!("create-{index}"))),
             creator.clone(),
             &creator_context,
-        )
+        );
+        if index % 2 == 1 {
+            request.with_ancestors(sample_ancestors())
+        } else {
+            request
+        }
     })
     .cycle();
     let recorded = requests.next().unwrap();
@@ -1734,6 +1739,7 @@ fn cancelled_serialization_poem_serde_equivalence() {
 #[test]
 fn agent_invocation_started_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        ancestors: vec![],
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
         invocation: PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
@@ -2052,6 +2058,7 @@ fn exited_serialization_poem_serde_equivalence() {
 #[test]
 fn agent_invocation_started_with_initialization_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        ancestors: vec![],
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
         invocation: PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
@@ -2090,6 +2097,7 @@ fn agent_invocation_started_with_initialization_serialization_poem_serde_equival
 #[test]
 fn pending_agent_invocation_with_initialization_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+        ancestors: vec![],
         timestamp: Timestamp::now_utc().rounded(),
         not_before: None,
         invocation: PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
@@ -2121,6 +2129,7 @@ fn pending_agent_invocation_with_initialization_serialization_poem_serde_equival
 #[test]
 fn pending_worker_invocation_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+        ancestors: vec![],
         timestamp: Timestamp::now_utc().rounded(),
         not_before: Some(Timestamp::from(123_456)),
         invocation: PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
@@ -2413,6 +2422,8 @@ fn pending_invocation_deadline_raw_and_public_roundtrips() {
             trace_id: TraceId::generate(),
             trace_states: vec![],
             invocation_context: vec![],
+            ancestors: Box::new(sample_ancestors()),
+            caller_waits: true,
         };
         assert!(raw.is_hint());
         let bytes = crate::serialization::serialize(&raw).unwrap();
@@ -2432,6 +2443,7 @@ fn pending_invocation_deadline_raw_and_public_roundtrips() {
         assert_eq!(raw, decoded);
 
         let public = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: sample_ancestors().to_public(),
             timestamp: raw.timestamp(),
             not_before,
             invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
@@ -2503,6 +2515,8 @@ fn request_entries_keep_their_operation_outside_the_payload() {
             trace_id: TraceId::generate(),
             trace_states: vec![],
             invocation_context: vec![],
+            ancestors: Default::default(),
+            caller_waits: true,
         };
         let decoded: OplogEntry =
             crate::serialization::deserialize(&crate::serialization::serialize(&pending).unwrap())
@@ -3514,6 +3528,7 @@ fn invocation_wallet_pin_protobuf_roundtrip_and_required_validation() {
             pinned_card_ids: pinned_card_ids.clone(),
             scope_card_id: Some(scope_card_id),
         }),
+        ancestors: Box::new(sample_ancestors()),
     };
 
     let mut raw_proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
@@ -3523,8 +3538,10 @@ fn invocation_wallet_pin_protobuf_roundtrip_and_required_validation() {
             wallet_pin,
             operation,
             payload,
+            ancestors,
             ..
         } => {
+            assert_eq!(*ancestors, sample_ancestors());
             let payload = match payload {
                 OplogPayload::Inline(payload) => *payload,
                 OplogPayload::SerializedInline { bytes, .. } => {
@@ -3571,6 +3588,7 @@ fn invocation_wallet_pin_protobuf_roundtrip_and_required_validation() {
     assert!(OplogEntry::try_from(raw_proto).is_err());
 
     let public_entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        ancestors: vec![],
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(1).into(),
         invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
@@ -4544,6 +4562,7 @@ fn claim_sets_beyond_serde_json_value() -> Vec<String> {
 
 fn started_entry_with_caller(caller: PublicCaller) -> PublicOplogEntry {
     PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        ancestors: vec![],
         timestamp: Timestamp::from(2_000),
         invocation_id: Uuid::from_u128(1).into(),
         invocation: public_invocations_with_caller(caller)
@@ -4732,6 +4751,7 @@ fn oplog_search_matches_the_caller_pair_but_never_claims() {
     for claims in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
         let caller = PublicCaller::new(&Caller::entry(bob.clone()), claims);
         let started = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: vec![],
             timestamp: Timestamp::from(2_000),
             invocation_id: Uuid::from_u128(1).into(),
             invocation: public_invocations_with_caller(caller.clone())
@@ -4747,6 +4767,7 @@ fn oplog_search_matches_the_caller_pair_but_never_claims() {
             },
         });
         let pending = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: vec![],
             timestamp: Timestamp::from(2_000),
             not_before: None,
             invocation: public_invocations_with_caller(caller)
@@ -4908,6 +4929,7 @@ fn public_manual_update_round_trips_the_requester() {
         assert_eq!(invocation.caller(), None);
 
         let entry = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: vec![],
             timestamp: Timestamp::now_utc().rounded(),
             not_before: None,
             invocation: invocation.clone(),
@@ -4958,6 +4980,7 @@ fn oplog_search_matches_the_requester_pair_but_never_claims() {
         });
         let queued_manual_update =
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+                ancestors: vec![],
                 timestamp: Timestamp::from(2_000),
                 not_before: None,
                 invocation: PublicAgentInvocation::ManualUpdate(
@@ -5383,6 +5406,7 @@ fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
                 timestamp: Timestamp::from(2_000),
                 not_before: None,
                 invocation,
+                ancestors: vec![],
             })
         })
         .collect();
@@ -5404,6 +5428,7 @@ fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
                     requester: caller,
                 },
             ),
+            ancestors: vec![],
         }),
     ];
     let mut expected = public_control_records(&first);
@@ -5415,4 +5440,29 @@ fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
         .filter(|entry| entry.matches(&query))
         .collect();
     assert_eq!(selected, expected);
+}
+
+/// Two agents, one with an invocation and agent work, so a decoder that drops an agent, an
+/// invocation or the agent-work case fails the comparison.
+fn sample_ancestors() -> crate::base_model::InvocationAncestors {
+    use crate::base_model::{AgentId, AncestorInvocation, InvocationId};
+    let a = AgentId(Uuid::from_u128(0xa));
+    let b = AgentId(Uuid::from_u128(0xb));
+    [
+        (
+            a,
+            AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(0x1))),
+        ),
+        (a, AncestorInvocation::AgentWork),
+        (
+            b,
+            AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(0x2))),
+        ),
+        (
+            b,
+            AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(0x3))),
+        ),
+    ]
+    .into_iter()
+    .collect()
 }

@@ -547,6 +547,7 @@ impl WorkerClient for RecordingWorkerClient {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        _ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
         _invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -577,6 +578,7 @@ impl WorkerClient for RecordingWorkerClient {
         auth: AuthCtx,
         _: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        _ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         _: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)> {
@@ -953,6 +955,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: AccountId,
         auth: AuthCtx,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        _ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         _: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         _: Option<AgentFingerprint>,
         _requires_own_record: bool,

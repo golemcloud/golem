@@ -37,12 +37,15 @@ use crate::worker::target::ResolvedTarget;
 use crate::workerctx::InvocationContextManagement;
 use crate::workerctx::WorkerCtx;
 use anyhow::Error;
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::AgentId;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::NamedRetryPolicy;
 use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
+use golem_common::model::PredicateValue;
+use golem_common::model::RetryProperties;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::InvocationFreshnessDisposition;
@@ -75,8 +78,33 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
         | InternalRpcError::RemoteAgentError { .. }
         | InternalRpcError::Conflict { .. }
         | InternalRpcError::Cancelled { .. }
-        | InternalRpcError::CannotCancelRunning { .. } => HostFailureKind::Permanent,
-        InternalRpcError::RemoteInternalError { .. } => HostFailureKind::Transient,
+        | InternalRpcError::CannotCancelRunning { .. }
+        | InternalRpcError::ReentrantCall { .. } => HostFailureKind::Permanent,
+        InternalRpcError::RemoteInternalError { .. }
+        | InternalRpcError::PendingBoundFull { .. } => HostFailureKind::Transient,
+    }
+}
+
+/// The least delay before a call that failed with `err` is sent again: the target's
+/// `Retry-After` when its pending bound was full, which raises the retry policy's delay.
+pub fn rpc_retry_floor(err: &InternalRpcError) -> std::time::Duration {
+    match err {
+        InternalRpcError::PendingBoundFull { retry_after, .. } => *retry_after,
+        _ => std::time::Duration::ZERO,
+    }
+}
+
+/// Adds the retry properties that describe `err`. A full pending bound sets `status-code` to
+/// 429 and `error-kind` to `pending-bound-full`, so a retry policy can select the back pressure
+/// of the target, for example to retry it without a limit.
+pub fn add_rpc_error_retry_properties(err: &InternalRpcError, properties: &mut RetryProperties) {
+    if let InternalRpcError::PendingBoundFull { .. } = err {
+        properties
+            .set("status-code", PredicateValue::Integer(429))
+            .set(
+                "error-kind",
+                PredicateValue::Text("pending-bound-full".to_string()),
+            );
     }
 }
 
@@ -238,6 +266,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
     created_by: AccountId,
     agent_id: AgentId,
     caller: Caller,
+    ancestors: InvocationAncestors,
     env: Vec<(String, String)>,
     config: Vec<AgentConfigEntryDto>,
     stack: InvocationContextStack,
@@ -282,6 +311,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
         let created_by = created_by;
         let agent_id = agent_id;
         let caller = caller.clone();
+        let ancestors = ancestors.clone();
         let env = env.clone();
         let stack = stack.clone();
         let auth_ctx = auth_ctx.clone();
@@ -300,6 +330,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                         created_by,
                         &agent_id,
                         &caller,
+                        &ancestors,
                         &target_activation.env,
                         stack.clone(),
                         target_activation.config,
@@ -327,6 +358,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                 &env,
                 stack,
                 &caller,
+                &ancestors,
                 config,
                 &auth_ctx,
                 scope_card,
@@ -375,6 +407,15 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                     crate::durable_host::durability::in_task_retry_loop(
                         task_ctx,
                         classify_rpc_task_error,
+                        |error| match error {
+                            RpcTaskError::Rpc(error) => rpc_retry_floor(error),
+                            RpcTaskError::Host(_) => std::time::Duration::ZERO,
+                        },
+                        |error, properties| {
+                            if let RpcTaskError::Rpc(error) = error {
+                                add_rpc_error_retry_properties(error, properties);
+                            }
+                        },
                         invoke,
                         || {
                             execution_status
@@ -424,6 +465,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     auth_ctx: AuthCtx,
     caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
+    ancestors: InvocationAncestors,
 ) -> RpcTask {
     let retry_params = {
         ctx.state.enrich_retry_properties(&mut retry_properties);
@@ -460,6 +502,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
         ctx.created_by(),
         *ctx.agent_id(),
         caller,
+        ancestors,
         env,
         config,
         ctx.clone_as_inherited_stack(span_id),
@@ -545,6 +588,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     auth_ctx: AuthCtx,
     caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
+    ancestors: InvocationAncestors,
 ) -> RpcTask {
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
@@ -575,6 +619,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                             created_by,
                             &agent_id,
                             &caller,
+                            &ancestors,
                             &target_activation.env,
                             stack.clone(),
                             target_activation.config,
@@ -607,6 +652,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                         &env,
                         stack,
                         &caller,
+                        &ancestors,
                         config,
                         &auth_ctx,
                         scope_card,
@@ -692,6 +738,8 @@ where
     }
     // The same properties the background task resolved its policy with.
     accessor.with(|mut access| access.get().state.enrich_retry_properties(&mut properties));
+    add_rpc_error_retry_properties(error, &mut properties);
+    handle.raise_next_retry_delay_to(rpc_retry_floor(error));
     let decision = handle
         .try_trigger_retry_or_loop_context(
             accessor,

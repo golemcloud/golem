@@ -140,6 +140,7 @@ async fn native_failed_cleanup(
         callers::anonymous(),
         InvocationFreshnessDisposition::MayExist,
         CreateIntent::Create {
+            ancestors: Default::default(),
             owner: NewOwner::keyed(component.id, name.clone()),
             idempotency_key: None,
             exclusive: false,
