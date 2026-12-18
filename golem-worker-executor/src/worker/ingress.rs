@@ -1545,14 +1545,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     (ancestors_here, operation)
                 });
             // Advisory: refuses a request to a full agent before its payload is uploaded, so
-            // retries against a full agent upload nothing. The append job decides. A request
-            // whose call tree lists the agent is never refused for the bound.
+            // retries against a full agent upload nothing. The append job decides, so the
+            // published status is enough here: waiting for the state actor's current status
+            // would queue every request behind the commits in flight. A request whose call tree
+            // lists the agent is never refused for the bound.
             if let Some((ancestors_here, _)) = &admission_request
                 && ancestors_here.is_empty()
             {
                 let limits = &self.deps.config().limits;
                 if super::invocation_loop::pending_bound_full(
-                    &*self.state_actor.try_status().await?,
+                    &self.last_known_status.load(),
                     limits.max_pending_invocations_per_agent,
                     Timestamp::now_utc(),
                 ) {
