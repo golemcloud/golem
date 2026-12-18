@@ -480,6 +480,7 @@ async fn a_tool_starter_is_the_tool_and_its_original_user(
                     allow_streams: false,
                     invocation_context: InvocationContextStack::fresh(),
                     caller: starter.clone(),
+                    parent_invocation: None,
                     scope_card: None,
                 },
                 Timestamp::now() + SCHEDULED_LATER,

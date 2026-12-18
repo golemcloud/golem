@@ -122,6 +122,7 @@ async fn queued_methods_validate_against_the_selected_update_revision(
         input: data_value!().value().clone().try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller: Caller::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     };
     let removed = invocation("revision_one_only");
@@ -310,6 +311,7 @@ async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
             input: data_value!().into_parts().1.try_into().unwrap(),
             allow_streams: false,
             invocation_context: InvocationContextStack::fresh(),
+            parent_invocation: None,
             caller: callers::agent_in(
                 worker_id.agent_id,
                 AgentTypeName("SnapshotUpdateTest".to_string()),

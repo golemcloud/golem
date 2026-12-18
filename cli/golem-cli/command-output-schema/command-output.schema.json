@@ -8111,6 +8111,13 @@
       },
       "additionalProperties": false
     },
+    "PublicParentInvocation": {
+      "description": "The invocation whose code made the call that requested an invocation.",
+      "oneOf": [
+        { "type": "object", "required": ["type", "invocationId"], "properties": { "type": { "const": "Invocation" }, "invocationId": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "agentId"], "properties": { "type": { "const": "AgentWork" }, "agentId": { "$ref": "#/definitions/AgentId" } }, "additionalProperties": false }
+      ]
+    },
     "PublicAgentAncestors": {
       "type": "object",
       "required": ["agentId", "invocationIds", "agentWork"],
@@ -9233,20 +9240,20 @@
     },
     "PublicAgentInvocationAgentInitialization": {
       "type": "object",
-      "required": ["type", "invocationId", "constructorParameters", "traceId", "traceStates", "invocationContext", "caller"],
-      "properties": { "type": { "const": "AgentInitialization" }, "invocationId": { "type": "string" }, "constructorParameters": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
+      "required": ["type", "invocationId", "constructorParameters", "traceId", "traceStates", "invocationContext", "caller", "parentInvocation"],
+      "properties": { "type": { "const": "AgentInitialization" }, "invocationId": { "type": "string" }, "constructorParameters": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" }, "parentInvocation": { "anyOf": [{ "$ref": "#/definitions/PublicParentInvocation" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicAgentInvocationAgentMethodInvocation": {
       "type": "object",
-      "required": ["type", "invocationId", "methodName", "functionInput", "traceId", "traceStates", "invocationContext", "caller"],
-      "properties": { "type": { "const": "AgentMethodInvocation" }, "invocationId": { "type": "string" }, "methodName": { "type": "string" }, "functionInput": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
+      "required": ["type", "invocationId", "methodName", "functionInput", "traceId", "traceStates", "invocationContext", "caller", "parentInvocation"],
+      "properties": { "type": { "const": "AgentMethodInvocation" }, "invocationId": { "type": "string" }, "methodName": { "type": "string" }, "functionInput": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" }, "parentInvocation": { "anyOf": [{ "$ref": "#/definitions/PublicParentInvocation" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicAgentInvocationExternalTool": {
       "type": "object",
-      "required": ["type", "invocationId", "toolName", "commandPath", "input", "traceId", "traceStates", "invocationContext", "caller"],
-      "properties": { "type": { "const": "ExternalTool" }, "invocationId": { "type": "string" }, "toolName": { "type": "string" }, "commandPath": { "type": "array", "items": { "type": "string" } }, "input": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
+      "required": ["type", "invocationId", "toolName", "commandPath", "input", "traceId", "traceStates", "invocationContext", "caller", "parentInvocation"],
+      "properties": { "type": { "const": "ExternalTool" }, "invocationId": { "type": "string" }, "toolName": { "type": "string" }, "commandPath": { "type": "array", "items": { "type": "string" } }, "input": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" }, "parentInvocation": { "anyOf": [{ "$ref": "#/definitions/PublicParentInvocation" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicCaller": {

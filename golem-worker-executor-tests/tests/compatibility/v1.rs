@@ -246,6 +246,7 @@ fn standalone_tool_create_roundtrips() {
             kind: CreateRequestKind::GetOrCreate,
             idempotency_key: Some(IdempotencyKey::new(invocation_id.to_string())),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             trace_id: TraceId::from_string("00112233445566778899aabbccddeeff").unwrap(),
             trace_states: vec![],
             invocation_context: vec![],

@@ -19689,6 +19689,11 @@ components:
               $ref: '#/components/schemas/PublicSpanData'
         caller:
           $ref: '#/components/schemas/PublicCaller'
+        parentInvocation:
+          description: The invocation whose code made the call; absent for a request from outside Golem.
+          allOf:
+          - $ref: '#/components/schemas/PublicParentInvocation'
+          - description: The invocation whose code made the call; absent for a request from outside Golem.
       required:
       - invocationId
       - constructorParameters
@@ -20032,6 +20037,11 @@ components:
               $ref: '#/components/schemas/PublicSpanData'
         caller:
           $ref: '#/components/schemas/PublicCaller'
+        parentInvocation:
+          description: The invocation whose code made the call; absent for a request from outside Golem.
+          allOf:
+          - $ref: '#/components/schemas/PublicParentInvocation'
+          - description: The invocation whose code made the call; absent for a request from outside Golem.
       required:
       - invocationId
       - methodName
@@ -22270,6 +22280,11 @@ components:
               $ref: '#/components/schemas/PublicSpanData'
         caller:
           $ref: '#/components/schemas/PublicCaller'
+        parentInvocation:
+          description: The invocation whose code made the call; absent for a request from outside Golem.
+          allOf:
+          - $ref: '#/components/schemas/PublicParentInvocation'
+          - description: The invocation whose code made the call; absent for a request from outside Golem.
       required:
       - invocationId
       - toolName
@@ -25434,6 +25449,63 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/PublicOplogEntryWithIndex'
+    PublicParentAgentWork:
+      title: PublicParentAgentWork
+      description: A snapshot save, a snapshot load or one of their hooks of the agent.
+      type: object
+      properties:
+        agentId:
+          type: string
+          format: uuid
+      required:
+      - agentId
+    PublicParentInvocation:
+      description: The invocation whose code made the call that requested an invocation.
+      discriminator:
+        propertyName: type
+        mapping:
+          Invocation: '#/components/schemas/PublicParentInvocation_PublicParentInvocationId'
+          AgentWork: '#/components/schemas/PublicParentInvocation_PublicParentAgentWork'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/PublicParentInvocation_PublicParentInvocationId'
+      - $ref: '#/components/schemas/PublicParentInvocation_PublicParentAgentWork'
+    PublicParentInvocationId:
+      title: PublicParentInvocationId
+      description: An invocation of an agent or of a standalone tool.
+      type: object
+      properties:
+        invocationId:
+          description: '`<agent ID>.<UUID>`, or `<tool name>.<UUID>` for a standalone tool invocation.'
+          type: string
+      required:
+      - invocationId
+    PublicParentInvocation_PublicParentAgentWork:
+      description: The invocation whose code made the call that requested an invocation.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: AgentWork
+            type: string
+            enum:
+            - AgentWork
+        required:
+        - type
+      - $ref: '#/components/schemas/PublicParentAgentWork'
+    PublicParentInvocation_PublicParentInvocationId:
+      description: The invocation whose code made the call that requested an invocation.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Invocation
+            type: string
+            enum:
+            - Invocation
+        required:
+        - type
+      - $ref: '#/components/schemas/PublicParentInvocationId'
     PublicPrincipal:
       description: The public form of one principal, with the details that Golem verified for it.
       discriminator:

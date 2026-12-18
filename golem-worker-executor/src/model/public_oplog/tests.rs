@@ -3974,6 +3974,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
         allow_streams: false,
         input: AgentMethodInput::PublicJson(input.clone()),
         caller: Caller::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     }
     .into_stored();
@@ -5377,6 +5378,7 @@ fn invocation_payloads_with_caller(
                 .unwrap(),
             allow_streams: false,
             caller: caller.clone(),
+            parent_invocation: None,
             scope_card: None,
         },
         AgentInvocationPayload::ExternalTool {
@@ -5393,6 +5395,7 @@ fn invocation_payloads_with_caller(
             stderr: false,
             activation: Box::new(external_tool_activation(&tool_name)),
             caller: caller.clone(),
+            parent_invocation: None,
             scope_card: None,
             env_overlay: Default::default(),
         },
@@ -6031,6 +6034,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
             .unwrap(),
         allow_streams: false,
         caller: bob,
+        parent_invocation: None,
         scope_card: None,
     }
     .into_stored();

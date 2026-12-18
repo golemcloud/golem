@@ -715,6 +715,7 @@ fn a_give_up_after_the_result_records_an_exhausted_retry_state() {
                                 .unwrap(),
                             allow_streams: false,
                             caller: golem_common::model::caller::Caller::anonymous(),
+                            parent_invocation: None,
                             scope_card: None,
                         },
                     )),

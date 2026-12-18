@@ -110,6 +110,7 @@ async fn complete_cancel_and_evict(
         input: data_value!(amount).into_parts().1.try_into().unwrap(),
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
+        parent_invocation: None,
         caller: callers::agent_in(
             owner.agent_id,
             AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -287,6 +288,7 @@ async fn a_handle_in_another_real_environment_cannot_find_or_create_the_original
             input: data_value!().into_parts().1.try_into().unwrap(),
             allow_streams: false,
             invocation_context: InvocationContextStack::fresh(),
+            parent_invocation: None,
             caller: callers::agent_in(
                 target.agent_id,
                 AgentTypeName("ScheduledInvocationServer".to_string()),
@@ -404,6 +406,7 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
             input: data_value!(promise).into_parts().1.try_into().unwrap(),
             allow_streams: false,
             invocation_context: InvocationContextStack::fresh(),
+            parent_invocation: None,
             caller: callers::agent_in(
                 target.agent_id,
                 AgentTypeName("RpcBlockingCounter".to_string()),
@@ -591,6 +594,7 @@ async fn fail_and_evict(
             .unwrap(),
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
+        parent_invocation: None,
         caller: callers::agent_in(
             owner.agent_id,
             AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -1227,6 +1231,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
         caller: caller.clone(),
+        parent_invocation: None,
         scope_card: None,
     };
     let worker = executor.active_agent(&target).await.unwrap().primary();

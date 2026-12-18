@@ -2786,6 +2786,7 @@ async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them(
                 .unwrap(),
                 allow_streams: false,
                 caller: bob.clone(),
+                parent_invocation: None,
                 scope_card: None,
             },
         )),

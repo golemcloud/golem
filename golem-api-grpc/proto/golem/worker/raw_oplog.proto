@@ -217,6 +217,7 @@ message RawCreateRequest {
   repeated string trace_states = 5;
   repeated RawSpanData invocation_context = 6;
   InvocationAncestors ancestors = 8;
+  optional ParentInvocation parent_invocation = 9;
 }
 
 message RawStartParameters {

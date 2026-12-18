@@ -283,6 +283,7 @@ async fn remote_schedule(
             .unwrap(),
             allow_streams: false,
             invocation_context: InvocationContextStack::fresh(),
+            parent_invocation: None,
             caller: Caller {
                 original: crate::test_callers::user_principal(),
                 immediate: crate::test_callers::agent_principal(scheduler),

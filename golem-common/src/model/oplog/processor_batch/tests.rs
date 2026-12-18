@@ -116,6 +116,7 @@ fn method_payload(caller: Caller) -> StoredAgentInvocationPayload {
             .unwrap(),
         allow_streams: false,
         caller,
+        parent_invocation: None,
         scope_card: None,
     }
 }
@@ -590,6 +591,7 @@ fn every_kind_of_invocation_loses_the_users_claims() {
         StoredAgentInvocationPayload::AgentInitialization {
             input: SchemaValue::Record { fields: Vec::new() },
             caller: sample_caller(),
+            parent_invocation: None,
         },
         method_payload(sample_caller()),
         StoredAgentInvocationPayload::ExternalTool {
@@ -604,6 +606,7 @@ fn every_kind_of_invocation_loses_the_users_claims() {
             stderr: false,
             activation: Box::new(tool_activation()),
             caller: sample_caller(),
+            parent_invocation: None,
             scope_card: None,
             env_overlay: Default::default(),
         },
@@ -1001,6 +1004,7 @@ fn a_standalone_tool_reaches_a_processor_without_its_pinned_installation_paramet
             stderr: false,
             activation: Box::new(pinned_activation()),
             caller: Caller::entry(account_principal()),
+            parent_invocation: None,
             scope_card: None,
             env_overlay: Default::default(),
         },
@@ -1110,6 +1114,7 @@ fn every_carrier_of_a_tool_activation_reaches_a_processor_without_its_pinned_ins
         stderr: false,
         activation: Box::new(activation.clone()),
         caller: Caller::entry(account_principal()),
+        parent_invocation: None,
         scope_card: None,
         env_overlay: Default::default(),
     };

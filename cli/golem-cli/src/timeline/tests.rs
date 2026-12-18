@@ -96,6 +96,7 @@ fn method(id: u128, name: &str) -> PublicAgentInvocation {
         trace_states: vec![],
         invocation_context: vec![],
         caller: account(1),
+        parent_invocation: None,
     })
 }
 
