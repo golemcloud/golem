@@ -58,6 +58,8 @@ paths:
     get:
       tags:
       - HealthCheck
+      summary: Get the software version and server ID
+      description: The server ID is the installation's persisted Golem issuer. No credentials are required.
       responses:
         '200':
           description: ''
@@ -25665,8 +25667,11 @@ components:
       title: VersionInfo
       required:
       - version
+      - serverId
       properties:
         version:
+          type: string
+        serverId:
           type: string
     VersionedName:
       type: object
