@@ -4482,6 +4482,36 @@ async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invoca
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
     await_probe_calls(&executor, &probe_id, 1).await?;
+    // The task numbers its call under Alice's invocation, so the probe names Alice's invocation
+    // as its parent, not Bob's or Carol's, which the loop ran meanwhile.
+    let alices =
+        method_invocations(&executor, &agent_id, "leave_probe_waiter_until_released").await?;
+    let probe_oplog = executor.get_oplog(&probe_id, OplogIndex::INITIAL).await?;
+    let parents: Vec<_> = probe_oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == "caller_summary" =>
+                {
+                    Some(call.parent_invocation.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        parents,
+        vec![Some(
+            golem_common::model::oplog::PublicParentInvocation::Invocation(
+                golem_common::model::oplog::PublicParentInvocationId {
+                    invocation_id: alices.first().expect("Alice's call started").0.clone(),
+                }
+            )
+        )],
+        "the woken task names the invocation that left it as the parent of its call"
+    );
     drop(executor);
     Ok(())
 }

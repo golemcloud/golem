@@ -981,6 +981,13 @@ pub struct EntityInvocationScope {
     /// Store reports it again during replay.
     #[serde(skip)]
     outgoing_ancestors: crate::base_model::InvocationAncestors,
+    /// The parent invocation that a call made by this invocation records: the calling Store's
+    /// outgoing parent when the invocation started. For a tool body that a task of a settled
+    /// invocation started, that is the settled invocation, which can differ from the enclosing
+    /// invocation. Like the enclosing invocation, the calling Store reports it again during
+    /// replay.
+    #[serde(skip)]
+    outgoing_parent_invocation: Option<crate::base_model::ParentInvocation>,
     /// Resident tracing context restored from the immutable entity invocation `Start`.
     #[serde(skip)]
     span_started: Option<ResidentEntitySpan>,
@@ -1041,6 +1048,7 @@ impl EntityInvocationScope {
             invocation_scope_card: None,
             enclosing_invocation_id: None,
             outgoing_ancestors: Default::default(),
+            outgoing_parent_invocation: None,
             span_started: None,
         })
     }
@@ -1094,6 +1102,18 @@ impl EntityInvocationScope {
 
     pub fn outgoing_ancestors(&self) -> &crate::base_model::InvocationAncestors {
         &self.outgoing_ancestors
+    }
+
+    pub fn with_outgoing_parent_invocation(
+        mut self,
+        outgoing_parent_invocation: Option<crate::base_model::ParentInvocation>,
+    ) -> Self {
+        self.outgoing_parent_invocation = outgoing_parent_invocation;
+        self
+    }
+
+    pub fn outgoing_parent_invocation(&self) -> Option<&crate::base_model::ParentInvocation> {
+        self.outgoing_parent_invocation.as_ref()
     }
 
     pub fn owner_id(&self) -> &OwnedAgentId {
