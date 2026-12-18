@@ -579,9 +579,14 @@ async fn rejected_schedule(
     assert!(preparation.discards.is_empty());
     let prepared = preparation.end_response::<HostResponseGolemToolStartPreparation>()?;
     match rejection {
-        Rejection::NotRegistered | Rejection::NotBound => {
-            assert!(rejection.matches(&prepared.result.unwrap_err()))
-        }
+        Rejection::NotRegistered => assert!(matches!(
+            prepared.result,
+            Err(SerializableToolRpcError::NotFound { .. })
+        )),
+        Rejection::NotBound => assert!(matches!(
+            prepared.result,
+            Err(SerializableToolRpcError::Denied { .. })
+        )),
         _ => assert!(prepared.result.is_ok()),
     }
     let schedules = history.starts_of(SCHEDULE_FN);
