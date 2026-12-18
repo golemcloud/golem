@@ -47,7 +47,7 @@ enum ResumeDecision {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UpdateDecision {
-    Ignore,
+    Refuse(UpdateRefusal),
     Queue,
     QueueAndStart,
     QueueAndRestart,
@@ -90,18 +90,43 @@ fn resume_decision(
     }
 }
 
-pub(super) fn update_refusal(status: AgentStatus) -> WorkerExecutorError {
-    WorkerExecutorError::invalid_request(if status == AgentStatus::Failed {
-        "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
-    } else {
-        "Cannot update an exited worker"
-    })
+/// Why a worker's status refuses an update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UpdateRefusal {
+    /// A manual update runs its save hook in the failed instance. An automatic update replays
+    /// the history on the target instead, so only a manual update is refused.
+    Failed,
+    Exited,
+}
+
+impl UpdateRefusal {
+    /// The refusal of a manual update by `status`, or `None` when the status admits one.
+    pub(super) fn of_manual_update(status: AgentStatus) -> Option<Self> {
+        match status {
+            AgentStatus::Failed => Some(Self::Failed),
+            AgentStatus::Exited => Some(Self::Exited),
+            AgentStatus::Running
+            | AgentStatus::Idle
+            | AgentStatus::Suspended
+            | AgentStatus::Interrupted
+            | AgentStatus::Retrying => None,
+        }
+    }
+
+    pub(super) fn error(self) -> WorkerExecutorError {
+        WorkerExecutorError::invalid_request(match self {
+            Self::Failed => {
+                "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+            }
+            Self::Exited => "Cannot update an exited worker",
+        })
+    }
 }
 
 fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool) -> UpdateDecision {
     match mode {
         UpdateMode::Automatic => match status {
-            AgentStatus::Exited => UpdateDecision::Ignore,
+            AgentStatus::Exited => UpdateDecision::Refuse(UpdateRefusal::Exited),
             AgentStatus::Interrupted
             | AgentStatus::Suspended
             | AgentStatus::Retrying
@@ -114,16 +139,11 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
             }
             AgentStatus::Running | AgentStatus::Idle => UpdateDecision::QueueAndRestart,
         },
-        UpdateMode::Manual if matches!(status, AgentStatus::Failed | AgentStatus::Exited) => {
-            UpdateDecision::Ignore
-        }
-        UpdateMode::Manual => {
-            if disable_wakeup {
-                UpdateDecision::Queue
-            } else {
-                UpdateDecision::QueueAndStart
-            }
-        }
+        UpdateMode::Manual => match UpdateRefusal::of_manual_update(*status) {
+            Some(refusal) => UpdateDecision::Refuse(refusal),
+            None if disable_wakeup => UpdateDecision::Queue,
+            None => UpdateDecision::QueueAndStart,
+        },
     }
 }
 
@@ -326,7 +346,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
-        if metadata.last_known_status.component_revision == target_revision {
+        // The decision, the revision comparison and the duplicate checks read a repaired status.
+        // A detached status can still show a healthy source that the oplog records as failed.
+        let status = worker.get_repaired_status().await?;
+        if status.component_revision == target_revision {
             return Err(WorkerExecutorError::invalid_request(
                 "Worker is already at the target version",
             ));
@@ -341,9 +364,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // No target revision can make a refused source run an update, so the refusal does not
         // wait for the target's metadata. A source that fails after this decision is refused by
         // the admission's recheck in the state actor.
-        let decision = update_decision(&metadata.last_known_status.status, mode, disable_wakeup);
-        if decision == UpdateDecision::Ignore {
-            return Err(update_refusal(metadata.last_known_status.status));
+        let decision = update_decision(&status.status, mode, disable_wakeup);
+        if let UpdateDecision::Refuse(refusal) = decision {
+            return Err(refusal.error());
         }
 
         // A worker's durable agent mode selects its oplog namespace and cannot change across
@@ -381,21 +404,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         match mode {
             UpdateMode::Automatic => {
-                if has_duplicate_pending_update(&metadata.last_known_status, target_revision) {
+                if has_duplicate_pending_update(&status, target_revision) {
                     return Err(WorkerExecutorError::invalid_request(
                         "The same update is already in progress",
                     ));
                 }
             }
             UpdateMode::Manual => {
-                if metadata
-                    .last_known_status
-                    .pending_invocations
-                    .iter()
-                    .any(|invocation| {
-                        invocation.manual_update_target_revision == Some(target_revision)
-                    })
-                {
+                if status.pending_invocations.iter().any(|invocation| {
+                    invocation.manual_update_target_revision == Some(target_revision)
+                }) {
                     return Err(WorkerExecutorError::invalid_request(
                         "The same update is already in progress",
                     ));
@@ -424,7 +442,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             Self::start_if_needed(worker).await?;
                         }
                     }
-                    UpdateDecision::Ignore => unreachable!(),
+                    UpdateDecision::Refuse(_) => unreachable!(),
                 }
                 Ok(update_attempt_index)
             }
@@ -438,7 +456,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     UpdateDecision::QueueAndStart => {
                         Self::start_if_needed(worker).await?;
                     }
-                    UpdateDecision::Ignore | UpdateDecision::QueueAndRestart => unreachable!(),
+                    UpdateDecision::Refuse(_) | UpdateDecision::QueueAndRestart => unreachable!(),
                 }
                 Ok(update_attempt_index)
             }
@@ -719,7 +737,7 @@ mod tests {
             UpdateDecision::QueueAndStart,
             UpdateDecision::QueueAndStart,
             UpdateDecision::QueueAndStart,
-            UpdateDecision::Ignore,
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
         ];
         let automatic_without_wakeup = [
             UpdateDecision::QueueAndRestart,
@@ -728,36 +746,43 @@ mod tests {
             UpdateDecision::Queue,
             UpdateDecision::Queue,
             UpdateDecision::Queue,
-            UpdateDecision::Ignore,
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
+        ];
+        let manual = [
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::Refuse(UpdateRefusal::Failed),
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
+        ];
+        let manual_without_wakeup = [
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Refuse(UpdateRefusal::Failed),
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
         ];
 
-        for ((status, expected), expected_without_wakeup) in
-            STATUSES.iter().zip(automatic).zip(automatic_without_wakeup)
-        {
+        for (i, status) in STATUSES.iter().enumerate() {
             assert_eq!(
                 update_decision(status, UpdateMode::Automatic, false),
-                expected
+                automatic[i]
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Automatic, true),
-                expected_without_wakeup
+                automatic_without_wakeup[i]
             );
-            let manual_rejected = matches!(status, AgentStatus::Failed | AgentStatus::Exited);
             assert_eq!(
                 update_decision(status, UpdateMode::Manual, false),
-                if manual_rejected {
-                    UpdateDecision::Ignore
-                } else {
-                    UpdateDecision::QueueAndStart
-                }
+                manual[i]
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Manual, true),
-                if manual_rejected {
-                    UpdateDecision::Ignore
-                } else {
-                    UpdateDecision::Queue
-                }
+                manual_without_wakeup[i]
             );
         }
     }
