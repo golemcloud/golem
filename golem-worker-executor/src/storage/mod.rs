@@ -18,10 +18,14 @@ pub mod scheduler;
 
 use std::time::Duration;
 
-/// The number of databases that one multi-SQLite storage keeps open. Each SQLite connection runs
-/// on its own OS thread, so this bound, and not the number of agents, limits the threads of the
-/// storage.
-const MULTI_SQLITE_MAX_OPEN_DATABASES: usize = 64;
+/// The capacity of the database cache of one multi-SQLite storage. Each SQLite connection runs on
+/// its own OS thread, so this capacity, and not the number of agents that were touched, limits
+/// the threads that cached databases keep. It is not a hard limit on open pools: a pool opens
+/// before the cache applies its capacity, and an evicted pool closes only after the operations
+/// that use it complete.
+const MULTI_SQLITE_CACHED_DATABASES: usize = 64;
 
-/// A multi-SQLite storage closes a database that had no access for this duration.
+/// A cached database becomes eligible for eviction after this duration without access. The cache
+/// sweeps once a minute, so the next sweep evicts the database, up to two minutes after its last
+/// access.
 const MULTI_SQLITE_IDLE_DATABASE_TTL: Duration = Duration::from_secs(60);
