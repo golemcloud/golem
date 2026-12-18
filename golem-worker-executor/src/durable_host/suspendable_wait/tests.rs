@@ -262,3 +262,52 @@ fn ephemeral_promise_cap_counts_from_the_latest_wait() {
             assert_eq!(started.elapsed(), Duration::from_secs(100));
         });
 }
+
+#[test]
+async fn ephemeral_promise_at_zero_cap_reads_a_completed_promise() {
+    let completed = PromiseHandle::new();
+    assert!(completed.complete(vec![7]).await);
+    let pending_promise = PromiseHandle::new();
+    for _ in 0..100 {
+        assert_eq!(
+            wait_for_ready(
+                AgentMode::Ephemeral,
+                Duration::ZERO,
+                WaitBound::Promise(&completed),
+                Box::pin(pending()),
+                completed.await_ready(),
+            )
+            .await,
+            ParkOutcome::Ready
+        );
+    }
+    assert_eq!(
+        wait_for_ready(
+            AgentMode::Ephemeral,
+            Duration::ZERO,
+            WaitBound::Promise(&pending_promise),
+            Box::pin(pending()),
+            pending_promise.await_ready(),
+        )
+        .await,
+        ParkOutcome::EphemeralTooLong {
+            requested_nanos: 0,
+            max_nanos: 0,
+        }
+    );
+}
+
+#[test]
+async fn ephemeral_promise_cap_beyond_any_instant_never_expires() {
+    let promise = PromiseHandle::new();
+    let mut wait = Box::pin(wait_for_ready(
+        AgentMode::Ephemeral,
+        Duration::MAX,
+        WaitBound::Promise(&promise),
+        Box::pin(pending()),
+        promise.await_ready(),
+    ));
+    assert!(futures::poll!(&mut wait).is_pending());
+    assert!(promise.complete(vec![7]).await);
+    assert_eq!(wait.await, ParkOutcome::Ready);
+}
