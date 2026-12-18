@@ -532,3 +532,25 @@ const remoteToolError = (value: unknown): Common.ToolError | undefined => {
 const sameWireGraph = (left: unknown, right: unknown): boolean =>
   JSON.stringify(left, (_key, value) => (typeof value === "bigint" ? `${value}n` : value)) ===
   JSON.stringify(right, (_key, value) => (typeof value === "bigint" ? `${value}n` : value))
+/** Function models, clients, and shared runtime hooks. @since 1.6.0 @category models */
+export {
+  toolGuest as functionGuest,
+  ToolClient as FunctionClient,
+  ToolClientError as FunctionClientError,
+  ToolTransport as FunctionTransport,
+  liveToolStart as liveFunctionStart,
+  type ToolClientDefinition as FunctionClientDefinition,
+  toolClientDefinition as functionClientDefinition,
+  registeredTools as registeredFunctions,
+  resetTools as resetFunctions,
+  type ToolErrorCase as FunctionErrorCase,
+  type ToolSuccess as FunctionSuccess,
+  type ToolFailure as FunctionFailure,
+  ToolInvokeError as FunctionInvokeError,
+  type ToolDefinition as FunctionDefinition,
+  registerToolClientFactory as registerFunctionClientFactory,
+  type ErasedToolImplementation as ErasedFunctionImplementation,
+  type ToolImplementation as FunctionImplementation,
+  type ImplementedTool as ImplementedFunction,
+  toolDefinition as functionDefinition,
+} from "./Tool.js"

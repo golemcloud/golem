@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 // Self-contained SDK runtime, built ONLY on the new schema model: it compiles
 // id/method schemas to `SchemaCodec`s, assembles the WIT `AgentType` via
 // `GraphEncoder`, and dispatches decode → handler (`this` = state) → encode.
@@ -75,6 +76,7 @@ import type {
   IdRecord,
   MethodsRecord,
   SnapshotPolicy,
+  SnapshotRestoreContextView,
   SnapshottingSpec,
 } from './defineAgent';
 import { MethodSpec, ReadOnlyOption } from './method';
@@ -1094,7 +1096,8 @@ export function registerAgentInitiator(
     MethodsRecord,
     ConfigSpec,
     object,
-    boolean | StandardSchemaV1
+    boolean | StandardSchemaV1,
+    SnapshotRestoreContextView<IdRecord, ConfigSpec>
   >,
 ): void {
   if (AgentInitiatorRegistry.exists(reg.name)) {
@@ -1219,16 +1222,23 @@ export function registerAgentInitiator(
               MethodsRecord,
               ConfigSpec,
               object,
-              StandardSchemaV1
+              StandardSchemaV1,
+              SnapshotRestoreContextView<IdRecord, ConfigSpec>
             >['snapshot']
           ).load;
           state = await load(
             { state: savedState, parts },
-            withCaller(ctx, {
-              id: idRecord as never,
-              agentId: resolved.val.agentId,
-              config,
-            }),
+            nonEnumerableAliases(
+              withCaller(ctx, {
+                id: idRecord as never,
+                agentId: resolved.val.agentId,
+                get actorId() {
+                  return resolved.val.agentId;
+                },
+                config,
+              }),
+              'actorId',
+            ),
           );
         } else {
           if (parts.size > 0) {
@@ -1242,17 +1252,24 @@ export function registerAgentInitiator(
             MethodsRecord,
             ConfigSpec,
             object,
-            boolean
+            boolean,
+            SnapshotRestoreContextView<IdRecord, ConfigSpec>
           >['snapshot'];
           if (snapshot?.load) {
             const load = snapshot.load;
             state = await load(
               bytes,
-              withCaller(ctx, {
-                id: idRecord as never,
-                agentId: resolved.val.agentId,
-                config,
-              }),
+              nonEnumerableAliases(
+                withCaller(ctx, {
+                  id: idRecord as never,
+                  agentId: resolved.val.agentId,
+                  get actorId() {
+                    return resolved.val.agentId;
+                  },
+                  config,
+                }),
+                'actorId',
+              ),
             );
           } else if (reg.snapshotStateCodec) {
             state = decodeCodecSnapshotState(

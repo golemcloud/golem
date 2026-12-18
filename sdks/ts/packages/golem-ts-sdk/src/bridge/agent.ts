@@ -21,6 +21,7 @@ import {
   type TypedSchemaValue,
 } from '../internal/schema-model';
 import { AgentId } from '../agentId';
+import { nonEnumerableAliases } from '../internal/nonEnumerableAliases';
 import { InvocationId, invocationMetadataFromHost, type InvocationMetadata } from '../invocationId';
 import type { InputRecord, MethodSpec } from '../method';
 import type { SchemaCodec } from '../schema/codec';
@@ -583,12 +584,17 @@ export interface RemoteAgentHandle<Value = SchemaValue> {
   schedule(at: Datetime, method: string, params: Value): Promise<Invocation<Value | undefined>>;
 }
 
-const wireRemotes = new WeakMap<RemoteAgentHandle, RemoteAgentHandle<SchemaValueTree>>();
+/** SDK-produced remote handle with forwarding actor aliases. */
+export interface RemoteAgentHandleView<Value = SchemaValue> extends RemoteAgentHandle<Value> {
+  actorId(): Promise<AgentId>;
+}
+
+const wireRemotes = new WeakMap<RemoteAgentHandle, RemoteAgentHandleView<SchemaValueTree>>();
 
 /** Internal companion transport for prepared, capability-free invocation codecs. */
 export function wireRemoteAgent(
   remote: RemoteAgentHandle,
-): RemoteAgentHandle<SchemaValueTree> | undefined {
+): RemoteAgentHandleView<SchemaValueTree> | undefined {
   return wireRemotes.get(remote);
 }
 
@@ -621,7 +627,7 @@ function configEntriesToWit(entries: readonly AgentConfigEntry[]) {
 export function upsertRemoteAgent(
   agentTypeName: string,
   constructorValue: SchemaValue,
-): RemoteAgentHandle {
+): RemoteAgentHandleView {
   const rpc = mapRpcError(`Failed to upsert remote agent ${agentTypeName}`, () =>
     WasmRpc.upsert(agentTypeName, schemaValueToWit(constructorValue)),
   );
@@ -636,7 +642,7 @@ export async function createRemoteAgent(
   agentTypeName: string,
   constructorValue: SchemaValue,
   options: RemoteAgentCreateOptions = {},
-): Promise<RemoteAgentHandle> {
+): Promise<RemoteAgentHandleView> {
   const created = await mapAsyncRpcError(`Failed to create remote agent ${agentTypeName}`, () =>
     WasmRpc.create(agentTypeName, schemaValueToWit(constructorValue), {
       keyed: options.keyed ?? false,
@@ -653,7 +659,7 @@ export async function createRemoteAgent(
  * unknown ID, or the ID of an agent of another type, fails with a `not-found`
  * {@link RemoteCallError}.
  */
-export function getRemoteAgentById(agentTypeName: string, agentId: AgentId): RemoteAgentHandle {
+export function getRemoteAgentById(agentTypeName: string, agentId: AgentId): RemoteAgentHandleView {
   const target = `${agentTypeName}[${agentId.toString()}]`;
   const rpc = mapRpcError(`Failed to connect to remote agent ${target}`, () =>
     WasmRpc.getById(agentTypeName, AgentId.toWit(agentId)),
@@ -667,7 +673,7 @@ export function selfAgentTypeName(): string | undefined {
 }
 
 /** Bind self without creating or initializing a target, retaining its recorded identity. */
-export function bindSelfRemoteAgent(expectedTypeName: string): RemoteAgentHandle {
+export function bindSelfRemoteAgent(expectedTypeName: string): RemoteAgentHandleView {
   const [rawAgentId, rpc] = mapRpcError('Failed to bind self', () => WasmRpc.bindSelf());
   try {
     const typeName = selfAgentTypeName();
@@ -688,7 +694,7 @@ export function bindSelfRemoteAgent(expectedTypeName: string): RemoteAgentHandle
   }
 }
 
-function boundRemoteAgent(target: string, rpc: WasmRpc): RemoteAgentHandle {
+function boundRemoteAgent(target: string, rpc: WasmRpc): RemoteAgentHandleView {
   const agentId = () =>
     mapAsyncRpcError(`Failed to get the ID of remote agent ${target}`, async () =>
       AgentId.fromWit(await rpc.agentId()),
@@ -734,7 +740,7 @@ function remoteTransport<Value>(
   encodeAsync: (value: Value) => Promise<SchemaValueTree>,
   decode: (value: SchemaValueTree) => Value,
   failure: (context: string, error: RpcError) => Error,
-): RemoteAgentHandle<Value> {
+): RemoteAgentHandleView<Value> {
   const mapFailure = (context: string, error: unknown): unknown =>
     isRpcError(error) ? failure(context, error) : error;
   const awaitInvocation = async (
@@ -793,14 +799,20 @@ function remoteTransport<Value>(
       output === undefined ? undefined : decodeRemoteSchemaValue(context, decode, output),
     );
   };
-  return {
-    target,
-    agentId,
-    invokeAndAwait: async (method, params, signal, scopeCard) =>
-      (await awaitInvocation(method, params, signal, scopeCard)).value,
-    invokeAndAwaitWithMetadata: awaitInvocation,
-    trigger: (method, params) => start(method, params, (input) => rpc.trigger(method, input)),
-    schedule: (at, method, params) =>
-      start(method, params, (input) => rpc.schedule(at, method, input)),
-  };
+  return nonEnumerableAliases<RemoteAgentHandleView<Value>>(
+    {
+      target,
+      agentId,
+      actorId() {
+        return this.agentId();
+      },
+      invokeAndAwait: async (method, params, signal, scopeCard) =>
+        (await awaitInvocation(method, params, signal, scopeCard)).value,
+      invokeAndAwaitWithMetadata: awaitInvocation,
+      trigger: (method, params) => start(method, params, (input) => rpc.trigger(method, input)),
+      schedule: (at, method, params) =>
+        start(method, params, (input) => rpc.schedule(at, method, input)),
+    },
+    'actorId',
+  );
 }

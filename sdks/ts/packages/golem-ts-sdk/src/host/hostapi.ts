@@ -80,6 +80,30 @@ export { Uuid } from '../uuid';
 export { ComponentId, AccountId, EnvironmentId } from '../ids';
 export { AgentId } from '../agentId';
 
+export { updateAgent as updateActor, revertAgent as revertActor } from 'golem:api/host@1.5.0';
+export {
+  forkAgent as forkActor,
+  getAgentMetadata as getActorMetadata,
+  getAgents as getActors,
+  GetAgents as GetActors,
+  getSelfAgentId as getSelfActorId,
+};
+export { AgentId as ActorId } from '../agentId';
+export type { AgentMetadata as ActorMetadata };
+export type {
+  AgentStatus as ActorStatus,
+  AgentKeyFilter as ActorKeyFilter,
+  AgentStatusFilter as ActorStatusFilter,
+  AgentVersionFilter as ActorVersionFilter,
+  AgentCreatedAtFilter as ActorCreatedAtFilter,
+  AgentEnvFilter as ActorEnvFilter,
+  AgentConfigVarsFilter as ActorConfigVarsFilter,
+  AgentPropertyFilter as ActorPropertyFilter,
+  AgentAllFilter as ActorAllFilter,
+  AgentAnyFilter as ActorAnyFilter,
+  RevertAgentTarget as RevertActorTarget,
+} from 'golem:api/host@1.5.0';
+
 /**
  * Metadata about an agent.
  */

@@ -42,3 +42,46 @@ export { throwIfAborted } from '../internal/pollableUtils';
 export { withCapabilityAdoptionTransaction } from '../internal/schema-model/capabilityTransaction';
 export { SchemaValueWriter } from '../schema/codec';
 export type SchemaValueTree = WitTypes.SchemaValueTree;
+export type {
+  RemoteAgentError as RemoteActorError,
+  AgentConfigEntry as ActorConfigEntry,
+  RemoteAgentHandle as RemoteActorHandle,
+  RemoteAgentHandleView as RemoteActorHandleView,
+  RemoteAgentCreateOptions as RemoteActorCreateOptions,
+} from './agent';
+export {
+  wireRemoteAgent as wireRemoteActor,
+  upsertRemoteAgent as upsertRemoteActor,
+  createRemoteAgent as createRemoteActor,
+  getRemoteAgentById as getRemoteActorById,
+  selfAgentTypeName as selfActorTypeName,
+  bindSelfRemoteAgent as bindSelfRemoteActor,
+} from './agent';
+export {
+  AgentStream as ActorStream,
+  agentStreamToHandle as actorStreamToHandle,
+  agentStreamFromHandle as actorStreamFromHandle,
+} from '../schema/agentStream';
+export type {
+  ToolError as FunctionError,
+  ToolRpcError as FunctionRpcError,
+  ToolInvocationResult as FunctionInvocationResult,
+  RawToolInvocation as RawFunctionInvocation,
+  ToolClientTransport as FunctionClientTransport,
+  ToolClientRuntime as FunctionClientRuntime,
+  ToolRuntimeError as FunctionRuntimeError,
+  CollectedToolInvocation as CollectedFunctionInvocation,
+  SettledToolResult as SettledFunctionResult,
+  StartedToolInvocation as StartedFunctionInvocation,
+  ToolInputStream as FunctionInputStream,
+} from './tool';
+export {
+  createToolClientTransport as createFunctionClientTransport,
+  createToolClientRuntime as createFunctionClientRuntime,
+  splitToolRpcError as splitFunctionRpcError,
+  ToolStreamError as FunctionStreamError,
+  mapSettledToolResult as mapSettledFunctionResult,
+  resultFromSettledToolResult as resultFromSettledFunctionResult,
+  settleToolResult as settleFunctionResult,
+  startedToolInvocation as startedFunctionInvocation,
+} from './tool';

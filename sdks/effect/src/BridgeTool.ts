@@ -306,3 +306,19 @@ export const splitToolRpcError = <E>(
     error: decodeTypedSchemaValue(custom.payload, (payload) => decode(custom.name, payload)),
   }
 }
+/** Function bridge models and shared transport. @since 1.6.0 @category models */
+export {
+  ToolTransport as FunctionTransport,
+  type ToolTransportShape as FunctionTransportShape,
+  type ToolInputStream as FunctionInputStream,
+  type ToolInvocationResult as FunctionInvocationResult,
+  type ToolRuntimeError as FunctionRuntimeError,
+  type ToolRequirements as FunctionRequirements,
+  type CollectedToolInvocation as CollectedFunctionInvocation,
+  type StartedToolInvocation as StartedFunctionInvocation,
+  type ToolClientRuntime as FunctionClientRuntime,
+  createToolClientRuntime as createFunctionClientRuntime,
+  collectToolInvocation as collectFunctionInvocation,
+  startedToolInvocation as startedFunctionInvocation,
+  splitToolRpcError as splitFunctionRpcError,
+} from "./BridgeTool.js"

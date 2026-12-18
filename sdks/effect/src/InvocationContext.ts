@@ -463,3 +463,8 @@ export interface InvocationContextShape {
 export class InvocationContext extends Context.Service<InvocationContext, InvocationContextShape>()(
   "effect-golem/InvocationContext",
 ) {}
+/** Actor and function caller principals; they retain their `kind`. @since 1.6.0 @category models */
+export {
+  AgentPrincipal as ActorPrincipal,
+  ToolPrincipal as FunctionPrincipal,
+} from "./InvocationContext.js"

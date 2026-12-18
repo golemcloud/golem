@@ -157,6 +157,7 @@ describe("native tool reflection", () => {
         }),
     })
     const command = new ToolType(registration).client.command([])
+    expect(command.functionName).toBe(command.toolName)
     const input = command.packJson({})
     const call: Effect.Effect<unknown, unknown, ToolClient | Scope.Scope> =
       mode === "startJson"

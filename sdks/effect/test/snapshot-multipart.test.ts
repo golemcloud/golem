@@ -60,9 +60,13 @@ const agent = spec.implement({
           ]),
         })),
       ),
-    restore: (saved) =>
+    restore: (saved, context) =>
       Effect.gen(function* () {
         restoreCalls++
+        expect(context.actorId).toBe(context.agentId)
+        expect(Object.getOwnPropertyDescriptor(context, "actorId")?.enumerable).toBe(false)
+        expect(Object.keys(context)).not.toContain("actorId")
+        expect({ ...context }).not.toHaveProperty("actorId")
         expect(saved.state.revision).toBe(7)
         expect([...saved.parts.keys()]).toEqual(["index", "__proto__", "state"])
         const index = yield* Snapshot.requirePart(saved.parts, "index", "APPLICATION/OCTET-STREAM")

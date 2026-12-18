@@ -775,3 +775,10 @@ export const clientFor = <
     (def.mode ?? "durable") === "ephemeral" ? { upsert } : { bindSelf, upsert, create, getById }
   ) as AgentClient<C, Methods, Mode, F>
 }
+/** Actor client synonyms. @since 1.6.0 @category models */
+export {
+  defineAgentClient as defineActorClient,
+  type RemoteAgent as RemoteActor,
+  type EphemeralRemoteAgent as EphemeralRemoteActor,
+  type AgentClient as ActorClient,
+} from "./Client.js"

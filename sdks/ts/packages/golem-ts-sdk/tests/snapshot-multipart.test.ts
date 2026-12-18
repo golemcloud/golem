@@ -219,6 +219,9 @@ describe('explicit multipart snapshots', () => {
             loads++;
             expect(saved.state.revision).toBe(17);
             expect(ctx.caller.original.kind).toBe('anonymous');
+            expect(ctx.actorId).toBe(ctx.agentId);
+            expect(Object.getOwnPropertyDescriptor(ctx, 'actorId')?.enumerable).toBe(false);
+            expect({ ...ctx }).not.toHaveProperty('actorId');
             loadedBytes = sdk.Snapshot.requirePart(
               saved.parts,
               'index',
