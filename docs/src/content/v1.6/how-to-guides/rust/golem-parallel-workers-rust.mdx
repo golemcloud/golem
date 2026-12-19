@@ -26,9 +26,9 @@ Spawn child actors, dispatch work concurrently, and collect results with `Join` 
 
 ```rust
 use futures_concurrency::prelude::*;
-use golem_rust::{agent_definition, agent_implementation, await_promise};
+use golem_rust::{actor_definition, actor_implementation, await_promise};
 
-#[agent_definition]
+#[actor_definition]
 pub trait Coordinator {
     fn new() -> Self;
     async fn fan_out(&mut self, items: Vec<String>) -> Vec<String>;
@@ -36,12 +36,12 @@ pub trait Coordinator {
 
 struct CoordinatorImpl;
 
-#[agent_implementation]
+#[actor_implementation]
 impl Coordinator for CoordinatorImpl {
     fn new() -> Self { Self }
 
     async fn fan_out(&mut self, items: Vec<String>) -> Vec<String> {
-        // Build a Vec of futures — one per child agent
+        // Build a Vec of futures — one per child actor
         let futures: Vec<_> = items.iter().enumerate().map(|(i, item)| {
             let child = WorkerClient::get(i as u64);
             let item = item.clone();
@@ -61,13 +61,13 @@ For long-running work, trigger children with fire-and-forget and collect results
 ```rust
 use futures_concurrency::prelude::*;
 use golem_rust::{
-    agent_definition, agent_implementation,
+    actor_definition, actor_implementation,
     create_promise, await_promise, complete_promise, PromiseId,
 };
 use golem_rust::json::{await_promise_json, complete_promise_json};
 use serde::{Deserialize, Serialize};
 
-#[agent_definition]
+#[actor_definition]
 pub trait Coordinator {
     fn new() -> Self;
     async fn dispatch_and_collect(&mut self, regions: Vec<String>) -> Vec<String>;
@@ -75,7 +75,7 @@ pub trait Coordinator {
 
 struct CoordinatorImpl;
 
-#[agent_implementation]
+#[actor_implementation]
 impl Coordinator for CoordinatorImpl {
     fn new() -> Self { Self }
 
@@ -101,7 +101,7 @@ impl Coordinator for CoordinatorImpl {
 ```
 
 ```rust
-#[agent_definition]
+#[actor_definition]
 pub trait RegionWorker {
     fn new(region: String) -> Self;
     fn run_report(&mut self, promise_id: PromiseId);
@@ -109,7 +109,7 @@ pub trait RegionWorker {
 
 struct RegionWorkerImpl { region: String }
 
-#[agent_implementation]
+#[actor_implementation]
 impl RegionWorker for RegionWorkerImpl {
     fn new(region: String) -> Self { Self { region } }
 
@@ -199,7 +199,7 @@ async fn parallel_compute(&mut self) -> String {
 
     match fork() {
         ForkResult::Original(_details) => {
-            // Wait for the forked agent to complete the promise
+            // Wait for the forked actor to complete the promise
             let bytes = await_promise(&promise_id).await;
             let forked_result = String::from_utf8(bytes).unwrap();
             format!("Combined: original + {forked_result}")
@@ -208,7 +208,7 @@ async fn parallel_compute(&mut self) -> String {
             // Do work in the forked copy
             let result = "forked-result";
             complete_promise(&promise_id, result.as_bytes());
-            "forked done".to_string() // Only seen by the forked agent
+            "forked done".to_string() // Only seen by the forked actor
         }
     }
 }
@@ -234,15 +234,15 @@ async fn multi_fork(&mut self, n: u32) -> Vec<String> {
                 // Continue to next fork
             }
             ForkResult::Forked(_) => {
-                // Each forked agent does its slice of work
+                // Each forked actor does its slice of work
                 let output = format!("result-from-fork-{i}");
                 complete_promise(&promise_ids[i as usize], output.as_bytes());
-                return vec![]; // Forked agent exits here
+                return vec![]; // Forked actor exits here
             }
         }
     }
 
-    // Original agent collects all results concurrently
+    // Original actor collects all results concurrently
     let futures: Vec<_> = promise_ids.iter().map(|pid| async {
         let bytes = await_promise(pid).await;
         String::from_utf8(bytes).unwrap()

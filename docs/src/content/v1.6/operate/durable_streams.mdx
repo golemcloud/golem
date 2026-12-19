@@ -21,7 +21,7 @@ live_stream_event_broadcast_capacity = 32
 ```
 
 - `external_batch_max_size` limits one complete external Durable Streams read or append payload. It must be non-zero and defaults to 8 MiB.
-- `lease_ttl` and `abandoned_prepare_after` are fixed in protocol v1. They apply to prepared cross-agent attachments; active attachments do not expire or require renewal.
+- `lease_ttl` and `abandoned_prepare_after` are fixed in protocol v1. They apply to prepared attachments between actors; active attachments do not expire or require renewal.
 - `reconciliation_interval` is the non-zero delay before retrying unfinished or failed recovery, not a periodic check of healthy attachments.
 - `reconciliation_batch_size` must be non-zero.
 - `live_stream_event_broadcast_capacity` sets the per-reader live buffer and must be between 1 and 1024 events.
@@ -87,7 +87,7 @@ The `durable_stream.attachment.*` and `durable_stream.resume_attempt` OTLP spans
 
 ### Attachment recovery
 
-Cross-agent streams keep producer history available while a consumer needs it for replay or resume. A prepared attachment has a deadline, but expiry alone does not prove that the consumer disappeared. Active attachments remain valid without renewal; low prepared-lease headroom is not an active-reader timeout.
+Streams between actors keep producer history available while a consumer needs it for replay or resume. A prepared attachment has a deadline, but expiry alone does not prove that the consumer disappeared. Active attachments remain valid without renewal; low prepared-lease headroom is not an active-reader timeout.
 
 Recovery runs when a producer loads, after committed session changes or stream terminals, and before deletion. Only unfinished or failed work gets a timed retry. Increasing `reconciliation_interval` changes that retry delay; waiting for a periodic check of healthy attachments will not resolve a dependency.
 

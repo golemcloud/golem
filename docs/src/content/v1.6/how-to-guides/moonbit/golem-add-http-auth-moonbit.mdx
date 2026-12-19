@@ -9,7 +9,7 @@ Golem supports authentication on HTTP endpoints via OIDC providers. Authenticati
 Set `#derive.mount_auth(true)` on the actor struct to require authentication for all endpoints:
 
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/secure/{name}")
 #derive.mount_auth(true)
 pub(all) struct SecureAgent {
@@ -28,7 +28,7 @@ Note: when `#derive.mount_auth` is not specified, authentication defaults to dis
 Set `#derive.endpoint_auth(true)` on specific endpoint methods:
 
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/api/{name}")
 #derive.mount_auth(false)
 pub(all) struct ApiAgent {
@@ -56,7 +56,7 @@ pub fn ApiAgent::private_data(self : Self) -> String {
 Per-endpoint `#derive.endpoint_auth` overrides the mount-level `#derive.mount_auth` setting:
 
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/api/{name}")
 #derive.mount_auth(true)
 pub(all) struct MostlySecureAgent {
@@ -88,7 +88,7 @@ pub fn MostlySecureAgent::get_data(self : Self) -> String {
 When auth is enabled, add a `Principal` parameter to the `new` constructor or endpoint methods to receive the authenticated identity. The SDK automatically injects the principal value:
 
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/api/{name}")
 #derive.mount_auth(true)
 pub(all) struct AuthedAgent {

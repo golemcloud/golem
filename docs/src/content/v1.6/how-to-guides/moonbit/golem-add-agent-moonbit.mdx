@@ -2,12 +2,12 @@
 
 ## Overview
 
-An **actor** is a durable, stateful unit of computation in Golem. Each actor type is defined as a struct annotated with `#derive.agent` and has a constructor `fn AgentName::new(...)` plus public methods `pub fn AgentName::method(self: Self)`.
+An **actor** is a durable, stateful unit of computation in Golem. Each actor type is defined as a struct annotated with `#derive.actor` and has a constructor `fn AgentName::new(...)` plus public methods `pub fn AgentName::method(self: Self)`.
 
 ## Steps
 
 1. **Create the actor file** — add a new file `src/<agent_name>.mbt`
-2. **Define the actor struct** — annotate with `#derive.agent`
+2. **Define the actor struct** — annotate with `#derive.actor`
 3. **Add constructor** — `fn AgentName::new(param: Type) -> AgentName`
 4. **Add methods** — `pub fn AgentName::method(self: Self) -> ReturnType`
 5. **Build** — run `golem build` to verify
@@ -15,7 +15,7 @@ An **actor** is a durable, stateful unit of computation in Golem. Each actor typ
 ## Actor Definition
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct MyAgent {
   name: String
   mut count: UInt
@@ -67,7 +67,7 @@ pub(all) enum WithdrawError {
   AccountClosed
 }
 
-#derive.agent
+#derive.actor
 struct Wallet {
   owner : String
   mut balance : UInt64

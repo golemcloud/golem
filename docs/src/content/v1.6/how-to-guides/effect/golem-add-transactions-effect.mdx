@@ -106,7 +106,7 @@ const ProcessOrderResultSchema = Schema.Struct({
 type ProcessOrderInput = typeof ProcessOrderInputSchema.Type;
 type ProcessOrderResult = typeof ProcessOrderResultSchema.Type;
 
-// Add this entry to the agent's methods record.
+// Add this entry to the actor's methods record.
 const processOrderMethod = method({
   input: { input: ProcessOrderInputSchema },
   success: ProcessOrderResultSchema,
@@ -197,7 +197,7 @@ The CLI accepts one shell positional per top-level method parameter. With the si
 above, invoke it with one record positional:
 
 ```shell
-golem agent invoke 'CounterAgent("main")' processOrder \
+golem actor invoke 'CounterAgent("main")' processOrder \
   '{ requestId: "request-1", orderId: "order-1", failAfterCharge: true }'
 ```
 

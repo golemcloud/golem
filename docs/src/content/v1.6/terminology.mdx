@@ -1,15 +1,25 @@
 # Names in Golem 1.6.x
 
-Use `golem actor` to manage actors and `golem function` to manage tools. Golem 1.6.5 also accepts the original command names that appear in help and generated projects.
+An **actor** is the same Golem instance that earlier guides called an **agent**. A counter, a household budget and an AI assistant can each be an actor. An actor can run without a model.
+
+In Golem 1.6.5, `golem actor` and `golem agent` address the same instances. You can use the new commands with an existing deployment. Keep the actor’s declared type name and constructor arguments to address the same state.
+
+## CLI commands
+
+The guides use `actor` and `function`. CLI help, logs and generated projects can still use `agent` and `tool`.
 
 | In these guides | In CLI help |
 | --- | --- |
 | `golem actor invoke` | `golem agent invoke` |
 | `golem actor get` | `golem agent get` |
+| `golem actor-type list` | `golem agent-type list` |
+| `golem deploy --update-actors auto` | `golem deploy --update-agents auto` |
 | `golem function list` | `golem tool list` |
 | `golem function invoke` | `golem tool invoke` |
 
-A [function](/v1.6/concepts/tools) can handle an HTTP request or expose a command. Call a request handler through its HTTP route. Use `golem actor invoke` for a method on an actor and [`golem function invoke`](/v1.6/invoke/cli#invoking-native-tools) for a native external tool. A [harness](/v1.6/concepts/harnesses) calls a model and dispatches tools.
+A [function](/v1.6/concepts/tools) can handle an HTTP request or expose a command. Golem 1.6 calls the command-line form a **tool**. Use the HTTP route for a request handler, `golem actor invoke` for an actor method and [`golem function invoke`](/v1.6/invoke/cli#invoking-native-tools) for a native external tool.
+
+In AI applications, a [harness](/v1.6/concepts/harnesses) runs the model loop and dispatches tool calls. A **coding agent** is a separate program that can build and deploy an app on your behalf.
 
 ## SDK names
 
@@ -30,6 +40,8 @@ For example, TypeScript’s `defineActor` and `defineAgent` are the same export 
 
 - Keep declared names such as `CounterAgent`. The quickstart calls `golem actor invoke 'CounterAgent("my-counter")' increment`.
 - Keep manifest keys such as `agents` and `tools`, environment variables such as `GOLEM_AGENT_ID`, and field names in API requests and responses.
+- The [Agent API](/v1.6/rest-api/agent) operates on actors. Keep paths such as `/v1/agents/invoke-agent` and request fields such as `agentTypeName`.
+- When parsing [structured CLI output](/v1.6/how-to-guides/common/golem-cli-structured-output), use the emitted keys and values. For example, `golem actor list` still emits `agent.list`.
 - Use the terms defined by external protocols, such as MCP tools.
 
 ## When you see a different instance mode

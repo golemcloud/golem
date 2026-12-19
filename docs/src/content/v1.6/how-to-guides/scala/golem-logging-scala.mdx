@@ -51,20 +51,20 @@ println("stdout message")
 System.err.println("stderr message")
 ```
 
-These appear in `golem agent stream` output but lack log levels and context. Prefer `Logging.*` methods for structured, filterable logging.
+These appear in `golem actor stream` output but lack log levels and context. Prefer `Logging.*` methods for structured, filterable logging.
 
 ## Viewing Logs
 
 Stream live actor output:
 
 ```shell
-golem agent stream '<agent-id>'
+golem actor stream '<actor-id>'
 ```
 
 Or during an invocation:
 
 ```shell
-golem agent invoke '<agent-id>' '<method>' [args]
+golem actor invoke '<actor-id>' '<method>' [args]
 ```
 
 ## Key Points
@@ -72,5 +72,5 @@ golem agent invoke '<agent-id>' '<method>' [args]
 - **No setup needed** — `golem.wasi.Logging` is available from `golem-scala-core` which is already in the project dependencies
 - All methods map directly to the **`wasi:logging/logging`** WASI interface
 - Context strings help group and filter log entries by subsystem
-- Logs are recorded in the **oplog** and visible via `golem agent stream` and `golem agent invoke`
+- Logs are recorded in the **oplog** and visible via `golem actor stream` and `golem actor invoke`
 - Logging is a **side effect** — during replay (crash recovery), log calls from replayed operations are skipped

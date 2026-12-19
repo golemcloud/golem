@@ -287,7 +287,7 @@ fields are deliberately absent from generated override records. Custom callers
 may implement `AgentConfigOverrides` using `@rpc.typed_config_value`.
 
 The type name is resolved to its current implementing component in the
-environment; callers do not pin component metadata. Normal RPC `#derive.agent`
+environment; callers do not pin component metadata. Normal RPC `#derive.actor`
 clients expose the same durable ordinary/known/fresh phantom and ephemeral
 logical/known phantom construction matrix. Caller codecs remain authoritative
 for payload encoding and decoding.

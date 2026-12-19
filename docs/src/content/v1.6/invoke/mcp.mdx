@@ -80,7 +80,7 @@ mcp:
               - list **
 ```
 
-The top-level declaration provisions the `file-tools` implementation. The `components.my-app:tool-owner.tools` binding authorizes each fresh owner to invoke it; an agent-only binding is insufficient. Component bindings also become defaults for real actors exported by that component, where actor bindings and presets can narrow or remove them. Use a separate component with no actors as the owner when those defaults are not wanted. The implementation component and owner component may be different, as above.
+The top-level declaration provisions the `file-tools` implementation. The `components.my-app:tool-owner.tools` binding authorizes each fresh owner to invoke it; a binding on an actor alone is insufficient. Component bindings also become defaults for actors exported by that component, where actor bindings and presets can narrow or remove them. Use a separate component with no actors as the owner when those defaults are not wanted. The implementation component and owner component may be different, as above.
 
 Finally, `mcp.deployments.local[].tools.file-tools` exports the selected executable commands. The deployment must contain at least one actor or tool. All security scheme references in it must agree; that scheme protects the whole domain.
 

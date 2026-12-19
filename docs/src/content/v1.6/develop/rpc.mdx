@@ -482,7 +482,7 @@ Compile / unmanagedSourceDirectories +=
     "weather-agent-guest-client/src/main/scala"
 ```
 
-Import the generated client from its agent-specific package and call it from an actor method:
+Import the generated client from the package for its actor type and call it from an actor method:
 
 ```scala
 import golem.bridge.client.weather_agent.WeatherAgentClient
@@ -494,7 +494,7 @@ def weatherInLondon(): Future[String] = {
 }
 ```
 
-Client resolution can throw; the awaited method returns a `Future` that fails when the remote call fails. No shared agent-definition module is needed.
+Client resolution can throw; the awaited method returns a `Future` that fails when the remote call fails. No shared actor definition module is needed.
   </Tabs.Tab>
 
   <Tabs.Tab>
@@ -599,7 +599,7 @@ When using **actor IDs** (for example in APIs or the CLI), phantom IDs are appen
 - A phantom instance of the same actor:
   - `WeatherAgent("London")[43d9d7ab-e1d7-47e2-a213-d635eaa317a2]`
 
-Phantom actors are created through Agent-to-Agent communication or [forking](/v1.6/develop/forking). To create a new phantom actor via RPC, use the alternative client constructor method:
+Phantom actors are created through actor-to-actor communication or [forking](/v1.6/develop/forking). To create a new phantom actor via RPC, use the alternative client constructor method:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -658,7 +658,7 @@ If we know the **phantom ID** of an actor, we can create a client targeting an e
   <Tabs.Tab>
     ```rust
     let phantom_agent = WeatherAgentClient::new_phantom("London".to_string());
-    let phantom_id = phantom_agent.phantom_id().unwrap(); // It's an Option<Uuid>, but always Some for phantom agents
+    let phantom_id = phantom_agent.phantom_id().unwrap(); // It's an Option<Uuid>, but always Some for phantom actors
     let same_phantom_agent = WeatherAgentClient::get_phantom(phantom_id, "London".to_string());
     ```
   </Tabs.Tab>
@@ -683,7 +683,7 @@ If we know the **phantom ID** of an actor, we can create a client targeting an e
   <Tabs.Tab>
     ```go
     phantomAgent := weather.Agent.NewPhantom(weather.ID{Location: "London"})
-    phantomID := phantomAgent.PhantomID().Unwrap() // It's an Option[golem.UUID], but always set for phantom agents
+    phantomID := phantomAgent.PhantomID().Unwrap() // It's an Option[golem.UUID], but always set for phantom actors
     samePhantomAgent := weather.Agent.Get(weather.ID{Location: "London"}, golem.WithPhantomID(phantomID))
     ```
   </Tabs.Tab>

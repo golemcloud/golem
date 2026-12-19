@@ -10,7 +10,7 @@ Path variables `{var_name}` in mount or endpoint paths map to parameters by name
 
 ```rust
 // Mount path variables → constructor parameters
-#[agent_definition(mount = "/api/tasks/{task_name}")]
+#[actor_definition(mount = "/api/tasks/{task_name}")]
 pub trait TaskAgent {
     fn new(task_name: String) -> Self;
 
@@ -91,7 +91,7 @@ Each ordinary structured body parameter becomes a top-level field in the expecte
 
 > **⚠️ Important:** Ordinary structured bodies use a JSON object with **body parameter names only** as keys, even for one parameter. `fn decide(&mut self, decision: String)` expects `{"decision": "approved"}`, not a bare string. A single object parameter named `payload` also needs wrapping: `{"payload": {"name": "Widget", "count": 5}}`, not `{"name": "Widget", "count": 5}`. Do not include path/query/header parameters. Unstructured text and binary parameters instead consume the raw body; see below.
 
-CLI positional invocation is different: pass one argument per user-supplied method parameter in signature order, including parameters bound to path/query/header values over HTTP. Skip host-injected `Principal` fields without a principal value or placeholder. Use Rust native literals for each value, not one JSON object wrapping the full input. A single object parameter is one native struct literal without the HTTP `payload` wrapper. Exclude `self` and config parameters. See [Invoking a Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/rust/golem-invoke-agent-rust) for CLI examples and caller-only input rules.
+CLI positional invocation is different: pass one argument per user-supplied method parameter in signature order, including parameters bound to path/query/header values over HTTP. Skip host-injected `Principal` fields without a principal value or placeholder. Use Rust native literals for each value, not one JSON object wrapping the full input. A single object parameter is one native struct literal without the HTTP `payload` wrapper. Exclude `self` and config parameters. See [Invoking a Golem Actor with `golem actor invoke`](/v1.6/how-to-guides/rust/golem-invoke-agent-rust) for CLI examples and caller-only input rules.
 
 ## Binary Request and Response Bodies
 

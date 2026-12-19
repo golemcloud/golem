@@ -147,7 +147,7 @@ A checkpoint contains a server-generated `offset` and optional transport `cursor
 - The SDK starts in catch-up mode, advances to the returned checkpoint only after the entire batch is consumed, then switches to long polling or SSE at the tail.
 - A pending or partially consumed batch does not promote its checkpoint. A still-live reader may retain the batch, but cancellation or close can discard it, and cancellation need not immediately abort the underlying HTTP request.
 
-Rust, MoonBit, and Go expose the last fully drained checkpoint. TypeScript, Effect, and Scala high-level readers do not expose it; restart those readers from an application-supplied offset. An Effect stream is a reusable description, and each execution creates a new reader from its options. During ordinary durable-agent recovery, Golem reconstructs progress by replay; do not snapshot native resource handles.
+Rust, MoonBit, and Go expose the last fully drained checkpoint. TypeScript, Effect, and Scala high-level readers do not expose it; restart those readers from an application-supplied offset. An Effect stream is a reusable description, and each execution creates a new reader from its options. When a durable actor recovers, Golem replays its recorded operations to restore progress. Keep native resource handles out of snapshots.
 
 ## Producer identity and idempotency
 

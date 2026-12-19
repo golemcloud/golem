@@ -15,18 +15,18 @@ Spawn child actors, dispatch work, and collect results using `Future.sequence` o
 
 ```scala
 import golem.*
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
 
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 
-@agentDefinition()
+@actorDefinition()
 trait Coordinator extends BaseAgent {
   class Id()
   def fanOut(items: List[String]): Future[List[String]]
 }
 
-@agentImplementation()
+@actorImplementation()
 class CoordinatorImpl() extends Coordinator {
   override def fanOut(items: List[String]): Future[List[String]] = {
     // Spawn one child per item and call concurrently
@@ -40,13 +40,13 @@ class CoordinatorImpl() extends Coordinator {
   }
 }
 
-@agentDefinition()
+@actorDefinition()
 trait Worker extends BaseAgent {
   class Id(val id: Int)
   def process(data: String): Future[String]
 }
 
-@agentImplementation()
+@actorImplementation()
 class WorkerImpl(private val id: Int) extends Worker {
   override def process(data: String): Future[String] = {
     Future.successful(s"processed-$data")
@@ -65,7 +65,7 @@ import zio.blocks.schema.Schema
 
 case class WorkResult(value: String) derives Schema
 
-@agentImplementation()
+@actorImplementation()
 class CoordinatorImpl() extends Coordinator {
   override def dispatchAndCollect(regions: List[String]): Future[List[String]] = {
     // Create one promise per child
@@ -77,7 +77,7 @@ class CoordinatorImpl() extends Coordinator {
       child.runReport.trigger(pid)
     }
 
-    // Collect all results (agent suspends on each until completed)
+    // Collect all results (actor suspends on each until completed)
     val futures = promiseIds.map { pid =>
       HostApi.awaitPromiseJson[WorkResult](pid).map(_.value)
     }
@@ -85,7 +85,7 @@ class CoordinatorImpl() extends Coordinator {
   }
 }
 
-@agentImplementation()
+@actorImplementation()
 class RegionWorkerImpl(private val region: String) extends RegionWorker {
   override def runReport(promiseId: PromiseId): Future[Unit] = {
     val result = WorkResult(s"Report for $region: OK")
@@ -149,7 +149,7 @@ override def parallelCompute(): Future[String] = {
 
   HostApi.fork() match {
     case ForkResult.Original(_) =>
-      // Wait for the forked agent to complete the promise
+      // Wait for the forked actor to complete the promise
       HostApi.awaitPromise(promiseId).map { bytes =>
         val forkedResult = new String(bytes, "UTF-8")
         s"Combined: original + $forkedResult"
@@ -159,7 +159,7 @@ override def parallelCompute(): Future[String] = {
       // Do work in the forked copy
       val result = "forked-result"
       HostApi.completePromise(promiseId, result.getBytes("UTF-8"))
-      Future.successful("forked done") // Only seen by the forked agent
+      Future.successful("forked done") // Only seen by the forked actor
   }
 }
 ```
@@ -178,14 +178,14 @@ override def multiFork(n: Int): Future[List[String]] = {
         // Continue to next fork
 
       case ForkResult.Forked(_) =>
-        // Each forked agent does its slice of work
+        // Each forked actor does its slice of work
         val output = s"result-from-fork-$i"
         HostApi.completePromise(promiseIds(i), output.getBytes("UTF-8"))
-        return Future.successful(Nil) // Forked agent exits here
+        return Future.successful(Nil) // Forked actor exits here
     }
   }
 
-  // Original agent collects all results
+  // Original actor collects all results
   val futures = promiseIds.map { pid =>
     HostApi.awaitPromise(pid).map(bytes => new String(bytes, "UTF-8"))
   }

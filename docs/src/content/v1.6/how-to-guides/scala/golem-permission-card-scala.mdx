@@ -63,7 +63,7 @@ card.release()                                  // any Card: drop a handle that 
 ```scala
 wallet().foreach {
   case WalletCard.Concrete(card) => card.release()
-  case WalletCard.Template(card) => card.release()   // for example the agent's initial card
+  case WalletCard.Template(card) => card.release()   // for example the actor's initial card
   case WalletCard.Scope(card)    => card.release()   // the scope card lent to this invocation
 }
 ```

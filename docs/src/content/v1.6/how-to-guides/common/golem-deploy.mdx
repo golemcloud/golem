@@ -17,7 +17,7 @@ Run this from the application root directory (where the root `golem.yaml` is loc
 3. **Uploads** — pushes new or changed component versions to the server.
 4. **Deploys** — activates the uploaded components so actors can be created and invoked.
 
-Existing running actors are **not affected** by default — they continue running with their previous component version. Use `--update-agents` or `--redeploy-agents` to change this behavior.
+Existing running actors are **not affected** by default — they continue running with their previous component version. Use `--update-actors` or `--redeploy-actors` to change this behavior.
 
 ## Available Options
 
@@ -28,8 +28,8 @@ Existing running actors are **not affected** by default — they continue runnin
 | `--version <VERSION>` | Roll the environment back to the deployment with this version label (see [`golem-rollback`](/v1.6/how-to-guides/common/golem-rollback)) |
 | `--revision <REVISION>` | Roll the environment back to the deployment with this revision (see [`golem-rollback`](/v1.6/how-to-guides/common/golem-rollback)) |
 | `--force-build` | Skip modification-time based up-to-date checks |
-| `-u, --update-agents <MODE>` | Update existing actors: `automatic` or `manual` |
-| `--redeploy-agents` | Delete and recreate existing actors |
+| `-u, --update-actors <MODE>` | Update existing actors: `automatic` or `manual` |
+| `--redeploy-actors` | Delete and recreate existing actors |
 | `-r, --reset` | Deploy, then delete existing actors of the deployed components; their state is lost, and the environment is retained |
 | `-P, --preset <PRESET>` | Select custom component presets |
 | `-Y, --yes` | Non-interactive mode — **always use this flag** |
@@ -66,7 +66,7 @@ Deploys, then deletes existing actors of the deployed components, even if the de
 ### Update running actors in-place
 
 ```shell
-golem deploy --yes --update-agents automatic
+golem deploy --yes --update-actors automatic
 ```
 
 Updates existing actors to the new component version automatically. Suspended actors are woken up, and the command waits until the updates complete.

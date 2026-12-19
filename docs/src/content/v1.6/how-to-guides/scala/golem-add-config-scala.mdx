@@ -44,9 +44,9 @@ Mix in `AgentConfig[T]` alongside `BaseAgent`:
 ```scala
 import golem.BaseAgent
 import golem.config.AgentConfig
-import golem.runtime.annotations.{agentDefinition, description}
+import golem.runtime.annotations.{actorDefinition, description}
 
-@agentDefinition()
+@actorDefinition()
 trait MyAgent extends BaseAgent with AgentConfig[MyAppConfig] {
   class Id(val value: String)
 
@@ -60,9 +60,9 @@ Accept `Config[T]` as a constructor parameter and access the value lazily:
 
 ```scala
 import golem.config.Config
-import golem.runtime.annotations.agentImplementation
+import golem.runtime.annotations.actorImplementation
 
-@agentImplementation()
+@actorImplementation()
 final class MyAgentImpl(input: String, config: Config[MyAppConfig]) extends MyAgent {
   override def greet(): Future[String] = {
     val cfg = config.value
@@ -88,7 +88,7 @@ agents:
 **CLI** — override at actor creation:
 
 ```shell
-golem agent new 'MyAgent("agent-1")' \
+golem actor new 'MyAgent("agent-1")' \
   --config appName="My App" \
   --config db.host=localhost \
   --config db.port=5432

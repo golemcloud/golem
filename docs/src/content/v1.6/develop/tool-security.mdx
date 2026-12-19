@@ -2,7 +2,7 @@ import { Callout } from "nextra/components"
 
 # Tool security model
 
-Golem tools are typed, separately deployable operations that actors call through Golem's runtime. Use them when an actor must act on the world under **operator-controlled permissions** and inside an **enforceable capability sandbox**. Unlike an in-process function or framework hook, the runtime can authorize every call, constrain what the implementation can reach, and apply middleware the caller cannot bypass. For an introduction, read [Tools](/v1.6/concepts/tools).
+A [command-line function](/v1.6/concepts/tools) appears as a **tool** in Golem’s permission rules. Actors call these typed operations through the runtime. Use them when an actor must act on the world under **operator-controlled permissions** and inside an **enforceable capability sandbox**. Unlike an in-process function or framework hook, the runtime can authorize every call, constrain what the implementation can reach, and apply middleware the caller cannot bypass.
 
 <Callout type="info">
   Most tools are ordinary WebAssembly components. Golem ships a set of component-implemented [built-in tools](/v1.6/app-manifest#system-provided-tools). A **native tool** means a privileged implementation compiled into the Golem host; there are currently no production host-native tools.
@@ -24,7 +24,7 @@ Use a Golem tool when you need one or more of these properties:
 - durable approval, audit, redaction, quota, or policy middleware;
 - a typed client across language and component boundaries;
 - a reusable operation published independently of the actor;
-- a safe agent-facing projection of an existing CLI or MCP server.
+- a restricted interface that exposes selected CLI commands or MCP tools to an actor.
 
 For a small trusted helper that needs exactly the actor's lifecycle and privileges, a normal library function is simpler.
 
@@ -79,7 +79,7 @@ Derivation narrows positive patterns and retains or strengthens denials on both 
 
 ## Isolation and capability scoping
 
-Tool and middleware identity is owned per `(calling agent, entity name)` pair and is never shared between actors. Each component-tool invocation runs in a fresh isolated instance under that owner. Calls between an actor, middleware, and a leaf tool cross runtime-managed instance boundaries.
+The calling actor and the entity name together identify a tool or middleware instance. Actors never share these instances. Each component-tool invocation runs in a fresh isolated instance under that owner. Calls between an actor, middleware, and a leaf tool cross runtime-managed instance boundaries.
 
 The component's **WIT imports** are its structural capability declaration:
 

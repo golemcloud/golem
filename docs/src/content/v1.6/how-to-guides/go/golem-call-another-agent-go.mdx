@@ -98,13 +98,13 @@ default:
     _ = total
 }
 
-// Or fail loud (panic on Err, which fails the calling agent):
+// Or fail loud (panic on Err, which fails the calling actor):
 total := ledger.Record.MustCall(c, in).MustOk()
 ```
 
 ## Import-cycle rule (important)
 
-- **impl packages never import each other.** All cross-agent references go through the callee's **definition** package, which imports only the SDK.
+- **impl packages never import each other.** All cross-actor references go through the callee's **definition** package, which imports only the SDK.
 - This keeps the import graph a DAG no matter how cyclic the *call* graph is (A↔B mutual calls are fine as long as each impl imports the other's def, not its impl).
 
 ## Calling an actor in another component
@@ -150,7 +150,7 @@ pending := client.ForecastAsync(3)                    // *golem.Future[Out]
 - Each method has the forms of a same-component `MethodDef`: `<M>` (`MethodDef.Call`: `(Out, error)`, only `error` without output), `Trigger<M>`, `Schedule<M>(at, …)`, each with a `Must` form, and `<M>Async` (`CallAsync`). A failed call returns the SDK's own `*golem.RemoteCallError`, exactly as a same-component call does. Methods that take or return a stream have no trigger or schedule form.
 - The `.local` module path can never be fetched from a module proxy, so a missing `replace` fails the build rather than silently resolving something else.
 - The client's types are the callee's, generated from its schema: records become structs, variants sealed interfaces with one type per case, enums integer constants with a `String()` method.
-- Methods that take or return streams are included, with each stream spelled `golem.AgentStream[T]` (see [`golem-streaming-agent-go`](/v1.6/how-to-guides/go/golem-streaming-agent-go)).
+- Methods that take or return streams are included, with each stream spelled `golem.AgentStream[T]` (see [streaming actor methods](/v1.6/how-to-guides/go/golem-streaming-agent-go)).
 - `Get<Agent>` and `NewPhantom<Agent>` take `golem.ClientOpt`s. When the callee declares local configuration, the client also has a `<Agent>Config` struct, with one `values.Option` field per config path (`["limits", "max-items"]` → `LimitsMaxItems`), and a `With<Agent>Config` option. Only the fields you set are sent; the rest keep their provisioned values:
 
 ```go
@@ -169,6 +169,6 @@ counter, err := counters.GetCounterAgent(counters.CounterAgentID{Name: "fast"},
 |-------|--------------|
 | [`golem-fire-and-forget-go`](/v1.6/how-to-guides/go/golem-fire-and-forget-go) | Enqueue a call without awaiting a result (`Trigger`) |
 | [`golem-recurring-task-go`](/v1.6/how-to-guides/go/golem-recurring-task-go) | An actor messages itself / schedules future work |
-| [`golem-multi-instance-agent-go`](/v1.6/how-to-guides/go/golem-multi-instance-agent-go) | Address a specific instance (or a phantom) by ID |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor being called |
-| [`golem-agent-reflection-go`](/v1.6/how-to-guides/go/golem-agent-reflection-go) | Call actors without their Go definition (runtime discovery, remote declarations, actor ids) |
+| [Phantom actors](/v1.6/how-to-guides/go/golem-multi-instance-agent-go) | Address a specific instance (or a phantom) by ID |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor being called |
+| [Actor reflection](/v1.6/how-to-guides/go/golem-agent-reflection-go) | Call actors without their Go definition (runtime discovery, remote declarations, actor ids) |

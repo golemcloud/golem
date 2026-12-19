@@ -7,7 +7,7 @@ For a new HTTP endpoint, start with [a router](/v1.6/invoke/making-custom-apis/h
 A **stateless handler** is a callable that gets a **fresh instance for every invocation**. Unlike the default durable actors, stateless handlers:
 
 - **No shared state**: Each invocation starts from a clean `new()` — field values set in one call are gone by the next
-- **No replay**: An oplog is still recorded lazily (useful for debugging via `golem agent oplog`), but it is never used for replay — no automatic recovery on failure
+- **No replay**: An oplog is still recorded lazily (useful for debugging via `golem actor oplog`), but it is never used for replay — no automatic recovery on failure
 - **No persistence**: The actor's memory is discarded after each invocation completes
 - **Same identity model**: The actor is still addressed by its constructor parameters, but every call behaves as if the actor was just created
 
@@ -15,12 +15,12 @@ This makes stateless handlers ideal for **pure request handlers**, **stateless t
 
 ## How to Create a Stateless Handler
 
-Add `ephemeral` to the `#[agent_definition]` attribute:
+Add `ephemeral` to the `#[actor_definition]` attribute:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 
-#[agent_definition(ephemeral)]
+#[actor_definition(ephemeral)]
 pub trait RequestHandler {
     fn new() -> Self;
     fn handle(&self, input: String) -> String;
@@ -28,7 +28,7 @@ pub trait RequestHandler {
 
 struct RequestHandlerImpl;
 
-#[agent_implementation]
+#[actor_implementation]
 impl RequestHandler for RequestHandlerImpl {
     fn new() -> Self {
         Self
@@ -46,7 +46,7 @@ Consider a durable actor vs an ephemeral one:
 
 ```rust
 // DURABLE (default) — state accumulates across calls
-#[agent_definition]
+#[actor_definition]
 pub trait DurableCounter {
     fn new() -> Self;
     fn increment(&mut self) -> u32;
@@ -55,7 +55,7 @@ pub trait DurableCounter {
 // Call increment() three times → returns 1, 2, 3
 
 // EPHEMERAL — state resets every call
-#[agent_definition(ephemeral)]
+#[actor_definition(ephemeral)]
 pub trait EphemeralCounter {
     fn new() -> Self;
     fn increment(&mut self) -> u32;
@@ -74,9 +74,9 @@ Each invocation of a stateless handler:
 Stateless handlers are a natural fit for HTTP request handlers:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 
-#[agent_definition(ephemeral, mount = "/api/convert/{name}")]
+#[actor_definition(ephemeral, mount = "/api/convert/{name}")]
 pub trait ConverterAgent {
     fn new(name: String) -> Self;
 
@@ -91,7 +91,7 @@ struct ConverterAgentImpl {
     name: String,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl ConverterAgent for ConverterAgentImpl {
     fn new(name: String) -> Self {
         Self { name }
@@ -129,4 +129,4 @@ impl ConverterAgent for ConverterAgentImpl {
 - Ephemeral mode is set at the **actor type level** — all instances of the type are ephemeral
 - Constructor parameters still define identity — you can have multiple stateless handlers with different parameters
 - Stateless handlers can still call other actors via RPC, make HTTP requests, and use all Golem APIs
-- The oplog is still recorded lazily, so you can inspect what a stateless handler did via `golem agent oplog` — but it is never replayed
+- The oplog is still recorded lazily, so you can inspect what a stateless handler did via `golem actor oplog` — but it is never replayed

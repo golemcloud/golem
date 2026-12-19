@@ -11,7 +11,7 @@ This is useful for:
 
 ### Prerequisites
 
-The actor type **must** be deployed via an HTTP API mount (`mount = "/..."` on `@agentDefinition` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
+The actor type **must** be deployed via an HTTP API mount (`mount = "/..."` on `@actorDefinition` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
 
 ### Related Guides
 | Guide | Description |
@@ -65,10 +65,10 @@ https://<domain>/<prefix>/<suffix>/<id>
 
 ## Webhook Suffix
 
-You can configure a `webhookSuffix` on the `@agentDefinition` annotation to override the default kebab-case actor name in the webhook URL:
+You can configure a `webhookSuffix` on the `@actorDefinition` annotation to override the default kebab-case actor name in the webhook URL:
 
 ```scala
-@agentDefinition(mount = "/api/orders/{id}", webhookSuffix = "/workflow-hooks")
+@actorDefinition(mount = "/api/orders/{id}", webhookSuffix = "/workflow-hooks")
 trait OrderAgent extends BaseAgent {
   class Id(val id: String)
   // ...
@@ -78,7 +78,7 @@ trait OrderAgent extends BaseAgent {
 Path variables in `{braces}` are also supported in `webhookSuffix`:
 
 ```scala
-@agentDefinition(mount = "/api/events/{name}", webhookSuffix = "/{agent-type}/callbacks/{name}")
+@actorDefinition(mount = "/api/events/{name}", webhookSuffix = "/{agent-type}/callbacks/{name}")
 ```
 
 ## Usage Pattern
@@ -90,7 +90,7 @@ val webhook = HostApi.createWebhook()
 val url = webhook.url
 
 // Share `url` with an external service (e.g., register it as a callback URL)
-// The agent is durably suspended here until the external service POSTs to the URL
+// The actor is durably suspended here until the external service POSTs to the URL
 
 val payload: Future[WebhookRequestPayload] = webhook.await()
 ```
@@ -133,7 +133,7 @@ val raw: Future[Array[Byte]] = webhook.await().map(_.bytes)
 
 ```scala
 import golem.*
-import golem.runtime.annotations.{agentDefinition, agentImplementation, endpoint}
+import golem.runtime.annotations.{actorDefinition, actorImplementation, endpoint}
 import zio.blocks.schema.Schema
 
 import scala.concurrent.Future
@@ -141,7 +141,7 @@ import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 
 case class WebhookEvent(eventType: String, data: String) derives Schema
 
-@agentDefinition(mount = "/integrations/{name}")
+@actorDefinition(mount = "/integrations/{name}")
 trait IntegrationAgent extends BaseAgent {
   class Id(val name: String)
 
@@ -152,7 +152,7 @@ trait IntegrationAgent extends BaseAgent {
   def getLastEvent(): String
 }
 
-@agentImplementation()
+@actorImplementation()
 class IntegrationAgentImpl(private val name: String) extends IntegrationAgent {
   private var lastEvent: String = ""
 
@@ -178,7 +178,7 @@ class IntegrationAgentImpl(private val name: String) extends IntegrationAgent {
 
 ## Key Constraints
 
-- The actor **must** have an HTTP mount (`mount = "..."` on `@agentDefinition`) and be deployed via `httpApi` in `golem.yaml`
+- The actor **must** have an HTTP mount (`mount = "..."` on `@actorDefinition`) and be deployed via `httpApi` in `golem.yaml`
 - The webhook URL is a one-time-use URL — once POSTed to, the promise is completed and the URL becomes invalid
 - Only `POST` requests to the webhook URL will complete the promise
 - Return the `Future` from `await()` (or a `map`/`flatMap` of it) from the actor method; do not block or detach the wait

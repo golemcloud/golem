@@ -18,7 +18,7 @@ type Batch struct {
 	Values golem.AgentStream[int32]
 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "PipeAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "PipeAgent"})
 
 var (
 	Sum     = Agent.Method[ValuesIn, int64]("sum")
@@ -98,7 +98,7 @@ for v := range out.All() {
 
 `CallAsync` works too. `Trigger` and `Schedule` panic for a method that carries a stream anywhere in its input or output: both return before the call completes, so no stream could be handed over.
 
-Guest clients that `golem build` generates for `dependencies.agents` (see [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go)) include stream-bearing methods, spelling each stream as `golem.AgentStream[T]`, including nested ones:
+Guest clients that `golem build` generates for `dependencies.agents` (see [calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go)) include stream-bearing methods, spelling each stream as `golem.AgentStream[T]`, including nested ones:
 
 ```go
 import provider "golem.local/bridge/stream-provider-guest-client"
@@ -114,7 +114,7 @@ The external Go client generated for `bridge.go.external` (see [`golem-call-from
 
 ## CLI and HTTP
 
-`golem agent invoke` accepts `-` as the value of exactly one direct stream parameter to read it from stdin, one value per line (`--stdin-format raw` for a direct byte stream). Streamed results are printed as they arrive; `--stdout-format raw` writes a direct byte stream as bytes. Ctrl-C detaches without cancelling the durable invocation; `--save-session` and `--resume-session` reconnect.
+`golem actor invoke` accepts `-` as the value of exactly one direct stream parameter to read it from stdin, one value per line (`--stdin-format raw` for a direct byte stream). Streamed results are printed as they arrive; `--stdout-format raw` writes a direct byte stream as bytes. Ctrl-C detaches without cancelling the durable invocation; `--save-session` and `--resume-session` reconnect.
 
 Over HTTP, a stream-bearing endpoint is served through the Durable Streams protocol (see [`golem-durable-streams-go`](/v1.6/how-to-guides/go/golem-durable-streams-go)). MCP does not expose methods with streams; add a bounded, stream-free method for MCP callers.
 
@@ -122,5 +122,5 @@ Over HTTP, a stream-bearing endpoint is served through the Durable Streams proto
 | Guide | Description |
 |-------|--------------|
 | [`golem-durable-streams-go`](/v1.6/how-to-guides/go/golem-durable-streams-go) | Exposing stream-bearing methods over HTTP |
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Typed RPC and generated guest clients |
-| [`golem-invoke-agent-go`](/v1.6/how-to-guides/go/golem-invoke-agent-go) | Invoking actors from the CLI |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Typed RPC and generated guest clients |
+| [Invoking an actor](/v1.6/how-to-guides/go/golem-invoke-agent-go) | Invoking actors from the CLI |

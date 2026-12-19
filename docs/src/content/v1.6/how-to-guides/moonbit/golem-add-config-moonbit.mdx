@@ -31,7 +31,7 @@ All primitive types that implement `ConfigField`: `String`, `Bool`, `Int`, `UInt
 Add a `@config.Config[T]` parameter to the actor's `new` function. The platform loads and validates all config values at actor construction time:
 
 ```moonbit
-#derive.agent
+#derive.actor
 pub(all) struct MyAgent {
   config : @config.Config[AppConfig]
 }

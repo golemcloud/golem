@@ -147,7 +147,7 @@ passed as a method argument.
 Both consume the card, even when the host refuses the operation.
 
 ```rust
-child.install(&Holder::Agent(target_agent_id))?;  // only agent targets are supported
+child.install(&Holder::Agent(target_agent_id))?;  // only actor targets are supported
 let revoked: u32 = card.revoke()?;                // revokes the card and every card derived from it
 ```
 

@@ -12,8 +12,8 @@ Add a `bridge` section to `golem.yaml`:
 bridge:
   ts:
     external:
-      agents: "*"                    # Generate for all agents
-      # Or list specific agents:
+      agents: "*"                    # Generate for all actors
+      # Or list specific actor types:
       # agents:
       #   - MyAgent
       #   - my-app:billing
@@ -66,7 +66,7 @@ globalConfig({
   environment: 'local',
 });
 
-// Get or create an agent instance
+// Get or create an actor instance
 const agent = await MyAgent.get('my-instance');
 
 // Call methods — fully typed parameters and return values

@@ -701,7 +701,7 @@ curl http://localhost:9006/files/alice/value
 The first read returns `initial:alice`; the second returns `updated`. Reads use
 `Cache-Control: no-store` with no ETag. No exported method is called to serve the
 file, but the first read can initialize the actor. A slow download can delay other
-work on that actor; see [live-file lifecycle](/v1.6/invoke/making-custom-apis/http-routers/semantics#live-durable-agent-files).
+work on that actor; see [live-file lifecycle](/v1.6/invoke/making-custom-apis/http-routers/semantics#live-files-of-durable-actors).
 
 ### Calling an actor from a router
 

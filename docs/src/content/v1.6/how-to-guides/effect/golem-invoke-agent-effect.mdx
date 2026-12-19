@@ -1,4 +1,4 @@
-# Invoking an Effect Golem Actor with `golem agent invoke`
+# Invoking an Effect Golem Actor with `golem actor invoke`
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary. Effect
 actors use the ordinary Golem CLI; the guest-side typed `Agent.client` API is for calls from
@@ -7,7 +7,7 @@ another actor, not shell invocation.
 ## Usage
 
 ```shell
-golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke <ACTOR_ID> <METHOD_NAME> [ARGUMENTS...]
 ```
 
 This invokes a method on a deployed actor and **waits for the result**. The actor is automatically
@@ -16,16 +16,16 @@ the actor are streamed live to the terminal by default.
 
 For an Effect actor definition:
 
-- The actor type name is exactly the `name` passed to `defineAgent`.
+- The actor type name is exactly the `name` passed to `defineActor`.
 - Constructor arguments follow the declaration order in `id`.
 - The function name is exactly the key declared in `methods`, including its TypeScript casing.
 - Method arguments follow the declaration order in that method's `input`.
 
-Do not translate names to kebab-case or snake_case. For example, a `defineAgent` named `Counter`
+Do not translate names to kebab-case or snake_case. For example, a `defineActor` named `Counter`
 with a `methods` key named `incrementBy` is invoked as:
 
 ```shell
-golem agent invoke 'Counter("c1")' incrementBy 5
+golem actor invoke 'Counter("c1")' incrementBy 5
 ```
 
 ## Encoding Parameters
@@ -81,47 +81,47 @@ current transport without cancelling the invocation. The CLI does not retry auto
 
 ## Actor ID Format
 
-The actor ID identifies the actor type and its actor id fields:
+An actor ID combines the declared type name with its constructor arguments.
 
 ```
-AgentTypeName(param1, param2, ...)
+ActorTypeName(param1, param2, ...)
 ```
 
 The actor ID can optionally be prefixed with environment or application paths:
 
 | Format | Description |
 |--------|-------------|
-| `AgentTypeName(params)` | Standalone actor name |
-| `env/AgentTypeName(params)` | Environment-specific |
-| `app/env/AgentTypeName(params)` | Application and environment-specific |
-| `account/app/env/AgentTypeName(params)` | Account, application, and environment-specific |
+| `ActorTypeName(params)` | Standalone actor name |
+| `env/ActorTypeName(params)` | Environment-specific |
+| `app/env/ActorTypeName(params)` | Application and environment-specific |
+| `account/app/env/ActorTypeName(params)` | Account, application, and environment-specific |
 
-For actors with no actor id fields, use empty parentheses: `AgentTypeName()`.
+For actors with no actor ID fields, use empty parentheses: `ActorTypeName()`.
 
 ## Examples
 
 ### Invoke a method with no parameters
 
 ```shell
-golem agent invoke 'MyAgent()' getStatus
+golem actor invoke 'MyAgent()' getStatus
 ```
 
 ### Invoke a method with parameters
 
 ```shell
-golem agent invoke 'MyAgent("user-123")' processOrder '"order-456"' 42
+golem actor invoke 'MyAgent("user-123")' processOrder '"order-456"' 42
 ```
 
-### Invoke an Effect actor with actor id fields
+### Invoke an Effect actor with actor ID fields
 
 ```shell
-golem agent invoke 'ChatRoom("general")' sendMessage '"Hello, world!"'
+golem actor invoke 'ChatRoom("general")' sendMessage '"Hello, world!"'
 ```
 
 ### Invoke in a specific environment
 
 ```shell
-golem agent invoke 'staging/MyAgent("user-123")' getStatus
+golem actor invoke 'staging/MyAgent("user-123")' getStatus
 ```
 
 ## Available Options
@@ -140,13 +140,13 @@ same idempotency key guarantees that the invocation is executed at most once, ev
 is retried.
 
 ```shell
-golem agent invoke -i my-unique-key 'MyAgent()' doWork
+golem actor invoke -i my-unique-key 'MyAgent()' doWork
 ```
 
 ## Auto-Deploy
 
 If the actor's component has not been deployed yet and the CLI is run from an application
-directory, `golem agent invoke` will automatically build and deploy the component before invoking.
+directory, `golem actor invoke` will automatically build and deploy the component before invoking.
 
 ## Value Syntax
 
@@ -167,5 +167,5 @@ This example assumes `input: { profile: Schema.Struct({ displayName: Schema.Stri
 Pass the profile value, not a `{ profile: ... }` wrapper:
 
 ```shell
-golem agent invoke 'MyAgent("user-123")' updateProfile '{ displayName: "Alice", age: 30 }'
+golem actor invoke 'MyAgent("user-123")' updateProfile '{ displayName: "Alice", age: 30 }'
 ```

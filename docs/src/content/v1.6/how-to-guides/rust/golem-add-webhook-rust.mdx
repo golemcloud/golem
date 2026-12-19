@@ -11,7 +11,7 @@ This is useful for:
 
 ### Prerequisites
 
-The actor type **must** be deployed via an HTTP API mount (`mount = "/..."` on `#[agent_definition]` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
+The actor type **must** be deployed via an HTTP API mount (`mount = "/..."` on `#[actor_definition]` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
 
 ### Related Guides
 | Guide | Description |
@@ -62,10 +62,10 @@ https://<domain>/<prefix>/<suffix>/<id>
 
 ## Webhook Suffix
 
-You can configure a `webhook_suffix` on the `#[agent_definition]` to override the default kebab-case actor name in the webhook URL:
+You can configure a `webhook_suffix` on the `#[actor_definition]` to override the default kebab-case actor name in the webhook URL:
 
 ```rust
-#[agent_definition(mount = "/api/orders/{id}", webhook_suffix = "/workflow-hooks")]
+#[actor_definition(mount = "/api/orders/{id}", webhook_suffix = "/workflow-hooks")]
 pub trait OrderAgent {
     fn new(id: String) -> Self;
     // ...
@@ -75,7 +75,7 @@ pub trait OrderAgent {
 Path variables in `{braces}` are also supported in `webhook_suffix`:
 
 ```rust
-#[agent_definition(mount = "/api/events/{name}", webhook_suffix = "/{agent-type}/callbacks/{name}")]
+#[actor_definition(mount = "/api/events/{name}", webhook_suffix = "/{agent-type}/callbacks/{name}")]
 ```
 
 ## Usage Pattern
@@ -87,7 +87,7 @@ let webhook = create_webhook();
 let url = webhook.url().to_string();
 
 // Share `url` with an external service (e.g., register it as a callback URL)
-// The agent is durably suspended here until the external service POSTs to the URL
+// The actor is durably suspended here until the external service POSTs to the URL
 
 let payload = webhook.await;
 ```
@@ -121,7 +121,7 @@ let raw: Vec<u8> = payload.raw_data();
 ## Complete Example
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation, endpoint, Schema, create_webhook};
+use golem_rust::{actor_definition, actor_implementation, endpoint, Schema, create_webhook};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -130,7 +130,7 @@ struct WebhookEvent {
     data: String,
 }
 
-#[agent_definition(mount = "/integrations/{name}")]
+#[actor_definition(mount = "/integrations/{name}")]
 pub trait IntegrationAgent {
     fn new(name: String) -> Self;
 
@@ -144,7 +144,7 @@ struct IntegrationAgentImpl {
     last_event: String,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl IntegrationAgent for IntegrationAgentImpl {
     fn new(name: String) -> Self {
         Self {
@@ -161,7 +161,7 @@ impl IntegrationAgent for IntegrationAgentImpl {
 
         // 2. In a real scenario, you would register `url` with an external service here.
         //    For this example, the URL is returned so the caller can POST to it.
-        //    The agent is durably suspended while awaiting.
+        //    The actor is durably suspended while awaiting.
 
         // 3. Wait for the external POST
         let payload = webhook.await;
@@ -180,7 +180,7 @@ impl IntegrationAgent for IntegrationAgentImpl {
 
 ## Key Constraints
 
-- The actor **must** have an HTTP mount (`mount = "..."` on `#[agent_definition]`) and be deployed via `httpApi` in `golem.yaml`
+- The actor **must** have an HTTP mount (`mount = "..."` on `#[actor_definition]`) and be deployed via `httpApi` in `golem.yaml`
 - The webhook URL is a one-time-use URL — once POSTed to, the promise is completed and the URL becomes invalid
 - Only `POST` requests to the webhook URL will complete the promise
 - `WebhookHandler` implements `IntoFuture`, so use `.await` to wait for the callback

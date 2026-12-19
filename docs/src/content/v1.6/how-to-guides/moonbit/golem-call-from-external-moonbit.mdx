@@ -14,8 +14,8 @@ Add a `bridge` section to `golem.yaml`:
 bridge:
   moonbit:
     external:
-      agents: "*"                       # Generate for all agents
-      # Or list specific agents:
+      agents: "*"                       # Generate for all actors
+      # Or list specific actor types:
       # agents:
       #   - MyAgent
       #   - my-app:billing
@@ -90,7 +90,7 @@ async fn main {
   // Configure the Golem server connection
   @client.MyAgent::configure(@runtime.Local, "my-app", "local")
 
-  // Get or create an agent instance
+  // Get or create an actor instance
   let agent = @client.MyAgent::get("my-instance")
 
   // Call methods — fully typed parameters and return values
@@ -159,7 +159,7 @@ constructor parameters; pass `Some(..)` to override a value or `None` to leave i
 at its default:
 
 ```moonbit
-// Durable: override config when getting/creating the agent
+// Durable: override config when getting/creating the actor
 let agent = @client.MyAgent::get_with_config("my-instance", Some("override-value"))
 
 // With an explicit phantom id (the phantom id comes before the config overrides)

@@ -22,10 +22,10 @@ those APIs. Build with `golem build --yes`, which targets `wasm32-wasip2`.
 ## File-backed actor database
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 use rusqlite::{params, Connection};
 
-#[agent_definition]
+#[actor_definition]
 pub trait NotesAgent {
     fn new(name: String) -> Self;
     fn add(&mut self, text: String) -> u64;
@@ -36,7 +36,7 @@ struct NotesAgentImpl {
     connection: Connection,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl NotesAgent for NotesAgentImpl {
     fn new(_name: String) -> Self {
         std::fs::create_dir_all("/data").expect("failed to create database directory");

@@ -35,7 +35,7 @@ manifest as `class(owner) @ recipient : verb : resourceId`.
 ```typescript
 const readSecretEnv: permissions.PatternGrant = {
   class: 'env',
-  owner: '*/*/*/*/*', // any agent
+  owner: '*/*/*/*/*', // any actor
   recipient: '*',
   verb: 'read',
   resourceId: 'API_TOKEN',
@@ -140,7 +140,7 @@ const target = permissions.Holder.agent({
 });
 const installed = card.install(target); // card is moved, even on error
 if (installed.isErr() && installed.unwrapErr().kind === 'install-recipient-mismatch') {
-  // the card's recipient patterns do not cover the target agent
+  // the card's recipient patterns do not cover the target actor
 }
 ```
 
@@ -215,9 +215,9 @@ so the declared type gives no extra authority. A `ScopeCard` cannot be in a sche
 Sending a card as an argument or returning it **moves** it to the receiver.
 
 ```typescript
-import { s, toolDefinition } from '@golemcloud/golem-ts-sdk';
+import { s, functionDefinition } from '@golemcloud/golem-ts-sdk';
 
-const delegate = toolDefinition('delegate').body((body) =>
+const delegate = functionDefinition('delegate').body((body) =>
   body
     .positional('card', s.permissionCard({ polymorphic: false }))
     .returns(s.permissionCard({ polymorphic: false })),

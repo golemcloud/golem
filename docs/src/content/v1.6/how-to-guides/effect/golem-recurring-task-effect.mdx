@@ -49,9 +49,9 @@ live cancellation handle for the next invocation:
 
 ```typescript
 import { DateTime, Effect, Ref, Schema } from "effect";
-import { type Client, defineAgent, method } from "@golemcloud/effect-golem";
+import { type Client, defineActor, method } from "@golemcloud/effect-golem";
 
-const TickerDefinition = defineAgent({
+const TickerDefinition = defineActor({
   name: "Ticker",
   mode: "durable",
   id: {
@@ -217,8 +217,8 @@ CLI method names and values use TypeScript casing and syntax for Effect applicat
 idempotency key can identify a CLI-scheduled invocation for later cancellation:
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' \
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' \
   'PollerAgent("my-poller")' poll
 
-golem agent cancel-invocation 'PollerAgent("my-poller")' 'poll-next'
+golem actor cancel-invocation 'PollerAgent("my-poller")' 'poll-next'
 ```

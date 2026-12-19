@@ -14,7 +14,7 @@ pub struct Batch {
     pub values: AgentStream<u32>,
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait StreamingAgent {
     fn new(name: String) -> Self;
     async fn sum(&self, values: AgentStream<u32>) -> u32;
@@ -113,7 +113,7 @@ cancellation, transport, or invocation failure separately from clean end-of-stre
 
 ## CLI and MCP
 
-The [`golem-invoke-agent-rust`](/v1.6/how-to-guides/rust/golem-invoke-agent-rust) guide covers CLI invocation. `-` binds stdin to exactly one direct
+The guide to [invoking an actor](/v1.6/how-to-guides/rust/golem-invoke-agent-rust) covers CLI invocation. `-` binds stdin to exactly one direct
 stream parameter; `--stdin-format value|raw` and `--stdout-format value|raw` control framing.
 Nested or multiple input streams require an SDK client. Structured output is a sequence of
 lifecycle documents, not one JSON object. Ctrl-C or disconnect detaches without cancelling the

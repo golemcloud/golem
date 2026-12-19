@@ -18,7 +18,7 @@ export default {
   reflection: "Actor Reflection",
   promises: "Promises",
   webhooks: "Webhooks",
-  "tool-authoring": "Write a CLI tool",
+  "tool-authoring": "Write a command-line function",
   "tool-security": "Tool Security Model",
   cards: "Cards Reference",
   http: "HTTP client",

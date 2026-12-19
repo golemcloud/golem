@@ -16,9 +16,9 @@ TypeScript casing:
 
 ```typescript
 import { Schema } from "effect";
-import { defineAgent, Http, method } from "@golemcloud/effect-golem";
+import { defineActor, Http, method } from "@golemcloud/effect-golem";
 
-export const TaskAgent = defineAgent({
+export const TaskAgent = defineActor({
   name: "TaskAgent",
   mode: "durable",
   id: {
@@ -188,7 +188,7 @@ Unstructured text and binary inputs instead consume raw bodies, without a JSON w
 CLI invocation uses a different rule: pass one native
 TypeScript literal per user-supplied `input` field in declaration order, including fields bound to
 path/query/header values over HTTP. Do not wrap CLI values in a named input object. Load
-[`golem-invoke-agent-effect`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for examples and caller-only input rules. Skip host-injected
+[invoking an actor](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for examples and caller-only input rules. Skip host-injected
 `Principal` fields without a principal value or placeholder.
 
 `Http.get` and `Http.head` are bodyless, so every parameter of those methods must be bound from

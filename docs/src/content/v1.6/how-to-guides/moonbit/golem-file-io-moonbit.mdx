@@ -119,8 +119,8 @@ Available re-exported types from `@fs`: `Descriptor`, `DirectoryEntryStream`, `D
 ## Complete Actor Example
 
 ```moonbit
-/// File reader agent that reads provisioned files
-#derive.agent
+/// File reader actor that reads provisioned files
+#derive.actor
 struct FileReader {
   name : String
 }
@@ -154,7 +154,7 @@ pub fn FileReader::list_dir(self : Self, path : String) -> Array[String] {
 ## Key Constraints
 
 - Files provisioned via [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) with `read-only` permission cannot be written to
-- The filesystem is per-agent-instance — each actor has its own isolated filesystem
+- The filesystem is private to each actor instance
 - File changes within an actor are persistent across invocations (durable state)
 - All paths are relative to a preopened directory descriptor — there is no global filesystem root; you must obtain a descriptor via `get_root_dir()` or `get_preopened_dir(path)`
 

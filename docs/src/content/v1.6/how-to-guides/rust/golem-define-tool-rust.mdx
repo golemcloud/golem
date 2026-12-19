@@ -1,19 +1,21 @@
-# Define a Golem tool in Rust
+# Define a command-line function in Rust
 
-Declare the public command surface with `#[tool_definition]`, then implement it with
-`#[tool_implementation]`. The macro generates metadata, guest exports, and a typed client.
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
+
+Declare the public command surface with `#[function_definition]`, then implement it with
+`#[function_implementation]`. The macro generates metadata, guest exports, and a typed client.
 
 ```rust
-use golem_rust::{tool_definition, tool_implementation};
+use golem_rust::{function_definition, function_implementation};
 
-#[tool_definition(version = "1.0.0")]
+#[function_definition(version = "1.0.0")]
 pub trait Echo {
     async fn echo(&self, value: String) -> String;
 }
 
 struct EchoImpl;
 
-#[tool_implementation]
+#[function_implementation]
 impl Echo for EchoImpl {
     async fn echo(&self, value: String) -> String {
         value

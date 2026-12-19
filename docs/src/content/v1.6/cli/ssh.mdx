@@ -26,7 +26,7 @@ golem ssh 'MyAgent("m1")'
   actor environment variables, including secrets stored in those variables.
 </Callout>
 
-To disable default tools for an environment, set `tools.defaults: []` in the application manifest. `golem ssh` then reports that `bash` is not bound, unless you bind it explicitly. To retain shell access without file access, bind `bash` with `filesystemAccess: denied` at the environment or agent-type level. Denying file access does not hide environment variables. See [Default tools](/v1.6/app-manifest#default-tools) for the manifest settings.
+To disable default tools for an environment, set `tools.defaults: []` in the application manifest. `golem ssh` then reports that `bash` is not bound, unless you bind it explicitly. To retain shell access without file access, bind `bash` with `filesystemAccess: denied` for the environment or actor type. Denying file access does not hide environment variables. See [Default tools](/v1.6/app-manifest#default-tools) for the manifest settings.
 
 ## Work in the shell
 

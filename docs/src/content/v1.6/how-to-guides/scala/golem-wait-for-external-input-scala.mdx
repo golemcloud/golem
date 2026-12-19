@@ -41,7 +41,7 @@ import zio.blocks.schema.Schema
 val promiseId = HostApi.createPromise()
 // Pass promiseId to an external system...
 
-// Agent is durably suspended here until the promise is completed
+// Actor is durably suspended here until the promise is completed
 val data: Future[Array[Byte]] = HostApi.awaitPromise(promiseId)
 ```
 
@@ -77,21 +77,21 @@ Content-Type: application/json
 
 ```scala
 import golem.*
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 import zio.blocks.schema.Schema
 
 case class Decision(status: String) derives Schema
 
-@agentDefinition
+@actorDefinition
 trait WorkflowAgent extends BaseAgent {
   class Id(val name: String)
 
   def startApproval(): Future[String]
 }
 
-@agentImplementation()
+@actorImplementation()
 class WorkflowAgentImpl(private val name: String) extends WorkflowAgent {
   override def startApproval(): Future[String] = {
     // 1. Create a promise
@@ -115,5 +115,5 @@ class WorkflowAgentImpl(private val name: String) extends WorkflowAgent {
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One actor creates a promise, another completes it
+- **Synchronization between actors**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

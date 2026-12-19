@@ -2,10 +2,10 @@
 
 ## Mount-Level CORS
 
-Set `cors` on `@agentDefinition` to apply allowed origins to **all** endpoints:
+Set `cors` on `@actorDefinition` to apply allowed origins to **all** endpoints:
 
 ```scala
-@agentDefinition(
+@actorDefinition(
   mount = "/api/{value}",
   cors = Array("https://app.example.com")
 )
@@ -23,7 +23,7 @@ trait MyAgent extends BaseAgent {
 Set `cors` on `@endpoint` to add allowed origins for a specific endpoint. Origins are **unioned** with mount-level CORS:
 
 ```scala
-@agentDefinition(
+@actorDefinition(
   mount = "/api/{value}",
   cors = Array("https://app.example.com")
 )
@@ -45,7 +45,7 @@ trait MyAgent extends BaseAgent {
 Use `"*"` to allow all origins:
 
 ```scala
-@agentDefinition(
+@actorDefinition(
   mount = "/public/{value}",
   cors = Array("*")
 )

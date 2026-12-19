@@ -7,18 +7,18 @@ Phantom actors allow creating **multiple distinct actor instances** that share t
 A phantom actor's ID appends the phantom UUID in square brackets:
 
 ```
-agent-type(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
+ActorTypeName(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
 ```
 
 A non-phantom actor ID has no bracket suffix:
 
 ```
-agent-type(param1, param2)
+ActorTypeName(param1, param2)
 ```
 
 ## Creating and Addressing Phantom Actors (RPC)
 
-You address another actor through the typed `client` namespace attached to its `defineAgent` definition:
+You address another actor through the typed `client` namespace attached to its `defineActor` definition:
 
 ```typescript
 Def.client.get(id, config?)                         // non-phantom
@@ -39,9 +39,9 @@ Each method on the client has, besides the awaited call: `.trigger(input)` (fire
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, Uuid } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, Uuid } from '@golemcloud/golem-ts-sdk';
 
-export const Counter = defineAgent({
+export const Counter = defineActor({
     name: 'Counter',
     id: { name: z.string() },
     methods: { increment: method({ input: {}, returns: z.number() }) },
@@ -57,7 +57,7 @@ Counter.implement({
     },
 });
 
-// Non-phantom: always the same agent for the same name
+// Non-phantom: always the same actor for the same name
 const shared = Counter.client.get({ name: 'shared' });
 await shared.increment();
 
@@ -66,7 +66,7 @@ const { client: phantom1, phantomId: phantomId1 } = Counter.client.newPhantom({
     name: 'shared',
 });
 const { client: phantom2 } = Counter.client.newPhantom({ name: 'shared' });
-// phantom1 and phantom2 are different agents, both with name="shared"
+// phantom1 and phantom2 are different actors, both with name="shared"
 
 // Reconnect to an existing phantom by its UUID.
 const samePhantom = Counter.client.getPhantom({ name: 'shared' }, phantomId1);
@@ -103,7 +103,7 @@ within the component that defines the actor.
 A handler can check its own phantom ID via `this.getPhantomId()`:
 
 ```typescript
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
     name: 'MyAgent',
     id: { name: z.string() },
     methods: { whoAmI: method({ input: {}, returns: z.string() }) },
@@ -115,8 +115,8 @@ MyAgent.implement({
         whoAmI() {
             const phantom = this.getPhantomId(); // Uuid | undefined
             return phantom
-                ? `I am a phantom agent with ID: ${phantom.toString()}`
-                : 'I am a regular agent';
+                ? `I am a phantom actor with ID: ${phantom.toString()}`
+                : 'I am a regular actor';
         },
     },
 });
@@ -129,7 +129,7 @@ When an actor is mounted as an HTTP endpoint, set `phantomAgent: true` in the mo
 ```typescript
 import { http } from '@golemcloud/golem-ts-sdk';
 
-export const RequestHandler = defineAgent({
+export const RequestHandler = defineActor({
     name: 'RequestHandler',
     id: { name: z.string() },
     http: http.mount('/api/{name}', { phantomAgent: true }),

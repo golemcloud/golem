@@ -7,11 +7,11 @@ or preorder stream slots.
 
 ```ts
 import { Effect, Stream, Schema } from "effect"
-import { defineAgent, method, WitTypes } from "@golemcloud/effect-golem"
+import { defineActor, method, WitTypes } from "@golemcloud/effect-golem"
 
 const Item = Schema.Struct({ id: Schema.Number, label: Schema.String })
 
-const StreamingAgent = defineAgent({
+const StreamingAgent = defineActor({
   name: "StreamingAgent",
   id: { name: Schema.String },
   methods: {
@@ -93,7 +93,7 @@ const program = Effect.scoped(
 ```
 
 For cross-component RPC, declare `dependencies.agents` and use the Effect-native client generated
-by `golem build`; see [`golem-call-another-agent-effect`](/v1.6/how-to-guides/effect/golem-call-another-agent-effect). Generated methods use positional arguments
+by `golem build`; see [calling another actor](/v1.6/how-to-guides/effect/golem-call-another-agent-effect). Generated methods use positional arguments
 and preserve recursively nested Effect streams. Stream-bearing methods are awaited only: trigger
 and scheduling variants are omitted, and stream-bearing constructors are unsupported.
 
@@ -105,7 +105,7 @@ can expose their separate stdin/stdout byte streams.
 
 ## CLI and MCP
 
-The [`golem-invoke-agent-effect`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) guide documents CLI stream framing. `-` supplies exactly one direct
+The guide to [invoking an actor](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) documents CLI stream framing. `-` supplies exactly one direct
 stream parameter. Nested or multiple input streams require an SDK client. Structured output is a
 sequence of lifecycle documents. Ctrl-C or disconnect detaches without cancelling the durable
 invocation; save and resume the CLI session to reconnect.

@@ -19,7 +19,7 @@ type ID struct {
 	Device string
 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "SessionAgent", Description: "Per-user, per-device session"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "SessionAgent", Description: "Per-user, per-device session"})
 
 var Touch = Agent.Method[golem.Unit, int64]("touch", golem.Description("Record activity, return hit count"))
 ```
@@ -27,7 +27,7 @@ var Touch = Agent.Method[golem.Unit, int64]("touch", golem.Description("Record a
 ## Addressing a specific instance
 
 ```go
-// Durable instance for this (user, device) — same id always maps to the same agent.
+// Durable instance for this (user, device) — same id always maps to the same actor.
 c := session.Agent.Get(session.ID{User: "alice", Device: "laptop"})
 hits := session.Touch.MustCall(c, golem.Unit{})
 ```
@@ -66,6 +66,6 @@ if pid, ok := c.PhantomID().Get(); ok {      // PhantomID() is Option[UUID]
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor type and its `ID` |
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Call a specific instance from another actor |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor type and its `ID` |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Call a specific instance from another actor |
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | Select an instance from a request URL |

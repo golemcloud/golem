@@ -10,9 +10,9 @@ Path variables `{varName}` map by name — mount-path variables bind to the acto
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
-export const TaskAgent = defineAgent({
+export const TaskAgent = defineActor({
   name: 'TaskAgent',
   id: { name: z.string() },                 // {name} in the mount path
   http: http.mount('/api/tasks/{name}'),
@@ -105,7 +105,7 @@ Each ordinary structured body input becomes a top-level field in the expected JS
 
 > **⚠️ Important:** Ordinary structured bodies use a JSON object with **body input keys only** as fields, even for one parameter. `input: { decision: z.string() }` expects `{"decision": "approved"}`, not a bare string. A single object input named `payload` also needs wrapping: `{"payload": {"name": "Widget", "count": 5}}`, not `{"name": "Widget", "count": 5}`. Do not include path/query/header inputs. Unstructured text and binary inputs instead consume the raw body; see below.
 
-CLI positional invocation is different: pass one argument per user-supplied `input` field in declaration order, including inputs bound to path/query/header values over HTTP. Skip host-injected `Principal` fields without a principal value or placeholder. Use TypeScript native literals for each value, not one object wrapping the full input. A single object input is one object literal without the HTTP `payload` wrapper. See [Invoking a Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) for CLI examples and caller-only input rules.
+CLI positional invocation is different: pass one argument per user-supplied `input` field in declaration order, including inputs bound to path/query/header values over HTTP. Skip host-injected `Principal` fields without a principal value or placeholder. Use TypeScript native literals for each value, not one object wrapping the full input. A single object input is one object literal without the HTTP `payload` wrapper. See [Invoking a Golem Actor with `golem actor invoke`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) for CLI examples and caller-only input rules.
 
 ## Binary Request and Response Bodies
 
@@ -113,9 +113,9 @@ Use the `s.unstructuredBinary()` schema marker for raw binary payloads. Its deco
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, s } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, s } from '@golemcloud/golem-ts-sdk';
 
-export const UploadAgent = defineAgent({
+export const UploadAgent = defineActor({
   name: 'UploadAgent',
   id: { name: z.string() },
   http: http.mount('/uploads/{name}'),

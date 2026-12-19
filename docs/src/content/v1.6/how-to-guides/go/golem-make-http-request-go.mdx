@@ -9,7 +9,7 @@ Use the **standard library `net/http`** package directly. The SDK routes `net/ht
 1. **Import `net/http`** (and `io` to read the body).
 2. **Make the request** — `http.Get(url)`, or build an `*http.Request` and use `http.DefaultClient.Do`.
 3. **Read the response body**, then `Close` it.
-4. Do **not** add manual retry loops — Golem retries transient HTTP failures per the actor's retry policy. A panic fails the actor (see [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) → Returning Failures).
+4. Do **not** add manual retry loops — Golem retries transient HTTP failures per the actor's retry policy. A panic fails the actor (see [defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) → Returning Failures).
 
 ## Example
 
@@ -33,7 +33,7 @@ var agent = fetcher.Agent.Implement(func(fetcher.ID) *state { return &state{} })
 func init() {
 	agent.Handle(fetcher.Fetch, func(_ *golem.Context[state], in fetcher.FetchIn) string {
 		url := "https://api.example.com/thing?q=" + in.Query
-		// golem.Must panics on error, which fails the agent. Use it for calls that
+		// golem.Must panics on error, which fails the actor. Use it for calls that
 		// should not fail normally.
 		resp := golem.Must(http.Get(url))
 		defer resp.Body.Close()
@@ -42,7 +42,7 @@ func init() {
 }
 ```
 
-`golem.Must(v, err)` returns `v` or panics on `err` — the fail-loud idiom for errors the actor cannot handle. To surface an HTTP failure to the caller as a *value* instead, return a `golem.Result` and inspect the error yourself (see [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) → Returning Failures).
+`golem.Must(v, err)` returns `v` or panics on `err` — the fail-loud idiom for errors the actor cannot handle. To surface an HTTP failure to the caller as a *value* instead, return a `golem.Result` and inspect the error yourself (see [defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) → Returning Failures).
 
 ## POST / custom requests
 
@@ -95,5 +95,5 @@ req.Header.Set("Content-Type", "text/plain")
 | Guide | Description |
 |-------|--------------|
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | Expose *this* actor over HTTP (incoming requests) |
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Call another Golem actor instead of an external HTTP service |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor making the request |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Call another Golem actor instead of an external HTTP service |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor making the request |

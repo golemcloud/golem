@@ -2,12 +2,12 @@
 
 ## Overview
 
-An actor's **definition** carries all of its declarative metadata. In Go there are no attribute macros — the metadata is plain values you pass to `golem.DefineAgent`:
+An actor's **definition** carries all of its declarative metadata. In Go there are no attribute macros — the metadata is plain values you pass to `golem.DefineActor`:
 
 - the `golem.Spec` struct — `Name`, `Description`, `Mode`, `HTTP` (mount), and `Snapshot`;
 - per-method options passed to `Agent.Method` — `golem.Description(...)` for a method description and `golem.HTTP(...)` for HTTP routes.
 
-This metadata is surfaced in the published agent-type schema (used by the platform, by other actors, and by metadata/LLM tool discovery). It has no effect on the handler logic itself.
+This metadata is surfaced in the published actor type schema (used by the platform, by other actors, and by metadata/LLM tool discovery). It has no effect on the handler logic itself.
 
 ## Steps
 
@@ -19,12 +19,12 @@ This metadata is surfaced in the published agent-type schema (used by the platfo
 ## Spec fields (`agents/inventory/inventory.go`)
 
 ```go
-// Package inventory is the DEFINITION of the inventory agent.
+// Package inventory is the DEFINITION of the inventory actor.
 package inventory
 
 import "github.com/golemcloud/golem/sdks/go/golem"
 
-// ID holds the constructor parameters and is the agent's type-level identity.
+// ID holds the constructor parameters and is the actor's type-level identity.
 type ID struct{ WarehouseID string }
 
 type RestockIn struct {
@@ -37,8 +37,8 @@ type PickIn struct {
 	Quantity uint32
 }
 
-// Agent is the state-free definition. All declarative metadata lives on Spec.
-var Agent = golem.DefineAgent[ID](golem.Spec{
+// Actor is the state-free definition. All declarative metadata lives on Spec.
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name:        "InventoryAgent",
 	Description: "Tracks per-warehouse stock levels",
 	Mode:        golem.Durable, // default; state persists and replays deterministically
@@ -50,7 +50,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 | Field | Type | Meaning |
 |-------|------|---------|
 | `Name` | `string` | Wire-level actor type name, as seen by the platform and other actors. **Required.** |
-| `Description` | `string` | Free-text description surfaced in the agent-type metadata. |
+| `Description` | `string` | Free-text description surfaced in the actor type metadata. |
 | `PromptHint` | `string` | Tells AI callers when to create this actor; surfaced with its constructor. |
 | `Mode` | `golem.Mode` | `golem.Durable` (default) or `golem.Ephemeral`. |
 | `HTTP` | `*golem.Mount` | When set, mounts the actor's methods under an HTTP path prefix (see below). |
@@ -63,7 +63,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 - **`golem.Ephemeral`** — no state is persisted across invocations.
 
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "StatelessScorer",
 	Mode: golem.Ephemeral,
 })
@@ -93,7 +93,7 @@ Method options compose — pass several in one `Agent.Method` call (e.g. `golem.
 Set `Spec.HTTP` to a `*golem.Mount` and add `golem.HTTP(...)` routes per method. Every `ID` field must appear as a `{var}` in the mount path so the platform can identify the instance.
 
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name:        "InventoryAgent",
 	Description: "Tracks per-warehouse stock levels",
 	HTTP: &golem.Mount{
@@ -119,7 +119,7 @@ var CheckStock = Agent.Method[CheckStockIn, uint32]("check-stock", golem.Descrip
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Create the actor's definition + implementation from scratch |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Create the actor's definition + implementation from scratch |
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | Full HTTP mount/route binding rules (path/query/header/body, auth, CORS) |
 | [`golem-mark-read-only-go`](/v1.6/how-to-guides/go/golem-mark-read-only-go) | Mark a method read-only and configure result caching |
 | [`golem-configure-durability-go`](/v1.6/how-to-guides/go/golem-configure-durability-go) | Tune durability/retry behavior for a durable actor |

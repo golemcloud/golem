@@ -2,7 +2,7 @@
 
 ## Overview
 
-The `#[agent_definition]` macro auto-generates a `<AgentName>Client` type for each actor, enabling actor-to-actor communication via RPC. An awaited call blocks the calling actor until the target actor returns a result.
+The `#[actor_definition]` macro auto-generates a `<AgentName>Client` type for each actor, enabling actor-to-actor communication via RPC. An awaited call blocks the calling actor until the target actor returns a result.
 
 ## Getting a Client
 
@@ -27,7 +27,7 @@ The calling actor **blocks** until the target actor processes the request and re
 
 ## Phantom Actors
 
-To create multiple distinct instances with the same constructor parameters, use phantom actors. See the [`golem-multi-instance-agent-rust`](/v1.6/how-to-guides/rust/golem-multi-instance-agent-rust) guide.
+To create multiple distinct instances with the same constructor parameters, use phantom actors. See the guide to [phantom actors](/v1.6/how-to-guides/rust/golem-multi-instance-agent-rust).
 
 ## Cross-Component RPC
 

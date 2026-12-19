@@ -7,18 +7,18 @@ Phantom actors allow creating **multiple distinct actor instances** that share t
 A phantom actor's ID appends the phantom UUID in square brackets:
 
 ```
-agent-type(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
+ActorTypeName(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
 ```
 
 A non-phantom actor ID has no bracket suffix:
 
 ```
-agent-type(param1, param2)
+ActorTypeName(param1, param2)
 ```
 
 ## Creating and Addressing Phantom Actors (RPC)
 
-The `#[agent_definition]` macro generates a `<AgentName>Client` with three constructor methods:
+The `#[actor_definition]` macro generates a `<AgentName>Client` with three constructor methods:
 
 | Method | Description |
 |--------|-------------|
@@ -29,24 +29,24 @@ The `#[agent_definition]` macro generates a `<AgentName>Client` with three const
 ### Example
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 
-#[agent_definition]
+#[actor_definition]
 pub trait Counter {
     fn new(name: String) -> Self;
     fn increment(&mut self) -> u32;
     fn get_value(&self) -> u32;
 }
 
-// --- In another agent, using the generated CounterClient: ---
+// --- In another actor, using the generated CounterClient: ---
 
-// Non-phantom: always the same agent for the same name
+// Non-phantom: always the same actor for the same name
 let counter = CounterClient::get("shared".to_string());
 
 // New phantom: creates a brand new independent instance
 let phantom1 = CounterClient::new_phantom("shared".to_string());
 let phantom2 = CounterClient::new_phantom("shared".to_string());
-// phantom1 and phantom2 are different agents, both with name="shared"
+// phantom1 and phantom2 are different actors, both with name="shared"
 
 // Retrieve the phantom ID to reconnect later
 let id: golem_rust::Uuid = phantom1.phantom_id().unwrap();
@@ -71,7 +71,7 @@ An actor can check its own phantom ID using the `BaseAgent` trait:
 use golem_rust::agentic::BaseAgent;
 
 fn some_method(&self) -> Option<golem_rust::Uuid> {
-    self.phantom_id()  // Returns Some(uuid) if this is a phantom agent, None otherwise
+    self.phantom_id()  // Returns Some(uuid) if this is a phantom actor, None otherwise
 }
 ```
 
@@ -80,7 +80,7 @@ fn some_method(&self) -> Option<golem_rust::Uuid> {
 When an actor is mounted as an HTTP endpoint, you can set `phantom_agent = true` to make every incoming HTTP request create a **new phantom instance** automatically:
 
 ```rust
-#[agent_definition(mount = "/api", phantom_agent = true)]
+#[actor_definition(mount = "/api", phantom_agent = true)]
 pub trait RequestHandler {
     fn new() -> Self;
     fn handle(&self, input: String) -> String;

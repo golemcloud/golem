@@ -36,8 +36,8 @@ The error from `Await` reports only a payload that does not decode as `T`: the b
 
 ```go
 type PromiseID struct {
-    AgentID    golem.AgentID // ComponentID: the owning agent's component; AgentID: agent type + constructor params (the ":agent" path segment)
-    OplogIndex uint64        // disambiguates promises from the same agent ("oplogIdx")
+    AgentID    golem.AgentID // ComponentID: the owning actor's component; AgentID: actor type + constructor params (the ":actor" path segment)
+    OplogIndex uint64        // disambiguates promises from the same actor ("oplogIdx")
 }
 ```
 
@@ -46,7 +46,7 @@ type PromiseID struct {
 ### Definition (`agents/approval/approval.go`)
 
 ```go
-// Package approval is the DEFINITION of the human-in-the-loop approval agent.
+// Package approval is the DEFINITION of the human-in-the-loop approval actor.
 package approval
 
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -59,7 +59,7 @@ type Verdict struct {
 
 type ID struct{ Queue string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
     Name:        "ApprovalAgent",
     Description: "Human-in-the-loop approvals via durable promises",
 })
@@ -75,7 +75,7 @@ var (
 ### Implementation (`agents/approval/impl/impl.go`)
 
 ```go
-// Package impl is the IMPLEMENTATION of the approval agent. Await durably
+// Package impl is the IMPLEMENTATION of the approval actor. Await durably
 // SUSPENDS the invocation until the promise is completed.
 package impl
 
@@ -114,7 +114,7 @@ func init() {
 ## Completing from another actor
 
 ```go
-// From any agent — actor-to-actor completion:
+// From any actor — actor-to-actor completion:
 ok := golem.CompletePromise(pendingID, approval.Verdict{Approved: true, Reason: "looks good"})
 _ = ok // false means it was already completed (idempotency signal)
 ```
@@ -157,7 +157,7 @@ event := golem.PromiseByID[Event](ctx.State.pending).MustAwait()
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | An actor completes another actor's promise via RPC |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | An actor completes another actor's promise via RPC |
 | [`golem-parallel-workers-go`](/v1.6/how-to-guides/go/golem-parallel-workers-go) | Fan out work and collect results via promises |
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | Expose the actor over HTTP so `WebhookURL` works |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor that creates the promise |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor that creates the promise |

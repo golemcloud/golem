@@ -64,8 +64,8 @@ The two self-service override dimensions are maximum memory per actor and maximu
 Set one override per command:
 
 ```shell copy
-golem account limits set --max-storage-per-agent 10737418240
-golem account limits set --max-memory-per-agent 536870912
+golem account limits set --max-storage-per-actor 10737418240
+golem account limits set --max-memory-per-actor 536870912
 ```
 
 Use an explicit named flag for each write. Choose values after inspecting `limits show`: self-service values must be between the plan default and self-service ceiling, inclusive. The service rejects writes for non-configurable dimensions and rejects storage writes when managed quota enforcement is unavailable.
@@ -73,8 +73,8 @@ Use an explicit named flag for each write. Choose values after inspecting `limit
 Clear one override per command:
 
 ```shell copy
-golem account limits unset --max-storage-per-agent
-golem account limits unset --max-memory-per-agent
+golem account limits unset --max-storage-per-actor
+golem account limits unset --max-memory-per-actor
 ```
 
 Clearing a self-service override uses the larger of the current plan default and the active administrator grant, when present.

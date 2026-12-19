@@ -23,7 +23,7 @@ these requests in three ways:
 A router has an application-wide unique actor type name, `http-router` kind,
 an empty constructor, ephemeral mode, no snapshots, and one **literal** mount.
 `/` is a valid mount; constructor captures such as `/users/{id}` are not router mounts.
-Configuration, secrets, dependencies, and initial files use the normal agent-type
+Configuration, secrets, dependencies, and initial files use the usual actor type
 provisioning mechanisms. A router may call ordinary actors through generated clients.
 
 A router can declare at most one streaming handler and one OpenAPI provider, or
@@ -128,7 +128,7 @@ Immutable does not mean the URL is content-addressed. The default is
 freshness policy. The strong ETag is `"blake3-<lowercase hexadecimal digest>"`.
 No Last-Modified header is emitted.
 
-## Live durable-agent files
+## Live files of durable actors
 
 Declare file mappings on an ordinary, durable,
 non-phantom actor's HTTP mount. Every constructor parameter must occur exactly once
@@ -138,7 +138,7 @@ For example, `/documents/{owner}` can select the actor whose constructor takes `
 The first GET/HEAD can create and initialize that actor. Constructor-created files
 are immediately serveable; a nonresident actor is restored. File serving invokes
 no exported method, but initialization and replay can execute guest code. Concurrent
-first requests use the normal single-agent initialization lifecycle. Initialization
+first requests use the usual initialization sequence for a single actor. Initialization
 failure is a server error, not a missing file.
 
 A read waits for initialization and is serialized against invocations, mutations,

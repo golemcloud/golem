@@ -11,11 +11,11 @@ Database setup must be idempotent because it also runs before a saved image is r
 
 ```typescript
 import { Effect, Schema } from "effect"
-import { defineAgent, method, Snapshot } from "@golemcloud/effect-golem"
+import { defineActor, method, Snapshot } from "@golemcloud/effect-golem"
 import { SqliteClient } from "@golemcloud/effect-golem/sqlite"
 import type { SqliteClient as SqliteClientType } from "@golemcloud/effect-golem/sqlite"
 
-const NotesAgent = defineAgent({
+const NotesAgent = defineActor({
   name: "NotesAgent",
   id: { name: Schema.String },
   snapshotting: Snapshot.define({

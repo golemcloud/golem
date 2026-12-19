@@ -52,9 +52,9 @@ Acquire a `QuotaToken` once per resource, typically in the actor's `init` — st
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, acquireQuotaToken } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, acquireQuotaToken } from '@golemcloud/golem-ts-sdk';
 
-export const ApiAgent = defineAgent({
+export const ApiAgent = defineActor({
   name: 'ApiAgent',
   id: { name: z.string() },
   methods: {
@@ -119,9 +119,9 @@ if (reservationResult.isOk()) {
 }
 ```
 
-## 6. Splitting Tokens for Agent-to-Agent RPC
+## 6. Splitting Tokens for Actor-to-Actor RPC
 
-Split a portion of your quota to pass to a child actor. Call the other actor through its definition client (see [`golem-call-another-agent-ts`](/v1.6/how-to-guides/ts/golem-call-another-agent-ts)), passing the child token as an input:
+Split a portion of your quota to pass to a child actor. Call the other actor through its definition client (see [calling another actor](/v1.6/how-to-guides/ts/golem-call-another-agent-ts)), passing the child token as an input:
 
 ```typescript
 import { QuotaToken } from '@golemcloud/golem-ts-sdk';

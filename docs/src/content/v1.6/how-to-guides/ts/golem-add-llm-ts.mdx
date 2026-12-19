@@ -89,9 +89,9 @@ Store provider API keys as **secrets** using Golem's typed config system. See [A
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, s } from '@golemcloud/golem-ts-sdk';
+import { defineActor, s } from '@golemcloud/golem-ts-sdk';
 
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: 'MyAgent',
   id: { name: z.string() },
   config: {
@@ -113,10 +113,10 @@ Access it inside a handler with `this.config.apiKey.get()` — a secret field su
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, s } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, s } from '@golemcloud/golem-ts-sdk';
 import OpenAI from 'openai';
 
-export const ChatAgent = defineAgent({
+export const ChatAgent = defineActor({
   name: 'ChatAgent',
   id: { chatName: z.string() },
   http: http.mount('/chats/{chatName}'),

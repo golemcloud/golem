@@ -12,9 +12,9 @@ Golem actors can annotate methods with `#[prompt]` and `#[description]` attribut
 ## Usage
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation, prompt, description};
+use golem_rust::{actor_definition, actor_implementation, prompt, description};
 
-#[agent_definition]
+#[actor_definition]
 pub trait InventoryAgent {
     fn new(warehouse_id: String) -> Self;
 

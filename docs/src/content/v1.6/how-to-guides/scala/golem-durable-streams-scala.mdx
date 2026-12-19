@@ -8,11 +8,11 @@ actors, while Durable Streams exposes session and slot URLs to external readers 
 
 ```scala
 import golem.BaseAgent
-import golem.runtime.annotations.{agentDefinition, durableStreamSlot, durableStreams, endpoint}
+import golem.runtime.annotations.{actorDefinition, durableStreamSlot, durableStreams, endpoint}
 import golem.schema.AgentStream
 import scala.concurrent.Future
 
-@agentDefinition(mount = "/pipes/{name}")
+@actorDefinition(mount = "/pipes/{name}")
 trait Pipe extends BaseAgent:
   class Id(val name: String)
 

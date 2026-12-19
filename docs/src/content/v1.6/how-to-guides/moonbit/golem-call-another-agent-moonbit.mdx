@@ -2,7 +2,7 @@
 
 ## Overview
 
-The `#derive.agent` code generation tool auto-generates a `<AgentName>Client` struct for each actor, enabling actor-to-actor communication via RPC. An awaited call blocks the calling actor until the target actor returns a result.
+The `#derive.actor` code generation tool auto-generates a `<AgentName>Client` struct for each actor, enabling actor-to-actor communication via RPC. An awaited call blocks the calling actor until the target actor returns a result.
 
 ## Getting a Client (Scoped)
 
@@ -69,11 +69,11 @@ TaskManagerClient::scoped(async fn(tm) {
 
 ## Phantom Actors
 
-To create multiple distinct instances with the same constructor parameters, use phantom actors. See the [`golem-multi-instance-agent-moonbit`](/v1.6/how-to-guides/moonbit/golem-multi-instance-agent-moonbit) guide.
+To create multiple distinct instances with the same constructor parameters, use phantom actors. See the guide to [phantom actors](/v1.6/how-to-guides/moonbit/golem-multi-instance-agent-moonbit).
 
 ## Cross-Component RPC
 
-MoonBit does **not** currently support putting an actor definition in a shared package and importing its generated client from two separate components. `#derive.agent` describes the concrete implementation type, and `golem_sdk_tools agents` emits the registration, dispatch, and client code together in the component package.
+MoonBit does **not** currently support putting an actor definition in a shared package and importing its generated client from two separate components. `#derive.actor` describes the concrete implementation type, and `golem_sdk_tools agents` emits the registration, dispatch, and client code together in the component package.
 
 Use an internal guest bridge instead. Given a provider component `example:weather` containing `WeatherAgent`, declare the caller's dependency in `golem.yaml`:
 

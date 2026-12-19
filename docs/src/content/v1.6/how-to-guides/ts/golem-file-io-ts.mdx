@@ -74,10 +74,10 @@ const files = fs.readdirSync('/data');
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 import * as fs from 'node:fs';
 
-export const FileReaderAgent = defineAgent({
+export const FileReaderAgent = defineActor({
   name: 'FileReaderAgent',
   id: { name: z.string() },
   methods: {
@@ -104,5 +104,5 @@ export const FileReaderAgentImpl = FileReaderAgent.implement({
 
 - Use `node:fs` or `node:fs/promises` — they are fully supported in the QuickJS runtime
 - Files provisioned via [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) with `read-only` permission cannot be written to
-- The filesystem is per-agent-instance — each actor has its own isolated filesystem
+- The filesystem is private to each actor instance
 - File changes within an actor are persistent across invocations (durable state)

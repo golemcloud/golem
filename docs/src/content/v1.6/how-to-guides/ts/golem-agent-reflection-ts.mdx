@@ -84,9 +84,9 @@ inspect their `cause` without parsing messages.
 
 ## Choose Between Method-Only and Full Clients
 
-`defineAgentClient({ methods })` creates a caller-defined static method-only client. Use it only with an existing durable canonical or phantom `ParsedAgentId`. It performs no discovery, creates no identities, and has no lifecycle mode or declaration-aware config validation.
+`defineActorClient({ methods })` creates a caller-defined static method-only client. Use it only with an existing durable canonical or phantom `ParsedAgentId`. It performs no discovery, creates no identities, and has no lifecycle mode or declaration-aware config validation.
 
-`defineAgentClient({ name, id, methods, mode?, config? })` creates a caller-defined static full client. Use it when the caller owns the complete local definition and needs identity construction plus durable, phantom, or ephemeral factories. It still performs no deployment discovery.
+`defineActorClient({ name, id, methods, mode?, config? })` creates a caller-defined static full client. Use it when the caller owns the complete local definition and needs identity construction plus durable, phantom, or ephemeral factories. It still performs no deployment discovery.
 
 ## Bind with a Method-Only Client
 
@@ -94,11 +94,11 @@ Use a method-only client when an existing durable `ParsedAgentId` supplies
 the target name and constructor value:
 
 ```typescript
-import { ParsedAgentId, defineAgentClient, method } from '@golemcloud/golem-ts-sdk';
+import { ParsedAgentId, defineActorClient, method } from '@golemcloud/golem-ts-sdk';
 import { z } from 'zod';
 
 const existingAgentId = new ParsedAgentId('CounterAgent("main")');
-const PingClient = defineAgentClient({
+const PingClient = defineActorClient({
   methods: {
     ping: method({ input: {}, returns: z.string() }),
   },
@@ -125,12 +125,12 @@ Standard Schema library:
 import { z } from 'zod';
 import {
   ParsedAgentId,
-  defineAgentClient,
+  defineActorClient,
   method,
 } from '@golemcloud/golem-ts-sdk';
 import { v } from '@golemcloud/golem-ts-sdk/schema';
 
-const CounterClient = defineAgentClient({
+const CounterClient = defineActorClient({
   name: 'CounterAgent',
   id: { name: z.string() },
   methods: {
@@ -175,7 +175,7 @@ import {
 
 function bindExisting(agentId: ParsedAgentId) {
   const reflected = getAgentTypeByAgentId(agentId);
-  if (!reflected) throw new Error('Agent or registered type was not found');
+  if (!reflected) throw new Error('Actor or registered type was not found');
   return agentId.client(reflected);
 }
 ```
@@ -225,7 +225,7 @@ ephemeral identity cannot accept another invocation or be resumed.
 
 Validation happens at several boundaries:
 
-- `defineAgentClient` compiles the caller-owned schemas. A full client validates constructor values and declared config overrides before opening RPC; a method-only client cannot validate identity or config declarations it does not own.
+- `defineActorClient` compiles the caller-owned schemas. A full client validates constructor values and declared config overrides before opening RPC; a method-only client cannot validate identity or config declarations it does not own.
 - Reflected `packJson`, `validateJson`, and calls apply the complete discovered schema, including restrictions and nested values, before opening RPC. For a tool command, an omitted scalar option, positional with a declared default, or flag takes its declared default, and `command.inputSchema.toJsonSchema()` does not require it.
 - The host authorizes the caller, resolves the environment-scoped identity, validates effective configuration, and checks the deployed input schema.
 - Awaited typed and reflected calls verify unit/non-unit cardinality and decode the declared result. Catch `RemoteCallError` with `isRemoteCallError(error)` and handle `error.cause` as a tagged value; do not parse messages.

@@ -8,7 +8,7 @@ A **Golem function** handles an individual job. Each independent call starts wit
 | Job | Interface | On failure |
 | --- | --- | --- |
 | Handle a browser request to import a statement | A [request handler](/v1.6/invoke/making-custom-apis/http-routers) accepts a request and returns a response. | A lost gateway or executor can end the exchange. A retry is a new request. |
-| Validate a file from an actor | A **tool** takes a command with arguments, options and a result. | Durable host operations in a bound component tool participate in the calling actor’s execution log. |
+| Validate a file from an actor | A **command-line function** (called a **tool** in Golem 1.6) takes arguments and options and returns a result. | Durable host operations in a bound component tool participate in the calling actor’s execution log. |
 
 In the [spending tracker](/v1.6/spending-tracker), the browser sends a month name. The router calls a method on the household actor to import that month from a CSV file. The household remembers which months it has already imported. A retry after a lost response leaves the total unchanged. Put a long wait or a report that must recover in a durable method.
 
@@ -208,7 +208,7 @@ agents:
   ReportAgent:
     tools:
       bash:
-        filesystemAccess: allowed # the tool may use the agent's filesystem
+        filesystemAccess: allowed # the tool may use the actor's filesystem
         secretKeysRevealable: [] # the tool may not reveal any secret values
 ```
 

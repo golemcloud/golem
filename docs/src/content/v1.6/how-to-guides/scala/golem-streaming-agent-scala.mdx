@@ -6,11 +6,11 @@ stream items. Each endpoint travels with its containing value; do not model stre
 
 ```scala
 import golem.BaseAgent
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
 import golem.schema.AgentStream
 import scala.concurrent.Future
 
-@agentDefinition()
+@actorDefinition()
 trait StreamingAgent extends BaseAgent:
   class Id(val name: String)
   def sum(values: AgentStream[Long]): Future[Long]
@@ -80,8 +80,8 @@ val input  = AgentStream.fromStream(Stream.fromIterable(values))
 val result: Future[AgentStream[Long]] = target.doubled(input)
 ```
 
-Declare cross-component dependencies in `golem.yaml` and follow the
-[`golem-call-another-agent-scala`](/v1.6/how-to-guides/scala/golem-call-another-agent-scala) guide. Streaming methods are awaited only; generated clients omit
+Declare cross-component dependencies in `golem.yaml` and follow the guide to
+[calling another actor](/v1.6/how-to-guides/scala/golem-call-another-agent-scala). Streaming methods are awaited only; generated clients omit
 fire-and-forget and scheduling methods. A constructor containing a stream is rejected.
 
 For an external JVM application, declare `bridge.scala.external` as described by
@@ -92,7 +92,7 @@ until every returned stream is drained or cancelled.
 
 ## CLI and MCP
 
-The [`golem-invoke-agent-scala`](/v1.6/how-to-guides/scala/golem-invoke-agent-scala) guide documents direct CLI streaming. Stdin can feed exactly one
+The guide to [invoking an actor](/v1.6/how-to-guides/scala/golem-invoke-agent-scala) documents direct CLI streaming. Stdin can feed exactly one
 direct stream parameter with `-`; nested or sibling input streams require an SDK client. Structured
 output is a lifecycle-document sequence. A CLI disconnect detaches rather than cancelling the
 durable invocation; save and resume the session to reconnect.

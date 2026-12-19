@@ -124,8 +124,8 @@ With the `debug` preset, the final resolved env for `MyAgent` would be:
 | `REGION` | `us-east-1` | componentTemplates.shared |
 | `DATABASE_URL` | `postgresql://db:5432/app` | components.my-ns:my-component |
 | `LOG_LEVEL` | `debug` | components.my-ns:my-component.presets.debug |
-| `CACHE_TTL` | `60` | agents.MyAgent.presets.debug |
-| `API_KEY` | *(resolved from host)* | agents.MyAgent |
+| `CACHE_TTL` | `60` | `agents.MyAgent.presets.debug` |
+| `API_KEY` | *(resolved from host)* | `agents.MyAgent` |
 
 ## Merge Modes
 
@@ -202,7 +202,7 @@ val appMode = env.getOrElse("APP_MODE", "default")
 When creating an actor instance directly (outside `golem deploy`), you can pass environment variables with the `--env` / `-e` flag:
 
 ```shell
-golem agent new 'MyAgent("my-agent-1")' \
+golem actor new 'MyAgent("my-agent-1")' \
   --env API_KEY=secret123 \
   --env LOG_LEVEL=debug
 ```
@@ -219,4 +219,4 @@ Multiple `--env` flags can be provided, each in `KEY=VALUE` format. These are se
 | `*.presets.*.env` | Component or actor preset | `golem.yaml` |
 | `envMergeMode` | Controls merge at any level | `golem.yaml` |
 | `{{ VAR }}` substitution | Any env value | `golem.yaml` |
-| `golem agent new --env KEY=VAL` | Single actor instance | CLI |
+| `golem actor new --env KEY=VAL` | Single actor instance | CLI |

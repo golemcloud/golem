@@ -121,14 +121,14 @@ Access in code with `config.value.apiKey.get`.
 ## Complete Actor Example
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, agentImplementation, endpoint}
+import golem.runtime.annotations.{actorDefinition, actorImplementation, endpoint}
 import golem.BaseAgent
 import scala.scalajs.js
 import scala.scalajs.js.Thenable.Implicits._
 import scala.concurrent.Future
 import scala.concurrent.ExecutionContext.Implicits.global
 
-@agentDefinition(mount = "/chats/{value}")
+@actorDefinition(mount = "/chats/{value}")
 trait ChatAgent extends BaseAgent {
   class Id(val value: String)
 
@@ -136,7 +136,7 @@ trait ChatAgent extends BaseAgent {
   def ask(question: String): Future[String]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class ChatAgentImpl(private val chatName: String) extends ChatAgent {
   private var messages: List[js.Dynamic] = List(
     js.Dynamic.literal(

@@ -28,7 +28,7 @@ type LookupIn struct {
 	Detailed bool
 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "CatalogAgent",
 	HTTP: &golem.Mount{Path: "/catalog/{name}"}, // {name} → ID.Name
 })
@@ -90,7 +90,7 @@ A value bound from a URL path/query/header string must decode into a **scalar** 
 
 Binding a non-scalar field (struct, slice, map) from path/query/header is a definition error: *"cannot bind input field … only scalar fields decode from a URL"*. Such fields must arrive in the body instead.
 
-> Prefer sized integers throughout. Bare `int`/`uint` are rejected at the agent-schema level because their width is platform-dependent (see [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go)).
+> Prefer sized integers throughout. Bare `int`/`uint` are rejected in the actor schema because their width is platform-dependent (see [defining actors](/v1.6/how-to-guides/go/golem-add-agent-go)).
 
 ## Request body mapping
 
@@ -111,7 +111,7 @@ Each ordinary structured body field becomes a top-level key in the JSON body obj
 
 > **⚠️ Important:** Ordinary structured bodies use a JSON object with **body field names only** as keys, even for one field. A `DecideIn struct{ Decision string }` expects `{"decision": "approved"}`, not a bare string. A single struct field named `Payload` also needs wrapping: `{"payload": {"name": "Widget", "count": 5}}`, not `{"name": "Widget", "count": 5}`. Do not include path/query/header fields. Unstructured text and binary fields instead consume the raw body; see below.
 
-CLI positional invocation is different: pass one argument per user-supplied input field in declaration order, including fields bound to path/query/header values over HTTP. Skip `golem.Principal` fields without a principal value or placeholder. Use a Go literal for each value, not one JSON object wrapping the full input. A single struct field is one composite literal without the HTTP `payload` wrapper. See [Invoking a Go Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/go/golem-invoke-agent-go) for CLI examples and caller-only input rules.
+CLI positional invocation is different: pass one argument per user-supplied input field in declaration order, including fields bound to path/query/header values over HTTP. Skip `golem.Principal` fields without a principal value or placeholder. Use a Go literal for each value, not one JSON object wrapping the full input. A single struct field is one composite literal without the HTTP `payload` wrapper. See [Invoking a Go Golem Actor with `golem actor invoke`](/v1.6/how-to-guides/go/golem-invoke-agent-go) for CLI examples and caller-only input rules.
 
 `GET` and `HEAD` are **bodyless**: they carry no request body, so they must bind **every** input field from path/query/header. An unbound field on a bodyless verb is a definition error.
 
@@ -130,7 +130,7 @@ Handlers return their output value; the platform maps it to a response. In Go:
 | `golem.UnstructuredText[L]` | 200 OK | `text/plain; charset=utf-8` (plus `Content-Language` when set) |
 | an unstructured value with `URL` set | 307 Temporary Redirect | `Location` = the URL |
 
-`golem.Unit` is the empty result placeholder; `*T` is Golem's `option<T>` (a nil pointer means "absent", as does `golem.Option[T]`); `golem.Result[Ok, Err]` returns the error as an observable value (see [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) on returning failures).
+`golem.Unit` is the empty result placeholder; `*T` is Golem's `option<T>` (a nil pointer means "absent", as does `golem.Option[T]`); `golem.Result[Ok, Err]` returns the error as an observable value (see [defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) on returning failures).
 
 The value inside an option or an `Ok` follows the same rules as a top-level value. An unstructured value nested in `*T`, `golem.Result[T, E]` or `golem.Result[*T, E]` is sent as the **raw** body (or a redirect), not as JSON:
 
@@ -167,4 +167,4 @@ var Download = Agent.Method[DownloadIn, golem.Result[*golem.UnstructuredBinary[g
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | The high-level workflow of mounting an actor and adding routes |
 | [`golem-add-http-auth-go`](/v1.6/how-to-guides/go/golem-add-http-auth-go) | Require authentication on endpoints |
 | [`golem-add-cors-go`](/v1.6/how-to-guides/go/golem-add-cors-go) | Allow cross-origin requests |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its input/output types |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its input/output types |

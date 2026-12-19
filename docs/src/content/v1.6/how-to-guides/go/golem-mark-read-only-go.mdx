@@ -28,7 +28,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "CounterAgent"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "CounterAgent"})
 
 var (
 	// Read-write: mutates shared state.
@@ -97,7 +97,7 @@ its inputs.
 
 - **Outgoing HTTP and actor RPC trap** with a read-only violation before they run.
   A read-only method therefore cannot call another actor — do read-only RPC
-  fan-out from a regular method instead (see [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go)).
+  fan-out from a regular method instead (see [calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go)).
 - **In-memory mutation, clocks, randomness, and env reads are NOT detected.** They
   do not trap, but they break the cache contract (a cached, stale, or
   non-deterministic value). Keeping the method pure is up to you. If you need any
@@ -150,5 +150,5 @@ var Balance = Agent.Method[BalanceIn, int64]("balance", golem.ReadOnly(golem.Cac
 |-------|--------------|
 | [`golem-configure-durability-go`](/v1.6/how-to-guides/go/golem-configure-durability-go) | Read-only requires a durable actor; configure durability/snapshots |
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | Expose a read-only method as a cacheable GET/HEAD endpoint |
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Read-only methods cannot RPC; fan out from a regular method |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its methods |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Read-only methods cannot RPC; fan out from a regular method |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its methods |

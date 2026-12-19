@@ -7,13 +7,13 @@ Phantom actors allow creating **multiple distinct actor instances** that share t
 A phantom actor's ID appends the phantom UUID in square brackets:
 
 ```
-agent-type(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
+ActorTypeName(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
 ```
 
 A non-phantom actor ID has no bracket suffix:
 
 ```
-agent-type(param1, param2)
+ActorTypeName(param1, param2)
 ```
 
 ## Creating and Addressing Phantom Actors (RPC)
@@ -33,13 +33,13 @@ The Golem Scala SDK code generator produces a companion client object for each a
 ```scala
 import golem.Uuid
 
-// Non-phantom: always the same agent for the same name
+// Non-phantom: always the same actor for the same name
 val counter = CounterClient.get("shared")
 
 // New phantom: creates a brand new independent instance
 val phantom1 = CounterClient.newPhantom("shared")
 val phantom2 = CounterClient.newPhantom("shared")
-// phantom1 and phantom2 are different agents, both with name="shared"
+// phantom1 and phantom2 are different actors, both with name="shared"
 
 // Reconnect to an existing phantom by its UUID
 val existingId: Uuid = Uuid(BigInt(42), BigInt(99))

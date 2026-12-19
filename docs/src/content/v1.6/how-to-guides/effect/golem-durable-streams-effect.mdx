@@ -9,9 +9,9 @@ resume, cancellation, and fork operations.
 
 ```typescript
 import { Effect, Schema, Stream } from "effect";
-import { defineAgent, Http, method, WitTypes } from "@golemcloud/effect-golem";
+import { defineActor, Http, method, WitTypes } from "@golemcloud/effect-golem";
 
-const Pipe = defineAgent({
+const Pipe = defineActor({
   name: "Pipe",
   id: { name: Schema.String },
   http: Http.mount("/pipes/{name}"),

@@ -44,7 +44,7 @@ Fanning out is just a loop of `Trigger` calls — each runs independently on its
 
 - `Call(c, in) (Out, error)` / `MustCall(c, in) Out` — blocks, returns the result. Use when you need the value. Never self-`Call`.
 - `Trigger(c, in) (InvocationID, error)` / `MustTrigger(c, in) InvocationID` — returns immediately, no result. Use for notifications, fan-out, and self-messaging.
-- `CallAsync(c, in) *Future[Out]` — start now, await later with `Get()` or `MustGet()`. Use when you want the result but not to block yet (see [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go)).
+- `CallAsync(c, in) *Future[Out]` — start now, await later with `Get()` or `MustGet()`. Use when you want the result but not to block yet (see [calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go)).
 
 The returned `InvocationID` is an opaque handle to the enqueued invocation; you can ignore it for pure fire-and-forget.
 
@@ -56,6 +56,6 @@ The returned `InvocationID` is an opaque handle to the enqueued invocation; you 
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | You need the callee's result (sync `Call` / async `CallAsync`) |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | You need the callee's result (sync `Call` / async `CallAsync`) |
 | [`golem-recurring-task-go`](/v1.6/how-to-guides/go/golem-recurring-task-go) | Schedule a future/self invocation at a specific time |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor being triggered |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor being triggered |
