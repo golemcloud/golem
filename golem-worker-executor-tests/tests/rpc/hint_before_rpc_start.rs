@@ -58,6 +58,7 @@ impl RpcDecorator for DispatchThenHangRpc {
         stack: InvocationContextStack,
         callee_caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
@@ -77,6 +78,7 @@ impl RpcDecorator for DispatchThenHangRpc {
                 stack,
                 callee_caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth,
                 card,
@@ -102,6 +104,7 @@ impl RpcDecorator for DispatchThenHangRpc {
         stack: InvocationContextStack,
         callee_caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -120,6 +123,7 @@ impl RpcDecorator for DispatchThenHangRpc {
                 stack,
                 callee_caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth,
             )

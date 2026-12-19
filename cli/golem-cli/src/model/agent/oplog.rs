@@ -25,8 +25,8 @@ use golem_common::model::oplog::{
     MultipartPartData, OmittedOplogEntry, PluginInstallationDescription, PublicAgentInvocation,
     PublicAgentInvocationResult, PublicEntityCallMode, PublicEntityInvocation,
     PublicEntityInvocationOperation, PublicExternalToolResult, PublicOplogEntry,
-    PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicSnapshotData,
-    PublicUpdateDescription,
+    PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicParentInvocation,
+    PublicSnapshotData, PublicUpdateDescription,
 };
 use golem_common::schema::TypedSchemaValue;
 use serde::{Deserialize, Serialize};
@@ -1425,6 +1425,10 @@ fn render_agent_invocation(
                 format_id(&params.invocation_id)
             ));
             lines.extend(render_caller_lines(pad, &params.caller));
+            lines.extend(render_parent_invocation_line(
+                pad,
+                &params.parent_invocation,
+            ));
             lines.push(format!("{pad}input:"));
             lines.push(render_typed_schema_value_line(
                 pad,
@@ -1437,6 +1441,10 @@ fn render_agent_invocation(
                 format_id(&params.invocation_id)
             ));
             lines.extend(render_caller_lines(pad, &params.caller));
+            lines.extend(render_parent_invocation_line(
+                pad,
+                &params.parent_invocation,
+            ));
             lines.push(format!("{pad}input:"));
             lines.push(render_typed_schema_value_line(pad, &params.function_input));
         }
@@ -1451,6 +1459,10 @@ fn render_agent_invocation(
                 format_id(&params.invocation_id)
             ));
             lines.extend(render_caller_lines(pad, &params.caller));
+            lines.extend(render_parent_invocation_line(
+                pad,
+                &params.parent_invocation,
+            ));
             lines.push(format!("{pad}input:"));
             lines.push(render_typed_schema_value_line(pad, &params.input));
         }
@@ -1522,6 +1534,22 @@ fn render_pending_update_lines(pad: &str, params: &PendingUpdateParams) -> Vec<S
     }
     lines.extend(render_requester_lines(pad, &params.requester));
     lines
+}
+
+/// The invocation whose code made the call, when the entry records one.
+fn render_parent_invocation_line(
+    pad: &str,
+    parent_invocation: &Option<PublicParentInvocation>,
+) -> Option<String> {
+    parent_invocation.as_ref().map(|parent| match parent {
+        PublicParentInvocation::Invocation(id) => {
+            format!("{pad}parent invocation: {}", format_id(&id.invocation_id))
+        }
+        PublicParentInvocation::AgentWork(work) => format!(
+            "{pad}parent invocation: agent work of {}",
+            format_id(&work.agent_id)
+        ),
+    })
 }
 
 /// The requester of a control or an update: the caller of the request, with its role and token
@@ -1798,6 +1826,7 @@ pub(crate) mod test_support {
                     trace_id: TraceId::generate(),
                     trace_states: vec![],
                     invocation_context: vec![],
+                    parent_invocation: None,
                     caller: PublicCaller {
                         original: bob.clone(),
                         immediate: bob,
@@ -2124,6 +2153,7 @@ mod tests {
             trace_states: vec!["trace-state".to_string()],
             invocation_context: vec![],
             caller: caller(),
+            parent_invocation: None,
         })
     }
 
@@ -2136,6 +2166,7 @@ mod tests {
             trace_states: vec!["trace-state".to_string()],
             invocation_context: vec![],
             caller: caller(),
+            parent_invocation: None,
         })
     }
 

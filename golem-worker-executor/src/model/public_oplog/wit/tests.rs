@@ -554,6 +554,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
                 .unwrap(),
             allow_streams: false,
             caller: crate::test_callers::sample_caller(),
+            parent_invocation: None,
             scope_card: None,
         })),
         trace_id: TraceId::generate(),
@@ -613,6 +614,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            parent_invocation: None,
             caller: PublicCaller::new(
                 &crate::test_callers::sample_caller(),
                 ClaimVisibility::Shown,

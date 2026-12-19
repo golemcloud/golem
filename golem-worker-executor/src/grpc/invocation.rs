@@ -61,6 +61,12 @@ pub trait CanStartWorker {
     ) -> Result<golem_common::base_model::InvocationAncestors, WorkerExecutorError> {
         Ok(Default::default())
     }
+    /// The invocation whose code made the request; none for a request from outside Golem.
+    fn parent_invocation(
+        &self,
+    ) -> Result<Option<golem_common::base_model::ParentInvocation>, WorkerExecutorError> {
+        Ok(None)
+    }
 }
 
 trait ProtobufInvocationDetails {
@@ -99,6 +105,11 @@ trait ProtobufInvocationDetails {
     fn proto_ancestors(
         &self,
     ) -> &Option<golem_api_grpc::proto::golem::worker::InvocationAncestors> {
+        &None
+    }
+    fn proto_parent_invocation(
+        &self,
+    ) -> &Option<golem_api_grpc::proto::golem::worker::ParentInvocation> {
         &None
     }
 }
@@ -165,6 +176,11 @@ impl<T: ProtobufInvocationDetails> CanStartWorker for T {
         &self,
     ) -> Result<golem_common::base_model::InvocationAncestors, WorkerExecutorError> {
         super::extract_ancestors(self.proto_ancestors())
+    }
+    fn parent_invocation(
+        &self,
+    ) -> Result<Option<golem_common::base_model::ParentInvocation>, WorkerExecutorError> {
+        super::extract_parent_invocation(self.proto_parent_invocation())
     }
 }
 
@@ -257,6 +273,12 @@ impl ProtobufInvocationDetails for golem_api_grpc::proto::golem::worker::Invocat
         &self,
     ) -> &Option<golem_api_grpc::proto::golem::worker::InvocationAncestors> {
         &self.ancestors
+    }
+
+    fn proto_parent_invocation(
+        &self,
+    ) -> &Option<golem_api_grpc::proto::golem::worker::ParentInvocation> {
+        &self.parent_invocation
     }
 
     fn proto_agent_id(&self) -> &Option<golem_api_grpc::proto::golem::worker::AgentId> {
@@ -565,7 +587,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             request.caller()?,
             InvocationFreshnessDisposition::MayExist,
             if creates {
-                resolved.invocation_intent(None, request.invocation(), &request.ancestors()?)
+                resolved.invocation_intent(
+                    None,
+                    request.invocation(),
+                    &request.ancestors()?,
+                    request.parent_invocation()?.as_ref(),
+                )
             } else {
                 CreateIntent::Existing
             },
@@ -674,6 +701,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 request.idempotency_key()?,
                 request.invocation(),
                 &request.ancestors()?,
+                request.parent_invocation()?.as_ref(),
             ),
         )
         .await

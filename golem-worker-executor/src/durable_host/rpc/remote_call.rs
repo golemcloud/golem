@@ -29,7 +29,7 @@ use golem_api_grpc::proto::golem::worker::InvocationStart;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess, invocation_handle_success,
 };
-use golem_common::base_model::InvocationAncestors;
+use golem_common::base_model::{InvocationAncestors, ParentInvocation};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMethodInput, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
@@ -52,6 +52,8 @@ pub struct RemoteCall {
     /// The invocation context of the remote step: a child of `span_id`.
     stack: InvocationContextStack,
     caller: Caller,
+    /// The invocation of the calling agent that makes the call.
+    parent_invocation: ParentInvocation,
 }
 
 impl RemoteCall {
@@ -65,6 +67,7 @@ impl RemoteCall {
             agent_id: *ctx.agent_id(),
             stack: ctx.clone_as_inherited_stack(span_id),
             caller: ctx.outgoing_caller()?,
+            parent_invocation: ctx.outgoing_parent_invocation(),
         })
     }
 
@@ -99,6 +102,7 @@ impl RemoteCall {
                 self.stack.clone(),
                 &self.caller,
                 ancestors,
+                &self.parent_invocation,
                 prepared.config.clone(),
                 auth_ctx,
                 Some(idempotency_key.clone()),
@@ -131,6 +135,7 @@ impl RemoteCall {
                 self.stack.clone(),
                 &self.caller,
                 call.ancestors(),
+                &self.parent_invocation,
                 prepared.config.clone(),
                 auth_ctx,
             )
@@ -161,6 +166,7 @@ impl RemoteCall {
             input,
             invocation_context,
             caller: self.caller.clone(),
+            parent_invocation: Some(self.parent_invocation.clone()),
             scope_card: None,
             ancestors: Default::default(),
         };

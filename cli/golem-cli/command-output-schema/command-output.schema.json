@@ -1934,14 +1934,15 @@
     },
     "invocation.trace": {
       "type": "object",
-      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`.",
+      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`. With `--from-root`, the tree starts at the root of the traced invocation's tree, or at the highest invocation that the reader can read; `stoppedAt` names the node above `root` where the climb stopped, and the traced node has `traced: true`.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation trace",
-      "required": ["$type", "root", "complete"],
+      "required": ["$type", "root", "complete", "stoppedAt"],
       "properties": {
         "$type": { "const": "invocation.trace" },
         "root": { "$ref": "#/definitions/CallTreeNode" },
-        "complete": { "type": "boolean" }
+        "complete": { "type": "boolean" },
+        "stoppedAt": { "oneOf": [{ "$ref": "#/definitions/CallTreeStop" }, { "type": "null" }] }
       },
       "additionalProperties": false
     },
@@ -8111,6 +8112,13 @@
       },
       "additionalProperties": false
     },
+    "PublicParentInvocation": {
+      "description": "The invocation whose code made the call that requested an invocation.",
+      "oneOf": [
+        { "type": "object", "required": ["type", "invocationId"], "properties": { "type": { "const": "Invocation" }, "invocationId": { "type": "string" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "agentId"], "properties": { "type": { "const": "AgentWork" }, "agentId": { "$ref": "#/definitions/AgentId" } }, "additionalProperties": false }
+      ]
+    },
     "PublicAgentAncestors": {
       "type": "object",
       "required": ["agentId", "invocationIds", "agentWork"],
@@ -9233,20 +9241,20 @@
     },
     "PublicAgentInvocationAgentInitialization": {
       "type": "object",
-      "required": ["type", "invocationId", "constructorParameters", "traceId", "traceStates", "invocationContext", "caller"],
-      "properties": { "type": { "const": "AgentInitialization" }, "invocationId": { "type": "string" }, "constructorParameters": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
+      "required": ["type", "invocationId", "constructorParameters", "traceId", "traceStates", "invocationContext", "caller", "parentInvocation"],
+      "properties": { "type": { "const": "AgentInitialization" }, "invocationId": { "type": "string" }, "constructorParameters": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" }, "parentInvocation": { "anyOf": [{ "$ref": "#/definitions/PublicParentInvocation" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicAgentInvocationAgentMethodInvocation": {
       "type": "object",
-      "required": ["type", "invocationId", "methodName", "functionInput", "traceId", "traceStates", "invocationContext", "caller"],
-      "properties": { "type": { "const": "AgentMethodInvocation" }, "invocationId": { "type": "string" }, "methodName": { "type": "string" }, "functionInput": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
+      "required": ["type", "invocationId", "methodName", "functionInput", "traceId", "traceStates", "invocationContext", "caller", "parentInvocation"],
+      "properties": { "type": { "const": "AgentMethodInvocation" }, "invocationId": { "type": "string" }, "methodName": { "type": "string" }, "functionInput": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" }, "parentInvocation": { "anyOf": [{ "$ref": "#/definitions/PublicParentInvocation" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicAgentInvocationExternalTool": {
       "type": "object",
-      "required": ["type", "invocationId", "toolName", "commandPath", "input", "traceId", "traceStates", "invocationContext", "caller"],
-      "properties": { "type": { "const": "ExternalTool" }, "invocationId": { "type": "string" }, "toolName": { "type": "string" }, "commandPath": { "type": "array", "items": { "type": "string" } }, "input": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
+      "required": ["type", "invocationId", "toolName", "commandPath", "input", "traceId", "traceStates", "invocationContext", "caller", "parentInvocation"],
+      "properties": { "type": { "const": "ExternalTool" }, "invocationId": { "type": "string" }, "toolName": { "type": "string" }, "commandPath": { "type": "array", "items": { "type": "string" } }, "input": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" }, "parentInvocation": { "anyOf": [{ "$ref": "#/definitions/PublicParentInvocation" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicCaller": {
@@ -10805,7 +10813,7 @@
     },
     "CallTreeNode": {
       "type": "object",
-      "required": ["call", "agentId", "invocationId", "operation", "startIndex", "state", "children"],
+      "required": ["call", "agentId", "invocationId", "operation", "startIndex", "state", "traced", "children"],
       "properties": {
         "call": { "oneOf": [{ "$ref": "#/definitions/CallTreeCall" }, { "type": "null" }] },
         "agentId": { "$ref": "#/definitions/AgentId" },
@@ -10813,6 +10821,7 @@
         "operation": { "type": ["string", "null"] },
         "startIndex": { "type": ["integer", "null"], "minimum": 0 },
         "state": { "$ref": "#/definitions/CallTreeNodeState" },
+        "traced": { "type": "boolean" },
         "children": { "type": "array", "items": { "$ref": "#/definitions/CallTreeNode" } }
       },
       "additionalProperties": false
@@ -10822,6 +10831,19 @@
     },
     "CallTreeNodeState": {
       "enum": ["read", "partial", "opaque", "not-started"]
+    },
+    "CallTreeStop": {
+      "type": "object",
+      "required": ["agentId", "invocationId", "reason"],
+      "properties": {
+        "agentId": { "oneOf": [{ "$ref": "#/definitions/AgentId" }, { "type": "null" }] },
+        "invocationId": { "type": ["string", "null"] },
+        "reason": { "$ref": "#/definitions/CallTreeStopReason" }
+      },
+      "additionalProperties": false
+    },
+    "CallTreeStopReason": {
+      "enum": ["opaque", "partial", "agent-work", "standalone-tool"]
     },
     "InvocationState": {
       "enum": ["scheduled", "pending", "running", "waiting", "retrying", "interrupted", "completed", "background-failed", "failed", "cancelled"]

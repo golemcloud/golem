@@ -945,6 +945,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
             invocation_context,
             ancestors,
             caller,
+            parent_invocation,
             scope_card,
             env_overlay,
         } => {
@@ -964,6 +965,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
                 invocation_context,
                 ancestors,
                 caller,
+                parent_invocation,
                 scope_card,
                 env_overlay,
             }

@@ -1643,6 +1643,7 @@ mod tests {
                     .unwrap(),
                 allow_streams: false,
                 caller: Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
             })),
             trace_id: TraceId::generate(),

@@ -747,7 +747,9 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     // The operation reads the oplog of the agent that owns the invocation. Each step of the
     // walk below it is a read of its own, in the oplog of one agent of the tree: an agent whose
-    // oplog the reader may not read shows as opaque instead of failing the command.
+    // oplog the reader may not read shows as opaque instead of failing the command. With
+    // `--from-root`, each step of the climb to the root reads the oplog of one parent in the
+    // same way, and the climb stops below a parent whose oplog the reader may not read.
     CommandRow {
         path: &["invocation", "trace"],
         modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],

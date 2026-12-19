@@ -87,6 +87,7 @@ async fn unrepresentable_schedule_is_rejected_before_committing_pending_work(
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
+        parent_invocation: None,
         caller: callers::agent(
             owner.agent_id,
             AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -210,6 +211,7 @@ async fn late_rejection_after_cancel(
         input: data_value!(value).into_parts().1.try_into().unwrap(),
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
+        parent_invocation: None,
         caller: callers::agent(
             owner.agent_id,
             AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -387,6 +389,7 @@ async fn invocations_are_listed_the_same_after_eviction_and_restart(
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
+        parent_invocation: None,
         caller: callers::agent(
             owner.agent_id,
             AgentTypeName("ScheduledInvocationClient".to_string()),
@@ -522,6 +525,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
         caller: caller.clone(),
+        parent_invocation: None,
         scope_card: None,
     };
     executor
@@ -585,6 +589,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
                 input: data_value!(1u64).into_parts().1.try_into().unwrap(),
                 allow_streams: false,
                 caller: caller.clone(),
+                parent_invocation: None,
                 scope_card: None,
             })),
             TraceId::generate(),
@@ -736,6 +741,7 @@ async fn cancel_decides_before_reading_recent_results(
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
         allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
+        parent_invocation: None,
         caller: callers::agent(
             owner.agent_id,
             AgentTypeName("ScheduledInvocationClient".to_string()),

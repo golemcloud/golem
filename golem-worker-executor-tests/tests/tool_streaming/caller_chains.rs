@@ -34,7 +34,8 @@ use golem_common::model::oplog::host_functions::{
     GolemApiFork, GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult,
 };
 use golem_common::model::oplog::{
-    HostPayloadPair, HostRequestGolemRpcInvoke, HostResponseGolemApiFork,
+    HostPayloadPair, HostRequestGolemRpcInvoke, HostResponseGolemApiFork, PublicParentInvocation,
+    PublicParentInvocationId,
 };
 use golem_common::model::{AgentId, AgentInvocation, OwnedInvocationId};
 use golem_common::schema::NamedFieldType;
@@ -399,6 +400,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -413,6 +415,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_stack,
                 caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -431,6 +434,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -447,6 +451,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_stack,
                 caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -469,6 +474,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -493,6 +499,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_stack,
                 caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth_ctx,
                 scope_card,
@@ -519,6 +526,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_stack: InvocationContextStack,
         caller: &Caller,
         ancestors: &golem_common::base_model::InvocationAncestors,
+        parent_invocation: &golem_common::base_model::ParentInvocation,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -536,6 +544,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_stack,
                 caller,
                 ancestors,
+                parent_invocation,
                 config,
                 auth_ctx,
             )
@@ -590,7 +599,271 @@ async fn a_chain_keeps_the_original_caller(
     for (name, recorded) in recorded {
         assert_eq!(recorded, agent_caller, "{name}");
     }
+
+    // The tool body runs in the `collect` invocation of A that called the tool, so B's
+    // invocations name that invocation as their parent, not the tool.
+    let a_oplog = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
+    let calling = started_parents(&a_oplog)
+        .into_iter()
+        .filter(|(operation, _, _)| operation == "collect")
+        .map(|(_, invocation_id, _)| invocation_id)
+        .next_back()
+        .expect("A started collect");
+    let expected = Some(PublicParentInvocation::Invocation(
+        PublicParentInvocationId {
+            invocation_id: format!("{}.{calling}", a.agent_id),
+        },
+    ));
+    let b_starts = started_parents(&harness.executor.get_oplog(&b, OplogIndex::INITIAL).await?);
+    assert!(
+        b_starts
+            .iter()
+            .any(|(operation, _, _)| operation == "report"),
+        "{b_starts:?}"
+    );
+    for (operation, _, parent) in b_starts {
+        assert_eq!(parent, expected, "{operation}");
+    }
     Ok(())
+}
+
+/// An invocation of A leaves a task and settles. Another invocation of A wakes the task and
+/// stays open while the task calls tool T, and T calls agent B. B names the invocation that left
+/// the task as its parent, the invocation whose numbering the tool call takes, not the open
+/// invocation that woke the task.
+#[test]
+#[timeout("3m")]
+async fn a_late_tasks_tool_call_names_the_settled_invocation_as_the_parent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let late = LateToolCall::leave(last_unique_id, deps, streaming, caller, bash).await?;
+
+    let (woken, b_starts) = tokio::join!(late.wake(), late.b_starts_then_release());
+
+    late.check_b_names_the_settled_invocation(woken, b_starts)
+}
+
+/// As above, but A crashes after T's `Start` and before T's body runs. Replay starts T again from
+/// its recorded `Start`, and the replayed late task gives T the same parent: the settled
+/// invocation, not the open invocation that woke the task.
+#[test]
+#[timeout("3m")]
+async fn a_late_tasks_tool_call_replayed_after_a_crash_names_the_settled_invocation_as_the_parent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let late = LateToolCall::leave(last_unique_id, deps, streaming, caller, bash).await?;
+    let mut body = late
+        .harness
+        .executor
+        .gate_next_entity_body_start(&late.a.agent_id);
+
+    let crashed_then_reported = async {
+        within(
+            SETTLE_TIMEOUT,
+            "T's body to reach its start gate",
+            body.entered(),
+        )
+        .await?;
+        late.harness.executor.simulated_crash(&late.a).await?;
+        drop(body);
+        late.b_starts_then_release().await
+    };
+    let (woken, b_starts) = tokio::join!(late.wake(), crashed_then_reported);
+
+    late.check_b_names_the_settled_invocation(woken, b_starts)
+}
+
+/// Agent A after an invocation of A left a task that calls tool T with mode
+/// `call-agent:late-tool-b` once it is woken, and settled.
+struct LateToolCall {
+    harness: ChainHarness,
+    user: Caller,
+    a: OwnedAgentId,
+    /// The settled invocation that left the task.
+    leaving: InvocationId,
+    /// The promise that keeps the waking invocation open.
+    release: golem_common::schema::SchemaValue,
+    release_id: PromiseId,
+}
+
+impl LateToolCall {
+    async fn leave(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        streaming: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        bash: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+        let user = callers::account(AccountId::new());
+        let a = harness.agent("late-tool-a");
+        let left: String = harness
+            .executor
+            .invoke_and_await_agent_as_caller(
+                &harness.caller_component,
+                &Self::key(),
+                user.clone(),
+                "leave_tool_call_until_woken",
+                data_value!("call-agent:late-tool-b"),
+            )
+            .await?
+            .into_typed()?;
+        assert_eq!(left, "left");
+        let leaving = poll_until(
+            SETTLE_TIMEOUT,
+            SCHEDULED_CALL_POLL_INTERVAL,
+            "the invocation that left the task to settle",
+            || async {
+                let oplog = harness.executor.get_oplog(&a, OplogIndex::INITIAL).await?;
+                let leaving = started_parents(&oplog)
+                    .into_iter()
+                    .find(|(operation, _, _)| operation == "leave_tool_call_until_woken")
+                    .map(|(_, invocation_id, _)| invocation_id);
+                let settled = leaving.filter(|invocation_id| {
+                    oplog.iter().any(|entry| {
+                        matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
+                            if settled.invocation_id == *invocation_id)
+                    })
+                });
+                Ok(settled.ok_or_else(|| format!("{leaving:?}")))
+            },
+        )
+        .await?;
+        let release = harness
+            .executor
+            .invoke_and_await_agent(
+                &harness.caller_component,
+                &Self::key(),
+                "native_veto_gate",
+                data_value!(),
+            )
+            .await?
+            .into_return_value()
+            .expect("a promise");
+        let release_id = PromiseId::from_value(&release)?;
+        Ok(Self {
+            harness,
+            user,
+            a,
+            leaving,
+            release,
+            release_id,
+        })
+    }
+
+    fn key() -> golem_common::model::agent::ParsedAgentKey {
+        agent_key!(CALLER_AGENT_TYPE, "late-tool-a")
+    }
+
+    /// Wakes the task. The waking invocation waits for the release promise, so it is open while
+    /// the task calls the tool. Returns how many tasks it woke.
+    async fn wake(&self) -> anyhow::Result<u32> {
+        self.harness
+            .executor
+            .invoke_and_await_agent_as_caller(
+                &self.harness.caller_component,
+                &Self::key(),
+                self.user.clone(),
+                "wake_late_tool_calls_and_wait",
+                crate::raw_params(vec![self.release.clone()]),
+            )
+            .await?
+            .into_typed()
+    }
+
+    /// Waits until T calls B, then completes the release promise. Returns the operation, the
+    /// invocation ID and the parent of each invocation that B started.
+    async fn b_starts_then_release(
+        &self,
+    ) -> anyhow::Result<Vec<(String, InvocationId, Option<PublicParentInvocation>)>> {
+        let b = self.harness.report_agent("late-tool-b");
+        let b_starts = poll_until(
+            SETTLE_TIMEOUT,
+            SCHEDULED_CALL_POLL_INTERVAL,
+            "the late task's tool to call B",
+            || async {
+                // B does not exist until the tool calls it.
+                let oplog = match self
+                    .harness
+                    .executor
+                    .get_oplog(&b, OplogIndex::INITIAL)
+                    .await
+                {
+                    Ok(oplog) => oplog,
+                    Err(error) => return Ok(Err(error.to_string())),
+                };
+                let starts = started_parents(&oplog);
+                if starts.iter().any(|(operation, _, _)| operation == "report") {
+                    Ok(Ok(starts))
+                } else {
+                    Ok(Err(format!("{starts:?}")))
+                }
+            },
+        )
+        .await;
+        self.harness
+            .executor
+            .complete_promise(
+                &self.harness.context.default_environment_id,
+                &self.release_id,
+                vec![],
+            )
+            .await?;
+        b_starts
+    }
+
+    fn check_b_names_the_settled_invocation(
+        &self,
+        woken: anyhow::Result<u32>,
+        b_starts: anyhow::Result<Vec<(String, InvocationId, Option<PublicParentInvocation>)>>,
+    ) -> anyhow::Result<()> {
+        assert_eq!(woken?, 1);
+        let expected = Some(PublicParentInvocation::Invocation(
+            PublicParentInvocationId {
+                invocation_id: format!("{}.{}", self.a.agent_id, self.leaving),
+            },
+        ));
+        for (operation, _, parent) in b_starts? {
+            assert_eq!(parent, expected, "{operation}");
+        }
+        Ok(())
+    }
+}
+
+/// The operation, the invocation ID and the recorded parent of each agent invocation that
+/// `oplog` starts; `constructor` for an agent initialization.
+fn started_parents(
+    oplog: &[PublicOplogEntryWithIndex],
+) -> Vec<(String, InvocationId, Option<PublicParentInvocation>)> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
+                PublicAgentInvocation::AgentInitialization(init) => Some((
+                    "constructor".to_string(),
+                    init.invocation_id,
+                    init.parent_invocation.clone(),
+                )),
+                PublicAgentInvocation::AgentMethodInvocation(method) => Some((
+                    method.method_name.clone(),
+                    method.invocation_id,
+                    method.parent_invocation.clone(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// A tool's start-up code runs while the tool's Store starts the component, under the tool's

@@ -256,6 +256,7 @@ fn a_remote_schedule_names_the_scheduling_agent_as_parent_also_for_a_tool() {
                 .unwrap(),
                 allow_streams: false,
                 invocation_context: InvocationContextStack::fresh(),
+                parent_invocation: None,
                 caller: Caller {
                     original: crate::test_callers::user_principal(),
                     immediate,

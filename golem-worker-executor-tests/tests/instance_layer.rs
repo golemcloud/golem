@@ -1433,6 +1433,7 @@ pub(crate) async fn initialize_entity(
         input: parsed_agent_id.parameters.value().clone(),
         invocation_context: InvocationContextStack::fresh(),
         caller,
+        parent_invocation: None,
     };
     let lowered = lower_invocation(
         init.clone(),
@@ -1475,6 +1476,7 @@ pub(crate) async fn invoke_entity_method(
         input: input.try_into().unwrap(),
         invocation_context: InvocationContextStack::fresh(),
         caller,
+        parent_invocation: None,
         scope_card: None,
     };
     let lowered = lower_invocation(

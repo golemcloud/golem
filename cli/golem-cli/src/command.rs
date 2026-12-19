@@ -2914,6 +2914,8 @@ pub mod invocation {
         /// Follows the calls that the invocation made, and the calls that those made, through
         /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
         /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
+        /// With `--from-root`, the trace first follows the parent of each invocation up to the
+        /// root of the tree, and shows the whole tree from there.
         #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
         Trace {
             /// Invocation ID, `<agent ID>.<UUID>`.
@@ -2923,6 +2925,11 @@ pub mod invocation {
             /// The largest number of nodes in the tree, at most 1000
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
+            /// Start the tree at the root above the invocation: the invocation that no other
+            /// invocation called, or the highest one that the trace can show; `stoppedAt` says
+            /// why the climb stopped there
+            #[arg(long)]
+            from_root: bool,
         },
         /// Shows one page of the timeline of an agent's invocation: the entries of the agent's
         /// timeline that belong to the invocation, in oplog order. The page has the `cursor` of

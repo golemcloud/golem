@@ -332,6 +332,20 @@ pub(crate) fn extract_ancestors(
     })
 }
 
+pub(crate) fn extract_parent_invocation(
+    proto_parent: &Option<golem_api_grpc::proto::golem::worker::ParentInvocation>,
+) -> Result<Option<golem_common::base_model::ParentInvocation>, WorkerExecutorError> {
+    proto_parent
+        .clone()
+        .map(golem_common::base_model::ParentInvocation::try_from)
+        .transpose()
+        .map_err(|error| {
+            WorkerExecutorError::invalid_request(format!(
+                "parent invocation does not decode: {error}"
+            ))
+        })
+}
+
 fn extract_owned_agent_id<T>(
     request: &T,
     get_agent_id: impl FnOnce(&T) -> &Option<golem::worker::AgentId>,

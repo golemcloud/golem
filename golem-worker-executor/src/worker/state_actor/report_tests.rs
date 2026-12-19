@@ -222,6 +222,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                         allow_streams: false,
                         input: SchemaValue::Tuple { elements: vec![] }.try_into().unwrap(),
                         caller: golem_common::model::caller::Caller::anonymous(),
+                        parent_invocation: None,
                         scope_card: None,
                     })
                     .await
@@ -688,6 +689,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         allow_streams: false,
                         input: SchemaValue::Tuple { elements: vec![] }.try_into().unwrap(),
                         caller: golem_common::model::caller::Caller::anonymous(),
+                        parent_invocation: None,
                         scope_card: None,
                     })
                     .await

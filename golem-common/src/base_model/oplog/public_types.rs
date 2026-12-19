@@ -1017,6 +1017,8 @@ pub struct AgentInitializationParameters {
     pub trace_states: Vec<String>,
     pub invocation_context: Vec<Vec<PublicSpanData>>,
     pub caller: PublicCaller,
+    /// The invocation whose code made the call; absent for a request from outside Golem.
+    pub parent_invocation: Option<PublicParentInvocation>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
@@ -1034,6 +1036,8 @@ pub struct AgentMethodInvocationParameters {
     pub trace_states: Vec<String>,
     pub invocation_context: Vec<Vec<PublicSpanData>>,
     pub caller: PublicCaller,
+    /// The invocation whose code made the call; absent for a request from outside Golem.
+    pub parent_invocation: Option<PublicParentInvocation>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
@@ -1086,6 +1090,67 @@ pub struct ExternalToolInvocationParameters {
     pub trace_states: Vec<String>,
     pub invocation_context: Vec<Vec<PublicSpanData>>,
     pub caller: PublicCaller,
+    /// The invocation whose code made the call; absent for a request from outside Golem.
+    pub parent_invocation: Option<PublicParentInvocation>,
+}
+
+/// The invocation whose code made the call that requested an invocation.
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Union))]
+#[cfg_attr(feature = "full", oai(discriminator_name = "type", one_of = true))]
+#[serde(tag = "type")]
+pub enum PublicParentInvocation {
+    Invocation(PublicParentInvocationId),
+    AgentWork(PublicParentAgentWork),
+}
+
+/// An invocation of an agent or of a standalone tool.
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicParentInvocationId {
+    /// `<agent ID>.<UUID>`, or `<tool name>.<UUID>` for a standalone tool invocation.
+    pub invocation_id: String,
+}
+
+/// A snapshot save, a snapshot load or one of their hooks of the agent.
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicParentAgentWork {
+    pub agent_id: crate::base_model::AgentId,
+}
+
+impl From<&crate::base_model::ParentInvocation> for PublicParentInvocation {
+    fn from(value: &crate::base_model::ParentInvocation) -> Self {
+        match value {
+            crate::base_model::ParentInvocation::Invocation(id) => {
+                Self::Invocation(PublicParentInvocationId {
+                    invocation_id: id.to_string(),
+                })
+            }
+            crate::base_model::ParentInvocation::AgentWork(agent_id) => {
+                Self::AgentWork(PublicParentAgentWork {
+                    agent_id: *agent_id,
+                })
+            }
+        }
+    }
+}
+
+impl TryFrom<&PublicParentInvocation> for crate::base_model::ParentInvocation {
+    type Error = String;
+
+    fn try_from(value: &PublicParentInvocation) -> Result<Self, Self::Error> {
+        match value {
+            PublicParentInvocation::Invocation(id) => {
+                Ok(Self::Invocation(id.invocation_id.parse()?))
+            }
+            PublicParentInvocation::AgentWork(work) => Ok(Self::AgentWork(work.agent_id)),
+        }
+    }
 }
 
 /// The invocations on one agent that an invocation descends from: one agent of its call-tree
