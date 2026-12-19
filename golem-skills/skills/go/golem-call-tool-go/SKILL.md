@@ -75,7 +75,7 @@ Names follow the command path: `Tool` (with its identity type, e.g. `GreeterTool
 
 ### An existing built-in tool or MCP import
 
-Load `golem-generating-tool-clients` to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and select it in the caller's name list; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.3.2`:
+Load `golem-generating-tool-clients` to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and select it in the caller's name list; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.4.0`:
 
 ```yaml
 tools:
@@ -83,7 +83,7 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: bash
-      version: "0.3.2"
+      version: "0.4.0"
     filesystemAccess: allowed
 
 components:

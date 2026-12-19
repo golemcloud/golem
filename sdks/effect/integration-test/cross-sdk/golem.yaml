@@ -55,7 +55,7 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: bash
-      version: 0.3.2
+      version: 0.4.0
     filesystemAccess: allowed
   effect-cross-streaming: {}
   ts-cross-streaming: {}
@@ -69,7 +69,14 @@ agents:
       prefix: manifest
     tools: [effect-cross-streaming, effect-optional-reflection]
   TsPeer:
-    tools: [effect-cross-streaming, effect-optional-reflection, ts-cross-streaming, ts-optional-reflection, ts-cross-plain]
+    tools:
+      [
+        effect-cross-streaming,
+        effect-optional-reflection,
+        ts-cross-streaming,
+        ts-optional-reflection,
+        ts-cross-plain,
+      ]
   RustPeer:
     tools: [ts-cross-plain, ts-optional-reflection]
   EffectConsumer:
