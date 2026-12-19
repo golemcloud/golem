@@ -1529,9 +1529,17 @@ async fn concurrent_sends_keep_their_own_recorded_secrets_after_a_crash(
         Some(other.as_str())
     );
     fixture.assert_settled_history().await?;
+    // The concurrent sends record their `Start`s in either order, so each is found by its server.
     let starts = fixture.send_starts().await?;
-    assert!(starts[0].contains(&substitution_marker(AgentSecretRevision::INITIAL)));
-    assert!(starts[1].contains("‹secret otherSecret r0›"));
+    let start_to = |server: &RecordingServer| {
+        let url = format!("{}/", server.authority());
+        starts
+            .iter()
+            .find(|start| start.contains(&url))
+            .unwrap_or_else(|| panic!("no send Start to {url}: {starts:?}"))
+    };
+    assert!(start_to(&held).contains(&substitution_marker(AgentSecretRevision::INITIAL)));
+    assert!(start_to(&answering).contains("‹secret otherSecret r0›"));
     fixture.assert_marker_absent(&first_id).await?;
     fixture.assert_marker_absent(&other_id).await?;
     Ok(())
