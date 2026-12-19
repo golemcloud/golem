@@ -1723,6 +1723,151 @@ async fn webhook_and_promise_index_is_rebuilt_after_a_revert() {
     );
 }
 
+/// A revert that drops the start of the only delivery of a one-shot webhook finishes the webhook
+/// as used at that start. The index keeps the record after the status evicts it, also when the
+/// index is rebuilt, so a send gets the same refusal before and after the eviction.
+#[test]
+async fn webhook_and_promise_index_keeps_a_used_webhook_whose_delivery_start_was_reverted() {
+    use golem_common::model::agent::{FinishedTargets, WebhookState};
+    use golem_common::model::webhook::{WebhookKind, WebhookOptions, WebhookRequest};
+
+    let delivery = idempotency_key("delivery");
+    let request = WebhookRequest {
+        method: "POST".to_string(),
+        headers: Vec::new(),
+        body: b"one".to_vec(),
+    };
+    let operation = InvocationRequestOperation::WebhookDelivery {
+        webhook_number: 0,
+        request_bytes: request.size_bytes(),
+    };
+    let payload = OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::WebhookDelivery {
+        accepted_at: Timestamp::from(1_000),
+        request: Box::new(request),
+        caller: golem_common::model::caller::Caller::anonymous(),
+    }));
+    let started_at = OplogIndex::from_u64(4);
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::recovery_succeeded(),
+        OplogEntry::webhook_created(
+            0,
+            WebhookKind::OneShot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".to_string()],
+                max_body_bytes: 1024,
+                buffered_count: 1,
+            }),
+            None,
+        ),
+        OplogEntry::pending_agent_invocation(
+            None,
+            delivery,
+            Box::new(operation.clone()),
+            payload.clone(),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        OplogEntry::AgentInvocationStarted {
+            timestamp: Timestamp::now_utc(),
+            invocation_id: delivery,
+            operation: Box::new(operation),
+            payload,
+            trace_id: TraceId::generate(),
+            trace_states: Vec::new(),
+            invocation_context: Vec::new(),
+            wallet_pin: Box::new(InvocationWalletPin {
+                wallet_token: WalletVersionToken {
+                    wallet_id_hash: [0; 32],
+                    generation: 0,
+                },
+                pinned_card_ids: Vec::new(),
+                scope_card_id: None,
+            }),
+        },
+        OplogEntry::revert(
+            OplogRegion::from_index_range(started_at..=started_at),
+            ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ),
+        promise_created_entry(1),
+        promise_completed_entry(1),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    // The status keeps one finished target.
+    let fold = |through: u64| {
+        crate::worker::status::update_status_with_new_entries(
+            AgentMode::Durable,
+            AgentStatusRecord {
+                finished_targets: FinishedTargets::new(1),
+                ..AgentStatusRecord::default()
+            },
+            entries
+                .range(..=OplogIndex::from_u64(through))
+                .map(|(index, entry)| (*index, entry.clone()))
+                .collect(),
+            &golem_common::model::RetryConfig::default(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let used_at_the_reverted_start = |record: &FinishedTargetRecord| {
+        record.finished_at == started_at
+            && matches!(
+                &record.target,
+                FinishedTarget::Webhook(webhook) if webhook.state == WebhookState::Used
+            )
+    };
+    let catch_up = |service: Arc<DefaultWorkerService>,
+                    owned_agent_id: OwnedAgentId,
+                    status: AgentStatusRecord| async move {
+        service
+            .catch_up_webhook_and_promise_index(
+                &owned_agent_id,
+                AgentMode::Durable,
+                invocation_index_fingerprint(),
+                &status,
+            )
+            .await
+            .unwrap();
+    };
+
+    let reverted = fold(5);
+    let recent = reverted
+        .finished_targets
+        .get(0)
+        .expect("the status keeps the used webhook in its recent set");
+    assert!(used_at_the_reverted_start(recent));
+
+    let evicted = fold(7);
+    assert!(
+        evicted.finished_targets.get(0).is_none() && evicted.finished_targets.evicted(),
+        "the sent promise evicts the webhook from the recent set"
+    );
+
+    let (service, _oplog, owned_agent_id) = index_test_service(entries.clone());
+    catch_up(service.clone(), owned_agent_id.clone(), reverted).await;
+    catch_up(service.clone(), owned_agent_id.clone(), evicted.clone()).await;
+    let FinishedTargetLookup::Found(indexed) =
+        lookup_finished_target(&service, &owned_agent_id, &evicted, 0).await
+    else {
+        panic!("the index that followed the status keeps the used webhook");
+    };
+    assert!(used_at_the_reverted_start(&indexed));
+
+    let (rebuilt, _oplog, owned_agent_id) = index_test_service(entries);
+    catch_up(rebuilt.clone(), owned_agent_id.clone(), evicted.clone()).await;
+    let FinishedTargetLookup::Found(indexed) =
+        lookup_finished_target(&rebuilt, &owned_agent_id, &evicted, 0).await
+    else {
+        panic!("the index rebuilt from the oplog keeps the used webhook");
+    };
+    assert!(used_at_the_reverted_start(&indexed));
+}
+
 /// The catch-up carries the settling invocation in its metadata, so a give-up in a later chunk
 /// than the result still makes the indexed result a background failure.
 #[test]

@@ -1565,3 +1565,184 @@ async fn a_send_to_an_evicted_webhook_or_promise_is_answered_from_the_index(
     );
     Ok(())
 }
+
+/// A revert drops the start of the only delivery of a one-shot webhook, so the fold finishes the
+/// webhook as used at that start, and the delivery never runs. A new delivery gets the same
+/// refusal from the status, from the index after a promise value evicts the webhook from a recent
+/// set of one, and from the index that the executor rebuilds from the oplog.
+#[test]
+#[timeout("4m")]
+async fn a_used_webhook_whose_delivery_start_was_reverted_keeps_its_refusal_after_eviction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::card::{InvocationWalletPin, WalletVersionToken};
+    use golem_common::model::invocation_context::TraceId;
+    use golem_common::model::regions::OplogRegion;
+    use golem_common::model::{InvocationRequestOperation, Timestamp};
+    use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
+
+    const USED: u64 = 2;
+
+    let context = TestContext::new(last_unique_id);
+    let storage = Arc::new(Mutex::new(None::<Arc<dyn KeyValueStorage + Send + Sync>>));
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "owner-with-a-reverted-delivery-start",
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config
+                    .invocation_results
+                    .finished_webhooks_and_promises_capacity = 1;
+            })),
+            wrap_key_value_storage: Some(Arc::new({
+                let storage = storage.clone();
+                move |inner: Arc<dyn KeyValueStorage + Send + Sync>| {
+                    *storage.lock().unwrap() = Some(inner.clone());
+                    inner
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let reverted = InvocationId(uuid::Uuid::new_v4());
+    let operation = InvocationRequestOperation::WebhookDelivery {
+        webhook_number: USED,
+        request_bytes: request().size_bytes(),
+    };
+    let payload = OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::WebhookDelivery {
+        accepted_at: Timestamp::now_utc(),
+        request: Box::new(request()),
+        caller: Caller::anonymous(),
+    }));
+    let commit = |entry| {
+        owner
+            .executor
+            .commit_oplog_entry_bypassing_worker_status(&owner.id.agent_id, entry)
+    };
+    commit(OplogEntry::webhook_created(
+        USED,
+        WebhookKind::OneShot,
+        Box::new(WebhookOptions {
+            methods: vec!["POST".to_string()],
+            max_body_bytes: 1024,
+            buffered_count: 1,
+        }),
+        None,
+    ))
+    .await?;
+    commit(OplogEntry::pending_agent_invocation(
+        None,
+        reverted,
+        Box::new(operation.clone()),
+        payload.clone(),
+        TraceId::generate(),
+        Vec::new(),
+        Vec::new(),
+    ))
+    .await?;
+    let started_at = commit(OplogEntry::AgentInvocationStarted {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: reverted,
+        operation: Box::new(operation),
+        payload,
+        trace_id: TraceId::generate(),
+        trace_states: Vec::new(),
+        invocation_context: Vec::new(),
+        wallet_pin: Box::new(InvocationWalletPin {
+            wallet_token: WalletVersionToken {
+                wallet_id_hash: [0; 32],
+                generation: 0,
+            },
+            pinned_card_ids: Vec::new(),
+            scope_card_id: None,
+        }),
+    })
+    .await?;
+    commit(OplogEntry::revert(
+        OplogRegion::from_index_range(started_at..=started_at),
+        owner.component.revision,
+        Box::new(Caller::anonymous()),
+    ))
+    .await?;
+
+    let owner = owner.restart(deps, &context).await?;
+    let new_delivery = || OwnerSend::WebhookDelivery {
+        invocation_id: InvocationId(uuid::Uuid::new_v4()),
+        webhook_number: USED,
+        request: request(),
+        caller: Caller::anonymous(),
+    };
+    let used = SendOutcome::Refused(SendRefusal::WebhookNotOpen(WebhookState::Used));
+
+    assert_eq!(
+        owner.send(new_delivery()).await?,
+        used,
+        "the status answers"
+    );
+    let status = owner.status().await?;
+    let record = status
+        .finished_targets
+        .get(USED)
+        .expect("the status keeps the used webhook in its recent set");
+    assert_eq!(record.finished_at, started_at);
+    assert!(
+        matches!(&record.target, FinishedTarget::Webhook(webhook) if webhook.state == WebhookState::Used)
+    );
+    assert!(!status.finished_targets.evicted());
+
+    assert_eq!(owner.send(promise_value(17)).await?, SendOutcome::Accepted);
+    let status = owner.status().await?;
+    assert!(
+        status.finished_targets.get(USED).is_none() && status.finished_targets.evicted(),
+        "the sent promise evicts the used webhook from the recent set"
+    );
+
+    assert_eq!(
+        owner.send(new_delivery()).await?,
+        used,
+        "the index answers after the eviction"
+    );
+
+    let storage = storage
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the executor uses the wrapped key-value storage");
+    let namespace = KeyValueStorageNamespace::AgentWebhookAndPromiseIndex {
+        owned_agent_id: owner.id.clone(),
+        fingerprint: owner.fingerprint,
+    };
+    let fields = storage
+        .keys(
+            "test",
+            "remove_webhook_and_promise_index",
+            namespace.clone(),
+        )
+        .await?;
+    assert!(
+        !fields.is_empty(),
+        "the lookup after the eviction built the index"
+    );
+    storage
+        .del_many(
+            "test",
+            "remove_webhook_and_promise_index",
+            namespace,
+            fields.into(),
+        )
+        .await?;
+
+    assert_eq!(
+        owner.send(new_delivery()).await?,
+        used,
+        "the index that the executor rebuilds from the oplog answers"
+    );
+    Ok(())
+}

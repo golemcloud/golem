@@ -1058,12 +1058,10 @@ impl WorkerService for DefaultWorkerService {
                 .await?;
             return Ok(FinishedTargetLookup::Incomplete);
         };
-        if status
-            .deleted_regions
-            .is_in_deleted_region(record.finished_at)
-        {
-            return Ok(FinishedTargetLookup::DefinitiveMiss);
-        }
+        // Only a `Revert` entry adds a deleted region, and it also changes the revert generation,
+        // so the index of this generation was folded with the deleted regions of `status`. Its
+        // records are final, also one finished at a deleted entry, such as a used webhook whose
+        // last delivery lost its start to a revert.
         if values[2].is_some()
             && let FinishedTarget::Webhook(webhook) = &mut record.target
         {
