@@ -2436,6 +2436,7 @@ fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
             (promise(103), promise(203)),
             (compared_send(104, 114), ended_send(204, 214, "r", "200")),
             (ended_send(105, 115, "r", "200"), compared_send(205, 215)),
+            (compared_send(106, 116), compared_send(206, 216)),
         ],
     );
     let by_entry = rows(
@@ -2465,7 +2466,11 @@ fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
     ] {
         assert!(call.contains("call not compared"), "{call}");
     }
-    for same in [row(&by_call, "103 End"), row(&by_entry, "102 End")] {
+    for same in [
+        row(&by_call, "103 End"),
+        row(&by_call, "106-116"),
+        row(&by_entry, "102 End"),
+    ] {
         assert!(!same.contains("not compared"), "{same}");
     }
 }
