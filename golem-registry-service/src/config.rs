@@ -15,6 +15,7 @@
 use crate::services::domain_registration::DomainRegistrationConfig;
 use golem_common::config::DbConfig;
 use golem_common::config::{ConfigLoader, DbSqliteConfig};
+use golem_common::model::RetryConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::auth::{AccountRole, TokenSecret};
 use golem_common::model::golem_issuer::GolemIssuer;
@@ -44,12 +45,31 @@ pub struct BuiltinArtifactSource {
     pub sha256: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BuiltinArtifactsConfig {
     pub cache_dir: Option<PathBuf>,
     /// Per-artifact source overrides. Defaults use the release manifest or local inventory.
     pub source_overrides: BTreeMap<String, BuiltinArtifactSource>,
+    /// Backoff for downloads that fail with a connection, request or body error, or with an
+    /// HTTP 429 or 5xx status. `max_attempts` counts the first attempt.
+    pub retries: RetryConfig,
+}
+
+impl Default for BuiltinArtifactsConfig {
+    fn default() -> Self {
+        Self {
+            cache_dir: None,
+            source_overrides: BTreeMap::new(),
+            retries: RetryConfig {
+                max_attempts: 10,
+                min_delay: Duration::from_secs(1),
+                max_delay: Duration::from_secs(30),
+                multiplier: 2.0,
+                max_jitter_factor: Some(0.15),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -424,13 +444,14 @@ impl SafeDisplay for RegistryServiceConfig {
         );
         let _ = writeln!(
             &mut result,
-            "builtin artifacts: cache_dir={}, source_overrides={}",
+            "builtin artifacts: cache_dir={}, source_overrides={}, max_attempts={}",
             self.builtin_artifacts
                 .cache_dir
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "<next to executable>".to_string()),
             self.builtin_artifacts.source_overrides.len(),
+            self.builtin_artifacts.retries.max_attempts,
         );
 
         let _ = writeln!(&mut result, "deployment events:");
