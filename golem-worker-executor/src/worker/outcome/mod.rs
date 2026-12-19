@@ -265,7 +265,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             tokio::time::Instant::now() + INVOCATION_OWNERSHIP_RECHECK_INTERVAL;
 
         loop {
-            match self.lookup_invocation_result(key).await {
+            let lookup = match self.try_lookup_invocation_result(key).await {
+                Ok(lookup) => lookup,
+                Err(error) => break Ok(LookupResult::Complete(Err(error))),
+            };
+            match lookup {
                 LookupResult::Interrupted => break Ok(LookupResult::Interrupted),
                 LookupResult::New | LookupResult::Pending => {
                     let waiting = subscription.wait_for(|event| match event {
@@ -320,12 +324,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                 // that. `store_invocation_success` fills `invocation_results`
                                 // before it publishes, so the result is already readable
                                 // here, and a real result always beats a reroute.
-                                match self.lookup_invocation_result(key).await {
-                                    LookupResult::New | LookupResult::Pending => {
+                                match self.try_lookup_invocation_result(key).await {
+                                    Ok(LookupResult::New | LookupResult::Pending) => {
                                         debug!("Agent is no longer owned by this executor, ending the wait for its invocation result");
                                         break Ok(LookupResult::Complete(Err(error)));
                                     }
-                                    settled => break Ok(settled),
+                                    Ok(settled) => break Ok(settled),
+                                    // The shard has moved, so the reroute error is the answer.
+                                    Err(_) => break Ok(LookupResult::Complete(Err(error))),
                                 }
                             }
                             continue;
@@ -346,11 +352,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
     pub async fn lookup_invocation_result(&self, key: &IdempotencyKey) -> LookupResult {
-        // Kept as an `Arc` rather than cloned out of. The ordered actor read ensures a preceding
-        // completion fold is published first. The record owns
-        // `invocation_results`, which gains an entry per invocation, so deep-copying it to read
-        // one key made each lookup cost more than the last.
         let status = self.state_actor.status().await;
+        self.lookup_invocation_result_in(status, key).await
+    }
+    /// [`Self::lookup_invocation_result`] for a caller that may hold a generation whose state
+    /// actor a deletion has stopped: that read fails instead of panicking, with the routing miss
+    /// when the shard was lost. Callers may hold the instance lock, so it does not ask whether a
+    /// deletion retired the generation; a caller that wants the deletion's refusal maps the
+    /// error itself.
+    pub(crate) async fn try_lookup_invocation_result(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<LookupResult, WorkerExecutorError> {
+        let status = match self.state_actor.try_status().await {
+            Err(_) if self.retired_for_lost_shard() => return Err(self.retirement_error()),
+            status => status?,
+        };
+        Ok(self.lookup_invocation_result_in(status, key).await)
+    }
+    async fn lookup_invocation_result_in(
+        &self,
+        // Kept as an `Arc` rather than cloned out of. The ordered actor read ensures a preceding
+        // completion fold is published first. The record owns `invocation_results`, which gains
+        // an entry per invocation, so deep-copying it to read one key made each lookup cost more
+        // than the last.
+        status: Arc<AgentStatusRecord>,
+        key: &IdempotencyKey,
+    ) -> LookupResult {
         let cached = self
             .hydrated_invocation_results
             .read()

@@ -116,7 +116,8 @@ where
                 )?;
             }
             let (worker, _response_lease) =
-                Worker::get_exact_existing_suspended_for_response(self, &owned, principal).await?;
+                Worker::get_exact_existing_suspended_for_response(self, &owned, principal, None)
+                    .await?;
             response.component_revision = Some(metadata.last_known_status.component_revision);
             response.agent_fingerprint = Some(metadata.fingerprint);
             match worker.lookup_invocation_result(&key).await {
@@ -279,9 +280,13 @@ where
                 )
                 .await?;
         }
-        let (worker, _response_lease) =
-            Worker::get_exact_existing_suspended_for_response(self, &owned, principal.clone())
-                .await?;
+        let (worker, _response_lease) = Worker::get_exact_existing_suspended_for_response(
+            self,
+            &owned,
+            principal.clone(),
+            None,
+        )
+        .await?;
         if !tool.fresh_owner {
             require_expected_callee_fingerprint(
                 request.expected_callee_fingerprint,

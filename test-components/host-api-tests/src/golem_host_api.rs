@@ -156,6 +156,14 @@ pub trait GolemHostApi {
         constructor: String,
         method: String,
     ) -> Result<(), String>;
+    fn keep_agent_rpc(
+        &mut self,
+        agent_type: String,
+        constructor: String,
+        method: String,
+    ) -> Result<(), String>;
+    fn kept_agent_rpc_invoke_and_await_result(&self, method: String) -> Result<(), String>;
+    fn kept_agent_rpc_trigger_result(&self, method: String) -> Result<(), String>;
     /// Calls `method` on the agent with the phantom ID `phantom_id`.
     fn outbound_phantom_agent_rpc_invoke_and_await_result(
         &self,
@@ -290,6 +298,7 @@ impl EphemeralPromise for EphemeralPromiseImpl {
 pub struct GolemHostApiImpl {
     _name: String,
     recorded_tools: Option<Vec<ToolSummary>>,
+    kept_rpc: Option<WasmRpc>,
 }
 
 fn summarize_tool(tool: tool_host::RegisteredTool) -> ToolSummary {
@@ -342,6 +351,7 @@ impl GolemHostApi for GolemHostApiImpl {
         Self {
             _name: name,
             recorded_tools: None,
+            kept_rpc: None,
         }
     }
 
@@ -720,6 +730,42 @@ impl GolemHostApi for GolemHostApiImpl {
             Vec::new(),
         );
         rpc.invoke_and_await(&method, encode_parameters(Vec::new())?, None)
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn keep_agent_rpc(
+        &mut self,
+        agent_type: String,
+        constructor: String,
+        method: String,
+    ) -> Result<(), String> {
+        let rpc = WasmRpc::new(
+            &agent_type,
+            encode_parameters(vec![SchemaValue::String(constructor)])?,
+            None,
+            Vec::new(),
+        );
+        rpc.invoke_and_await(&method, encode_parameters(Vec::new())?, None)
+            .map_err(|error| format!("{error:?}"))?;
+        self.kept_rpc = Some(rpc);
+        Ok(())
+    }
+
+    fn kept_agent_rpc_invoke_and_await_result(&self, method: String) -> Result<(), String> {
+        self.kept_rpc
+            .as_ref()
+            .expect("keep_agent_rpc must be called first")
+            .invoke_and_await(&method, encode_parameters(Vec::new())?, None)
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn kept_agent_rpc_trigger_result(&self, method: String) -> Result<(), String> {
+        self.kept_rpc
+            .as_ref()
+            .expect("keep_agent_rpc must be called first")
+            .invoke(&method, encode_parameters(Vec::new())?, None)
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }

@@ -1,0 +1,1003 @@
+use super::*;
+use golem_api_grpc::proto::golem::worker::{
+    AgentInvocationMode, InvocationFreshnessDisposition, InvocationRejectionReason,
+};
+use golem_common::model::AgentFingerprint;
+use golem_common::model::account::AccountId;
+use golem_common::model::application::ApplicationId;
+use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::environment::EnvironmentId;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::component::Component;
+use golem_worker_executor::services::component::ComponentService;
+use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
+use pretty_assertions::assert_eq;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Once, OnceLock};
+use test_r::test;
+
+inherit_test_dep!(WorkerExecutorTestDependencies);
+inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(Tracing);
+inherit_test_dep!(
+    #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_counters")]
+    PrecompiledComponent
+);
+
+const KEPT_RPC_CALLS: [&str; 2] = [
+    "kept_agent_rpc_invoke_and_await_result",
+    "kept_agent_rpc_trigger_result",
+];
+
+/// A caller that keeps an RPC client to a counter agent it has already called once.
+struct StaleClient {
+    context: TestContext,
+    executor: TestWorkerExecutor,
+    caller_component: ComponentDto,
+    target_component: ComponentDto,
+    caller: ParsedAgentId,
+    target: ParsedAgentId,
+    caller_worker: AgentId,
+    target_worker: AgentId,
+}
+
+impl StaleClient {
+    async fn new(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+        agent_counters: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        Self::new_with(
+            last_unique_id,
+            deps,
+            host_api_tests,
+            agent_counters,
+            "stale-client-target",
+            TestExecutorOverrides::default(),
+        )
+        .await
+    }
+
+    async fn new_with(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+        agent_counters: &PrecompiledComponent,
+        target_name: &str,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(deps, &context, overrides).await?;
+        let caller_component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .store()
+            .await?;
+        let target_component = executor
+            .component_dep(&context.default_environment_id, agent_counters)
+            .store()
+            .await?;
+        let caller = agent_id!("GolemHostApi", "stale-client-caller");
+        let target = agent_id!("Counter", target_name);
+        let caller_worker = executor
+            .start_agent(&caller_component.id, caller.clone())
+            .await?;
+        let kept = executor
+            .invoke_and_await_agent(
+                &caller_component,
+                &caller,
+                "keep_agent_rpc",
+                data_value!("Counter", target_name, "increment"),
+            )
+            .await?
+            .into_typed::<Result<(), String>>()?;
+        assert_eq!(kept, Ok(()));
+        let target_worker =
+            AgentId::from_agent_id(target_component.id, &target).map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            context,
+            executor,
+            caller_component,
+            target_component,
+            caller,
+            target,
+            caller_worker,
+            target_worker,
+        })
+    }
+
+    /// Calls the deleted incarnation through the kept client with each RPC kind, and checks that
+    /// the guest receives `NotFound` and that the same caller incarnation still accepts
+    /// invocations.
+    async fn assert_kept_calls_are_not_found(&self) -> anyhow::Result<()> {
+        for method in KEPT_RPC_CALLS {
+            let caller_fingerprint = self
+                .executor
+                .get_worker_metadata(&self.caller_worker)
+                .await?
+                .fingerprint;
+            let result = self
+                .executor
+                .invoke_and_await_agent(
+                    &self.caller_component,
+                    &self.caller,
+                    method,
+                    data_value!("increment"),
+                )
+                .await?
+                .into_typed::<Result<(), String>>()?;
+            assert!(
+                matches!(&result, Err(error) if error.starts_with("RpcError::NotFound(")),
+                "{method} through a client of a deleted incarnation must fail as not found: {result:?}"
+            );
+            self.executor
+                .invoke_and_await_agent(
+                    &self.caller_component,
+                    &self.caller,
+                    "get_self_uri",
+                    data_value!(),
+                )
+                .await?;
+            assert_eq!(
+                self.executor
+                    .get_worker_metadata(&self.caller_worker)
+                    .await?
+                    .fingerprint,
+                caller_fingerprint,
+                "{method} must leave the caller usable as the same incarnation, not a recreated one"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[timeout("2m")]
+async fn stale_rpc_client_after_target_delete_and_caller_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture =
+        StaleClient::new(last_unique_id, deps, host_api_tests, agent_counters).await?;
+
+    fixture
+        .executor
+        .delete_worker(&fixture.target_worker)
+        .await?;
+    drop(fixture.executor);
+    fixture.executor = start(deps, &fixture.context).await?;
+
+    fixture.assert_kept_calls_are_not_found().await?;
+    assert!(
+        fixture
+            .executor
+            .get_worker_metadata_opt(&fixture.target_worker)
+            .await?
+            .is_none(),
+        "the caller's replay must not create the deleted target again"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn stale_rpc_client_loaded_after_target_recreation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = StaleClient::new(last_unique_id, deps, host_api_tests, agent_counters).await?;
+    let original = fixture
+        .executor
+        .get_worker_metadata(&fixture.target_worker)
+        .await?
+        .fingerprint;
+
+    fixture
+        .executor
+        .delete_worker(&fixture.target_worker)
+        .await?;
+    fixture
+        .executor
+        .start_agent(&fixture.target_component.id, fixture.target.clone())
+        .await?;
+    assert_ne!(
+        original,
+        fixture
+            .executor
+            .get_worker_metadata(&fixture.target_worker)
+            .await?
+            .fingerprint,
+        "the target must be a new incarnation"
+    );
+    assert!(
+        fixture
+            .executor
+            .worker_is_loaded(&OwnedAgentId::new(
+                fixture.context.default_environment_id,
+                &fixture.caller_worker,
+            ))
+            .await,
+        "the stale-client check must run with the caller still loaded"
+    );
+
+    fixture.assert_kept_calls_are_not_found().await?;
+    let replacement = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.target_component,
+            &fixture.target,
+            "increment",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<u32>()?;
+    assert_eq!(
+        replacement, 1,
+        "calls through the stale client must not run on the new incarnation"
+    );
+    Ok(())
+}
+
+/// How long a test waits for a scheduled invocation to run.
+const SCHEDULED_RUN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The invocation-session starts that can name an incarnation.
+#[derive(Clone, Copy, Debug)]
+enum SessionCall {
+    Await,
+    Trigger,
+    ScheduleAt,
+    Lookup,
+}
+
+/// The starts that run a method.
+const SESSION_CALLS: [SessionCall; 3] = [
+    SessionCall::Await,
+    SessionCall::Trigger,
+    SessionCall::ScheduleAt,
+];
+
+/// Every start that can name an incarnation, including the lookup of an invocation result.
+const PINNED_SESSION_CALLS: [SessionCall; 4] = [
+    SessionCall::Await,
+    SessionCall::Trigger,
+    SessionCall::ScheduleAt,
+    SessionCall::Lookup,
+];
+
+/// A counter agent that a caller reaches through the executor's invocation session, the ingress
+/// that worker-service forwards a remote RPC call to.
+struct SessionCallee {
+    context: TestContext,
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    target: ParsedAgentId,
+    target_worker: AgentId,
+}
+
+impl SessionCallee {
+    async fn new(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        agent_counters: &PrecompiledComponent,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_counters)
+            .store()
+            .await?;
+        let target = agent_id!("Counter", name);
+        let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+        Ok(Self {
+            context,
+            executor,
+            component,
+            target,
+            target_worker,
+        })
+    }
+
+    async fn fingerprint(&self) -> anyhow::Result<AgentFingerprint> {
+        Ok(self
+            .executor
+            .get_worker_metadata(&self.target_worker)
+            .await?
+            .fingerprint)
+    }
+
+    async fn recreate(&self) -> anyhow::Result<()> {
+        self.executor.delete_worker(&self.target_worker).await?;
+        self.executor
+            .start_agent(&self.component.id, self.target.clone())
+            .await?;
+        Ok(())
+    }
+
+    async fn count(&self) -> anyhow::Result<u32> {
+        self.executor
+            .invoke_and_await_agent(&self.component, &self.target, "count", data_value!())
+            .await?
+            .into_typed::<u32>()
+    }
+
+    async fn call(
+        &self,
+        call: SessionCall,
+        method: &str,
+        fingerprint: AgentFingerprint,
+    ) -> anyhow::Result<()> {
+        session_call(
+            &self.executor,
+            &self.component,
+            &self.target_worker,
+            call,
+            method,
+            fingerprint,
+            IdempotencyKey::fresh(),
+        )
+        .await
+    }
+
+    /// Checks that every session start with `fingerprint` is refused as not found, also when it
+    /// names a method that the component does not have.
+    async fn assert_calls_are_not_found(
+        &self,
+        fingerprint: AgentFingerprint,
+    ) -> anyhow::Result<()> {
+        for call in PINNED_SESSION_CALLS {
+            for method in ["increment", "no_such_method"] {
+                assert_rejected(
+                    self.call(call, method, fingerprint).await,
+                    InvocationRejectionReason::NotFound,
+                    &format!("{call:?} {method} with a stale fingerprint"),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn session_call(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &AgentId,
+    call: SessionCall,
+    method: &str,
+    fingerprint: AgentFingerprint,
+    idempotency_key: IdempotencyKey,
+) -> anyhow::Result<()> {
+    let (_, input) = data_value!().into_parts();
+    let (method_name, input) = match call {
+        SessionCall::Lookup => (None, None),
+        _ => (
+            Some(method.to_string()),
+            Some(input.try_into().map_err(anyhow::Error::msg)?),
+        ),
+    };
+    let (mode, schedule_at) = match call {
+        SessionCall::Await => (AgentInvocationMode::Await, None),
+        SessionCall::Lookup => (AgentInvocationMode::Lookup, None),
+        SessionCall::Trigger => (AgentInvocationMode::Schedule, None),
+        SessionCall::ScheduleAt => (
+            AgentInvocationMode::Schedule,
+            Some(prost_types::Timestamp {
+                seconds: chrono::Utc::now().timestamp(),
+                nanos: 0,
+            }),
+        ),
+    };
+    executor
+        .invoke_agent_session(InvocationStart {
+            agent_id: Some(agent_id.clone().into()),
+            method_name,
+            input,
+            mode: mode as i32,
+            schedule_at,
+            idempotency_key: Some(idempotency_key.into()),
+            component_owner_account_id: Some(component.account_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            context: None,
+            principal: None,
+            freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
+            config: Vec::new(),
+            attempt_id: None,
+            expected_callee_fingerprint: Some(fingerprint.0.into()),
+            durable_input_mappings: Vec::new(),
+            scope_card: None,
+            origin_invocation: None,
+            external_tool: None,
+        })
+        .await?;
+    Ok(())
+}
+
+fn assert_rejected(result: anyhow::Result<()>, reason: InvocationRejectionReason, what: &str) {
+    let error = match result {
+        Ok(()) => panic!("{what} must be rejected as {}", reason.as_str_name()),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.starts_with(&format!(
+            "Agent invocation rejected ({}):",
+            reason.as_str_name()
+        )),
+        "{what} must be rejected as {}: {error}",
+        reason.as_str_name()
+    );
+}
+
+#[test]
+#[timeout("2m")]
+async fn session_call_to_a_deleted_incarnation_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let callee =
+        SessionCallee::new(last_unique_id, deps, agent_counters, "session-deleted").await?;
+    let deleted = callee.fingerprint().await?;
+    callee.executor.delete_worker(&callee.target_worker).await?;
+
+    callee.assert_calls_are_not_found(deleted).await?;
+    assert!(
+        callee
+            .executor
+            .get_worker_metadata_opt(&callee.target_worker)
+            .await?
+            .is_none(),
+        "a call to a deleted incarnation must not create the agent again"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn session_call_to_a_replaced_incarnation_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let callee =
+        SessionCallee::new(last_unique_id, deps, agent_counters, "session-replaced").await?;
+    let replaced = callee.fingerprint().await?;
+    callee.recreate().await?;
+    let replacement = callee.fingerprint().await?;
+    assert_ne!(
+        replaced, replacement,
+        "the target must be a new incarnation"
+    );
+
+    callee.assert_calls_are_not_found(replaced).await?;
+    assert_eq!(
+        callee.fingerprint().await?,
+        replacement,
+        "a call to a replaced incarnation must leave the new incarnation in place"
+    );
+    assert_eq!(
+        callee.count().await?,
+        0,
+        "the new incarnation must not run calls that named the replaced one"
+    );
+    Ok(())
+}
+
+/// A start that names an incarnation is refused once that incarnation is deleted, while its
+/// replacement is resident, and after a restart leaves the replacement cold.
+#[test]
+#[timeout("2m")]
+async fn expected_fingerprint_admits_only_the_named_incarnation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut callee =
+        SessionCallee::new(last_unique_id, deps, agent_counters, "named-incarnation").await?;
+    let first = callee.fingerprint().await?;
+
+    callee.executor.delete_worker(&callee.target_worker).await?;
+    callee.assert_calls_are_not_found(first).await?;
+    assert!(
+        callee
+            .executor
+            .get_worker_metadata_opt(&callee.target_worker)
+            .await?
+            .is_none(),
+        "a refused call must not create the agent"
+    );
+
+    callee
+        .executor
+        .start_agent(&callee.component.id, callee.target.clone())
+        .await?;
+    let second = callee.fingerprint().await?;
+    assert_ne!(first, second, "the target must be a new incarnation");
+    // The new incarnation is resident, so the guard compares a worker that is already resolved.
+    callee.assert_calls_are_not_found(first).await?;
+
+    drop(callee.executor);
+    callee.executor = start(deps, &callee.context).await?;
+    // After a restart the agent is cold, so the guard compares the metadata it loads.
+    callee.assert_calls_are_not_found(first).await?;
+
+    let metadata = callee
+        .executor
+        .get_worker_metadata(&callee.target_worker)
+        .await?;
+    assert_eq!(metadata.fingerprint, second);
+    assert_eq!(
+        metadata.pending_invocation_count, 0,
+        "a refused call must not enqueue or schedule an invocation"
+    );
+    assert_eq!(
+        callee.count().await?,
+        0,
+        "no refused call ran on the new incarnation"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn session_call_to_the_current_incarnation_runs_there(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let callee =
+        SessionCallee::new(last_unique_id, deps, agent_counters, "session-current").await?;
+    let current = callee.fingerprint().await?;
+
+    for call in SESSION_CALLS {
+        assert_rejected(
+            callee.call(call, "no_such_method", current).await,
+            InvocationRejectionReason::Validation,
+            &format!("{call:?} of a missing method on the named incarnation"),
+        );
+    }
+    callee
+        .call(SessionCall::Await, "increment", current)
+        .await?;
+    callee
+        .call(SessionCall::Trigger, "increment", current)
+        .await?;
+    assert_eq!(
+        callee.count().await?,
+        2,
+        "invoke-and-await and trigger must run on the named incarnation"
+    );
+
+    callee
+        .call(SessionCall::ScheduleAt, "increment", current)
+        .await?;
+    tokio::time::timeout(SCHEDULED_RUN_TIMEOUT, async {
+        while callee.count().await? != 3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the scheduled call did not run on the named incarnation"))??;
+    assert_eq!(callee.fingerprint().await?, current);
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn scheduled_ephemeral_session_call_cannot_name_an_incarnation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let ephemeral = agent_id!("EphemeralCounter", "session-ephemeral")
+        .with_ephemeral_invocation_phantom(&key)
+        .map_err(anyhow::Error::msg)?;
+    let ephemeral_worker =
+        AgentId::from_agent_id(component.id, &ephemeral).map_err(anyhow::Error::msg)?;
+
+    assert_rejected(
+        session_call(
+            &executor,
+            &component,
+            &ephemeral_worker,
+            SessionCall::ScheduleAt,
+            "increment",
+            AgentFingerprint(uuid::Uuid::new_v4()),
+            key,
+        )
+        .await,
+        InvocationRejectionReason::NotFound,
+        "a scheduled ephemeral call that names an incarnation",
+    );
+    assert!(
+        executor
+            .get_worker_metadata_opt(&ephemeral_worker)
+            .await?
+            .is_none(),
+        "a refused scheduled ephemeral call must not create its target"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn scheduled_ephemeral_session_call_to_an_existing_incarnation_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let logical = agent_id!("EphemeralCounter", "session-ephemeral-existing");
+    executor
+        .invoke_and_await_agent_with_key(&component, &logical, &key, "increment", data_value!())
+        .await?;
+    let ephemeral = logical
+        .with_ephemeral_invocation_phantom(&key)
+        .map_err(anyhow::Error::msg)?;
+    let ephemeral_worker =
+        AgentId::from_agent_id(component.id, &ephemeral).map_err(anyhow::Error::msg)?;
+    let existing = executor
+        .get_worker_metadata(&ephemeral_worker)
+        .await?
+        .fingerprint;
+
+    assert_rejected(
+        session_call(
+            &executor,
+            &component,
+            &ephemeral_worker,
+            SessionCall::ScheduleAt,
+            "increment",
+            existing,
+            key,
+        )
+        .await,
+        InvocationRejectionReason::Validation,
+        "a scheduled ephemeral call that names its existing incarnation",
+    );
+    let after = executor.get_worker_metadata(&ephemeral_worker).await?;
+    assert_eq!(after.fingerprint, existing);
+    assert_eq!(
+        after.pending_invocation_count, 0,
+        "a refused scheduled ephemeral call must not queue work"
+    );
+    Ok(())
+}
+
+/// How long the deletion race waits for the held call or the deletion to reach its gate, and for
+/// each of them to finish after its release.
+const RACE_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The prefix of the targets of the deletion race; panics that name such a target are recorded.
+const RACE_TARGET_PREFIX: &str = "stale-race-target-";
+
+static RACE_PANICS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Records the panics that name a deletion-race target. The executor is built with
+/// `panic = "abort"`, so a panic that the unwinding test harness contains in a spawned task
+/// aborts a production executor.
+fn watch_race_panics() {
+    static INSTALL: Once = Once::new();
+    RACE_PANICS.get_or_init(|| Mutex::new(Vec::new()));
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message = info.to_string();
+            if message.contains(RACE_TARGET_PREFIX)
+                && let Some(panics) = RACE_PANICS.get()
+                && let Ok(mut panics) = panics.lock()
+            {
+                panics.push(message);
+            }
+            previous(info);
+        }));
+    });
+}
+
+fn race_panics_naming(target_name: &str) -> Vec<String> {
+    let quoted = format!("\"{target_name}\"");
+    RACE_PANICS
+        .get()
+        .map(|panics| {
+            panics
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| message.contains(&quoted))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Holds the first forced-revision metadata lookup of the target component once it is armed. A
+/// pinned RPC call makes that lookup after it acquired the target incarnation.
+struct RaceGate {
+    target: Mutex<Option<ComponentId>>,
+    armed: AtomicBool,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+struct GatedMetadata {
+    inner: Arc<dyn ComponentService>,
+    gate: Arc<RaceGate>,
+}
+
+#[async_trait]
+impl ComponentService for GatedMetadata {
+    async fn get(
+        &self,
+        engine: &wasmtime::Engine,
+        component_id: ComponentId,
+        component_revision: ComponentRevision,
+    ) -> Result<(wasmtime::component::Component, Component), WorkerExecutorError> {
+        self.inner
+            .get(engine, component_id, component_revision)
+            .await
+    }
+
+    async fn get_metadata(
+        &self,
+        component_id: ComponentId,
+        forced_revision: Option<ComponentRevision>,
+    ) -> Result<Component, WorkerExecutorError> {
+        let is_target = *self.gate.target.lock().unwrap() == Some(component_id);
+        if is_target && forced_revision.is_some() && self.gate.armed.swap(false, Ordering::AcqRel) {
+            self.gate.entered.add_permits(1);
+            self.gate.release.acquire().await.unwrap().forget();
+        }
+        self.inner.get_metadata(component_id, forced_revision).await
+    }
+
+    async fn resolve_component(
+        &self,
+        component_reference: String,
+        resolving_environment: EnvironmentId,
+        resolving_application: ApplicationId,
+        resolving_account: AccountId,
+    ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+        self.inner
+            .resolve_component(
+                component_reference,
+                resolving_environment,
+                resolving_application,
+                resolving_account,
+            )
+            .await
+    }
+
+    async fn all_cached_metadata(&self) -> Vec<Component> {
+        self.inner.all_cached_metadata().await
+    }
+
+    async fn invalidate_current_deployed_metadata(&self) {
+        self.inner.invalidate_current_deployed_metadata().await;
+    }
+
+    async fn invalidate_current_deployed_metadata_for_environment(
+        &self,
+        environment_id: EnvironmentId,
+    ) {
+        self.inner
+            .invalidate_current_deployed_metadata_for_environment(environment_id)
+            .await;
+    }
+
+    async fn invalidate_all_metadata_for_environment(&self, environment_id: EnvironmentId) {
+        self.inner
+            .invalidate_all_metadata_for_environment(environment_id)
+            .await;
+    }
+
+    async fn invalidate_all(&self) {
+        self.inner.invalidate_all().await;
+    }
+}
+
+/// Holds the deletion of `target` once, before `stage`.
+struct GateBeforeStage {
+    target: OwnedAgentId,
+    stage: WorkerDeletionStage,
+    gated: AtomicBool,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl WorkerDeletionHook for GateBeforeStage {
+    async fn before_stage(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        stage: WorkerDeletionStage,
+    ) -> Result<(), WorkerExecutorError> {
+        if owned_agent_id == &self.target
+            && stage == self.stage
+            && !self.gated.swap(true, Ordering::AcqRel)
+        {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
+        Ok(())
+    }
+}
+
+struct RaceAnswers {
+    /// The guest's answer, or the failure of the caller's invocation.
+    result: anyhow::Result<Result<(), String>>,
+    /// Panics that name the target.
+    panics: Vec<String>,
+}
+
+/// Calls the target through the kept client with `method`, holds the call after it acquired the
+/// target, and lets the deletion of the target remove its durable state and stop its state actor
+/// before the call goes on. The deletion is held before `CacheRemoved`, so the call still finds
+/// the deleted generation in the cache.
+async fn kept_call_racing_deletion(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    agent_counters: &PrecompiledComponent,
+    method: &str,
+    target_name: &str,
+) -> anyhow::Result<RaceAnswers> {
+    watch_race_panics();
+    let gate = Arc::new(RaceGate {
+        target: Mutex::new(None),
+        armed: AtomicBool::new(false),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let fixture = StaleClient::new_with(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        agent_counters,
+        target_name,
+        TestExecutorOverrides {
+            wrap_component_service: Some(Arc::new({
+                let gate = gate.clone();
+                move |inner| {
+                    Arc::new(GatedMetadata {
+                        inner,
+                        gate: gate.clone(),
+                    })
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    *gate.target.lock().unwrap() = Some(fixture.target_component.id);
+    gate.armed.store(true, Ordering::Release);
+    let call = tokio::spawn({
+        let executor = fixture.executor.clone();
+        let caller_component = fixture.caller_component.clone();
+        let caller = fixture.caller.clone();
+        let method = method.to_string();
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &caller_component,
+                    &caller,
+                    &method,
+                    data_value!("increment"),
+                )
+                .await?
+                .into_typed::<Result<(), String>>()
+        }
+    });
+    tokio::time::timeout(RACE_STEP_TIMEOUT, gate.entered.acquire())
+        .await
+        .map_err(|_| anyhow::anyhow!("{method} did not reach the metadata gate"))??
+        .forget();
+
+    let hook = Arc::new(GateBeforeStage {
+        target: OwnedAgentId::new(
+            fixture.context.default_environment_id,
+            &fixture.target_worker,
+        ),
+        stage: WorkerDeletionStage::CacheRemoved,
+        gated: AtomicBool::new(false),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    fixture.executor.set_worker_deletion_hook(hook.clone());
+    let deleting = tokio::spawn({
+        let executor = fixture.executor.clone();
+        let target_worker = fixture.target_worker.clone();
+        async move { executor.delete_worker(&target_worker).await }
+    });
+    tokio::time::timeout(RACE_STEP_TIMEOUT, hook.entered.acquire())
+        .await
+        .map_err(|_| anyhow::anyhow!("the deletion did not reach CacheRemoved"))??
+        .forget();
+
+    gate.release.add_permits(1);
+    let result = match tokio::time::timeout(RACE_STEP_TIMEOUT, call).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(anyhow::anyhow!("the caller task failed: {error}")),
+        Err(_) => Err(anyhow::anyhow!(
+            "{method} did not finish while the deletion was held"
+        )),
+    };
+    hook.release.add_permits(1);
+    let _ = tokio::time::timeout(RACE_STEP_TIMEOUT, deleting).await;
+
+    Ok(RaceAnswers {
+        result,
+        panics: race_panics_naming(target_name),
+    })
+}
+
+#[test]
+#[timeout("4m")]
+async fn kept_handle_call_overtaken_by_the_deletion_is_not_found_without_a_panic(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for (index, method) in KEPT_RPC_CALLS.iter().enumerate() {
+        let answers = kept_call_racing_deletion(
+            last_unique_id,
+            deps,
+            host_api_tests,
+            agent_counters,
+            method,
+            &format!("{RACE_TARGET_PREFIX}{index}"),
+        )
+        .await;
+        match answers {
+            Ok(RaceAnswers {
+                result: Ok(Err(error)),
+                panics,
+            }) if error.starts_with("RpcError::NotFound(") && panics.is_empty() => {}
+            Ok(RaceAnswers { result, panics }) => failures.push(format!(
+                "{method}: result {result:?}, panics naming the target: {panics:#?}"
+            )),
+            Err(error) => failures.push(format!("{method}: {error:?}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a kept call that the deletion overtakes after it acquired the target must fail as not \
+         found without a panic, which aborts an executor built with panic = \"abort\": \
+         {failures:#?}"
+    );
+    Ok(())
+}

@@ -68,6 +68,7 @@ mod held_response_restart;
 mod hint_before_rpc_start;
 mod input_gc;
 mod replay_barrier_probe;
+mod stale_client;
 mod websocket_crash_probe;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
