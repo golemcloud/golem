@@ -230,9 +230,10 @@ admission: the lookup reads every result of the owner before the upload, a known
 the same request appends nothing, another request is an `IdempotencyConflict`, a never-live owner
 and the webhook's record refuse a new delivery before its upload, and the job asks for a new lookup
 when the result generations changed or another send stored the delivery. A delivery or a promise
-value that the job refuses after its upload, or whose lifecycle lock fails after it, deletes its
-upload (`Oplog::delete_raw_payload`); a failed append keeps it, because its commit outcome is
-unknown. Unlike keyed admission, the job does not refuse a failed owner: the send is stored, the
+value that the job refuses after its upload, whose job fails before its append
+(`SendAppendError::NotStored`, such as a failed index write), or whose lifecycle lock fails after
+the upload, deletes its upload (`Oplog::delete_raw_payload`); a failed append or commit keeps it
+(`SendAppendError::MaybeStored`), because its commit outcome is unknown. Unlike keyed admission, the job does not refuse a failed owner: the send is stored, the
 owner stays failed and is not started for it, also by recovery after a shard assignment
 (`has_pending_work_to_recover`), and ordinary invocations are still refused. A delivery leaves its
 webhook's pending count at its `AgentInvocationFinished` or its `CancelPendingInvocation`; only a

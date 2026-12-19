@@ -253,6 +253,16 @@ pub(super) enum DeliveryAppendOutcome {
     Decided(SendOutcome),
 }
 
+/// A send job that failed.
+#[derive(Debug)]
+pub(super) enum SendAppendError {
+    /// The job failed before the append, so no entry holds the send and its upload can go.
+    NotStored(WorkerExecutorError),
+    /// The append or its commit failed. The commit can still have stored the send, so its
+    /// upload stays.
+    MaybeStored(WorkerExecutorError),
+}
+
 /// The invocation result generations of the status in which a caller looked up a delivery.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ResultGenerations {
@@ -426,7 +436,7 @@ enum StatusJob {
         target: SendTarget,
         expected_results: Option<ResultGenerations>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
-        done: oneshot::Sender<Result<DeliveryAppendOutcome, WorkerExecutorError>>,
+        done: oneshot::Sender<Result<DeliveryAppendOutcome, SendAppendError>>,
     },
     /// Folds the entries that the oplog committed by itself, on its commit threshold, into the
     /// published status. Commits nothing. The oplog queues it through its auto-commit listener.
@@ -794,59 +804,74 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         complete_status_job(
                             async {
-                                if state.detached.load(Ordering::Acquire) {
-                                    state
-                                        .commit_and_update_state(CommitLevel::Always, None)
-                                        .await?;
+                                // Nothing before the append can store the send.
+                                let decided = async {
+                                    if state.detached.load(Ordering::Acquire) {
+                                        state
+                                            .commit_and_update_state(CommitLevel::Always, None)
+                                            .await?;
+                                    }
+                                    let status = state.last_known_status.load();
+                                    if let Some(expected) = expected_results {
+                                        let current = ResultGenerations::of(&status);
+                                        if current.change != expected.change
+                                            || current.revert != expected.revert
+                                        {
+                                            return Ok(Some(DeliveryAppendOutcome::Retry));
+                                        }
+                                    }
+                                    if let Some(outcome) = send_decision(&status, &target) {
+                                        // Another send stored this delivery after the caller's
+                                        // lookup. The caller looks it up again, so that it
+                                        // compares its request with the stored one.
+                                        if expected_results.is_some()
+                                            && outcome == SendOutcome::AlreadyAccepted
+                                        {
+                                            return Ok(Some(DeliveryAppendOutcome::Retry));
+                                        }
+                                        return Ok(Some(DeliveryAppendOutcome::Decided(outcome)));
+                                    }
+                                    // The index takes the owner before the send is stored, so a
+                                    // crash before the commit publishes its status does not hide
+                                    // the send from recovery. A failed write stores nothing.
+                                    let track = send_starts_tracking(&status, &target);
+                                    drop(status);
+                                    if track {
+                                        state
+                                            .status_flusher
+                                            .track_before_send()
+                                            .await
+                                            .map_err(WorkerExecutorError::runtime)?;
+                                    }
+                                    Ok::<_, WorkerExecutorError>(None)
                                 }
-                                let status = state.last_known_status.load();
-                                if let Some(expected) = expected_results {
-                                    let current = ResultGenerations::of(&status);
-                                    if current.change != expected.change
-                                        || current.revert != expected.revert
+                                .await
+                                .map_err(SendAppendError::NotStored)?;
+                                if let Some(outcome) = decided {
+                                    return Ok(outcome);
+                                }
+                                async {
+                                    let index =
+                                        state.oplog.add(*entry).await.inspect_err(|error| {
+                                            if let OplogError::Fenced(fence) = error {
+                                                state.retire_fenced_agent(fence.clone());
+                                            }
+                                        })?;
+                                    // An unreported commit stored the send, so it is accepted.
+                                    StoredAppend::of_commit(
+                                        index,
+                                        state
+                                            .commit_and_update_state(CommitLevel::Always, None)
+                                            .await,
+                                    )?;
+                                    if let WorkerInstance::Running(running) = instance_guard.state()
                                     {
-                                        return Ok(DeliveryAppendOutcome::Retry);
+                                        running.sender.send(WorkerCommand::WorkAvailable).unwrap();
                                     }
+                                    Ok(DeliveryAppendOutcome::Decided(SendOutcome::Accepted))
                                 }
-                                if let Some(outcome) = send_decision(&status, &target) {
-                                    // Another send stored this delivery after the caller's
-                                    // lookup. The caller looks it up again, so that it compares
-                                    // its request with the stored one.
-                                    if expected_results.is_some()
-                                        && outcome == SendOutcome::AlreadyAccepted
-                                    {
-                                        return Ok(DeliveryAppendOutcome::Retry);
-                                    }
-                                    return Ok(DeliveryAppendOutcome::Decided(outcome));
-                                }
-                                // The index takes the owner before the send is stored, so a crash
-                                // before the commit publishes its status does not hide the send
-                                // from recovery. A failed write stores nothing.
-                                let track = send_starts_tracking(&status, &target);
-                                drop(status);
-                                if track {
-                                    state
-                                        .status_flusher
-                                        .track_before_send()
-                                        .await
-                                        .map_err(WorkerExecutorError::runtime)?;
-                                }
-                                let index = state.oplog.add(*entry).await.inspect_err(|error| {
-                                    if let OplogError::Fenced(fence) = error {
-                                        state.retire_fenced_agent(fence.clone());
-                                    }
-                                })?;
-                                // An unreported commit stored the send, so it is accepted.
-                                StoredAppend::of_commit(
-                                    index,
-                                    state
-                                        .commit_and_update_state(CommitLevel::Always, None)
-                                        .await,
-                                )?;
-                                if let WorkerInstance::Running(running) = instance_guard.state() {
-                                    running.sender.send(WorkerCommand::WorkAvailable).unwrap();
-                                }
-                                Ok(DeliveryAppendOutcome::Decided(SendOutcome::Accepted))
+                                .await
+                                .map_err(SendAppendError::MaybeStored)
                             },
                             done,
                         )
@@ -1210,7 +1235,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         entry: OplogEntry,
         target: SendTarget,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
-    ) -> Result<SendOutcome, WorkerExecutorError> {
+    ) -> Result<SendOutcome, SendAppendError> {
         match self
             .run_append_send(entry, target, None, instance_guard)
             .await?
@@ -1230,7 +1255,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         target: SendTarget,
         expected: ResultGenerations,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
-    ) -> Result<DeliveryAppendOutcome, WorkerExecutorError> {
+    ) -> Result<DeliveryAppendOutcome, SendAppendError> {
         self.run_append_send(entry, target, Some(expected), instance_guard)
             .await
     }
@@ -1241,7 +1266,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         target: SendTarget,
         expected_results: Option<ResultGenerations>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
-    ) -> Result<DeliveryAppendOutcome, WorkerExecutorError> {
+    ) -> Result<DeliveryAppendOutcome, SendAppendError> {
         self.commit
             .run_status_job(|done| StatusJob::AppendSend {
                 entry: Box::new(entry),

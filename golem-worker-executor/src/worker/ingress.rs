@@ -22,8 +22,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
 use super::state_actor::{
-    DeliveryAppendOutcome, InvocationAppendOutcome, ResultGenerations, SendOutcome, SendRefusal,
-    SendTarget, StoredAppend, send_decision,
+    DeliveryAppendOutcome, InvocationAppendOutcome, ResultGenerations, SendAppendError,
+    SendOutcome, SendRefusal, SendTarget, StoredAppend, send_decision,
 };
 use crate::services::oplog::{OplogReadError, OplogReadSource};
 use crate::services::worker::FinishedTargetLookup;
@@ -1980,15 +1980,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                 };
                 // A failed append can still have stored the value, so only a decided refusal
-                // deletes it.
-                let outcome = self
+                // and a failure before the append delete it.
+                match self
                     .state_actor
                     .append_send(entry.clone(), target, instance_guard)
-                    .await?;
-                if outcome != SendOutcome::Accepted {
-                    self.delete_unappended_send(entry).await;
+                    .await
+                {
+                    Ok(SendOutcome::Accepted) => Ok(SendOutcome::Accepted),
+                    Ok(outcome) => {
+                        self.delete_unappended_send(entry).await;
+                        Ok(outcome)
+                    }
+                    Err(SendAppendError::NotStored(error)) => {
+                        self.delete_unappended_send(entry).await;
+                        Err(error)
+                    }
+                    Err(SendAppendError::MaybeStored(error)) => Err(error),
                 }
-                Ok(outcome)
             }
         }
     }
@@ -2001,7 +2009,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ///
     /// `uploaded` holds the uploaded delivery while no append can have stored it. It is empty
     /// after the append stored the delivery or failed, because a failed commit can still have
-    /// stored it.
+    /// stored it. A job that failed before the append keeps it.
     async fn append_delivery(
         &self,
         invocation_id: InvocationId,
@@ -2060,7 +2068,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                     return Ok(outcome);
                 }
-                Err(error) => {
+                Err(SendAppendError::NotStored(error)) => return Err(error),
+                Err(SendAppendError::MaybeStored(error)) => {
                     *uploaded = None;
                     return Err(error);
                 }

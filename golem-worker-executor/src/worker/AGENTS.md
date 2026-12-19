@@ -40,9 +40,10 @@ rewinding a cursor.
   never-live owner and the webhook's record on the repaired status refuse a new delivery, before
   the upload. The append job asks for a new lookup when the result generations changed, or another
   send stored the delivery, after it (`append_delivery_if_version`). When the job refuses a
-  delivery or a promise value after its upload, or the lifecycle lock fails after the upload, the
-  send deletes the upload (`Oplog::delete_raw_payload`). A failed append keeps it, because its
-  commit outcome is unknown.
+  delivery or a promise value after its upload, fails before its append
+  (`SendAppendError::NotStored`, such as a failed index write), or the lifecycle lock fails after
+  the upload, the send deletes the upload (`Oplog::delete_raw_payload`). A failed append or commit
+  keeps it (`SendAppendError::MaybeStored`), because its commit outcome is unknown.
 - The status keeps only the open promises, the open webhooks, the closed or used webhooks with a
   queued delivery, and the queued deliveries, each in a split field of its own. A promise finishes
   at its first send, and a webhook when it is closed or used and no delivery of it is queued. The

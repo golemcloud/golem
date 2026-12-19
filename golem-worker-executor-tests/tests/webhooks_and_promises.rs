@@ -40,6 +40,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
 use golem_test_framework::dsl::{TestDsl, poll_until, within};
 use golem_worker_executor::services::golem_config::OplogConfig;
+use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
@@ -1399,6 +1400,131 @@ async fn recovery_starts_a_suspended_owner_whose_send_lost_the_index_write_after
         owner.stored_promise_values().await,
         vec![SchemaValue::U64(17)]
     );
+    Ok(())
+}
+
+/// [`external_payloads`], with the key-value storage wrapped by `faults`.
+fn external_payloads_with_faults(
+    blobs: &Arc<PayloadBlobs>,
+    faults: &KeyValueStorageFaults,
+) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        wrap_key_value_storage: Some(Arc::new({
+            let faults = faults.clone();
+            move |inner| Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
+        })),
+        ..external_payloads(blobs)
+    }
+}
+
+/// The send that makes the recovery index track its owner adds the owner with the write
+/// labelled `add_before_commit`, before the append. When that write fails, nothing stored the
+/// send.
+const RECOVERY_INDEX_WRITE: &str = "add_before_commit";
+
+/// The idle owner has no work, so a delivery makes the recovery index track it. The recovery
+/// index write fails before the append, so the send deletes the request it uploaded.
+#[test]
+#[timeout("4m")]
+async fn a_delivery_whose_recovery_index_write_fails_deletes_its_request(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let blobs = Arc::new(PayloadBlobs::default());
+    let faults = KeyValueStorageFaults::default();
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "failed-index-write-delivery-owner",
+        external_payloads_with_faults(&blobs, &faults),
+    )
+    .await?;
+    let uploads = blobs.uploads(&owner.id.agent_id).len();
+    let stored = blobs.stored(&owner.id.agent_id);
+    let length = agent_oplog_length(deps, &context, &owner.id).await?;
+
+    faults.fail(
+        RECOVERY_INDEX_WRITE,
+        1,
+        KeyValueStorageError::other("recovery index outage"),
+    );
+    let sent = owner
+        .send(delivery(InvocationId(uuid::Uuid::new_v4())))
+        .await;
+
+    assert!(
+        matches!(sent, Err(WorkerExecutorError::Runtime { .. })),
+        "the failed recovery index write fails the send: {sent:?}"
+    );
+    assert_eq!(faults.calls(RECOVERY_INDEX_WRITE), 1);
+    assert_eq!(
+        blobs.uploads(&owner.id.agent_id).len(),
+        uploads + 1,
+        "the delivery uploaded its request"
+    );
+    assert_eq!(
+        blobs.stored(&owner.id.agent_id),
+        stored,
+        "the failed send deleted its request"
+    );
+    assert_eq!(agent_oplog_length(deps, &context, &owner.id).await?, length);
+    Ok(())
+}
+
+/// The owner suspends while it awaits a guest promise and has no other work, so a promise value
+/// makes the recovery index track it. The recovery index write fails before the append, so the
+/// send deletes the value it uploaded.
+#[test]
+#[timeout("4m")]
+async fn a_promise_value_whose_recovery_index_write_fails_deletes_its_value(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let blobs = Arc::new(PayloadBlobs::default());
+    let faults = KeyValueStorageFaults::default();
+    let owner = Owner::create(
+        deps,
+        &context,
+        host_api_tests,
+        "failed-index-write-promise-owner",
+        external_payloads_with_faults(&blobs, &faults),
+    )
+    .await?;
+    suspend_on_a_guest_promise(&owner).await?;
+    let uploads = blobs.uploads(&owner.id.agent_id).len();
+    let stored = blobs.stored(&owner.id.agent_id);
+    let length = agent_oplog_length(deps, &context, &owner.id).await?;
+
+    faults.fail(
+        RECOVERY_INDEX_WRITE,
+        1,
+        KeyValueStorageError::other("recovery index outage"),
+    );
+    let sent = owner.send(promise_value(17)).await;
+
+    assert!(
+        matches!(sent, Err(WorkerExecutorError::Runtime { .. })),
+        "the failed recovery index write fails the send: {sent:?}"
+    );
+    assert_eq!(faults.calls(RECOVERY_INDEX_WRITE), 1);
+    assert_eq!(
+        blobs.uploads(&owner.id.agent_id).len(),
+        uploads + 1,
+        "the promise send uploaded its value"
+    );
+    assert_eq!(
+        blobs.stored(&owner.id.agent_id),
+        stored,
+        "the failed send deleted its value"
+    );
+    assert_eq!(agent_oplog_length(deps, &context, &owner.id).await?, length);
     Ok(())
 }
 
