@@ -142,6 +142,8 @@ const COMMAND: &str = "no-stream";
 /// The indexes that one search page scans.
 const SEARCH_WINDOW: u64 = 3;
 const MAX_ENTRY_BYTES: u64 = 1024;
+/// The deployment revision of the tool's description.
+const DESCRIBED_REVISION: u64 = 7;
 /// The reads after which the fake gives up, so that an unbounded search fails instead of hanging.
 const MAX_READS: u64 = 100;
 
@@ -170,8 +172,11 @@ struct Server {
     entry_reads: Mutex<Vec<u64>>,
     invokes: Mutex<Vec<AgentInvocationRequest>>,
     tool_invokes: Mutex<Vec<NativeToolInvocationRequest>>,
+    tool_describes: Mutex<Vec<NativeToolDescribeRequest>>,
     /// Whether the selected tool provisions files, so a start that refuses them conflicts.
     tool_provisions_files: bool,
+    /// The number of next descriptions that fail as unavailable.
+    describe_failures: Mutex<u32>,
 }
 
 impl Server {
@@ -187,7 +192,9 @@ impl Server {
             entry_reads: Mutex::new(vec![]),
             invokes: Mutex::new(vec![]),
             tool_invokes: Mutex::new(vec![]),
+            tool_describes: Mutex::new(vec![]),
             tool_provisions_files: false,
+            describe_failures: Mutex::new(0),
         };
         server.push(PublicOplogEntry::Create(CreateParams {
             timestamp: Timestamp::from(0),
@@ -583,12 +590,35 @@ impl AgentClient for Server {
         })
     }
 
+    /// Describes the tool at `DESCRIBED_REVISION`.
     async fn describe_tool(
         &self,
-        _: &Uuid,
-        _: &NativeToolDescribeRequest,
+        environment_id: &Uuid,
+        value: &NativeToolDescribeRequest,
     ) -> Result<NativeToolDefinition, golem_client::Error<AgentError>> {
-        unimplemented!()
+        assert_eq!(*environment_id, ENVIRONMENT);
+        self.tool_describes.lock().unwrap().push(value.clone());
+        let mut failures = self.describe_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(golem_client::Error::Item(AgentError::Error503(ErrorBody {
+                code: "SERVICE_UNAVAILABLE".to_string(),
+                error: "description unavailable".to_string(),
+                cause: None,
+            })));
+        }
+        drop(failures);
+        Ok(NativeToolDefinition {
+            definition: golem_common::schema::tool::Tool {
+                version: "1.0.0".into(),
+                requires_filesystem: false,
+                http_mount: None,
+                schema: golem_common::schema::SchemaGraph::empty(),
+                commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
+            },
+            component_revision: 0,
+            deployment_revision: DESCRIBED_REVISION,
+        })
     }
 }
 
@@ -978,7 +1008,7 @@ async fn the_search_for_the_start_ends_at_the_first_end_of_the_oplog() {
 }
 
 #[test]
-async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_refuses_files() {
+async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_deployment_and_refuses_files() {
     let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
 
     let retried = server.retry().await.unwrap();
@@ -999,10 +1029,57 @@ async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_refuses_files(
         request.refuse_provisioned_files == Some(true),
         "the retry asks the server to refuse a tool with files"
     );
+    let describes = server.tool_describes.lock().unwrap().clone();
+    let [described] = describes.as_slice() else {
+        panic!("the retry describes the tool once: {describes:?}");
+    };
+    assert_eq!(
+        (
+            described.agent_id,
+            described.component_id,
+            described.tool_name.as_str()
+        ),
+        (Some(AGENT.0), None, TOOL),
+        "the retry describes the tool as the agent sees it"
+    );
+    assert_eq!(
+        request.expected_deployment_revision,
+        Some(DESCRIBED_REVISION),
+        "the retry names the deployment that it described"
+    );
     assert!(server.invokes.lock().unwrap().is_empty());
     assert_eq!(
         retried.original_invocation_id,
         format!("{AGENT}.{ORIGINAL}")
+    );
+}
+
+/// The description is the check that the retry runs on the deployment that it described, so a
+/// retry whose description fails starts nothing. The next retry on the same server runs.
+#[test]
+async fn a_hosted_tool_retry_whose_description_fails_starts_nothing() {
+    let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+    *server.describe_failures.lock().unwrap() = 1;
+
+    let error = server.retry().await.expect_err("the description failed");
+
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::error::service::ServiceError>().map(|error| &error.kind),
+            Some(crate::error::service::ServiceErrorKind::ErrorResponse(response))
+                if response.status_code == 503
+        ),
+        "the retry returns the failure of the description: {error:?}"
+    );
+    assert!(server.tool_invokes.lock().unwrap().is_empty());
+    server.retry().await.unwrap();
+    let tool_invokes = server.tool_invokes.lock().unwrap().clone();
+    let [request] = tool_invokes.as_slice() else {
+        panic!("the next retry starts the tool once: {tool_invokes:?}");
+    };
+    assert_eq!(
+        request.expected_deployment_revision,
+        Some(DESCRIBED_REVISION)
     );
 }
 

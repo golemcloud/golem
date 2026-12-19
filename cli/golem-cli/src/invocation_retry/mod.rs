@@ -22,7 +22,10 @@
 //!
 //! A tool invocation hosted by an agent is retried as a hosted exec of the same tool command, on
 //! the incarnation of the agent that ran the original: another incarnation with the same ID is
-//! not found. The server refuses a tool that provisions files before it accepts anything.
+//! not found. The retry describes the tool for the agent, which needs `agent : view` and, on the
+//! 2.0 card model, `tool : view`, and sends the deployment revision of the description: a
+//! deployment that changes before admission gives the server's revision mismatch. The server
+//! refuses a tool that provisions files before it accepts anything.
 
 use crate::error::service::MapServiceError;
 use golem_client::ErrorInfo;
@@ -30,7 +33,7 @@ use golem_client::api::{AgentClient, InvocationClient, WorkerClient};
 use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, InvocationBackgroundFailure, InvocationKind,
     InvocationMethodResult, InvocationOutcome, InvocationState, InvocationToolResult,
-    NativeToolInvocationMode, NativeToolInvocationRequest,
+    NativeToolDescribeRequest, NativeToolInvocationMode, NativeToolInvocationRequest,
 };
 use golem_common::base_model::api::error_code;
 use golem_common::model::agent::{AgentTypeName, PublicMethodInput};
@@ -306,10 +309,13 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
         }
     }
 
-    /// Starts the recorded tool command again on the incarnation that ran the original. The
-    /// server refuses a tool that provisions files, itself or through a middleware in its
-    /// chain, before it accepts anything: such a start must be decided as
-    /// `invoke-tool-with-files`, which does not exist yet.
+    /// Starts the recorded tool command again on the incarnation that ran the original, on the
+    /// deployment that the description of the tool names: the files check below holds for that
+    /// deployment, and another deployment can have another implementation of the command. A
+    /// deployment that changes between the description and admission gives
+    /// `DEPLOYMENT_REVISION_MISMATCH`. The server refuses a tool that provisions files, itself
+    /// or through a middleware in its chain, before it accepts anything: such a start must be
+    /// decided as `invoke-tool-with-files`, which does not exist yet.
     #[allow(clippy::too_many_arguments)]
     async fn retry_hosted_tool(
         &self,
@@ -322,6 +328,18 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
         env_overlay: Option<HashMap<String, String>>,
         idempotency_key: &IdempotencyKey,
     ) -> anyhow::Result<RetriedInvocation> {
+        let described = self
+            .agents
+            .describe_tool(
+                &self.environment_id,
+                &NativeToolDescribeRequest {
+                    agent_id: Some(agent_id.0),
+                    component_id: None,
+                    tool_name: tool_name.clone(),
+                },
+            )
+            .await
+            .map_service_error()?;
         let response = self
             .agents
             .invoke_tool(
@@ -338,7 +356,7 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
                     mode: NativeToolInvocationMode::Await,
                     schedule_at: None,
                     expected_fingerprint: Some(incarnation.fingerprint),
-                    expected_deployment_revision: None,
+                    expected_deployment_revision: Some(described.deployment_revision),
                     refuse_provisioned_files: Some(true),
                     env_overlay,
                 },

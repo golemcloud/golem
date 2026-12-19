@@ -47,6 +47,7 @@
 //! | With `agent : view` and `oplog : read` only, every control, fresh creation, agent or tool invocation and hosted exec of the table is denied and changes nothing, also when sent to REST directly | The management grants enforced on the 2.0 card model |
 //! | With `invocation : read` but no `cancel`, a cancel of a running invocation looks like an unknown invocation and leaves it uncancelled; with `cancel` it is cancelled; an exact `cancel` grant does not cover another invocation of the same agent | The management grants enforced on the 2.0 card model |
 //! | A caller who keeps `invocation : send` on a tool invocation, but lost `agent : exec` or the tool's `invoke` after the start, can no longer send input to it, and the invocation receives nothing | The tool admission on input; a fixture that binds the built-in `bash` tool to an agent |
+//! | The retry of a hosted tool invocation by a caller who has the grants of the hosted exec but not `tool : view` is refused when it describes the tool, and starts nothing; with `tool : view` the same caller retries | The `tool : view` part of `view-hosted-tool` enforced on the 2.0 card model |
 
 use golem_cli::command_table::{COMMAND_TABLE, CommandClass, Marked, Mode, Selector, Target};
 use golem_common::model::authority::{CatalogOperation, ResourceKind};
