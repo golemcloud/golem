@@ -610,6 +610,13 @@ const CASES: &[Case] = &[
         &[OPLOG_READ],
     ),
     case(&["ssh"], "session", ExecClass, HOSTED_START, SESSION_EXEC),
+    case(
+        &["tool", "invoke"],
+        "standalone-start",
+        InvocationGrant,
+        "invoke-tool @tool | if tool-reads-static-file-config: pending catalog operation",
+        &[TOOL_INVOKE_RUN],
+    ),
     selected(
         "agent",
         case(
@@ -621,13 +628,13 @@ const CASES: &[Case] = &[
         ),
     ),
     selected(
-        "component",
+        "tool_args=tool-help",
         case(
             &["tool", "invoke"],
-            "standalone-start",
-            InvocationGrant,
-            "invoke-tool @tool | if tool-reads-static-file-config: pending catalog operation",
-            &[TOOL_INVOKE_RUN],
+            "standalone-help",
+            ManagementRead,
+            "view-tool @tool",
+            &[TOOL_VIEW],
         ),
     ),
     selected(
@@ -638,16 +645,6 @@ const CASES: &[Case] = &[
             ManagementRead,
             "view-hosted-tool @agent @tool",
             VIEW_HOSTED_TOOL,
-        ),
-    ),
-    selected(
-        "component, tool_args=tool-help",
-        case(
-            &["tool", "invoke"],
-            "standalone-help",
-            ManagementRead,
-            "view-tool @tool",
-            &[TOOL_VIEW],
         ),
     ),
 ];
