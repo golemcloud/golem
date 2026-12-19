@@ -178,9 +178,7 @@ pub(crate) fn rest_observation(
     EnvOverlayObservation::from_value(&value).map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
-pub(crate) fn session_observation(
-    result: PublicInvocationResult,
-) -> anyhow::Result<EnvOverlayObservation> {
+fn session_observation(result: PublicInvocationResult) -> anyhow::Result<EnvOverlayObservation> {
     let PublicInvocationResult::ToolSuccess {
         result: Some(PublicTypedValue { graph, value }),
     } = result
@@ -257,7 +255,7 @@ impl HostedProbe {
             .agent_id)
     }
 
-    pub(crate) async fn read_invocation(
+    async fn read_invocation(
         &self,
         deps: &EnvBasedTestDependencies,
         id: &str,
