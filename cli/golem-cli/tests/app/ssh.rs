@@ -12,14 +12,6 @@ use test_r::{test, timeout};
 
 const BASH_ONLY: &str = r#"BashOnlyOwner("isolated")"#;
 
-// Further lines of an environment: a binding that keeps every secret from the default bash tool.
-const NO_SECRETS_FOR_BASH: &str =
-    "tools:\n      bash:\n        secretKeysReadable: []\n        secretKeysRevealable: []";
-
-// Further lines of the tool bindings of one agent type: a binding that lists one secret for the
-// default bash tool.
-const ONE_SECRET_FOR_BASH: &str =
-    "bash:\n        secretKeysReadable:\n          - credentials.github.token";
 const DENIED_FILES: &str = r#"DeniedFilesOwner("denied")"#;
 const MARKER: &str = "\u{276f}";
 
@@ -343,10 +335,9 @@ async fn ssh_validates_the_tool_before_running() {
     assert_eq!(marker.exit_code, 0, "{marker:?}");
 }
 
-// The manifest of this application never mentions bash.
 #[test]
 #[timeout("20 minutes")]
-async fn ssh_needs_no_bash_in_the_manifest_unless_default_tools_are_off() {
+async fn ssh_requires_a_bash_declaration_unless_default_tools_are_off() {
     let mut ctx =
         builtin_bash::context_without_bash_in_the_manifest("tools:\n      defaults: []").await;
     ctx.add_env_var("GOLEM_CLI_AGENT_HINTS", "0");
@@ -358,33 +349,28 @@ async fn ssh_needs_no_bash_in_the_manifest_unless_default_tools_are_off() {
     let says =
         |output: &Output, text: &str| output.stdout_contains(text) || output.stderr_contains(text);
 
-    // A plan shows the grant that a default tool of the registry needs, and stops there.
-    builtin_bash::write_manifest_without_bash(&ctx, ONE_SECRET_FOR_BASH, NO_SECRETS_FOR_BASH);
+    builtin_bash::write_manifest_without_bash(&ctx, "", "");
+    let missing = ctx.cli(["deploy", "--plan"]).await;
+    assert!(!missing.success());
+    assert!(says(&missing, "bash"));
+    assert!(says(&missing, "declaration"));
+
+    let bash = format!(
+        "bash:\n    release:\n      account: {}\n      name: bash\n      version: {:?}\n    filesystemAccess: allowed",
+        golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+        golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION,
+    );
+    builtin_bash::write_manifest_without_bash(&ctx, &bash, "");
     let planned = ctx.cli(["deploy", "--plan"]).await;
     assert!(planned.success_or_dump());
     assert!(says(&planned, "environment tool grant reconciliation"));
-    assert!(says(&planned, "default tool bash"));
     assert!(says(&planned, "Planning stopped"));
-    builtin_bash::write_manifest_without_bash(&ctx, "", "");
 
-    // A deployment makes the grant as a step of its grant plan and adds the tool. The agents
-    // that exist already get it: the one with a sibling binding and the one that the manifest
-    // does not list at all.
+    // The explicit declaration supplies the tool selected by both existing owners.
     let deployed = builtin_bash::deploy(&ctx).await;
     assert!(says(&deployed, "environment tool grant reconciliation"));
-    assert!(says(&deployed, "default tool bash"));
     assert!(says(&deployed, "environment tool grant setup"));
-    // Its binding is the only change of this deployment: the files, and the config keys and
-    // secrets that the agent reads.
     assert!(deployed.stdout_contains("filesystemAccess: allowed"));
-    assert!(deployed.stdout_contains_ordered([
-        "configKeysReadable:",
-        "kind: all",
-        "secretKeysReadable:",
-        "kind: all",
-        "secretKeysRevealable:",
-        "kind: all",
-    ]));
     for owner in [OWNER, BASH_ONLY] {
         let on = ssh(&ctx, &[owner, "-c", "printf ok"], "").await;
         assert_output(&on, 0, "ok", "");
@@ -407,30 +393,38 @@ async fn ssh_needs_no_bash_in_the_manifest_unless_default_tools_are_off() {
     let again = builtin_bash::deploy(&ctx).await;
     assert!(!again.stdout_contains("default tool"));
 
-    // A binding on the environment limits what the tool reads, for every agent type. A list that
-    // names the tool selects it, as no list does.
+    let declaration_revision = async || {
+        let output = ctx.cli(["--format", "json", "tool", "get", "bash"]).await;
+        assert!(output.success_or_dump());
+        output.stdout_json::<serde_json::Value>().pop().unwrap()["tool"]["declarationRevision"]
+            .clone()
+    };
+    let unrestricted_revision = declaration_revision().await;
+
+    // Declaration scopes apply to every caller, including the owner that inherits defaults.
+    let limited_bash = format!("{bash}\n    secretKeysReadable: []\n    secretKeysRevealable: []");
     builtin_bash::write_manifest_without_bash(
         &ctx,
-        "",
-        &NO_SECRETS_FOR_BASH.replacen("tools:", "tools:\n      defaults: [bash]", 1),
+        &limited_bash,
+        "tools:\n      defaults: [bash]",
     );
     let limited = builtin_bash::deploy(&ctx).await;
     assert!(limited.stdout_contains("kind: keys"));
     assert!(!limited.stdout_contains("default tool"));
+    let limited_revision = declaration_revision().await;
+    assert_ne!(limited_revision, unrestricted_revision);
     for owner in [OWNER, BASH_ONLY] {
         let on = ssh(&ctx, &[owner, "-c", "printf ok"], "").await;
         assert_output(&on, 0, "ok", "");
     }
 
-    // A binding under one agent type narrows the environment binding for that agent type. A
-    // key that it lists and the environment does not allow is reported, and the tool runs.
-    builtin_bash::write_manifest_without_bash(&ctx, ONE_SECRET_FOR_BASH, NO_SECRETS_FOR_BASH);
-    let narrowed = builtin_bash::deploy(&ctx).await;
-    let place = "environments.local.tools.bash.secretKeysReadable does not allow them";
-    assert!(narrowed.stdout_contains(place) || narrowed.stderr_contains(place));
-    // The agent type lists no revealable secrets, so there is no report about them.
-    let not_listed = "tools.bash.secretKeysRevealable does not allow them";
-    assert!(!narrowed.stdout_contains(not_listed) && !narrowed.stderr_contains(not_listed));
+    // A declaration preset cannot broaden the empty base scope.
+    let narrowed_bash = format!(
+        "{limited_bash}\n    presets:\n      app-env:local:\n        secretKeysReadable: [credentials.github.token]"
+    );
+    builtin_bash::write_manifest_without_bash(&ctx, &narrowed_bash, "");
+    builtin_bash::deploy(&ctx).await;
+    assert_eq!(declaration_revision().await, limited_revision);
     for owner in [OWNER, BASH_ONLY] {
         let on = ssh(&ctx, &[owner, "-c", "printf ok"], "").await;
         assert_output(&on, 0, "ok", "");
@@ -858,7 +852,7 @@ async fn ssh_reports_denied_operations() {
     let ctx = context().await;
     let script = concat!(
         "mkdir -p /tmp/guarded && printf owner-data >/tmp/guarded/file && ",
-        "fixture write /tmp/guarded/file forbidden",
+        "fixture-denied write /tmp/guarded/file forbidden",
     );
 
     // With `-c`, the denial is reported with a nonzero status and the process exits.

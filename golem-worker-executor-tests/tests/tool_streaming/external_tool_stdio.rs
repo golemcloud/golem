@@ -173,6 +173,7 @@ pub(super) async fn start_external_tool_command(
                     fresh_owner: false,
                     expected_deployment_revision: None,
                     env_overlay: Default::default(),
+                    admitted_activation: None,
                 }),
                 request_key: Some(
                     InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),

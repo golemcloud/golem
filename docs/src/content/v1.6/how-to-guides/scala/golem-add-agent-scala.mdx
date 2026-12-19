@@ -1,28 +1,28 @@
-# Adding a New Agent to a Scala Golem Component
+# Adding a New Actor to a Scala Golem Component
 
 ## Overview
 
-An **agent** is a durable, stateful unit of computation in Golem. Each agent type is defined as a **trait + implementation class** pair using annotations from `golem.runtime.annotations`.
+An **actor** is a durable, stateful unit of computation in Golem. Each actor type is defined as a **trait + implementation class** pair using annotations from `golem.runtime.annotations`.
 
 ## Steps
 
-1. **Create the agent trait file** — add `src/main/scala/<package>/<AgentName>.scala`
-2. **Create the agent implementation file** — add `src/main/scala/<package>/<AgentName>Impl.scala`
-3. **Annotate the trait** with `@agentDefinition` extending `BaseAgent`
-4. **Annotate the implementation** with `@agentImplementation()`
+1. **Create the actor trait file** — add `src/main/scala/<package>/<AgentName>.scala`
+2. **Create the actor implementation file** — add `src/main/scala/<package>/<AgentName>Impl.scala`
+3. **Annotate the trait** with `@actorDefinition` extending `BaseAgent`
+4. **Annotate the implementation** with `@actorImplementation()`
 5. **Build** — run `golem build` to verify
 
-## Agent Definition
+## Actor Definition
 
-The trait defines the agent's API:
+The trait defines the actor's API:
 
 ```scala
-import golem.runtime.annotations.agentDefinition
+import golem.runtime.annotations.actorDefinition
 import golem.BaseAgent
 
 import scala.concurrent.Future
 
-@agentDefinition(mount = "/counters/{name}")
+@actorDefinition(mount = "/counters/{name}")
 trait CounterAgent extends BaseAgent {
 
   class Id(val name: String)
@@ -36,11 +36,11 @@ trait CounterAgent extends BaseAgent {
 The implementation provides the behavior:
 
 ```scala
-import golem.runtime.annotations.agentImplementation
+import golem.runtime.annotations.actorImplementation
 
 import scala.concurrent.Future
 
-@agentImplementation()
+@actorImplementation()
 final class CounterAgentImpl(private val name: String) extends CounterAgent {
   private var count: Int = 0
 
@@ -53,12 +53,12 @@ final class CounterAgentImpl(private val name: String) extends CounterAgent {
 }
 ```
 
-## Agent Identity
+## Actor Identity
 
-The agent's constructor parameters define its identity. Declare them as an inner `class Id(...)` in the trait:
+The actor's constructor parameters define its identity. Declare them as an inner `class Id(...)` in the trait:
 
 ```scala
-@agentDefinition()
+@actorDefinition()
 trait ShardAgent extends BaseAgent {
   class Id(val region: String, val partition: Int)
   // ...
@@ -68,7 +68,7 @@ trait ShardAgent extends BaseAgent {
 The implementation class takes the same parameters (as a tuple for multi-param constructors):
 
 ```scala
-@agentImplementation()
+@actorImplementation()
 final class ShardAgentImpl(input: (String, Int)) extends ShardAgent {
   private val (region, partition) = input
   // ...
@@ -85,7 +85,7 @@ import zio.blocks.schema.Schema
 final case class Coordinates(lat: Double, lon: Double) derives Schema
 final case class WeatherReport(temperature: Double, description: String) derives Schema
 
-@agentDefinition()
+@actorDefinition()
 trait WeatherAgent extends BaseAgent {
   class Id(val apiKey: String)
   def getWeather(coords: Coordinates): Future[WeatherReport]
@@ -94,13 +94,13 @@ trait WeatherAgent extends BaseAgent {
 
 ## Returning Failures
 
-Agent methods should distinguish between **domain errors** (expected failure outcomes) and **uncaught errors**:
+Actor methods should distinguish between **domain errors** (expected failure outcomes) and **uncaught errors**:
 
 - **Uncaught errors** (`Future.failed`, thrown exceptions that escape the method) fail the invocation without retry. They do not repeat completed effects.
 - **Domain errors** that the caller should observe as a normal failure result must be expressed in the method's return type using `Either[E, A]` wrapped in a `Future`. Both `E` and `A` need a `Schema` instance.
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
 import golem.BaseAgent
 import zio.blocks.schema.Schema
 
@@ -110,14 +110,14 @@ enum WithdrawError derives Schema:
   case InsufficientFunds(available: Long)
   case AccountClosed
 
-@agentDefinition(mount = "/wallets/{owner}")
+@actorDefinition(mount = "/wallets/{owner}")
 trait Wallet extends BaseAgent {
   class Id(val owner: String)
 
   def withdraw(amount: Long): Future[Either[WithdrawError, Long]]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class WalletImpl(private val owner: String) extends Wallet {
   private var balance: Long = 0L
   private var closed: Boolean = false
@@ -138,12 +138,12 @@ Returning `Left(WithdrawError.X)` completes the invocation successfully — the 
 
 ## HTTP API Annotations
 
-Agents can expose methods as HTTP endpoints using `@endpoint` and `@header`:
+Actors can expose methods as HTTP endpoints using `@endpoint` and `@header`:
 
 ```scala
 import golem.runtime.annotations.{endpoint, header}
 
-@agentDefinition(mount = "/api/{id}")
+@actorDefinition(mount = "/api/{id}")
 trait ApiAgent extends BaseAgent {
   class Id(val id: String)
 
@@ -156,17 +156,17 @@ trait ApiAgent extends BaseAgent {
 ```
 
 ### Related Guides
-- Load [`golem-js-runtime`](/v1.6/how-to-guides/common/golem-js-runtime) for details on the QuickJS runtime environment, available Web/Node.js APIs, and npm compatibility
-- Load [`golem-file-io-scala`](/v1.6/how-to-guides/scala/golem-file-io-scala) for reading and writing files from agent code
+- See [Golem JavaScript Runtime (QuickJS)](/v1.6/how-to-guides/common/golem-js-runtime) for details on the QuickJS runtime environment, available Web/Node.js APIs, and npm compatibility
+- See [File I/O in Scala Golem Actors](/v1.6/how-to-guides/scala/golem-file-io-scala) for reading and writing files from actor code
 
 ## Key Constraints
 
-- All agent traits must extend `BaseAgent` and be annotated with `@agentDefinition`
-- All agent implementations must be annotated with `@agentImplementation()`
-- Custom types used in agent methods require a `zio.blocks.schema.Schema` instance (use `derives Schema` in Scala 3)
-- Constructor parameters define agent identity — they must be serializable types with `Schema` instances
-- The `class Id(...)` inner class in the agent trait defines the constructor parameter schema
+- All actor traits must extend `BaseAgent` and be annotated with `@actorDefinition`
+- All actor implementations must be annotated with `@actorImplementation()`
+- Custom types used in actor methods require a `zio.blocks.schema.Schema` instance (use `derives Schema` in Scala 3)
+- Constructor parameters define actor identity — they must be serializable types with `Schema` instances
+- The `class Id(...)` inner class in the actor trait defines the constructor parameter schema
 - The implementation takes constructor params directly (single param) or as a tuple (multi-param)
-- Agents are created implicitly on first invocation — no separate creation step
-- Invocations are processed sequentially in a single thread — no concurrency within a single agent
+- Actors are created implicitly on first invocation — no separate creation step
+- Invocations are processed sequentially in a single thread — no concurrency within a single actor
 - The `scalacOptions += "-experimental"` flag is required for macro annotations

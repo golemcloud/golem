@@ -522,7 +522,8 @@ object ToolWireInterop {
       b.stderr.map(streamSpecToJs).orUndefined,
       b.result.map(resultSpecToJs).orUndefined,
       b.errors.map(errorCaseToJs).toJSArray,
-      b.annotations.map(annotationsToJs).orUndefined
+      b.annotations.map(annotationsToJs).orUndefined,
+      b.promptHint.orUndefined
     )
 
   private def commandBodyFromJs(j: JsCommandBody): WitCommandBody =
@@ -536,7 +537,8 @@ object ToolWireInterop {
       j.stderr.toOption.map(streamSpecFromJs),
       j.result.toOption.map(resultSpecFromJs),
       j.errors.toList.map(errorCaseFromJs),
-      j.annotations.toOption.map(annotationsFromJs)
+      j.annotations.toOption.map(annotationsFromJs),
+      j.promptHint.toOption
     )
 
   private def commandNodeToJs(n: WitCommandNode): JsCommandNode =

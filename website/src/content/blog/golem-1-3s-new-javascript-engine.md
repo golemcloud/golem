@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.3's new JavaScript engine"
+description: "Go inside the Golem 1.3 JavaScript engine and see how it changes the way JavaScript applications run on WebAssembly."
 date: "2025-09-19"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Announcements"]

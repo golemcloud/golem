@@ -35,6 +35,7 @@ fn activation(filesystem: FilesystemCapability) -> Arc<EntityActivation> {
             ExecutableTarget::new(component_id, component_revision),
             deployment_revision,
             EntityActivationPolicy::Tool {
+                implementation_name: tool_name.clone(),
                 provision: ToolProvisionConfig::default(),
                 mcp_import: None,
                 binding: Box::new(CompiledToolBinding {

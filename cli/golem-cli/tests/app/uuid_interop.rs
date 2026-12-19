@@ -34,6 +34,10 @@ fn manifest() -> String {
     formatdoc! {r#"
         manifestVersion: {version}
         app: {APP}
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -86,7 +90,7 @@ fn manifest() -> String {
           RustUuidTarget:
             config:
               label: manifest
-    "#, version = versions::sdk::MANIFEST}
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION}
 }
 
 fn write_rust_target(ctx: &TestContext) {

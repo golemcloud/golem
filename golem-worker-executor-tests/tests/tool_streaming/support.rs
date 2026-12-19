@@ -27,24 +27,30 @@ use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
 };
 use golem_common::model::application::ApplicationId;
+use golem_common::model::card::owner::{EmptyOwnerPattern, PolymorphicEmptyOwnerPattern};
+use golem_common::model::card::{
+    NetworkResourcePattern, PolymorphicClassPermissionPattern, PolymorphicPermissionPattern,
+    ResourcePattern, ToolPermissionMonomorphizationContext, default_tool_initial_permission_grants,
+};
 use golem_common::model::component::ComponentId;
-use golem_common::model::component::{ComponentDto, ComponentName, ComponentRevision};
+use golem_common::model::component::{
+    AgentTypeInitialPermissions, ComponentDto, ComponentName, ComponentRevision,
+};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentEntityKind, PublicOplogEntry, PublicOplogEntryAttribution,
     PublicOplogEntryWithIndex,
 };
 use golem_common::model::tool::{
-    CompiledToolBinding, HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner,
-    ToolDeploymentState, ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolSource,
+    HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner, ToolDeploymentState,
+    ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolSource,
 };
 use golem_common::model::tool_middleware::{
-    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
-    ToolMiddlewareName, ToolMiddlewareSource,
+    CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware, ToolMiddlewareName,
+    ToolMiddlewareSource,
 };
 use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
@@ -452,7 +458,7 @@ pub(super) fn install_middleware_chain(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_middleware_chain_from_source(
     deployment: &mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
+    _agent_type: &AgentTypeName,
     tool_name: &ToolName,
     middleware_component_id: golem_common::model::component::ComponentId,
     middleware_component_revision: ComponentRevision,
@@ -531,24 +537,15 @@ pub(super) fn install_middleware_chain_from_source(
         .collect::<Vec<_>>();
     compiled_occurrences.reverse();
     deployment.registered_tool_middlewares.extend(registrations);
-    deployment
-        .tool_middleware_chains
-        .entry(ToolBindingOwner::AgentType {
-            agent_type_name: agent_type.clone(),
-        })
-        .or_default()
-        .insert(
-            tool_name.clone(),
-            CompiledToolMiddlewareChain {
-                deployment_revision: deployment.deployment_revision,
-                owner: ToolBindingOwner::AgentType {
-                    agent_type_name: agent_type.clone(),
-                },
-                tool_name: tool_name.clone(),
-                effective_definition,
-                occurrences: compiled_occurrences,
-            },
-        );
+    deployment.tool_declaration_middleware_chains.insert(
+        tool_name.clone(),
+        golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain {
+            deployment_revision: deployment.deployment_revision,
+            tool_name: tool_name.clone(),
+            effective_definition,
+            occurrences: compiled_occurrences,
+        },
+    );
 }
 
 pub(super) fn empty_middleware_parameters(definition: &ToolMiddleware) -> TypedSchemaValue {
@@ -672,6 +669,38 @@ pub(super) fn human_approval_middleware_parameters(
     )
 }
 
+/// Tool defaults in the test environment, with access to the loopback fixture servers.
+pub(super) fn test_tool_initial_permissions(tool_name: ToolName) -> AgentTypeInitialPermissions {
+    let context = ToolPermissionMonomorphizationContext {
+        account: "test@golem".into(),
+        application: "test-app".try_into().unwrap(),
+        environment: "test-env".try_into().unwrap(),
+        tool_name,
+    };
+    let mut grants = default_tool_initial_permission_grants(&context);
+    for loopback in ["127.0.0.1", "[::1]"] {
+        grants.push(PolymorphicPermissionPattern::Network(
+            PolymorphicClassPermissionPattern {
+                owner: PolymorphicEmptyOwnerPattern::Concrete(EmptyOwnerPattern),
+                recipient: context.recipient(),
+                verb: None,
+                resource: NetworkResourcePattern::parse_resource(loopback).unwrap(),
+            },
+        ));
+    }
+    AgentTypeInitialPermissions::from_patterns(grants, Vec::new(), Vec::new(), Vec::new())
+}
+
+/// Sets a declaration's authored permissions and the card that the registry issues for them.
+/// Test deployments have no deployer delegation, so the issued card has no parent.
+pub(super) fn set_declaration_initial_permissions(
+    registration: &mut golem_common::model::tool::ToolRegistration,
+    permissions: AgentTypeInitialPermissions,
+) {
+    registration.initial_card = Some(permissions.to_polymorphic_card());
+    registration.configuration.initial_permissions = permissions;
+}
+
 pub(super) fn native_deployment_state(
     owner_account_id: AccountId,
     caller_agent_type: &str,
@@ -692,50 +721,42 @@ pub(super) fn native_deployment_state(
         implementation_version: "1.0.0".to_string(),
     };
     let registered = RegisteredTool {
+        declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
         type_id: golem_common::model::type_id::TypeId::try_from(1_u32).unwrap(),
         registration: golem_common::model::tool::ToolRegistration {
+            shell: false,
+            name: tool_name.clone(),
             deployment_revision,
             release_id: None,
             definition,
-            provision: ToolProvisionConfig::default(),
+            configuration: golem_common::model::tool::ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig::default(),
+                binding: Default::default(),
+                initial_permissions: test_tool_initial_permissions(tool_name.clone()),
+            },
             source: source.clone(),
             owner_account_id,
             owner_account_email: account_email.clone(),
             metadata_version: "0.1.0".to_string(),
             metadata_digest: definition_digest,
-            component_bindings: BTreeMap::new(),
+            initial_card: Some(
+                test_tool_initial_permissions(tool_name.clone()).to_polymorphic_card(),
+            ),
         },
     };
     let agent_type = AgentTypeName(caller_agent_type.to_string());
     let owner = ToolBindingOwner::AgentType {
         agent_type_name: agent_type.clone(),
     };
-    let binding = CompiledToolBinding {
-        deployment_revision,
-        release_id: None,
-        owner: owner.clone(),
-        tool_name: tool_name.clone(),
-        version: registered.registration.definition.version.clone(),
-        metadata_version: registered.registration.metadata_version.clone(),
-        metadata_digest: registered.registration.metadata_digest,
-        account_id: owner_account_id,
-        account_email,
-        parameters: NormalizedJsonValue::new(serde_json::json!({})),
-        config_keys_readable: Default::default(),
-        secret_keys_readable: SecretKeyScope::All,
-        secret_keys_revealable: SecretKeyScope::All,
-        filesystem_access: ToolFilesystemAccess::Unset,
-        source,
-        shell: false,
-    };
     let mut state = ToolDeploymentState {
         deployment_revision,
         registered_tools: BTreeMap::from([(tool_name.clone(), registered)]),
-        tool_bindings: BTreeMap::from([(owner.clone(), BTreeMap::from([(tool_name, binding)]))]),
+        tool_bindings: BTreeMap::from([(owner.clone(), [tool_name].into_iter().collect())]),
         mcp_imports: Vec::new(),
         tool_middleware_configuration: Default::default(),
         registered_tool_middlewares: BTreeMap::new(),
-        tool_middleware_chains: BTreeMap::new(),
+        tool_declaration_middleware_chains: BTreeMap::new(),
     };
     let helper_name = ToolName::try_from("native-durable-helper").unwrap();
     let helper_source = ToolSource::Host {
@@ -745,42 +766,58 @@ pub(super) fn native_deployment_state(
     state.registered_tools.insert(
         helper_name.clone(),
         RegisteredTool {
+            declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
             type_id: golem_common::model::type_id::TypeId::try_from(2_u32).unwrap(),
             registration: golem_common::model::tool::ToolRegistration {
+                shell: false,
+                name: helper_name.clone(),
                 deployment_revision,
                 release_id: None,
                 definition: helper_definition,
-                provision: ToolProvisionConfig::default(),
+                configuration: golem_common::model::tool::ToolDeclarationConfig {
+                    tools: Default::default(),
+                    provision: ToolProvisionConfig::default(),
+                    binding: Default::default(),
+                    initial_permissions: test_tool_initial_permissions(helper_name.clone()),
+                },
                 source: helper_source.clone(),
                 owner_account_id,
                 owner_account_email: AccountEmail::new("test@golem"),
                 metadata_version: "0.1.0".to_string(),
                 metadata_digest: helper_digest,
-                component_bindings: BTreeMap::new(),
+                initial_card: Some(
+                    test_tool_initial_permissions(helper_name.clone()).to_polymorphic_card(),
+                ),
             },
         },
     );
-    state.tool_bindings.get_mut(&owner).unwrap().insert(
-        helper_name.clone(),
-        CompiledToolBinding {
-            deployment_revision,
-            release_id: None,
-            owner,
-            tool_name: helper_name,
-            version: "1.0.0".to_string(),
-            metadata_version: "0.1.0".to_string(),
-            metadata_digest: helper_digest,
-            account_id: owner_account_id,
-            account_email: AccountEmail::new("test@golem"),
-            parameters: NormalizedJsonValue::new(serde_json::json!({})),
-            config_keys_readable: Default::default(),
-            secret_keys_readable: SecretKeyScope::All,
-            secret_keys_revealable: SecretKeyScope::All,
-            filesystem_access: ToolFilesystemAccess::Unset,
-            source: helper_source,
-            shell: false,
-        },
-    );
+    state
+        .tool_bindings
+        .get_mut(&owner)
+        .unwrap()
+        .insert(helper_name.clone());
+    state
+        .registered_tools
+        .get_mut(&ToolName::try_from("native-streaming").unwrap())
+        .unwrap()
+        .registration
+        .configuration
+        .tools = [helper_name].into_iter().collect();
+    state.tool_declaration_middleware_chains = state
+        .registered_tools
+        .iter()
+        .map(|(name, tool)| {
+            (
+                name.clone(),
+                golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain {
+                    deployment_revision,
+                    tool_name: name.clone(),
+                    effective_definition: tool.registration.definition.clone(),
+                    occurrences: Vec::new(),
+                },
+            )
+        })
+        .collect();
     state
 }
 
@@ -788,6 +825,7 @@ pub(super) struct ReorderedToolActivationService {
     pub(super) inner: TestEnvironmentStateService,
     pub(super) first_deployment: std::sync::RwLock<Option<Arc<ToolDeploymentState>>>,
     pub(super) activation_calls: AtomicUsize,
+    pub(super) client_admissions: AtomicUsize,
     pub(super) unavailable: AtomicBool,
     pub(super) first_call_blocked: tokio::sync::Notify,
     pub(super) release_first_call: tokio::sync::Notify,
@@ -799,6 +837,7 @@ impl Default for ReorderedToolActivationService {
             inner: TestEnvironmentStateService::default(),
             first_deployment: std::sync::RwLock::new(None),
             activation_calls: AtomicUsize::new(0),
+            client_admissions: AtomicUsize::new(0),
             unavailable: AtomicBool::new(false),
             first_call_blocked: tokio::sync::Notify::new(),
             release_first_call: tokio::sync::Notify::new(),
@@ -807,6 +846,15 @@ impl Default for ReorderedToolActivationService {
 }
 
 impl ReorderedToolActivationService {
+    pub(super) async fn use_context(&self, context: &TestContext) {
+        let identity = TestEnvironmentStateService::for_context(context)
+            .get_environment_identity(context.default_environment_id)
+            .await
+            .unwrap()
+            .unwrap();
+        self.inner.set_environment_identity(identity);
+    }
+
     pub(super) fn set_tool_deployment(
         &self,
         environment_id: golem_common::model::environment::EnvironmentId,
@@ -895,33 +943,82 @@ impl EnvironmentStateService for ReorderedToolActivationService {
         self.inner.get_retry_policies(environment_id).await
     }
 
+    async fn get_environment_identity(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<golem_common::model::environment::EnvironmentIdentity>, WorkerExecutorError>
+    {
+        self.inner.get_environment_identity(environment_id).await
+    }
+
     async fn get_live_tool_deployment_state(
         &self,
         environment_id: golem_common::model::environment::EnvironmentId,
-        component_id: golem_common::model::component::ComponentId,
-        component_revision: ComponentRevision,
+        _component_id: golem_common::model::component::ComponentId,
+        _component_revision: ComponentRevision,
     ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        self.get_current_tool_deployment_state(environment_id).await
+    }
+
+    async fn get_current_tool_deployment_state(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        self.ordered_lookup(environment_id, None).await
+    }
+
+    async fn get_tool_deployment_state_at_revision(
+        &self,
+        environment_id: EnvironmentId,
+        deployment_revision: DeploymentRevision,
+    ) -> Result<Arc<ToolDeploymentState>, ToolDiscoveryError> {
+        self.ordered_lookup(environment_id, Some(deployment_revision))
+            .await?
+            .ok_or(ToolDiscoveryError::MissingDeploymentRevision {
+                environment_id,
+                deployment_revision,
+            })
+    }
+}
+
+impl ReorderedToolActivationService {
+    /// Client admissions read the current deployment; executor activations read the deployment
+    /// at their admitted revision. Both count as activation lookups and share the reordering.
+    async fn ordered_lookup(
+        &self,
+        environment_id: EnvironmentId,
+        deployment_revision: Option<DeploymentRevision>,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        let inner = async || match deployment_revision {
+            Some(revision) => self
+                .inner
+                .get_tool_deployment_state_at_revision(environment_id, revision)
+                .await
+                .map(Some),
+            None => {
+                self.inner
+                    .get_current_tool_deployment_state(environment_id)
+                    .await
+            }
+        };
         if self.unavailable.load(Ordering::SeqCst) {
             self.activation_calls.fetch_add(1, Ordering::SeqCst);
             return Err(ToolDiscoveryError::Retrieval(WorkerExecutorError::runtime(
                 "discovery unavailable",
             )));
         }
-        match self.activation_calls.fetch_add(1, Ordering::SeqCst) {
+        let ordinal = self.activation_calls.fetch_add(1, Ordering::SeqCst);
+        let client_admissions = self.client_admissions.load(Ordering::SeqCst);
+        if ordinal < client_admissions {
+            return inner().await;
+        }
+        match ordinal - client_admissions {
             0 => {
                 self.first_call_blocked.notify_one();
                 self.release_first_call.notified().await;
                 Ok(self.first_deployment.read().unwrap().clone())
             }
-            1 => {
-                self.inner
-                    .get_live_tool_deployment_state(
-                        environment_id,
-                        component_id,
-                        component_revision,
-                    )
-                    .await
-            }
+            1 => inner().await,
             ordinal => panic!(
                 "replay unexpectedly performed tool activation lookup number {}",
                 ordinal + 1
@@ -1424,7 +1521,7 @@ impl RustProviderFixture {
         overrides: TestExecutorOverrides,
     ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
-        let environment_state = Arc::new(TestEnvironmentStateService::default());
+        let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
         let executor = start_with_overrides(
             deps,
             &context,
@@ -1457,13 +1554,15 @@ impl RustProviderFixture {
 
     /// The deployment of the provider's tools, bound to the caller agent type `agent_type`.
     pub(super) fn provider_deployment_bound_to(&self, agent_type: &str) -> ToolDeploymentState {
-        rust_provider_deployment(
+        let mut deployment = rust_provider_deployment(
             self.context.account_id,
             &self.provider,
             self.provider_metadata.tools.clone(),
         )
         .bound_to(agent_type)
-        .build()
+        .build();
+        super::standalone_fixture::configure_standalone_declarations(&mut deployment);
+        deployment
     }
 
     /// Makes `deployment` the tool deployment of the caller component.
@@ -1608,7 +1707,7 @@ impl ToolCallerFixture {
         overrides: TestExecutorOverrides,
     ) -> anyhow::Result<Self> {
         let context = TestContext::new(last_unique_id);
-        let environment_state = Arc::new(TestEnvironmentStateService::default());
+        let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
         let executor = start_with_overrides(
             deps,
             &context,
@@ -1676,37 +1775,38 @@ impl StoredToolProvider {
     }
 }
 
-/// Sets the filesystem access of every tool binding of `deployment` to `access`.
+/// Sets the filesystem access of every tool declaration of `deployment` to `access`.
 pub(super) fn set_filesystem_access(
     deployment: &mut ToolDeploymentState,
     access: ToolFilesystemAccess,
 ) {
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = access;
-        }
+    for tool in deployment.registered_tools.values_mut() {
+        tool.registration.configuration.binding.filesystem_access = access;
     }
 }
 
-/// Sets the filesystem access of the binding of `tool_name` to `access`, for every owner of
-/// `deployment`. Panics when an owner has no binding of `tool_name`.
+/// Sets the filesystem access of the declaration of `tool_name` to `access`.
 pub(super) fn set_tool_filesystem_access(
     deployment: &mut ToolDeploymentState,
     tool_name: &str,
     access: ToolFilesystemAccess,
 ) {
-    for bindings in deployment.tool_bindings.values_mut() {
-        bindings
-            .get_mut(&ToolName::try_from(tool_name).unwrap())
-            .unwrap()
-            .filesystem_access = access;
-    }
+    deployment
+        .registered_tools
+        .get_mut(&ToolName::try_from(tool_name).unwrap())
+        .unwrap()
+        .registration
+        .configuration
+        .binding
+        .filesystem_access = access;
 }
 
 /// Adds the registered tools and the tool bindings of `other` to `into`. An entry of `other`
 /// replaces an entry of `into` with the same key.
 pub(super) fn merge_deployment(into: &mut ToolDeploymentState, other: ToolDeploymentState) {
     into.registered_tools.extend(other.registered_tools);
+    into.tool_declaration_middleware_chains
+        .extend(other.tool_declaration_middleware_chains);
     for (owner, bindings) in other.tool_bindings {
         into.tool_bindings
             .entry(owner)
@@ -2004,17 +2104,15 @@ pub(super) fn agent_type_owner(agent_type: &str) -> ToolBindingOwner {
     }
 }
 
-/// The middleware occurrences of the chain of `tool_name` of `owner`, outermost first. Panics
-/// when `deployment` has no such chain.
+/// The middleware occurrences of the canonical declaration chain of `tool_name`, outermost
+/// first. Panics when `deployment` has no such chain.
 pub(super) fn chain_occurrences_mut<'a>(
     deployment: &'a mut ToolDeploymentState,
-    owner: &ToolBindingOwner,
+    _owner: &ToolBindingOwner,
     tool_name: &str,
 ) -> &'a mut Vec<CompiledToolMiddlewareOccurrence> {
     &mut deployment
-        .tool_middleware_chains
-        .get_mut(owner)
-        .expect("the owner has middleware chains")
+        .tool_declaration_middleware_chains
         .get_mut(&ToolName::try_from(tool_name).unwrap())
         .expect("the tool has a middleware chain")
         .occurrences

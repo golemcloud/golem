@@ -1406,7 +1406,6 @@ pub mod tool {
     use golem_common::base_model::tool_middleware_release::ToolMiddlewareReleaseId;
     use golem_common::base_model::tool_release::ToolReleaseId;
     use golem_common::model::IdempotencyKey;
-    use golem_common::model::component::ComponentName;
     use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
@@ -1530,14 +1529,10 @@ pub mod tool {
     }
 
     #[derive(Debug, Args)]
-    #[command(group(ArgGroup::new("target").required(true).multiple(false).args(["agent", "component"])))]
     pub struct ToolInvokeArgs {
-        /// Existing agent
+        /// Existing agent to host the invocation; omit for a standalone invocation
         #[arg(long)]
         pub agent: Option<RawAgentId>,
-        /// Component used as the baseline of a standalone tool invocation
-        #[arg(long)]
-        pub component: Option<ComponentName>,
         /// Deployed tool name
         pub tool_name: ToolName,
         /// Tool subcommands, arguments and options after `--`; use `-- --help` for tool help
@@ -2055,6 +2050,25 @@ pub mod worker {
             viewer: OplogViewerArgs,
             #[command(flatten)]
             export: OplogExportArgs,
+        },
+        /// Shows one page of the agent's timeline: its invocations, waits, outgoing calls,
+        /// controls with the principal that asked for each, and errors, in oplog order, each with
+        /// its timestamp and its invocation. The page has the `cursor` of the next page when the
+        /// oplog has entries after it. A page ends early when the server's scan budget ends the
+        /// search, so a page with a cursor can have fewer entries, or none. A page is also
+        /// `incomplete` when its scan budget ends before it finds the invocation of each entry;
+        /// its cursor then continues from the first entry that it did not show.
+        #[command(after_help = crate::command_examples::AGENT_TIMELINE)]
+        Timeline {
+            #[command(flatten)]
+            agent_id: AgentIdArgs,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged. A cursor of an earlier incarnation of the agent, which was deleted and
+            /// created again since, fails as not found. A cursor past the end of the oplog is
+            /// refused as stale (`STALE_CURSOR`), and one below the retained start of the oplog
+            /// is expired (`OPLOG_EXPIRED`).
+            #[arg(long)]
+            cursor: Option<crate::timeline::TimelineCursor>,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
@@ -2910,6 +2924,23 @@ pub mod invocation {
             /// The largest number of nodes in the tree, at most 1000
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
+        },
+        /// Shows one page of the timeline of an agent's invocation: the entries of the agent's
+        /// timeline that belong to the invocation, in oplog order. The page has the `cursor` of
+        /// the next page when the oplog has entries after it; a page with a cursor can have
+        /// fewer entries, or none. A page is also `incomplete` when its scan budget ends before
+        /// it finds the invocation of each entry; its cursor then continues from the first entry
+        /// that it did not show.
+        #[command(after_help = crate::command_examples::INVOCATION_TIMELINE)]
+        Timeline {
+            /// Invocation ID, `<agent ID>.<UUID>`. It is resolved in the current environment;
+            /// select another one with `--environment`. The timeline of a standalone tool
+            /// invocation is not available yet.
+            invocation_id: String,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged. A cursor of an earlier incarnation of the agent fails as not found.
+            #[arg(long)]
+            cursor: Option<crate::timeline::TimelineCursor>,
         },
     }
 
@@ -4074,14 +4105,14 @@ mod test {
 
     #[test]
     fn tool_invoke_enforces_live_io_argument_ownership() {
-        let base = [
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "native",
-        ];
+        let base = ["golem", "tool", "invoke", "native"];
+        assert!(GolemCliCommand::try_parse_from(base).is_ok());
+        assert!(
+            GolemCliCommand::try_parse_from(
+                base.into_iter().chain(["--component", "example:component"])
+            )
+            .is_err()
+        );
         for suffix in [
             &["--trigger", "--stdin", "-"][..],
             &["--trigger", "--stdout"][..],
@@ -4162,20 +4193,8 @@ mod test {
     #[test]
     fn tool_invoke_passes_tool_options_after_separator_unchanged() {
         let parsed = GolemCliCommand::try_parse_from([
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "--stdout",
-            "native",
-            "--",
-            "query",
-            "--stdout",
-            "--help",
-            "-vv",
-            "--",
-            "-file",
+            "golem", "tool", "invoke", "--stdout", "native", "--", "query", "--stdout", "--help",
+            "-vv", "--", "-file",
         ])
         .unwrap();
         let GolemCliSubcommand::Tool {
@@ -4190,16 +4209,8 @@ mod test {
             ["query", "--stdout", "--help", "-vv", "--", "-file"]
         );
         assert!(
-            GolemCliCommand::try_parse_from([
-                "golem",
-                "tool",
-                "invoke",
-                "--component",
-                "example:component",
-                "native",
-                "query",
-            ])
-            .is_err()
+            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "native", "query",])
+                .is_err()
         );
     }
 

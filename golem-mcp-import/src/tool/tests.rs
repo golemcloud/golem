@@ -193,6 +193,7 @@ fn the_imports_that_can_supply_a_name_are_found_without_a_tool_list() {
         include: None,
         exclude: exclude.map(|patterns| patterns.iter().map(|p| p.to_string()).collect()),
         version: None,
+        initial_card: None,
     };
     let imports = [
         import(None, None),

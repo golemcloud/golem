@@ -305,7 +305,9 @@ async fn standalone_tool_invocation_span_leads_to_the_invocation(
 ) -> anyhow::Result<()> {
     let StandaloneSetup { fixture, executor } =
         StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
-    let call = fixture.call(&executor, &IdempotencyKey::fresh().value, "native-order")?;
+    let call = fixture
+        .call(&executor, &IdempotencyKey::fresh().value, "native-order")
+        .await?;
 
     call.result(&executor).await?;
 

@@ -62,6 +62,11 @@ export interface ArgumentOptions {
   readonly delim?: string
   readonly duplicateKeyPolicy?: ToolCommon.DuplicateKeyPolicy
 }
+/** Positional fields cannot read environment variables. @since 1.6.0 @category models */
+export type PositionalOptions = Omit<ArgumentOptions, "env" | "envVar"> & {
+  readonly env?: never
+  readonly envVar?: never
+}
 export interface ErrorOptions {
   readonly kind?: ToolCommon.ErrorKind
   readonly exitCode?: number
@@ -126,6 +131,7 @@ export interface BodyModel<
   readonly stdout?: StreamOptions
   readonly stderr?: StreamOptions
   readonly annotations?: CommandAnnotations
+  readonly promptHint?: string
 }
 
 export class BodyBuilder<
@@ -161,7 +167,7 @@ export class BodyBuilder<
   positional<N extends string, S extends Schema.Top>(
     name: N,
     schema: S & RejectLiveValues<{ value: S["Type"] }>,
-    options?: ArgumentOptions,
+    options?: PositionalOptions,
   ) {
     return this.add("positional", name, schema, options)
   }
@@ -195,7 +201,7 @@ export class BodyBuilder<
   tail<N extends string, S extends Schema.Top>(
     name: N,
     item: S & RejectLiveValues<{ value: S["Type"] }>,
-    options?: ArgumentOptions & {
+    options?: PositionalOptions & {
       readonly min?: number
       readonly max?: number
       readonly separator?: string
@@ -257,6 +263,10 @@ export class BodyBuilder<
   }
   annotate(value: CommandAnnotations) {
     return new BodyBuilder({ ...this.model, annotations: value })
+  }
+  /** Declare guidance for choosing and calling this command. @since 1.6.0 @category constructors */
+  promptHint(hint: string): BodyBuilder<F, O, Errors> {
+    return new BodyBuilder({ ...this.model, promptHint: hint })
   }
 }
 
@@ -690,7 +700,7 @@ export function compileDefinition(
                     negatable: (a.options as any).negatable ?? false,
                   },
                 },
-          envVar: a.options.envVar,
+          envVar: a.options.envVar ?? a.options.env,
         })
       else {
         const isMap = a.repeatable && resolveRoot(fieldCodec).tag === "map"
@@ -727,6 +737,7 @@ export function compileDefinition(
       }
     }
     return {
+      promptHint: b.model.promptHint,
       positionals: { fixed: positionals, tail },
       options,
       flags,
@@ -844,6 +855,11 @@ function validateDefinition(root: CommandModel): void {
     const names = new Set(inheritedNames)
     const shorts = new Set(inheritedShorts)
     for (const argument of command.body?.args ?? []) {
+      if (
+        (argument.kind === "positional" || argument.kind === "tail") &&
+        (argument.options.env !== undefined || argument.options.envVar !== undefined)
+      )
+        throw new Error(`${argument.kind} '${argument.name}' cannot declare env or envVar`)
       for (const name of [argument.name, ...(argument.options.aliases ?? [])]) {
         if (!identifier.test(name)) throw new Error(`invalid argument name or alias '${name}'`)
         if (names.has(name)) throw new Error(`duplicate argument name or alias '${name}'`)

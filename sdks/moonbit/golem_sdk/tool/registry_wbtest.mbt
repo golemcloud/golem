@@ -22,6 +22,7 @@ fn stdout_test_def(name : String) -> ToolDef {
         result: None,
         errors: [],
         annotations: None,
+        prompt_hint: None,
       }),
     }
   }

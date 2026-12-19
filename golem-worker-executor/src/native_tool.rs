@@ -351,7 +351,8 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         let targets = self
             .shared
             .with_ctx(|ctx| filesystem_permission_targets(ctx, &requests));
-        let (check, decision) = AccessPermissionCheck::new(Ok(targets));
+        let (check, decision) =
+            AccessPermissionCheck::new(targets.map_err(|error| error.to_string()));
         let access = self.shared.p3();
         let call = DurableCallSession::<FilesystemPermissionCheck, NotCancellable>::start_context_with_options(
             &access,

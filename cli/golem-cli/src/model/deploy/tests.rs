@@ -145,6 +145,7 @@ fn mcp_import_only_yaml_diff_preserves_configuration_and_hides_credentials() {
         include: None,
         exclude: None,
         version: None,
+        initial_card: None,
     };
     let (descriptor, _) = input.into_parts(EnvironmentId::new()).unwrap();
     let deployment = diff::Deployment {

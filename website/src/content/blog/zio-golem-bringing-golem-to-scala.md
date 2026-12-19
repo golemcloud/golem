@@ -1,5 +1,6 @@
 ---
 title: "ZIO Golem: Bringing Golem to Scala"
+description: "Explore how ZIO Golem brings Scala applications to the Golem runtime and how developers define services in Scala."
 date: "2025-12-24"
 author: "John A. De Goes"
 tags: ["Announcements"]

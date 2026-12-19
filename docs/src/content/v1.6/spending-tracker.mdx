@@ -1,0 +1,138 @@
+import { Pre } from "nextra/components"
+import { learnOrigin } from "@/lib/site"
+import { ExecutionPath } from "@/components/execution-path"
+
+# Build a spending tracker
+
+Run a TypeScript app on your machine. Import three statements, catch an attempted upload and add a monthly budget without losing your history. Use only the synthetic data in this example. The dashboard is local, with a single demo household and no sign-in.
+
+<ExecutionPath steps={[
+  ["Browser", "Choose a statement"],
+  ["Dashboard", "One handler per request"],
+  ["Household", "One history for all months"],
+]} />
+
+## Start with the permissions
+
+Install [Golem 1.6.5](/v1.6/quickstart#before-you-start), Node.js 24.11 or later, npm 11.6.2 or later and Git. Run `golem server run` in a terminal and leave it running. If you already have a local server, use that one.
+
+In another terminal, create a new project. The commands download all five example files, including the test servers and the budget change you will use later. They replace the generated counter entry point and manifest in the new directory only.
+
+<Pre data-language="shell" data-copy="" tabIndex={0} style={{ paddingInline: "1rem" }}><code>{`golem new --template ts --yes tracker
+cd tracker
+base=${learnOrigin}/examples/tracker
+curl -fsS "$base/main.ts.txt" -o src/main.ts
+curl -fsS "$base/golem.yaml" -o golem.yaml
+curl -fsS "$base/statements.csv" -o statements.csv
+curl -fsS "$base/test-servers.mjs" -o test-servers.mjs
+curl -fsS "$base/budget.patch" -o budget.patch`}</code></Pre>
+
+Read [the manifest](/examples/tracker/golem.yaml) before deploying. The local environment sets `tools.defaults: []` to omit the [default shell](/v1.6/app-manifest#default-tools). An explicit `initialCard` replaces broad permission defaults. Both types can read their own `GOLEM_AGENT_ID`. The router can invoke the household. The household can read files under `/statements/`. Neither can connect to an external HTTP service. The negative upper bound keeps other cards from granting that access.
+
+The [sample CSV](/examples/tracker/statements.csv) has a month and four whole-dollar amounts per row. Golem installs it as a read-only file at `/statements/sample.csv`. The buttons send month names, so the actor can load the matching row without letting a browser choose a filesystem path.
+
+The [source](/examples/tracker/main.ts.txt) uses `defineHttpRouter` for the dashboard and `defineActor` for the actor. See [names in 1.6.x](/v1.6/terminology). The sample uses one statement per month. For real statements use a stable ID that includes the year and account, authenticate the caller and [check household membership](/v1.6/workloads#personal-apps).
+
+## Import three statements
+
+```shell copy
+golem deploy -L -Y
+```
+
+Open [the dashboard](http://tracker.localhost:9006/) and click August, September and October. Each POST runs a fresh request handler. It calls `importStatement` on the same household actor. The actor stores the rows in a map. Refresh the page to read them back.
+
+October shows $460 for groceries, $350 for travel, $280 for home and $150 for other expenses. The total is **$1,240**.
+
+Try the retry path. A lost HTTP response can leave the browser unsure whether the actor saved a statement. Send October again and check the result.
+
+```shell copy
+curl -fsS --data October http://tracker.localhost:9006/
+curl -fsS http://tracker.localhost:9006/summary
+```
+
+There are still three months and one October total. The actor checks the month before inserting rows. Stop and restart the Golem server with the same data directory and reload the dashboard. Golem restores the actor’s history from the [local data directory](/v1.6/how-to-guides/common/golem-local-dev-server#golem-server-run). Do not use `--clean`, which erases that history.
+
+## Prove Golem blocks the upload
+
+In a third terminal, from the tracker directory, start [two loopback test servers](/examples/tracker/test-servers.mjs). One records requests to port 8181. The other supplies a rate for the optional recovery test.
+
+```shell copy
+echo 1.08 > rate.txt
+node test-servers.mjs
+```
+
+Back in your project terminal, confirm the receiver works from your machine. Then ask the household to send dummy data.
+
+```shell copy
+curl -fsS http://127.0.0.1:8181/health
+golem actor invoke -L 'Household("demo")' upload
+golem actor oplog -L 'Household("demo")'
+```
+
+Expect `ready`, then `HttpRequestDenied`. The actor catches the error so you can keep using the dashboard. Find the denied network operation in the log. The receiver prints `GET /health` and never receives `POST /upload`. You have tested a runtime policy even though the code tried to break it. The policy covers code running inside Golem. Browser JavaScript runs outside this boundary. Review the UI separately and remember that an allowed host can receive data the app sends it.
+
+## Add a monthly budget
+
+Inspect the [budget change](/examples/tracker/budget.patch). It adds a method, stores a limit in the actor and updates the UI. Until you set the first limit, the new field is undefined. That keeps the earlier JSON responses identical when Golem replays the history.
+
+```shell copy
+git apply --check budget.patch
+git apply budget.patch
+golem deploy -L -Y
+golem actor update -L -Y 'Household("demo")' auto --await
+golem actor get -L 'Household("demo")'
+golem actor invoke -L 'Household("demo")' setBudget 1500
+```
+
+Check that the update succeeded and the component revision changed. Refresh the dashboard. All three statements remain and **$260** is left. Set the budget to 1300 with the same command and refresh to see $60 left.
+
+If replay fails, inspect the first difference reported by the update. The old revision keeps running. For example, returning a zero budget in past responses would change the recorded output. See [updating actors](/v1.6/develop/updating). Avoid reset and redeploy-actors commands here. They discard state.
+
+## Optional exercise — interrupt a report
+
+The local project above denies all outbound HTTP. For this exercise, let the household contact only the rate provider. In `golem.yaml`, change only the `Household` entry. Remove its network veto and replace its whole entry under `agents` with the following. Leave the dashboard’s policy in place.
+
+```yaml copy
+  Household:
+    files:
+      - sourcePath: ./statements.csv
+        targetPath: /statements/sample.csv
+        permissions: read-only
+    initialCard:
+      lowerBound:
+        positive:
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+          - "filesystem(?agent) @ ?agent : read : /statements/**"
+          - "network() @ ?agent : connect : 127.0.0.1:8182"
+```
+
+The initial card grants one destination. This exercise installs no additional cards. Apply the policy to the running household, verify that the upload to 8181 still fails and start a report.
+
+```shell copy
+golem deploy -L -Y
+golem actor update -L -Y 'Household("demo")' auto --await
+golem actor invoke -L 'Household("demo")' upload
+golem actor invoke -L 'Household("demo")' report
+```
+
+When the report prints `Rate recorded 1.08`, it pauses for 30 seconds. In another terminal in the project directory, wait a few seconds for suspension. Check for `Suspended`, change the rate and simulate a crash before the report finishes. An idle actor ignores the crash request.
+
+```shell copy
+golem actor get -L 'Household("demo")'
+echo 1.24 > rate.txt
+golem actor simulate-crash -L -Y 'Household("demo")'
+```
+
+The report returns **1.08**. Look for one `GET /rate` in the test server log. The completed request was recorded. A request still in flight can repeat, so use [idempotency keys](/v1.6/concepts/durable-execution#execution-guarantees) for external writes. This single-server exercise tests replay locally. Failover to another machine requires a cluster.
+
+## Leave and return
+
+For evidence of unloading on an isolated local server, run this before and during the report’s wait. A missing series starts at zero.
+
+```shell copy
+curl -fsS http://127.0.0.1:9881/metrics | grep '^golem_agent_resource_release_seconds_count' | grep 'cause="suspend"' | grep 'stage="end_to_end"'
+```
+
+Look for an increase with `outcome="released"`. This counter covers the whole server. Correlate it with the actor’s suspended status while no other work is running. Refresh the dashboard when the report returns. The [actor can scale to zero](/v1.6/concepts/agent-lifecycle) while history and files remain in storage. An idle status alone does not establish that memory was released.
+
+Stop the test servers with Ctrl+C when finished. The sample defines only a local environment. For your own app, [separate deployment permissions from runtime policy](/v1.6/usage).

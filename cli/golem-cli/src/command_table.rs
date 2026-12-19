@@ -172,7 +172,8 @@ pub enum Marked {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// The agent that the command names: by its key (`Type(parameters)`), or
-    /// by its agent ID (`Type[<uuid>]` or a bare UUID). The server takes its
+    /// by its agent ID (`Type[<uuid>]` or a bare UUID), or by the ID of one
+    /// of its invocations (`<agent ID>.<UUID>`). The server takes its
     /// environment, type, ID and fingerprint from its metadata (D25, D26).
     /// `agent upsert` names a keyed agent that may not exist yet; the server
     /// then decides on the keyed agent. A part with an invocation verb on the
@@ -587,6 +588,20 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // One page of the oplog query per call. The CLI also reads, by its index,
+    // each entry that numbers the calls of an invocation and that is not on
+    // the page: the same operation on the same agent.
+    CommandRow {
+        path: &["agent", "timeline"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // The server resolves a count of invocations to its cutoff before the
     // decision, and reveals neither on a denial.
     CommandRow {
@@ -744,6 +759,20 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The agent's timeline, narrowed to the invocation: the command reads the
+    // oplog of the agent that the invocation ID names, as `agent timeline`
+    // does. A standalone tool invocation has no timeline yet.
+    CommandRow {
+        path: &["invocation", "timeline"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
     // and no JSON output type. Each command of a session, and a script, is a
@@ -772,6 +801,16 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     CommandRow {
         path: &["tool", "invoke"],
         modes: &[
+            // Without `--agent`, a standalone invocation. The server runs it in
+            // a fresh owner agent today; the classification is that of a
+            // standalone tool invocation.
+            tool_start(mode(
+                "standalone-start",
+                &[],
+                InvocationGrant,
+                C::InvokeTool,
+                TOOL,
+            )),
             tool_start(mode(
                 "hosted-start",
                 &[arg("agent")],
@@ -779,29 +818,20 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
                 C::HostedExec,
                 AGENT_AND_TOOL,
             )),
-            // The server runs this invocation in a fresh owner agent today;
-            // the classification is that of a standalone tool invocation.
-            tool_start(mode(
-                "standalone-start",
-                &[arg("component")],
-                InvocationGrant,
-                C::InvokeTool,
-                TOOL,
-            )),
             // The tool's help is its description alone.
+            mode(
+                "standalone-help",
+                &[Selector::ToolHelp("tool_args")],
+                ManagementRead,
+                C::ViewTool,
+                TOOL,
+            ),
             mode(
                 "hosted-help",
                 &[arg("agent"), Selector::ToolHelp("tool_args")],
                 ManagementRead,
                 C::ViewHostedTool,
                 AGENT_AND_TOOL,
-            ),
-            mode(
-                "standalone-help",
-                &[arg("component"), Selector::ToolHelp("tool_args")],
-                ManagementRead,
-                C::ViewTool,
-                TOOL,
             ),
         ],
         interactive: false,
@@ -829,6 +859,7 @@ mod test {
         &["invocation", "list"],
         &["invocation", "cancel"],
         &["invocation", "trace"],
+        &["invocation", "timeline"],
         &["ssh"],
         &["tool", "invoke"],
     ];

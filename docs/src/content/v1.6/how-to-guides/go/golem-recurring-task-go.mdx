@@ -4,11 +4,11 @@
 
 A recurring task is a method that **reschedules itself**: it does its work, then schedules the next run. Scheduling uses `Method.Schedule(client, at, in)`, which arranges an invocation at a future time and returns a cancelable `*golem.ScheduledInvocation` (and an error if the host refuses it; `MustSchedule` panics instead).
 
-To message itself an agent needs a client for its **own** instance. `Agent.Bind(ctx.AgentID())` returns one: `ctx.AgentID()` is the running instance's id, read from the host on each call, so it is also right after a snapshot restore or a fork.
+To message itself an actor needs a client for its **own** instance. `Agent.Bind(ctx.AgentID())` returns one: `ctx.AgentID()` is the running instance's id, read from the host on each call, so it is also right after a snapshot restore or a fork.
 
 ## Steps
 
-1. **Capture the agent's own `ID` in state** in the `Implement` constructor.
+1. **Capture the actor's own `ID` in state** in the `Implement` constructor.
 2. **Add a tick method** that does the work and then `Schedule`s itself for the next run.
 3. **Start the loop** — a `Start` method (or an external trigger) schedules the first tick.
 
@@ -23,7 +23,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "PollerAgent", Description: "Periodic poller"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "PollerAgent", Description: "Periodic poller"})
 
 var (
 	Start = Agent.Method[golem.Unit, golem.Unit]("start", golem.Description("Begin the recurring loop"))
@@ -68,7 +68,7 @@ func init() {
 }
 ```
 
-Kick off the loop by invoking `start` once (from the CLI, an HTTP endpoint, or another agent).
+Kick off the loop by invoking `start` once (from the CLI, an HTTP endpoint, or another actor).
 
 ## Scheduling vs immediate self-messaging
 
@@ -86,5 +86,5 @@ Kick off the loop by invoking `start` once (from the CLI, an HTTP endpoint, or a
 | Guide | Description |
 |-------|--------------|
 | [`golem-fire-and-forget-go`](/v1.6/how-to-guides/go/golem-fire-and-forget-go) | Enqueue an immediate invocation (`Trigger`) |
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Await a result from another agent |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the agent |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Await a result from another actor |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor |

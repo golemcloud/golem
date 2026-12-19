@@ -700,6 +700,8 @@ Awaited calls return results and invocation metadata. Metadata contains the targ
 
 These examples use an application-supplied absolute time `at`. Abandoning a running call does not undo remote side effects or prove that the invocation never ran.
 
+Reflected calls follow the same call-tree rules as typed clients: a call that would wait for one of its own ancestor invocations fails with the `reentrant-call` RPC error, and a full target is retried no sooner than its `Retry-After`. See [Calls back into the call tree](/next/develop/rpc#calls-back-into-the-call-tree).
+
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 

@@ -82,31 +82,26 @@ pub(super) async fn context() -> TestContext {
                   account: builtin-tool-owner@golem.cloud
                   name: bash
                   version: "{bash_version}"
-              fixture: {{}}
+                filesystemAccess: allowed
+              fixture:
+                filesystemAccess: allowed
+              fixture-denied:
+                component: builtin-bash:owner
+                tool: fixture
+                filesystemAccess: denied
               git:
                 release:
                   account: builtin-tool-owner@golem.cloud
                   name: git
                   version: "0.1.15"
+                filesystemAccess: allowed
             agents:
               BashOwner:
-                tools:
-                  bash:
-                    filesystemAccess: allowed
-                  fixture:
-                    filesystemAccess: allowed
-                  git:
-                    filesystemAccess: allowed
+                tools: [bash, fixture, git]
               BashOnlyOwner:
-                tools:
-                  bash:
-                    filesystemAccess: allowed
+                tools: [bash]
               DeniedFilesOwner:
-                tools:
-                  bash:
-                    filesystemAccess: allowed
-                  fixture:
-                    filesystemAccess: denied
+                tools: [bash, fixture-denied]
             environments:
               local:
                 server: local
@@ -127,9 +122,7 @@ pub(super) async fn context() -> TestContext {
     ctx
 }
 
-// Start an isolated server for the same application with a manifest that does not declare bash:
-// only the sibling tool is declared, and it is bound to one owner. `environment_options` are
-// further lines of the environment.
+// Start with default tools disabled and only the sibling tool reachable.
 pub(super) async fn context_without_bash_in_the_manifest(environment_options: &str) -> TestContext {
     let mut ctx = TestContext::new();
     write_component(&ctx);
@@ -140,23 +133,27 @@ pub(super) async fn context_without_bash_in_the_manifest(environment_options: &s
     ctx
 }
 
-// `owner_tools` are further lines of the tool bindings of `BashOwner`.
+// `bash_declaration` is a top-level declaration indented under tools.
 pub(super) fn write_manifest_without_bash(
     ctx: &TestContext,
-    owner_tools: &str,
+    bash_declaration: &str,
     environment_options: &str,
 ) {
+    let owner_tools = if bash_declaration.is_empty() {
+        "[fixture]"
+    } else {
+        "[fixture, bash]"
+    };
     write_manifest(
         ctx,
         &formatdoc! {r#"
             tools:
-              fixture: {{}}
+              fixture:
+                filesystemAccess: allowed
+              {bash_declaration}
             agents:
               BashOwner:
-                tools:
-                  fixture:
-                    filesystemAccess: allowed
-                  {owner_tools}
+                tools: {owner_tools}
             environments:
               local:
                 server: local
@@ -450,7 +447,7 @@ async fn recorded_run(ctx: &TestContext, key: &str) -> RunResult {
 
 #[test]
 #[timeout("10 minutes")]
-async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
+async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
     let ctx = context().await;
     let hosted = invoke_with_key(&ctx, OWNER, "", "echo hosted", "hosted-lookup-key").await;
     assert_result(&hosted, "hosted\n", "", 0);
@@ -459,8 +456,7 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
     let manifest_path = ctx.cwd_path_join("golem.yaml");
     let mut manifest: Value =
         serde_yaml::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    manifest["components"]["builtin-bash:owner"]["tools"] =
-        serde_json::json!({"bash": {"filesystemAccess": "allowed"}});
+    manifest["components"]["builtin-bash:owner"]["tools"] = serde_json::json!(["bash"]);
     std::fs::write(&manifest_path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
     deploy(&ctx).await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -491,7 +487,10 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
         .unwrap();
     });
     let script = format!("curl -s -m 10 http://{address}/count");
-    // A component-level call: the server picks the owner agent and the final invocation key.
+    let declaration = ctx.cli(["--format", "json", "tool", "get", "bash"]).await;
+    assert!(declaration.success_or_dump());
+    let declaration = declaration.stdout_json::<Value>().pop().unwrap();
+    // A standalone call: the server picks the owner agent and the final invocation key.
     let call = async |seed: &str| {
         let streamed = Streamed::new(&ctx);
         let args = [
@@ -500,8 +499,6 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
             "json",
             cmd::TOOL,
             cmd::INVOKE,
-            "--component",
-            "builtin-bash:owner",
             "--idempotency-key",
             seed,
             "--stdout",
@@ -536,6 +533,12 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
     assert_ne!(key, seed);
     for _ in 0..2 {
         let found = lookup_on(&ctx, "", invocation_id).await;
+        let owner: golem_common::model::AgentId =
+            serde_json::from_value(found["summary"]["agentId"].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(owner.type_id().unwrap()).unwrap(),
+            declaration["tool"]["typeId"]
+        );
         assert_eq!(found["summary"]["invocationId"], invocation_id);
         let recorded: RunResult = decode_result(&found["result"]);
         assert_eq!(
@@ -558,8 +561,6 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
                 "json",
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "builtin-bash:owner",
                 "--idempotency-key",
                 "component-tool-live-final-lookup-not-a-uuid",
                 "--stdin",
@@ -590,6 +591,12 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
     assert!(streamed.contains("execution=2\n"), "{streamed:?}");
     for _ in 0..2 {
         let found = lookup_on(&ctx, "", invocation_id).await;
+        let owner: golem_common::model::AgentId =
+            serde_json::from_value(found["summary"]["agentId"].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(owner.type_id().unwrap()).unwrap(),
+            declaration["tool"]["typeId"]
+        );
         assert_eq!(found["summary"]["invocationId"], invocation_id);
         assert_eq!(found["summary"]["operation"], "tool:bash/session");
         let status: Value = decode_result(&found["result"]);
@@ -1186,7 +1193,7 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
         indoc! {r#"
         mkdir -p /tmp/builtin-bash
         printf owner-data >/tmp/builtin-bash/guarded
-        fixture write /tmp/builtin-bash/guarded forbidden
+        fixture-denied write /tmp/builtin-bash/guarded forbidden
         code=$?
         cat /tmp/builtin-bash/guarded
         exit "$code"

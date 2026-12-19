@@ -30,7 +30,7 @@ use golem_common::model::caller::{PublicCaller, PublicPrincipal};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
-use golem_common::model::lucene::Query;
+use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::host_functions::{
     GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcTrigger,
 };
@@ -71,6 +71,26 @@ fn not_found() -> golem_client::Error<WorkerError> {
         error: "not found".to_string(),
         cause: None,
     }))
+}
+
+/// A read of `entry` that found its component revision without a scan.
+fn found(entry: PublicOplogEntryWithIndex) -> golem_common::model::oplog::PublicOplogEntryRead {
+    golem_common::model::oplog::PublicOplogEntryRead {
+        revision_scan: golem_common::model::oplog::OplogRevisionScan {
+            next_oplog_index: entry.oplog_index,
+            component_revision: golem_common::model::component::ComponentRevision::INITIAL,
+        },
+        entry: Some(entry),
+        scan: OplogScan {
+            limit: golem_common::model::oplog::OplogScanAllowance {
+                entries: 1,
+                millis: 1,
+            },
+            charged_entries: 0,
+            charged_millis: 0,
+            exhausted: false,
+        },
+    }
 }
 
 fn expired() -> golem_client::Error<WorkerError> {
@@ -226,6 +246,7 @@ impl Oplog {
                     },
                     scope_card_id: None,
                 },
+                ancestors: vec![],
             },
         ))
     }
@@ -398,6 +419,7 @@ impl Oplog {
             remote_agent_type: None,
             remote_agent_parameters: None,
             scope_card: None,
+            ancestors: Default::default(),
         });
         self.start(
             function_name,
@@ -546,7 +568,7 @@ impl WorkerClient for FakeServer {
             ),
         };
         if let Some(text) = query {
-            let query = Query::parse(text).unwrap();
+            let query = CompiledQuery::parse(text).unwrap();
             let mut entries = vec![];
             let mut index = start;
             while index <= last_index
@@ -625,7 +647,11 @@ impl WorkerClient for FakeServer {
         _component_revision: Option<u64>,
         _include: Option<&OplogInclude>,
         expected_fingerprint: Option<&Uuid>,
-    ) -> Result<PublicOplogEntryWithIndex, golem_client::Error<WorkerError>> {
+        _revision_scan: Option<&str>,
+        _scan_entries: Option<u64>,
+        _scan_millis: Option<u64>,
+    ) -> Result<golem_common::model::oplog::PublicOplogEntryRead, golem_client::Error<WorkerError>>
+    {
         assert_eq!(*environment_id, ENVIRONMENT);
         self.entry_reads
             .lock()
@@ -641,7 +667,7 @@ impl WorkerClient for FakeServer {
             if let PublicOplogEntry::Create(params) = &mut create.entry {
                 params.instance_id = earlier;
             }
-            return Ok(create);
+            return Ok(found(create));
         }
         // The server reads the `Create` entry also after it expired.
         if oplog_index < oplog.retained_start && oplog_index != 1 {
@@ -651,6 +677,7 @@ impl WorkerClient for FakeServer {
             .entries
             .get((oplog_index - 1) as usize)
             .cloned()
+            .map(found)
             .ok_or_else(not_found)
     }
 

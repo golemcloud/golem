@@ -20,7 +20,6 @@ use crate::base_model::diff;
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use crate::base_model::json::NormalizedJsonValue;
-use crate::base_model::optional_field_update::OptionalFieldUpdate;
 use crate::base_model::path::{AgentFilePath, ArchiveFilePath};
 use crate::base_model::plugin_registration::PluginRegistrationId;
 use crate::base_model::tool::{ToolBindingInput, ToolName};
@@ -218,6 +217,8 @@ declare_structs! {
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub tools: Option<Vec<Tool>>,
+        /// The complete set of declarations to retain. Omission preserves declarations;
+        /// a supplied map removes declarations whose names are absent.
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub tool_deployment_config_updates: Option<BTreeMap<ToolName, ToolDeploymentConfigUpdate>>,
@@ -273,14 +274,16 @@ declare_structs! {
     }
 
     pub struct ToolDeploymentConfigCreation {
+        pub tool: ToolName,
         pub provision: ToolProvisionConfigCreation,
-        pub environment_binding: Option<ToolBindingInput>,
+        pub binding: ToolBindingInput,
+        pub initial_permissions: AgentTypeInitialPermissions,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
-        pub component_bindings: BTreeMap<ComponentName, ToolBindingInput>,
+        pub components: std::collections::BTreeSet<ComponentName>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
-        pub agent_bindings: BTreeMap<AgentTypeName, ToolBindingInput>,
+        pub agents: std::collections::BTreeSet<AgentTypeName>,
     }
 
     pub struct ToolProvisionConfigCreation {
@@ -298,12 +301,12 @@ declare_structs! {
     }
 
     pub struct ToolDeploymentConfigUpdate {
+        pub tool: Option<ToolName>,
         pub provision: Option<ToolProvisionConfigUpdate>,
-        #[serde(default)]
-        #[cfg_attr(feature = "full", oai(default))]
-        pub environment_binding: OptionalFieldUpdate<ToolBindingInput>,
-        pub component_bindings: Option<BTreeMap<ComponentName, ToolBindingInput>>,
-        pub agent_bindings: Option<BTreeMap<AgentTypeName, ToolBindingInput>>,
+        pub binding: Option<ToolBindingInput>,
+        pub initial_permissions: Option<AgentTypeInitialPermissions>,
+        pub components: Option<std::collections::BTreeSet<ComponentName>>,
+        pub agents: Option<std::collections::BTreeSet<AgentTypeName>>,
     }
 
     pub struct ToolProvisionConfigUpdate {
@@ -345,6 +348,8 @@ declare_structs! {
     }
 
     #[derive(Default, Eq)]
+    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    #[cfg_attr(feature = "full", desert(evolution()))]
     pub struct AgentTypeInitialPermissions {
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
@@ -355,6 +360,8 @@ declare_structs! {
     }
 
     #[derive(Default, Eq)]
+    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    #[cfg_attr(feature = "full", desert(evolution()))]
     pub struct AgentTypeInitialPermissionsBound {
         #[serde(
             default,
@@ -587,7 +594,7 @@ mod tests {
                 "agent(?env/*/*) @ * : * : *",
                 "environment(?env) @ * : * : *",
                 "component(?component) @ * : * : *",
-                "tool(?env/*/*) @ * : * : *",
+                "tool(?env/*) @ * : * : *",
                 "kv(?env) @ * : * : *.**",
                 "blob(?env) @ * : * : *.**",
                 "rdbms(?env) @ * : * : *.*.*",

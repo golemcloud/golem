@@ -131,28 +131,63 @@ impl WorkerService for DefaultWorkerService {
                 debug_assert_eq!(persisted_agent_mode, agent_mode);
                 debug_assert_eq!(AgentFingerprint(instance_id), resolved_fingerprint);
                 let agent_mode = persisted_agent_mode;
-                let component_metadata = self
-                    .component_service
-                    .get_metadata(component_id, Some(component_revision))
-                    .await
-                    .map_or_else(
-                        |e| match e {
-                            WorkerExecutorError::ComponentNotFound { .. } => Ok(None),
-                            other => Err(other),
-                        },
-                        |v| Ok(Some(v)),
-                    )
-                    .unwrap_or_else(|err| {
-                        panic!("failed to get component metadata for {owned_agent_id}: {err}")
-                    });
-                let Some(component_metadata) = component_metadata else {
-                    return Ok(None);
+                let consumer =
+                    if owner_kind == golem_common::model::agent::OwnerKind::StandaloneTool {
+                        let accepted = standalone_tool.as_ref().ok_or_else(|| {
+                            WorkerExecutorError::invalid_request(
+                                "standalone owner has no accepted activation",
+                            )
+                        })?;
+                        accepted
+                            .validate_owner(agent_id, environment_id, component_id)
+                            .map_err(WorkerExecutorError::invalid_request)?;
+                        if created_by != accepted.consumer.account_id {
+                            return Err(WorkerExecutorError::invalid_request(
+                                "standalone owner account does not match its consumer",
+                            ));
+                        }
+                        Some(&accepted.consumer)
+                    } else {
+                        None
+                    };
+                let component_metadata = if consumer.is_some() {
+                    None
+                } else {
+                    let id = component_id.ok_or_else(|| {
+                        WorkerExecutorError::invalid_request(
+                            "component owner has no executable component",
+                        )
+                    })?;
+                    match self
+                        .component_service
+                        .get_metadata(id, Some(component_revision))
+                        .await
+                    {
+                        Ok(component) => Some(component),
+                        Err(WorkerExecutorError::ComponentNotFound { .. }) => return Ok(None),
+                        Err(error) => return Err(error),
+                    }
+                };
+                let created_by_email = match consumer {
+                    Some(consumer) => consumer.account_email.clone(),
+                    None => component_metadata
+                        .as_ref()
+                        .ok_or_else(|| {
+                            WorkerExecutorError::invalid_request("missing component metadata")
+                        })?
+                        .account_email
+                        .clone(),
                 };
                 let config = local_agent_config
                     .into_iter()
                     .map(|lac| {
                         lac.enrich_with_type(
-                            &component_metadata.metadata,
+                            &component_metadata
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    "standalone owners cannot have agent config".to_string()
+                                })?
+                                .metadata,
                             owner_kind,
                             agent_type_name.as_ref(),
                         )
@@ -173,10 +208,11 @@ impl WorkerService for DefaultWorkerService {
                     config,
                     environment_id,
                     created_by,
-                    created_by_email: component_metadata.account_email,
+                    created_by_email,
                     created_at: timestamp,
                     parent,
                     last_known_status: AgentStatusRecord {
+                        agent_id: Some(agent_id),
                         component_revision,
                         component_revision_for_replay: component_revision,
                         component_size,
@@ -200,17 +236,10 @@ impl WorkerService for DefaultWorkerService {
                 let fingerprint = AgentFingerprint(instance_id);
                 let mut status_is_cached = true;
                 let last_known_status = match self
-                    .read_cached_status(owned_agent_id, fingerprint)
+                    .read_cached_status(owned_agent_id, fingerprint, agent_mode)
                     .await?
                 {
-                    Some(mut status) => {
-                        // `agent_mode` is `#[transient]` and therefore not part of the status
-                        // blob; restore it from the authoritative value resolved above so the
-                        // returned record carries the correct mode instead of the `Durable`
-                        // deserialization default.
-                        status.agent_mode = agent_mode;
-                        Some(status)
-                    }
+                    Some(status) => Some(status),
                     // No cached status (cache miss, missing for ephemeral workers, or stale
                     // format) -> recompute from oplog, preferring to fold forward from the clean
                     // checkpoint (if any) over a full re-read.
@@ -897,6 +926,25 @@ impl WorkerService for DefaultWorkerService {
         )
         .await
         .map_err(WorkerExecutorError::runtime)
+    }
+
+    async fn read_cached_status(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
+        let status = self
+            .read_split_status(
+                owned_agent_id,
+                Self::status_namespace(owned_agent_id, fingerprint),
+            )
+            .await?;
+        // `agent_mode` is transient (not part of `core`); restore the authoritative value.
+        Ok(status.map(|mut status| {
+            status.agent_mode = agent_mode;
+            status
+        }))
     }
 
     async fn read_status_checkpoint(

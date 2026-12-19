@@ -21,7 +21,6 @@ use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::mcp_import::{McpImport, McpImportSource};
 use golem_common::model::oplog::payload::types::{
     SerializableToolDiscoverySnapshot, SerializableToolRpcError,
@@ -30,12 +29,12 @@ use golem_common::model::oplog::{
     AgentError, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::tool::{
-    CompiledToolBinding, HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner,
-    ToolDeploymentState, ToolName, ToolProvisionConfig, ToolSource,
+    HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner, ToolDeploymentState, ToolName,
+    ToolProvisionConfig, ToolSource,
 };
 use golem_common::model::tool_middleware::{
-    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
-    ToolMiddlewareName, ToolMiddlewareSource,
+    CompiledToolDeclarationMiddlewareChain, CompiledToolMiddlewareOccurrence,
+    RegisteredToolMiddleware, ToolMiddlewareName, ToolMiddlewareSource,
 };
 use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
 use golem_common::schema::tool::{
@@ -140,6 +139,8 @@ fn add_mcp_imports(deployment: &mut ToolDeploymentState, count: usize) {
             include: None,
             exclude: None,
             version: None,
+            initial_card: None,
+            issued_initial_card: None,
         })
         .collect();
 }
@@ -156,8 +157,11 @@ fn registered_tool(
     type_id: u32,
 ) -> RegisteredTool {
     RegisteredTool {
+        declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
         type_id: golem_common::model::type_id::TypeId::try_from(type_id).unwrap(),
         registration: golem_common::model::tool::ToolRegistration {
+            shell: false,
+            name: ToolName::try_from(name).unwrap(),
             deployment_revision,
             release_id: None,
             definition: Tool {
@@ -176,6 +180,7 @@ fn registered_tool(
                         globals: Globals::default(),
                         subcommands: Vec::new(),
                         body: Some(CommandBody {
+                            prompt_hint: None,
                             positionals: Positionals::default(),
                             options: Vec::new(),
                             flags: Vec::new(),
@@ -191,8 +196,16 @@ fn registered_tool(
                 },
                 schema: SchemaGraph::empty(),
             },
-            provision: ToolProvisionConfig::default(),
-            component_bindings: Default::default(),
+            configuration: golem_common::model::tool::ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig::default(),
+                binding: golem_common::model::tool::ToolBindingInput {
+                    secret_keys_readable: SecretKeyScope::All,
+                    secret_keys_revealable: SecretKeyScope::All,
+                    ..Default::default()
+                },
+                initial_permissions: Default::default(),
+            },
             source: ToolSource::Component {
                 component_id,
                 component_revision,
@@ -202,35 +215,8 @@ fn registered_tool(
             owner_account_email: AccountEmail::new("test@golem"),
             metadata_version: "0.1.0".to_string(),
             metadata_digest: Default::default(),
+            initial_card: None,
         },
-    }
-}
-
-fn binding(
-    agent_type: &AgentTypeName,
-    tool_name: &ToolName,
-    tool: &RegisteredTool,
-) -> CompiledToolBinding {
-    let tool = &tool.registration;
-    CompiledToolBinding {
-        deployment_revision: tool.deployment_revision,
-        release_id: tool.release_id,
-        owner: ToolBindingOwner::AgentType {
-            agent_type_name: agent_type.clone(),
-        },
-        tool_name: tool_name.clone(),
-        version: tool.definition.version.clone(),
-        metadata_version: tool.metadata_version.clone(),
-        metadata_digest: tool.metadata_digest,
-        account_id: tool.owner_account_id,
-        account_email: tool.owner_account_email.clone(),
-        parameters: NormalizedJsonValue::new(serde_json::json!({})),
-        config_keys_readable: Default::default(),
-        secret_keys_readable: SecretKeyScope::All,
-        secret_keys_revealable: SecretKeyScope::All,
-        filesystem_access: golem_common::model::tool::ToolFilesystemAccess::Unset,
-        source: tool.source.clone(),
-        shell: false,
     }
 }
 
@@ -259,13 +245,22 @@ pub(crate) fn deployment_state(
     let bindings = tools
         .iter()
         .filter(|(_, _, is_bound)| *is_bound)
-        .map(|(name, _, _)| {
-            let name = ToolName::try_from(*name).unwrap();
-            let tool = registered_tools.get(&name).unwrap();
-            (name.clone(), binding(agent_type, &name, tool))
+        .map(|(name, _, _)| ToolName::try_from(*name).unwrap())
+        .collect();
+    let tool_declaration_middleware_chains = registered_tools
+        .iter()
+        .map(|(name, tool)| {
+            (
+                name.clone(),
+                CompiledToolDeclarationMiddlewareChain {
+                    deployment_revision,
+                    tool_name: name.clone(),
+                    effective_definition: tool.registration.definition.clone(),
+                    occurrences: Vec::new(),
+                },
+            )
         })
         .collect();
-
     let owner = ToolBindingOwner::AgentType {
         agent_type_name: agent_type.clone(),
     };
@@ -276,7 +271,7 @@ pub(crate) fn deployment_state(
         mcp_imports: Vec::new(),
         tool_middleware_configuration: Default::default(),
         registered_tool_middlewares: BTreeMap::new(),
-        tool_middleware_chains: BTreeMap::new(),
+        tool_declaration_middleware_chains,
     }
 }
 
@@ -289,8 +284,8 @@ fn set_agent_bindings(
         .iter()
         .map(|name| {
             let name = ToolName::try_from(*name).unwrap();
-            let tool = deployment.registered_tools.get(&name).unwrap();
-            (name.clone(), binding(agent_type, &name, tool))
+            assert!(deployment.registered_tools.contains_key(&name));
+            name
         })
         .collect();
     let owner = ToolBindingOwner::AgentType {
@@ -301,7 +296,7 @@ fn set_agent_bindings(
 
 fn add_missing_component_middleware(
     deployment: &mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
+    _agent_type: &AgentTypeName,
     tool_name: &ToolName,
     component_revision: ComponentRevision,
 ) -> ComponentId {
@@ -352,51 +347,37 @@ fn add_missing_component_middleware(
     deployment
         .registered_tool_middlewares
         .insert(middleware_name, registered);
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: agent_type.clone(),
-    };
-    deployment.tool_middleware_chains.insert(
-        owner.clone(),
-        BTreeMap::from([(
-            tool_name.clone(),
-            CompiledToolMiddlewareChain {
-                deployment_revision: deployment.deployment_revision,
-                owner,
-                tool_name: tool_name.clone(),
-                effective_definition,
-                occurrences: vec![occurrence],
-            },
-        )]),
+    deployment.tool_declaration_middleware_chains.insert(
+        tool_name.clone(),
+        CompiledToolDeclarationMiddlewareChain {
+            deployment_revision: deployment.deployment_revision,
+            tool_name: tool_name.clone(),
+            effective_definition,
+            occurrences: vec![occurrence],
+        },
     );
     component_id
 }
 
 fn rename_tool_with_middleware(
     deployment: &mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
+    _agent_type: &AgentTypeName,
     tool_name: &ToolName,
     presented_name: &str,
 ) {
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: agent_type.clone(),
-    };
     let mut effective_definition = deployment.registered_tools[tool_name]
         .registration
         .definition
         .clone();
     effective_definition.commands.nodes[0].name = presented_name.to_string();
-    deployment.tool_middleware_chains.insert(
-        owner.clone(),
-        BTreeMap::from([(
-            tool_name.clone(),
-            CompiledToolMiddlewareChain {
-                deployment_revision: deployment.deployment_revision,
-                owner,
-                tool_name: tool_name.clone(),
-                effective_definition,
-                occurrences: Vec::new(),
-            },
-        )]),
+    deployment.tool_declaration_middleware_chains.insert(
+        tool_name.clone(),
+        CompiledToolDeclarationMiddlewareChain {
+            deployment_revision: deployment.deployment_revision,
+            tool_name: tool_name.clone(),
+            effective_definition,
+            occurrences: Vec::new(),
+        },
     );
 }
 
@@ -691,11 +672,10 @@ async fn mcp_server(handler: MethodRouter) -> anyhow::Result<LocalHttpServer> {
     LocalHttpServer::serve(Router::new().route("/mcp", handler)).await
 }
 
-/// Makes `account_id` / `email` the owner of `tool_name`'s registration and of its binding to
-/// `agent_type`.
+/// Makes `account_id` / `email` the publisher of `tool_name`'s declaration.
 fn publish_as(
     deployment: &mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
+    _agent_type: &AgentTypeName,
     tool_name: &ToolName,
     account_id: AccountId,
     email: &AccountEmail,
@@ -707,15 +687,12 @@ fn publish_as(
         .registration;
     registration.owner_account_id = account_id;
     registration.owner_account_email = email.clone();
-    let binding = agent_binding(deployment, agent_type, tool_name);
-    binding.account_id = account_id;
-    binding.account_email = email.clone();
 }
 
-/// Makes `source` the source of `tool_name`'s registration and of its binding to `agent_type`.
+/// Makes `source` the implementation of `tool_name`'s declaration.
 fn use_source(
     deployment: &mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
+    _agent_type: &AgentTypeName,
     tool_name: &ToolName,
     source: ToolSource,
 ) {
@@ -724,23 +701,7 @@ fn use_source(
         .get_mut(tool_name)
         .unwrap()
         .registration
-        .source = source.clone();
-    agent_binding(deployment, agent_type, tool_name).source = source;
-}
-
-fn agent_binding<'a>(
-    deployment: &'a mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
-    tool_name: &ToolName,
-) -> &'a mut CompiledToolBinding {
-    deployment
-        .tool_bindings
-        .get_mut(&ToolBindingOwner::AgentType {
-            agent_type_name: agent_type.clone(),
-        })
-        .unwrap()
-        .get_mut(tool_name)
-        .unwrap()
+        .source = source;
 }
 
 /// The tools that the first deployment of `tool_discovery_host_filters_and_uses_caller_deployment_scope`

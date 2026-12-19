@@ -4,6 +4,14 @@ manifestVersion: golem-manifest-version
 
 app: app-name
 
+tools:
+  bash:
+    release:
+      account: golem-builtin-tool-owner
+      name: bash
+      version: "golem-builtin-bash-version"
+    filesystemAccess: allowed
+
 version:
   git:
     tagPattern: "v*"

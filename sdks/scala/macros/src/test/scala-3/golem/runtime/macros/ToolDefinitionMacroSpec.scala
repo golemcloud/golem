@@ -34,6 +34,27 @@ import java.time.Instant
  */
 object ToolDefinitionMacroSpec extends ZIOSpecDefault {
 
+  @toolDefinition
+  trait HintChild {
+    @prompt("nested hint")
+    def run(): Unit
+    def plain(): Unit
+  }
+
+  @toolDefinition
+  trait HintTool {
+    @prompt("root hint")
+    @arg("config", scope = "option", env = "TOOL_CONFIG")
+    @arg("verbose", env = "TOOL_VERBOSE")
+    @arg("count", kind = "count-flag", env = "TOOL_COUNT")
+    def hintTool(config: Option[String], verbose: Boolean, count: Int): Unit
+    @command(name = "child")
+    def child(): HintChild
+    @prompt("")
+    def empty(): Unit
+    def plain(): Unit
+  }
+
   @toolDefinition(mount = "/ignored")
   trait HttpAdmin {
     @endpoint(prefix = "/own")
@@ -474,6 +495,24 @@ object ToolDefinitionMacroSpec extends ZIOSpecDefault {
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("ToolDefinitionMacroSpec")(
+      test("callable prompt hints and env metadata survive tool definition encoding and reflection") {
+        val metadata           = ToolDefinitionMacro.metadata[HintTool]
+        val wire               = metadata.toTool
+        val reflected          = ToolReflection.fromWire(wire)
+        val root               = wire.commands.nodes.head.body.get
+        def hint(name: String) = wire.commands.nodes.find(_.name == name).get.body.flatMap(_.promptHint)
+        assertTrue(
+          root.promptHint == Some("root hint"),
+          hint("run") == Some("nested hint"),
+          hint("empty") == Some(""),
+          wire.commands.nodes.filter(_.name == "plain").forall(_.body.get.promptHint.isEmpty),
+          wire.commands.nodes.find(_.name == "child").get.body.isEmpty,
+          root.options.find(_.long == "config").get.envVar == Some("TOOL_CONFIG"),
+          root.flags.find(_.long == "verbose").get.envVar == Some("TOOL_VERBOSE"),
+          root.flags.find(_.long == "count").get.envVar == Some("TOOL_COUNT"),
+          reflected.toTool == wire
+        )
+      },
       test("HTTP report declarations match the shared fixture") {
         import golem.runtime.http.*
         def path(segments: List[PathSegment]): String = "/" + segments.map {

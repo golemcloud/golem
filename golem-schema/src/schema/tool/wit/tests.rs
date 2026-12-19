@@ -33,6 +33,65 @@ fn tool_wit_roundtrip_preserves_filesystem_requirement() {
 }
 
 #[test]
+fn tool_metadata_roundtrip_preserves_prompt_and_environment_annotations() {
+    for prompt_hint in [None, Some("Use the current directory"), Some("")] {
+        let mut tool = tool("directory", "1");
+        tool.commands.nodes[0].body = Some(CommandBody {
+            positionals: Positionals {
+                fixed: vec![],
+                tail: None,
+            },
+            options: vec![OptionSpec {
+                long: "directory".into(),
+                short: None,
+                aliases: vec![],
+                doc: Doc::default(),
+                value_name: None,
+                shape: OptionShape::Scalar(SchemaType::string()),
+                default: None,
+                required: false,
+                env_var: Some("PWD".into()),
+            }],
+            flags: vec![FlagSpec {
+                long: "verbose".into(),
+                short: None,
+                aliases: vec![],
+                doc: Doc::default(),
+                shape: FlagShape::BoolFlag(BoolFlagShape {
+                    default: false,
+                    negatable: false,
+                }),
+                env_var: Some("VERBOSE".into()),
+            }],
+            constraints: vec![],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: vec![],
+            annotations: None,
+            prompt_hint: prompt_hint.map(str::to_string),
+        });
+        assert_eq!(validation::validate_tool(&tool), Ok(()));
+        let wire = wire::Tool::try_from(&tool).unwrap();
+        let body = wire.commands.nodes[0].body.as_ref().unwrap();
+        assert_eq!(body.prompt_hint.as_deref(), prompt_hint);
+        assert_eq!(body.options[0].env_var.as_deref(), Some("PWD"));
+        assert_eq!(body.flags[0].env_var.as_deref(), Some("VERBOSE"));
+        assert_eq!(Tool::try_from(&wire).unwrap(), tool);
+
+        #[cfg(feature = "full")]
+        {
+            use prost::Message;
+
+            let encoded = crate::proto::golem::tool::Tool::from(tool.clone()).encode_to_vec();
+            let decoded = crate::proto::golem::tool::Tool::decode(encoded.as_slice()).unwrap();
+            assert_eq!(Tool::try_from(decoded).unwrap(), tool);
+        }
+    }
+}
+
+#[test]
 fn tool_middleware_roundtrip_preserves_independent_versions() {
     let middleware = ToolMiddleware {
         name: "redactor".to_string(),

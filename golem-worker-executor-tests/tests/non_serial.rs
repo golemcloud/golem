@@ -2705,8 +2705,8 @@ async fn two_invocations_on_long_timers_suspend_and_both_resume(
 }
 
 /// A trap in B stops every running invocation: A, which waits on a promise, ends with B's trap
-/// too, instead of running on or waiting for ever. The `Error` of the trap names B, whose code
-/// trapped, and the agent fails.
+/// too, instead of running on or waiting for ever, without B's stderr. The `Error` of the trap
+/// names B, whose code trapped, and the agent fails.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
@@ -2761,8 +2761,12 @@ async fn a_trap_in_one_invocation_stops_every_running_invocation(
         .await??
         .expect_err("B's trap stops A");
     assert!(
-        a.to_string().contains("trap_when_released traps"),
+        a.to_string().contains("trap_when_released::"),
         "A gets B's trap: {a}"
+    );
+    assert!(
+        !a.to_string().contains("trap_when_released traps"),
+        "A gets none of B's stderr: {a}"
     );
 
     let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
@@ -2797,6 +2801,92 @@ async fn a_trap_in_one_invocation_stops_every_running_invocation(
     assert_eq!(metadata.status, AgentStatus::Failed);
 
     drop(executor);
+    Ok(())
+}
+
+/// The failure that B's trap returns, after C ran while B waited and wrote `lines` lines of
+/// stderr. The retry policy gives up at B's first trap.
+async fn trap_after_concurrent_stderr(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    agent_sdk_rust: &PrecompiledComponent,
+    lines: u32,
+) -> anyhow::Result<String> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| config.retry.max_attempts = 1)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let b = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let release = release.clone();
+        async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "trap_when_released",
+                    data_value!(Some(release)),
+                )
+                .await
+        }
+    });
+    wait_for_started(&executor, &agent_id, "trap_when_released", 1).await?;
+
+    let written: u32 = executor
+        .invoke_and_await_typed(&component, &agent, "write_stderr", data_value!(lines))
+        .await?;
+    assert_eq!(written, lines);
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let failure = within(SETTLE_TIMEOUT, "the failure of B", b)
+        .await??
+        .expect_err("B traps");
+
+    drop(executor);
+    Ok(failure.to_string())
+}
+
+/// B's trap returns its own stderr and none of C's, which ran while B waited: C started after B,
+/// and 200 lines also evict the starts of both invocations from the bounded event history.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_trap_returns_no_stderr_of_a_concurrent_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for lines in [20, 200] {
+        let failure =
+            trap_after_concurrent_stderr(deps, last_unique_id, agent_sdk_rust, lines).await?;
+        assert!(
+            !failure.contains("write_stderr line"),
+            "{lines} lines: B's failure carries C's stderr: {failure}"
+        );
+        assert!(
+            failure.contains("trap_when_released traps"),
+            "{lines} lines: B's failure carries its own stderr: {failure}"
+        );
+    }
     Ok(())
 }
 
