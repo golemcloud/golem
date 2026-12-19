@@ -1553,6 +1553,11 @@ async fn oplog_export_follows_the_agent_graph() {
 
             app: {APP_NAME}
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -1561,7 +1566,7 @@ async fn oplog_export_follows_the_agent_graph() {
             components:
               {APP_NAME}:rust-main:
                 templates: rust
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
+        "#, MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION },
     )
     .unwrap();
     fs::write_str(ctx.cwd_path_join("src/counter_agent.rs"), GRAPH_SOURCE).unwrap();

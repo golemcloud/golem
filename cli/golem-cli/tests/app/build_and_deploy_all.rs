@@ -299,6 +299,10 @@ async fn moonbit_root_and_nested_components_run_their_own_implementations() {
             r#"
             manifestVersion: {version}
             app: moonbit-package-selection
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
             environments:
               local:
                 server: local
@@ -311,7 +315,8 @@ async fn moonbit_root_and_nested_components_run_their_own_implementations() {
                 dir: nested/second
                 templates: moonbit
             "#,
-            version = golem_cli::versions::sdk::MANIFEST
+            version = golem_cli::versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
         ),
     )
     .unwrap();
