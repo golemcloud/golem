@@ -32,6 +32,8 @@
           "effect/ErrorReporter",
           "effect/Path",
           "effect/FileSystem",
+          "effect/workflow",
+          "effect/persistence",
           "@effect/vitest"
         ]
       }

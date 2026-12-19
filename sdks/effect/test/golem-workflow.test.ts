@@ -1,0 +1,236 @@
+import { describe, expect, it, beforeEach } from "@effect/vitest"
+import { vi } from "vitest"
+import { Deferred, Effect, Exit, Schedule, Schema, SchemaGetter } from "effect"
+import { Activity, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
+import { __resetAgents } from "../src/Agent.js"
+import * as GolemWorkflow from "../src/GolemWorkflow.js"
+import { guest } from "../src/internal/guest.js"
+import { schemaValueFromWit, schemaValueToWit } from "../src/internal/schema-model/wit.js"
+import { v, type SchemaValue } from "../src/internal/schema-model/model.js"
+import { anonymousPrincipal } from "./callers.js"
+import {
+  __failConstructorOnce,
+  __getRecordedRpcCalls,
+  __getRecordedRpcOpens,
+  __resetRpc,
+  __setRpcResponder,
+} from "./mocks/golem-agent-host.js"
+import { __getBeginCalls } from "./mocks/golem-durability.js"
+import { withCaller } from "./mocks/golem-agent-invocation-context.js"
+
+const wire = (...fields: Array<SchemaValue>) => schemaValueToWit(v.record(fields))
+const run = () =>
+  withCaller(anonymousPrincipal, () =>
+    guest.invoke("run", wire(v.string(JSON.stringify({ id: "a" })), v.option())),
+  )
+const invoke = (method: string, ...fields: Array<SchemaValue>) =>
+  withCaller(anonymousPrincipal, () => guest.invoke(method, wire(...fields)))
+const initialize = (agentType: string) =>
+  withCaller(anonymousPrincipal, () => guest.initialize(agentType, wire(v.string("execution"))))
+const text = (value: Awaited<ReturnType<typeof run>>) => {
+  const decoded = schemaValueFromWit(value!)
+  if (decoded.tag === "string") return decoded.value
+  return JSON.stringify(decoded)
+}
+/** The success value of a `Complete` run result. */
+const completedWith = (value: Awaited<ReturnType<typeof run>>) => {
+  const result = JSON.parse(text(value)) as {
+    readonly _tag: string
+    readonly exit?: { readonly _tag: string; readonly value?: unknown }
+  }
+  return result._tag === "Complete" && result.exit?._tag === "Success"
+    ? result.exit.value
+    : `not completed: ${JSON.stringify(result)}`
+}
+/** A void exit of a deferred, encoded as `DurableDeferred.done` sends it to the workflow agent. */
+const encodedVoidExit = (deferred: DurableDeferred.DurableDeferred<typeof Schema.Void>) => {
+  const exitSchema = deferred.exitSchema as unknown as Schema.Codec<Exit.Exit<void>, unknown>
+  return JSON.stringify(
+    Schema.encodeSync(
+      Schema.toCodecJson(
+        Schema.Exit(Schema.Union([Schema.Any, Schema.Void]), Schema.Any, Schema.Defect()),
+      ),
+    )(Schema.encodeSync(exitSchema)(Exit.void) as Exit.Exit<unknown, unknown>),
+  )
+}
+/** The outcome of the workflow agent's `awaitComplete`. */
+const outcome = (value: Awaited<ReturnType<typeof run>>) => {
+  const decoded = schemaValueFromWit(value!)
+  if (decoded.tag !== "enum") throw new Error(`Expected an enum, got ${decoded.tag}`)
+  return ["complete", "timeout", "busy"][decoded.caseIndex]
+}
+/** Durability regions that the workflow engine opened. */
+const engineRegions = () =>
+  __getBeginCalls().filter(({ functionName }) => String(functionName).includes("effect-workflow"))
+
+const resultTag = (value: Awaited<ReturnType<typeof run>>) => {
+  const decoded = schemaValueFromWit(value!)
+  if (decoded.tag !== "string") throw new Error(`Expected a string, got ${decoded.tag}`)
+  return (JSON.parse(decoded.value) as { readonly _tag: string })._tag
+}
+
+describe("GolemWorkflow", () => {
+  beforeEach(async () => {
+    await __resetAgents()
+    __resetRpc()
+  })
+
+  it("does not start the body again while the finished run encodes its result", async () => {
+    const encoding = Deferred.makeUnsafe<void>()
+    const release = Deferred.makeUnsafe<void>()
+    let bodyRuns = 0
+    const GatedResult = Schema.String.pipe(
+      Schema.decodeTo(Schema.String, {
+        decode: SchemaGetter.passthrough(),
+        encode: SchemaGetter.transformEffect((value: string) =>
+          Deferred.succeed(encoding, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as(value),
+          ),
+        ),
+      }),
+    )
+    const Gated = Workflow.make("GatedEncode", {
+      payload: { id: Schema.String },
+      success: GatedResult,
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Gated, () =>
+      Effect.sync(() => {
+        bodyRuns++
+        return `body run ${bodyRuns}`
+      }),
+    )
+    await withCaller(anonymousPrincipal, () =>
+      guest.initialize("GatedEncodeWorkflow", wire(v.string("execution"))),
+    )
+
+    const first = run()
+    await Effect.runPromise(Deferred.await(encoding))
+    // A second caller during the encoding gets `Suspended` at once, and does not wait in one of
+    // the agent's running invocations.
+    expect(resultTag(await run())).toBe("Suspended")
+    Deferred.doneUnsafe(release, Effect.void)
+
+    expect(resultTag(await first)).toBe("Complete")
+    expect(resultTag(await run())).toBe("Complete")
+    expect(bodyRuns).toBe(1)
+  })
+
+  it("retries a queue offer that fails with the caller's retry schedule", async () => {
+    const queue = DurableQueue.make({
+      name: "RetriedOffers",
+      payload: { value: Schema.Number },
+      idempotencyKey: ({ value }) => String(value),
+    })
+    GolemWorkflow.queueWorker(queue, ({ value }) => Effect.succeed(value))
+    const Offering = Workflow.make("RetriedOffer", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Offering, () =>
+      DurableQueue.process(queue, { value: 1 }, { retrySchedule: Schedule.recurs(1) }),
+    )
+    __setRpcResponder(() => ({ tag: "ok", val: undefined }))
+    __failConstructorOnce((agentType) =>
+      agentType === "RetriedOffersQueueWorker"
+        ? { tag: "remote-internal-error", val: "transient" }
+        : undefined,
+    )
+    await withCaller(anonymousPrincipal, () =>
+      guest.initialize("RetriedOfferWorkflow", wire(v.string("execution"))),
+    )
+
+    let failure: unknown = undefined
+    void run().catch((error: unknown) => (failure = error))
+    await vi.waitFor(() =>
+      expect(__getRecordedRpcCalls().map(({ methodName }) => methodName)).toEqual(["handle"]),
+    )
+    expect(
+      __getRecordedRpcOpens().filter(
+        ({ agentTypeName }) => agentTypeName === "RetriedOffersQueueWorker",
+      ),
+    ).toHaveLength(2)
+    // The run waits for the worker to complete the item's deferred.
+    expect(failure).toBeUndefined()
+  })
+
+  it("lets an activity read a deferred of its execution that it completed", async () => {
+    const Ready = DurableDeferred.make("OwnReady", { success: Schema.String })
+    const OwnDeferred = Workflow.make("OwnDeferred", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(OwnDeferred, () =>
+      Activity.make({
+        name: "complete-and-await",
+        success: Schema.String,
+        execute: Effect.gen(function* () {
+          const token = yield* DurableDeferred.token(Ready)
+          yield* DurableDeferred.succeed(Ready, { token, value: "ready" })
+          return yield* DurableDeferred.await(Ready)
+        }),
+      }),
+    )
+    await initialize("OwnDeferredWorkflow")
+    expect(completedWith(await run())).toBe("ready")
+    expect(engineRegions()).toEqual([])
+  })
+
+  it("keeps a deferred that a nested activity completed, and the nested result", async () => {
+    const Ready = DurableDeferred.make("NestedReady", { success: Schema.String })
+    let innerRuns = 0
+    const inner = Activity.make({
+      name: "inner",
+      success: Schema.Number,
+      execute: Effect.gen(function* () {
+        innerRuns++
+        const token = yield* DurableDeferred.token(Ready)
+        yield* DurableDeferred.succeed(Ready, { token, value: "ready" })
+        return 7
+      }),
+    })
+    const Nested = Workflow.make("NestedActivities", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Nested, () =>
+      Effect.gen(function* () {
+        const outer = yield* Activity.make({
+          name: "outer",
+          success: Schema.Number,
+          execute: inner,
+        })
+        // The same name and attempt as the nested activity: the run reads its kept result.
+        const again = yield* inner
+        const ready = yield* DurableDeferred.await(Ready)
+        return `${ready} ${outer} ${again}`
+      }),
+    )
+    await initialize("NestedActivitiesWorkflow")
+    expect(completedWith(await run())).toBe("ready 7 7")
+    expect(innerRuns).toBe(1)
+    expect(engineRegions()).toEqual([])
+  })
+
+  it("lets at most a few external callers wait in the workflow agent", async () => {
+    const Gate = DurableDeferred.make("AwaitGate")
+    const Gated = Workflow.make("AwaitWindow", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Gated, () => Effect.as(DurableDeferred.await(Gate), "done"))
+    await initialize("AwaitWindowWorkflow")
+    const first = run()
+    const waiting = Array.from({ length: 4 }, () => invoke("awaitComplete"))
+    // A fifth caller finds the cap reached, and does not wait in the agent.
+    expect(outcome(await invoke("awaitComplete"))).toBe("busy")
+    await invoke("deferredDone", v.string("AwaitGate"), v.string(encodedVoidExit(Gate)))
+    expect(completedWith(await first)).toBe("done")
+    expect((await Promise.all(waiting)).map(outcome)).toEqual(Array(4).fill("complete"))
+    expect(outcome(await invoke("awaitComplete"))).toBe("complete")
+  })
+})

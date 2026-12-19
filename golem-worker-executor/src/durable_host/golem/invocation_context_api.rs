@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::attribution::InvocationKey;
 use crate::durable_host::concurrent::ResolvedCall;
 use crate::durable_host::concurrent::record_released_resource_span;
 use crate::durable_host::{
@@ -22,7 +23,7 @@ use crate::preview2::golem_api_1_x::context::{
     Attribute, AttributeChain, AttributeValue, Datetime, Host, HostInvocationContext, HostSpan,
     SpanId, TraceId,
 };
-use crate::workerctx::{InvocationContextManagement, WorkerCtx};
+use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::model::invocation_context::InvocationContextSpan;
 use golem_common::model::oplog::host_functions::{
@@ -45,10 +46,11 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
 
         let entry = self.table().get(&self_)?;
         let span_id = entry.span_id.clone();
+        let owner = entry.owner;
 
         let span = self
             .state
-            .invocation_state()
+            .invocation_state_of(owner)
             .invocation_context
             .get(&span_id)
             .map_err(|err| anyhow!(err))?;
@@ -67,8 +69,15 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
         let entry = self.table().get(&self_)?;
         let span_id = entry.span_id.clone();
         let creation_index = entry.creation_index;
-        set_guest_span_attributes(self, creation_index, &span_id, vec![(name, value.into())])
-            .await?;
+        let owner = entry.owner;
+        set_guest_span_attributes(
+            self,
+            owner,
+            creation_index,
+            &span_id,
+            vec![(name, value.into())],
+        )
+        .await?;
         Ok(())
     }
 
@@ -80,11 +89,12 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
         let entry = self.table().get(&self_)?;
         let span_id = entry.span_id.clone();
         let creation_index = entry.creation_index;
+        let owner = entry.owner;
         let attributes = attributes
             .into_iter()
             .map(|attribute| (attribute.key, attribute.value.into()))
             .collect();
-        set_guest_span_attributes(self, creation_index, &span_id, attributes).await?;
+        set_guest_span_attributes(self, owner, creation_index, &span_id, attributes).await?;
         Ok(())
     }
 
@@ -95,7 +105,8 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
         }
         let span_id = entry.span_id.clone();
         let creation_index = entry.creation_index;
-        finish_guest_span(self, creation_index, &span_id).await?;
+        let owner = entry.owner;
+        finish_guest_span(self, owner, creation_index, &span_id).await?;
         self.table().get_mut(&self_)?.finished = true;
         Ok(())
     }
@@ -105,7 +116,7 @@ impl<Ctx: WorkerCtx> HostSpan for DurableWorkerCtx<Ctx> {
 
         if !entry.finished {
             record_released_resource_span(self, entry.creation_index, &entry.span_id).await?;
-            InvocationContextManagement::remove_span(self, &entry.span_id)?;
+            self.remove_span_of(entry.owner, &entry.span_id);
         }
 
         Ok(())
@@ -306,6 +317,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             }
         }
         let creation_index = (!self.state.snapshotting_mode).then(|| handle.start_index());
+        let owner = self.state.attributed_key();
         let span = install_guest_span(self, &started)?;
         if handle.is_live() {
             handle
@@ -315,9 +327,10 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             live.complete(self, HostResponseGolemApiUnit { result: Ok(()) })
                 .await?;
         }
-        self.state.invocation_state_mut().current_span_id = span.span_id().clone();
+        self.state.invocation_state_of_mut(owner).current_span_id = span.span_id().clone();
         let entry = SpanEntry {
             span_id: span.span_id().clone(),
+            owner,
             creation_index,
             finished: false,
         };
@@ -362,6 +375,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
 pub struct SpanEntry {
     span_id: golem_common::model::invocation_context::SpanId,
+    /// The invocation whose invocation context holds the span. On an agent that is not serial,
+    /// the code of another invocation can hold the handle and use it.
+    owner: InvocationKey,
     creation_index: Option<OplogIndex>,
     finished: bool,
 }
@@ -423,6 +439,7 @@ fn install_guest_span<Ctx: WorkerCtx>(
 
 async fn finish_guest_span<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
+    owner: InvocationKey,
     creation_index: Option<OplogIndex>,
     span_id: &golem_common::model::invocation_context::SpanId,
 ) -> anyhow::Result<()> {
@@ -462,12 +479,13 @@ async fn finish_guest_span<Ctx: WorkerCtx>(
             )
             .await?;
     }
-    InvocationContextManagement::remove_span(ctx, span_id)?;
+    ctx.remove_span_of(owner, span_id);
     Ok(())
 }
 
 async fn set_guest_span_attributes<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
+    owner: InvocationKey,
     creation_index: Option<OplogIndex>,
     span_id: &golem_common::model::invocation_context::SpanId,
     attributes: Vec<(
@@ -480,7 +498,7 @@ async fn set_guest_span_attributes<Ctx: WorkerCtx>(
     }
     let span = ctx
         .state
-        .invocation_state()
+        .invocation_state_of(owner)
         .invocation_context
         .get(span_id)
         .map_err(|err| anyhow!(err))?;
