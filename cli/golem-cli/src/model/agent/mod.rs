@@ -712,6 +712,12 @@ impl MessageWithFields for AgentGetView {
                 |n| n.to_string(),
             )
             .fmt_field_optional(
+                "Update history",
+                &update_history,
+                !update_history.is_empty(),
+                |history| history.trim_end().to_string(),
+            )
+            .fmt_field_optional(
                 "Failure category",
                 &self.metadata.last_error_kind,
                 self.metadata.last_error_kind.is_some(),
