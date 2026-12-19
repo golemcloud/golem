@@ -347,6 +347,7 @@ impl ComponentService for ComponentServiceDefault {
         component_id: ComponentId,
         forced_revision: Option<ComponentRevision>,
     ) -> Result<Component, WorkerExecutorError> {
+        let mut retry_cutoff = None;
         match forced_revision {
             Some(component_revision) => {
                 let client = self.registry_client.clone();
@@ -401,11 +402,19 @@ impl ComponentService for ComponentServiceDefault {
                     .await
                 {
                     Ok(fetched) => fetched,
-                    // A failure names no environment, such as a component that a later
-                    // deployment restores, so any invalidation since its call makes it stale.
+                    // A missing component names no environment, and a later deployment can
+                    // restore it, so any invalidation since its call makes the failure stale.
+                    // The lookup retries only failures whose call started before the first
+                    // stale failure it saw, so unrelated invalidations cannot keep it retrying.
                     Err(failed)
-                        if self.current_metadata_generations.current() > failed.generation =>
+                        if matches!(
+                            failed.error,
+                            WorkerExecutorError::ComponentNotFound { .. }
+                        ) && self.current_metadata_generations.current() > failed.generation
+                            && retry_cutoff.is_none_or(|cutoff| failed.generation < cutoff) =>
                     {
+                        retry_cutoff
+                            .get_or_insert_with(|| self.current_metadata_generations.current());
                         continue;
                     }
                     Err(failed) => return Err(failed.error),
@@ -1269,9 +1278,13 @@ mod tests {
         let first = EnvironmentId::new();
         let fetched_before = generations.current();
         generations.invalidate(first);
-        for _ in 0..MAX_INVALIDATED_ENVIRONMENTS {
+        for _ in 1..MAX_INVALIDATED_ENVIRONMENTS {
             generations.invalidate(EnvironmentId::new());
         }
+        let trigger = EnvironmentId::new();
+        let fetched_before_reset = generations.current();
+        generations.invalidate(trigger);
+        assert!(!generations.is_current(trigger, fetched_before_reset));
         assert!(generations.invalidated_at.lock().unwrap().len() <= MAX_INVALIDATED_ENVIRONMENTS);
         assert!(!generations.is_current(first, fetched_before));
         assert!(generations.is_current(first, generations.current()));
@@ -1282,6 +1295,50 @@ mod tests {
         assert!(generations.invalidated_at.lock().unwrap().is_empty());
         assert!(!generations.is_current(first, fetched_before));
         assert!(generations.is_current(first, generations.current()));
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn current_metadata_lookup_bounds_retries_of_a_missing_component() {
+        let component_id = ComponentId::new();
+        let environment_id = EnvironmentId::new();
+        let registry = Arc::new(MockRegistryService::new([make_component(
+            component_id,
+            environment_id,
+        )]));
+        registry.undeploy(component_id);
+        let gates = [
+            registry.gate_deployed_lookup(component_id),
+            registry.gate_deployed_lookup(component_id),
+        ];
+        let service = Arc::new(ComponentServiceDefault::new(
+            registry.clone(),
+            1,
+            8,
+            Duration::from_secs(60),
+            0,
+            Arc::new(CompiledComponentServiceDisabled::new()),
+        ));
+        let lookup = tokio::spawn({
+            let service = service.clone();
+            async move { service.get_metadata(component_id, None).await }
+        });
+        for gate in gates {
+            gate.started.notified().await;
+            service
+                .invalidate_current_deployed_metadata_for_environment(EnvironmentId::new())
+                .await;
+            gate.release.notify_one();
+        }
+
+        assert!(matches!(
+            lookup.await.unwrap(),
+            Err(WorkerExecutorError::ComponentNotFound { .. })
+        ));
+        assert_eq!(
+            registry.deployed_component_calls.lock().unwrap()[&component_id],
+            2
+        );
     }
 
     #[test]
