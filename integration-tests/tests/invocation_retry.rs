@@ -21,11 +21,13 @@ use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome,
     InvocationState, InvocationSummary, NativeToolInvocationMode, NativeToolInvocationRequest,
 };
+use golem_common::base_model::worker::{RevertLastInvocations, RevertWorkerTarget};
 use golem_common::model::AgentStatus;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::Environment;
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::quota::{EnforcementAction, TimePeriod};
 use golem_common::model::{AgentId, InvocationId};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, OwnedInvocationId};
@@ -50,6 +52,8 @@ inherit_test_dep!(EnvBasedTestDependencies);
 const PAGE_SIZE: u64 = 100;
 /// The argument of `fail_once`, which its successful run returns.
 const FAIL_ONCE_VALUE: i64 = 5;
+/// The argument of `fail_once` in its run after a revert of the first run.
+const AFTER_REVERT_VALUE: i64 = 7;
 const STREAMING_TOOL: &str = "streaming";
 const NO_STREAM: &str = "no-stream";
 /// The name of the `CapabilityRpcReceiver` that `send_card` sends a card to.
@@ -222,6 +226,66 @@ async fn a_retry_gets_a_new_id_and_the_original_keeps_its_failure(
         .await?;
     assert_eq!(new.summary.state, InvocationState::Completed);
     assert_eq!(new.summary.operation.as_deref(), Some("fail_once"));
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn a_retry_after_a_revert_sends_the_request_that_survived(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const NAME: &str = "retry-after-revert";
+    let failed = failed_invocation(deps, NAME).await?;
+    failed
+        .user
+        .revert(
+            &failed.agent,
+            RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
+                number_of_invocations: 1,
+            }),
+        )
+        .await?;
+    failed
+        .user
+        .invoke_and_await_agent_with_key(
+            &failed.component,
+            &agent_key!("RustMethodFailure", NAME),
+            &failed.key,
+            "fail_once",
+            data_value!(AFTER_REVERT_VALUE),
+        )
+        .await
+        .expect_err("the revert dropped the first run, so this run of fail_once fails again");
+    let starts = failed
+        .user
+        .get_oplog(&failed.agent, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(params)
+                if params.invocation_id == failed.original.id())
+        })
+        .count();
+    assert_eq!(
+        starts, 2,
+        "the key gives the run after the revert the ID of the reverted run"
+    );
+
+    let retried = retry(
+        deps,
+        &failed.env,
+        &failed.user.token,
+        &failed.original,
+        &IdempotencyKey::fresh(),
+    )
+    .await?;
+
+    assert_eq!(
+        method_result(&retried)?,
+        AFTER_REVERT_VALUE,
+        "the retry sends the request that survived the revert, not the reverted one"
+    );
     Ok(())
 }
 

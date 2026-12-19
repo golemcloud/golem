@@ -337,9 +337,15 @@ impl<I: InvocationClient, W: WorkerClient, A: AgentClient> InvocationRetry<'_, I
     }
 }
 
-/// The recorded request of `original`, from its `AgentInvocationStarted` entry. The search ends at
-/// the last entry of the oplog when it starts: the original had finished by then, so its start is
-/// not later, and a log that keeps growing does not keep the search going.
+/// The recorded request of `original`, from the `AgentInvocationStarted` entry that the history
+/// of the agent keeps. The search ends at the last entry of the oplog when it starts: the original
+/// had finished by then, so its start is not later, and a log that keeps growing does not keep the
+/// search going. The retry ignores the entries after that end, also when a page holds them.
+///
+/// A revert drops a region of the oplog but leaves its entries in the oplog, and the key of a
+/// reverted invocation gives a later invocation the same ID. So the search also reads the `Revert`
+/// entries, and takes the start that no revert dropped. A revert drops only entries before it, so
+/// the search drops a start when it reads the `Revert` entry, and keeps only the latest start.
 async fn recorded_request<W: WorkerClient>(
     oplog_reads: &W,
     environment_id: &Uuid,
@@ -349,10 +355,15 @@ async fn recorded_request<W: WorkerClient>(
     page_size: u64,
     max_entry_bytes: u64,
 ) -> anyhow::Result<PublicAgentInvocation> {
-    let query = format!("agent-invocation-started AND \"{}\"", original.uuid());
+    let query = format!(
+        "revert OR (agent-invocation-started AND \"{}\")",
+        original.uuid()
+    );
     let mut cursor = None;
-    let mut too_large = None;
     let mut last_index = None;
+    let mut kept = None;
+    // The start entries that the retry does not read, which can be the original's.
+    let mut too_large = Vec::new();
     loop {
         let page = oplog_reads
             .get_oplog(
@@ -372,41 +383,61 @@ async fn recorded_request<W: WorkerClient>(
             .map_service_error()?;
         let last_index = *last_index.get_or_insert(page.last_index);
         // The search matches its terms in any text of an entry, so the retry takes only the
-        // start entry with the invocation's ID.
+        // start entries with the invocation's ID and the `Revert` entries.
         for page_entry in page.entries {
             let entry = match page_entry {
-                PublicOplogPageEntry::Included(entry) => entry,
-                PublicOplogPageEntry::Omitted(omitted)
-                    if omitted.entry_type != "AgentInvocationStarted" =>
+                PublicOplogPageEntry::Included(entry)
+                    if entry.oplog_index.as_u64() > last_index =>
                 {
                     continue;
                 }
-                PublicOplogPageEntry::Omitted(omitted) if omitted.size > max_entry_bytes => {
-                    // A start entry that the retry does not read can be the original's.
-                    too_large = Some(omitted.size);
-                    continue;
+                PublicOplogPageEntry::Included(entry) => entry,
+                PublicOplogPageEntry::Omitted(omitted) => {
+                    let start = omitted.entry_type == "AgentInvocationStarted";
+                    if omitted.oplog_index.as_u64() > last_index
+                        || !start && omitted.entry_type != "Revert"
+                    {
+                        continue;
+                    }
+                    if start && omitted.size > max_entry_bytes {
+                        too_large.push((omitted.oplog_index, omitted.size));
+                        continue;
+                    }
+                    oplog_reads
+                        .get_oplog_entry(
+                            environment_id,
+                            &agent_id.0,
+                            omitted.oplog_index.as_u64(),
+                            Some(omitted.component_revision.into()),
+                            None,
+                            Some(fingerprint),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .map_service_error()?
+                        .into_entry()
+                        .map_err(anyhow::Error::msg)?
                 }
-                PublicOplogPageEntry::Omitted(omitted) => oplog_reads
-                    .get_oplog_entry(
-                        environment_id,
-                        &agent_id.0,
-                        omitted.oplog_index.as_u64(),
-                        Some(omitted.component_revision.into()),
-                        None,
-                        Some(fingerprint),
-                        None,
-                        None,
-                        None,
-                    )
-                    .await
-                    .map_service_error()?
-                    .into_entry()
-                    .map_err(anyhow::Error::msg)?,
             };
-            if let PublicOplogEntry::AgentInvocationStarted(params) = entry.entry
-                && params.invocation_id == original.id()
-            {
-                return Ok(params.invocation);
+            match entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params)
+                    if params.invocation_id == original.id() =>
+                {
+                    kept = Some((entry.oplog_index, params.invocation));
+                }
+                PublicOplogEntry::Revert(params) => {
+                    let region = params.dropped_region;
+                    if kept
+                        .as_ref()
+                        .is_some_and(|(index, _)| region.contains(*index))
+                    {
+                        kept = None;
+                    }
+                    too_large.retain(|(index, _)| !region.contains(*index));
+                }
+                _ => {}
             }
         }
         match page.next {
@@ -414,8 +445,11 @@ async fn recorded_request<W: WorkerClient>(
             _ => break,
         }
     }
-    Err(match too_large {
-        Some(size) => RetryError::RequestUnavailable {
+    if let Some((_, invocation)) = kept {
+        return Ok(invocation);
+    }
+    Err(match too_large.first() {
+        Some((_, size)) => RetryError::RequestUnavailable {
             invocation_id: original.to_string(),
             reason: format!(
                 "its start entry can be the one of {size} bytes, larger than {} bytes",
