@@ -342,9 +342,9 @@ async fn ssh_validates_the_tool_before_running() {
         assert_not_run(&missing, "not found");
     }
 
-    // An owner without the binding is refused as such.
-    let absent = ssh(&ctx, &[BASH_ONLY, "--tool", "fixture", "-c", "true"], "").await;
-    assert_not_run(&absent, "`fixture` is not bound to");
+    // A tool that the environment does not declare is refused as such.
+    let absent = ssh(&ctx, &[BASH_ONLY, "--tool", "absent", "-c", "true"], "").await;
+    assert_not_run(&absent, "`absent` is not bound to");
 
     // A bound tool that does not offer bash's `run` is refused before anything is submitted.
     let incompatible = ssh(
