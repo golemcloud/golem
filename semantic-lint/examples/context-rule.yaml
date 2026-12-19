@@ -1,0 +1,32 @@
+# Inactive example. Review the policy and required evidence before copying into rules/.
+id: rust-output-context-example
+language: Rust
+scope:
+  paths: ['cli/golem-cli/src/command_handler/**/*.rs']
+  exclude: ['**/tests/**']
+selector:
+  kind: macro_invocation
+  regex: '^println!'
+policy: Use the owning CLI output infrastructure unless the function implements a raw protocol. Compare only examples with the same output contract.
+exceptions:
+  - The supplied enclosing function establishes a required raw output protocol.
+execution:
+  preset: shadow
+  reasoning: {effort: medium, maxTokens: 2048}
+context:
+  - role: enclosing-function
+    preset: rust-enclosing-function
+  - role: imports
+    preset: rust-imports
+  - role: nearby-functions
+    preset: rust-nearby-functions
+    maxDistance: 80
+  - role: base-helpers
+    source: base
+    paths: ['cli/golem-cli/src/log.rs']
+    selector: {kind: function_item, regex: 'fn log_action\b'}
+  - role: guidance
+    source: base
+    selection: text
+    paths: [AGENTS.md]
+    lines: [1, 8]

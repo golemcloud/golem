@@ -1,0 +1,20 @@
+id: cli-build-context-privacy
+language: Rust
+scope:
+  paths: ['cli/golem-cli/src/app/context.rs']
+  exclude: []
+selector:
+  kind: struct_item
+  regex: 'struct BuildContext\b'
+policy: >-
+  BuildContext owns build execution policy. Keep its stored state private and
+  expose scoped accessors rather than public fields that let callers bypass that
+  policy. Public visibility of the struct does not require public fields.
+exceptions:
+  - A new field can be public only when the supplied source establishes that it is a public data contract rather than owned context state.
+context:
+  - role: accessors
+    paths: ['$FILE']
+    selector:
+      kind: function_item
+      regex: 'fn (application_context|build_config|skip_up_to_date_checks)\b'
