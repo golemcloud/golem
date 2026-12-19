@@ -20,9 +20,9 @@ the exact version and retest builds and runtime behavior before upgrading.
 ## Proven pattern
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 
-#[agent_definition(ephemeral)]
+#[actor_definition(ephemeral)]
 pub trait TursoAgent {
     fn new(name: String) -> Self;
     async fn round_trip(&self, value: String) -> String;
@@ -30,7 +30,7 @@ pub trait TursoAgent {
 
 struct TursoAgentImpl;
 
-#[agent_implementation]
+#[actor_implementation]
 impl TursoAgent for TursoAgentImpl {
     fn new(_name: String) -> Self {
         Self

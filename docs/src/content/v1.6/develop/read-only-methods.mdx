@@ -396,8 +396,7 @@ also reject it earlier.
 
 - **Queue bypass.** On a cache hit the result is returned without acquiring the actor's invocation queue, so a
   read-only call is *not* blocked behind a slow write that is currently being processed.
-- **Agent-loading bypass.** The cache lives on the worker independently of whether the WebAssembly instance is
-  loaded. A cache hit is served even when the actor is currently evicted — no instance loading happens.
+- **No need to load the actor.** The worker keeps the cache even after it evicts the actor. It can serve a cache hit without loading the WebAssembly instance.
 - **Automatic RPC fast path.** The cache lookup sits at the single invocation entry point shared by the public API
   and actor-to-actor RPC, so an RPC into a read-only method on the same node hits the cache too.
 - **Concurrent coalescing.** Many identical first-time reads coalesce into a single execution; the rest wait for
@@ -420,7 +419,7 @@ names request headers bound as inputs; for principal-dependent methods it also n
 header.
 
 A request that repeats the returned ETag in `If-None-Match` is revalidated cheaply. If it still matches the
-actor's current agent-instance fingerprint and oplog position, Golem returns `304 Not Modified` without executing
+actor's current instance fingerprint and oplog position, Golem returns `304 Not Modified` without executing
 the actor method or loading its WebAssembly instance.
 
 A response a CDN or browser sees for a `public`, `until-write` method therefore looks like:

@@ -100,7 +100,7 @@ A fork checks the last successful snapshot-based manual update or snapshot-assis
 
 A fork cancels updates left pending in the copied range, including a manual update whose snapshot had not been taken at the fork point. Each gets a failed update with details `cancelled by fork`. After a revert, recovery uses the remaining snapshot records. Retention may already have removed older snapshots, so a deep revert can require an older restore point or replay; the authoritative baseline rule still applies.
 
-Clean-ups use an in-memory queue with at most `max_concurrent_uploads` operations running concurrently. Retention deletes directly and does not use this queue. The queue holds revert deletes, deleted-agent and stale-incarnation repositories, and copies from failed forks.
+Clean-ups use an in-memory queue with at most `max_concurrent_uploads` operations running concurrently. Retention deletes directly and does not use this queue. The queue holds revert deletes, repositories for deleted actors and stale incarnations, and copies from failed forks.
 
 ### Queue limits and leaked snapshots
 

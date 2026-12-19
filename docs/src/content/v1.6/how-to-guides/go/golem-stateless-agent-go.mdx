@@ -7,7 +7,7 @@ For a new HTTP endpoint, start with [a router](/v1.6/invoke/making-custom-apis/h
 A **stateless handler** gets a **fresh instance for every invocation**. Unlike the default durable actors, a stateless handler:
 
 - **Has no shared state** — each invocation starts from a clean init function; values set in one call are gone by the next.
-- **Is not replayed** — an oplog is still recorded lazily (inspectable via `golem agent oplog`), but it is never used to replay/recover.
+- **Is not replayed** — an oplog is still recorded lazily (inspectable via `golem actor oplog`), but it is never used to replay/recover.
 - **Discards its memory** after each invocation completes.
 - **Keeps the same identity model** — still addressed by its constructor parameters (`ID`), but every call behaves as if the actor was just created.
 
@@ -18,7 +18,7 @@ This fits **pure request handlers**, **stateless transformers**, **adapters**, a
 Set `Mode: golem.Ephemeral` on the `Spec`. `Mode` defaults to `golem.Durable`.
 
 ```go
-// Package handler is the DEFINITION of a stateless request-handler agent.
+// Package handler is the DEFINITION of a stateless request-handler actor.
 package handler
 
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -28,7 +28,7 @@ type ID struct{}
 
 type HandleIn struct{ Input string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
     Name:        "RequestHandlerAgent",
     Description: "Stateless request handler — fresh instance per invocation",
     Mode:        golem.Ephemeral, // <- makes every invocation start clean
@@ -52,7 +52,7 @@ import (
     "github.com/golemcloud/golem/sdks/go/golem"
 )
 
-// state is empty: an ephemeral agent keeps nothing between invocations.
+// state is empty: an ephemeral actor keeps nothing between invocations.
 type state struct{}
 
 var agent = handler.Agent.Implement(func(handler.ID) *state { return &state{} })
@@ -70,11 +70,11 @@ The only difference from a durable actor is `Mode`:
 
 ```go
 // DURABLE (default) — state accumulates across calls.
-var Durable = golem.DefineAgent[ID](golem.Spec{Name: "DurableCounter"})
+var Durable = golem.DefineActor[ID](golem.Spec{Name: "DurableCounter"})
 // increment() three times → 1, 2, 3
 
 // EPHEMERAL — state resets every call.
-var Ephemeral = golem.DefineAgent[ID](golem.Spec{Name: "EphemeralCounter", Mode: golem.Ephemeral})
+var Ephemeral = golem.DefineActor[ID](golem.Spec{Name: "EphemeralCounter", Mode: golem.Ephemeral})
 // increment() three times → 1, 1, 1
 ```
 
@@ -88,7 +88,7 @@ Each invocation of a stateless handler:
 Stateless handlers are a natural fit for HTTP request handlers — declare an HTTP mount alongside `Mode: golem.Ephemeral`. Every mount `{var}` must be an `ID` field, so a singleton `ID struct{}` mounts at a path with no variables:
 
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
     Name: "ConverterAgent",
     Mode: golem.Ephemeral,
     HTTP: &golem.Mount{Path: "/api/convert"},
@@ -122,13 +122,13 @@ var (
 - Ephemeral mode is set at the **actor type level** (`Spec.Mode`) — all instances of the type are ephemeral.
 - Constructor parameters still define identity — different `ID` values are still distinct addressable actors.
 - Stateless handlers can still call other actors (RPC), make HTTP requests, and use the rest of the SDK — they simply don't retain state or replay.
-- The oplog is recorded lazily (inspectable via `golem agent oplog`) but is never replayed for recovery.
+- The oplog is recorded lazily (inspectable via `golem actor oplog`) but is never replayed for recovery.
 - Snapshot-based recovery does not apply to stateless handlers; leave `Spec.Snapshot` at its default.
 
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its methods (durable baseline) |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its methods (durable baseline) |
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | Expose the stateless actor over HTTP |
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | A stateless handler calling other actors |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | A stateless handler calling other actors |
 | [`golem-configure-durability-go`](/v1.6/how-to-guides/go/golem-configure-durability-go) | Durability controls for the durable alternative |

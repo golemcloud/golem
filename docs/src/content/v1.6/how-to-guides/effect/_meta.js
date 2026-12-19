@@ -13,7 +13,7 @@ export default {
   "golem-add-cors-effect": "Configuring CORS for Effect HTTP Endpoints",
   "golem-retry-policies-effect": "Configuring Retry Policies in Effect Golem Applications",
   "golem-create-agent-instance-effect":
-    "Creating an Effect Golem Agent Instance with `golem agent new`",
+    "Creating an Effect Golem Actor Instance with `golem actor new`",
   "golem-stateless-agent-effect": "Stateless handlers with Effect",
   "golem-durable-streams-effect": "Durable Streams with Effect",
   "golem-tools-middleware-effect": "Effect tools and middleware",
@@ -23,7 +23,7 @@ export default {
   "golem-fire-and-forget-effect": "Fire-and-Forget Actor Invocation with Effect",
   "golem-interactive-repl-effect": "Golem Interactive REPL (Effect)",
   "golem-http-params-effect": "HTTP Request and Response Parameter Mapping (Effect)",
-  "golem-invoke-agent-effect": "Invoking an Effect Golem Actor with `golem agent invoke`",
+  "golem-invoke-agent-effect": "Invoking an Effect Golem Actor with `golem actor invoke`",
   "golem-logging-effect": "Logging and Tracing from an Effect Actor",
   "golem-make-http-request-effect": "Making Outgoing HTTP Requests from Effect Golem Actors",
   "golem-parallel-workers-effect": "Parallel Workers with Effect",

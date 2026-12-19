@@ -33,10 +33,10 @@ pub struct NestedConfig {
 Annotate the config parameter with `#[agent_config]`:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 use golem_rust::agentic::Config;
 
-#[agent_definition]
+#[actor_definition]
 pub trait MyAgent {
     fn new(name: String, #[agent_config] config: Config<MyAgentConfig>) -> Self;
     fn get_foo(&self) -> i32;
@@ -46,7 +46,7 @@ struct MyAgentImpl {
     config: Config<MyAgentConfig>,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl MyAgent for MyAgentImpl {
     fn new(_name: String, #[agent_config] config: Config<MyAgentConfig>) -> Self {
         Self { config }
@@ -84,7 +84,7 @@ Config values in `golem.yaml` use **camelCase** keys — Rust snake_case fields 
 Override or supply config when creating an actor instance:
 
 ```shell
-golem agent new 'MyAgent("agent-1")' \
+golem actor new 'MyAgent("agent-1")' \
   --config foo=42 \
   --config bar=hello \
   --config nested.a=true \
@@ -108,5 +108,5 @@ Config values follow the same cascade as environment variables:
 **componentTemplates → components → actors → presets**
 
 - Values in `golem.yaml` act as defaults.
-- Values passed via `golem agent new --config` or RPC `get_with_config` override those defaults.
+- Values passed via `golem actor new --config` or RPC `get_with_config` override those defaults.
 - If the config includes `Secret<T>` fields, also use [`golem-add-secret-rust`](/v1.6/how-to-guides/rust/golem-add-secret-rust) for secret-specific declaration and CLI guidance.

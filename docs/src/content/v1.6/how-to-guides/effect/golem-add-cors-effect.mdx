@@ -33,7 +33,7 @@ Pass `cors` in the endpoint helper's options to add allowed origins for only tha
 combines these endpoint patterns with the mount-level patterns:
 
 ```typescript
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: "MyAgent",
   id: {
     name: Schema.String,

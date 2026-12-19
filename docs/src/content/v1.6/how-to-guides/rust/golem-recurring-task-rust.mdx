@@ -3,12 +3,12 @@
 A durable actor can schedule its own next invocation after completing each tick. Scheduled
 invocations survive recovery and execute sequentially with the actor's other invocations.
 
-Use the current `#[agent_definition]` and `#[agent_implementation]` macros, construct a
+Use the current `#[actor_definition]` and `#[actor_implementation]` macros, construct a
 `golem_rust::ScheduledTime`, pass method arguments before the scheduled time, and handle the
 generated scheduling result:
 
 ```rust
-use golem_rust::{ScheduledTime, agent_definition, agent_implementation};
+use golem_rust::{ScheduledTime, actor_definition, actor_implementation};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn after(delay: Duration) -> ScheduledTime {
@@ -22,7 +22,7 @@ fn after(delay: Duration) -> ScheduledTime {
     }
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait PollerAgent {
     fn new(name: String) -> Self;
     async fn poll(&mut self, endpoint: String);
@@ -33,7 +33,7 @@ struct PollerAgentImpl {
     stopped: bool,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl PollerAgent for PollerAgentImpl {
     fn new(name: String) -> Self {
         Self { name, stopped: false }
@@ -53,7 +53,7 @@ impl PollerAgent for PollerAgentImpl {
 }
 ```
 
-Generated durable-agent scheduling methods return
+Generated durable actor scheduling methods return
 `Result<(), golem_rust::golem_agentic::golem::agent::host::RpcError>`. Never discard
 that result: a failed enqueue breaks the recurring chain. For a method with arguments, the
 signature is `schedule_<method>(arguments..., scheduled_time)`; `ScheduledTime` is always last.

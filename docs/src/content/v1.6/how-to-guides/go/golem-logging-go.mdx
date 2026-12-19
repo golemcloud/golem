@@ -10,7 +10,7 @@ The runtime installs the SDK's handler as the **default `log/slog` handler on ac
 
 1. **Log with the standard library** — call `slog.Info`, `slog.Warn`, etc. Nothing to import beyond `log/slog`.
 2. **(Optional) Customize** the minimum level or base category with `logging.SetDefault(...)` from the SDK's `logging` package.
-3. **View logs** with `golem agent stream` or during `golem agent invoke`.
+3. **View logs** with `golem actor stream` or during `golem actor invoke`.
 
 ## Quick Start (no setup)
 
@@ -95,13 +95,13 @@ logging.Log(logging.Warn, "startup", "cache warm skipped")
 Stream live actor output (stdout, stderr, and the log channel):
 
 ```shell
-golem agent stream '<agent-id>'
+golem actor stream '<actor-id>'
 ```
 
 Logs also stream automatically during an invocation:
 
 ```shell
-golem agent invoke '<agent-id>' '<method>' [args]
+golem actor invoke '<actor-id>' '<method>' [args]
 # use --no-stream to suppress
 ```
 
@@ -116,4 +116,4 @@ golem agent invoke '<agent-id>' '<method>' [args]
 | Guide | Description |
 |-------|--------------|
 | [`golem-enable-otlp-go`](/v1.6/how-to-guides/go/golem-enable-otlp-go) | Forward logs (and traces/metrics) to an OTLP collector |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor whose handlers emit these logs |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor whose handlers emit these logs |

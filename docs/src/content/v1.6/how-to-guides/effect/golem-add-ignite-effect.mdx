@@ -59,7 +59,7 @@ Effect.gen(function* () {
   });
 
   return {
-    // Agent method implementations close over `sql`.
+    // Actor method implementations close over `sql`.
   };
 });
 ```
@@ -224,7 +224,7 @@ verify rollback semantics for the deployed Ignite configuration.
 - Return Effects from actor handlers; do not replace them with `async` functions.
 - Reuse one `IgniteClient` per implemented actor instance.
 - Declare every added handler in the actor's `methods` map with an Effect Schema.
-- Keep the `defineAgent` name and `golem.yaml` actor key equal to the type used for invocation.
+- Keep the `defineActor` name and `golem.yaml` actor key equal to the type used for invocation.
 - Let Golem handle durable retries; do not add manual retry loops around SQL operations.
 - Use `.values` for positional results or account for Ignite's default uppercase column names.
 - Ignite writes do not support SQL `RETURNING` through this adapter.

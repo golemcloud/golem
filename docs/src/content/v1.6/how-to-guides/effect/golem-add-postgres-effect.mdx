@@ -60,7 +60,7 @@ Effect.gen(function* () {
   });
 
   return {
-    // Agent method implementations close over `sql`.
+    // Actor method implementations close over `sql`.
   };
 });
 ```
@@ -312,7 +312,7 @@ adapter does not read `DATABASE_URL` or another environment variable automatical
   layer when their schema, batching, or migration behavior is needed.
 - Create and reuse a client in the implementation closure rather than opening one per method call.
 - Declare every added handler in the actor's `methods` map with an Effect Schema.
-- Keep the `defineAgent` name and `golem.yaml` actor key equal to the type used for invocation.
+- Keep the `defineActor` name and `golem.yaml` actor key equal to the type used for invocation.
 - Use `.values` when the result must be read by row and column position.
 - Let Golem handle durable retries; do not add retry loops around database operations.
 - PostgreSQL is external state and is not included in actor snapshots. Make initialization

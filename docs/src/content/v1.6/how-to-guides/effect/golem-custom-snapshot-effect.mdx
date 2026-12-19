@@ -23,13 +23,13 @@ actor, and select `Snapshot.ref<Saved>()` for matching `Ref` state inside `.impl
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
-import { defineAgent, method, Snapshot } from "@golemcloud/effect-golem";
+import { defineActor, method, Snapshot } from "@golemcloud/effect-golem";
 
 const CounterState = Schema.Struct({
   count: Schema.Number,
 });
 
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   mode: "durable",
   id: {

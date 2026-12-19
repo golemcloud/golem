@@ -1,13 +1,13 @@
 # Adding an Actor to an Effect Golem Component
 
 Effect Golem actors declare their public contract with Effect Schema and implement every method
-as an `Effect`. A top-level `defineAgent(...).implement({ init, methods })` call registers the actor when its
+as an `Effect`. A top-level `defineActor(...).implement({ init, methods })` call registers the actor when its
 module is imported.
 
 ## Steps
 
 1. Add `src/<agent-name>.ts` with the schemas, definition, and implementation.
-2. Declare constructor identity and method contracts with `defineAgent` and `method`.
+2. Declare constructor identity and method contracts with `defineActor` and `method`.
 3. Implement `init` as an Effect and derive all handlers from its shared state with `methods`.
 4. For snapshot-enabled `Ref` state, declare `Snapshot.define(...)` and use
    `snapshot: Snapshot.ref<Saved>()`.
@@ -18,7 +18,7 @@ module is imported.
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
-import { defineAgent, method, Snapshot } from "@golemcloud/effect-golem";
+import { defineActor, method, Snapshot } from "@golemcloud/effect-golem";
 
 const Item = Schema.Struct({
   id: Schema.String,
@@ -29,7 +29,7 @@ const RepositoryState = Schema.Struct({
   items: Schema.Record(Schema.String, Item),
 });
 
-export const ItemRepositoryAgent = defineAgent({
+export const ItemRepositoryAgent = defineActor({
   name: "ItemRepositoryAgent",
   mode: "durable",
   id: {

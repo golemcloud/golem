@@ -4,10 +4,10 @@ Call `.middleware(...)` on the presented definition. Omit `wraps` for transparen
 provide another definition in `wraps` for an adapter:
 
 ```typescript
-import { ToolInvokeError, toolDefinition } from '@golemcloud/golem-ts-sdk';
+import { ToolInvokeError, functionDefinition } from '@golemcloud/golem-ts-sdk';
 import { z } from 'zod/v4';
 
-const echo = toolDefinition('echo').body((body) =>
+const echo = functionDefinition('echo').body((body) =>
   body.positional('value', z.string()).returns(z.string()),
 );
 

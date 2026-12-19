@@ -7,6 +7,8 @@ An **actor** is the unit of code and state that Golem runs. You define an **acto
 
 In the [spending tracker](/v1.6/spending-tracker), three requests import three monthly statements into the same demo household actor. To serve multiple households, create a separate actor for each one and [check the caller’s membership](/v1.6/workloads#personal-apps) before selecting it.
 
+In Golem 1.6, **agent** and **actor** refer to the same runtime instance. You’ll see `agent` in [CLI help, manifest keys and the REST API](/v1.6/terminology).
+
 ## Defining an actor type
 
 An actor type declares its constructor parameters, methods and state. In TypeScript, `defineActor` declares the type. The [1.6.5 templates](/v1.6/terminology) can also use the equivalent `defineAgent` spelling. This counter keeps a count and exposes two methods.

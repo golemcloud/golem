@@ -6,10 +6,10 @@ Golem supports authentication on HTTP endpoints via OIDC providers. Authenticati
 
 ## Enabling Auth on All Endpoints (Mount Level)
 
-Set `auth = true` on `@agentDefinition` to require authentication for all endpoints:
+Set `auth = true` on `@actorDefinition` to require authentication for all endpoints:
 
 ```scala
-@agentDefinition(mount = "/secure/{value}", auth = true)
+@actorDefinition(mount = "/secure/{value}", auth = true)
 trait SecureAgent extends BaseAgent {
   class Id(val value: String)
   // All endpoints require authentication
@@ -21,7 +21,7 @@ trait SecureAgent extends BaseAgent {
 Set `auth = true` on specific `@endpoint` annotations:
 
 ```scala
-@agentDefinition(mount = "/api/{value}")
+@actorDefinition(mount = "/api/{value}")
 trait ApiAgent extends BaseAgent {
   class Id(val value: String)
 
@@ -38,7 +38,7 @@ trait ApiAgent extends BaseAgent {
 Per-endpoint `auth` overrides the mount-level setting:
 
 ```scala
-@agentDefinition(mount = "/api/{value}", auth = true)
+@actorDefinition(mount = "/api/{value}", auth = true)
 trait MostlySecureAgent extends BaseAgent {
   class Id(val value: String)
 

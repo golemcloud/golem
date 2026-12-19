@@ -17,9 +17,9 @@ must model filesystem errors. Method handlers must return an Effect rather than 
 ```typescript
 import { readFile } from "node:fs/promises";
 import { Effect, Schema } from "effect";
-import { defineAgent, method } from "@golemcloud/effect-golem";
+import { defineActor, method } from "@golemcloud/effect-golem";
 
-export const ProvisionedFileAgent = defineAgent({
+export const ProvisionedFileAgent = defineActor({
   name: "ProvisionedFileAgent",
   mode: "durable",
   id: {

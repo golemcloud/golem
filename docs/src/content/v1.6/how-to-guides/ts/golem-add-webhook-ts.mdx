@@ -11,7 +11,7 @@ This is useful for:
 
 ### Prerequisites
 
-The actor type **must** be deployed via an HTTP API mount (`http.mount(...)` on `defineAgent(...)` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
+The actor type **must** be deployed via an HTTP API mount (`http.mount(...)` on `defineActor(...)` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
 
 ### Related Guides
 | Guide | Description |
@@ -65,7 +65,7 @@ https://<domain>/<prefix>/<suffix>/<id>
 You can configure a `webhookSuffix` in the mount options of `http.mount(...)` to override the default kebab-case actor name in the webhook URL:
 
 ```typescript
-export const OrderAgent = defineAgent({
+export const OrderAgent = defineActor({
   name: 'OrderAgent',
   id: { id: z.string() },
   http: http.mount('/api/orders/{id}', { webhookSuffix: '/workflow-hooks' }),
@@ -88,7 +88,7 @@ const webhook = createWebhook();
 const url = webhook.getUrl();
 
 // Share `url` with an external service (e.g., register it as a callback URL)
-// The agent is durably suspended here until the external service POSTs to the URL
+// The actor is durably suspended here until the external service POSTs to the URL
 
 const payload = await webhook;
 ```
@@ -117,11 +117,11 @@ const raw: Uint8Array = payload.bytes();
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, createWebhook } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, createWebhook } from '@golemcloud/golem-ts-sdk';
 
 type WebhookEvent = { eventType: string; data: string };
 
-export const IntegrationAgent = defineAgent({
+export const IntegrationAgent = defineActor({
   name: 'IntegrationAgent',
   id: { name: z.string() },
   http: http.mount('/integrations/{name}'),
@@ -141,7 +141,7 @@ export const IntegrationAgentImpl = IntegrationAgent.implement({
 
       // 2. In a real scenario, you would register `url` with an external service here.
       //    For this example, the URL is created so the caller can POST to it.
-      //    The agent is durably suspended while awaiting.
+      //    The actor is durably suspended while awaiting.
 
       // 3. Wait for the external POST
       const payload = await webhook;
@@ -159,7 +159,7 @@ export const IntegrationAgentImpl = IntegrationAgent.implement({
 
 ## Key Constraints
 
-- The actor **must** have an HTTP mount (`http.mount(...)` on `defineAgent(...)`) and be deployed via `httpApi` in `golem.yaml`
+- The actor **must** have an HTTP mount (`http.mount(...)` on `defineActor(...)`) and be deployed via `httpApi` in `golem.yaml`
 - The webhook URL is a one-time-use URL — once POSTed to, the promise is completed and the URL becomes invalid
 - Only `POST` requests to the webhook URL will complete the promise
 - `WebhookHandler` implements `PromiseLike`, so use `await` to wait for the callback

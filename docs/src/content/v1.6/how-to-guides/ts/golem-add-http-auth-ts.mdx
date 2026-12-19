@@ -10,9 +10,9 @@ Set `auth: true` in the mount options of `http.mount(...)` to require authentica
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
-export const SecureAgent = defineAgent({
+export const SecureAgent = defineActor({
   name: 'SecureAgent',
   id: { name: z.string() },
   http: http.mount('/secure/{name}', { auth: true }),
@@ -27,7 +27,7 @@ export const SecureAgent = defineAgent({
 Set `auth: true` in the endpoint options (the second argument to a verb builder):
 
 ```typescript
-export const ApiAgent = defineAgent({
+export const ApiAgent = defineActor({
   name: 'ApiAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}'),
@@ -43,7 +43,7 @@ export const ApiAgent = defineAgent({
 Per-endpoint `auth` overrides the mount-level setting:
 
 ```typescript
-export const MostlySecureAgent = defineAgent({
+export const MostlySecureAgent = defineActor({
   name: 'MostlySecureAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}', { auth: true }),
@@ -62,9 +62,9 @@ When auth is enabled, read the authenticated user's `Principal` either from the 
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, Principal } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, Principal } from '@golemcloud/golem-ts-sdk';
 
-export const ApiAgent = defineAgent({
+export const ApiAgent = defineActor({
   name: 'ApiAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}', { auth: true }),

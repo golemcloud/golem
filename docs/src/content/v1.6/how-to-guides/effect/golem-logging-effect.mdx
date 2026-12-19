@@ -14,9 +14,9 @@ minimum log level is `"Info"`; lower it around a handler when debug or trace out
 
 ```typescript
 import { Effect, References, Schema } from "effect";
-import { defineAgent, method } from "@golemcloud/effect-golem";
+import { defineActor, method } from "@golemcloud/effect-golem";
 
-export const LogDemoAgent = defineAgent({
+export const LogDemoAgent = defineActor({
   name: "LogDemoAgent",
   mode: "durable",
   id: {
@@ -140,14 +140,14 @@ safely renders non-string Effect attribute values before forwarding them.
 Invocations stream logs by default:
 
 ```shell
-golem agent invoke 'LogDemoAgent("demo")' doWork '"my-task"'
+golem actor invoke 'LogDemoAgent("demo")' doWork '"my-task"'
 # Add --no-stream to suppress live log output.
 ```
 
 Stream an actor's output independently:
 
 ```shell
-golem agent stream 'LogDemoAgent("demo")'
+golem actor stream 'LogDemoAgent("demo")'
 ```
 
 Golem records logs in the oplog. Logging is a durable side effect: replay skips log calls from

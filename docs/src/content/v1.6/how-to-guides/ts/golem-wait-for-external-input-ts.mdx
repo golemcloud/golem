@@ -29,7 +29,7 @@ import type { PromiseId } from '@golemcloud/golem-ts-sdk';
 const promiseId = createPromise();
 // Pass promiseId to an external system...
 
-// Agent is durably suspended here until the promise is completed
+// Actor is durably suspended here until the promise is completed
 const resultBytes = await awaitPromise(promiseId);
 const result = new TextDecoder().decode(resultBytes);
 ```
@@ -64,9 +64,9 @@ Content-Type: application/json
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, createPromise, awaitPromise } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, createPromise, awaitPromise } from '@golemcloud/golem-ts-sdk';
 
-export const WorkflowAgent = defineAgent({
+export const WorkflowAgent = defineActor({
   name: 'WorkflowAgent',
   id: { name: z.string() },
   http: http.mount('/workflows/{name}'),
@@ -83,7 +83,7 @@ export const WorkflowAgentImpl = WorkflowAgent.implement({
       const promiseId = createPromise();
 
       // 2. Pass promiseId.oplogIdx to an external system.
-      // The agent is now durably suspended.
+      // The actor is now durably suspended.
 
       // 3. Wait for external completion
       const bytes = await awaitPromise(promiseId);
@@ -101,5 +101,5 @@ export const WorkflowAgentImpl = WorkflowAgent.implement({
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One actor creates a promise, another completes it
+- **Synchronization between actors**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

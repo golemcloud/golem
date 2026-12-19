@@ -19,7 +19,7 @@ Do not wrap `globalThis.fetch` in `Effect.tryPromise` for ordinary application H
 
 ```diagram
 ┌───────────────┐    HttpClient request    ┌───────────────────────┐    WASI HTTP    ┌────────────┐
-│ Agent handler │─────────────────────────▶│ FetchHttpClient.layer │────────────────▶│ Remote API │
+│ Actor handler │─────────────────────────▶│ FetchHttpClient.layer │────────────────▶│ Remote API │
 └───────────────┘                          └───────────────────────┘                 └────────────┘
 ```
 
@@ -245,7 +245,7 @@ send `{ "message": "..." }`, not a raw string.
 
 CLI invocation does not use this HTTP wrapper: pass one native TypeScript literal per user-supplied input in
 declaration order. See [HTTP Request and Response Parameter Mapping (Effect)](/v1.6/how-to-guides/effect/golem-http-params-effect) for HTTP mapping and
-[`golem-invoke-agent-effect`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for CLI examples and caller-only input rules.
+[invoking an actor](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for CLI examples and caller-only input rules.
 
 ## Complete Actor Method
 
@@ -259,9 +259,9 @@ import {
   HttpClientRequest,
   HttpClientResponse,
 } from "effect/http";
-import { defineAgent, method } from "@golemcloud/effect-golem";
+import { defineActor, method } from "@golemcloud/effect-golem";
 
-export const MessageForwarder = defineAgent({
+export const MessageForwarder = defineActor({
   name: "MessageForwarder",
   mode: "durable",
   id: { name: Schema.String },

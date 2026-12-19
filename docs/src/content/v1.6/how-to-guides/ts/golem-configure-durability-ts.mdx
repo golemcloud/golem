@@ -15,9 +15,9 @@ A standard durable actor — no `mode` is needed since durable is the default:
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
     name: 'CounterAgent',
     id: { name: z.string() },
     methods: {
@@ -42,11 +42,11 @@ export const CounterAgentImpl = CounterAgent.implement({
 
 ## Durable with Periodic Snapshots
 
-Same durability guarantees as the default durable mode, but recovery starts from the **latest snapshot** instead of replaying the full oplog from the beginning. Use this whenever the oplog grows unboundedly — long-running actors, high-frequency state changes, **heartbeats, polling loops, recurring tasks**. Add a `snapshotting` option to `defineAgent(...)`:
+Same durability guarantees as the default durable mode, but recovery starts from the **latest snapshot** instead of replaying the full oplog from the beginning. Use this whenever the oplog grows unboundedly — long-running actors, high-frequency state changes, **heartbeats, polling loops, recurring tasks**. Add a `snapshotting` option to `defineActor(...)`:
 
 ```typescript
 // snapshot every 10 successful invocations
-defineAgent({
+defineActor({
     name: 'CounterAgent',
     id: { name: z.string() },
     snapshotting: { state: z.object({ value: z.number() }), policy: { everyNInvocations: 10 } },
@@ -54,7 +54,7 @@ defineAgent({
 });
 
 // or at most once per 30-second interval
-defineAgent({
+defineActor({
     name: 'HeartbeatAgent',
     id: { name: z.string() },
     snapshotting: { state: z.object({ /* ... */ }), policy: { periodicSeconds: 30 } },
@@ -75,7 +75,7 @@ Use **ephemeral** mode for stateless, per-invocation actors where persistence is
 Set `mode: 'ephemeral'` on the spec:
 
 ```typescript
-export const StatelessHandler = defineAgent({
+export const StatelessHandler = defineActor({
     name: 'StatelessHandler',
     mode: 'ephemeral',
     id: { name: z.string() },

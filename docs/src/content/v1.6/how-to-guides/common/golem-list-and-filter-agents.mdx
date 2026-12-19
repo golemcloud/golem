@@ -2,10 +2,10 @@
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-## `agent list` — List All Actors
+## `actor list` — List All Actors
 
 ```shell
-golem agent list
+golem actor list
 ```
 
 Lists actors across all deployed components in the current application. The output includes each actor's name, component, status, and revision.
@@ -17,7 +17,7 @@ By default only durable actors are listed. Use `--mode ephemeral` or `--mode all
 Pass an actor type name as a positional argument to list only actors of that type:
 
 ```shell
-golem agent list CounterAgent
+golem actor list CounterAgent
 ```
 
 ### Filtering by Component
@@ -25,7 +25,7 @@ golem agent list CounterAgent
 Use `--component-name` to list actors belonging to a specific component:
 
 ```shell
-golem agent list --component-name my-component
+golem actor list --component-name my-component
 ```
 
 > **Note**: `--component-name` and the actor type name positional argument are mutually exclusive.
@@ -75,7 +75,7 @@ Valid status values: `Running`, `Idle`, `Suspended`, `Interrupted`, `Retrying`, 
 Multiple `--filter` flags are combined with AND:
 
 ```shell
-golem agent list --filter "status = Running" --filter "name like counter"
+golem actor list --filter "status = Running" --filter "name like counter"
 ```
 
 ### Pagination
@@ -83,8 +83,8 @@ golem agent list --filter "status = Running" --filter "name like counter"
 Use `--max-count` to limit the number of results and `--scan-cursor` to paginate:
 
 ```shell
-golem agent list --max-count 10
-golem agent list --max-count 10 --scan-cursor '<cursor-from-previous-output>'
+golem actor list --max-count 10
+golem actor list --max-count 10 --scan-cursor '<cursor-from-previous-output>'
 ```
 
 The cursor is an opaque value returned in the output when there are more results. Pass it back unchanged in the next call to get the next page.
@@ -96,7 +96,7 @@ The cursor is an opaque value returned in the output when there are more results
 Use `--precise` to query the most up-to-date status for each actor (slightly slower):
 
 ```shell
-golem agent list --precise
+golem actor list --precise
 ```
 
 ### Watch Mode (`--refresh`)
@@ -104,8 +104,8 @@ golem agent list --precise
 Use `--refresh` to continuously refresh the actor list on screen. Refresh mode is interactive and only supports text output.
 
 ```shell
-golem agent list --refresh           # Default 400ms interval
-golem agent list --refresh=1000      # Custom 1-second interval
+golem actor list --refresh           # Default 400ms interval
+golem actor list --refresh=1000      # Custom 1-second interval
 ```
 
 > **Note**: `--refresh` conflicts with `--scan-cursor` and cannot be combined with structured formats such as `--format json`, `--format yaml`, or `--format toon`.
@@ -114,30 +114,30 @@ golem agent list --refresh=1000      # Custom 1-second interval
 
 List all actors:
 ```shell
-golem agent list
+golem actor list
 ```
 
 List only running actors:
 ```shell
-golem agent list --filter "status = Running"
+golem actor list --filter "status = Running"
 ```
 
 List actors of a specific type:
 ```shell
-golem agent list CounterAgent
+golem actor list CounterAgent
 ```
 
 Find actors by name pattern:
 ```shell
-golem agent list --filter "name like test"
+golem actor list --filter "name like test"
 ```
 
 List actors with a specific environment variable value:
 ```shell
-golem agent list --filter "env.MODE = production"
+golem actor list --filter "env.MODE = production"
 ```
 
 Combine filters (AND logic):
 ```shell
-golem agent list --filter "status = Idle" --filter "revision >= 2"
+golem actor list --filter "status = Idle" --filter "revision >= 2"
 ```

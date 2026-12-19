@@ -1,7 +1,7 @@
 # Phantom Actors in Effect Golem
 
-Phantom actors give otherwise identical actor id fields an additional UUID identity. A
-regular durable actor is addressed only by its actor id fields, so repeated `client.get`
+Phantom actors give otherwise identical actor ID fields an additional UUID identity. A
+regular durable actor is addressed only by its actor ID fields, so repeated `client.get`
 calls reach the same instance. Each `client.newPhantom` call generates a fresh UUID and therefore
 addresses an independent instance with its own state.
 
@@ -14,7 +14,7 @@ The bracketed UUID is part of the actor ID. The regular and phantom IDs above ne
 
 ## Typed Client API
 
-Every value returned by `defineAgent(...)` exposes a typed `client`. Effect clients use named
+Every value returned by `defineActor(...)` exposes a typed `client`. Effect clients use named
 actor id records and return `Effect` values:
 
 | API | Meaning |
@@ -24,7 +24,7 @@ actor id records and return `Effect` values:
 | `Agent.client.getPhantom({ name: "shared" }, phantomId)` | Reconnect to the phantom with that UUID string |
 
 All three forms optionally accept the client options record as their last argument. Do not use
-positional actor id fields, put the UUID in the actor id record, reverse the
+positional actor ID fields, put the UUID in the actor id record, reverse the
 `getPhantom` arguments, or translate static methods from the Promise-based TypeScript SDK.
 
 Remote methods also take their declared named parameter record. Pass `{}` to a no-parameter
@@ -49,11 +49,11 @@ it does not require a different actor definition.
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
-import { defineAgent, method, Snapshot } from "@golemcloud/effect-golem";
+import { defineActor, method, Snapshot } from "@golemcloud/effect-golem";
 
 const Values = Schema.Array(Schema.Number);
 
-export const Collector = defineAgent({
+export const Collector = defineActor({
   name: "Collector",
   mode: "durable",
   id: {
@@ -93,7 +93,7 @@ export const Collector = defineAgent({
   snapshot: Snapshot.ref<ReadonlyArray<number>>(),
 });
 
-export const PhantomCoordinator = defineAgent({
+export const PhantomCoordinator = defineActor({
   name: "PhantomCoordinator",
   mode: "durable",
   id: {
@@ -175,7 +175,7 @@ capture `remote.phantomId` on the caller side when creating the phantom.
 
 - A durable actor client exposes `get`, `newPhantom`, and `getPhantom`.
 - An ephemeral actor client exposes only `newPhantom` and `getPhantom`; it cannot be addressed by
-  actor id fields alone and its state is not durable.
+  actor ID fields alone and its state is not durable.
 - To route every HTTP request to a fresh phantom instance, use the mount option:
 
 ```typescript

@@ -14,9 +14,9 @@ Set `auth: true` in the mount options to require authentication for every endpoi
 
 ```typescript
 import { Schema } from "effect";
-import { defineAgent, Http } from "@golemcloud/effect-golem";
+import { defineActor, Http } from "@golemcloud/effect-golem";
 
-export const SecureAgent = defineAgent({
+export const SecureAgent = defineActor({
   name: "SecureAgent",
   mode: "durable",
   id: {
@@ -61,7 +61,7 @@ An endpoint's explicit `auth` value overrides the mount setting. Omitting endpoi
 inherit from the mount:
 
 ```typescript
-export const MostlySecureAgent = defineAgent({
+export const MostlySecureAgent = defineActor({
   name: "MostlySecureAgent",
   mode: "durable",
   id: {
@@ -94,13 +94,13 @@ does not consume an HTTP body, path, query, or header field:
 ```typescript
 import { Effect, Schema } from "effect";
 import {
-  defineAgent,
+  defineActor,
   Http,
   method,
   Principal,
 } from "@golemcloud/effect-golem";
 
-export const CallerAgent = defineAgent({
+export const CallerAgent = defineActor({
   name: "CallerAgent",
   mode: "durable",
   id: {

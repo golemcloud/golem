@@ -61,7 +61,7 @@ Import Effect APIs from `effect` and quota APIs through the SDK's `Quota` namesp
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { defineAgent, method, Quota } from "@golemcloud/effect-golem";
+import { defineActor, method, Quota } from "@golemcloud/effect-golem";
 ```
 
 `Quota.acquireQuotaToken` is an Effect. Acquire it once in the actor's `init` Effect
@@ -75,7 +75,7 @@ const QuotaCallResult = Schema.Struct({
   success: Schema.Boolean,
 });
 
-export const QuotaAgent = defineAgent({
+export const QuotaAgent = defineActor({
   name: "QuotaAgent",
   mode: "durable",
   id: { instanceName: Schema.String },

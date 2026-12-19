@@ -19,7 +19,7 @@ let status = response.status();
 let content_type = response.headers().get("Content-Type").cloned();
 let text = http::response_text(response).await?;
 if !status.is_success() {
-    // Map the status and, if appropriate, the error body into your agent's error type.
+    // Map the status and, if appropriate, the error body into your actor's error type.
 }
 ```
 

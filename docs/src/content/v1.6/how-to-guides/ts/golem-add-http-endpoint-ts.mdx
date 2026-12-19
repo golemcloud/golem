@@ -3,7 +3,7 @@
 ## Overview
 
 Golem actors can be exposed over HTTP using code-first route definitions. This involves:
-1. Adding an `http` mount to `defineAgent(...)` with `http.mount(...)`
+1. Adding an `http` mount to `defineActor(...)` with `http.mount(...)`
 2. Attaching `http: http.<verb>(...)` endpoints to methods declared with `method(...)`
 3. Adding an `httpApi` deployment section to `golem.yaml` (See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
 
@@ -18,20 +18,20 @@ Golem actors can be exposed over HTTP using code-first route definitions. This i
 
 ## Steps
 
-1. Add `http: http.mount(...)` to `defineAgent(...)`
+1. Add `http: http.mount(...)` to `defineActor(...)`
 2. Add `http: http.<verb>(...)` to the methods you want to expose
 3. Add `httpApi` deployment to `golem.yaml` (see [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
 4. Build and deploy
 
 ## Mount Path
 
-The `http` field on `defineAgent(...)` defines the base HTTP path via `http.mount(...)`. Path variables in `{braces}` map to the actor's `id` record fields:
+The `http` field on `defineActor(...)` defines the base HTTP path via `http.mount(...)`. Path variables in `{braces}` map to the actor's `id` record fields:
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
-export const TaskAgent = defineAgent({
+export const TaskAgent = defineActor({
   name: 'TaskAgent',
   id: { name: z.string() },
   http: http.mount('/api/tasks/{name}'),
@@ -122,11 +122,11 @@ http: http.post('/events', {
 Set `phantomAgent: true` on the mount to create a fresh ephemeral actor instance for each HTTP request. This enables fully parallel request processing:
 
 ```typescript
-export const GatewayAgent = defineAgent({
+export const GatewayAgent = defineActor({
   name: 'GatewayAgent',
   id: { name: z.string() },
   http: http.mount('/gateway/{name}', { phantomAgent: true }),
-  methods: { /* each HTTP request gets its own agent instance */ },
+  methods: { /* each HTTP request gets its own actor instance */ },
 });
 ```
 
@@ -166,12 +166,12 @@ download({ id }) {
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, s, Result } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, s, Result } from '@golemcloud/golem-ts-sdk';
 
 const Task = z.object({ id: z.string(), title: z.string(), done: z.boolean() });
 type Task = z.infer<typeof Task>;
 
-export const TaskAgent = defineAgent({
+export const TaskAgent = defineActor({
   name: 'TaskAgent',
   id: { name: z.string() },
   http: http.mount('/task-agents/{name}'),
@@ -223,7 +223,7 @@ httpApi:
 
 ## Key Constraints
 
-- An `http.mount(...)` is required on `defineAgent(...)` before any method can declare an `http` endpoint
+- An `http.mount(...)` is required on `defineActor(...)` before any method can declare an `http` endpoint
 - Every `id` field must be provided via a mount path variable (or a header variable — see [`golem-http-params-ts`](/v1.6/how-to-guides/ts/golem-http-params-ts))
 - Path/query/header variable names must exactly match `id` fields (mount) or method input keys (endpoint)
 - Catch-all path variables `{*name}` can only appear as the last endpoint path segment and are not allowed in mount paths

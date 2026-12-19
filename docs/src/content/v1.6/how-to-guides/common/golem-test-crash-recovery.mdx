@@ -2,9 +2,9 @@
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-Replace `<AGENT_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
+Replace `<ACTOR_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
 
-## `agent simulate-crash` — Simulate a Crash
+## `actor simulate-crash` — Simulate a Crash
 
 Use a method that waits long enough to observe. An idle actor can acknowledge `simulate-crash` without interrupting any work. To follow a complete example, [interrupt a spending report](/v1.6/spending-tracker#optional-exercise--interrupt-a-report) during its 30-second wait.
 
@@ -12,8 +12,8 @@ Use a method that waits long enough to observe. An idle actor can acknowledge `s
 2. In another terminal, check that the actor is still running the invocation or suspended in the wait. Change the value the service would return, then simulate a crash before the method finishes.
 
 ```shell
-golem agent get <AGENT_ID>
-golem agent simulate-crash <AGENT_ID>
+golem actor get <ACTOR_ID>
+golem actor simulate-crash <ACTOR_ID>
 ```
 
 3. Inspect the result of the original invocation. It should use the recorded value. Check the service log to verify that recovery did not repeat the completed request. A request still in flight at the time of failure can repeat.

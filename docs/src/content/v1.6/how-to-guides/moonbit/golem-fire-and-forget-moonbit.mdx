@@ -4,7 +4,7 @@
 
 A **fire-and-forget** call enqueues a method invocation on the target actor and returns immediately without waiting for the result. The target actor processes the invocation asynchronously. This is for **actor-to-actor calls from code**, not from the CLI.
 
-For CLI fire-and-forget, see the [`golem-trigger-agent-moonbit`](/v1.6/how-to-guides/moonbit/golem-trigger-agent-moonbit) guide.
+For CLI fire-and-forget, see the guide to [fire-and-forget calls](/v1.6/how-to-guides/moonbit/golem-trigger-agent-moonbit).
 
 ## Usage
 
@@ -62,7 +62,7 @@ for region in regions {
 From the command line, use `--trigger`:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("my-counter")' increment
+golem actor invoke --trigger 'CounterAgent("my-counter")' increment
 ```
 
 See [Triggering a Fire-and-Forget Actor Invocation](/v1.6/how-to-guides/moonbit/golem-trigger-agent-moonbit) for full CLI details.

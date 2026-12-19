@@ -23,7 +23,7 @@ All functions are in the `@api` package of the Golem MoonBit SDK:
 let promise_id = @api.create_promise()
 // Pass promise_id to an external system...
 
-// Agent is durably suspended here until the promise is completed
+// Actor is durably suspended here until the promise is completed
 let data : Bytes = @api.await_promise(promise_id)
 ```
 
@@ -60,7 +60,7 @@ Content-Type: application/json
 ## Full Example: Human-in-the-Loop Approval
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct WorkflowAgent {
   name : String
   mut last_result : String
@@ -94,5 +94,5 @@ pub fn WorkflowAgent::wait_for_approval(self : Self, oplog_idx : UInt64) -> Stri
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One actor creates a promise, another completes it
+- **Synchronization between actors**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

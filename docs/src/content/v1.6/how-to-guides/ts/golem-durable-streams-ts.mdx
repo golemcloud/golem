@@ -8,10 +8,10 @@ fork operations.
 ## Expose a Stream-Bearing Method
 
 ```typescript
-import { AgentStream, defineAgent, http, method, s } from '@golemcloud/golem-ts-sdk';
+import { AgentStream, defineActor, http, method, s } from '@golemcloud/golem-ts-sdk';
 import { z } from 'zod';
 
-const Pipe = defineAgent({
+const Pipe = defineActor({
   name: 'Pipe',
   id: { name: z.string() },
   http: http.mount('/pipes/{name}'),

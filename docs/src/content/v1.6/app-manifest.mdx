@@ -123,7 +123,7 @@ In this example, `build/assistant.wasm` must export both `SupportAgent` and the 
 
 ### Component and actor bindings
 
-Tool bindings select which deployed tools an owner can invoke and provide invocation parameters. A component binding authorizes fresh owners such as tools-only MCP calls and is also inherited as a default by real actors exported by that component. Actor bindings alone do not authorize a fresh component owner. Use the automatically selected `app-env:<environment>` actor preset to vary real-agent bindings by environment. Map merge modes are `upsert` (the default), `replace`, or `remove`; parameter maps use the same modes.
+Tool bindings select which deployed tools an owner can invoke and provide invocation parameters. A component binding authorizes fresh owners such as tools-only MCP calls and is also inherited as a default by actors exported by that component. Actor bindings alone do not authorize a fresh component owner. Use the automatically selected `app-env:<environment>` actor preset to vary actor bindings by environment. Map merge modes are `upsert` (the default), `replace`, or `remove`; parameter maps use the same modes.
 
 ```yaml
 environments:

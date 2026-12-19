@@ -3,7 +3,7 @@
 ## Overview
 
 Golem actors can be exposed over HTTP using code-first route definitions. This involves:
-1. Adding a `mount` parameter to `@agentDefinition`
+1. Adding a `mount` parameter to `@actorDefinition`
 2. Annotating methods with `@endpoint`
 3. Adding an `httpApi` deployment section to `golem.yaml` (See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
 
@@ -18,21 +18,21 @@ Golem actors can be exposed over HTTP using code-first route definitions. This i
 
 ## Steps
 
-1. Add `mount = "/path/{param}"` to `@agentDefinition(...)`
+1. Add `mount = "/path/{param}"` to `@actorDefinition(...)`
 2. Add `@endpoint(method = "GET", path = "/...")` to trait methods
 3. Add `httpApi` deployment to `golem.yaml` (see [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
 4. Build and deploy
 
 ## Mount Path
 
-The `mount` parameter on `@agentDefinition` defines the base HTTP path. Path variables in `{braces}` map to constructor parameters defined in the `class Id(...)`:
+The `mount` parameter on `@actorDefinition` defines the base HTTP path. Path variables in `{braces}` map to constructor parameters defined in the `class Id(...)`:
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, endpoint}
+import golem.runtime.annotations.{actorDefinition, endpoint}
 import golem.BaseAgent
 import scala.concurrent.Future
 
-@agentDefinition(mount = "/api/tasks/{name}")
+@actorDefinition(mount = "/api/tasks/{name}")
 trait TaskAgent extends BaseAgent {
   class Id(val name: String)
 
@@ -50,13 +50,13 @@ The path variable names must **exactly** match the `class Id` parameter names �
 
 ```scala
 // ✅ Correct — path variable matches parameter name exactly
-@agentDefinition(mount = "/api/tasks/{taskName}")
+@actorDefinition(mount = "/api/tasks/{taskName}")
 trait TaskAgent extends BaseAgent {
   class Id(val taskName: String)
 }
 
 // ❌ Wrong — {task-name} does not match parameter name taskName
-@agentDefinition(mount = "/api/tasks/{task-name}")
+@actorDefinition(mount = "/api/tasks/{task-name}")
 trait TaskAgent extends BaseAgent {
   class Id(val taskName: String)
 }
@@ -66,7 +66,7 @@ trait TaskAgent extends BaseAgent {
 // Named parameters with @id annotation
 import golem.runtime.annotations.id
 
-@agentDefinition(mount = "/api/catalog/{region}/{catalog}")
+@actorDefinition(mount = "/api/catalog/{region}/{catalog}")
 trait CatalogAgent extends BaseAgent {
   @id
   class CatalogParams(val region: String, val catalog: String)
@@ -140,13 +140,13 @@ Import `durableStreamSlot` and `durableStreams` from `golem.runtime.annotations`
 Set `phantomAgent = true` to create a new actor instance for each HTTP request, enabling fully parallel processing:
 
 ```scala
-@agentDefinition(
+@actorDefinition(
   mount = "/webhook/{agent-type}/{value}",
   phantomAgent = true
 )
 trait WebhookHandler extends BaseAgent {
   class Id(val value: String)
-  // Each HTTP request gets its own agent instance
+  // Each HTTP request gets its own actor instance
 }
 ```
 
@@ -211,14 +211,14 @@ actor trait. See [HTTP Request and Response Parameter Mapping (Scala)](/v1.6/how
 ## Complete Example
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, agentImplementation, endpoint, header}
+import golem.runtime.annotations.{actorDefinition, actorImplementation, endpoint, header}
 import golem.BaseAgent
 import zio.blocks.schema.Schema
 import scala.concurrent.Future
 
 final case class Task(id: String, title: String, done: Boolean) derives Schema
 
-@agentDefinition(mount = "/task-agents/{name}")
+@actorDefinition(mount = "/task-agents/{name}")
 trait TaskAgent extends BaseAgent {
   class Id(val name: String)
 
@@ -237,10 +237,10 @@ trait TaskAgent extends BaseAgent {
 ```
 
 ```scala
-import golem.runtime.annotations.agentImplementation
+import golem.runtime.annotations.actorImplementation
 import scala.concurrent.Future
 
-@agentImplementation()
+@actorImplementation()
 final class TaskAgentImpl(private val name: String) extends TaskAgent {
   private var tasks: List[Task] = Nil
 
@@ -273,7 +273,7 @@ httpApi:
 
 ## Key Constraints
 
-- A `mount` path is required on `@agentDefinition` before any `@endpoint` annotations can be used
+- A `mount` path is required on `@actorDefinition` before any `@endpoint` annotations can be used
 - All constructor parameters (from `class Id`) must be provided via mount path variables
 - Path/query variable names must exactly match method parameter names
 - Header parameters use `@header("Header-Name")` annotation on individual method parameters

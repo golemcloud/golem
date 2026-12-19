@@ -15,9 +15,9 @@ Spawn child actors, call them concurrently with `Promise.all`, and aggregate res
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-export const Worker = defineAgent({
+export const Worker = defineActor({
     name: 'Worker',
     id: { id: z.number() },
     methods: {
@@ -34,7 +34,7 @@ export const WorkerImpl = Worker.implement({
     },
 });
 
-export const Coordinator = defineAgent({
+export const Coordinator = defineActor({
     name: 'Coordinator',
     id: { name: z.string() },
     methods: {
@@ -89,7 +89,7 @@ actor boundary as a bigint-aware JSON string:
 ```typescript
 import { z } from 'zod';
 import {
-    defineAgent, method,
+    defineActor, method,
     createPromise, awaitPromise, completePromise, PromiseId,
 } from '@golemcloud/golem-ts-sdk';
 
@@ -102,7 +102,7 @@ export function decodePromiseId(text: string): PromiseId {
     ) as PromiseId;
 }
 
-export const RegionWorker = defineAgent({
+export const RegionWorker = defineActor({
     name: 'RegionWorker',
     id: { region: z.string() },
     methods: {
@@ -130,7 +130,7 @@ async dispatchAndCollect({ regions }) {
         RegionWorker.client.get({ region }).runReport.trigger({ promiseId: encodePromiseId(promiseIds[i]) });
     });
 
-    // Collect all results (the agent suspends until each promise completes).
+    // Collect all results (the actor suspends until each promise completes).
     return await Promise.all(
         promiseIds.map(async (pid) => new TextDecoder().decode(await awaitPromise(pid))),
     );
@@ -170,11 +170,11 @@ async fanOutWithErrors({ items }) {
 ```typescript
 import { z } from 'zod';
 import {
-    defineAgent, method,
+    defineActor, method,
     fork, createPromise, awaitPromise, completePromise,
 } from '@golemcloud/golem-ts-sdk';
 
-export const ForkAgent = defineAgent({
+export const ForkAgent = defineActor({
     name: 'ForkAgent',
     id: { name: z.string() },
     methods: {
@@ -191,7 +191,7 @@ export const ForkAgentImpl = ForkAgent.implement({
             const result = fork();
             switch (result.tag) {
                 case 'original': {
-                    // Wait for the forked agent to complete the promise.
+                    // Wait for the forked actor to complete the promise.
                     const bytes = await awaitPromise(promiseId);
                     const forkedResult = new TextDecoder().decode(bytes);
                     return `Combined: original + ${forkedResult}`;
@@ -200,7 +200,7 @@ export const ForkAgentImpl = ForkAgent.implement({
                     // Do work in the forked copy.
                     const computed = 'forked-result';
                     completePromise(promiseId, new TextEncoder().encode(computed));
-                    return 'forked done'; // This return is only seen by the forked agent.
+                    return 'forked done'; // This return is only seen by the forked actor.
                 }
             }
         },
@@ -219,14 +219,14 @@ async multiFork({ n }) {
     for (let i = 0; i < n; i++) {
         const result = fork();
         if (result.tag === 'forked') {
-            // Each forked agent does its slice of work.
+            // Each forked actor does its slice of work.
             const output = `result-from-fork-${i}`;
             completePromise(promiseIds[i], new TextEncoder().encode(output));
-            return []; // Forked agent exits here.
+            return []; // Forked actor exits here.
         }
     }
 
-    // Original agent collects all results.
+    // Original actor collects all results.
     return await Promise.all(
         promiseIds.map(async (pid) => new TextDecoder().decode(await awaitPromise(pid))),
     );

@@ -41,8 +41,8 @@ Rollback supports the same post-deploy flags as a normal deploy:
 
 | Flag | Description |
 |------|-------------|
-| `--update-agents <MODE>` | Update existing actors to the rolled-back component version (`auto` or `manual`) |
-| `--redeploy-agents` | Delete and recreate existing actors using the rolled-back version |
+| `--update-actors <MODE>` | Update existing actors to the rolled-back component version (`auto` or `manual`) |
+| `--redeploy-actors` | Delete and recreate existing actors using the rolled-back version |
 | `--reset` | Roll back, then delete existing actors of the components in the target deployment; their state is lost, and the environment is retained |
 
 `--reset` does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The rollback still restores the target deployment's component versions and API configuration. Actors are created again on invocation rather than recreated by the command.
@@ -52,13 +52,13 @@ Rollback supports the same post-deploy flags as a normal deploy:
 Roll back and update all running actors automatically:
 
 ```shell
-golem deploy --revision 3 --update-agents auto --yes
+golem deploy --revision 3 --update-actors auto --yes
 ```
 
 Roll back by version and redeploy actors:
 
 ```shell
-golem deploy --version "v1.2.0" --redeploy-agents --yes
+golem deploy --version "v1.2.0" --redeploy-actors --yes
 ```
 
 ## Planning a Rollback (Dry Run)

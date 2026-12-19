@@ -2,28 +2,28 @@
 
 ## Overview
 
-An **actor** is a durable, stateful unit of computation in Golem. Each actor type is declared with `defineAgent(...)` and given behaviour with `.implement(...)` from `@golemcloud/golem-ts-sdk`. Method inputs and return values are described with [Standard Schema](https://standardschema.dev/) values (Zod is used throughout these examples; Valibot, ArkType, and Effect Schema also work).
+An **actor** is a durable, stateful unit of computation in Golem. Each actor type is declared with `defineActor(...)` and given behaviour with `.implement(...)` from `@golemcloud/golem-ts-sdk`. Method inputs and return values are described with [Standard Schema](https://standardschema.dev/) values (Zod is used throughout these examples; Valibot, ArkType, and Effect Schema also work).
 
 ## Steps
 
 1. **Create the actor file** — add a new file `src/<agent-name>.ts`
-2. **Declare the contract** — `defineAgent({ name, id, methods })`
+2. **Declare the contract** — `defineActor({ name, id, methods })`
 3. **Supply the behaviour** — `<Def>.implement({ init, methods })`
 4. **Import from `main.ts`** — add `import './<agent-name>.js';` to `src/main.ts`
 5. **Build** — run `golem build` to verify
 
-`src/main.ts` is the entrypoint module that must import each actor module for side effects. `defineAgent` / `.implement` register the actor at module-load time, so importing the module is sufficient for discovery — no class needs to be exported.
+`src/main.ts` is the entrypoint module that must import each actor module for side effects. `defineActor` / `.implement` register the actor at module-load time, so importing the module is sufficient for discovery — no class needs to be exported.
 
 ## Actor Definition
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-// The contract: `name` is the wire-level agent type, `id` is the identity record
+// The contract: `name` is the wire-level actor type, `id` is the identity record
 // (its fields form the constructor parameters), and `methods` declares the typed
 // method surface.
-export const Counter = defineAgent({
+export const Counter = defineActor({
     name: 'Counter',
     id: { name: z.string() },
     methods: {
@@ -61,7 +61,7 @@ const Coordinates = z.object({ lat: z.number(), lon: z.number() });
 const WeatherReport = z.object({ temperature: z.number(), description: z.string() });
 const Priority = z.enum(['low', 'medium', 'high']);
 
-export const WeatherAgent = defineAgent({
+export const WeatherAgent = defineActor({
     name: 'WeatherAgent',
     id: { apiKey: z.string() },
     methods: {
@@ -89,14 +89,14 @@ Actor methods should distinguish between **domain errors** (expected failure out
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, s, Result } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, s, Result } from '@golemcloud/golem-ts-sdk';
 
 const WithdrawError = z.discriminatedUnion('tag', [
     z.object({ tag: z.literal('insufficientFunds'), available: z.number() }),
     z.object({ tag: z.literal('accountClosed') }),
 ]);
 
-export const Wallet = defineAgent({
+export const Wallet = defineActor({
     name: 'Wallet',
     id: { owner: z.string() },
     methods: {
@@ -134,7 +134,7 @@ If the throw happens **after** a durable side effect has completed, it does not 
 
 ## Key Constraints
 
-- Every actor is declared with `defineAgent({...})` and given behaviour with `<Def>.implement({...})`
+- Every actor is declared with `defineActor({...})` and given behaviour with `<Def>.implement({...})`
 - The `id` record fields define actor identity — they must be serializable schema types
 - State is the object returned by `init()` and is accessed through `this` in the handlers — do not use class fields
 - TypeScript **enums are not supported** — use `z.enum([...])` / string-literal unions instead

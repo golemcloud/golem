@@ -4,7 +4,7 @@
 
 A single Golem actor processes invocations **sequentially** — it cannot run work in parallel by itself. To execute work concurrently, distribute it across **multiple actor instances** and have them run at the same time. The Go SDK gives you three building blocks:
 
-1. **`CallAsync` + `Future.Get`** — start several cross-agent calls at once, then await each. `Call` / `MustCall` await one call at a time; `CallAsync` returns immediately, so several calls are in flight together, and a goroutine blocked in `Future.Get` yields to the component-model event loop while the others proceed.
+1. **`CallAsync` + `Future.Get`** — start several cross-actor calls at once, then await each. `Call` / `MustCall` await one call at a time; `CallAsync` returns immediately, so several calls are in flight together, and a goroutine blocked in `Future.Get` yields to the component-model event loop while the others proceed.
 2. **`Trigger` + promises** — fire-and-forget each worker, hand each a promise ID, then await all the promises. Best for long-running work where you don't want a call in flight the whole time.
 3. **`golem.ForkSelf`** — copy the running actor, state included, at the current point; the copy continues under a new phantom id.
 
@@ -26,7 +26,7 @@ type ID struct{ Index int64 }
 
 type ProcessIn struct{ Item string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
     Name:        "WorkerAgent",
     Description: "Processes one item",
 })
@@ -163,12 +163,12 @@ Fork in a loop for N-way fan-out: each iteration's copy takes slice `i` and retu
 - Don't hold a `*golem.Future` across invocations — start it and `Get()` it within the same handler. A second `Get` returns the same result; `Cancel` before the call starts makes `Get` return `golem.ErrCallCancelled`.
 - `Future.Get` returns a remote failure as an error, and `Promise.Await` returns an error only for a payload that does not decode; their `Must` forms panic. Model expected outcomes as a `golem.Result` in the method output.
 - Avoid a **synchronous** cycle: two actors each blocking in `Call` / `MustCall` on the other deadlocks. Break cycles with `Trigger` / promises.
-- Worker instances persist after the coordinator finishes (they are durable by default); give them stable IDs you can address again, or make them ephemeral (see [`golem-stateless-agent-go`](/v1.6/how-to-guides/go/golem-stateless-agent-go)).
+- Worker instances persist after the coordinator finishes (they are durable by default); give them stable IDs you can address again, or make them ephemeral (see [stateless handlers](/v1.6/how-to-guides/go/golem-stateless-agent-go)).
 
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | The synchronous / async call mechanics (`Call`, `CallAsync`) |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | The synchronous / async call mechanics (`Call`, `CallAsync`) |
 | [`golem-fire-and-forget-go`](/v1.6/how-to-guides/go/golem-fire-and-forget-go) | `Trigger` details for fire-and-forget dispatch |
 | [`golem-wait-for-external-input-go`](/v1.6/how-to-guides/go/golem-wait-for-external-input-go) | Promises used to collect worker results |
-| [`golem-multi-instance-agent-go`](/v1.6/how-to-guides/go/golem-multi-instance-agent-go) | Address many worker instances by `ID` (and phantoms) |
+| [Phantom actors](/v1.6/how-to-guides/go/golem-multi-instance-agent-go) | Address many worker instances by `ID` (and phantoms) |

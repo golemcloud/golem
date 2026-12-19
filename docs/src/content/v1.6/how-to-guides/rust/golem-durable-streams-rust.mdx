@@ -11,9 +11,9 @@ Mount the actor, annotate the method as an endpoint, and deploy it through `http
 
 ```rust
 use golem_rust::agentic::AgentStream;
-use golem_rust::{agent_definition, endpoint};
+use golem_rust::{actor_definition, endpoint};
 
-#[agent_definition(mount = "/pipes/{name}")]
+#[actor_definition(mount = "/pipes/{name}")]
 pub trait Pipe {
     fn new(name: String) -> Self;
 

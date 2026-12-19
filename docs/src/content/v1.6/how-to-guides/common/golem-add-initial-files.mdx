@@ -9,7 +9,7 @@ Each file entry has three fields:
 ```yaml
 files:
   - sourcePath: ./data/config.json       # local path (relative to golem.yaml) or URL
-    targetPath: /etc/app/config.json      # absolute path inside the agent filesystem
+    targetPath: /etc/app/config.json      # absolute path inside the actor filesystem
     permissions: read-only                # optional: read-only (default) or read-write
 ```
 
@@ -151,8 +151,8 @@ With the `debug` preset, the final resolved files for `MyAgent` would include:
 | `/etc/ssl/certs/ca-certificates.pem` | `./shared/ca-certificates.pem` | componentTemplates.shared |
 | `/data/schema.sql` | `./data/schema.sql` | components.my-ns:my-component |
 | `/data/seed.sql` | `./data/debug-seed.sql` | components.my-ns:my-component.presets.debug |
-| `/etc/agent/config/*` | `./agent-config/` (directory) | agents.MyAgent |
-| `/etc/agent/config/overrides.toml` | `./agent-config/debug-overrides.toml` | agents.MyAgent.presets.debug |
+| `/etc/agent/config/*` | `./agent-config/` (directory) | `agents.MyAgent` |
+| `/etc/agent/config/overrides.toml` | `./agent-config/debug-overrides.toml` | `agents.MyAgent.presets.debug` |
 
 ## Merge Modes
 
@@ -230,11 +230,11 @@ Each file can be marked as `read-only` (default) or `read-write`:
 files:
   - sourcePath: ./config.json
     targetPath: /etc/app/config.json
-    permissions: read-only          # agent can only read this file
+    permissions: read-only          # actor can only read this file
 
   - sourcePath: ./scratch/workspace
     targetPath: /tmp/workspace
-    permissions: read-write         # agent can read and write this file
+    permissions: read-write         # actor can read and write this file
 ```
 
 When a directory source is used, the permission setting applies to all files within that directory.
@@ -245,7 +245,7 @@ When a directory source is used, the permission setting applies to all files wit
 - Files are content-addressed — identical files across actor types are stored only once in the registry and shared via hardlinks on the executor node.
 - Files are downloaded lazily by the worker executor when the actor is first started, then cached locally for subsequent starts.
 - There is a configurable disk space limit for cached initial files on each executor node.
-- Initial files are **not** passed per actor instance at creation time via `golem agent new`. They are defined at the actor type level in the manifest and applied to all instances of that type.
+- Initial files are **not** passed per actor instance at creation time via `golem actor new`. They are defined at the actor type level in the manifest and applied to all instances of that type.
 
 ## Initial Files, Updates and Snapshots
 
