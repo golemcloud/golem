@@ -2358,8 +2358,9 @@ async fn a_request_body_that_is_not_compared_is_named_by_the_page() {
 }
 
 /// After the operands part, the text output names a pair whose request body or call the diff
-/// did not compare, also next to a part that differs, so that a pair it could not compare does
-/// not read as the same. A pair that it compared in full and that is the same names nothing.
+/// did not compare on either side, also next to a part that differs, so that a pair it could
+/// not compare does not read as the same. A pair that it compared in full and that is the same
+/// names nothing.
 #[test]
 fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
     use crate::model::oplog_diff::DiffPageView;
@@ -2375,6 +2376,22 @@ fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
     let call_not_compared = |index: u64| DiffEntry {
         call_compared: false,
         ..promise(index)
+    };
+    // A send whose empty body the diff compared.
+    let compared_send = |index: u64, end: u64| {
+        let mut body = RequestBody::default();
+        let terminal = HostRequestP3HttpClientRequestBodyFrame {
+            frame: SerializableP3HttpRequestBodyFrame::End,
+        }
+        .into_typed_schema_value()
+        .unwrap();
+        body.add(at(end - 1), &terminal);
+        body.finish(Some(true));
+        assert!(body.compared());
+        DiffEntry {
+            request_body: Some(body),
+            ..ended_send(index, end, "r", "200")
+        }
     };
     // The rows of a page after the operands part at position 5, with the pairs of `items`.
     let rows = |alignment: DiffAlignment, items: Vec<(DiffEntry, DiffEntry)>| {
@@ -2417,6 +2434,8 @@ fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
                 ended_send(202, 212, "r", "200"),
             ),
             (promise(103), promise(203)),
+            (compared_send(104, 114), ended_send(204, 214, "r", "200")),
+            (ended_send(105, 115, "r", "200"), compared_send(205, 215)),
         ],
     );
     let by_entry = rows(
@@ -2424,6 +2443,8 @@ fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
         vec![
             (call_not_compared(101), call_not_compared(201)),
             (promise(102), promise(202)),
+            (call_not_compared(103), promise(203)),
+            (promise(104), call_not_compared(204)),
         ],
     );
 
@@ -2434,8 +2455,16 @@ fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
     );
     let body = row(&by_call, "102-112");
     assert!(body.contains("request body not compared"), "{body}");
-    let call = row(&by_entry, "101 End");
-    assert!(call.contains("call not compared"), "{call}");
+    for one_side in [row(&by_call, "104-114"), row(&by_call, "105-115")] {
+        assert!(one_side.contains("request body not compared"), "{one_side}");
+    }
+    for call in [
+        row(&by_entry, "101 End"),
+        row(&by_entry, "103 End"),
+        row(&by_entry, "104 End"),
+    ] {
+        assert!(call.contains("call not compared"), "{call}");
+    }
     for same in [row(&by_call, "103 End"), row(&by_entry, "102 End")] {
         assert!(!same.contains("not compared"), "{same}");
     }
