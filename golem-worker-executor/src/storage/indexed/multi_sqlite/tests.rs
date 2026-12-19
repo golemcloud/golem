@@ -2077,8 +2077,9 @@ fn every_database_file_maps_to_the_listing_of_its_namespace() {
     }
 }
 
-/// A maintenance scan over more cold files than the cache holds must not evict the pool of an
-/// active agent, and must close the pools that it opens.
+/// A sweep over more cold files than the cache holds, which scans them and then inspects the
+/// last id of each, must not evict the pool of an active agent, and must close the pools that it
+/// opens.
 #[test]
 #[test_r::timeout("60s")]
 async fn scanning_cold_files_keeps_warm_pools_cached() {
@@ -2101,9 +2102,9 @@ async fn scanning_cold_files_keeps_warm_pools_cached() {
             )
             .await
             .unwrap();
-        cold.push(MultiSqliteIndexedStorage::namespace_to_db(&ns));
+        cold.push((MultiSqliteIndexedStorage::namespace_to_db(&ns), ns));
     }
-    for db in &cold {
+    for (db, _) in &cold {
         storage.root.cache.remove(db).await;
     }
     let warm_ns = oplog_namespace("warm");
@@ -2132,12 +2133,20 @@ async fn scanning_cold_files_keeps_warm_pools_cached() {
         .unwrap();
 
     assert_eq!(keys.len(), cold_count + 1);
+    for (_, ns) in &cold {
+        let last = storage
+            .inspect_last_id("test", "inspect", "entry", ns.clone(), "key")
+            .await
+            .unwrap();
+        assert_eq!(last, Some(1));
+    }
+
     let cached = storage.root.cache.get(&warm_db).await.unwrap();
     assert!(
         Arc::ptr_eq(&cached, &warm_pool),
         "the warm pool was replaced"
     );
-    for db in &cold {
+    for (db, _) in &cold {
         assert!(storage.root.cache.get(db).await.is_none(), "{db} is cached");
         FileLifetime::get(storage.root.root_dir.join(db))
             .wait_retired()
