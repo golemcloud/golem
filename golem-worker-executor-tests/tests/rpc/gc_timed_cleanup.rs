@@ -755,6 +755,115 @@ async fn negative_control_wrong_owner_still_diverges(
     assert_divergent_snapshot_rejected(last_unique_id, deps, fixture, "owner").await
 }
 
+/// The snapshot does not keep the state that let a recorded invocation make no host call, so
+/// the restored agent makes an RPC that the recorded invocation did not make. A later invocation
+/// of the replayed history has a `CompletionDelivered` marker. The replay must report the
+/// divergence instead of waiting for that marker, reject the snapshot and recover with a full
+/// replay.
+#[test]
+#[timeout("3 minutes")]
+async fn extra_call_before_a_later_invocations_delivery_rejects_the_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    // The constructor, `create_promise` and `run` are the three invocations before the snapshot.
+    let overrides = || snapshot_every_nth_invocation(3);
+    let caller = Caller::start(
+        deps,
+        &context,
+        fixture,
+        overrides(),
+        "extra-before-delivery",
+    )
+    .await?;
+    let promise = caller.create_promise().await?;
+    caller.executor.complete_promise(&promise, vec![]).await?;
+    assert_eq!(caller.run(1).await?, 1);
+    let snapshot_index = tokio::time::timeout(REPLAY_TIMEOUT, async {
+        loop {
+            if let Some(snapshot) = caller
+                .oplog()
+                .await?
+                .iter()
+                .rfind(|entry| is_snapshot(entry))
+            {
+                return Ok::<_, anyhow::Error>(snapshot.oplog_index);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    let warmed: u64 = caller
+        .invoke("warm_after_restore", data_value!())
+        .await?
+        .into_typed()?;
+    assert_eq!(warmed, 1);
+    caller
+        .invoke("fill_cache_then_await", data_value!(promise))
+        .await?;
+
+    let history = caller.oplog().await?;
+    let tail = history
+        .iter()
+        .filter(|entry| entry.oplog_index > snapshot_index)
+        .collect::<Vec<_>>();
+    assert!(
+        !tail.iter().any(|entry| is_snapshot(entry)),
+        "the snapshot after `run` must be the last one"
+    );
+    let warm_finished = tail
+        .iter()
+        .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .expect("`warm_after_restore` finished after the snapshot")
+        .oplog_index;
+    assert!(
+        !tail.iter().any(|entry| entry.oplog_index < warm_finished
+            && matches!(&entry.entry, PublicOplogEntry::Start(_))),
+        "the live `warm_after_restore` makes no host call"
+    );
+    assert!(
+        tail.iter().any(|entry| entry.oplog_index > warm_finished
+            && matches!(&entry.entry, PublicOplogEntry::CompletionDelivered(_))),
+        "the invocation after `warm_after_restore` records a delivered completion"
+    );
+
+    let caller = caller.restart(deps, &context, overrides()).await?;
+    let mut events = caller.executor.capture_output(&caller.agent).await?;
+    let report = caller.inspect().await?;
+    assert_eq!(report.completed, 1);
+    assert!(!report.restored, "fallback must replay without a snapshot");
+    tokio::time::timeout(REPLAY_TIMEOUT, async {
+        while let Some(event) = events.recv().await {
+            if let Ok(AgentEvent::SnapshotRecoveryFailed {
+                snapshot_index: rejected_index,
+                error,
+                ..
+            }) = AgentEvent::try_from(event)
+                && rejected_index == snapshot_index
+            {
+                assert!(
+                    error.contains("Unexpected oplog entry"),
+                    "the snapshot must be rejected for replay divergence: {error}"
+                );
+                return;
+            }
+        }
+        panic!("missing divergence rejection for snapshot {snapshot_index}");
+    })
+    .await?;
+    assert_eq!(
+        caller.target_count(&caller.target).await?,
+        1,
+        "the rejected replay must not dispatch the extra increment"
+    );
+    assert_eq!(caller.run(1).await?, 2);
+    assert_settled_history(&caller.oplog().await?);
+    Ok(())
+}
+
 async fn assert_divergent_snapshot_rejected(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
