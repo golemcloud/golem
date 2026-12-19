@@ -891,7 +891,7 @@ mod tests {
     }
 
     /// The effective definition of the bash 0.4.0 release, as `describe_tool` returns it: `run`
-    /// streams stdout and stderr and declares an input stream that a caller may leave out.
+    /// streams stdout and stderr and declares no input stream.
     fn pinned() -> Value {
         serde_json::from_str(include_str!("bash-0.4.0.json")).unwrap()
     }
@@ -1025,12 +1025,21 @@ mod tests {
         run_can_be_stopped(&serde_json::from_value(definition).unwrap())
     }
 
+    /// An input stream that `run` declares, with whether a caller must attach it.
+    fn stdin(required: bool) -> Value {
+        json!({
+            "doc": {"description": "", "examples": [], "summary": ""},
+            "mime": [],
+            "required": required,
+        })
+    }
+
     #[test]
     fn a_run_with_an_input_stream_that_may_be_left_out_can_be_stopped() {
-        assert!(can_be_stopped(pinned()));
+        assert!(!can_be_stopped(pinned()));
         let mut definition = pinned();
-        run_body(&mut definition)["stdin"] = Value::Null;
-        assert!(!can_be_stopped(definition.clone()));
+        run_body(&mut definition)["stdin"] = stdin(false);
+        assert!(can_be_stopped(definition.clone()));
         // With the stream or without it, the tool is one a session can use.
         assert_eq!(check(definition.clone(), false), Ok(()));
         assert_eq!(check(definition, true), Ok(()));
@@ -1039,7 +1048,7 @@ mod tests {
     #[test]
     fn a_run_that_needs_an_input_stream_is_rejected() {
         let mut definition = pinned();
-        run_body(&mut definition)["stdin"]["required"] = json!(true);
+        run_body(&mut definition)["stdin"] = stdin(true);
         assert!(!can_be_stopped(definition.clone()));
         rejected(definition, false, "`run` needs an input stream");
     }

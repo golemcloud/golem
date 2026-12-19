@@ -20,7 +20,7 @@ Call the built-in `bash` release `0.4.0` inside an agent method:
 ```scala
 import golem.bridge.client.bash.BashClient
 
-val started = BashClient().run("printf 'hello\\n'", "", golem.UInt(600L), None)
+val started = BashClient().run("printf 'hello\\n'", "", golem.UInt(600L))
 ```
 
 Bash streams the script's stdout and stderr while it runs. `started` is an

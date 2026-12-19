@@ -301,7 +301,7 @@ Golem schema, as OpenAI `text.format` and Anthropic `output_format`),
 runtime:
 
 - `bash_tool_guest_client::BashClient` (`new()`, async `run(script, cwd,
-  timeout, stdin: Option<InputStream>) -> Result<ToolInvocation<BashResult,
+  timeout) -> Result<ToolInvocation<BashResult,
   BashRunError>, ToolError<BashRunError>>`, where `collect().await` gives
   the result, stdout and stderr and `BashResult` is `{ exit_code, cwd }`):
   the client `golem build` generates for the built-in `bash@0.4.0` release.

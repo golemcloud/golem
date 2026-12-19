@@ -11,12 +11,14 @@ use brush_core::{
 use crate::commands::{CommandDescriptor, CommandInvoker, InvocationCommands};
 
 mod baseline;
+mod control;
 mod input;
 mod interactive;
 mod prompt;
 mod stateless;
 
 pub(crate) use baseline::fresh_child;
+pub use control::ControlItem;
 pub use input::SessionInput;
 pub use prompt::AgentIdentity;
 
@@ -76,15 +78,15 @@ pub struct Session {
         )
     )]
     time_limit: Option<std::time::Duration>,
-    /// The caller's request to stop the script (see [`Session::set_stop_request`]).
+    /// The caller's control items (see [`Session::set_control`]).
     #[cfg_attr(
         not(target_arch = "wasm32"),
         allow(
             dead_code,
-            reason = "only wasm32 runs a call's script as a process to stop"
+            reason = "only wasm32 runs a command as a process to signal"
         )
     )]
-    stop_request: Option<futures::future::LocalBoxFuture<'static, ()>>,
+    control: Option<futures::stream::LocalBoxStream<'static, ControlItem>>,
     /// The standard input of an interactive session (see [`Session::interact`]).
     input: Option<SessionInput>,
     /// Whether the last line of an interactive session ended its shell.
@@ -192,7 +194,7 @@ impl Session {
             commands: Arc::new(InvocationCommands::default()),
             command_string: !interactive,
             time_limit: None,
-            stop_request: None,
+            control: None,
             input: None,
             ended: false,
             exit_notice: false,
@@ -370,11 +372,18 @@ impl Session {
         self.time_limit = Some(limit);
     }
 
-    /// Stops the script when `stop` completes: INT to the script and all it started, KILL a
-    /// second later, and the run returns exit code 130. Without it nothing but the time limit
+    /// Acts on the caller's control items while the shell runs, as a terminal acts on Ctrl+C and
+    /// Ctrl+D. `cancel` sends INT to the foreground command and everything it started, as Ctrl+C
+    /// does: a script or a command without an INT trap ends with status 130, and one with a trap
+    /// runs it and goes on. In an interactive session `cancel` first drops the input queued
+    /// before it, and the session then reads its next command. At the prompt `cancel` sends no
+    /// signal: it drops the input queued before it and the unfinished command, and `$?` becomes
+    /// 130, as in bash without an INT trap.
+    /// `end-of-input` ends the foreground command's input once; at the prompt it ends the
+    /// session (see [`Session::interact`]). Without control items nothing but the time limit
     /// stops a script.
-    pub fn set_stop_request(&mut self, stop: impl Future<Output = ()> + 'static) {
-        self.stop_request = Some(Box::pin(stop));
+    pub fn set_control(&mut self, items: impl futures::Stream<Item = ControlItem> + 'static) {
+        self.control = Some(Box::pin(items));
     }
 
     /// Sets `$0`, as `bash -c SCRIPT NAME` does.
@@ -524,6 +533,11 @@ impl Session {
                 use std::io::Write as _;
                 let _ = params.stderr(&self.shell).write_all(diagnostic.as_bytes());
                 Ok(brush_core::ExecutionResult::new(status))
+            }
+            Work::Cancelled => {
+                use std::io::Write as _;
+                let _ = params.stderr(&self.shell).write_all(b"\n");
+                Ok(brush_core::ExecutionResult::new(130))
             }
         }
     }
@@ -753,8 +767,9 @@ impl Session {
             brush_core::execution::process::Dispositions::from_traps(self.shell.traps());
         let completed = std::cell::Cell::new(false);
         let time_limit = self.time_limit;
-        // Taken before the script borrows the session for as long as it runs.
-        let stop_request = self.stop_request.take();
+        // Taken before the script borrows the session for as long as it runs. An interactive
+        // session follows its control items itself, also at the prompt.
+        let control = self.control.take();
         // A session's input that hangs up stops the command that runs, as a terminal's hang-up
         // does; the shell's own exit, which runs its EXIT trap, is not stopped.
         let hang_up = self.input.as_ref().filter(|_| !self.ended).map(
@@ -762,7 +777,7 @@ impl Session {
                 Box::pin(input.clone().hang_up_seen())
             },
         );
-        // Registered before its first turn, so a stop request that is already there ends it.
+        // Registered before its first turn, so a cancel that is already there ends it.
         let process = brush_core::execution::process::NumberedProcess::register(
             &table,
             table.shell_pid(),
@@ -811,11 +826,24 @@ impl Session {
             }
             result
         };
+        let followed = table.clone();
+        let script = async {
+            let Some(items) = control else {
+                return script.await;
+            };
+            // The control items are polled first, so a cancel that is already there reaches the
+            // script before its first turn.
+            let follow = control::follow(items, followed, None);
+            match futures::future::select(std::pin::pin!(follow), std::pin::pin!(script)).await {
+                futures::future::Either::Left((never, _)) => match never {},
+                futures::future::Either::Right((result, _)) => result,
+            }
+        };
         let stopped = std::cell::Cell::new(None);
-        let result = match (time_limit, stop_request, hang_up) {
-            (None, None, None) => script.await,
-            (limit, request, hang_up) => {
-                let watchdog = stop_when_due(&table, services, limit, request, hang_up, &stopped);
+        let result = match (time_limit, hang_up) {
+            (None, None) => script.await,
+            (limit, hang_up) => {
+                let watchdog = stop_when_due(&table, services, limit, hang_up, &stopped);
                 // The watchdog is polled first, so its waits start before anything the script
                 // does. Once one is due, the script is stopped before it runs further, live
                 // and on replay alike.
@@ -835,10 +863,6 @@ impl Session {
                 let seconds = time_limit.unwrap_or_default().as_secs_f64();
                 log::warn!("the call exceeded its {seconds} s time limit");
                 Ok(brush_core::ExecutionResult::new(TIMED_OUT))
-            }
-            Some(Stop::Request) => {
-                log::info!("the call was stopped on its caller's request");
-                Ok(brush_core::ExecutionResult::new(INTERRUPTED))
             }
             // A shell that traps HUP outlives the hang-up and ends at the end of its input.
             Some(Stop::HangUp) if completed.get() => {
@@ -993,6 +1017,9 @@ enum Work<'a> {
     /// A session's line that validation refused: its diagnostic goes to the shell's descriptor
     /// 2, which `exec 2>&1` may have moved, as in bash, and `$?` becomes `status`.
     Refused { diagnostic: &'a str, status: u8 },
+    /// A cancel at a session's prompt: a newline goes to the shell's descriptor 2, as bash starts
+    /// a new line after `^C`, and `$?` becomes 130.
+    Cancelled,
 }
 
 /// The status of a session whose input hung up: a shell that SIGHUP ended.
@@ -1003,32 +1030,25 @@ const HUNG_UP: u8 = 128 + 1;
 #[cfg(target_arch = "wasm32")]
 const TIMED_OUT: u8 = 124;
 
-/// The exit code of a script stopped on its caller's request, as a shell reports SIGINT.
-#[cfg(target_arch = "wasm32")]
-const INTERRUPTED: u8 = 130;
-
 /// Why the watchdog stopped the script.
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
     TimeLimit,
-    Request,
     HangUp,
 }
 
-/// Waits for the time limit, the caller's stop request or the hang-up of a session's input, then
-/// stops the script (process `$$`) and every process it started: TERM for the limit as
-/// `timeout(1)` does, INT for a request and HUP for a hang-up as a terminal does, and KILL a
-/// second later. A script that still runs a second after that (its
-/// EXIT trap, which runs after the signal) is abandoned when this ends. The limit's timer is
-/// created first, then the request is polled; each second of grace is a timer created only once
-/// the wait before it has ended.
+/// Waits for the time limit or the hang-up of a session's input, then stops the script (process
+/// `$$`) and every process it started: TERM for the limit as `timeout(1)` does, HUP for a
+/// hang-up as a terminal does, and KILL a second later. A script that still runs a second after
+/// that (its EXIT trap, which runs after the signal) is abandoned when this ends. The limit's
+/// timer is created first, then the hang-up is polled; each second of grace is a timer created
+/// only once the wait before it has ended.
 #[cfg(target_arch = "wasm32")]
 async fn stop_when_due(
     table: &brush_core::process_table::ProcessTable,
     services: crate::ExecutionServices,
     limit: Option<std::time::Duration>,
-    request: Option<futures::future::LocalBoxFuture<'static, ()>>,
     hang_up: Option<futures::future::LocalBoxFuture<'static, ()>>,
     stopped: &std::cell::Cell<Option<Stop>>,
 ) {
@@ -1040,32 +1060,20 @@ async fn stop_when_due(
             None => std::future::pending().await,
         }
     };
-    let request = async {
-        match request {
-            Some(request) => request.await,
-            None => std::future::pending().await,
-        }
-    };
     let hang_up = async {
         match hang_up {
             Some(hang_up) => hang_up.await,
             None => std::future::pending().await,
         }
     };
-    let cause = async {
-        match futures::future::select(std::pin::pin!(request), std::pin::pin!(hang_up)).await {
-            Either::Left(_) => Stop::Request,
-            Either::Right(_) => Stop::HangUp,
-        }
-    };
-    let cause = match futures::future::select(std::pin::pin!(timer), std::pin::pin!(cause)).await {
+    let cause = match futures::future::select(std::pin::pin!(timer), std::pin::pin!(hang_up)).await
+    {
         Either::Left(_) => Stop::TimeLimit,
-        Either::Right((cause, _)) => cause,
+        Either::Right(_) => Stop::HangUp,
     };
     stopped.set(Some(cause));
     let signal = match cause {
         Stop::TimeLimit => signals::TERM,
-        Stop::Request => signals::INT,
         Stop::HangUp => signals::HUP,
     };
     // A time limit stops a session's shell too, which otherwise ignores TERM for itself.
@@ -1367,9 +1375,9 @@ async fn forward(stdout: &LiveStream, stderr: &LiveStream, output: &mut impl Ses
 mod end_of_run_tests {
     use std::{cell::RefCell, time::Duration};
 
-    use futures::future::LocalBoxFuture;
+    use futures::{StreamExt, future::LocalBoxFuture};
 
-    use super::Session;
+    use super::{ControlItem, Session};
 
     thread_local! {
         /// Every durable sleep the shell asked for.
@@ -1518,7 +1526,7 @@ mod end_of_run_tests {
         assert_eq!(sleeps, [LIMIT]);
     }
 
-    /// What a run with a stop request returned, and the sleeps it asked for.
+    /// What a run with control items returned, and the sleeps it asked for.
     struct Outcome {
         code: u8,
         stdout: String,
@@ -1527,10 +1535,10 @@ mod end_of_run_tests {
         sleeps: Vec<Duration>,
     }
 
-    /// Runs `script` with a stop request, and with a time limit if one is given.
-    fn run_stopped(
+    /// Runs `script` with the control items `control`, and with a time limit if one is given.
+    fn run_controlled(
         script: &str,
-        stop: impl Future<Output = ()> + 'static,
+        control: impl futures::Stream<Item = ControlItem> + 'static,
         limit: Option<Duration>,
     ) -> Outcome {
         SLEEPS.with_borrow_mut(Vec::clear);
@@ -1549,7 +1557,7 @@ mod end_of_run_tests {
             if let Some(limit) = limit {
                 session.set_time_limit(limit);
             }
-            session.set_stop_request(stop);
+            session.set_control(control);
             session.run(script).await
         }));
         Outcome {
@@ -1561,80 +1569,89 @@ mod end_of_run_tests {
         }
     }
 
-    /// A stop request that comes `delay` after the script starts.
-    async fn stop_after(delay: Duration) {
-        tokio::time::sleep(delay).await;
+    /// A `cancel` that comes `delay` after the script starts, and nothing after it.
+    fn cancel_after(delay: Duration) -> impl futures::Stream<Item = ControlItem> {
+        futures::stream::once(async move {
+            tokio::time::sleep(delay).await;
+            ControlItem::Cancel
+        })
+        .chain(futures::stream::pending())
     }
 
-    const STOP: Duration = Duration::from_millis(50);
+    const CANCEL: Duration = Duration::from_millis(50);
     const SECOND: Duration = Duration::from_secs(1);
 
-    /// A stop request ends a script that waits, with INT: status 130, as a shell reports SIGINT,
-    /// what the script wrote so far, and no note on stderr.
+    /// A cancel ends a script that waits, with INT: status 130, as a shell reports SIGINT, what
+    /// the script wrote so far, nothing after it, and no note on stderr.
     #[test]
-    fn a_stop_request_ends_a_waiting_script() {
-        let run = run_stopped("echo start; sleep 300; echo end", stop_after(STOP), None);
+    fn a_cancel_ends_a_waiting_script() {
+        let run = run_controlled(
+            "echo start; sleep 100; echo after",
+            cancel_after(CANCEL),
+            None,
+        );
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
             (130, "start\n", "")
         );
     }
 
-    /// It reaches a loop of commands that never wait too, as the time limit does.
+    /// It reaches a loop of commands that never wait too, as the time limit does, and needs no
+    /// KILL after it: no grace timer.
     #[test]
-    fn a_stop_request_ends_a_script_that_computes() {
+    fn a_cancel_ends_a_script_that_computes() {
         for script in [
             "echo start; while :; do x=1; done",
             "echo start; while [[ 1 ]]; do x=$((x+1)); done",
             "echo start; for ((;;)); do :; done",
         ] {
-            let run = run_stopped(script, stop_after(STOP), None);
+            let run = run_controlled(script, cancel_after(CANCEL), None);
             assert_eq!(run.code, 130, "{script}");
             assert_eq!(run.stdout, "start\n", "{script}");
             assert_eq!(run.stderr, "", "{script}");
-            // No time limit, so the only timer is the second of grace that follows the INT.
-            assert_eq!(run.sleeps, [SECOND], "{script}");
+            assert!(run.sleeps.is_empty(), "{script}: {:?}", run.sleeps);
         }
     }
 
-    /// A script that ignores INT is killed a second later, and the status is still 130.
+    /// A script that ignores INT runs on: a cancel is a signal, not a kill. Only the time limit
+    /// stops it.
     #[test]
-    fn a_script_that_ignores_the_stop_is_killed() {
-        let run = run_stopped(
+    fn a_script_that_ignores_the_cancel_runs_to_its_time_limit() {
+        let run = run_controlled(
             "trap '' INT; echo start; while :; do :; done",
-            stop_after(STOP),
-            None,
+            cancel_after(CANCEL),
+            Some(LIMIT),
         );
-        assert_eq!((run.code, run.stdout.as_str()), (130, "start\n"));
-        assert_eq!(run.sleeps, [SECOND, SECOND]);
+        assert_eq!((run.code, run.stdout.as_str()), (124, "start\n"));
+        assert_eq!(run.stderr, "bash: the call exceeded its 0.2 s time limit\n");
     }
 
-    /// A script that catches INT runs its handler at once, also while a `sleep` is in front: the
-    /// INT goes to everything the script started, as Ctrl+C at a terminal does, so the `sleep`
-    /// ends and the handler follows it. The script ends by itself, before the KILL, and the
-    /// status is 130 whatever the handler does.
+    /// A script that catches INT runs its trap, as `bash -c` does when Ctrl+C reaches it: the INT
+    /// also ends the `sleep` in front, the trap runs, and the script goes on to its own status.
     #[test]
-    fn a_script_that_catches_the_stop() {
-        let run = run_stopped(
-            "trap 'echo caught' INT; echo start; sleep 300",
-            stop_after(STOP),
+    fn a_script_that_catches_the_cancel_runs_its_trap_and_goes_on() {
+        let run = run_controlled(
+            "trap 'echo cleanup' INT; echo start; sleep 100; echo after",
+            cancel_after(CANCEL),
             None,
         );
-        assert_eq!((run.code, run.stdout.as_str()), (130, "start\ncaught\n"));
-        assert_eq!(run.sleeps, [Duration::from_secs(300), SECOND]);
+        assert_eq!(
+            (run.code, run.stdout.as_str()),
+            (0, "start\ncleanup\nafter\n")
+        );
 
-        let run = run_stopped(
-            "trap 'echo caught; exit 3' INT; echo start; sleep 300",
-            stop_after(STOP),
+        let run = run_controlled(
+            "trap 'echo cleanup; exit 3' INT; echo start; sleep 100; echo after",
+            cancel_after(CANCEL),
             None,
         );
-        assert_eq!((run.code, run.stdout.as_str()), (130, "start\ncaught\n"));
+        assert_eq!((run.code, run.stdout.as_str()), (3, "start\ncleanup\n"));
     }
 
-    /// A caller that never asks for a stop gets the script's own result.
+    /// A caller that never cancels gets the script's own result.
     #[test]
-    fn a_stop_request_that_never_comes_changes_nothing() {
-        let run = run_stopped("echo a; echo b", std::future::pending(), None);
+    fn a_cancel_that_never_comes_changes_nothing() {
+        let run = run_controlled("echo a; echo b", futures::stream::pending(), None);
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
             (0, "a\nb\n", "")
@@ -1642,11 +1659,11 @@ mod end_of_run_tests {
         assert!(run.sleeps.is_empty());
     }
 
-    /// The run does not wait for a stop request once its script has ended.
+    /// The run does not wait for a cancel once its script has ended.
     #[test]
-    fn a_stop_after_the_script_ended_changes_nothing() {
+    fn a_cancel_after_the_script_ended_changes_nothing() {
         let started = std::time::Instant::now();
-        let run = run_stopped("echo done", stop_after(2 * SECOND), None);
+        let run = run_controlled("echo done", cancel_after(2 * SECOND), None);
         assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
@@ -1654,40 +1671,48 @@ mod end_of_run_tests {
         );
     }
 
-    /// A stop request that is already there when the script starts ends it before it runs
-    /// anything, as a signal ends a process that has not had its first turn.
+    /// A cancel that is already there when the script starts ends it before it runs anything,
+    /// as a signal ends a process that has not had its first turn.
     #[test]
-    fn a_stop_before_the_script_starts_ends_it_at_once() {
-        let run = run_stopped("echo start; sleep 300", std::future::ready(()), None);
+    fn a_cancel_before_the_script_starts_ends_it_at_once() {
+        let run = run_controlled(
+            "echo start; sleep 300",
+            futures::stream::iter([ControlItem::Cancel]),
+            None,
+        );
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
             (130, "", "")
         );
-        assert_eq!(run.sleeps, [SECOND]);
+        assert!(run.sleeps.is_empty());
     }
 
-    /// A stopped run still says where its script was, so the caller can continue there.
+    /// A cancelled run still says where its script was, so the caller can continue there.
     #[test]
-    fn a_stopped_script_reports_its_directory() {
-        let run = run_stopped("cd /tmp; sleep 300", stop_after(STOP), None);
+    fn a_cancelled_script_reports_its_directory() {
+        let run = run_controlled("cd /tmp; sleep 300", cancel_after(CANCEL), None);
         assert_eq!((run.code, run.cwd.as_str()), (130, "/tmp"));
     }
 
-    /// A time limit and a stop request due at the same moment end as the time limit does. The
-    /// limit's timer is created before the request is first polled, so it is due no later than a
-    /// request with the same delay, and the limit is checked first.
+    /// A time limit and a cancel due at the same moment end as the time limit does. The limit's
+    /// timer is created before the control items are first polled, so it is due no later than a
+    /// cancel with the same delay, and the limit is checked first.
     #[test]
     fn the_time_limit_wins_when_both_are_due() {
-        let run = run_stopped("echo start; sleep 30", stop_after(LIMIT), Some(LIMIT));
+        let run = run_controlled("echo start; sleep 30", cancel_after(LIMIT), Some(LIMIT));
         assert_eq!((run.code, run.stdout.as_str()), (124, "start\n"));
         assert_eq!(run.stderr, "bash: the call exceeded its 0.2 s time limit\n");
     }
 
-    /// A background job ignores INT, as in bash, so the stop leaves it to the end of the run,
+    /// A background job ignores INT, as in bash, so the cancel leaves it to the end of the run,
     /// which stops and reports it as after any other script.
     #[test]
-    fn a_stop_leaves_background_jobs_to_the_end_of_run() {
-        let run = run_stopped("sleep 300 & echo start; sleep 300", stop_after(STOP), None);
+    fn a_cancel_leaves_background_jobs_to_the_end_of_run() {
+        let run = run_controlled(
+            "sleep 300 & echo start; sleep 300",
+            cancel_after(CANCEL),
+            None,
+        );
         assert_eq!((run.code, run.stdout.as_str()), (130, "start\n"));
         assert_eq!(
             run.stderr,
@@ -1756,7 +1781,7 @@ mod end_of_run_tests {
     fn a_hang_up_stops_the_command_that_runs() {
         let (status, stdout) = interact(
             b"trap 'echo bye' EXIT\nsleep 300; echo never\necho never\n",
-            hang_up_after(STOP),
+            hang_up_after(HANG_UP),
             None,
         );
         assert_eq!(status, 129);
@@ -1770,6 +1795,8 @@ mod end_of_run_tests {
             Duration::from_secs(300)
         );
     }
+
+    const HANG_UP: Duration = Duration::from_millis(50);
 
     /// A caller that hangs up the session's input `delay` after the session starts.
     fn hang_up_after(
@@ -1789,7 +1816,7 @@ mod end_of_run_tests {
     fn a_shell_that_traps_hup_outlives_the_hang_up() {
         let (status, stdout) = interact(
             b"trap 'echo hup' HUP; trap 'echo bye' EXIT\nsleep 300; echo x\necho never\n",
-            hang_up_after(STOP),
+            hang_up_after(HANG_UP),
             None,
         );
         assert_eq!((status, stdout.as_str()), (129, "hup\nx\nbye\n"));
@@ -1800,7 +1827,7 @@ mod end_of_run_tests {
     fn a_hang_up_during_the_exit_trap_does_not_run_it_again() {
         let (status, stdout) = interact(
             b"trap 'sleep 300; echo bye' EXIT\nexit\n",
-            hang_up_after(STOP),
+            hang_up_after(HANG_UP),
             None,
         );
         assert_eq!((status, stdout.as_str()), (129, ""));
@@ -1820,7 +1847,7 @@ mod end_of_run_tests {
             &b"trap 'echo bye' EXIT\nPS2='$(sleep 300)'\necho 'open\n"[..],
         ] {
             let started = std::time::Instant::now();
-            let (status, stdout) = interact(input, hang_up_after(STOP), None);
+            let (status, stdout) = interact(input, hang_up_after(HANG_UP), None);
             assert!(started.elapsed() < 30 * SECOND, "{:?}", started.elapsed());
             assert_eq!((status, stdout.as_str()), (129, "bye\n"));
         }
