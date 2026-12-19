@@ -1241,7 +1241,7 @@ test "dropping an observer with an in-flight get defers raw disposal through com
           get: async fn() {
             ignore(started_promise.complete(()))
             release.get()
-            Err(@underlying.UnderlyingError::InternalError("terminal"))
+            Err(@types.RpcError::RemoteInternalError("terminal"))
           },
           stdout: None,
           stderr: None,
@@ -1276,8 +1276,8 @@ test "underlying terminals retain cancellation and resource exhaustion across co
   run_component_async(async fn() {
     for
       error in [
-        @underlying.UnderlyingError::Cancelled,
-        @underlying.UnderlyingError::ResourceExhausted("quota"),
+        @types.RpcError::Cancelled("underlying invocation was cancelled"),
+        @types.RpcError::ResourceExhausted("quota"),
       ] {
       let gets = Ref(0)
       let drops = Ref(0)
@@ -1317,7 +1317,7 @@ test "underlying terminals retain cancellation and resource exhaustion across co
         ignore(release_promise.complete(()))
         let expected : Result[Unit, ToolInvokeError[RawCustomToolError]] = match
           error {
-          @underlying.UnderlyingError::Cancelled => Err(Cancelled)
+          @types.RpcError::Cancelled(message) => Err(Cancelled(message))
           _ => Err(ResourceExhausted("quota"))
         }
         assert_eq(first.wait(), expected)
@@ -1329,7 +1329,7 @@ test "underlying terminals retain cancellation and resource exhaustion across co
       assert_eq(cancellations.val, 0)
     }
     assert_eq(
-      encode_tool_error(Cancelled),
+      encode_tool_error(Cancelled("underlying invocation was cancelled")),
       @types.ToolError::ConstraintViolation(
         "underlying invocation was cancelled",
       ),
@@ -1364,7 +1364,7 @@ test "cancelling one waiter preserves shared typed and raw observation" {
                 if successful {
                   Ok({ result: None, stdout: None, stderr: None, })
                 } else {
-                  Err(@underlying.UnderlyingError::ResourceExhausted("quota"))
+                  Err(@types.RpcError::ResourceExhausted("quota"))
                 }
               },
               stdout: None,

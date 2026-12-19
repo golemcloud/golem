@@ -65,8 +65,8 @@ const INVOCATION_REJECTED_FN: &str = "golem::tool::internal::invocation-rejected
 const PRODUCER_GATE_WINDOW: Duration = Duration::from_millis(200);
 /// How long a test waits for the result of a tool call whose body is cancelled.
 const CANCELLED_CALL_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the replayed caller must not claim its receive while the body's receive is held.
-const CLAIM_ORDER_WINDOW: Duration = Duration::from_secs(5);
+/// How long reconstruction must stay pending while the body's receive claim is held.
+const RECONSTRUCTION_WINDOW: Duration = Duration::from_secs(5);
 /// How long the native veto test watches the executing native tool keep its owner loaded.
 const VETO_WINDOW: Duration = Duration::from_secs(3);
 /// How often the native veto test samples the owner during [`VETO_WINDOW`].
@@ -650,7 +650,7 @@ async fn assert_uploaded_middleware_stays_uninstalled(
         uninstalled,
         [
             "leaf(sync-uninstalled)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "leaf(async-uninstalled)",
         ],
         "uploaded discoverable middleware metadata must not install itself"
@@ -678,7 +678,7 @@ async fn assert_chain_dispatches_in_all_modes(
         results,
         [
             "transform-out(leaf(typed-prefix[first,second](transform-in(sync-dispatch))))",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "transform-out(leaf(typed-prefix[first,second](transform-in(async-dispatch))))",
         ]
     );
@@ -774,7 +774,7 @@ async fn assert_redeployed_short_circuit_applies(
         after_redeployment,
         [
             "short(sync-redeployed)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "short(async-redeployed)",
         ]
     );
@@ -1549,7 +1549,10 @@ async fn cancel_body_while_receive_is_open(
     let result = within(CANCELLED_CALL_TIMEOUT, "the cancelled tool call", call)
         .await???
         .into_typed::<String>()?;
-    assert_eq!(result, "open-call-held:Err(ToolRpcError::Cancelled):None");
+    assert_eq!(
+        result,
+        "open-call-held:Err(RpcError::Cancelled(\"tool invocation cancelled\")):None"
+    );
 
     let live = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
     assert_cancelled_open_call_history(&live, body, open_call);
@@ -1574,10 +1577,8 @@ async fn cancel_body_while_receive_is_open(
     })
 }
 
-/// During the first replay, holds the body's receive and checks that the caller does not claim
-/// its own receive, which follows the body's `Cancelled`, within [`CLAIM_ORDER_WINDOW`]; then
-/// releases the body's receive and lets the caller claim its receive. Fails when `probe`, the
-/// fresh invocation that drives the replay, ends first.
+/// Holds the body's receive during the first replay. Other owners may claim later Starts,
+/// but the fresh invocation cannot finish until reconstruction claims the body's receive.
 async fn hold_body_receive_during_replay<F>(
     probe: &mut F,
     body_receive: &mut ReplayAdmissionGateHandle,
@@ -1599,35 +1600,15 @@ where
              {result:?}"
         ),
     }
+    caller_receive.release();
     tokio::select! {
-        entered = tokio::time::timeout(CLAIM_ORDER_WINDOW, caller_receive.entered()) => {
-            if entered.is_ok() {
-                anyhow::bail!(
-                    "the replayed caller claimed its receive, which follows the body's \
-                     Cancelled, before the body claimed its in-flight receive"
-                );
-            }
-        }
+        _ = tokio::time::sleep(RECONSTRUCTION_WINDOW) => {}
         result = &mut *probe => anyhow::bail!(
             "the fresh invocation ended while the body's in-flight receive was held: \
              {result:?}"
         ),
     }
     body_receive.release();
-    tokio::select! {
-        entered = within(
-            SETTLE_TIMEOUT,
-            "the replayed caller to claim its receive after the body's receive was released",
-            caller_receive.entered(),
-        ) => {
-            entered?;
-        }
-        result = &mut *probe => anyhow::bail!(
-            "the fresh invocation ended before the replayed caller claimed its receive: \
-             {result:?}"
-        ),
-    }
-    caller_receive.release();
     Ok(())
 }
 
@@ -1844,7 +1825,7 @@ async fn overlapping_middleware_exposes_public_ancestry_across_replay(
         results,
         [
             "overlapping[leaf(overlap-left(sync-overlap))|leaf(overlap-right(sync-overlap))]",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "overlapping[leaf(overlap-left(async-overlap))|leaf(overlap-right(async-overlap))]",
         ]
     );
@@ -1906,7 +1887,7 @@ async fn overlapping_middleware_exposes_public_ancestry_across_replay(
         after_redeployment,
         [
             "short(sync-redeployed)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "short(async-redeployed)",
         ]
     );
@@ -2733,6 +2714,77 @@ async fn typed_tool_input_stream_is_durable_through_universal_and_nonidentity_mi
     assert!(caller_checkpoints.try_next().is_none());
     drop(provider_checkpoints);
     drop(caller_checkpoints);
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn rejected_tool_calls_close_unread_typed_input_streams_after_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment());
+    let agent = agent_key!(CALLER_AGENT_TYPE, "rejected-typed-input");
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
+        .await?;
+    for missing_tool in [true, false] {
+        let closed: bool = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.caller,
+                &agent,
+                "reject_typed_input",
+                data_value!(missing_tool),
+            )
+            .await?
+            .into_typed()?;
+        assert!(
+            closed,
+            "rejected input writer must observe consumer closure"
+        );
+    }
+    let live = fixture
+        .executor
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?;
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        replay_probe(&fixture.executor, &fixture.caller, &agent).await?,
+        "replayed"
+    );
+    let replayed = fixture
+        .executor
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        &replayed[..live.len()],
+        live.as_slice(),
+        "rejected input replay changed its history"
+    );
+    let retained_end = live.last().expect("recorded rejections").oplog_index;
+    assert!(
+        replayed[live.len()..]
+            .iter()
+            .all(|entry| match &entry.entry {
+                PublicOplogEntry::End(end) => end.start_index > retained_end,
+                PublicOplogEntry::Cancelled(cancel) => cancel.start_index > retained_end,
+                _ => true,
+            }),
+        "replay appended a replacement terminal for a recorded call"
+    );
     Ok(())
 }
 

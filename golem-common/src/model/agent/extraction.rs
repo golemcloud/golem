@@ -464,7 +464,7 @@ async fn discover_agent_types(
     func: Func,
 ) -> anyhow::Result<Vec<AgentTypeSchema>> {
     let typed_func = func
-        .typed::<(), (Result<Vec<wire::AgentType>, wire::AgentError>,)>(&mut *store)
+        .typed::<(), (Result<Vec<wire::AgentType>, schema_wire::AgentError>,)>(&mut *store)
         .map_err(|e| {
             anyhow::anyhow!(
         "The component's golem:agent/guest interface does not match the expected type signature. \

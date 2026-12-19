@@ -4,7 +4,7 @@ use golem_rust::agentic::{
     pump_tool_stdin, spawn_local,
 };
 use golem_rust::golem_agentic::golem::agent::host as agent_host;
-use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure, ToolRpc};
+use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure};
 use golem_rust::permissions::{self, PermissionCard};
 use golem_rust::quota::QuotaToken;
 use golem_rust::schema::wit::direct::{
@@ -24,7 +24,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
+#[path = "../../../tool-streaming/rust-caller/src/nested_call.rs"]
+mod nested_call;
 mod wallet_recovery;
+use nested_call::{NestedRpc, Rpc as ToolRpc};
 
 const MARKER: &[u8] = b"marker:";
 
@@ -1454,26 +1457,30 @@ fn nested_input(bytes: Vec<u8>) -> InputStream {
     reader
 }
 
-fn launch_retained_crash_child() {
-    ToolRpc::create("streaming")
-        .expect("tool RPC creation failed")
-        .invoke(
-            &["run".to_string()],
-            raw_run_input("hold-capable-terminal-child"),
-            Some(pump_tool_stdin(nested_input(Vec::new()))),
-        )
-        .expect("launch retained incapable crash-checkpoint child");
+async fn launch_retained_crash_child() {
+    drop(
+        ToolRpc::create("streaming")
+            .expect("tool RPC creation failed")
+            .start_stdout_drained(
+                &["run".to_string()],
+                raw_run_input("hold-capable-terminal-child"),
+                Some(pump_tool_stdin(nested_input(Vec::new()))),
+            )
+            .await,
+    );
 }
 
-fn launch_atomic_idempotency_child() {
-    ToolRpc::create("streaming")
-        .expect("tool RPC creation failed")
-        .invoke(
-            &["run".to_string()],
-            raw_run_input("atomic-idempotency-child"),
-            Some(pump_tool_stdin(nested_input(Vec::new()))),
-        )
-        .expect("launch atomic idempotency child");
+async fn launch_atomic_idempotency_child() {
+    drop(
+        ToolRpc::create("streaming")
+            .expect("tool RPC creation failed")
+            .start_stdout_drained(
+                &["run".to_string()],
+                raw_run_input("atomic-idempotency-child"),
+                Some(pump_tool_stdin(nested_input(Vec::new()))),
+            )
+            .await,
+    );
 }
 
 async fn send_idempotent_effect() {
@@ -1662,7 +1669,7 @@ async fn run_nested_open_stdin_wait(
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
     let (writer, nested_stdin, closed) = tool_host::create_stdin();
     let (nested_target, mut nested_stdout) = tool_host::create_output();
-    let nested = rpc.async_invoke_and_await(
+    let nested = rpc.start_nested(
         &["run".to_string()],
         raw_run_input("marker-echo"),
         Some(nested_stdin),
@@ -1689,7 +1696,7 @@ async fn run_nested_open_stdin_wait(
         output
     };
     let ((cause, ()), echoed, nested_result) =
-        ((closed.wait(), writes).join(), echoed, nested.get())
+        ((closed.wait(), writes).join(), echoed, nested.observe())
             .join()
             .await;
     nested_result.expect("nested marker-echo result");
@@ -1710,13 +1717,14 @@ async fn run_nested_capable_parent_end(
 ) -> Result<StreamSummary, StreamingError> {
     let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
     let (nested_target, nested_stdout) = tool_host::create_output();
-    let nested = rpc.async_invoke_and_await(
+    let nested = rpc.start_nested(
         &["run-capable".to_string()],
         raw_capable_input("/nested-capable-parent-end.bin"),
         Some(golem_rust::agentic::pump_tool_stdin(stdin)),
         Some(nested_target),
         None,
     );
+    nested.started().await;
     drop(nested);
     drop(nested_stdout);
     let output_closed = !write_chunk(&mut stdout, b"nested-capable-started".to_vec()).await;
@@ -2658,10 +2666,10 @@ impl CapableStreaming for CapableStreamingImpl {
         } else if let Some(path) = path.strip_prefix("hold-terminal:") {
             write_owner_file(path, &bytes)
                 .expect("capable terminal checkpoint must share the owner filesystem");
-            launch_retained_crash_child();
+            launch_retained_crash_child().await;
             bytes.clone()
         } else if path == "atomic-idempotency-parent" {
-            launch_atomic_idempotency_child();
+            launch_atomic_idempotency_child().await;
             bytes.clone()
         } else {
             write_owner_file(&path, &bytes).expect("capable tool must share the owner filesystem");

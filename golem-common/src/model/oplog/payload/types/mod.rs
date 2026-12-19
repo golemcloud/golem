@@ -1149,6 +1149,12 @@ pub enum SerializableRpcError {
     RemoteAgentError {
         error: Box<crate::model::agent::AgentError>,
     },
+    RemoteToolError {
+        error: Box<crate::model::tool::SerializableToolError>,
+    },
+    ResourceExhausted {
+        details: String,
+    },
     Conflict {
         details: String,
     },
@@ -1232,6 +1238,21 @@ pub struct SerializableToolResultValue {
 #[desert(evolution())]
 pub struct SerializableToolStructuredResult {
     pub result: Option<SerializableToolResultValue>,
+}
+
+/// A handle observes the structured terminal without owning the invocation's attachments.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableInvocationOutput {
+    Agent(SchemaValue),
+    Tool(SerializableToolInvocationResult),
 }
 
 #[derive(

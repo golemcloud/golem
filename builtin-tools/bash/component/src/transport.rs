@@ -1,34 +1,7 @@
 use super::{CommandOutput, Invocation, MAX_ATTACHMENT_BYTES, OutputFailure, failure};
-use golem_rust::{
-    bindings::golem::tool::{host, streams},
-    schema::wit::wire::ToolRpcError,
-};
+use golem_rust::bindings::golem::tool::{host, streams};
 
 type OutputReader = wit_bindgen::StreamReader<Result<Vec<u8>, streams::ByteStreamFailure>>;
-
-/// Cancels an accepted tool operation if its caller disappears before the result arrives, for
-/// example when `kill` or the end of a `run` terminates the shell process that started it.
-/// Reader closure never reaches this: a bound tool writes its output only after completion.
-struct CancelOnDrop(Option<host::FutureInvokeResult>);
-
-impl CancelOnDrop {
-    async fn get(mut self) -> Result<host::InvocationResult, ToolRpcError> {
-        let result = match &self.0 {
-            Some(future) => future.get().await,
-            None => unreachable!("the guard holds its future until completion"),
-        };
-        self.0 = None;
-        result
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(future) = self.0.take() {
-            future.cancel();
-        }
-    }
-}
 
 pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> CommandOutput {
     let input = match golem_rust::encode_typed_schema_value(&call.input) {
@@ -72,12 +45,10 @@ pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> Command
         Ok::<_, streams::StreamWriteError>(())
     };
     // Every reader is drained in the same join as the terminal wait: an undrained one would stall
-    // the provider once its buffer fills.
+    // the provider once its buffer fills. Dropping this native async call cancels the nested
+    // operation when kill or the end of run terminates the owning shell process.
     let (terminal, pumped, (stdout, stdout_failure), (stderr, stderr_failure)) = futures::join!(
-        CancelOnDrop(Some(
-            rpc.async_invoke_and_await(&call.path, input, stdin, stdout, stderr)
-        ))
-        .get(),
+        rpc.invoke_and_await(call.path.clone(), input, stdin, stdout, stderr),
         pump,
         drain(reader),
         drain(error_reader)

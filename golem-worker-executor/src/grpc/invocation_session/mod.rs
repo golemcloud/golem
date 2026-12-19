@@ -79,6 +79,7 @@ use tonic::{Request, Response, Status};
 use tracing::Instrument;
 
 mod external_tool;
+pub(crate) use external_tool::admit_external_tool;
 
 pub(super) type InvocationSessionStream =
     Pin<Box<dyn Stream<Item = Result<InvocationResponse, Status>> + Send + 'static>>;

@@ -11,7 +11,12 @@ pub(all) enum ToolInvokeError[E] {
   ProtocolError(String)
   Denied(String)
   InternalError(String)
-  Cancelled
+  NotFound(String)
+  RemoteAgentError(@types.AgentError)
+  Conflict(String)
+  Cancelled(String)
+  CannotCancelRunning(String)
+  ReentrantCall(String)
   ResourceExhausted(String)
 }
 
@@ -38,7 +43,12 @@ pub fn[E, M] ToolInvokeError::map_tool(
     ProtocolError(message) => ProtocolError(message)
     Denied(message) => Denied(message)
     InternalError(message) => InternalError(message)
-    Cancelled => Cancelled
+    NotFound(message) => NotFound(message)
+    RemoteAgentError(error) => RemoteAgentError(error)
+    Conflict(message) => Conflict(message)
+    Cancelled(message) => Cancelled(message)
+    CannotCancelRunning(message) => CannotCancelRunning(message)
+    ReentrantCall(message) => ReentrantCall(message)
     ResourceExhausted(message) => ResourceExhausted(message)
   }
 }
@@ -63,14 +73,32 @@ pub struct UnderlyingTool {
 
 ///|
 priv struct UnderlyingObserver {
-  get : async () -> Result[
-    @toolCommon.InvocationResult,
-    @underlying.UnderlyingError,
-  ]
+  get : async () -> Result[@toolCommon.InvocationResult, @types.RpcError]
   stdout : @async-core.Stream[Byte]?
   stderr : @async-core.Stream[Byte]?
   cancel : () -> Unit
   drop : () -> Unit
+}
+
+///|
+fn[E] decode_underlying_rpc_error(
+  error : @types.RpcError,
+  decode_tool : (@types.ToolError) -> ToolInvokeError[E],
+) -> ToolInvokeError[E] {
+  match error {
+    ProtocolError(message) => ProtocolError(message)
+    Denied(message) => Denied(message)
+    NotFound(message) => NotFound(message)
+    RemoteInternalError(message) => InternalError(message)
+    RemoteAgentError(error) =>
+      RemoteAgentError(@model.sanitize_agent_error(error))
+    RemoteToolError(error) => decode_tool(error)
+    Conflict(message) => Conflict(message)
+    Cancelled(message) => Cancelled(message)
+    CannotCancelRunning(message) => CannotCancelRunning(message)
+    ReentrantCall(message) => ReentrantCall(message)
+    ResourceExhausted(message) => ResourceExhausted(message)
+  }
 }
 
 ///|
@@ -236,7 +264,7 @@ fn new_underlying_tool(
             }
             structured
           })
-          .map_err(error => @underlying.UnderlyingError::ToolError(error))
+          .map_err(error => @types.RpcError::RemoteToolError(error))
         },
         stdout,
         stderr,
@@ -379,23 +407,16 @@ pub async fn[E] UnderlyingTool::invoke_with(
       }
       combined
     }
-    Err(@underlying.UnderlyingError::ToolError(error)) =>
+    Err(error) =>
       return Err(
-        decode_tool_error_with_ownership(
-          error,
-          decode_custom_error,
-          Some(self.ownership),
-        ),
+        decode_underlying_rpc_error(error, error => {
+          decode_tool_error_with_ownership(
+            error,
+            decode_custom_error,
+            Some(self.ownership),
+          )
+        }),
       )
-    Err(@underlying.UnderlyingError::ProtocolError(message)) =>
-      return Err(ProtocolError(message))
-    Err(@underlying.UnderlyingError::Denied(message)) =>
-      return Err(Denied(message))
-    Err(@underlying.UnderlyingError::InternalError(message)) =>
-      return Err(InternalError(message))
-    Err(@underlying.UnderlyingError::Cancelled) => return Err(Cancelled)
-    Err(@underlying.UnderlyingError::ResourceExhausted(message)) =>
-      return Err(ResourceExhausted(message))
   }
   match @toolCore.decode_invocation_result(wire_result) {
     Ok(result) => Ok(self.ownership.own_result(result))
@@ -491,23 +512,16 @@ pub async fn[T, E] UnderlyingTool::start_with(
             Ok(result) => project(self.ownership.own_result(result))
             Err(error) => Err(InvalidResult(error))
           }
-        Err(@underlying.UnderlyingError::ToolError(error)) =>
+        Err(error) =>
           Err(
-            decode_tool_error_with_ownership(
-              error,
-              decode_custom_error,
-              Some(self.ownership),
-            ),
+            decode_underlying_rpc_error(error, error => {
+              decode_tool_error_with_ownership(
+                error,
+                decode_custom_error,
+                Some(self.ownership),
+              )
+            }),
           )
-        Err(@underlying.UnderlyingError::ProtocolError(message)) =>
-          Err(ProtocolError(message))
-        Err(@underlying.UnderlyingError::Denied(message)) =>
-          Err(Denied(message))
-        Err(@underlying.UnderlyingError::InternalError(message)) =>
-          Err(InternalError(message))
-        Err(@underlying.UnderlyingError::Cancelled) => Err(Cancelled)
-        Err(@underlying.UnderlyingError::ResourceExhausted(message)) =>
-          Err(ResourceExhausted(message))
       }
     },
   })
@@ -577,10 +591,17 @@ pub fn encode_tool_error(
     Denied(message) => @types.ToolError::ConstraintViolation(message)
     InternalError(message) =>
       @types.ToolError::InvalidResult("internal error: \{message}")
-    Cancelled =>
-      @types.ToolError::ConstraintViolation(
-        "underlying invocation was cancelled",
-      )
+    NotFound(message)
+    | Conflict(message)
+    | CannotCancelRunning(message)
+    | ReentrantCall(message)
+    | Cancelled(message) => @types.ToolError::ConstraintViolation(message)
+    RemoteAgentError(error) => {
+      if error is @types.AgentError::CustomError(payload) {
+        @model.drop_wit_capabilities(payload.value)
+      }
+      @types.ToolError::InvalidResult("unexpected remote agent error")
+    }
     ResourceExhausted(message) =>
       @types.ToolError::ConstraintViolation(
         "underlying invocation exhausted resources: \{message}",

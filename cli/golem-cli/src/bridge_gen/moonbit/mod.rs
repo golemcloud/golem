@@ -448,10 +448,6 @@ impl MoonBitBridgeGenerator {
                         "\"golemcloud/golem_sdk/interface/golem/agent/common\" @common",
                     ),
                     (
-                        "@agentHost.",
-                        "\"golemcloud/golem_sdk/interface/golem/agent/host\" @agentHost",
-                    ),
-                    (
                         "@types.",
                         "\"golemcloud/golem_sdk/interface/golem/core/types\" @types",
                     ),
@@ -1453,7 +1449,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
             let encoded = guest_codec_source(self.encode_expr("value", &config.value_type, 0)?);
             writer.line(format!("let config_value = {encoded} catch {{"));
             writer.indent();
-            writer.line("error => raise @common.AgentError::InvalidInput(\"failed encoding agent config: \" + repr(error))");
+            writer.line("error => raise @types.AgentError::InvalidInput(\"failed encoding agent config: \" + repr(error))");
             writer.dedent();
             writer.line("}");
             let graph = SchemaGraph {
@@ -1465,7 +1461,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 emit_schema_graph_literal(&graph)
             ));
             writer.indent();
-            writer.line("error => raise @common.AgentError::InvalidInput(\"failed encoding agent config: \" + repr(error))");
+            writer.line("error => raise @types.AgentError::InvalidInput(\"failed encoding agent config: \" + repr(error))");
             writer.dedent();
             writer.line("}");
             let path = config
@@ -1515,7 +1511,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
             ));
             writer.indent();
             writer.line(format!(
-                "error => raise @common.AgentError::InvalidInput({} + repr(error))",
+                "error => raise @types.AgentError::InvalidInput({} + repr(error))",
                 moonbit_string_literal(&format!(
                     "{}.{context}: ",
                     self.agent_type.type_name.as_str()
@@ -1531,7 +1527,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 writer.line(format!("let f{idx} = {encoded} catch {{"));
                 writer.indent();
                 writer.line(format!(
-                    "error => raise @common.AgentError::InvalidInput({} + repr(error))",
+                    "error => raise @types.AgentError::InvalidInput({} + repr(error))",
                     moonbit_string_literal(&format!(
                         "{}.{context}: ",
                         self.agent_type.type_name.as_str()
@@ -1611,7 +1607,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 writer.line("let value = @model_host.schema_value_from_wit(tree) catch {");
                 writer.indent();
                 writer.line(format!(
-                    "error => raise @common.AgentError::InvalidType({} + repr(error))",
+                    "error => raise @types.AgentError::InvalidType({} + repr(error))",
                     moonbit_string_literal(&format!("{context}: "))
                 ));
                 writer.dedent();
@@ -1626,7 +1622,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 }
                 writer.indent();
                 writer.line(format!(
-                    "error => raise @common.AgentError::InvalidType({} + repr(error))",
+                    "error => raise @types.AgentError::InvalidType({} + repr(error))",
                     moonbit_string_literal(&format!("{context}: "))
                 ));
                 writer.dedent();
@@ -1637,7 +1633,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 writer.dedent();
                 writer.line("}");
                 writer.line(format!(
-                    "None => raise @common.AgentError::InvalidType({})",
+                    "None => raise @types.AgentError::InvalidType({})",
                     moonbit_string_literal(&format!("{context}: expected a value"))
                 ));
                 writer.dedent();
@@ -1664,7 +1660,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 writer.line("let value = @model_host.schema_value_from_wit(tree) catch {");
                 writer.indent();
                 writer.line(format!(
-                    "error => raise @common.AgentError::InvalidType({} + repr(error))",
+                    "error => raise @types.AgentError::InvalidType({} + repr(error))",
                     moonbit_string_literal(&format!("{context}: "))
                 ));
                 writer.dedent();
@@ -1672,7 +1668,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 writer.line(format!("try {{ {decode} }} catch {{"));
                 writer.indent();
                 writer.line(format!(
-                    "error => raise @common.AgentError::InvalidType({} + repr(error))",
+                    "error => raise @types.AgentError::InvalidType({} + repr(error))",
                     moonbit_string_literal(&format!("{context}: "))
                 ));
                 writer.dedent();
@@ -1680,7 +1676,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 writer.dedent();
                 writer.line("}");
                 writer.line(format!(
-                    "None => raise @common.AgentError::InvalidType({})",
+                    "None => raise @types.AgentError::InvalidType({})",
                     moonbit_string_literal(&format!("{context}: expected a value"))
                 ));
                 writer.dedent();
@@ -3799,6 +3795,74 @@ mod tests {
         let client = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
         assert!(!client.contains("pub(all) enum Multimodal0 {"));
         assert!(client.contains("pub(all) enum Multimodal1 {"));
+    }
+
+    #[test]
+    fn guest_errors_use_core_types_for_config_input_and_output() {
+        let agent_type = AgentTypeSchema {
+            kind: golem_common::schema::agent::AgentTypeKind::Regular,
+            type_name: AgentTypeName("ConfiguredCounter".to_string()),
+            description: String::new(),
+            source_language: "moonbit".to_string(),
+            schema: SchemaGraph::empty(),
+            constructor: AgentConstructorSchema {
+                name: None,
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![NamedField::user_supplied(
+                    "name",
+                    SchemaType::string(),
+                )]),
+            },
+            methods: vec![AgentMethodSchema {
+                name: "read".to_string(),
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![NamedField::user_supplied(
+                    "delta",
+                    SchemaType::s32(),
+                )]),
+                output_schema: OutputSchema::Single(Box::new(SchemaType::s64())),
+                http_endpoint: vec![],
+                read_only: None,
+            }],
+            dependencies: vec![],
+            mode: AgentMode::Durable,
+            serial: true,
+            http_mount: None,
+            snapshotting: Snapshotting::Disabled(Empty {}),
+            config: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                default_value: None,
+                path: vec!["limit".to_string()],
+                value_type: SchemaType::s64(),
+            }],
+            a2a: None,
+        };
+        let dir = TempDir::new().unwrap();
+        let target = Utf8Path::from_path(dir.path()).unwrap();
+        let mut generator = MoonBitBridgeGenerator::new_with_mode(
+            agent_type,
+            target,
+            true,
+            MoonBitBridgeMode::GuestWasmRpc,
+        )
+        .unwrap();
+        generator.generate().unwrap();
+
+        let client = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
+        let package = std::fs::read_to_string(target.join("client/moon.pkg")).unwrap();
+        assert!(
+            client.contains("@types.AgentError::InvalidInput(\"failed encoding agent config: ")
+        );
+        assert!(client.contains("@types.AgentError::InvalidInput(\"ConfiguredCounter.read: "));
+        assert!(client.contains("@types.AgentError::InvalidType(\"ConfiguredCounter.read: "));
+        assert!(client.contains("pub async fn ConfiguredCounterClient::trigger_read"));
+        assert!(client.contains("pub async fn ConfiguredCounterClient::schedule_read"));
+        assert!(!client.contains("@common.AgentError"));
+        assert!(!client.contains("@agentHost.RpcError"));
+        assert!(package.contains("golemcloud/golem_sdk/interface/golem/core/types\" @types"));
+        assert!(!package.contains("golemcloud/golem_sdk/interface/golem/agent/host"));
     }
 
     #[test]

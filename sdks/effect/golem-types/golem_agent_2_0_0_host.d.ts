@@ -119,11 +119,12 @@ declare module 'golem:agent/host@2.0.0' {
     status(): Promise<InvocationStatus>;
     /**
      * Awaits the result of the invocation, without starting, resuming or resubmitting it.
-     * The result is `none` for a `unit` output and `some(value)` for a `single` output.
+     * An agent result is `none` for a `unit` output and `some(value)` for a `single`
+     * output. A tool result retains its schema and any declared error payload.
      * Fails with `cancelled` when the invocation was cancelled before it started.
      * @throws RpcError
      */
-    await_(): Promise<SchemaValueTree | undefined>;
+    await_(): Promise<InvocationOutput>;
     /**
      * Withdraws the invocation if it has not started yet, and returns `true`.
      * Returns `false` when the invocation already finished or was already cancelled,
@@ -140,8 +141,9 @@ declare module 'golem:agent/host@2.0.0' {
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type PermissionCard = golemCore200Types.PermissionCard;
   export type InvocationId = golemCore200Types.InvocationId;
+  export type InvocationOutput = golemCore200Types.InvocationOutput;
+  export type RpcError = golemCore200Types.RpcError;
   export type Datetime = wasiClocks030SystemClock.Instant;
-  export type AgentError = golemAgent200Common.AgentError;
   export type AgentType = golemAgent200Common.AgentType;
   export type RegisteredAgentType = golemAgent200Common.RegisteredAgentType;
   export type TypedAgentConfigValue = golemAgent200Common.TypedAgentConfigValue;
@@ -160,61 +162,6 @@ declare module 'golem:agent/host@2.0.0' {
   } |
   {
     tag: 'internal-error'
-    val: string
-  };
-  /**
-   * Possible failures of an RPC call
-   */
-  export type RpcError =
-  /** Protocol level error */
-  {
-    tag: 'protocol-error'
-    val: string
-  } |
-  /** Access denied */
-  {
-    tag: 'denied'
-    val: string
-  } |
-  /** Target agent or function not found */
-  {
-    tag: 'not-found'
-    val: string
-  } |
-  /** Internal error on the remote side */
-  {
-    tag: 'remote-internal-error'
-    val: string
-  } |
-  /** The remote endpoint returned an agent-domain error */
-  {
-    tag: 'remote-agent-error'
-    val: AgentError
-  } |
-  /**
-   * A keyed create found an agent that already has the key, or the agent at the ID
-   * that a key derives has another key
-   */
-  {
-    tag: 'conflict'
-    val: string
-  } |
-  /** The awaited invocation was cancelled before it started */
-  {
-    tag: 'cancelled'
-    val: string
-  } |
-  /** A cancellation found the invocation already running */
-  {
-    tag: 'cannot-cancel-running'
-    val: string
-  } |
-  /**
-   * The call would wait for an invocation of its target that the call itself descends
-   * from, so it would never run. The call was not accepted, or was ended before it started
-   */
-  {
-    tag: 'reentrant-call'
     val: string
   };
   /**

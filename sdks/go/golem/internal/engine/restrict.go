@@ -25,7 +25,7 @@ import (
 
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Schema restrictions.

@@ -18,7 +18,9 @@
 //! under an identity type of its own, and each command with the same field-bound spec a Go tool is written with,
 //! mirroring the published metadata. The guest SDK then builds the canonical
 //! input record, invokes through tool RPC and decodes the result exactly as for
-//! a tool declared in Go, so the generator emits no codec:
+//! a tool declared in Go, so the generator emits no codec. Command values also
+//! expose Trigger, Schedule and Invocation, returning typed golem.Invocation
+//! handles through that same runtime:
 //!
 //! ```go
 //! res, err := vcs.Commit.Call(func(a *vcs.CommitArgs) { a.Message = "fix" })
@@ -321,6 +323,9 @@ impl GoToolBridgeGenerator {
         } else {
             format!("{var} {}", lower_first(summary))
         });
+        writer.doc(&format!(
+            "{var}.Trigger and {var}.Schedule return typed invocation handles; {var}.Invocation rebuilds a handle from its ID."
+        ));
         let outputs = [("Stdout", &body.stdout), ("Stderr", &body.stderr)]
             .into_iter()
             .filter_map(|(method, spec)| {

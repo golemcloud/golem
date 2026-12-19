@@ -83,7 +83,7 @@ pub async fn DynamicAgentClient::invoke_value(
 ///|
 /// Starts a method without waiting for its result, and returns the handle of
 /// the invocation once the target has durably accepted it. A trigger never
-/// attaches a scope card. The handle's methods raise `@agentHost.RpcError`.
+/// attaches a scope card. The handle's methods raise `@types.RpcError`.
 pub async fn DynamicAgentClient::trigger_value(
   self : DynamicAgentClient,
   method_name : String,

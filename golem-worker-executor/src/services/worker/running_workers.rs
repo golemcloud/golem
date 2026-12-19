@@ -213,5 +213,6 @@ impl DefaultWorkerService {
             AgentStatus::Running | AgentStatus::Retrying | AgentStatus::Interrupted
         ) || status.has_pending_work(Timestamp::now_utc())
             || !status.pending_durable_stream_cancellations.is_empty()
+            || status.has_pending_stream_session_completion()
     }
 }

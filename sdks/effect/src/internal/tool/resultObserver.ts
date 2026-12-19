@@ -41,7 +41,6 @@ export const makeResultObserver = <A>(
     let value: A | undefined
     let error: unknown
     let discarded = false
-    let pending: Promise<A> | undefined
     const discardUnclaimed = async () => {
       if (delivered || discarded) return
       discarded = true
@@ -54,7 +53,7 @@ export const makeResultObserver = <A>(
     }
     const detach = Effect.promise(async () => {
       released = true
-      if (!pending || settled) {
+      if (settled) {
         try {
           if (settled) await discardUnclaimed()
         } finally {
@@ -63,38 +62,39 @@ export const makeResultObserver = <A>(
       }
     }).pipe(Effect.ensuring(Deferred.succeed(detached, undefined)), Effect.asVoid)
     const cancel = Effect.sync(() => {
-      if (!disposed) future.cancel()
+      if (!disposed && !settled) future.cancel()
     })
     detachers.set(cancel, detach)
+    const pending = Promise.resolve()
+      .then(() => future.get())
+      .then(
+        async (result) => {
+          value = result
+          if (released) await discardUnclaimed()
+          return result
+        },
+        async (cause: unknown) => {
+          error = cause
+          if (released) await discardUnclaimed()
+          throw cause
+        },
+      )
+      .finally(async () => {
+        settled = true
+        if (released) {
+          try {
+            await discardUnclaimed()
+          } finally {
+            dispose()
+          }
+        }
+      })
+    void pending.catch(() => {})
     const result = Effect.flatMap(Effect.serviceOption(CollectionOwnership), (owner) =>
       Effect.suspend(() => {
         if (released || observing || delivered)
           return Effect.fail({ tag: "protocol-error", val: "tool result observer is unavailable" })
         observing = true
-        pending ??= Promise.resolve()
-          .then(() => future.get())
-          .then(
-            async (result) => {
-              value = result
-              if (released) await discardUnclaimed()
-              return result
-            },
-            async (cause: unknown) => {
-              error = cause
-              if (released) await discardUnclaimed()
-              throw cause
-            },
-          )
-          .finally(async () => {
-            settled = true
-            if (released) {
-              try {
-                await discardUnclaimed()
-              } finally {
-                dispose()
-              }
-            }
-          })
         return Effect.exit(
           Effect.raceFirst(
             Effect.tryPromise({ try: () => pending!, catch: (error) => error }),

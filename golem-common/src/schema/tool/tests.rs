@@ -70,20 +70,17 @@ fn middleware_bypass_wit_exposes_only_definition_discovery_and_runtime_owned_und
     assert_eq!(
         wit_functions(wit_interface(host, "host")),
         [
-            "async-invoke-and-await",
-            "cancel",
             "create",
             "create-output",
             "create-stdin",
             "create-stdin-from-stream",
             "fail",
             "finish",
-            "get",
             "get-all-tools",
-            "get-invoke-results",
             "get-tool",
-            "invoke",
             "invoke-and-await",
+            "schedule",
+            "trigger",
             "wait",
             "write",
         ]

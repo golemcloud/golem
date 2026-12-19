@@ -35,20 +35,22 @@ fn encode_tool_error(error: SerializableToolError) -> Result<wire::ToolError, St
     })
 }
 
-fn encode_tool_rpc_error(error: SerializableToolRpcError) -> Result<oplog::ToolRpcError, String> {
+fn encode_tool_rpc_error(error: SerializableToolRpcError) -> Result<wire::RpcError, String> {
     Ok(match error {
-        SerializableToolRpcError::ProtocolError(error) => oplog::ToolRpcError::ProtocolError(error),
-        SerializableToolRpcError::Denied(error) => oplog::ToolRpcError::Denied(error),
-        SerializableToolRpcError::NotFound(error) => oplog::ToolRpcError::NotFound(error),
+        SerializableToolRpcError::ProtocolError(error) => wire::RpcError::ProtocolError(error),
+        SerializableToolRpcError::Denied(error) => wire::RpcError::Denied(error),
+        SerializableToolRpcError::NotFound(error) => wire::RpcError::NotFound(error),
         SerializableToolRpcError::RemoteInternalError(error) => {
-            oplog::ToolRpcError::RemoteInternalError(error)
+            wire::RpcError::RemoteInternalError(error)
         }
         SerializableToolRpcError::RemoteToolError(error) => {
-            oplog::ToolRpcError::RemoteToolError(encode_tool_error(*error)?)
+            wire::RpcError::RemoteToolError(encode_tool_error(*error)?)
         }
-        SerializableToolRpcError::Cancelled => oplog::ToolRpcError::Cancelled,
+        SerializableToolRpcError::Cancelled => {
+            wire::RpcError::Cancelled("tool invocation was cancelled".to_string())
+        }
         SerializableToolRpcError::ResourceExhausted(error) => {
-            oplog::ToolRpcError::ResourceExhausted(error)
+            wire::RpcError::ResourceExhausted(error)
         }
     })
 }

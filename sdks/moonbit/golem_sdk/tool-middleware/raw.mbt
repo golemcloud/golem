@@ -664,7 +664,12 @@ pub fn[E] RawToolInvocation::encode_handler_error(
     ProtocolError(message) => ProtocolError(message)
     Denied(message) => Denied(message)
     InternalError(message) => InternalError(message)
-    Cancelled => Cancelled
+    NotFound(message) => NotFound(message)
+    RemoteAgentError(error) => RemoteAgentError(error)
+    Conflict(message) => Conflict(message)
+    Cancelled(message) => Cancelled(message)
+    CannotCancelRunning(message) => CannotCancelRunning(message)
+    ReentrantCall(message) => ReentrantCall(message)
     ResourceExhausted(message) => ResourceExhausted(message)
     Tool(error) => {
       let (name, typed) = match encode_custom_error(error) {
@@ -732,26 +737,7 @@ pub async fn UnderlyingTool::invoke_raw(
   }
   match (observer.get)() {
     Ok(result) => Ok(self.ownership.own_raw_invocation_result(result))
-    Err(@underlying.UnderlyingError::ToolError(error)) =>
-      Err(
-        match error {
-          @types.ToolError::InvalidToolName(name) => InvalidToolName(name)
-          @types.ToolError::InvalidCommandPath(path) => InvalidCommandPath(path)
-          @types.ToolError::InvalidInput(message) => InvalidInput(message)
-          @types.ToolError::ConstraintViolation(message) =>
-            ConstraintViolation(message)
-          @types.ToolError::InvalidResult(message) => InvalidResult(message)
-          @types.ToolError::CustomError(error) => UnknownToolError(error)
-        },
-      )
-    Err(@underlying.UnderlyingError::ProtocolError(message)) =>
-      Err(ProtocolError(message))
-    Err(@underlying.UnderlyingError::Denied(message)) => Err(Denied(message))
-    Err(@underlying.UnderlyingError::InternalError(message)) =>
-      Err(InternalError(message))
-    Err(@underlying.UnderlyingError::Cancelled) => Err(Cancelled)
-    Err(@underlying.UnderlyingError::ResourceExhausted(message)) =>
-      Err(ResourceExhausted(message))
+    Err(error) => Err(decode_underlying_rpc_error(error, decode_raw_tool_error))
   }
 }
 
@@ -834,17 +820,8 @@ pub async fn UnderlyingTool::start_raw(
       }
       match (observer.get)() {
         Ok(result) => Ok(self.ownership.own_raw_invocation_result(result))
-        Err(@underlying.UnderlyingError::ToolError(error)) =>
-          Err(decode_raw_tool_error(error))
-        Err(@underlying.UnderlyingError::ProtocolError(message)) =>
-          Err(ProtocolError(message))
-        Err(@underlying.UnderlyingError::Denied(message)) =>
-          Err(Denied(message))
-        Err(@underlying.UnderlyingError::InternalError(message)) =>
-          Err(InternalError(message))
-        Err(@underlying.UnderlyingError::Cancelled) => Err(Cancelled)
-        Err(@underlying.UnderlyingError::ResourceExhausted(message)) =>
-          Err(ResourceExhausted(message))
+        Err(error) =>
+          Err(decode_underlying_rpc_error(error, decode_raw_tool_error))
       }
     },
   })
@@ -899,10 +876,17 @@ pub fn encode_raw_tool_error(
     Denied(message) => @types.ToolError::ConstraintViolation(message)
     InternalError(message) =>
       @types.ToolError::InvalidResult("internal error: \{message}")
-    Cancelled =>
-      @types.ToolError::ConstraintViolation(
-        "underlying invocation was cancelled",
-      )
+    NotFound(message)
+    | Conflict(message)
+    | CannotCancelRunning(message)
+    | ReentrantCall(message)
+    | Cancelled(message) => @types.ToolError::ConstraintViolation(message)
+    RemoteAgentError(error) => {
+      if error is @types.AgentError::CustomError(payload) {
+        @model.drop_wit_capabilities(payload.value)
+      }
+      @types.ToolError::InvalidResult("unexpected remote agent error")
+    }
     ResourceExhausted(message) =>
       @types.ToolError::ConstraintViolation(
         "underlying invocation exhausted resources: \{message}",

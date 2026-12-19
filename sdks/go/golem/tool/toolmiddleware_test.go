@@ -25,7 +25,7 @@ import (
 
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 type PolicyParams struct{ Block string }
@@ -409,7 +409,7 @@ func TestUniversalMiddlewarePassesOutputsThrough(t *testing.T) {
 	under := underlyingLayer{start: func([]string, types.TypedSchemaValue, io.Reader) (toolCall, error) {
 		return toolCall{
 			stderr: &byteReader{src: &fakeSource{items: []streamItem{chunk("warn"), failure(OutputResourceExhausted())}}},
-			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 				return witTypes.None[types.TypedSchemaValue](), nil
 			},
 			cancel: func() {},
@@ -490,8 +490,8 @@ func TestMiddlewareRejectsAndPassesOnFailures(t *testing.T) {
 	})
 	denied := underlyingLayer{start: func([]string, types.TypedSchemaValue, io.Reader) (toolCall, error) {
 		return toolCall{
-			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
-				e := types.MakeToolRpcErrorDenied("no grant for vcs")
+			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
+				e := types.MakeRpcErrorDenied("no grant for vcs")
 				return witTypes.None[types.TypedSchemaValue](), &e
 			},
 			cancel: func() {},

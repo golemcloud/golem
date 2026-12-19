@@ -44,8 +44,12 @@ test "a failed reflected tool input encode keeps argument permission cards" {
     },
     value: Record(@test_support.failing_card_input(card_a, 625)),
   }
-  let result : Result[_, @tool.ToolError[Unit]] = encode_reflected_input(input)
-  assert_true(result is Err(_))
+  @test_support.run_async(async fn() {
+    let result : Result[_, @tool.ToolError[Unit]] = encode_reflected_input(
+      input,
+    )
+    assert_true(result is Err(_))
+  })
   assert_true(card_a.is_present())
   assert_eq(
     @test_support.resource_drop_count(@test_support.QUOTA_TOKEN_DROPS),

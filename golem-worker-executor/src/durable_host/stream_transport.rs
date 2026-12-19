@@ -219,7 +219,7 @@ impl SourceLifecycle {
         self.acceptance_changed.wake();
     }
 
-    fn poll_native_allowance(&self, accepted: u64, cx: &mut Context<'_>) -> Poll<u64> {
+    pub(crate) fn poll_native_allowance(&self, accepted: u64, cx: &mut Context<'_>) -> Poll<u64> {
         self.acceptance_changed.register(cx.waker());
         if self.finished.load(Ordering::Acquire) {
             return Poll::Ready(0);

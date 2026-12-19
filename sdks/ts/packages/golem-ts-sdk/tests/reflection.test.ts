@@ -315,7 +315,7 @@ describe('agent reflection', () => {
     const client = getAgentType('ReflectedEcho')!.client.upsert({ id: 'one' });
     const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const raw = fakeHostInvocation();
-    raw.await_.mockResolvedValue(schemaValueToWit(v.string('hello')));
+    raw.await_.mockResolvedValue({ tag: 'agent', val: schemaValueToWit(v.string('hello')) });
     vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
     vi.mocked(HostInvocation.get).mockClear();
     const id = sdkInvocationMetadata().invocationId;
@@ -339,10 +339,10 @@ describe('agent reflection', () => {
 
     await expect(invocation.awaitResult()).resolves.toBe('hello');
     await expect(valueInvocation.awaitResult()).resolves.toEqual(v.string('hello'));
-    raw.await_.mockResolvedValue(schemaValueToWit(v.u32(1)));
+    raw.await_.mockResolvedValue({ tag: 'agent', val: schemaValueToWit(v.u32(1)) });
     await expect(invocation.awaitResult()).rejects.toBeInstanceOf(RemoteOutputError);
     await expect(valueInvocation.awaitResult()).rejects.toBeInstanceOf(RemoteOutputError);
-    raw.await_.mockResolvedValue(undefined);
+    raw.await_.mockResolvedValue({ tag: 'agent', val: undefined });
     await expect(invocation.awaitResult()).rejects.toBeInstanceOf(RemoteOutputError);
   });
 
@@ -351,7 +351,7 @@ describe('agent reflection', () => {
     const client = getAgentType('ReflectedEcho')!.client.upsert({ id: 'one' });
     const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const raw = fakeHostInvocation();
-    raw.await_.mockResolvedValue(schemaValueToWit(v.string('hello')));
+    raw.await_.mockResolvedValue({ tag: 'agent', val: schemaValueToWit(v.string('hello')) });
     rpc.trigger.mockResolvedValue(raw);
     rpc.schedule.mockResolvedValue(raw);
 
@@ -363,7 +363,7 @@ describe('agent reflection', () => {
       .method('echo')
       .scheduleValue({ seconds: 1n, nanoseconds: 0 }, v.record([v.string('hi')]));
     await expect(scheduled.awaitResult()).resolves.toEqual(v.string('hello'));
-    raw.await_.mockResolvedValue(schemaValueToWit(v.u32(1)));
+    raw.await_.mockResolvedValue({ tag: 'agent', val: schemaValueToWit(v.u32(1)) });
     await expect(scheduled.awaitResult()).rejects.toBeInstanceOf(RemoteOutputError);
   });
 

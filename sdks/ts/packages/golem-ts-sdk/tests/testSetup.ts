@@ -79,8 +79,8 @@ vi.mock('golem:tool/host@0.1.0', () => {
   const rpc = vi.fn(function () {
     return {
       invokeAndAwait: vi.fn(),
-      invoke: vi.fn(),
-      asyncInvokeAndAwait: vi.fn(),
+      trigger: vi.fn(),
+      schedule: vi.fn(),
     };
   });
   return {

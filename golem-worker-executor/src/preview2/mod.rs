@@ -59,9 +59,6 @@ wasmtime::component::bindgen!({
         "golem:api/retry-scope.[drop]retry-policy-scope": store | trappable,
         "golem:tool/host.create-stdin-from-stream": store | async | trappable,
         "golem:tool/host.create-output": concurrent | trappable,
-        "golem:tool/host.get-invoke-results": store | async | trappable,
-        "golem:tool/host.[method]tool-rpc.invoke": concurrent | trappable,
-        "golem:tool/host.[method]tool-rpc.async-invoke-and-await": concurrent | trappable,
         default: async | trappable,
     },
     exports: { default: async },
@@ -104,7 +101,6 @@ wasmtime::component::bindgen!({
         "golem:tool/host.tool-output": super::durable_host::tool::ToolOutputEntry,
         "golem:tool/streams.tool-output-writer": super::durable_host::tool::ToolOutputWriterEntry,
         "golem:tool/host.tool-rpc": super::durable_host::tool::ToolRpcEntry,
-        "golem:tool/host.future-invoke-result": super::durable_host::tool::FutureInvokeResultEntry,
         "golem:tool/underlying.underlying-tool": super::durable_host::tool::UnderlyingToolEntry,
         "golem:tool/underlying.underlying-invoke-result": super::durable_host::tool::UnderlyingInvokeResultEntry,
         // shared wasi dependencies of golem:rpc/wasm-rpc and golem:api/golem

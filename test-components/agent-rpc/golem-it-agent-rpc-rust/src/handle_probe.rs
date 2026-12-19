@@ -29,6 +29,13 @@ pub enum HandleAnswer {
     Cancel { withdrawn: bool },
     /// The operation failed with this error
     Error { error: RpcCallOutcome },
+    /// The operation returned a shared remote tool error.
+    RemoteToolError { details: String },
+    /// A tool payload carried a usable secret handle, without exposing its material.
+    ToolPayload {
+        error: Option<String>,
+        secret_id: Vec<u8>,
+    },
 }
 
 #[agent_definition(snapshotting = "enabled")]
@@ -85,6 +92,10 @@ pub trait HandleProbe {
 
     async fn status(&self, id: String) -> HandleAnswer;
     async fn await_value(&self, id: String) -> HandleAnswer;
+    /// Awaits a symbolic tool owner through the shared host resource.
+    async fn await_tool(&self, tool: String, invocation_id: String) -> HandleAnswer;
+    /// Reads the secret identity in a tool success or declared error through the raw host.
+    async fn await_tool_payload(&self, id: String) -> HandleAnswer;
     async fn await_unit(&self, id: String) -> HandleAnswer;
     async fn cancel(&self, id: String) -> HandleAnswer;
     #[read_only]
@@ -152,6 +163,11 @@ fn failure(error: GolemReflectError) -> HandleAnswer {
         GolemReflectError::Cancelled(details) => RpcCallOutcome::Cancelled { details },
         GolemReflectError::CannotCancelRunning(details) => {
             RpcCallOutcome::CannotCancelRunning { details }
+        }
+        GolemReflectError::RemoteTool(error) => {
+            return HandleAnswer::RemoteToolError {
+                details: error.to_string(),
+            };
         }
         GolemReflectError::ReentrantCall(details) => RpcCallOutcome::ReentrantCall { details },
         other => RpcCallOutcome::RemoteInternalError {
@@ -376,6 +392,47 @@ impl HandleProbe for HandleProbeImpl {
 
     async fn await_value(&self, id: String) -> HandleAnswer {
         value_of(&Invocation::<u64>::get(&id_of(&id))).await
+    }
+
+    async fn await_tool(&self, tool: String, invocation_id: String) -> HandleAnswer {
+        use golem_rust::bindings::golem::agent::host;
+        use golem_rust::schema::wit::wire;
+        let (high_bits, low_bits) = golem_rust::Uuid::parse_str(&invocation_id)
+            .expect("invalid invocation UUID")
+            .as_u64_pair();
+        let invocation = host::Invocation::get(&wire::InvocationId {
+            owner: wire::InvocationOwner::Tool(tool),
+            id: wire::Uuid {
+                high_bits,
+                low_bits,
+            },
+        });
+        match invocation.await_().await {
+            Ok(host::InvocationOutput::Tool(Some(_))) => HandleAnswer::Unit,
+            Ok(output) => panic!("expected a structured tool success, got {output:?}"),
+            Err(error) => rpc_answer::<()>(Err(error)),
+        }
+    }
+
+    async fn await_tool_payload(&self, id: String) -> HandleAnswer {
+        use golem_rust::bindings::golem::{agent::host, secrets::types};
+        use golem_rust::schema::wit::{GuestSecretHandle, direct, wire};
+
+        let invocation = host::Invocation::get(&(&id_of(&id)).into());
+        let (error, payload) = match invocation.await_().await {
+            Ok(host::InvocationOutput::Tool(Some(payload))) => (None, payload),
+            Err(host::RpcError::RemoteToolError(wire::ToolError::CustomError(error))) => {
+                (Some(error.name), error.payload)
+            }
+            Err(error) => return rpc_answer::<()>(Err(error)),
+            Ok(output) => panic!("expected a tool payload, got {output:?}"),
+        };
+        let (secret,): (GuestSecretHandle,) = direct::decode(payload.value)
+            .expect("the tool payload must preserve its secret handle");
+        let secret_id = secret
+            .with_handle(|handle| types::id(handle).bytes)
+            .expect("the received secret handle must be owned");
+        HandleAnswer::ToolPayload { error, secret_id }
     }
 
     async fn await_unit(&self, id: String) -> HandleAnswer {

@@ -49,7 +49,7 @@ pub enum ObservedInvocationResult {
     Session {
         value: crate::durable_host::durable_session::SessionValue,
         component_revision: Option<golem_common::model::component::ComponentRevision>,
-        external_tool: bool,
+        target: golem_common::model::durable_stream::PersistedInvocationTarget,
     },
 }
 
@@ -380,10 +380,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .get_initial_worker_metadata()
                     .component_id
                     .map(|_| prepared.attempt.invocation.target_component_revision),
-                external_tool: matches!(
-                    prepared.attempt.invocation.target,
-                    golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool { .. }
-                ),
+                target: prepared.attempt.invocation.target.clone(),
             })));
         }
         // The handle found the invocation before the wait, so a later generation that has none
@@ -408,8 +405,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 {
                     return Ok(Some(Ok(ObservedInvocationResult::Session {
                         value,
-                        component_revision: self.get_initial_worker_metadata().component_id.map(|_| prepared.attempt.invocation.target_component_revision),
-                        external_tool: matches!(prepared.attempt.invocation.target, golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool { .. }),
+                        component_revision: self
+                            .get_initial_worker_metadata()
+                            .component_id
+                            .map(|_| prepared.attempt.invocation.target_component_revision),
+                        target: prepared.attempt.invocation.target.clone(),
                     })));
                 }
                 return match self.try_lookup_invocation_result(key).await? {

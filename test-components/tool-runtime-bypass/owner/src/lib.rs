@@ -1,6 +1,7 @@
 use golem_rust::agentic::{Config, Secret};
 use golem_rust::bindings::golem::tool::host as tool_host;
 use golem_rust::schema::IntoTypedSchemaValue;
+use golem_rust::schema::wit::wire::RpcError;
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, WireSchema, agent_definition,
     agent_implementation,
@@ -95,7 +96,7 @@ async fn permission_probe_outcome(command: &str, path: &str) -> String {
             },
             other => format!("unexpected:{other:?}"),
         },
-        Err(tool_host::ToolRpcError::Denied(_)) => "denied".to_string(),
+        Err(RpcError::Denied(_)) => "denied".to_string(),
         Err(error) => format!("error:{error:?}"),
     }
 }

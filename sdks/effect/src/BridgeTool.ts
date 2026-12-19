@@ -1,15 +1,25 @@
 /** Runtime support for exact graph-backed generated tool bridges. @since 1.6.0 */
 import type * as Host from "golem:tool/host@0.1.0"
+import type { RpcError } from "golem:core/types@2.0.0"
 import type * as Common from "golem:tool/common@0.1.0"
 import { Effect, Exit, Option, Result, Scope, Stream } from "effect"
 import * as Bridge from "./Bridge.js"
 import { ToolClient } from "./host/ToolClient.js"
+import { toolInvocation, withUnsentToolInput } from "./internal/tool/invocation.js"
+import type { Invocation, InvocationId } from "./InvocationId.js"
+import { parseUuid } from "golem:core/types@2.0.0"
+import { agentIdToWit } from "./internal/agentId.js"
+export type { Invocation, InvocationId } from "./InvocationId.js"
+export type Datetime = Host.Datetime
 import { liveToolStart, ToolClientError, ToolTransport } from "./Tool.js"
 import { schemaGraphsEquivalent, type TypedSchemaValue } from "./internal/schema-model/model.js"
 import { schemaValueMatches } from "./internal/reflection/schemaValidation.js"
 import { bindResultDetach, resultDetach, wholeToolCall } from "./internal/tool/resultObserver.js"
 import { CollectionOwnership } from "./internal/tool/collectionOwnership.js"
-import { discardRejectedPayload } from "./internal/tool/discardRejectedPayload.js"
+import {
+  decodedToolFailure,
+  discardRejectedPayload,
+} from "./internal/tool/discardRejectedPayload.js"
 import {
   schemaGraphFromWit,
   restoreEncodedCapabilitiesOnAbort,
@@ -29,7 +39,7 @@ export interface ToolInvocationResult {
 }
 /** Runtime error preserved by generated clients. @since 1.6.0 @category errors */
 export type ToolRuntimeError<E> =
-  | { readonly tag: "rpc"; readonly error: Host.ToolRpcError }
+  | { readonly tag: "rpc"; readonly error: RpcError }
   | { readonly tag: "tool"; readonly error: E }
 /** Host and lifetime requirements of a generated invocation. @since 1.6.0 @category models */
 export type ToolRequirements = ToolClient
@@ -54,6 +64,27 @@ export interface StartedToolInvocation<A, E, R = never> {
 
 /** Runtime seam consumed by generated clients. @since 1.6.0 @category models */
 export interface ToolClientRuntime {
+  accept?<T, E>(
+    path: readonly string[],
+    input: TypedSchemaValue,
+    stdin: ToolInputStream<unknown, any> | undefined,
+    at: Host.Datetime | undefined,
+    decode: (result: ToolInvocationResult) => Effect.Effect<T, ToolRuntimeError<E>>,
+    onError: (error: unknown) => never,
+  ): Effect.Effect<
+    Invocation<T, ToolRuntimeError<E>>,
+    ToolRuntimeError<E>,
+    ToolClient | Scope.Scope
+  >
+  getInvocation?<T, E>(
+    id: InvocationId,
+    decode: (result: ToolInvocationResult) => Effect.Effect<T, ToolRuntimeError<E>>,
+    onError: (error: unknown) => never,
+  ): Effect.Effect<
+    Invocation<T, ToolRuntimeError<E>>,
+    ToolRuntimeError<E>,
+    ToolClient | Scope.Scope
+  >
   start<E>(
     path: readonly string[],
     input: TypedSchemaValue,
@@ -101,6 +132,70 @@ const byteStream = <E>(source: AsyncIterator<Host.ByteStreamItem>, channel: "std
 
 /** Adapt the contextual Effect tool transport to the exact generated-client runtime. @since 1.6.0 @category constructors */
 export const createToolClientRuntime = (tool: string, reflected = false): ToolClientRuntime => ({
+  accept: (path, input, stdin, at, decode, onError) =>
+    Effect.gen(function* () {
+      const host = yield* ToolClient
+      return yield* withUnsentToolInput(
+        Effect.tryPromise({
+          try: (signal) =>
+            restoreEncodedCapabilitiesOnAbort(signal, schemaValueToWitAsync(input.value, signal)),
+          catch: (error) => protocol("failed to encode tool input", error),
+        }),
+        (value, transfer) =>
+          Effect.gen(function* () {
+            const source = stdin
+              ? yield* Stream.toAsyncIterableEffect(
+                  Stream.map(stdin, (val): Host.ByteStreamItem => ({ tag: "ok", val })),
+                )
+              : undefined
+            const rpc = reflected ? host.createRpc(tool) : host.rpc(tool)
+            return yield* toolInvocation(
+              Effect.tryPromise({
+                try: () => {
+                  const wire = { graph: schemaGraphToWit(input.graph), value }
+                  const endpoint = !at && source ? host.createStdinFromStream(source) : undefined
+                  transfer()
+                  return at
+                    ? rpc.schedule(at, [...path], wire)
+                    : rpc.trigger([...path], wire, endpoint)
+                },
+                catch: (error) => runtimeError<never>("tool acceptance failed", error),
+              }),
+              (terminal) =>
+                terminal.tag === "ok"
+                  ? decode({ result: terminal.val })
+                  : Effect.try({
+                      try: () => onError(terminal.val),
+                      catch: (error) => error as ToolRuntimeError<never>,
+                    }),
+            ).pipe(Effect.mapError((error) => runtimeError<never>("tool acceptance failed", error)))
+          }),
+      )
+    }),
+  getInvocation: (id, decode, onError) =>
+    Effect.gen(function* () {
+      const host = yield* ToolClient
+      return yield* toolInvocation(
+        Effect.try({
+          try: () =>
+            host.getInvocation!({
+              owner:
+                id.toolName === undefined
+                  ? { tag: "agent", val: agentIdToWit(id.agentId) }
+                  : { tag: "tool", val: id.toolName },
+              id: parseUuid(id.uuid),
+            }),
+          catch: (error) => runtimeError<never>("invocation lookup failed", error),
+        }),
+        (terminal) =>
+          terminal.tag === "ok"
+            ? decode({ result: terminal.val })
+            : Effect.try({
+                try: () => onError(terminal.val),
+                catch: (error) => error as ToolRuntimeError<never>,
+              }),
+      ).pipe(Effect.mapError((error) => runtimeError<never>("invocation lookup failed", error)))
+    }),
   start: <E>(
     path: readonly string[],
     input: TypedSchemaValue,
@@ -290,19 +385,19 @@ export const decodeTypedSchemaValue = <A>(
 }
 
 /** Identify a WIT RPC error. @since 1.6.0 @category errors */
-export const isRpcError = (value: unknown): value is Host.ToolRpcError =>
+export const isRpcError = (value: unknown): value is RpcError =>
   typeof value === "object" && value !== null && "tag" in value
 
 /** Split declared custom failures from transport failures. @since 1.6.0 @category errors */
 export const splitToolRpcError = <E>(
-  error: Host.ToolRpcError,
+  error: RpcError,
   decode: (name: string, payload: TypedSchemaValue) => E,
 ): ToolRuntimeError<E> => {
   if (error.tag !== "remote-tool-error" || error.val.tag !== "custom-error")
     return { tag: "rpc", error }
   const custom = error.val.val
-  return {
+  return decodedToolFailure({
     tag: "tool",
     error: decodeTypedSchemaValue(custom.payload, (payload) => decode(custom.name, payload)),
-  }
+  })
 }
