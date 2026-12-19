@@ -2449,29 +2449,29 @@ fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
         ],
     );
 
-    let parted = row(&by_call, "101-111");
-    assert!(
-        parted.contains("result") && parted.contains("request body not compared"),
-        "{parted}"
-    );
-    let body = row(&by_call, "102-112");
-    assert!(body.contains("request body not compared"), "{body}");
-    for one_side in [row(&by_call, "104-114"), row(&by_call, "105-115")] {
-        assert!(one_side.contains("request body not compared"), "{one_side}");
-    }
-    for call in [
-        row(&by_entry, "101 End"),
-        row(&by_entry, "103 End"),
-        row(&by_entry, "104 End"),
+    // The "Differs in" cell of the row of the item of the first operand at `a`.
+    let differs_in = |rows: &[String], a: &str| {
+        let row = row(rows, a);
+        row.split('|')
+            .nth(4)
+            .unwrap_or_else(|| panic!("no cell: {row}"))
+            .trim()
+            .to_string()
+    };
+    let body = "request body not compared";
+    for (rows, a, cell) in [
+        (&by_call, "101-111", "result, request body not compared"),
+        (&by_call, "102-112", body),
+        (&by_call, "103 End", ""),
+        (&by_call, "104-114", body),
+        (&by_call, "105-115", body),
+        (&by_call, "106-116", ""),
+        (&by_entry, "101 End", "call not compared"),
+        (&by_entry, "102 End", ""),
+        (&by_entry, "103 End", "call not compared"),
+        (&by_entry, "104 End", "call not compared"),
     ] {
-        assert!(call.contains("call not compared"), "{call}");
-    }
-    for same in [
-        row(&by_call, "103 End"),
-        row(&by_call, "106-116"),
-        row(&by_entry, "102 End"),
-    ] {
-        assert!(!same.contains("not compared"), "{same}");
+        assert_eq!(differs_in(rows, a), cell, "row of {a}");
     }
 }
 
