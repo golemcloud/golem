@@ -89,19 +89,21 @@ pub(crate) async fn wait_for_ready<R: Future<Output = ()>>(
     }
 }
 
+const MAX_TIMER_DURATION: Duration = Duration::from_secs(86400 * 365 * 30);
+
 async fn max_sleep_after_latest_wait(promise: &PromiseHandle, max_sleep: Duration) {
     loop {
         // Sample now first so a refresh before the expiry check cannot be missed.
         let now = Instant::now();
-        // A cap too large to represent as an instant never expires, as Tokio's `sleep` treats it.
-        let Some(deadline) = promise.latest_wait().checked_add(max_sleep) else {
-            return std::future::pending().await;
-        };
-        if now >= deadline {
+        let remaining =
+            max_sleep.saturating_sub(now.saturating_duration_since(promise.latest_wait()));
+        if remaining.is_zero() {
             return;
         }
-        // A new wait can only extend this deadline. Recheck when the timer fires.
-        tokio::time::sleep_until(deadline).await;
+        // A new wait can only extend this deadline. Recheck when the timer fires. The timer driver
+        // rounds a deadline up, so a deadline near the last representable instant overflows;
+        // sleep at most about 30 years per turn, as later Tokio versions clamp `sleep` themselves.
+        tokio::time::sleep(remaining.min(MAX_TIMER_DURATION)).await;
     }
 }
 
