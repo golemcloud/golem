@@ -641,6 +641,33 @@ async fn a_late_tasks_tool_call_names_the_settled_invocation_as_the_parent(
     #[tagged_as("bash")] bash: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    late_tool_call(last_unique_id, deps, streaming, caller, bash, false).await
+}
+
+/// As above, but A crashes after T's `Start` and before T's body runs. Replay starts T again from
+/// its recorded `Start`, and the replayed late task gives T the same parent: the settled
+/// invocation, not the open invocation that woke the task.
+#[test]
+#[timeout("3m")]
+async fn a_late_tasks_tool_call_replayed_after_a_crash_names_the_settled_invocation_as_the_parent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    late_tool_call(last_unique_id, deps, streaming, caller, bash, true).await
+}
+
+async fn late_tool_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    streaming: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    bash: &PrecompiledComponent,
+    crash_before_body: bool,
+) -> anyhow::Result<()> {
     let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
     let user = callers::account(AccountId::new());
     let a = harness.agent("late-tool-a");
@@ -691,6 +718,8 @@ async fn a_late_tasks_tool_call_names_the_settled_invocation_as_the_parent(
         .into_return_value()
         .expect("a promise");
     let release_id = PromiseId::from_value(&release)?;
+    let mut body =
+        crash_before_body.then(|| harness.executor.gate_next_entity_body_start(&a.agent_id));
     // The waking invocation waits for `release`, so it is open while the task calls the tool.
     let waking = harness.executor.invoke_and_await_agent_as_caller(
         &harness.caller_component,
@@ -701,6 +730,16 @@ async fn a_late_tasks_tool_call_names_the_settled_invocation_as_the_parent(
     );
     let b = harness.report_agent("late-tool-b");
     let reported = async {
+        if let Some(mut body) = body.take() {
+            within(
+                SETTLE_TIMEOUT,
+                "T's body to reach its start gate",
+                body.entered(),
+            )
+            .await?;
+            harness.executor.simulated_crash(&a).await?;
+            drop(body);
+        }
         let b_starts = poll_until(
             SETTLE_TIMEOUT,
             SCHEDULED_CALL_POLL_INTERVAL,
