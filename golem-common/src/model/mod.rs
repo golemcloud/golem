@@ -90,9 +90,9 @@ use desert_rust::{
 };
 pub use poem::{Page, PoemMultipartTypeRequirements, PoemTypeRequirements};
 pub use retry_policy::{
-    FixedRng, NamedRetryPolicy, Predicate, PredicateValue, PredicateValueType, RetryConfig,
-    RetryContext, RetryEvaluationError, RetryPolicy, RetryPolicyState, RetryProperties,
-    RetryVerdict, RngSource, ThreadRng,
+    FixedRng, NamedRetryPolicy, Predicate, PredicateMatch, PredicateValue, PredicateValueType,
+    RetryConfig, RetryContext, RetryEvaluationError, RetryPolicy, RetryPolicyState,
+    RetryProperties, RetryVerdict, RngSource, ThreadRng,
 };
 pub use sharding::{
     NumberOfShards, Pod, RoutingTable, RoutingTableEntry, ShardAssignment, ShardDeliveryOutcome,

@@ -358,6 +358,18 @@ impl DurableRequestBody {
         futures::future::poll_fn(|cx| self.poll_drain(cx)).await
     }
 
+    /// Give a finite upload time to finish, without waiting forever for a writer
+    /// that needs the response before closing. Accepted recordings finish before
+    /// the caller hands an incomplete send back to reconstruction.
+    pub(super) async fn drain_for_transport_retry(
+        &self,
+    ) -> Result<DurableRequestBodyDrainOutcome, tokio::time::error::Elapsed> {
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(1), self.drain_to_terminal()).await;
+        self.recovery.settle_recordings().await;
+        outcome
+    }
+
     fn poll_drain(&self, cx: &mut Context<'_>) -> Poll<DurableRequestBodyDrainOutcome> {
         let mut state = self.lock_state();
         loop {
@@ -398,7 +410,10 @@ impl DurableRequestBody {
                     state.live_polled = true;
                     self.record_terminal(&mut state, RequestBodyTerminal::End);
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    state.park(cx);
+                    return Poll::Pending;
+                }
             }
         }
     }
