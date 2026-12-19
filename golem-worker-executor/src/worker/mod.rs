@@ -1535,7 +1535,7 @@ mod resource_release_tests;
 pub use acquisition::merge_agent_env_with_default_env;
 pub(crate) use ingress::{
     await_scalar_invocation, require_canonical_command_path,
-    require_expected_tool_deployment_revision,
+    require_expected_tool_deployment_revision, require_no_provisioned_files,
 };
 use ingress::{inactive_ephemeral_agent_error, validate_resolved_invocation_identity};
 use interrupt::register_interrupt_request;

@@ -374,6 +374,72 @@ fn parse_final_invocation_id(key: &str) -> WorkerResult<golem_common::model::Inv
     })
 }
 
+/// The error of a tool lookup that found no tool, binding or command. When the request names
+/// another deployment revision than the one that the lookup read, the revision mismatch is the
+/// error: the named deployment can have the tool.
+fn missing_tool_error(
+    expected: Option<DeploymentRevision>,
+    actual: DeploymentRevision,
+    details: String,
+) -> WorkerServiceError {
+    match expected {
+        Some(expected) if expected != actual => {
+            WorkerExecutorError::DeploymentRevisionMismatch { expected, actual }.into()
+        }
+        _ => WorkerServiceError::TypeChecker(details),
+    }
+}
+
+/// The canonical form of `command_path` in the presentation that the component baseline of
+/// `component_id` has of the standalone tool `name` in `state`: the effective definition of a
+/// registered tool, or the command presentation of the middlewares of an imported tool. It reads
+/// only the deployment state and no upstream tool. `None` when the tool has no presentation or
+/// the path names no command in it.
+fn presented_command_path(
+    state: &golem_common::model::tool::ToolDeploymentState,
+    component_id: ComponentId,
+    name: &ToolName,
+    command_path: &[String],
+) -> WorkerResult<Option<Vec<String>>> {
+    let owner = ToolBindingOwner::ComponentBaseline { component_id };
+    let registrations = state
+        .registered_tool_middlewares
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    let definition = if let Some(registered) = state.registered_tools.get(name) {
+        if !state
+            .tool_bindings
+            .get(&owner)
+            .is_some_and(|bindings| bindings.contains_key(name))
+        {
+            return Err(WorkerServiceError::TypeChecker(format!(
+                "tool '{name}' is not bound to the target owner"
+            )));
+        }
+        Some(
+            state
+                .tool_middleware_chains
+                .get(&owner)
+                .and_then(|chains| chains.get(name))
+                .map(|chain| &chain.effective_definition)
+                .unwrap_or(&registered.registration.definition),
+        )
+    } else if !state.mcp_imports.is_empty() {
+        let configuration = &state.tool_middleware_configuration;
+        golem_common::model::tool_middleware::compile::tool_middleware_command_presentation(
+            &registrations,
+            &configuration.universal,
+            configuration.environment_bindings.get(name),
+            None,
+        )
+        .map_err(WorkerServiceError::TypeChecker)?
+    } else {
+        None
+    };
+    Ok(definition.and_then(|definition| definition.canonical_command_path(command_path)))
+}
+
 fn agent_verb_for_invocation_mode(mode: i32) -> AgentVerb {
     if mode == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32 {
         AgentVerb::View
@@ -1089,6 +1155,7 @@ pub struct PublicToolSessionStart {
     pub idempotency_key: String,
     pub attempt_id: uuid::Uuid,
     pub expected_deployment_revision: Option<DeploymentRevision>,
+    pub refuse_provisioned_files: bool,
     pub env_overlay: EnvOverlay,
 }
 
@@ -3872,6 +3939,10 @@ impl WorkerService {
                     component_id,
                     &tool.tool_name,
                     &tool.command_path,
+                    tool.expected_deployment_revision
+                        .map(DeploymentRevision::new)
+                        .transpose()
+                        .map_err(|error| WorkerServiceError::TypeChecker(error.to_string()))?,
                     &request_key,
                     &access,
                     &auth_ctx,
@@ -4516,10 +4587,13 @@ impl WorkerService {
         let env_name = EnvironmentName::try_from(start.environment)
             .map_err(WorkerServiceError::TypeChecker)?;
         let idempotency_key = IdempotencyKey::new(start.idempotency_key);
-        let (agent_id, component_id) = match start.target {
-            PublicNativeToolTarget::Agent { agent_id } => (Some(agent_id), None),
+        let (agent_id, expected_fingerprint, component_id) = match start.target {
+            PublicNativeToolTarget::Agent {
+                agent_id,
+                expected_fingerprint,
+            } => (Some(agent_id), expected_fingerprint, None),
             PublicNativeToolTarget::Component { component_id } => {
-                (None, Some(ComponentId(component_id)))
+                (None, None, Some(ComponentId(component_id)))
             }
         };
         let (
@@ -4534,10 +4608,12 @@ impl WorkerService {
             .tool_target(
                 start.environment_id,
                 agent_id,
+                expected_fingerprint,
                 component_id,
                 &request_key,
                 &start.tool_name,
                 &start.command_path,
+                start.expected_deployment_revision,
                 AgentVerb::Invoke,
                 &auth,
                 surface,
@@ -4616,6 +4692,7 @@ impl WorkerService {
                 expected_deployment_revision: start
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),
+                refuse_provisioned_files: start.refuse_provisioned_files,
                 env_overlay: start.env_overlay.into_iter().collect(),
             }),
         };
@@ -5130,10 +5207,12 @@ impl WorkerService {
         &self,
         environment_id: EnvironmentId,
         agent_id: Option<AgentId>,
+        expected_fingerprint: Option<AgentFingerprint>,
         component_id: Option<ComponentId>,
         request_key: &InvocationRequestKey,
         tool_name: &str,
         command_path: &[String],
+        expected_deployment_revision: Option<DeploymentRevision>,
         verb: AgentVerb,
         auth: &AuthCtx,
         surface: Surface,
@@ -5160,7 +5239,7 @@ impl WorkerService {
                 let agent = self
                     .managed_agent(
                         &OwnedAgentId::new(environment_id, &agent_id),
-                        None,
+                        expected_fingerprint,
                         auth,
                         &tool_access(
                             verb == AgentVerb::View,
@@ -5193,6 +5272,7 @@ impl WorkerService {
                         &owner,
                         tool_name,
                         command_path,
+                        expected_deployment_revision,
                         auth,
                     )
                     .await?;
@@ -5207,6 +5287,11 @@ impl WorkerService {
                     name,
                 ))
             }
+            (None, Some(_)) if expected_fingerprint.is_some() => {
+                Err(WorkerServiceError::TypeChecker(
+                    "expected_fingerprint requires an agent_id target".to_string(),
+                ))
+            }
             (None, Some(component_id)) => {
                 let (target, component, command_path, final_key) = self
                     .standalone_tool_target(
@@ -5214,6 +5299,7 @@ impl WorkerService {
                         Some(component_id),
                         tool_name,
                         command_path,
+                        expected_deployment_revision,
                         request_key,
                         &AgentAccess::new(
                             CatalogOperation::InvokeTool,
@@ -5277,10 +5363,12 @@ impl WorkerService {
             .tool_target(
                 environment_id,
                 request.agent_id,
+                request.expected_fingerprint,
                 request.component_id,
                 &request_key,
                 &request.tool_name,
                 &request.command_path,
+                request.expected_deployment_revision,
                 agent_verb_for_invocation_mode(proto_mode),
                 &auth,
                 surface,
@@ -5337,7 +5425,10 @@ impl WorkerService {
                 stdout: false,
                 stderr: false,
                 fresh_owner,
-                expected_deployment_revision: None,
+                refuse_provisioned_files: request.refuse_provisioned_files,
+                expected_deployment_revision: request
+                    .expected_deployment_revision
+                    .map(DeploymentRevision::get),
                 env_overlay: request.env_overlay.into_iter().collect(),
             }),
         };
@@ -5466,7 +5557,7 @@ impl WorkerService {
             }
         };
         let (definition, deployment_revision) = self
-            .effective_tool_definition(&component, &owner, tool_name.as_str(), &auth)
+            .effective_tool_definition(&component, &owner, tool_name.as_str(), None, &auth)
             .await?;
         Ok(NativeToolDefinition {
             definition,
@@ -5507,15 +5598,18 @@ impl WorkerService {
     }
 
     /// The definition of the tool named `tool_name` as `owner` of `component` sees it, with the
-    /// deployment revision that selected it.
+    /// current deployment revision. The definition comes from the deployment that
+    /// `expected_deployment_revision` names, when it names one: the executor checks the command
+    /// path against that deployment, and an alias can name another command in the current one.
     async fn effective_tool_definition(
         &self,
         component: &Component,
         owner: &ToolBindingOwner,
         tool_name: &str,
+        expected_deployment_revision: Option<DeploymentRevision>,
         auth: &AuthCtx,
     ) -> WorkerResult<(golem_common::schema::tool::Tool, DeploymentRevision)> {
-        let state = self
+        let current = self
             .component_service
             .get_tool_deployment_state(component.environment_id, component.id, component.revision)
             .await?
@@ -5524,6 +5618,15 @@ impl WorkerService {
                     "no tool deployment is active for the target".to_string(),
                 )
             })?;
+        let actual = current.deployment_revision;
+        let state = match expected_deployment_revision {
+            Some(expected) if expected != actual => self
+                .component_service
+                .get_tool_deployment_state_at_revision(component.environment_id, expected)
+                .await?
+                .ok_or(WorkerExecutorError::DeploymentRevisionMismatch { expected, actual })?,
+            _ => current,
+        };
         let tool_name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
         let Some(registered) = state.registered_tools.get(&tool_name) else {
             if !state.mcp_imports.is_empty() {
@@ -5563,21 +5666,25 @@ impl WorkerService {
                         .middleware_chain
                         .map(|chain| chain.effective_definition)
                         .unwrap_or(activation.registered_tool.definition);
-                    return Ok((definition, state.deployment_revision));
+                    return Ok((definition, actual));
                 }
             }
-            return Err(WorkerServiceError::TypeChecker(format!(
-                "tool '{tool_name}' is not registered"
-            )));
+            return Err(missing_tool_error(
+                expected_deployment_revision,
+                actual,
+                format!("tool '{tool_name}' is not registered"),
+            ));
         };
         if !state
             .tool_bindings
             .get(owner)
             .is_some_and(|bindings| bindings.contains_key(&tool_name))
         {
-            return Err(WorkerServiceError::TypeChecker(format!(
-                "tool '{tool_name}' is not bound to the target owner"
-            )));
+            return Err(missing_tool_error(
+                expected_deployment_revision,
+                actual,
+                format!("tool '{tool_name}' is not bound to the target owner"),
+            ));
         }
         let definition = state
             .tool_middleware_chains
@@ -5585,7 +5692,7 @@ impl WorkerService {
             .and_then(|chains| chains.get(&tool_name))
             .map(|chain| chain.effective_definition.clone())
             .unwrap_or_else(|| registered.registration.definition.clone());
-        Ok((definition, state.deployment_revision))
+        Ok((definition, actual))
     }
 
     async fn require_agent_address(
@@ -5646,6 +5753,7 @@ impl WorkerService {
         component_id: Option<ComponentId>,
         tool_name: &str,
         command_path: &[String],
+        expected_deployment_revision: Option<DeploymentRevision>,
         request_key: &InvocationRequestKey,
         access: &AgentAccess,
         auth: &AuthCtx,
@@ -5654,11 +5762,13 @@ impl WorkerService {
         let component_id = component_id.ok_or_else(|| {
             WorkerServiceError::TypeChecker("component_id is required for a standalone tool".into())
         })?;
+        let requested_path = command_path;
         let name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
         // The root has no aliases. Named retries use the current presentation, not the
-        // retained activation: an old canonical spelling may now name another command.
-        let retained_path = if command_path.is_empty() {
-            Some(Vec::new())
+        // retained activation: an old canonical spelling may now name another command. The
+        // selection keeps the revision of the deployment whose presentation gave the path.
+        let (retained_path, selected_revision) = if command_path.is_empty() {
+            (Some(Vec::new()), None)
         } else {
             let component = self
                 .creating_component(environment_id, Some(component_id))
@@ -5667,46 +5777,12 @@ impl WorkerService {
                 .component_service
                 .get_tool_deployment_state(environment_id, component_id, component.revision)
                 .await?;
-            if let Some(state) = state {
-                let owner = ToolBindingOwner::ComponentBaseline { component_id };
-                let registrations = state
-                    .registered_tool_middlewares
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let definition = if let Some(registered) = state.registered_tools.get(&name) {
-                    if !state
-                        .tool_bindings
-                        .get(&owner)
-                        .is_some_and(|bindings| bindings.contains_key(&name))
-                    {
-                        return Err(WorkerServiceError::TypeChecker(format!(
-                            "tool '{name}' is not bound to the target owner"
-                        )));
-                    }
-                    Some(
-                        state
-                            .tool_middleware_chains
-                            .get(&owner)
-                            .and_then(|chains| chains.get(&name))
-                            .map(|chain| &chain.effective_definition)
-                            .unwrap_or(&registered.registration.definition),
-                    )
-                } else if !state.mcp_imports.is_empty() {
-                    let configuration = &state.tool_middleware_configuration;
-                    golem_common::model::tool_middleware::compile::tool_middleware_command_presentation(
-                        &registrations,
-                        &configuration.universal,
-                        configuration.environment_bindings.get(&name),
-                        None,
-                    )
-                    .map_err(WorkerServiceError::TypeChecker)?
-                } else {
-                    None
-                };
-                definition.and_then(|definition| definition.canonical_command_path(command_path))
-            } else {
-                None
+            match state {
+                Some(state) => (
+                    presented_command_path(&state, component_id, &name, command_path)?,
+                    Some(state.deployment_revision),
+                ),
+                None => (None, None),
             }
         };
         if let Some(command_path) = retained_path
@@ -5741,6 +5817,20 @@ impl WorkerService {
                 .await
             {
                 Ok(existing) => {
+                    // The owner holds the command that the path names in the selected
+                    // deployment. A pinned request reaches it only when the path names that
+                    // command in the pinned deployment too; otherwise it would get the result of
+                    // another command.
+                    self.require_pinned_command_path(
+                        environment_id,
+                        component_id,
+                        &name,
+                        requested_path,
+                        &command_path,
+                        expected_deployment_revision,
+                        selected_revision,
+                    )
+                    .await?;
                     let pinned_revision = component.revision;
                     let component = self
                         .component_service
@@ -5784,13 +5874,25 @@ impl WorkerService {
                 }
                 Err(error) if is_agent_not_found(&error) => {
                     // The candidate's canonical path already determines its identity. It was
-                    // authorized before discovery; validate that the current tool exposes it.
+                    // authorized before discovery; validate that the request names it and that
+                    // the tool exposes it.
+                    self.require_pinned_command_path(
+                        environment_id,
+                        component_id,
+                        &name,
+                        requested_path,
+                        &command_path,
+                        expected_deployment_revision,
+                        selected_revision,
+                    )
+                    .await?;
                     let command_path = self
                         .canonical_tool_command_path(
                             &component,
                             &ToolBindingOwner::ComponentBaseline { component_id },
                             tool_name,
                             &command_path,
+                            expected_deployment_revision,
                             auth,
                         )
                         .await?;
@@ -5807,15 +5909,24 @@ impl WorkerService {
         let component = self
             .creating_component(environment_id, Some(component_id))
             .await?;
-        let command_path = self
-            .canonical_tool_command_path(
+        // The caller is not authorized yet, so this lookup does not compare the expected
+        // revision: its mismatch would show the current deployment revision.
+        let (definition, selected_revision) = self
+            .effective_tool_definition(
                 &component,
                 &ToolBindingOwner::ComponentBaseline { component_id },
                 tool_name,
-                command_path,
+                None,
                 auth,
             )
             .await?;
+        let command_path = definition
+            .canonical_command_path(command_path)
+            .ok_or_else(|| {
+                WorkerServiceError::TypeChecker(format!(
+                    "command path {command_path:?} does not name a command of tool '{tool_name}'"
+                ))
+            })?;
         let retained = self.agent_types.tool_type_id(environment_id, &name).await?;
         let allocation = match retained {
             Some(type_id) => {
@@ -5876,7 +5987,58 @@ impl WorkerService {
                 "tool allocation and ordinary admission decisions disagree".into(),
             ));
         }
+        self.require_pinned_command_path(
+            environment_id,
+            component_id,
+            &name,
+            requested_path,
+            &command_path,
+            expected_deployment_revision,
+            Some(selected_revision),
+        )
+        .await?;
         Ok((target, component, command_path, final_key))
+    }
+
+    /// Requires that `requested_path` names the command `command_path` in the deployment that
+    /// `expected_deployment_revision` names. The owner of a standalone tool request takes its
+    /// identity from `command_path`, which the deployment with `selected_revision` gave before
+    /// authorization, and an alias can name another command in the pinned deployment. The check
+    /// reads the stored presentation of the pinned deployment, as the selection does, and no
+    /// upstream tool. The root has no aliases, so it needs no check.
+    #[allow(clippy::too_many_arguments)]
+    async fn require_pinned_command_path(
+        &self,
+        environment_id: EnvironmentId,
+        component_id: ComponentId,
+        name: &ToolName,
+        requested_path: &[String],
+        command_path: &[String],
+        expected_deployment_revision: Option<DeploymentRevision>,
+        selected_revision: Option<DeploymentRevision>,
+    ) -> WorkerResult<()> {
+        let (Some(expected), Some(actual)) = (expected_deployment_revision, selected_revision)
+        else {
+            return Ok(());
+        };
+        if expected == actual || requested_path.is_empty() {
+            return Ok(());
+        }
+        let pinned = self
+            .component_service
+            .get_tool_deployment_state_at_revision(environment_id, expected)
+            .await?;
+        let presented = match &pinned {
+            Some(state) => presented_command_path(state, component_id, name, requested_path)
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if presented.as_deref() == Some(command_path) {
+            Ok(())
+        } else {
+            Err(WorkerExecutorError::DeploymentRevisionMismatch { expected, actual }.into())
+        }
     }
 
     pub(crate) async fn standalone_tool_owner(
@@ -5927,17 +6089,28 @@ impl WorkerService {
         owner: &ToolBindingOwner,
         tool_name: &str,
         command_path: &[String],
+        expected_deployment_revision: Option<DeploymentRevision>,
         auth: &AuthCtx,
     ) -> WorkerResult<Vec<String>> {
-        let (definition, _) = self
-            .effective_tool_definition(component, owner, tool_name, auth)
+        let (definition, deployment_revision) = self
+            .effective_tool_definition(
+                component,
+                owner,
+                tool_name,
+                expected_deployment_revision,
+                auth,
+            )
             .await?;
         definition
             .canonical_command_path(command_path)
             .ok_or_else(|| {
-                WorkerServiceError::TypeChecker(format!(
-                    "command path {command_path:?} does not name a command of tool '{tool_name}'"
-                ))
+                missing_tool_error(
+                    expected_deployment_revision,
+                    deployment_revision,
+                    format!(
+                        "command path {command_path:?} does not name a command of tool '{tool_name}'"
+                    ),
+                )
             })
     }
 
@@ -6448,6 +6621,22 @@ mod tests {
             })
         }
 
+        /// Allocates the type ID of a tool that has none yet, as for an imported tool.
+        async fn allocate_imported_tool_type_id(
+            &self,
+            _invocation: &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation,
+            _auth: &AuthCtx,
+        ) -> Result<
+            golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation,
+            RegistryServiceError,
+        > {
+            Ok(
+                golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation::Allowed(
+                    45u32.try_into().unwrap(),
+                ),
+            )
+        }
+
         async fn resolve_mcp_import(
             &self,
             _: &golem_common::model::mcp_import::McpImportSource,
@@ -6764,6 +6953,10 @@ mod tests {
     struct StaticComponentService {
         components: Vec<Component>,
         tool_state: Option<golem_common::model::tool::ToolDeploymentState>,
+        /// Deployments that are not current, which only a read at their revision returns.
+        other_tool_states: Vec<golem_common::model::tool::ToolDeploymentState>,
+        /// The current deployment after the first read, when a deployment lands meanwhile.
+        later_tool_state: Option<golem_common::model::tool::ToolDeploymentState>,
         tool_queries: Mutex<Vec<(EnvironmentId, ComponentId, ComponentRevision)>>,
         revision_gate: Mutex<Option<Arc<crate::service::component::tests::LookupGate>>>,
     }
@@ -6782,11 +6975,31 @@ mod tests {
             Option<Arc<golem_common::model::tool::ToolDeploymentState>>,
             ComponentServiceError,
         > {
-            self.tool_queries
-                .lock()
-                .unwrap()
-                .push((environment_id, component_id, revision));
-            Ok(self.tool_state.clone().map(Arc::new))
+            let mut queries = self.tool_queries.lock().unwrap();
+            let later = !queries.is_empty();
+            queries.push((environment_id, component_id, revision));
+            Ok(match &self.later_tool_state {
+                Some(state) if later => Some(state.clone()),
+                _ => self.tool_state.clone(),
+            }
+            .map(Arc::new))
+        }
+
+        async fn get_tool_deployment_state_at_revision(
+            &self,
+            _environment_id: EnvironmentId,
+            deployment_revision: DeploymentRevision,
+        ) -> Result<
+            Option<Arc<golem_common::model::tool::ToolDeploymentState>>,
+            ComponentServiceError,
+        > {
+            Ok(self
+                .tool_state
+                .iter()
+                .chain(&self.other_tool_states)
+                .find(|state| state.deployment_revision == deployment_revision)
+                .cloned()
+                .map(Arc::new))
         }
 
         async fn get_current_by_id_in_cache(&self, component_id: ComponentId) -> Option<Component> {
@@ -8208,6 +8421,8 @@ mod tests {
                     Arc::new(StaticComponentService {
                         components: vec![component],
                         tool_state: Some(tool_state),
+                        other_tool_states: Vec::new(),
+                        later_tool_state: None,
                         tool_queries: Mutex::new(vec![]),
                         revision_gate: Mutex::new(None),
                     }),
@@ -8308,6 +8523,8 @@ mod tests {
                     Arc::new(StaticComponentService {
                         components: vec![pinned_component, latest_component],
                         tool_state: None,
+                        other_tool_states: Vec::new(),
+                        later_tool_state: None,
                         tool_queries: Mutex::new(vec![]),
                         revision_gate: Mutex::new(None),
                     }),
@@ -8400,6 +8617,9 @@ mod tests {
                 input: Some(empty_constructor_parameters().try_into().unwrap()),
                 mode: NativeToolInvocationMode::Await,
                 schedule_at: None,
+                expected_fingerprint: None,
+                expected_deployment_revision: None,
+                refuse_provisioned_files: false,
                 env_overlay: Default::default(),
             }
         }
@@ -8804,6 +9024,8 @@ mod tests {
         harness.worker_service.component_service = Arc::new(StaticComponentService {
             components: vec![current_component, previous_component],
             tool_state: None,
+            other_tool_states: Vec::new(),
+            later_tool_state: None,
             tool_queries: Mutex::new(vec![]),
             revision_gate: Mutex::new(None),
         });
@@ -8891,6 +9113,8 @@ mod tests {
         harness.worker_service.component_service = Arc::new(StaticComponentService {
             components: vec![current_component, previous_component],
             tool_state: None,
+            other_tool_states: Vec::new(),
+            later_tool_state: None,
             tool_queries: Mutex::new(vec![]),
             revision_gate: Mutex::new(None),
         });
@@ -10104,6 +10328,8 @@ mod tests {
                     harness.worker_service.component_service = Arc::new(StaticComponentService {
                         components: vec![original, current],
                         tool_state: None,
+                        other_tool_states: Vec::new(),
+                        later_tool_state: None,
                         tool_queries: Mutex::new(vec![]),
                         revision_gate: Mutex::new(None),
                     });
@@ -10288,6 +10514,8 @@ mod tests {
         harness.worker_service.component_service = Arc::new(StaticComponentService {
             components: vec![original.clone(), replacement.clone()],
             tool_state: None,
+            other_tool_states: Vec::new(),
+            later_tool_state: None,
             tool_queries: Mutex::new(Vec::new()),
             revision_gate: Mutex::new(Some(gate.clone())),
         });
@@ -13528,9 +13756,11 @@ mod tests {
                             agent.environment_id,
                             Some(agent.agent_id),
                             None,
+                            None,
                             &InvocationRequestKey::external(None, Some(&key)),
                             "weather",
                             &[],
+                            None,
                             AgentVerb::Invoke,
                             &auth,
                             Surface::Rest,
@@ -13945,6 +14175,8 @@ mod tests {
         let service = Arc::new(StaticComponentService {
             components,
             tool_state: Some(state),
+            other_tool_states: Vec::new(),
+            later_tool_state: None,
             tool_queries: Mutex::new(vec![]),
             revision_gate: Mutex::new(None),
         });
@@ -14067,6 +14299,8 @@ mod tests {
         harness.worker_service.component_service = Arc::new(StaticComponentService {
             components: components.components.clone(),
             tool_state: Some(state),
+            other_tool_states: Vec::new(),
+            later_tool_state: None,
             tool_queries: Mutex::new(vec![]),
             revision_gate: Mutex::new(None),
         });
@@ -14437,20 +14671,27 @@ mod tests {
         let service = &harness.worker_service;
         assert_eq!(
             service
-                .canonical_tool_command_path(&component, &agent, "weather", &["run".into()], &auth,)
+                .canonical_tool_command_path(
+                    &component,
+                    &agent,
+                    "weather",
+                    &["run".into()],
+                    None,
+                    &auth,
+                )
                 .await
                 .unwrap(),
             vec!["execute".to_string()]
         );
         assert!(
             service
-                .canonical_tool_command_path(&component, &agent, "weather", &[], &auth,)
+                .canonical_tool_command_path(&component, &agent, "weather", &[], None, &auth,)
                 .await
                 .is_err()
         );
         assert_eq!(
             service
-                .canonical_tool_command_path(&component, &baseline, "weather", &[], &auth,)
+                .canonical_tool_command_path(&component, &baseline, "weather", &[], None, &auth,)
                 .await
                 .unwrap(),
             Vec::<String>::new()
@@ -14462,6 +14703,7 @@ mod tests {
                     &baseline,
                     "weather",
                     &["run".into()],
+                    None,
                     &auth,
                 )
                 .await
@@ -14486,6 +14728,8 @@ mod tests {
         let mut components = StaticComponentService {
             components: components.components.clone(),
             tool_state: components.tool_state.clone(),
+            other_tool_states: Vec::new(),
+            later_tool_state: None,
             tool_queries: Mutex::new(Vec::new()),
             revision_gate: Mutex::new(None),
         };
@@ -14680,6 +14924,46 @@ mod tests {
         );
     }
 
+    /// A caller that is not authorized for the tool learns nothing from a stale deployment pin:
+    /// the error is the one of the same request without the pin, also for a command that the
+    /// current deployment does not have.
+    #[test]
+    async fn a_stale_deployment_pin_discloses_nothing_before_authorization() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        let denied = auth_ctx_with_permissions(vec![]);
+        for command in ["current", "absent"] {
+            let mut errors = Vec::new();
+            for pin in [None, Some(DeploymentRevision::new(999).unwrap())] {
+                let mut request = harness.tool_request();
+                request.command_path = vec![command.to_string()];
+                request.expected_deployment_revision = pin;
+                errors.push(
+                    harness
+                        .worker_service
+                        .invoke_tool_rest(
+                            harness.environment_id,
+                            request,
+                            Some(RestHarness::tool_key()),
+                            denied.clone(),
+                            Surface::Rest,
+                        )
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                );
+            }
+            assert_eq!(errors[0], errors[1], "command {command}");
+        }
+        assert!(
+            harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     async fn native_tool_fresh_owner_uses_tool_identity_and_native_wire_shape() {
         let harness = RestHarness::new(AgentMode::Durable);
@@ -14802,6 +15086,375 @@ mod tests {
             golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule as i32
         );
         assert!(!start.external_tool.as_ref().unwrap().fresh_owner);
+    }
+
+    /// Makes the service see a deployment newer than `DeploymentRevision::INITIAL`. The tool
+    /// `tool_name` has the commands `current` and `forecast` in both, but its alias `now` names
+    /// `current` in the initial deployment and `forecast` in the newer one.
+    async fn reassign_the_alias_after_the_initial_deployment(
+        harness: &mut RestHarness,
+        tool_name: &str,
+    ) {
+        let (component, initial, newer) = alias_reassignment(harness, tool_name).await;
+        harness.worker_service.component_service = Arc::new(StaticComponentService {
+            components: vec![component],
+            tool_state: Some(newer),
+            other_tool_states: vec![initial],
+            later_tool_state: None,
+            tool_queries: Mutex::new(vec![]),
+            revision_gate: Mutex::new(None),
+        });
+    }
+
+    /// The harness's component, and the initial and the newer deployment of
+    /// [`reassign_the_alias_after_the_initial_deployment`].
+    async fn alias_reassignment(
+        harness: &RestHarness,
+        tool_name: &str,
+    ) -> (
+        Component,
+        golem_common::model::tool::ToolDeploymentState,
+        golem_common::model::tool::ToolDeploymentState,
+    ) {
+        let component = harness
+            .worker_service
+            .component_service
+            .get_revision(harness.component_id, harness.component_revision)
+            .await
+            .unwrap();
+        let state = |now_names: &str| {
+            let mut tool = weather_tool_definition();
+            let mut forecast = tool.commands.nodes[1].clone();
+            forecast.name = "forecast".into();
+            tool.commands.nodes.push(forecast);
+            tool.commands.nodes[0]
+                .subcommands
+                .push(golem_common::schema::tool::CommandIndex(2));
+            for node in &mut tool.commands.nodes[1..] {
+                node.aliases = if node.name == now_names {
+                    vec!["now".into()]
+                } else {
+                    vec![]
+                };
+            }
+            crate::service::component::tests::tool_deployment_state(
+                &component,
+                tool_name,
+                tool,
+                [
+                    ToolBindingOwner::ComponentBaseline {
+                        component_id: harness.component_id,
+                    },
+                    ToolBindingOwner::AgentType {
+                        agent_type_name: harness.agent_type_name.clone(),
+                    },
+                ],
+            )
+        };
+        let initial = state("current");
+        let mut newer = state("forecast");
+        newer.deployment_revision = DeploymentRevision::new(1).unwrap();
+        (component, initial, newer)
+    }
+
+    /// A request that pins a deployment resolves an alias in that deployment, although the
+    /// service already sees a newer one: the executor checks the command against the pinned
+    /// deployment, where the newer meaning of the alias can be another valid command.
+    #[test]
+    async fn a_pinned_hosted_tool_request_resolves_an_alias_in_the_pinned_deployment() {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        reassign_the_alias_after_the_initial_deployment(&mut harness, "weather").await;
+        for pin in [Some(DeploymentRevision::INITIAL), None] {
+            let mut request = harness.tool_request();
+            request.agent_id = Some(harness.keyed_agent_id());
+            request.component_id = None;
+            request.mode = NativeToolInvocationMode::Schedule;
+            request.command_path = vec!["now".to_string()];
+            request.expected_deployment_revision = pin;
+            harness
+                .worker_service
+                .invoke_tool_rest(
+                    harness.environment_id,
+                    request,
+                    Some(IdempotencyKey::fresh()),
+                    AuthCtx::system(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+        }
+        let paths = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, start)| start.external_tool.as_ref().unwrap().command_path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, [["current"], ["forecast"]]);
+    }
+
+    /// A fresh standalone tool owner takes its identity from the current deployment before
+    /// authorization. When the alias names another command in the deployment that the request
+    /// pins, the request fails with the revision mismatch and reaches no executor. This holds for
+    /// a tool with a retained type ID and for one whose type ID the request allocates.
+    #[test]
+    async fn a_pinned_standalone_tool_request_refuses_an_alias_that_the_pin_resolves_otherwise() {
+        for tool_name in ["weather", "imported-weather"] {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            reassign_the_alias_after_the_initial_deployment(&mut harness, tool_name).await;
+            let newer = DeploymentRevision::new(1).unwrap();
+            let invoke = |pin| {
+                let mut request = harness.tool_request();
+                request.tool_name = tool_name.to_string();
+                request.mode = NativeToolInvocationMode::Schedule;
+                request.command_path = vec!["now".to_string()];
+                request.expected_deployment_revision = Some(pin);
+                harness.worker_service.invoke_tool_rest(
+                    harness.environment_id,
+                    request,
+                    Some(IdempotencyKey::fresh()),
+                    AuthCtx::system(),
+                    Surface::Rest,
+                )
+            };
+            let error = invoke(DeploymentRevision::INITIAL).await.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    WorkerServiceError::GolemError(
+                        WorkerExecutorError::DeploymentRevisionMismatch { expected, actual }
+                    ) if expected == DeploymentRevision::INITIAL && actual == newer
+                ),
+                "{tool_name}: {error:?}"
+            );
+            assert!(
+                harness
+                    .worker_client
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .is_empty(),
+                "{tool_name}"
+            );
+            invoke(newer).await.unwrap();
+            let starts = harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap();
+            let tool = starts[0].1.external_tool.as_ref().unwrap();
+            assert_eq!(tool.tool_name, tool_name);
+            assert_eq!(tool.command_path, ["forecast"], "{tool_name}");
+        }
+    }
+
+    /// The root of a tool has no aliases, so a fresh standalone root request of an imported tool,
+    /// whose type ID the request allocates, reads no pinned deployment when it pins an older one:
+    /// it reaches the executor with its pin, which the executor checks. The fake has no state of
+    /// the pinned deployment, so a read of it fails the request.
+    #[test]
+    async fn a_stale_pin_of_an_imported_standalone_root_reads_no_pinned_deployment() {
+        let tool_name = "imported-weather";
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        let component = harness
+            .worker_service
+            .component_service
+            .get_revision(harness.component_id, harness.component_revision)
+            .await
+            .unwrap();
+        let mut definition = weather_tool_definition();
+        definition.commands.nodes[0].body = definition.commands.nodes[1].body.take();
+        definition.commands.nodes[0].subcommands.clear();
+        let mut current = crate::service::component::tests::tool_deployment_state(
+            &component,
+            tool_name,
+            definition,
+            [
+                ToolBindingOwner::ComponentBaseline {
+                    component_id: harness.component_id,
+                },
+                ToolBindingOwner::AgentType {
+                    agent_type_name: harness.agent_type_name.clone(),
+                },
+            ],
+        );
+        current.deployment_revision = DeploymentRevision::new(1).unwrap();
+        harness.worker_service.component_service = Arc::new(StaticComponentService {
+            components: vec![component],
+            tool_state: Some(current),
+            other_tool_states: vec![],
+            later_tool_state: None,
+            tool_queries: Mutex::new(vec![]),
+            revision_gate: Mutex::new(None),
+        });
+        let mut request = harness.tool_request();
+        request.tool_name = tool_name.to_string();
+        request.mode = NativeToolInvocationMode::Schedule;
+        request.command_path.clear();
+        request.expected_deployment_revision = Some(DeploymentRevision::INITIAL);
+        harness
+            .worker_service
+            .invoke_tool_rest(
+                harness.environment_id,
+                request,
+                Some(IdempotencyKey::fresh()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        let starts = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap();
+        let tool = starts[0].1.external_tool.as_ref().unwrap();
+        assert_eq!(
+            (
+                tool.tool_name.as_str(),
+                tool.command_path.is_empty(),
+                tool.expected_deployment_revision
+            ),
+            (tool_name, true, Some(0)),
+            "the root reaches the executor with its pin"
+        );
+    }
+
+    /// A deployment lands between the read that selects a standalone owner and the check of the
+    /// pin. The check compares the pin with the deployment that selected the owner, so the
+    /// request gets the revision mismatch and starts nothing, and the next request selects its
+    /// owner in the new deployment.
+    #[test]
+    async fn a_deployment_after_the_owner_selection_is_a_revision_mismatch() {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        let (component, initial, newer) = alias_reassignment(&harness, "weather").await;
+        let newer_revision = newer.deployment_revision;
+        harness.worker_service.component_service = Arc::new(StaticComponentService {
+            components: vec![component],
+            tool_state: Some(initial),
+            other_tool_states: vec![newer.clone()],
+            later_tool_state: Some(newer),
+            tool_queries: Mutex::new(vec![]),
+            revision_gate: Mutex::new(None),
+        });
+        let invoke = || {
+            let mut request = harness.tool_request();
+            request.mode = NativeToolInvocationMode::Schedule;
+            request.command_path = vec!["now".to_string()];
+            request.expected_deployment_revision = Some(newer_revision);
+            harness.worker_service.invoke_tool_rest(
+                harness.environment_id,
+                request,
+                Some(IdempotencyKey::fresh()),
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+        };
+        let error = invoke().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WorkerServiceError::GolemError(WorkerExecutorError::DeploymentRevisionMismatch {
+                    expected,
+                    actual,
+                }) if expected == newer_revision && actual == DeploymentRevision::INITIAL
+            ),
+            "{error:?}"
+        );
+        assert!(
+            harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        invoke().await.unwrap();
+        let starts = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap();
+        assert_eq!(
+            starts[0].1.external_tool.as_ref().unwrap().command_path,
+            ["forecast"]
+        );
+    }
+
+    /// The owner of a standalone tool request comes from the current meaning of its path. A
+    /// pinned replay reaches a retained owner only when the path names the owner's command in
+    /// the pinned deployment too: otherwise the owner ran another command than the request names.
+    /// A path that names the same command in both deployments reaches the owner with the old pin.
+    #[test]
+    async fn a_pinned_standalone_replay_refuses_an_owner_of_another_command() {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        reassign_the_alias_after_the_initial_deployment(&mut harness, "weather").await;
+        let newer = DeploymentRevision::new(1).unwrap();
+        let auth = scoped_invocation_auth();
+        let invoke = |path: &str, pin| {
+            let mut request = harness.tool_request();
+            request.mode = NativeToolInvocationMode::Schedule;
+            request.command_path = vec![path.to_string()];
+            request.expected_deployment_revision = Some(pin);
+            harness.worker_service.invoke_tool_rest(
+                harness.environment_id,
+                request,
+                Some(RestHarness::tool_key()),
+                auth.clone(),
+                Surface::Rest,
+            )
+        };
+        invoke("now", newer).await.unwrap();
+        invoke("now", newer).await.unwrap();
+        let error = invoke("now", DeploymentRevision::INITIAL)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WorkerServiceError::GolemError(WorkerExecutorError::DeploymentRevisionMismatch {
+                    expected,
+                    actual,
+                }) if expected == DeploymentRevision::INITIAL && actual == newer
+            ),
+            "{error:?}"
+        );
+        invoke("forecast", DeploymentRevision::INITIAL)
+            .await
+            .unwrap();
+        let starts = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap();
+        let targets = starts.iter().map(|(target, _)| *target).collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [targets[0], targets[0], targets[0]],
+            "the replays with the current pin and the old pin of the same command reach the owner, \
+             the old pin of another command reaches nothing"
+        );
+        let keys = starts
+            .iter()
+            .map(|(_, start)| start.idempotency_key.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [keys[0].clone(), keys[0].clone(), keys[0].clone()]);
+        let tool = starts[2].1.external_tool.as_ref().unwrap();
+        assert_eq!(
+            (
+                tool.command_path.as_slice(),
+                tool.expected_deployment_revision
+            ),
+            (["forecast".to_string()].as_slice(), Some(0)),
+            "the replay keeps its old pin"
+        );
     }
 
     #[test]
@@ -16323,6 +16976,8 @@ mod tests {
             harness.worker_service.component_service = Arc::new(StaticComponentService {
                 components: vec![current.clone(), older.clone()],
                 tool_state: None,
+                other_tool_states: Vec::new(),
+                later_tool_state: None,
                 tool_queries: Mutex::new(vec![]),
                 revision_gate: Mutex::new(None),
             });
@@ -16793,6 +17448,8 @@ mod tests {
                     harness.worker_service.component_service = Arc::new(StaticComponentService {
                         components,
                         tool_state: Some(state),
+                        other_tool_states: Vec::new(),
+                        later_tool_state: None,
                         tool_queries: Mutex::new(vec![]),
                         revision_gate: Mutex::new(None),
                     });

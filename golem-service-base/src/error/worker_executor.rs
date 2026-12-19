@@ -17,6 +17,7 @@ use golem_api_grpc::proto::golem;
 use golem_common::SafeDisplay;
 use golem_common::metrics::api::ApiErrorDetails;
 use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{AgentError, ReplayDivergence};
 use golem_common::model::quota::ResourceName;
@@ -202,6 +203,17 @@ pub enum WorkerExecutorError {
     /// raised as a trap and fails the update as not replayable.
     NeverLiveEffectRefused {
         boundary: String,
+    },
+    /// A tool invocation named the deployment revision that it expects, and admission selected
+    /// the tool from another deployment revision. Nothing was accepted.
+    DeploymentRevisionMismatch {
+        expected: DeploymentRevision,
+        actual: DeploymentRevision,
+    },
+    /// A tool invocation refused provisioned files, and the tool that admission selected, or a
+    /// middleware in its chain, provisions files. Nothing was accepted.
+    ToolProvisionsFiles {
+        tool_name: String,
     },
 }
 
@@ -650,6 +662,16 @@ impl Display for WorkerExecutorError {
                 "A never-live agent cannot execute {boundary}: replaying its history needs an \
                  effect on a peer"
             ),
+            Self::DeploymentRevisionMismatch { expected, actual } => write!(
+                f,
+                "The tool invocation expects deployment revision {expected}, but the tool is \
+                 selected from deployment revision {actual}"
+            ),
+            Self::ToolProvisionsFiles { tool_name } => write!(
+                f,
+                "The tool invocation refuses provisioned files, but tool '{tool_name}' or a \
+                 middleware in its chain provisions files"
+            ),
         }
     }
 }
@@ -706,6 +728,8 @@ impl Error for WorkerExecutorError {
             Self::CannotCancelRunningInvocation => "Cannot cancel a running invocation yet",
             Self::AgentNeverLive { .. } => "Agent is a never-live sandbox fork",
             Self::NeverLiveEffectRefused { .. } => "A never-live agent refused a peer effect",
+            Self::DeploymentRevisionMismatch { .. } => "Deployment revision mismatch",
+            Self::ToolProvisionsFiles { .. } => "Tool provisions files",
         }
     }
 }
@@ -754,6 +778,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::CannotCancelRunningInvocation => "CannotCancelRunningInvocation",
             Self::AgentNeverLive { .. } => "AgentNeverLive",
             Self::NeverLiveEffectRefused { .. } => "NeverLiveEffectRefused",
+            Self::DeploymentRevisionMismatch { .. } => "DeploymentRevisionMismatch",
+            Self::ToolProvisionsFiles { .. } => "ToolProvisionsFiles",
         }
     }
 
@@ -774,6 +800,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::InvocationCancelled
             | Self::CannotCancelRunningInvocation
             | Self::AgentNeverLive { .. }
+            | Self::DeploymentRevisionMismatch { .. }
+            | Self::ToolProvisionsFiles { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -865,6 +893,8 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::AgentKeyCollision { .. }
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
+            | WorkerExecutorError::DeploymentRevisionMismatch { .. }
+            | WorkerExecutorError::ToolProvisionsFiles { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }) => {
                 let code = if matches!(error, WorkerExecutorError::AgentAlreadyExists { .. }) {
                     tonic::Code::AlreadyExists
@@ -1357,6 +1387,23 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
+            WorkerExecutorError::DeploymentRevisionMismatch { expected, actual } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::DeploymentRevisionMismatch(
+                        golem::worker::v1::DeploymentRevisionMismatch {
+                            expected: expected.get(),
+                            actual: actual.get(),
+                        },
+                    ),
+                ),
+            },
+            WorkerExecutorError::ToolProvisionsFiles { tool_name } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::ToolProvisionsFiles(
+                        golem::worker::v1::ToolProvisionsFiles { tool_name },
+                    ),
+                ),
+            },
         }
     }
 }
@@ -1636,6 +1683,17 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             )) => Ok(Self::NeverLiveEffectRefused {
                 boundary: error.boundary,
             }),
+            Some(golem::worker::v1::worker_execution_error::Error::DeploymentRevisionMismatch(
+                error,
+            )) => Ok(Self::DeploymentRevisionMismatch {
+                expected: DeploymentRevision::try_from(error.expected)?,
+                actual: DeploymentRevision::try_from(error.actual)?,
+            }),
+            Some(golem::worker::v1::worker_execution_error::Error::ToolProvisionsFiles(error)) => {
+                Ok(Self::ToolProvisionsFiles {
+                    tool_name: error.tool_name,
+                })
+            }
         }
     }
 }
@@ -1769,6 +1827,13 @@ mod read_only_violation_trap_tests {
             },
             WorkerExecutorError::NeverLiveEffectRefused {
                 boundary: "golem::rpc::wasm-rpc::invoke-and-await".to_string(),
+            },
+            WorkerExecutorError::DeploymentRevisionMismatch {
+                expected: DeploymentRevision::new(3).unwrap(),
+                actual: DeploymentRevision::new(4).unwrap(),
+            },
+            WorkerExecutorError::ToolProvisionsFiles {
+                tool_name: "reader".to_string(),
             },
         ] {
             let status: Status = expected.clone().into();

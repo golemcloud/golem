@@ -674,6 +674,17 @@ pub struct NativeToolInvocationRequest {
     pub input: Option<ExternalTypedSchemaValue>,
     pub mode: NativeToolInvocationMode,
     pub schedule_at: Option<OpenApiTimestamp>,
+    /// The incarnation of the `agentId` agent that the invocation must run on. Another
+    /// incarnation with the same ID is not found. Only an `agentId` target takes it.
+    pub expected_fingerprint: Option<AgentFingerprint>,
+    /// The deployment revision that admission must select the tool from. Another revision
+    /// refuses the invocation with `409 DEPLOYMENT_REVISION_MISMATCH` before it is accepted.
+    pub expected_deployment_revision: Option<golem_common::model::deployment::DeploymentRevision>,
+    /// Refuses the invocation with `409 TOOL_PROVISIONS_FILES` before it is accepted when the
+    /// tool, or a middleware in its chain, provisions files. A tool call that the invocation
+    /// makes is checked against its own activation, not this flag.
+    #[oai(default)]
+    pub refuse_provisioned_files: bool,
     /// Environment variables for the invocation and every tool call it makes. They apply over
     /// the owner's `env` and never replace Golem's own variables.
     #[oai(default)]

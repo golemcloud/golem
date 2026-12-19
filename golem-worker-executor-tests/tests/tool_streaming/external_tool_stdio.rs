@@ -165,6 +165,7 @@ async fn start_external_tool_command(
                     stderr: false,
                     fresh_owner: false,
                     expected_deployment_revision: None,
+                    refuse_provisioned_files: false,
                     env_overlay: Default::default(),
                 }),
                 request_key: Some(
@@ -453,6 +454,114 @@ async fn close_the_stdin_of_an_external_tool_call(
         stdout_after_marker: String::from_utf8_lossy(&stdout[RUN_MARKER.len()..]).into_owned(),
         agent,
     })
+}
+
+/// A deployment that a tool start names can have a tool that the agent's current deployment does
+/// not have, so the executor refuses such a pinned start as a revision mismatch, not as a missing
+/// tool, and accepts nothing.
+#[test]
+#[tracing::instrument]
+#[timeout("5m")]
+async fn a_pinned_start_of_a_tool_that_the_deployment_lacks_is_a_revision_mismatch(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let agent = start_an_agent_with_the_streaming_tool(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        "pinned-missing-tool",
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    let metadata = agent.executor.get_worker_metadata(&agent.worker_id).await?;
+    let start = |expected_deployment_revision| -> anyhow::Result<InvocationStart> {
+        let key = IdempotencyKey::fresh();
+        Ok(InvocationStart {
+            target: Some(id_target(&agent.worker_id)),
+            idempotency_key: Some(key.clone().into()),
+            auth_ctx: Some(agent.executor.auth_ctx().into()),
+            caller: Some(callers::account(agent.context.account_id).into()),
+            environment_id: Some(agent.context.default_environment_id.into()),
+            component_owner_account_id: Some(agent.context.account_id.into()),
+            expected_callee_fingerprint: Some(metadata.fingerprint.0.into()),
+            attempt_id: Some(uuid::Uuid::new_v4().into()),
+            external_tool: Some(ExternalToolInvocation {
+                tool_name: "not-deployed".to_string(),
+                command_path: vec!["run".to_string()],
+                input: Some(
+                    filesystem_tool_input(Vec::new())
+                        .try_into()
+                        .map_err(anyhow::Error::msg)?,
+                ),
+                stdin: false,
+                stdout: false,
+                stderr: false,
+                fresh_owner: false,
+                expected_deployment_revision,
+                refuse_provisioned_files: false,
+                env_overlay: Default::default(),
+            }),
+            request_key: Some(
+                InvocationRequestKey::external(agent.executor.idempotency_scope(), Some(&key))
+                    .into(),
+            ),
+            ..Default::default()
+        })
+    };
+
+    let starts_before = agent
+        .executor
+        .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
+        .await?
+        .invocation_starts()
+        .len();
+    let pinned = agent
+        .executor
+        .invoke_agent_session(start(Some(999))?)
+        .await
+        .unwrap_err();
+    let unpinned = agent
+        .executor
+        .invoke_agent_session(start(None)?)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            pinned.invocation_error(),
+            Some(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::DeploymentRevisionMismatch { .. }),
+                ..
+            })
+        ),
+        "{pinned:#}"
+    );
+    assert!(
+        matches!(
+            unpinned.invocation_error(),
+            Some(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::InvalidRequest { .. }),
+                ..
+            })
+        ),
+        "{unpinned:#}"
+    );
+    assert_eq!(
+        agent
+            .executor
+            .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
+            .await?
+            .invocation_starts()
+            .len(),
+        starts_before,
+        "a refused start starts nothing"
+    );
+    Ok(())
 }
 
 #[test]

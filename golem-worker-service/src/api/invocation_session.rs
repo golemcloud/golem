@@ -1482,6 +1482,8 @@ where
                         stdout,
                         stderr,
                         env_overlay,
+                        expected_deployment_revision,
+                        refuse_provisioned_files,
                         ..
                     } => Ok(Some(InitialMessage::ToolStart {
                         start: PublicToolSessionStart {
@@ -1497,7 +1499,8 @@ where
                             stderr,
                             idempotency_key,
                             attempt_id,
-                            expected_deployment_revision: None,
+                            expected_deployment_revision,
+                            refuse_provisioned_files,
                             env_overlay,
                         },
                         attempt_id,
@@ -3252,6 +3255,12 @@ pub(crate) fn public_start_error(error: PublicAgentSessionStartError) -> (Public
                 | WorkerServiceError::RegistryServiceError(RegistryServiceError::NotFound(_)) => {
                     PublicErrorCode::NotFound
                 }
+                WorkerServiceError::GolemError(
+                    WorkerExecutorError::DeploymentRevisionMismatch { .. },
+                ) => PublicErrorCode::DeploymentRevisionMismatch,
+                WorkerServiceError::GolemError(WorkerExecutorError::ToolProvisionsFiles {
+                    ..
+                }) => PublicErrorCode::ToolProvisionsFiles,
                 _ => PublicErrorCode::InternalError,
             };
             (code, error.to_safe_string())
@@ -3275,6 +3284,10 @@ fn rejection_code(rejected: &InvocationRejected) -> PublicErrorCode {
         Ok(InvocationRejectionReason::InputConflict) => PublicErrorCode::InputConflict,
         Ok(InvocationRejectionReason::InputGap) => PublicErrorCode::InputGap,
         Ok(InvocationRejectionReason::ResourceExhausted) => PublicErrorCode::ResourceExhausted,
+        Ok(InvocationRejectionReason::DeploymentRevisionMismatch) => {
+            PublicErrorCode::DeploymentRevisionMismatch
+        }
+        Ok(InvocationRejectionReason::ToolProvisionsFiles) => PublicErrorCode::ToolProvisionsFiles,
         // The unary and agent-RPC paths reroute on a routing miss; a session client is told the
         // same thing so it can retry instead of surfacing a server fault.
         Ok(InvocationRejectionReason::Internal) if is_routing_miss(rejected) => {
@@ -3353,6 +3366,10 @@ fn safe_rejection_message(code: PublicErrorCode) -> String {
         PublicErrorCode::StreamAlreadyConsumed => "stream reference was already consumed",
         PublicErrorCode::StreamConflict => "stream mapping conflicts with the session",
         PublicErrorCode::IdempotencyConflict => "idempotency key conflict",
+        PublicErrorCode::DeploymentRevisionMismatch => {
+            "the tool resolves to another deployment revision"
+        }
+        PublicErrorCode::ToolProvisionsFiles => "the tool provisions files",
         PublicErrorCode::AttemptConflict => "attempt conflict",
         PublicErrorCode::StaleSession => "session attachment is stale",
         PublicErrorCode::FutureSession => "session attachment generation is invalid",

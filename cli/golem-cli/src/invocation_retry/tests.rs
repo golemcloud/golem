@@ -27,6 +27,7 @@ use golem_client::model::{
     UpdateWorkerResponse, WorkersMetadataRequest, WorkersMetadataResponse,
 };
 use golem_common::base_model::StreamValuePathStep;
+use golem_common::base_model::api::error_code;
 use golem_common::base_model::card::{PublicInvocationWalletPin, WalletVersionToken};
 use golem_common::base_model::error::ErrorBody;
 use golem_common::model::Timestamp;
@@ -37,14 +38,17 @@ use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::public_oplog_entry::{
-    AgentInvocationStartedParams, CreateParams, SuspendParams,
+    AgentInvocationStartedParams, CreateParams, StartParams, SuspendParams,
 };
 use golem_common::model::oplog::{
-    AgentMethodInvocationParameters, OmittedOplogEntry, OplogCursor, OplogIndex,
-    PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
+    AgentMethodInvocationParameters, ExternalToolInvocationParameters, OmittedOplogEntry,
+    OplogCursor, OplogIndex, PublicAgentEntity, PublicAgentEntityKind, PublicDurableFunctionType,
+    PublicEntityCallMode, PublicEntityInvocationContext, PublicEntityInvocationOperation,
+    PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicToolInvocationOperation,
 };
 use golem_common::schema::IntoTypedSchemaValue;
 use golem_schema::Empty;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -133,11 +137,23 @@ const ORIGINAL: Uuid = Uuid::from_u128(0x10);
 const DECOY: Uuid = Uuid::from_u128(0x11);
 const AGENT_TYPE: &str = "RustMethodFailure";
 const METHOD: &str = "fail_once";
+const TOOL: &str = "streaming";
+const COMMAND: &str = "no-stream";
 /// The indexes that one search page scans.
 const SEARCH_WINDOW: u64 = 3;
 const MAX_ENTRY_BYTES: u64 = 1024;
+/// The deployment revision of the tool's description.
+const DESCRIBED_REVISION: u64 = 7;
 /// The reads after which the fake gives up, so that an unbounded search fails instead of hanging.
 const MAX_READS: u64 = 100;
+
+/// The streams that a live attachment fed or read in a hosted tool invocation.
+#[derive(Default)]
+struct Streams {
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+}
 
 /// A server with one agent whose oplog holds the original, and the requests the retry sent.
 struct Server {
@@ -149,8 +165,18 @@ struct Server {
     /// The entries that the oplog gains on each search read, which never match.
     growth: u64,
     searches: AtomicU64,
+    /// The plain reads that started at an index instead of at a cursor.
+    index_reads: AtomicU64,
+    /// The page size of the retry's plain reads.
+    page_size: u64,
     entry_reads: Mutex<Vec<u64>>,
     invokes: Mutex<Vec<AgentInvocationRequest>>,
+    tool_invokes: Mutex<Vec<NativeToolInvocationRequest>>,
+    tool_describes: Mutex<Vec<NativeToolDescribeRequest>>,
+    /// Whether the selected tool provisions files, so a start that refuses them conflicts.
+    tool_provisions_files: bool,
+    /// The number of next descriptions that fail as unavailable.
+    describe_failures: Mutex<u32>,
 }
 
 impl Server {
@@ -161,8 +187,14 @@ impl Server {
             omitted: HashMap::new(),
             growth: 0,
             searches: AtomicU64::new(0),
+            index_reads: AtomicU64::new(0),
+            page_size: 100,
             entry_reads: Mutex::new(vec![]),
             invokes: Mutex::new(vec![]),
+            tool_invokes: Mutex::new(vec![]),
+            tool_describes: Mutex::new(vec![]),
+            tool_provisions_files: false,
+            describe_failures: Mutex::new(0),
         };
         server.push(PublicOplogEntry::Create(CreateParams {
             timestamp: Timestamp::from(0),
@@ -227,6 +259,103 @@ impl Server {
         ));
     }
 
+    /// A server whose oplog holds the start of the original as a command of a hosted tool, then
+    /// a decoy entity start of another invocation, then the root entity start of the original
+    /// with `env_overlay` and the attached `streams`.
+    fn with_tool_start(
+        input: TypedSchemaValue,
+        env_overlay: Option<BTreeMap<String, String>>,
+        streams: Streams,
+    ) -> Self {
+        let mut server = Self::new();
+        let start_index = OplogIndex::from_u64(server.entries.len() as u64 + 1);
+        server.push(PublicOplogEntry::AgentInvocationStarted(
+            AgentInvocationStartedParams {
+                timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(ORIGINAL),
+                invocation: PublicAgentInvocation::ExternalTool(ExternalToolInvocationParameters {
+                    invocation_id: InvocationId(ORIGINAL),
+                    tool_name: TOOL.to_string(),
+                    command_path: vec![COMMAND.to_string()],
+                    input,
+                    trace_id: TraceId::generate(),
+                    trace_states: vec![],
+                    invocation_context: vec![],
+                    caller: PublicCaller {
+                        original: PublicPrincipal::Anonymous(Empty {}),
+                        immediate: PublicPrincipal::Anonymous(Empty {}),
+                        tokens: vec![],
+                    },
+                }),
+                wallet_pin: PublicInvocationWalletPin {
+                    wallet_token: WalletVersionToken {
+                        wallet_id_hash: [0; 32],
+                        generation: 1,
+                    },
+                    scope_card_id: None,
+                },
+            },
+        ));
+        server.push_entity_start(
+            OplogIndex::from_u64(1),
+            Some(BTreeMap::from([("DECOY".to_string(), "1".to_string())])),
+            Streams {
+                stdin: true,
+                stdout: true,
+                stderr: true,
+            },
+        );
+        server.push_entity_start(start_index, env_overlay, streams);
+        server
+    }
+
+    /// Adds a root `golem::entity::invoke` start whose enclosing scope starts at
+    /// `parent_start_index`.
+    fn push_entity_start(
+        &mut self,
+        parent_start_index: OplogIndex,
+        env_overlay: Option<BTreeMap<String, String>>,
+        streams: Streams,
+    ) {
+        let index = OplogIndex::from_u64(self.entries.len() as u64 + 1);
+        self.entries.push(PublicOplogEntryWithIndex {
+            oplog_index: index,
+            attribution: PublicOplogEntryAttribution::Entity(PublicEntityInvocationContext {
+                invocation: PublicEntityInvocation {
+                    entity: PublicAgentEntity {
+                        kind: PublicAgentEntityKind::Tool,
+                        name: TOOL.to_string(),
+                    },
+                    start_index: index,
+                    call_mode: PublicEntityCallMode::Synchronous,
+                    operation: Some(PublicEntityInvocationOperation::Tool(
+                        PublicToolInvocationOperation {
+                            command_path: vec![COMMAND.to_string()],
+                            has_stdin: streams.stdin,
+                            has_stdout: streams.stdout,
+                            declares_stdout: true,
+                            has_stderr: streams.stderr,
+                            declares_stderr: true,
+                        },
+                    )),
+                    env_overlay,
+                },
+                ancestors: vec![],
+            }),
+            entry: PublicOplogEntry::Start(StartParams {
+                timestamp: Timestamp::from(0),
+                parent_start_index: Some(parent_start_index),
+                function_name: "golem::entity::invoke".to_string(),
+                invocation_id: None,
+                observational_owner: None,
+                request: None,
+                durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
+                span_started: None,
+                denial: None,
+            }),
+        });
+    }
+
     /// Adds `count` entries that are not a start.
     fn fill(&mut self, count: u64) {
         for _ in 0..count {
@@ -244,13 +373,28 @@ impl Server {
         });
     }
 
+    /// The entry as a page gives it: omitted when `omitted` has its size.
+    fn page_entry(&self, entry: &PublicOplogEntryWithIndex) -> PublicOplogPageEntry {
+        match self.omitted.get(&entry.oplog_index.as_u64()) {
+            Some(size) => PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                oplog_index: entry.oplog_index,
+                attribution: entry.attribution.clone(),
+                timestamp: entry.entry.timestamp(),
+                entry_type: entry.entry.entry_type().to_string(),
+                size: *size,
+                component_revision: ComponentRevision::new(0).unwrap(),
+            }),
+            None => PublicOplogPageEntry::Included(entry.clone()),
+        }
+    }
+
     async fn retry(&self) -> anyhow::Result<RetriedInvocation> {
         InvocationRetry {
             invocations: self,
             oplog_reads: self,
             agents: self,
             environment_id: ENVIRONMENT,
-            page_size: 100,
+            page_size: self.page_size,
             max_entry_bytes: MAX_ENTRY_BYTES,
         }
         .retry(
@@ -266,6 +410,10 @@ impl Server {
         assert!(
             self.invokes.lock().unwrap().is_empty(),
             "the refused retry sends no invocation"
+        );
+        assert!(
+            self.tool_invokes.lock().unwrap().is_empty() || self.tool_provisions_files,
+            "the refused retry sends no tool invocation"
         );
         error
             .downcast_ref::<RetryError>()
@@ -417,19 +565,60 @@ impl AgentClient for Server {
 
     async fn invoke_tool(
         &self,
-        _: &Uuid,
+        environment_id: &Uuid,
         _: Option<&str>,
-        _: &NativeToolInvocationRequest,
+        value: &NativeToolInvocationRequest,
     ) -> Result<NativeToolInvocationResponse, golem_client::Error<AgentError>> {
-        unimplemented!()
+        assert_eq!(*environment_id, ENVIRONMENT);
+        self.tool_invokes.lock().unwrap().push(value.clone());
+        if self.tool_provisions_files && value.refuse_provisioned_files == Some(true) {
+            return Err(golem_client::Error::Item(AgentError::Error409(ErrorBody {
+                code: error_code::TOOL_PROVISIONS_FILES.to_string(),
+                error: "tool provisions files".to_string(),
+                cause: None,
+            })));
+        }
+        Ok(NativeToolInvocationResponse {
+            invocation_id: format!("{AGENT}.{}", Uuid::from_u128(0x21)),
+            agent_id: AGENT.0,
+            idempotency_key: Uuid::from_u128(0x21),
+            result: None,
+            status: None,
+            component_revision: None,
+            agent_fingerprint: Some(FINGERPRINT),
+            oplog_index: None,
+        })
     }
 
+    /// Describes the tool at `DESCRIBED_REVISION`.
     async fn describe_tool(
         &self,
-        _: &Uuid,
-        _: &NativeToolDescribeRequest,
+        environment_id: &Uuid,
+        value: &NativeToolDescribeRequest,
     ) -> Result<NativeToolDefinition, golem_client::Error<AgentError>> {
-        unimplemented!()
+        assert_eq!(*environment_id, ENVIRONMENT);
+        self.tool_describes.lock().unwrap().push(value.clone());
+        let mut failures = self.describe_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(golem_client::Error::Item(AgentError::Error503(ErrorBody {
+                code: "SERVICE_UNAVAILABLE".to_string(),
+                error: "description unavailable".to_string(),
+                cause: None,
+            })));
+        }
+        drop(failures);
+        Ok(NativeToolDefinition {
+            definition: golem_common::schema::tool::Tool {
+                version: "1.0.0".into(),
+                requires_filesystem: false,
+                http_mount: None,
+                schema: golem_common::schema::SchemaGraph::empty(),
+                commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
+            },
+            component_revision: 0,
+            deployment_revision: DESCRIBED_REVISION,
+        })
     }
 }
 
@@ -441,8 +630,8 @@ impl WorkerClient for Server {
         &self,
         environment_id: &Uuid,
         agent_id: &Uuid,
-        _: Option<u64>,
-        _: u64,
+        from: Option<u64>,
+        count: u64,
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
         _: Option<&OplogInclude>,
@@ -452,8 +641,37 @@ impl WorkerClient for Server {
         _: Option<u64>,
     ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
         assert_eq!((*environment_id, *agent_id), (ENVIRONMENT, AGENT.0));
-        assert!(query.is_some(), "the retry searches the oplog");
         assert_eq!(expected_fingerprint, Some(&FINGERPRINT));
+        if query.is_none() {
+            let start = match (from, cursor) {
+                (Some(from), None) => {
+                    self.index_reads.fetch_add(1, Ordering::SeqCst);
+                    from
+                }
+                (None, Some(cursor)) => cursor.next_oplog_index,
+                _ => panic!("a plain read starts at an index or at a cursor"),
+            };
+            let last_index = self.entries.len() as u64;
+            let end = start + count;
+            let entries: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|entry| (start..end).contains(&entry.oplog_index.as_u64()))
+                .map(|entry| self.page_entry(entry))
+                .collect();
+            return Ok(GetOplogResponse {
+                entries,
+                next: (end <= last_index).then(|| OplogCursor {
+                    next_oplog_index: end,
+                    current_component_revision: 0,
+                    query_hash: String::new(),
+                }),
+                first_index_in_chunk: start,
+                last_index,
+                scan: None,
+            });
+        }
+        assert!(query.is_some(), "the retry searches the oplog");
         let reads = self.searches.fetch_add(1, Ordering::SeqCst);
         assert!(reads < MAX_READS, "the search does not end");
         let last_index = self.entries.len() as u64 + reads * self.growth;
@@ -464,19 +682,7 @@ impl WorkerClient for Server {
             .iter()
             .filter(|entry| (start..end).contains(&entry.oplog_index.as_u64()))
             .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .map(
-                |entry| match self.omitted.get(&entry.oplog_index.as_u64()) {
-                    Some(size) => PublicOplogPageEntry::Omitted(OmittedOplogEntry {
-                        oplog_index: entry.oplog_index,
-                        attribution: entry.attribution.clone(),
-                        timestamp: entry.entry.timestamp(),
-                        entry_type: entry.entry.entry_type().to_string(),
-                        size: *size,
-                        component_revision: ComponentRevision::new(0).unwrap(),
-                    }),
-                    None => PublicOplogPageEntry::Included(entry.clone()),
-                },
-            )
+            .map(|entry| self.page_entry(entry))
             .collect();
         Ok(GetOplogResponse {
             entries,
@@ -799,4 +1005,215 @@ async fn the_search_for_the_start_ends_at_the_first_end_of_the_oplog() {
         first_end.div_ceil(SEARCH_WINDOW),
         "the search reads the pages up to the first end of the oplog only"
     );
+}
+
+#[test]
+async fn a_hosted_tool_retry_runs_on_the_original_incarnation_and_deployment_and_refuses_files() {
+    let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+
+    let retried = server.retry().await.unwrap();
+
+    let sent = server.tool_invokes.lock().unwrap().clone();
+    let [request] = sent.as_slice() else {
+        panic!("the retry sends one tool invocation: {sent:?}");
+    };
+    assert_eq!(request.agent_id, Some(AGENT.0));
+    assert_eq!(request.tool_name, TOOL);
+    assert_eq!(request.command_path, vec![COMMAND.to_string()]);
+    assert_eq!(
+        request.expected_fingerprint,
+        Some(FINGERPRINT),
+        "the retry names the incarnation that ran the original"
+    );
+    assert!(
+        request.refuse_provisioned_files == Some(true),
+        "the retry asks the server to refuse a tool with files"
+    );
+    let describes = server.tool_describes.lock().unwrap().clone();
+    let [described] = describes.as_slice() else {
+        panic!("the retry describes the tool once: {describes:?}");
+    };
+    assert_eq!(
+        (
+            described.agent_id,
+            described.component_id,
+            described.tool_name.as_str()
+        ),
+        (Some(AGENT.0), None, TOOL),
+        "the retry describes the tool as the agent sees it"
+    );
+    assert_eq!(
+        request.expected_deployment_revision,
+        Some(DESCRIBED_REVISION),
+        "the retry names the deployment that it described"
+    );
+    assert!(server.invokes.lock().unwrap().is_empty());
+    assert_eq!(
+        retried.original_invocation_id,
+        format!("{AGENT}.{ORIGINAL}")
+    );
+}
+
+/// The description is the check that the retry runs on the deployment that it described, so a
+/// retry whose description fails starts nothing. The next retry on the same server runs.
+#[test]
+async fn a_hosted_tool_retry_whose_description_fails_starts_nothing() {
+    let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+    *server.describe_failures.lock().unwrap() = 1;
+
+    let error = server.retry().await.expect_err("the description failed");
+
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::error::service::ServiceError>().map(|error| &error.kind),
+            Some(crate::error::service::ServiceErrorKind::ErrorResponse(response))
+                if response.status_code == 503
+        ),
+        "the retry returns the failure of the description: {error:?}"
+    );
+    assert!(server.tool_invokes.lock().unwrap().is_empty());
+    server.retry().await.unwrap();
+    let tool_invokes = server.tool_invokes.lock().unwrap().clone();
+    let [request] = tool_invokes.as_slice() else {
+        panic!("the next retry starts the tool once: {tool_invokes:?}");
+    };
+    assert_eq!(
+        request.expected_deployment_revision,
+        Some(DESCRIBED_REVISION)
+    );
+}
+
+#[test]
+async fn a_hosted_tool_retry_that_the_server_refuses_for_files_reads_tool_files() {
+    let mut server =
+        Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+    server.tool_provisions_files = true;
+
+    assert_eq!(
+        server.refusal().await,
+        RetryError::ReadsToolFiles {
+            tool_name: TOOL.to_string()
+        }
+    );
+}
+
+#[test]
+async fn a_hosted_tool_request_with_a_secret_needs_host_values() {
+    let server = Server::with_tool_start(
+        native(record(vec![placeholder(HostManagedKind::Secret)])),
+        None,
+        Streams::default(),
+    );
+
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NeedsHostValues { .. }
+    ));
+}
+
+#[test]
+async fn a_hosted_tool_retry_sends_the_env_overlay_of_the_original() {
+    let overlay = BTreeMap::from([("COLUMNS".to_string(), "99".to_string())]);
+    let server = Server::with_tool_start(
+        native(SchemaValue::Bool(true)),
+        Some(overlay.clone()),
+        Streams::default(),
+    );
+
+    server.retry().await.unwrap();
+
+    let sent = server.tool_invokes.lock().unwrap().clone();
+    let [request] = sent.as_slice() else {
+        panic!("the retry sends one tool invocation: {sent:?}");
+    };
+    assert_eq!(
+        request.env_overlay,
+        Some(
+            overlay
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>()
+        ),
+        "the retry sends the overlay of the original's root entity start, not another one's"
+    );
+}
+
+#[test]
+async fn a_hosted_tool_retry_of_a_stdin_fed_original_needs_stream_input() {
+    let server = Server::with_tool_start(
+        native(SchemaValue::Bool(true)),
+        None,
+        Streams {
+            stdin: true,
+            ..Default::default()
+        },
+    );
+
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::NeedsStreamInput { .. }
+    ));
+}
+
+#[test]
+async fn a_hosted_tool_retry_of_an_original_with_attached_output_needs_stream_output() {
+    for streams in [
+        Streams {
+            stdout: true,
+            ..Default::default()
+        },
+        Streams {
+            stderr: true,
+            ..Default::default()
+        },
+    ] {
+        let server = Server::with_tool_start(native(SchemaValue::Bool(true)), None, streams);
+
+        assert!(matches!(
+            server.refusal().await,
+            RetryError::NeedsStreamOutput { .. }
+        ));
+    }
+}
+
+/// A read from an index scans the oplog before it, so only the first page of the search for the
+/// root entity start of the original starts at an index; the next pages follow the cursor.
+#[test]
+async fn the_search_for_the_root_tool_start_follows_the_cursor() {
+    let mut server =
+        Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+    server.page_size = 1;
+
+    server.retry().await.unwrap();
+
+    assert_eq!(server.tool_invokes.lock().unwrap().len(), 1);
+    assert_eq!(
+        server.index_reads.load(Ordering::SeqCst),
+        1,
+        "only the first read starts at an index"
+    );
+}
+
+/// The retry does not fetch an entity start larger than the limit. When it is a decoy, the retry
+/// finds the start of the original after it; when it can be the original's, the retry is refused.
+#[test]
+async fn a_root_tool_start_larger_than_the_limit_is_not_read() {
+    // `with_tool_start` puts the decoy entity start at index 3 and the original's at index 4.
+    for (oversized, refused) in [(3, false), (4, true)] {
+        let mut server =
+            Server::with_tool_start(native(SchemaValue::Bool(true)), None, Streams::default());
+        server.omitted.insert(oversized, MAX_ENTRY_BYTES + 1);
+
+        if refused {
+            assert!(matches!(
+                server.refusal().await,
+                RetryError::RequestUnavailable { .. }
+            ));
+        } else {
+            server.retry().await.unwrap();
+        }
+        assert!(
+            !server.entry_reads.lock().unwrap().contains(&oversized),
+            "the retry does not fetch the body of an entity start larger than the limit"
+        );
+    }
 }

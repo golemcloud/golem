@@ -26,12 +26,13 @@ use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
 use golem_common::model::application::Application;
 use golem_common::model::auth::TokenSecret;
-use golem_common::model::environment::Environment;
+use golem_common::model::component::{ComponentDto, ComponentId};
+use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicInvocationResult,
     PublicNativeToolTarget, PublicTypedValue,
 };
-use golem_common::model::{AgentId, IdempotencyKey};
+use golem_common::model::{AgentId, IdempotencyKey, OwnedInvocationId};
 use golem_common::schema::public_json::{
     PublicSchemaValueError, PublicStreamReferencePolicy, decode_public_schema_value,
     encode_public_schema_value,
@@ -51,19 +52,19 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
-const PROBE: &str = "env-overlay-probe";
-const OBSERVE: &str = "observe";
-const OWNER_TERM: &str = "owner-term";
+pub(crate) const PROBE: &str = "env-overlay-probe";
+pub(crate) const OBSERVE: &str = "observe";
+pub(crate) const OWNER_TERM: &str = "owner-term";
 
 #[derive(IntoSchema)]
 struct ProbeInput {}
 
 #[derive(Debug, PartialEq, Eq, FromSchema)]
-struct EnvOverlayObservation {
-    term: Option<String>,
-    columns: Option<String>,
-    lines: Option<String>,
-    golem_agent_id: Option<String>,
+pub(crate) struct EnvOverlayObservation {
+    pub(crate) term: Option<String>,
+    pub(crate) columns: Option<String>,
+    pub(crate) lines: Option<String>,
+    pub(crate) golem_agent_id: Option<String>,
 }
 
 struct SessionRequest {
@@ -91,6 +92,54 @@ impl InvocationSessionRequestProvider for SessionRequest {
     }
 }
 
+/// Runs the tool start `start` as an invocation session to its result, feeding it `stdin` when
+/// given, and returns the ID of the accepted invocation with the result.
+pub(crate) async fn run_tool_session(
+    deps: &EnvBasedTestDependencies,
+    environment_id: EnvironmentId,
+    token: &TokenSecret,
+    start: PublicClientMessage,
+    stdin: Option<Vec<u8>>,
+) -> anyhow::Result<(OwnedInvocationId, PublicInvocationResult)> {
+    let worker_service = deps.worker_service();
+    let session = InvocationSession::open(
+        Arc::new(SessionRequest {
+            url: format!(
+                "ws://{}:{}/v1/runtime/envs/{}/invoke-agent-session",
+                worker_service.http_host(),
+                worker_service.http_port(),
+                environment_id
+            ),
+            token: token.clone(),
+        }),
+        None,
+        ReconnectPolicy::Unlimited,
+        InvocationSessionStateSnapshot {
+            delivered_output_cursors: BTreeMap::new(),
+            stable_stream_bindings: BTreeMap::new(),
+            pending_operation: Some(start),
+            session_token: None,
+            accepted_invocation: None,
+        },
+        false,
+        Arc::new(()),
+    )
+    .await?;
+    let deliveries = session.delivery_tracker();
+    let result = drive_native_tool_session(
+        session,
+        stdin.map(std::io::Cursor::new),
+        &mut tokio::io::sink(),
+        &mut tokio::io::sink(),
+    )
+    .await?;
+    let accepted = deliveries
+        .snapshot()
+        .accepted_invocation
+        .ok_or_else(|| anyhow::anyhow!("the tool session ended without an acceptance"))?;
+    Ok((accepted, result))
+}
+
 fn overlay(entries: &[(&str, &str)]) -> HashMap<String, String> {
     entries
         .iter()
@@ -98,11 +147,11 @@ fn overlay(entries: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
-fn empty_input() -> anyhow::Result<TypedSchemaValue> {
+pub(crate) fn empty_input() -> anyhow::Result<TypedSchemaValue> {
     Ok(ProbeInput {}.into_typed_schema_value()?)
 }
 
-fn public_empty_input() -> anyhow::Result<PublicTypedValue> {
+pub(crate) fn public_empty_input() -> anyhow::Result<PublicTypedValue> {
     let (graph, value) = empty_input()?.into_parts();
     let value = encode_public_schema_value(&graph, &graph.root, &value, |_, _| {
         Err(PublicSchemaValueError::new(
@@ -114,7 +163,9 @@ fn public_empty_input() -> anyhow::Result<PublicTypedValue> {
     Ok(PublicTypedValue { graph, value })
 }
 
-fn rest_observation(result: Option<NativeToolResult>) -> anyhow::Result<EnvOverlayObservation> {
+pub(crate) fn rest_observation(
+    result: Option<NativeToolResult>,
+) -> anyhow::Result<EnvOverlayObservation> {
     let Some(NativeToolResult::Success(success)) = result else {
         anyhow::bail!("expected a successful env-overlay-probe result, got {result:?}");
     };
@@ -150,15 +201,18 @@ fn session_observation(result: PublicInvocationResult) -> anyhow::Result<EnvOver
     EnvOverlayObservation::from_value(&value).map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
-struct HostedProbe {
-    user: TestUserContext<EnvBasedTestDependencies>,
-    app: Application,
-    env: Environment,
-    agent: AgentId,
+pub(crate) struct HostedProbe {
+    pub(crate) user: TestUserContext<EnvBasedTestDependencies>,
+    pub(crate) app: Application,
+    pub(crate) env: Environment,
+    pub(crate) caller: ComponentId,
+    /// The component that registers the probe tool.
+    pub(crate) provider: ComponentDto,
+    pub(crate) agent: AgentId,
 }
 
 impl HostedProbe {
-    async fn deploy(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+    pub(crate) async fn deploy(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
         let user = deps.user().await?;
         let (app, env) = user.app_and_env().await?;
         let caller = user
@@ -166,27 +220,39 @@ impl HostedProbe {
             .name("golem-it:tool-streaming-rust-caller")
             .store()
             .await?;
-        user.component(&env.id, "golem_it_tool_streaming_rust_provider_release")
+        let provider = user
+            .component(&env.id, "golem_it_tool_streaming_rust_provider_release")
             .name("golem-it:tool-streaming-rust-provider")
             .with_tool_agent_binding(PROBE, "EnvOverlayCaller")?
             .store()
             .await?;
 
-        let agent = user
+        let agent = Self::start_agent(&user, &caller.id).await?;
+        Ok(Self {
+            user,
+            app,
+            env,
+            caller: caller.id,
+            provider,
+            agent,
+        })
+    }
+
+    /// Starts the probe's caller agent, with the owner's `TERM`. After a deletion it starts a
+    /// new incarnation with the same ID.
+    pub(crate) async fn start_agent(
+        user: &TestUserContext<EnvBasedTestDependencies>,
+        caller: &ComponentId,
+    ) -> anyhow::Result<AgentId> {
+        Ok(user
             .start_agent_with(
-                &caller.id,
+                caller,
                 agent_key!("EnvOverlayCaller", "env-overlay-integration"),
                 HashMap::from([("TERM".to_string(), OWNER_TERM.to_string())]),
                 Vec::new(),
             )
             .await?
-            .agent_id;
-        Ok(Self {
-            user,
-            app,
-            env,
-            agent,
-        })
+            .agent_id)
     }
 
     async fn read_invocation(
@@ -230,6 +296,9 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
         input: Some(input.clone()),
         mode: NativeToolInvocationMode::Await,
         schedule_at: None,
+        expected_fingerprint: None,
+        expected_deployment_revision: None,
+        refuse_provisioned_files: None,
         env_overlay: Some(env_overlay),
     };
     let rest_key = IdempotencyKey::fresh();
@@ -280,61 +349,38 @@ async fn websocket_tool_env_overlay_reaches_hosted_body(
         app,
         env,
         agent,
+        ..
     } = &fixture;
-    let worker_service = deps.worker_service();
-    let session_key = IdempotencyKey::fresh();
-    let session = InvocationSession::open(
-        Arc::new(SessionRequest {
-            url: format!(
-                "ws://{}:{}/v1/runtime/envs/{}/invoke-agent-session",
-                worker_service.http_host(),
-                worker_service.http_port(),
-                env.id
-            ),
-            token: user.token.clone(),
-        }),
-        None,
-        ReconnectPolicy::Unlimited,
-        InvocationSessionStateSnapshot {
-            delivered_output_cursors: BTreeMap::new(),
-            stable_stream_bindings: BTreeMap::new(),
-            pending_operation: Some(PublicClientMessage::ToolStart {
-                attempt_id: uuid::Uuid::new_v4(),
-                application: app.name.to_string(),
-                environment: env.name.to_string(),
-                idempotency_key: session_key.value.clone(),
-                tool_name: PROBE.to_string(),
-                command_path: vec![OBSERVE.to_string()],
-                target: PublicNativeToolTarget::Agent { agent_id: *agent },
-                input: Box::new(public_empty_input()?),
-                stdin: false,
-                stdout: false,
-                stderr: false,
-                env_overlay: BTreeMap::from([
-                    ("COLUMNS".to_string(), "99".to_string()),
-                    ("LINES".to_string(), "40".to_string()),
-                ]),
-                version: INVOCATION_SESSION_VERSION,
-            }),
-            session_token: None,
-            accepted_invocation: None,
+    let (accepted, result) = run_tool_session(
+        deps,
+        env.id,
+        &user.token,
+        PublicClientMessage::ToolStart {
+            attempt_id: uuid::Uuid::new_v4(),
+            application: app.name.to_string(),
+            environment: env.name.to_string(),
+            idempotency_key: IdempotencyKey::fresh().value,
+            tool_name: PROBE.to_string(),
+            command_path: vec![OBSERVE.to_string()],
+            target: PublicNativeToolTarget::Agent {
+                agent_id: *agent,
+                expected_fingerprint: None,
+            },
+            input: Box::new(public_empty_input()?),
+            stdin: false,
+            stdout: false,
+            stderr: false,
+            env_overlay: BTreeMap::from([
+                ("COLUMNS".to_string(), "99".to_string()),
+                ("LINES".to_string(), "40".to_string()),
+            ]),
+            expected_deployment_revision: None,
+            refuse_provisioned_files: false,
+            version: INVOCATION_SESSION_VERSION,
         },
-        false,
-        Arc::new(()),
+        None,
     )
     .await?;
-    let deliveries = session.delivery_tracker();
-    let result = drive_native_tool_session(
-        session,
-        None::<tokio::io::Empty>,
-        &mut tokio::io::sink(),
-        &mut tokio::io::sink(),
-    )
-    .await?;
-    let accepted = deliveries
-        .snapshot()
-        .accepted_invocation
-        .ok_or_else(|| anyhow::anyhow!("the tool session ended without an acceptance"))?;
     let stored = fixture.read_invocation(deps, &accepted.to_string()).await?;
 
     let expected_session = EnvOverlayObservation {

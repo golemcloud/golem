@@ -332,6 +332,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 false,
                 false,
                 None,
+                false,
                 invocation_context,
                 caller,
                 scope_card,
@@ -350,6 +351,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         stdout: bool,
         stderr: bool,
         expected_deployment_revision: Option<DeploymentRevision>,
+        refuse_provisioned_files: bool,
         invocation_context: InvocationContextStack,
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
@@ -424,18 +426,34 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                 }
             };
-            match self
+            // One snapshot decides both the tool and the revision that a missing tool is
+            // compared with: the deployment that the request names can have the tool.
+            let deployment = self
                 .environment_state_service()
-                .get_tool_activation(
+                .get_live_tool_deployment_state(
                     self.owned_agent_id.environment_id,
                     component.id,
                     component_revision,
-                    &owner,
-                    &tool_name,
                 )
                 .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+            let outcome = crate::services::environment_state::get_tool_activation_from_deployment(
+                deployment.as_deref(),
+                &owner,
+                &tool_name,
+            )
+            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+            if !matches!(
+                outcome,
+                crate::services::environment_state::ToolActivationOutcome::Ready(_)
+            ) && let Some(deployment) = &deployment
             {
+                require_expected_tool_deployment_revision(
+                    expected_deployment_revision,
+                    deployment.deployment_revision,
+                )?;
+            }
+            match outcome {
                 crate::services::environment_state::ToolActivationOutcome::Ready(activation) => {
                     activation
                 }
@@ -471,6 +489,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 expected_deployment_revision,
                 activation.registered_tool.deployment_revision,
             )?;
+            require_no_provisioned_files(refuse_provisioned_files, &activation, &tool_name)?;
             require_canonical_command_path(&activation, &tool_name, &command_path)?;
             if let Some(scope_card) = &scope_card {
                 crate::services::card::validate_scope_card(
@@ -1997,10 +2016,32 @@ pub(crate) fn require_expected_tool_deployment_revision(
     expected: Option<DeploymentRevision>,
     actual: DeploymentRevision,
 ) -> Result<(), WorkerExecutorError> {
-    if expected.is_some_and(|expected| expected != actual) {
-        Err(WorkerExecutorError::invalid_request(
-            "external tool deployment revision does not match",
-        ))
+    match expected {
+        Some(expected) if expected != actual => {
+            Err(WorkerExecutorError::DeploymentRevisionMismatch { expected, actual })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Refuses, when the caller asks for it, a tool that provisions files itself or through a
+/// middleware in its chain. A nested tool call that the invocation makes is admitted with its own
+/// activation, so only the files of this chain count.
+pub(crate) fn require_no_provisioned_files(
+    refuse: bool,
+    activation: &golem_common::model::tool::ToolActivationSnapshot,
+    tool_name: &ToolName,
+) -> Result<(), WorkerExecutorError> {
+    let provisions_files = !activation.registered_tool.provision.files.is_empty()
+        || activation
+            .middleware_chain
+            .iter()
+            .flat_map(|chain| &chain.occurrences)
+            .any(|occurrence| !occurrence.provision.files.is_empty());
+    if refuse && provisions_files {
+        Err(WorkerExecutorError::ToolProvisionsFiles {
+            tool_name: tool_name.to_string(),
+        })
     } else {
         Ok(())
     }
