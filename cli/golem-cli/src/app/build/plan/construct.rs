@@ -171,14 +171,13 @@ pub(in crate::app::build) fn plan_build(
     } else {
         Default::default()
     };
-    BuildPlan {
-        requires_build_order: ctx.should_run_step(AppBuildStep::Build)
-            || ctx.should_run_step(AppBuildStep::Check),
-        ..BuildPlan::new(stages, BuildPlanLimits::default())?
-    }
-    .with_selection(selected, rules)?
-    .with_bridges(bridges, claims)?
-    .with_bridge_dependencies(bridge_dependencies)
+    BuildPlan::new(stages, BuildPlanLimits::default())?
+        .with_build_order(
+            ctx.should_run_step(AppBuildStep::Build) || ctx.should_run_step(AppBuildStep::Check),
+        )
+        .with_selection(selected, rules)?
+        .with_bridges(bridges, claims)?
+        .with_bridge_dependencies(bridge_dependencies)
 }
 
 fn plan_stages<'a>(

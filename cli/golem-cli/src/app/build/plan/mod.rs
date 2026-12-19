@@ -361,6 +361,11 @@ impl BuildPlan {
         Ok(plan)
     }
 
+    pub(super) fn with_build_order(mut self, required: bool) -> Self {
+        self.requires_build_order = required;
+        self
+    }
+
     pub fn with_selection(
         mut self,
         selected: BTreeSet<ComponentName>,
@@ -846,10 +851,10 @@ mod tests {
             },
         };
         first.inputs.insert(metadata.clone());
-        let mut plan =
+        let plan =
             BuildPlan::new(vec![first, stage("b", &["a"])], BuildPlanLimits::default()).unwrap();
         assert!(plan.check_selected_stage_cycles(&BTreeMap::new()).is_err());
-        plan.requires_build_order = false;
+        let plan = plan.with_build_order(false);
         plan.check_selected_stage_cycles(&BTreeMap::new()).unwrap();
         let mut values = BTreeSet::new();
         let mut progress = BuildProgress::default();

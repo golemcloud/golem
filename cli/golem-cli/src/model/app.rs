@@ -2221,6 +2221,7 @@ impl Application {
 
     pub(crate) fn http_api_deployment_for(
         &self,
+        validation: &mut ValidationBuilder,
         environment: &EnvironmentName,
         deployment: &app_raw::HttpApiDeployment,
         source: &Path,
@@ -2228,18 +2229,19 @@ impl Application {
         let Some(deployments) = self.http_api_deployments(environment) else {
             return Ok(None);
         };
-        let resolve_domain = |declaration: &app_raw::HttpApiDeployment, source: &Path| {
+        let mut resolve_domain = |declaration: &app_raw::HttpApiDeployment, source: &Path| {
             app_builder::resolve_http_api_domain(
-                &mut ValidationBuilder::new(),
+                validation,
                 declaration,
                 environment,
                 self.environments.get(environment),
                 self.deployment_domain_local_server.as_ref(),
                 source,
             )
-            .context("Cannot resolve template HTTP deployment domain")
         };
-        let domain = resolve_domain(deployment, source)?;
+        let Some(domain) = resolve_domain(deployment, source) else {
+            return Ok(None);
+        };
         let Some(existing) = deployments.get(&domain) else {
             return Ok(None);
         };
@@ -2252,7 +2254,10 @@ impl Application {
             .flat_map(|mut api| api.deployments.shift_remove(environment))
             .flatten()
         {
-            if resolve_domain(&declaration, &existing.source)? == domain {
+            let Some(existing_domain) = resolve_domain(&declaration, &existing.source) else {
+                return Ok(None);
+            };
+            if existing_domain == domain {
                 return Ok(Some(declaration));
             }
         }

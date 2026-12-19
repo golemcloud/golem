@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::app::context::validated_to_anyhow;
 use crate::app::edit;
 use crate::app::template::generator::InMemoryFs;
 use crate::fs;
 use crate::log::LogColorize;
 use crate::model::app::{Application, WithSource};
+use crate::validation::ValidationBuilder;
 use anyhow::{Context, bail};
 use golem_common::model::component::ComponentName;
 use serde_json::Value as JsonValue;
@@ -110,11 +112,19 @@ pub fn plan_manifest_updates(
             let mut changed = false;
             for (environment, deployments) in &mut http_api.deployments {
                 for deployment in deployments {
-                    if let Some(existing) = application.http_api_deployment_for(
+                    let mut validation = ValidationBuilder::new();
+                    let existing = application.http_api_deployment_for(
+                        &mut validation,
                         environment,
                         deployment,
                         &destination,
-                    )? {
+                    )?;
+                    validated_to_anyhow(
+                        "Cannot resolve template HTTP deployment domain",
+                        validation.build(()),
+                        None,
+                    )?;
+                    if let Some(existing) = existing {
                         deployment.scheme = existing.scheme;
                         deployment.webhook_url = existing.webhook_url;
                         deployment.openapi_endpoint = existing.openapi_endpoint;
@@ -1064,7 +1074,10 @@ mod tests {
             }
         }
         for (source, contents) in sources {
-            assert_eq!(std::fs::read_to_string(root.join(source)).unwrap(), contents);
+            assert_eq!(
+                std::fs::read_to_string(root.join(source)).unwrap(),
+                contents
+            );
         }
     }
 
@@ -1229,6 +1242,36 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
             assert_eq!(std::fs::read_to_string(&included).unwrap(), declarations);
         }
+
+        let original = "app: demo\nenvironments:\n  custom:\n    server: {url: 'https://management.example.com', auth: {staticToken: token}}\nhttpApi:\n  deployments:\n    custom:\n      - domain: api.example.com\n        scheme: https\n        agents: {}\n";
+        write(&manifest, original);
+        let application = load(
+            vec![ApplicationWithSource::from_yaml_file(&manifest).unwrap()],
+            "custom",
+        );
+        let error = super::plan_manifest_updates(
+            Some(&application), &manifest, None, root,
+            "httpApi:\n  deployments:\n    custom:\n      - subdomain: demo\n        agents: {Added: {}}\n",
+        ).unwrap_err();
+        let validation = error
+            .downcast_ref::<crate::app::error::AppValidationError>()
+            .expect("Invalid domains must use the validation error channel");
+        assert_eq!(validation.errors.len(), 1);
+        assert!(validation.errors[0].contains("full domain instead"));
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+
+        std::fs::remove_file(&manifest).unwrap();
+        let error = super::plan_manifest_updates(
+            Some(&application), &manifest, None, root,
+            "httpApi:\n  deployments:\n    custom:\n      - domain: api.example.com\n        agents: {Added: {}}\n",
+        ).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::app::error::AppValidationError>()
+                .is_none()
+        );
+        assert!(error.to_string().contains("Failed to read to string"));
+        assert!(error.to_string().contains("golem.yaml"));
     }
 
     #[test]
