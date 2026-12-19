@@ -213,8 +213,11 @@ type Epochs = Vec<(String, String, i64)>;
 enum Access {
     Create,
     Read,
-    /// A read of a maintenance scan. A pool that the scan opens is closed after the read and is
-    /// not cached, so that a scan over many cold files does not evict the pools of active agents.
+    /// A read that visits many databases once: the enumeration of `scan_stable`, which both the
+    /// oplog sweep and agent listing use, and `inspect_last_id`, which the sweep uses to inspect
+    /// each agent. A cached pool is used as for `Read`, but a pool that this read opens is closed
+    /// after it and is not cached, so that visiting many cold files does not evict the pools of
+    /// active agents. The cost is that each visit of a cold file opens it again.
     Scan,
     Move,
     PlainDelete,
@@ -1147,6 +1150,24 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = self.namespace_to_db(&namespace).await;
         let key = key.to_string();
         self.with_existing(db, move |s| async move {
+            s.last_id(svc_name, api_name, entity_name, namespace, &key)
+                .await
+        })
+        .await
+        .map(Option::flatten)
+    }
+
+    async fn inspect_last_id(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        let db = self.namespace_to_db(&namespace).await;
+        let key = key.to_string();
+        self.with_existing_as(db, Access::Scan, move |s| async move {
             s.last_id(svc_name, api_name, entity_name, namespace, &key)
                 .await
         })
