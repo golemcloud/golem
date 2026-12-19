@@ -471,9 +471,13 @@ fn invalidation_generations_stay_bounded_and_keep_old_fills_stale() {
     let first = EnvironmentId::new();
     let fetched_before = generations.current();
     generations.invalidate(first);
-    for _ in 0..MAX_INVALIDATED_RESOURCES {
+    for _ in 1..MAX_INVALIDATED_RESOURCES {
         generations.invalidate(EnvironmentId::new());
     }
+    let trigger = EnvironmentId::new();
+    let fetched_before_reset = generations.current();
+    generations.invalidate(trigger);
+    assert!(!generations.is_current(trigger, fetched_before_reset));
     assert!(generations.invalidated_at.lock().unwrap().len() <= MAX_INVALIDATED_RESOURCES);
     assert!(!generations.is_current(first, fetched_before));
     assert!(generations.is_current(first, generations.current()));
