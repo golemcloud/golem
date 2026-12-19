@@ -2449,10 +2449,11 @@ fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
         ],
     );
 
-    // The "Differs in" cell of the row of the item of the first operand at `a`.
+    // The "Differs in" cell of the row of the item of the first operand at `a`. The table has
+    // other separators when the output has colors.
     let differs_in = |rows: &[String], a: &str| {
         let row = row(rows, a);
-        row.split('|')
+        row.split(['|', '│', '┆'])
             .nth(4)
             .unwrap_or_else(|| panic!("no cell: {row}"))
             .trim()
