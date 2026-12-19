@@ -4816,6 +4816,7 @@ dependencies = [
  "mac_address",
  "pgvector",
  "pretty_assertions",
+ "prometheus",
  "proptest",
  "prost",
  "prost-types",

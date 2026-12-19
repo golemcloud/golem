@@ -462,7 +462,18 @@ async fn evict_at_most_memory<Ctx: WorkerCtx>(
         // The stop fences the victim's entity admission before it unloads, then reopens or
         // restarts it. It runs in its own task so that cancelling the admission that asked for
         // it, as a timed-out or interrupted caller does, cannot leave the victim half stopped.
-        let stop = tokio::spawn(async move { worker.stop_if_evictable(target_class).await });
+        // The task also records the eviction, so a stop that outlives its caller is counted.
+        let stop = tokio::spawn(async move {
+            let stopped = worker.stop_if_evictable(target_class).await;
+            if stopped {
+                debug!("Stopped {target_class:?} {agent_id} to free up {mem} memory");
+                crate::metrics::workers::record_worker_eviction(match priority {
+                    EvictionPriority::Idle => "LoadedIdle",
+                    EvictionPriority::Warm => "WarmRunnable",
+                });
+            }
+            stopped
+        });
         let stopped = match stop.await {
             Ok(stopped) => stopped,
             Err(error) => match error.try_into_panic() {
@@ -472,11 +483,6 @@ async fn evict_at_most_memory<Ctx: WorkerCtx>(
             },
         };
         if stopped {
-            debug!("Stopped {target_class:?} {agent_id} to free up {mem} memory");
-            crate::metrics::workers::record_worker_eviction(match priority {
-                EvictionPriority::Idle => "LoadedIdle",
-                EvictionPriority::Warm => "WarmRunnable",
-            });
             // Credit the worker's linear memory plus, when this stop removes the
             // last resident worker of its component, the shared module bytes.
             freed += credit_eviction_stop(&mut remaining, &component, mem, charge_bytes);

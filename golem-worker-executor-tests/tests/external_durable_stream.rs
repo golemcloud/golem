@@ -1147,6 +1147,23 @@ fn lagging_probe_overrides(usage: &Arc<LaggingUsage>) -> TestExecutorOverrides {
     }
 }
 
+/// The process-wide count of idle workers that memory admission evicted.
+fn idle_evictions() -> f64 {
+    prometheus::default_registry()
+        .gather()
+        .iter()
+        .filter(|family| family.name() == "worker_eviction_total")
+        .flat_map(|family| family.metric.iter())
+        .filter(|metric| {
+            metric
+                .label
+                .iter()
+                .any(|label| label.name() == "class" && label.value() == "LoadedIdle")
+        })
+        .map(|metric| metric.counter.value())
+        .sum()
+}
+
 async fn read_once(
     executor: &TestWorkerExecutor,
     component: &golem_common::model::component::ComponentDto,
@@ -1293,6 +1310,7 @@ async fn cancelled_admission_does_not_cancel_the_victim_stop(
     );
 
     let writes = reached.calls("update_status");
+    let evictions = idle_evictions();
     usage.relieve();
     gate.release();
     tokio::time::timeout(EVICTION_SETTLE_TIMEOUT, async {
@@ -1306,6 +1324,15 @@ async fn cancelled_admission_does_not_cancel_the_victim_stop(
         reached.calls("update_status") > writes,
         "the stop must finish the status write it started"
     );
+    // The counter is process-wide, so other tests can only raise it; the cancelled admission's
+    // own eviction must raise it too.
+    tokio::time::timeout(EVICTION_SETTLE_TIMEOUT, async {
+        while idle_evictions() <= evictions {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the stop that outlived its admission must count the eviction");
 
     // The next invocation starts the victim again and reopens its entity admission.
     executor
