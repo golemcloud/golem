@@ -1144,10 +1144,10 @@ fn rejects_recipient_depths_without_holder_kind() {
     );
     assert_eq!(
         parse_permission(
-            "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart : read : /data/**"
+            "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart/Cart/extra : read : /data/**"
         ),
         Err(CardParseError::InvalidRecipientPath(
-            "acme/shop/prod/cart".to_string()
+            "acme/shop/prod/cart/Cart/extra".to_string()
         ))
     );
 }

@@ -1931,7 +1931,7 @@ mod tests {
     }
 
     fn tool(name: &str) -> ToolOwnerPattern {
-        ToolOwnerPattern::parse(&format!("a@b.com/app/env/component/{name}")).unwrap()
+        ToolOwnerPattern::parse(&format!("a@b.com/app/env/{name}")).unwrap()
     }
 
     #[test]

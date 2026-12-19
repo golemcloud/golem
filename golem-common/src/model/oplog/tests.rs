@@ -1210,11 +1210,14 @@ fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
             else {
                 unreachable!()
             };
+            // A standalone host tool has no component, so its `Create` names none.
             create.component_id = None;
-            assert_eq!(
-                OplogEntry::try_from(proto).unwrap_err(),
-                "Missing component_id"
-            );
+            let mut componentless = entry.clone();
+            let OplogEntry::Create { parameters, .. } = &mut componentless else {
+                unreachable!()
+            };
+            parameters.component_id = None;
+            assert_eq!(OplogEntry::try_from(proto).unwrap(), componentless);
             let projection = OplogEnrichmentEntry::from(entry);
             let bytes = crate::serialization::serialize(&projection).unwrap();
             assert_eq!(
