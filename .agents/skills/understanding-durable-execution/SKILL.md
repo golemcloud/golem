@@ -2339,19 +2339,19 @@ Only a status of `Running`, `Suspended` or `Retrying`, or `Idle` with such work 
 interrupt through; then the invocation loop records the request after the start as at the end of any generation
 (`InvocationLoop::record_retry_interrupt_failure`). A lost shard writes nothing, and the new owner
 runs the attempt again. The trap path is the same for all three purposes.
-An idle status does not ignore an interrupt when the agent has work that the status does not show
-yet: pending invocations, or a durable invocation the inner loop took before its
-`AgentInvocationStarted` is committed (`RunningWorker::durable_invocation_taken`,
-`Worker::has_taken_durable_invocation`). The loop sets the flag when it takes the invocation and
-then checks that the selected entry is still pending, because the selection read the pending
-invocations before it took the queue lock: a cancellation committed in between ends the attempt
-without starting it. Committing `Started` clears the flag
-(`Worker::release_taken_durable_invocation`); the loop clears it again when the execution returns,
-for an invocation that never started. A cancellation after the check removes the invocation from
-the pending invocations but does not stop the loop, so only the flag shows the work, in either
-order with the interrupt. `Worker::interrupt` reads the flag before its status snapshot, which also
-holds the pending invocations: a flag that reads clear after `Started` means the snapshot already
-shows `Running`. The interrupt then goes through as for `Running`. Taken after `Started`, it reaches
+An idle status does not ignore an interrupt when the agent has pending invocations.
+`Worker::interrupt` reads both from one status snapshot, because `AgentInvocationStarted` moves the
+status to `Running` and removes the pending entry in one fold. This includes a durable invocation
+the inner loop took before its `Started` is committed: it stays pending until then, because
+`Worker::cancel_invocation` does not withdraw it. The loop records the key of the taken invocation
+(`RunningWorker::durable_invocation_taken`) and checks that the selected entry is still pending
+under the same lock that `cancel_invocation` holds until its withdrawal is committed. The selection
+read the pending invocations before it took the queue lock, so a cancellation committed before the
+check ends the attempt without starting it; a cancellation after it finds the key, withdraws
+nothing, and reports the invocation as not found, as for a running invocation. The loop clears the
+key when the execution returns, and removes the pending entry of a taken duplicate that already
+has a result itself (`Worker::discard_pending_duplicate`). The interrupt then goes through as for
+`Running`. Taken after `Started`, it reaches
 the guest at its next epoch check and the invocation ends `Interrupted`. Taken before, the loop
 stops without starting it. Whichever side claims the terminal stop writes `Interrupted` for an idle
 agent with pending invocations and fails their waiters with the interrupt, as an interrupt of a

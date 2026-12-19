@@ -194,17 +194,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             Err(error) => return Err(error),
         };
         // The status says `Idle` until the invocation loop commits the `AgentInvocationStarted`
-        // of the invocation it took, and a cancellation in between also removes it from the
-        // pending invocations. Only the loop's flag still shows that it holds the invocation.
-        // The flag is read first: it is cleared only after `Started` is committed, so when it
-        // reads clear, the status read after it already shows such an invocation as running.
-        // The status and the pending invocations come from one snapshot. A start that replays
-        // the history of an idle agent without pending invocations is not such work and stays
-        // ignored.
-        let taken = worker.has_taken_durable_invocation().await;
+        // of the invocation it took. Until then the invocation stays among the pending
+        // invocations, because `cancel_invocation` does not withdraw a taken invocation, and
+        // `Started` moves the status to `Running` and removes the pending entry in one fold. So
+        // the status and the pending invocations of one snapshot always show the work. A start
+        // that replays the history of an idle agent without pending invocations is not such
+        // work and stays ignored.
         let metadata = worker.get_latest_worker_metadata().await;
         let idle_with_work = metadata.last_known_status.status == AgentStatus::Idle
-            && (!metadata.last_known_status.pending_invocations.is_empty() || taken);
+            && !metadata.last_known_status.pending_invocations.is_empty();
         let decision = interrupt_decision(
             &metadata.last_known_status.status,
             idle_with_work,
@@ -1003,10 +1001,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
     }
+    /// Withdraws the pending invocation with `idempotency_key`. Returns false, and withdraws
+    /// nothing, when the invocation loop already took it: it is then about to start, and an
+    /// interrupt, not a cancellation, stops it.
     pub async fn cancel_invocation(
         &self,
         idempotency_key: IdempotencyKey,
-    ) -> Result<(), WorkerExecutorError> {
+    ) -> Result<bool, WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
 
         if instance_guard.ensure_not_deleting().is_err() {
@@ -1014,6 +1015,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 "Cannot cancel invocation on a deleting worker",
             ));
         };
+        // Held until the withdrawal is committed, so the loop's recheck in
+        // `execute_selected_durable` either sees the withdrawal or records its key first.
+        let taken = match &*instance_guard {
+            WorkerInstance::Running(running) => Some(running.durable_invocation_taken.clone()),
+            _ => None,
+        };
+        let taken = match &taken {
+            Some(taken) => Some(taken.lock().await),
+            None => None,
+        };
+        if taken
+            .as_ref()
+            .is_some_and(|taken| taken.as_ref() == Some(&idempotency_key))
+        {
+            return Ok(false);
+        }
 
         self.add_and_commit_oplog_internal(
             &instance_guard,
@@ -1022,7 +1039,25 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )
         .await?;
 
+        drop(taken);
         drop(instance_guard);
+        Ok(true)
+    }
+
+    /// Removes a pending entry whose invocation already has a result. The invocation loop calls
+    /// this for an entry it took, which [`Self::cancel_invocation`] refuses to withdraw.
+    pub(in crate::worker) async fn discard_pending_duplicate(
+        &self,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<(), WorkerExecutorError> {
+        let instance_guard = self.lock_non_stopping_worker().await;
+        instance_guard.ensure_not_deleting()?;
+        self.add_and_commit_oplog_internal(
+            &instance_guard,
+            OplogEntry::cancel_pending_invocation(idempotency_key),
+            Some(WorkerCommand::WorkAvailable),
+        )
+        .await?;
         Ok(())
     }
     pub(in crate::worker) async fn revert_to_last_oplog_index(

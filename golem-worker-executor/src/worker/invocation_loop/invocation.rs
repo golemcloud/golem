@@ -115,7 +115,8 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                             .parent
                             .owner_retirement_requested
                             .run_until_cancelled(
-                                self.parent.cancel_invocation(idempotency_key.clone()),
+                                self.parent
+                                    .discard_pending_duplicate(idempotency_key.clone()),
                             )
                             .await
                         {

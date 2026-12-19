@@ -125,6 +125,36 @@ async fn assert_interrupted(
     Ok(())
 }
 
+/// A cancellation of an invocation that is not pending any more, because the invocation loop
+/// took it or it already ran, is refused with this error. A transport or executor failure is not.
+fn assert_not_withdrawn(cancelled: anyhow::Result<bool>, what: &str) {
+    match cancelled {
+        Err(error) => assert!(
+            format!("{error:#}").contains("Invocation not found"),
+            "the cancellation of {what} failed with {error:#}"
+        ),
+        Ok(withdrawn) => panic!("the cancellation of {what} answered {withdrawn}"),
+    }
+}
+
+/// Releases the permit that keeps the agents of the account from starting and takes it again for
+/// the same holder. The scheduler grants permits in FIFO order, so a start attempt that still
+/// waited for the released permit would get it first; a re-acquisition that does not wait shows
+/// that no such attempt is left.
+async fn release_and_reacquire_permit(
+    executor: &TestWorkerExecutor,
+    held_permit: golem_worker_executor::services::active_agents::ConcurrentAgentPermit,
+    holder: AgentId,
+) -> anyhow::Result<golem_worker_executor::services::active_agents::ConcurrentAgentPermit> {
+    drop(held_permit);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.acquire_account_concurrent_agent_permit(holder),
+    )
+    .await
+    .context("a start attempt of the interrupted agent kept the released permit")
+}
+
 async fn wait_for_pending_count(
     executor: &TestWorkerExecutor,
     id: &AgentId,
@@ -197,8 +227,21 @@ async fn interrupt_after_pickup_before_started_stops_the_invocation(
             "the picked-up invocation has no Started entry yet"
         );
 
+        // The loop took the invocation, so the cancellation must not withdraw it: the pending
+        // entry is what shows the work to the interrupt until `Started` consumes it.
         if matches!(order, CleanupOrder::CancelThenInterrupt) {
-            executor.cancel_invocation(&id, &key).await?;
+            assert_not_withdrawn(
+                executor.cancel_invocation(&id, &key).await,
+                "the taken invocation",
+            );
+            assert_eq!(
+                executor
+                    .get_worker_metadata(&id)
+                    .await?
+                    .pending_invocation_count,
+                1,
+                "the cancellation withdrew the taken invocation"
+            );
         }
         let mut interrupt =
             interrupt_queued(&executor, context.default_environment_id, &id).await?;
@@ -214,15 +257,15 @@ async fn interrupt_after_pickup_before_started_stops_the_invocation(
                 .await
                 .context("the interrupt did not complete")???;
         }
-        // A cancellation that arrives while the stop is outstanding waits for the stop
-        // (`lock_non_stopping_worker`), so it runs after the interrupt. The held loop was past its
-        // last check before `Started`, so the invocation started and the interrupt stopped it:
-        // the cancellation finds nothing pending to withdraw.
+        // The cancellation is sent after the stop. One that arrives earlier, before the
+        // interrupt has moved the instance to `Stopping`, is refused as in `CancelThenInterrupt`,
+        // because the loop took the invocation; one that arrives while the stop is outstanding
+        // waits for it (`lock_non_stopping_worker`). Here the invocation started and the
+        // interrupt stopped it, so nothing is pending to withdraw.
         if matches!(order, CleanupOrder::InterruptThenCancel) {
-            let cancelled = executor.cancel_invocation(&id, &key).await;
-            assert!(
-                !matches!(cancelled, Ok(true)),
-                "the cancellation withdrew an invocation that the interrupt stopped"
+            assert_not_withdrawn(
+                executor.cancel_invocation(&id, &key).await,
+                "the stopped invocation",
             );
         }
 
@@ -351,12 +394,13 @@ async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from
     })
     .await
     .context("the idle agent was not unloaded")?;
+    let holder = AgentId {
+        component_id: component.id,
+        agent_id: agent_id!("Counter", "interrupt-unloaded-permit-holder").to_string(),
+    };
     let held_permit = tokio::time::timeout(
         Duration::from_secs(10),
-        executor.acquire_account_concurrent_agent_permit(AgentId {
-            component_id: component.id,
-            agent_id: agent_id!("Counter", "interrupt-unloaded-permit-holder").to_string(),
-        }),
+        executor.acquire_account_concurrent_agent_permit(holder.clone()),
     )
     .await
     .context("the unloaded agent kept its permit")?;
@@ -373,6 +417,15 @@ async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from
         .await?;
     assert_interrupted(waiter, "the pending invocation").await?;
 
+    let held_permit = release_and_reacquire_permit(&executor, held_permit, holder).await?;
+    let metadata = executor.get_worker_metadata(&id).await?;
+    assert_eq!(metadata.status, AgentStatus::Interrupted);
+    assert_eq!(metadata.pending_invocation_count, 1);
+    assert_eq!(
+        invocation_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?),
+        started_before,
+        "the pending invocation started before the resume"
+    );
     drop(held_permit);
     executor.resume(&id, false).await?;
     let result = executor
@@ -419,12 +472,13 @@ async fn interrupt_of_a_never_started_ephemeral_agent_is_terminal(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
+    let holder = AgentId {
+        component_id: component.id,
+        agent_id: agent_id!("Counter", "ephemeral-interrupt-permit-holder").to_string(),
+    };
     let held_permit = tokio::time::timeout(
         Duration::from_secs(10),
-        executor.acquire_account_concurrent_agent_permit(AgentId {
-            component_id: component.id,
-            agent_id: agent_id!("Counter", "ephemeral-interrupt-permit-holder").to_string(),
-        }),
+        executor.acquire_account_concurrent_agent_permit(holder.clone()),
     )
     .await
     .context("the permit was not free")?;
@@ -450,6 +504,7 @@ async fn interrupt_of_a_never_started_ephemeral_agent_is_terminal(
         .await?;
     assert_interrupted(waiter, "the ephemeral invocation").await?;
 
+    let held_permit = release_and_reacquire_permit(&executor, held_permit, holder).await?;
     drop(held_permit);
     assert!(
         executor.resume(&id, false).await.is_err(),

@@ -409,27 +409,29 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         &mut self,
         pending_invocation: PendingInvocationRef,
     ) -> CommandOutcome {
-        self.durable_invocation_taken.store(true, Ordering::Release);
         // The selection read the pending invocations before it took the queue lock, so a
-        // cancellation committed in between left this entry stale. An interrupt that read the
-        // status after that cancellation and the flag before it was set found no work; the
-        // invocation must not start then. A cancellation after this check finds the flag set.
-        match self.parent.get_repaired_status().await {
-            Ok(status)
-                if status
+        // cancellation committed in between left this entry stale, and the invocation must not
+        // start. The check and the recorded key share the lock that `Worker::cancel_invocation`
+        // holds while it withdraws an invocation: a later cancellation finds the key and keeps
+        // the entry pending until `AgentInvocationStarted` consumes it, so the status shows the
+        // work to an interrupt until the invocation runs.
+        let still_pending = {
+            let mut taken = self.durable_invocation_taken.lock().await;
+            let still_pending = self.parent.get_repaired_status().await.map(|status| {
+                status
                     .pending_invocations
                     .iter()
-                    .any(|pending| pending.oplog_index == pending_invocation.oplog_index) => {}
-            Ok(_) => {
-                self.durable_invocation_taken
-                    .store(false, Ordering::Release);
-                return CommandOutcome::Continue;
+                    .any(|pending| pending.oplog_index == pending_invocation.oplog_index)
+            });
+            if matches!(still_pending, Ok(true)) {
+                *taken = pending_invocation.idempotency_key().cloned();
             }
-            Err(error) => {
-                self.durable_invocation_taken
-                    .store(false, Ordering::Release);
-                return self.unreadable_oplog_outcome(&error).await;
-            }
+            still_pending
+        };
+        match still_pending {
+            Ok(true) => {}
+            Ok(false) => return CommandOutcome::Continue,
+            Err(error) => return self.unreadable_oplog_outcome(&error).await,
         }
         let idempotency_key = pending_invocation.idempotency_key();
         let origin = match idempotency_key {
@@ -456,8 +458,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         {
             Ok(invocation) => invocation,
             Err(error) => {
-                self.durable_invocation_taken
-                    .store(false, Ordering::Release);
+                *self.durable_invocation_taken.lock().await = None;
                 warn!(
                     agent_id = %self.owned_agent_id.agent_id,
                     "Failed to hydrate pending invocation from oplog: {error}"
@@ -506,10 +507,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         }
         .instrument(pickup_span)
         .await;
-        // Committing `Started` cleared the flag; this clears it for an invocation that never
-        // started, before the completion hooks run for an agent that is idle again.
-        self.durable_invocation_taken
-            .store(false, Ordering::Release);
+        *self.durable_invocation_taken.lock().await = None;
 
         match outcome {
             CommandOutcome::Continue => {
