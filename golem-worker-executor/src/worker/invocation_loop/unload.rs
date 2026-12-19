@@ -71,6 +71,15 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         .store_invocation_failure(&key, &TrapType::Interrupt(kind))
                         .await;
                 }
+            } else if matches!(kind, InterruptKind::Interrupt(_))
+                && status.status == AgentStatus::Idle
+                && !status.pending_invocations.is_empty()
+            {
+                // The same notification as when the retiring owner claims the stop of an idle
+                // agent with pending invocations (`commit_pending_terminal_stop`).
+                self.parent
+                    .fail_pending_invocations_on_interrupt(kind)
+                    .await;
             }
         }
         match decision {

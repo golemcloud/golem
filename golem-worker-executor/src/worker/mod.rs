@@ -913,6 +913,9 @@ struct RunningWorker {
     sender: UnboundedSender<WorkerCommand>,
     queue: Arc<RwLock<VecDeque<QueuedWorkerInvocation>>>,
     waiting_for_command: Arc<AtomicBool>,
+    /// The idempotency key of the durable invocation that the invocation loop took, from its
+    /// recheck until its execution returns. [`Worker::cancel_invocation`] does not withdraw it.
+    durable_invocation_taken: Arc<tokio::sync::Mutex<Option<IdempotencyKey>>>,
     concurrent_agent_permit_held: Arc<AtomicBool>,
     filesystem_activity: Arc<StdMutex<Option<ResidentFilesystemActivity>>>,
     /// The filesystem snapshots of the generation that runs.

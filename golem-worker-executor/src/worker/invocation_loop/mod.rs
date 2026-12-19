@@ -169,6 +169,9 @@ pub struct InvocationLoop<Ctx: WorkerCtx> {
     pub owned_agent_id: OwnedAgentId,
     pub parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     pub waiting_for_command: Arc<AtomicBool>,
+    /// The idempotency key of the durable invocation that the inner loop took from the pending
+    /// invocations, from its recheck until its execution returns.
+    pub durable_invocation_taken: Arc<tokio::sync::Mutex<Option<IdempotencyKey>>>,
     pub interrupts: Arc<Interrupts>,
     pub oom_retry_count: u32,
     /// Concurrent-agent permit owned by this invocation loop task. Released
@@ -662,6 +665,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         owned_agent_id: self.owned_agent_id.clone(),
                         parent: self.parent.clone(),
                         waiting_for_command: self.waiting_for_command.clone(),
+                        durable_invocation_taken: self.durable_invocation_taken.clone(),
                         interrupts: Arc::clone(&self.interrupts),
                         instance: &agent.runtime.instance,
                         store: &agent.runtime.store,
@@ -1230,6 +1234,7 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     owned_agent_id: OwnedAgentId,
     parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     waiting_for_command: Arc<AtomicBool>,
+    durable_invocation_taken: Arc<tokio::sync::Mutex<Option<IdempotencyKey>>>,
     interrupts: Arc<Interrupts>,
     instance: &'a Instance,
     store: &'a Mutex<Store<Ctx>>,

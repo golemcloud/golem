@@ -53,20 +53,30 @@ enum UpdateDecision {
     QueueAndRestart,
 }
 
-fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> InterruptDecision {
+/// `has_work` is whether an `Idle` agent has work that its status does not show yet: pending
+/// invocations, or one the invocation loop has taken before its `AgentInvocationStarted` entry.
+fn interrupt_decision(
+    status: &AgentStatus,
+    has_work: bool,
+    recover_immediately: bool,
+) -> InterruptDecision {
     match status {
-        AgentStatus::Exited
+        AgentStatus::Idle if !has_work => InterruptDecision::Ignore,
+        AgentStatus::Exited | AgentStatus::Failed | AgentStatus::Interrupted => {
+            InterruptDecision::Ignore
+        }
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
         | AgentStatus::Idle
-        | AgentStatus::Failed
-        | AgentStatus::Interrupted => InterruptDecision::Ignore,
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying
             if recover_immediately =>
         {
             InterruptDecision::Restart
         }
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying => {
-            InterruptDecision::Interrupt
-        }
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
+        | AgentStatus::Idle => InterruptDecision::Interrupt,
     }
 }
 
@@ -183,9 +193,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
             Err(error) => return Err(error),
         };
+        // The status says `Idle` until the invocation loop commits the `AgentInvocationStarted`
+        // of the invocation it took. Until then the invocation stays among the pending
+        // invocations, because `cancel_invocation` does not withdraw a taken invocation, and
+        // `Started` moves the status to `Running` and removes the pending entry in one fold. So
+        // the status and the pending invocations of one snapshot always show the work. A start
+        // that replays the history of an idle agent without pending invocations is not such
+        // work and stays ignored.
         let metadata = worker.get_latest_worker_metadata().await;
-
-        let decision = interrupt_decision(&metadata.last_known_status.status, recover_immediately);
+        let idle_with_work = metadata.last_known_status.status == AgentStatus::Idle
+            && !metadata.last_known_status.pending_invocations.is_empty();
+        let decision = interrupt_decision(
+            &metadata.last_known_status.status,
+            idle_with_work,
+            recover_immediately,
+        );
         if decision == InterruptDecision::Ignore {
             match metadata.last_known_status.status {
                 AgentStatus::Exited => warn!("Attempted interrupting worker which already exited"),
@@ -202,6 +224,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if decision == InterruptDecision::Interrupt {
             match metadata.last_known_status.status {
                 AgentStatus::Suspended => debug!("Marking suspended worker as interrupted"),
+                AgentStatus::Idle => debug!("Interrupting idle worker with work in progress"),
                 AgentStatus::Retrying => {
                     debug!("Marking worker scheduled to be retried as interrupted")
                 }
@@ -656,8 +679,22 @@ mod tests {
         for ((status, expected), expected_recovering) in
             STATUSES.iter().zip(expected).zip(expected_recovering)
         {
-            assert_eq!(interrupt_decision(status, false), expected);
-            assert_eq!(interrupt_decision(status, true), expected_recovering);
+            assert_eq!(interrupt_decision(status, false, false), expected);
+            assert_eq!(interrupt_decision(status, false, true), expected_recovering);
+        }
+
+        // Work in progress changes only the decision for an idle status.
+        for status in STATUSES {
+            let (expected, expected_recovering) = if status == AgentStatus::Idle {
+                (InterruptDecision::Interrupt, InterruptDecision::Restart)
+            } else {
+                (
+                    interrupt_decision(&status, false, false),
+                    interrupt_decision(&status, false, true),
+                )
+            };
+            assert_eq!(interrupt_decision(&status, true, false), expected);
+            assert_eq!(interrupt_decision(&status, true, true), expected_recovering);
         }
     }
 
@@ -964,10 +1001,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
     }
+    /// Withdraws the pending invocation with `idempotency_key`. Returns false, and withdraws
+    /// nothing, when the invocation loop already took it: it is then about to start, and an
+    /// interrupt, not a cancellation, stops it.
     pub async fn cancel_invocation(
         &self,
         idempotency_key: IdempotencyKey,
-    ) -> Result<(), WorkerExecutorError> {
+    ) -> Result<bool, WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
 
         if instance_guard.ensure_not_deleting().is_err() {
@@ -975,6 +1015,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 "Cannot cancel invocation on a deleting worker",
             ));
         };
+        // Held until the withdrawal is committed, so the loop's recheck in
+        // `execute_selected_durable` either sees the withdrawal or records its key first.
+        let taken = match &*instance_guard {
+            WorkerInstance::Running(running) => Some(running.durable_invocation_taken.clone()),
+            _ => None,
+        };
+        let taken = match &taken {
+            Some(taken) => Some(taken.lock().await),
+            None => None,
+        };
+        if taken
+            .as_ref()
+            .is_some_and(|taken| taken.as_ref() == Some(&idempotency_key))
+        {
+            return Ok(false);
+        }
 
         self.add_and_commit_oplog_internal(
             &instance_guard,
@@ -983,7 +1039,25 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )
         .await?;
 
+        drop(taken);
         drop(instance_guard);
+        Ok(true)
+    }
+
+    /// Removes a pending entry whose invocation already has a result. The invocation loop calls
+    /// this for an entry it took, which [`Self::cancel_invocation`] refuses to withdraw.
+    pub(in crate::worker) async fn discard_pending_duplicate(
+        &self,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<(), WorkerExecutorError> {
+        let instance_guard = self.lock_non_stopping_worker().await;
+        instance_guard.ensure_not_deleting()?;
+        self.add_and_commit_oplog_internal(
+            &instance_guard,
+            OplogEntry::cancel_pending_invocation(idempotency_key),
+            Some(WorkerCommand::WorkAvailable),
+        )
+        .await?;
         Ok(())
     }
     pub(in crate::worker) async fn revert_to_last_oplog_index(

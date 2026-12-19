@@ -2332,14 +2332,38 @@ the start outcome decides: `UPDATE_REPLAY_FAILED` for `AutomaticUpdate`, a diver
 failure for `AssistedUpdate`, a rejection or a pass-through for `PeriodicRecovery`. An
 `Interrupt` trap takes its fixed decision; the replay writes no `Interrupted` entry and no
 `FailedUpdate`. During the startup replay the folded status is the status before the restart.
-For an idle agent it stays `Idle`, and `worker/lifecycle.rs::interrupt_decision` ignores an API
-interrupt (`Attempted interrupting worker which is idle`): nothing reaches the replay, no
+For an idle agent without work the status does not show (below) it stays `Idle`, and
+`worker/lifecycle.rs::interrupt_decision` ignores an API interrupt (`Attempted interrupting worker
+which is idle`): nothing reaches the replay, no
 `Interrupted` entry and no `FailedUpdate` are written, and the update completes without a resume
 (`tests/hot_update.rs::an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an_idle_agent_is_ignored_and_the_update_completes`).
-Only a status of `Running`, `Suspended` or `Retrying` lets the interrupt through; then the
-invocation loop records the request after the start as at the end of any generation
+Only a status of `Running`, `Suspended` or `Retrying`, or `Idle` with such work (below), lets the
+interrupt through; then the invocation loop records the request after the start as at the end of any generation
 (`InvocationLoop::record_retry_interrupt_failure`). A lost shard writes nothing, and the new owner
 runs the attempt again. The trap path is the same for all three purposes.
+An idle status does not ignore an interrupt when the agent has pending invocations.
+`Worker::interrupt` reads both from one status snapshot, because `AgentInvocationStarted` moves the
+status to `Running` and removes the pending entry in one fold. This includes a durable invocation
+the inner loop took before its `Started` is committed: it stays pending until then, because
+`Worker::cancel_invocation` does not withdraw it. The loop records the key of the taken invocation
+(`RunningWorker::durable_invocation_taken`) and checks that the selected entry is still pending
+under the same lock that `cancel_invocation` holds until its withdrawal is committed. The selection
+read the pending invocations before it took the queue lock, so a cancellation committed before the
+check ends the attempt without starting it; a cancellation after it finds the key, withdraws
+nothing, and reports the invocation as not found, as for a running invocation. The loop clears the
+key when the execution returns, and removes the pending entry of a taken duplicate that already
+has a result itself (`Worker::discard_pending_duplicate`). The interrupt then goes through as for
+`Running`. Taken after `Started`, it reaches
+the guest at its next epoch check and the invocation ends `Interrupted`. Taken before, the loop
+stops without starting it. Whichever side claims the terminal stop writes `Interrupted` for an idle
+agent with pending invocations and fails their waiters with the interrupt, as an interrupt of a
+running agent does (`fail_pending_invocations_on_interrupt`): the loop in
+`record_retry_interrupt_failure`; the loop of an agent without a Store, such as one waiting for its
+permit, in `handle_unloaded_interrupt` or `interrupted_before_instance`; or
+`commit_pending_terminal_stop` in the retiring owner when no loop claimed it. A durable agent keeps the pending invocations, and a
+resume runs them. An ephemeral agent is fail-stop, so the interrupt is terminal for it even before
+its first execution: its reconstruction is inactive, and its pending invocations never run
+(`tests/api/interruption/lifecycle/windows/pickup.rs`).
 The purpose is `None` again when the replay finishes. No retry counter exists. Once
 `S` is selected, an attempt never tries another record or a full replay. On success the fold sets
 `authoritative_snapshot` to `{ S, SnapshotAssistedAutomatic { filesystem_snapshot } }` and
