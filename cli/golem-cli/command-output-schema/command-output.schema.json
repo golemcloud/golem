@@ -10727,7 +10727,7 @@
           "required": ["invocationId", "agentId", "idempotencyKey", "result", "status", "componentRevision", "agentFingerprint", "oplogIndex"],
           "properties": {
             "invocationId": { "type": "string" },
-            "agentId": { "type": "string", "format": "uuid" },
+            "agentId": { "type": ["string", "null"], "format": "uuid" },
             "idempotencyKey": { "type": "string" },
             "result": { "type": ["object", "null"] },
             "status": {},

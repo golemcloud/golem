@@ -728,7 +728,7 @@ pub enum NativeToolResult {
 #[serde(rename_all = "camelCase")]
 pub struct NativeToolInvocationResponse {
     pub invocation_id: String,
-    pub agent_id: AgentId,
+    pub agent_id: Option<AgentId>,
     pub idempotency_key: InvocationId,
     pub result: Option<NativeToolResult>,
     pub status: Option<golem_common::model::InvocationStatus>,
