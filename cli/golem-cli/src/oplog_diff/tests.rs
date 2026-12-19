@@ -565,6 +565,8 @@ async fn diff_of(
         alignment: DiffAlignment::Call,
         a_fingerprint: Uuid::from_u128(0xf1),
         b_fingerprint: Uuid::from_u128(0xf2),
+        a_invocation: None,
+        b_invocation: None,
         position: 0,
         common: 0,
         a: start(),
@@ -858,6 +860,8 @@ fn a_cursor_reads_back_as_itself() {
         alignment: DiffAlignment::Call,
         a_fingerprint: Uuid::from_u128(0xf1),
         b_fingerprint: Uuid::from_u128(0xf2),
+        a_invocation: None,
+        b_invocation: None,
         position: 41,
         common: 40,
         a: OperandPosition::At {
@@ -903,6 +907,8 @@ fn a_cursor_reads_back_as_itself() {
         alignment: DiffAlignment::Call,
         a_fingerprint: Uuid::from_u128(0xf1),
         b_fingerprint: Uuid::from_u128(0xf2),
+        a_invocation: None,
+        b_invocation: None,
         position: 0,
         common: 0,
         a: OperandPosition::Seeking(OplogCursor {
@@ -932,6 +938,8 @@ fn a_cursor_reads_back_as_itself() {
         alignment: DiffAlignment::Entry,
         a_fingerprint: Uuid::from_u128(0xf1),
         b_fingerprint: Uuid::from_u128(0xf2),
+        a_invocation: Some(InvocationId(Uuid::from_u128(0xa))),
+        b_invocation: Some(InvocationId(Uuid::from_u128(0xb))),
         position: 12,
         common: 12,
         a: OperandPosition::At {
@@ -954,20 +962,24 @@ fn a_cursor_reads_back_as_itself() {
 
     let progress = cursor.to_string();
     assert!(
-        progress.starts_with(&format!("call.{FINGERPRINTS}.41.40.c101-2-.c205-0-~100-"))
+        progress.starts_with(&format!("call.{OPERANDS}.41.40.c101-2-.c205-0-~100-"))
             && progress.ends_with("-60@140r2-n-n-120@150r2.n.f7.n.9.n.n.n.n.n.n"),
         "{progress}"
     );
     let seeking_progress = seeking.to_string();
     assert!(
         seeking_progress.starts_with(&format!(
-            "call.{FINGERPRINTS}.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-"
+            "call.{OPERANDS}.0.0.s5-0-0123456789abcdef.n.n.r.c3-0-~0-"
         )) && seeking_progress.ends_with("-n-n-n-3@2.n.n.n.n.n.n.n"),
         "{seeking_progress}"
     );
     assert_eq!(
         numbered.to_string(),
-        pinned("entry.12.12.f20.n.n.f30.n.n.4:3,9:7.n")
+        format!(
+            "entry.{}.00000000-0000-0000-0000-00000000000a.00000000-0000-0000-0000-00000000000b.\
+             12.12.f20.n.n.f30.n.n.4:3,9:7.n.n.n.n.n",
+            &OPERANDS[..73]
+        )
     );
     for cursor in [cursor, seeking, numbered] {
         assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
@@ -1070,12 +1082,15 @@ fn a_cursor_reads_back_as_itself() {
     let b_fingerprint = "00000000-0000-0000-0000-0000000000f2";
     for invalid in [
         format!(
-            "entry.{}.x.1.1.r.n.n.r.n.n.n.n.n.n.n.n",
-            &FINGERPRINTS[..36]
+            "entry.{}.x.n.n.1.1.r.n.n.r.n.n.n.n.n.n.n.n",
+            &OPERANDS[..36]
         ),
-        format!("call.x.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n.n.n.n.n"),
-        format!("call.{b_fingerprint}.1.1.r.n.n.r.n.n.n.n.n.n.n.n"),
-        format!("call.1.1.r.n.n.r.n.n.n.n.n.n.n.n.{b_fingerprint}"),
+        format!("call.x.{b_fingerprint}.n.n.1.1.r.n.n.r.n.n.n.n.n.n.n.n"),
+        format!("call.{b_fingerprint}.n.n.1.1.r.n.n.r.n.n.n.n.n.n.n.n"),
+        format!("call.n.n.1.1.r.n.n.r.n.n.n.n.n.n.n.n.{b_fingerprint}"),
+        // Each invocation is an invocation ID, or `n` for an agent.
+        format!("call.{}.x.n.1.1.r.n.n.r.n.n.n.n.n.n.n.n", &OPERANDS[..73]),
+        format!("call.{}.n.1.1.r.n.n.r.n.n.n.n.n.n.n.n", &OPERANDS[..73]),
     ] {
         assert!(DiffCursor::from_str(&invalid).is_err(), "{invalid}");
     }
@@ -1091,7 +1106,7 @@ fn a_cursor_reads_back_as_itself() {
     // The scan of an operand is its point and the links of its anchors, each parent below its
     // anchor.
     let scanned = |point: &str, anchors: &str| {
-        format!("call.{FINGERPRINTS}.0.0.r.n.n.r.n.n.n.n.n.n.{point}.{anchors}")
+        format!("call.{OPERANDS}.0.0.r.n.n.r.n.n.n.n.n.n.{point}.{anchors}")
     };
     let invocation = "00000000-0000-0000-0000-00000000000c";
     for valid in [
@@ -1168,14 +1183,15 @@ async fn a_cursor_with_carried_anchors_goes_on_with_smaller_pages() {
     assert_eq!(result(&pages), whole);
 }
 
-/// The fingerprints that [`FakeOplogs`] gives the agents 1 and 2 before they are created again.
-const FINGERPRINTS: &str =
-    "00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2";
+/// The operands of a diff of the agents 1 and 2 in a cursor: the fingerprints that
+/// [`FakeOplogs`] gives the agents before they are created again, and no invocation.
+const OPERANDS: &str =
+    "00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.n.n";
 
-/// `cursor` with [`FINGERPRINTS`] after its alignment, and with no scan of either operand.
+/// `cursor` with [`OPERANDS`] after its alignment, and with no scan of either operand.
 fn pinned(cursor: &str) -> String {
     match cursor.split_once('.') {
-        Some((alignment, rest)) => format!("{alignment}.{FINGERPRINTS}.{rest}.n.n.n.n"),
+        Some((alignment, rest)) => format!("{alignment}.{OPERANDS}.{rest}.n.n.n.n"),
         None => cursor.to_string(),
     }
 }
@@ -2833,6 +2849,69 @@ async fn a_cursor_of_one_alignment_is_refused_by_the_other() {
         );
         assert_eq!(oplogs.read, 0, "the diff reads nothing");
     }
+}
+
+/// A cursor goes on only with the invocations that made it: a cursor of a diff of invocation
+/// 0xb of both agents is refused, before any read, when either operand is another invocation of
+/// the same agent or the whole agent. With the same invocations it goes on, also with another
+/// page size.
+#[test]
+async fn a_cursor_of_other_invocations_is_refused() {
+    let oplog = |other: u128| {
+        [
+            started(1, 0xb, "in"),
+            start(2, "call", "r", Some(1)),
+            end(3, 2, "ok"),
+            started(4, other, "in"),
+            start(5, "call", "r", Some(4)),
+            end(6, 5, "ok"),
+        ]
+        .map(|(_, entry)| entry)
+        .to_vec()
+    };
+    let mut oplogs = FakeOplogs::new(vec![(1, oplog(0xa)), (2, oplog(0xc))]);
+    let (a, b) = (invocation_operand(1, 0xb), invocation_operand(2, 0xb));
+    let first = diff_page(&mut oplogs, &a, &b, DiffAlignment::Call, None, 1)
+        .await
+        .unwrap();
+    let cursor = first
+        .cursor
+        .expect("the invocations have items after the page");
+
+    for (other_a, other_b) in [
+        (invocation_operand(1, 0xa), b),
+        (a, invocation_operand(2, 0xc)),
+        (agent_operand(1), b),
+        (a, agent_operand(2)),
+    ] {
+        oplogs.read = 0;
+        let error = diff_page(
+            &mut oplogs,
+            &other_a,
+            &other_b,
+            DiffAlignment::Call,
+            Some(&cursor),
+            1,
+        )
+        .await
+        .expect_err("a cursor of other invocations");
+
+        assert!(error.to_string().contains("other invocations"), "{error}");
+        assert_eq!(oplogs.read, 0, "the diff reads nothing");
+    }
+
+    // Invocation 0xb has the same two items on both agents: its start and its call.
+    let mut cursor = Some(cursor);
+    let mut common = 0;
+    while let Some(next) = cursor {
+        let page = diff_page(&mut oplogs, &a, &b, DiffAlignment::Call, Some(&next), 2)
+            .await
+            .unwrap();
+        assert_eq!(page.pairs, vec![]);
+        common = page.common;
+        cursor = page.cursor;
+    }
+    assert_eq!(common, 2);
 }
 
 /// A cursor expects the incarnation of each agent that the first page of the diff read: when

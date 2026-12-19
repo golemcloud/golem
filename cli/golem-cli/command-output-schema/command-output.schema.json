@@ -2170,7 +2170,7 @@
         },
         "cursor": {
           "type": "string",
-          "description": "The cursor of the next page, present when an invocation has items after this page or the page is incomplete. Pass it back unchanged as `--cursor`, with the same invocations and the same `--align`; a cursor of the other alignment is refused. The cursor holds the incarnation of each agent that the first page read: after either agent was deleted and created again, it fails with `AGENT_NOT_FOUND`; start again without `--cursor`. It also holds where the scan of each agent goes on, and what the earlier pages found about the owners of the items that the next page reads again."
+          "description": "The cursor of the next page, present when an invocation has items after this page or the page is incomplete. Pass it back unchanged as `--cursor`, with the same invocations and the same `--align`; a cursor of the other alignment or of other invocations is refused. The cursor holds the incarnation of each agent that the first page read: after either agent was deleted and created again, it fails with `AGENT_NOT_FOUND`; start again without `--cursor`. It also holds where the scan of each agent goes on, and what the earlier pages found about the owners of the items that the next page reads again."
         },
         "incomplete": {
           "type": "boolean",

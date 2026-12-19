@@ -3009,9 +3009,10 @@ pub mod invocation {
             #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
             align: DiffAlignment,
             /// The `cursor` of the previous page: reads the page after it. Pass it back
-            /// unchanged, with the same invocations and the same `--align`. A cursor holds the
-            /// incarnation of each agent that the first page read, so it fails as not found
-            /// (`AGENT_NOT_FOUND`) after either agent was deleted and created again.
+            /// unchanged, with the same invocations and the same `--align`; a cursor of other
+            /// invocations is refused. A cursor holds the incarnation of each agent that the
+            /// first page read, so it fails as not found (`AGENT_NOT_FOUND`) after either agent
+            /// was deleted and created again.
             #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
             cursor: Option<Box<DiffCursor>>,
         },
@@ -3878,7 +3879,7 @@ mod test {
         use crate::command::invocation::InvocationSubcommand;
         use crate::oplog_diff::DiffCursor;
         use std::str::FromStr;
-        let given = "entry.00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.5.4.f8.n.20.r.n.n.2:1,6:4.n.9-0.27=^21.n.n";
+        let given = "entry.00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.00000000-0000-0000-0000-00000000000a.n.5.4.f8.n.20.r.n.n.2:1,6:4.n.9-0.27=^21.n.n";
         let expected = DiffCursor::from_str(given).unwrap();
 
         let AgentSubcommand::Diff { cursor, .. } =

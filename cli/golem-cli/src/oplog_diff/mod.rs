@@ -81,7 +81,8 @@
 //! page found about the owners of the items that the next page reads again. The cursor holds
 //! where the next item of each operand starts, as an oplog cursor with the component revision
 //! there when the page found it, so that the size of the next page does not matter, and
-//! the alignment, so that a cursor goes on only with the alignment that made it. It holds the
+//! the alignment and the invocation of each operand, so that a cursor goes on only with the
+//! alignment and the invocations that made it. It holds the
 //! fingerprint of the agent of each operand, from the `Create` entry that the first page reads,
 //! and every read of a page expects that incarnation, so a cursor fails as not found after an
 //! agent was deleted and created again. It also holds the last index of an operand whose oplog
@@ -763,9 +764,10 @@ impl CallProgress {
     }
 }
 
-/// The cursor of a diff page. It reads `<alignment>.<a fingerprint>.<b fingerprint>.<position>.
-/// <common>.<a>.<b>.<a calls>.<b calls>.<a scan>.<b scan>`, where each fingerprint is the one of
-/// the agent of the operand at the first page, each operand is `<start>.<scanned>.<end>`, with
+/// The cursor of a diff page. It reads `<alignment>.<a fingerprint>.<b fingerprint>.<a
+/// invocation>.<b invocation>.<position>.<common>.<a>.<b>.<a calls>.<b calls>.<a scan>.<b scan>`,
+/// where each fingerprint is the one of the agent of the operand at the first page, each
+/// invocation is the invocation ID of the operand, or `n` for an agent, each operand is `<start>.<scanned>.<end>`, with
 /// `n` for an absent part, the calls of each operand are its [`CallNumbers`], and the scan of
 /// each operand is its [`OperandScan`]. A `scanned` part with the request body of its call reads
 /// `c<cursor>~<body>`.
@@ -777,6 +779,10 @@ pub struct DiffCursor {
     /// with the same incarnations.
     a_fingerprint: Uuid,
     b_fingerprint: Uuid,
+    /// The invocations of the operands, or `None` for an agent: a cursor goes on only with the
+    /// same invocations.
+    a_invocation: Option<InvocationId>,
+    b_invocation: Option<InvocationId>,
     /// The positions that the diff aligned so far.
     position: u64,
     common: u64,
@@ -941,12 +947,17 @@ impl Display for DiffCursor {
                 format!("{start}.{scanned}.{end}")
             }
         };
+        let invocation = |invocation: &Option<InvocationId>| {
+            invocation.map_or("n".to_string(), |invocation| invocation.0.to_string())
+        };
         write!(
             f,
-            "{}.{}.{}.{}.{}.{}.{}.{}.{}.{}.{}",
+            "{}.{}.{}.{}.{}.{}.{}.{}.{}.{}.{}.{}.{}",
             self.alignment,
             self.a_fingerprint,
             self.b_fingerprint,
+            invocation(&self.a_invocation),
+            invocation(&self.b_invocation),
             self.position,
             self.common,
             operand(&self.a),
@@ -1012,6 +1023,8 @@ impl FromStr for DiffCursor {
             alignment,
             a_fingerprint,
             b_fingerprint,
+            a_invocation,
+            b_invocation,
             position,
             common,
             a_start,
@@ -1038,10 +1051,16 @@ impl FromStr for DiffCursor {
         let position = number(position)?;
         let calls = |calls: &str| CallNumbers::from_cursor(calls, position).ok_or_else(invalid);
         let fingerprint = |part: &str| Uuid::try_parse(part).map_err(|_| invalid());
+        let invocation = |part: &str| match part {
+            "n" => Ok(None),
+            part => fingerprint(part).map(|id| Some(InvocationId(id))),
+        };
         let cursor = DiffCursor {
             alignment,
             a_fingerprint: fingerprint(a_fingerprint)?,
             b_fingerprint: fingerprint(b_fingerprint)?,
+            a_invocation: invocation(a_invocation)?,
+            b_invocation: invocation(b_invocation)?,
             position,
             common: number(common)?,
             a: operand(a_start, a_scanned, a_end)?,
@@ -1172,6 +1191,8 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
         alignment,
         a_fingerprint,
         b_fingerprint,
+        a_invocation,
+        b_invocation,
         mut position,
         mut common,
         mut a_calls,
@@ -1238,6 +1259,8 @@ fn align(cursor: DiffCursor, mut a: OperandPage, mut b: OperandPage) -> DiffPage
             alignment,
             a_fingerprint,
             b_fingerprint,
+            a_invocation,
+            b_invocation,
             position,
             common,
             a: a_after,
@@ -1841,6 +1864,14 @@ async fn diff_page(
             cursor.alignment,
             cursor.alignment
         ),
+        Some(cursor)
+            if (cursor.a_invocation, cursor.b_invocation) != (a.invocation, b.invocation) =>
+        {
+            bail!(
+                "The cursor is of a diff of other invocations: pass it with the operands of the \
+                 diff that printed it"
+            )
+        }
         Some(cursor) => cursor.clone(),
         None => {
             let a_fingerprint = reads.fingerprint(a).await?;
@@ -1849,6 +1880,8 @@ async fn diff_page(
                 alignment,
                 a_fingerprint,
                 b_fingerprint,
+                a_invocation: a.invocation,
+                b_invocation: b.invocation,
                 position: 0,
                 common: 0,
                 a: seek(
