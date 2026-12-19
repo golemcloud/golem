@@ -4320,17 +4320,26 @@ snapshot names of the dropped region that no live record outside it uses
 (`reverted_snapshot_names`, `RevertHold::delete_snapshots`). A refused commit deletes nothing.
 
 Guest `revert-agent` resolves a count-based target only after its call resolves as new work,
-before authorization and `Start`. The permission resource is the resolved oplog index, and the
-request records the resolved cut. Incomplete repair reuses that request rather than resolving
-the count against newer target history. The count skips the regions that earlier `Revert`
-entries dropped, both when the cut is resolved and when `append_revert` recomputes it from the
-stopped oplog; a revert whose recomputed cut differs from the resolved one is stale. A dispatch
-of a resolution that an earlier dispatch already applied (the last `Revert` drops everything
-after the resolved cut, and no invocation started after it) succeeds without writing, so a
-repaired or retried revert reports the revert it applied. Resolution failures use the same
-immutable rejected-call path as permission refusals: `Start.denial` freezes the error and `End`
-returns it. Recovery of either a completed failure or a rejected `Start` without `End` never
-resolves the target again or dispatches the revert.
+before authorization and `Start`. The permission resource is the resolved oplog index, and an
+admitted request records the resolved cut. Incomplete repair reuses that request rather than
+resolving the count against newer target history. The count skips the regions that earlier
+`Revert` entries dropped, both when the cut is resolved and when `append_revert` recomputes it
+from the stopped oplog; a revert whose recomputed cut differs from the resolved one is stale. A
+dispatch of a resolution that an earlier dispatch already applied (the last `Revert` drops
+everything after the resolved cut, and no invocation started after it) succeeds without
+writing, so a repaired or retried revert reports the revert it applied.
+
+A failed count resolution of a new guest call is a refusal. Only a caller that may revert the
+target at any cutoff (`AgentResourcePattern::Any`) sees its error text; every other caller gets
+`PermissionDenied`. The worker service makes the same check for a target whose agent type is
+deployed. A missing target whose ID names no deployed agent type has no owner to check, so the
+guest import denies every caller, while the worker service reports `AgentNotFound`. A denied
+request records no resolved cut, so for a caller without that permission missing targets and
+insufficient history leave the same result, `Start` and `End` as an existing target denied by
+authorization. The rejected-call path freezes the error in `Start.denial` and returns it in
+`End`. Recovery preserves that recorded result, including historical missing-target backend
+errors. It never resolves the target again or dispatches the rejected revert, even when the
+recorded `Start` has no `End`.
 
 Filesystem metadata has one deliberately deterministic exception to ordinary durable host-call
 recording. P2/P3 `stat` and `stat-at` of Golem's file at the exact path of a **read-only** component

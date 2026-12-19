@@ -802,11 +802,24 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         {
                             Ok(resolved) => Some(resolved),
                             Err(error) => {
-                                let error = match error {
-                                    WorkerExecutorError::AgentNotFound { .. } => {
-                                        format!("agent {owned_agent_id} does not exist")
+                                // The resolution failure describes the target's history, so
+                                // only a caller that may revert the target at any cutoff sees it.
+                                let error = if agent_operation_denied(
+                                    self,
+                                    &agent_id,
+                                    AgentVerb::Revert,
+                                    AgentResourcePattern::Any,
+                                )
+                                .await?
+                                {
+                                    AGENT_OPERATION_PERMISSION_DENIED.to_string()
+                                } else {
+                                    match error {
+                                        WorkerExecutorError::AgentNotFound { .. } => {
+                                            format!("agent {owned_agent_id} does not exist")
+                                        }
+                                        error => error.to_string(),
                                     }
-                                    error => error.to_string(),
                                 };
                                 // Freeze the refusal in Start too: incomplete recovery must
                                 // not resolve a formerly invalid target against newer history.
@@ -842,7 +855,12 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     let request = HostRequestGolemApiRevertAgent {
                         agent_id,
                         target: target.clone(),
-                        resolved_revert: resolved_revert.clone(),
+                        // The cut describes the target's history, so a denied request omits it.
+                        resolved_revert: if denied {
+                            None
+                        } else {
+                            resolved_revert.clone()
+                        },
                     };
                     if let Some(denial) = agent_operation_denial(denied) {
                         break 'result begun.start_live_denied(self, request, denial).await?;
