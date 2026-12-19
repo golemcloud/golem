@@ -1966,6 +1966,75 @@ async fn webhook_and_promise_index_catch_up_fails_as_expired_without_a_needed_en
     ));
 }
 
+/// A lookup of the sent promise 0 reads the coverage of the index, the record and its close.
+/// The open promises are in a field of their own, so unrelated open promises do not change the
+/// bytes that the lookup reads.
+#[test]
+async fn webhook_and_promise_index_lookup_reads_no_open_promise() {
+    let indexed_with = |unrelated: u64| async move {
+        let mut history = vec![
+            OplogEntry::recovery_succeeded(),
+            promise_created_entry(0),
+            promise_completed_entry(0),
+        ];
+        history.extend((1..=unrelated).map(promise_created_entry));
+        let last = history.len() as u64;
+        let entries: BTreeMap<_, _> = history
+            .into_iter()
+            .zip(1..)
+            .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+            .collect();
+        let faults = KeyValueStorageFaults::default();
+        let storage = Arc::new(FaultInjectingKeyValueStorage::new(
+            Arc::new(InMemoryKeyValueStorage::new()),
+            faults.clone(),
+        ));
+        let service = index_test_service_with(
+            storage.clone(),
+            Arc::new(IndexTestOplogService::new(entries)),
+        );
+        let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
+        let status = invocation_status(last, 2, &[], 0, DeletedRegions::new());
+        service
+            .catch_up_webhook_and_promise_index(
+                &owned_agent_id,
+                AgentMode::Durable,
+                invocation_index_fingerprint(),
+                &status,
+            )
+            .await
+            .unwrap();
+        let before = faults.bytes_read("lookup_webhook_and_promise_index");
+        assert!(matches!(
+            lookup_finished_target(&service, &owned_agent_id, &status, 0).await,
+            FinishedTargetLookup::Found(_)
+        ));
+        let read_by_lookup = faults.bytes_read("lookup_webhook_and_promise_index") - before;
+        let open = storage
+            .with_entity("test", "read_webhook_and_promise_index", "open")
+            .get_raw(
+                DefaultWorkerService::webhook_and_promise_index_namespace(
+                    &owned_agent_id,
+                    invocation_index_fingerprint(),
+                ),
+                WEBHOOK_AND_PROMISE_INDEX_OPEN_FIELD,
+            )
+            .await
+            .unwrap()
+            .map_or(0, |value| value.len());
+        (read_by_lookup, open)
+    };
+
+    let (read_with_none, open_with_none) = indexed_with(0).await;
+    let (read_with_many, open_with_many) = indexed_with(100).await;
+    assert!(read_with_none > 0, "the lookup reads the index");
+    assert_eq!(read_with_many, read_with_none);
+    assert!(
+        open_with_many > open_with_none + 100,
+        "the open state holds the unrelated promises: {open_with_none} and {open_with_many} bytes"
+    );
+}
+
 /// The catch-up carries the settling invocation in its metadata, so a give-up in a later chunk
 /// than the result still makes the indexed result a background failure.
 #[test]

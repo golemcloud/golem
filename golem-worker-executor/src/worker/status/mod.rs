@@ -284,6 +284,7 @@ fn update_status_with_precomputed_regions(
         latest_promise_send: last_known.latest_promise_send,
         next_number: last_known.next_webhook_or_promise_number,
         evicts: agent_mode == AgentMode::Durable,
+        open_changed: false,
     }
     .fold(&new_entries, deleted_regions);
     let mut invocations_since_snapshot = last_known.invocations_since_snapshot;

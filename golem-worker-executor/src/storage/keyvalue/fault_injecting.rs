@@ -41,6 +41,7 @@ struct FaultState {
     armed: Vec<ArmedFault>,
     calls: HashMap<&'static str, usize>,
     entity_calls: HashMap<(&'static str, &'static str), usize>,
+    bytes_read: HashMap<&'static str, usize>,
     attempts: usize,
     /// When set, a failing operation is applied to the inner storage before its failure is
     /// reported - the lost-response case, where the backend did the work and the answer never
@@ -251,6 +252,28 @@ impl KeyValueStorageFaults {
     /// How many operations have been attempted in total, failed or not.
     pub fn attempts(&self) -> usize {
         self.state.lock().unwrap().attempts
+    }
+
+    /// How many value bytes the `get`, `get_many` and `get_all` operations labelled `api_name`
+    /// returned.
+    pub fn bytes_read(&self, api_name: &'static str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .bytes_read
+            .get(api_name)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_read(&self, api_name: &'static str, bytes: usize) {
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .bytes_read
+            .entry(api_name)
+            .or_default() += bytes;
     }
 
     fn arm(
@@ -530,13 +553,17 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         key: &str,
     ) -> Result<Option<Bytes>, KeyValueStorageError> {
-        self.run(
-            api_name,
-            entity_name,
-            self.inner
-                .get(svc_name, api_name, entity_name, namespace, key),
-        )
-        .await
+        let value = self
+            .run(
+                api_name,
+                entity_name,
+                self.inner
+                    .get(svc_name, api_name, entity_name, namespace, key),
+            )
+            .await?;
+        self.faults
+            .record_read(api_name, value.as_ref().map_or(0, Bytes::len));
+        Ok(value)
     }
 
     async fn get_many(
@@ -547,13 +574,17 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         namespace: KeyValueStorageNamespace,
         keys: Arc<[String]>,
     ) -> Result<Vec<Option<Bytes>>, KeyValueStorageError> {
-        self.run(
-            api_name,
-            entity_name,
-            self.inner
-                .get_many(svc_name, api_name, entity_name, namespace, keys),
-        )
-        .await
+        let values = self
+            .run(
+                api_name,
+                entity_name,
+                self.inner
+                    .get_many(svc_name, api_name, entity_name, namespace, keys),
+            )
+            .await?;
+        self.faults
+            .record_read(api_name, values.iter().flatten().map(Bytes::len).sum());
+        Ok(values)
     }
 
     async fn get_all(
@@ -563,13 +594,17 @@ impl KeyValueStorage for FaultInjectingKeyValueStorage {
         entity_name: &'static str,
         namespace: KeyValueStorageNamespace,
     ) -> Result<Vec<(String, Bytes)>, KeyValueStorageError> {
-        self.run(
-            api_name,
-            entity_name,
-            self.inner
-                .get_all(svc_name, api_name, entity_name, namespace),
-        )
-        .await
+        let values = self
+            .run(
+                api_name,
+                entity_name,
+                self.inner
+                    .get_all(svc_name, api_name, entity_name, namespace),
+            )
+            .await?;
+        self.faults
+            .record_read(api_name, values.iter().map(|(_, value)| value.len()).sum());
+        Ok(values)
     }
 
     async fn del(

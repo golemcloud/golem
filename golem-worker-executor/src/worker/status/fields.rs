@@ -1281,6 +1281,9 @@ pub(super) struct WebhookAndPromiseFields {
     /// Whether a finished record can leave `finished`. An ephemeral agent keeps every one,
     /// because no index holds the records that leave it.
     pub evicts: bool,
+    /// Whether the fold read an entry that can change `webhooks`, `promises` or
+    /// `webhook_deliveries`. It is never reset.
+    pub open_changed: bool,
 }
 
 impl WebhookAndPromiseFields {
@@ -1319,6 +1322,7 @@ impl WebhookAndPromiseFields {
                     ..
                 } => {
                     self.allocate(*number);
+                    self.open_changed = true;
                     self.webhooks.entry(*number).or_insert(WebhookRecord {
                         kind: *kind,
                         options: options.as_ref().clone(),
@@ -1336,6 +1340,7 @@ impl WebhookAndPromiseFields {
                     ..
                 } => {
                     self.allocate(*number);
+                    self.open_changed = true;
                     self.promises.entry(*number).or_insert(PromiseRecord {
                         schema_entry: *index,
                         state: PromiseState::Open,
@@ -1344,6 +1349,7 @@ impl WebhookAndPromiseFields {
                 }
                 OplogEntry::WebhookClosed { number, .. } => {
                     if let Some(webhook) = self.webhooks.get_mut(number) {
+                        self.open_changed = true;
                         webhook.state = WebhookState::Closed;
                         self.finish_drained_webhook(*number, *index);
                     } else {
@@ -1352,11 +1358,13 @@ impl WebhookAndPromiseFields {
                 }
                 OplogEntry::WebhookGate { number, open, .. } => {
                     if let Some(webhook) = self.webhooks.get_mut(number) {
+                        self.open_changed = true;
                         webhook.gate_open = *open;
                     }
                 }
                 OplogEntry::PromiseCompleted { number, .. } => {
                     if let Some(mut promise) = self.promises.remove(number) {
+                        self.open_changed = true;
                         promise.state = PromiseState::Sent(*index);
                         self.latest_promise_send = Some(*index);
                         self.finished.insert(
@@ -1378,6 +1386,7 @@ impl WebhookAndPromiseFields {
                     } = operation.as_ref()
                         && !self.webhook_deliveries.contains_key(invocation_id)
                     {
+                        self.open_changed = true;
                         self.webhook_deliveries.insert(
                             *invocation_id,
                             QueuedWebhookDelivery {
@@ -1429,6 +1438,7 @@ impl WebhookAndPromiseFields {
         let Some(delivery) = self.webhook_deliveries.remove(invocation_id) else {
             return;
         };
+        self.open_changed = true;
         if let Some(webhook) = self.webhooks.get_mut(&delivery.webhook_number) {
             webhook.pending_count -= 1;
             webhook.pending_bytes -= delivery.request_bytes;
@@ -1464,14 +1474,24 @@ pub struct OpenWebhooksAndPromises {
     pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
 }
 
-/// The webhooks and promises that `entries` finished, by the fold of the status, and the numbers
-/// of the webhooks that `entries` closed after an earlier chunk finished them as used. Moves
-/// `open` past `entries`.
+/// What the fold of one oplog chunk gives the webhook and promise index.
+pub(crate) struct FoldedChunk {
+    /// The webhooks and promises that the chunk finished, by the fold of the status.
+    pub finished: Vec<FinishedTargetRecord>,
+    /// The numbers of the webhooks that the chunk closed after an earlier chunk finished them as
+    /// used.
+    pub closed_after_finish: Vec<u64>,
+    /// Whether the chunk can have changed the open webhooks and promises or the queued
+    /// deliveries. When it is false, they are the same as before the chunk.
+    pub open_changed: bool,
+}
+
+/// Moves `open` past `entries` with the fold of the status.
 pub(crate) fn fold_finished_webhooks_and_promises(
     open: &mut OpenWebhooksAndPromises,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
-) -> (Vec<FinishedTargetRecord>, Vec<u64>) {
+) -> FoldedChunk {
     let folded = WebhookAndPromiseFields {
         webhooks: std::mem::take(&mut open.webhooks),
         promises: std::mem::take(&mut open.promises),
@@ -1480,6 +1500,7 @@ pub(crate) fn fold_finished_webhooks_and_promises(
         latest_promise_send: None,
         next_number: None,
         evicts: false,
+        open_changed: false,
     }
     .fold(entries, deleted_regions);
     let closed_after_finish = entries
@@ -1500,8 +1521,9 @@ pub(crate) fn fold_finished_webhooks_and_promises(
         promises: folded.promises,
         webhook_deliveries: folded.webhook_deliveries,
     };
-    (
-        folded.finished.iter().cloned().collect(),
+    FoldedChunk {
+        finished: folded.finished.iter().cloned().collect(),
         closed_after_finish,
-    )
+        open_changed: folded.open_changed,
+    }
 }

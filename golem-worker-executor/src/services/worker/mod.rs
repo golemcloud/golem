@@ -115,6 +115,9 @@ pub enum InvocationResultIndexLookup {
 }
 
 const WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD: &str = "metadata";
+/// The open webhooks and promises and the queued deliveries that the catch-up carries to its next
+/// chunk (`open` -> `OpenWebhooksAndPromises`). A missing field holds none of them.
+const WEBHOOK_AND_PROMISE_INDEX_OPEN_FIELD: &str = "open";
 /// Prefix for the finished targets (`ft:{number}` -> `FinishedTargetRecord`).
 const WEBHOOK_AND_PROMISE_INDEX_FINISHED_PREFIX: &str = "ft:";
 /// Prefix for the finished webhooks closed after a used finish (`wc:{number}` -> `()`).
@@ -128,15 +131,14 @@ fn closed_webhook_field(number: u64) -> String {
     format!("{WEBHOOK_AND_PROMISE_INDEX_CLOSED_PREFIX}{number}")
 }
 
-/// The oplog that the webhook and promise index covered, and what its catch-up carries to the
-/// next chunk. The index answers for a status only when it covers the whole status: a used
-/// one-shot webhook can be closed after its record left the recent set, and then only the index
-/// holds the close.
+/// The oplog that the webhook and promise index covered. The index answers for a status only
+/// when it covers the whole status: a used one-shot webhook can be closed after its record left
+/// the recent set, and then only the index holds the close. A lookup reads it, so it holds nothing
+/// that grows with the open webhooks and promises: they are in a field of their own.
 #[derive(Debug, Clone, PartialEq, desert_rust::BinaryCodec)]
 pub struct WebhookAndPromiseIndexMetadata {
     pub covered_through: OplogIndex,
     pub revert_generation: u64,
-    pub open: OpenWebhooksAndPromises,
 }
 
 #[derive(Debug, Clone, PartialEq)]

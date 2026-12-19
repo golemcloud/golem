@@ -204,8 +204,10 @@ send, with `suspend_index`. The rebuildable webhook and promise index
 target of a durable owner. Its catch-up folds the oplog after its covered index in chunks with the
 same fold, and fails as expired when the oplog no longer keeps one of these entries other than the
 `Create` entry: a fold from the retained start would miss the creation of a target. It carries the
-open records in its metadata, and records the close of a used webhook that finished in an earlier
-chunk. A lookup answers only when the index covers the status and has its revert
+open records to the next chunk in a field of their own (`open`), which a chunk writes only when its
+fold can have changed them, and records the close of a used webhook that finished in an earlier
+chunk. The `metadata` field holds only the coverage and the revert generation, so a lookup reads
+nothing that grows with the open records. A lookup answers only when the index covers the status and has its revert
 generation, so a revert resets the index. It goes with the cached status, as the invocation result
 index does. A webhook delivery (a `WebhookDelivery` pending invocation) and a promise send enter
 only through `Worker::send_to_owner`: it acquires the existing owner pinned to its fingerprint

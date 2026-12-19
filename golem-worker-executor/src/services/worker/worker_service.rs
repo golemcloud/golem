@@ -867,33 +867,45 @@ impl WorkerService for DefaultWorkerService {
             .retention(owned_agent_id, agent_mode)
             .await?;
         'reload: loop {
-            let observed = self
+            let values = self
                 .key_value_storage
                 .with_entity("worker", "read_webhook_and_promise_index", "metadata")
-                .get_raw(namespace.clone(), WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD)
+                .get_many_raw(
+                    namespace.clone(),
+                    vec![
+                        WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD.to_string(),
+                        WEBHOOK_AND_PROMISE_INDEX_OPEN_FIELD.to_string(),
+                    ]
+                    .into(),
+                )
                 .await
-                .map_err(WorkerExecutorError::runtime)?
-                .map(|value| value.to_vec());
+                .map_err(WorkerExecutorError::runtime)?;
+            let observed = values[0].as_deref().map(<[u8]>::to_vec);
             let persisted = observed
                 .as_deref()
                 .map(decode::<WebhookAndPromiseIndexMetadata>)
                 .transpose();
-            let (mut metadata, mut expected) = match persisted {
-                Ok(Some(metadata)) if metadata.revert_generation > status_generation => {
+            let persisted_open = values[1]
+                .as_deref()
+                .map(decode::<OpenWebhooksAndPromises>)
+                .transpose();
+            let (mut metadata, mut expected, mut open) = match (persisted, persisted_open) {
+                (Ok(Some(metadata)), _) if metadata.revert_generation > status_generation => {
                     return Ok(());
                 }
-                Ok(Some(metadata)) if metadata.revert_generation == status_generation => {
-                    (metadata, observed)
+                (Ok(Some(metadata)), Ok(open))
+                    if metadata.revert_generation == status_generation =>
+                {
+                    (metadata, observed, open.unwrap_or_default())
                 }
-                // A missing index, an index of an older revert generation, or metadata that
+                // A missing index, an index of an older revert generation, or a field that
                 // does not decode: start again from the beginning of the oplog. Every write
                 // of the index sets its metadata, so the compare-and-set below fails when the
                 // index changed after the read.
-                Ok(Some(_)) | Ok(None) | Err(_) => {
+                _ => {
                     let metadata = WebhookAndPromiseIndexMetadata {
                         covered_through: OplogIndex::NONE,
                         revert_generation: status_generation,
-                        open: OpenWebhooksAndPromises::default(),
                     };
                     let encoded = serialize(&metadata).map_err(WorkerExecutorError::runtime)?;
                     let fields = self
@@ -926,7 +938,7 @@ impl WorkerService for DefaultWorkerService {
                     if !installed {
                         continue 'reload;
                     }
-                    (metadata, Some(encoded))
+                    (metadata, Some(encoded), OpenWebhooksAndPromises::default())
                 }
             };
 
@@ -958,28 +970,37 @@ impl WorkerService for DefaultWorkerService {
                         "failed to advance the webhook and promise index for {owned_agent_id}: oplog range starting at {start} was empty"
                     )));
                 };
-                let mut advanced = metadata.clone();
-                let (finished, closed) = fold_finished_webhooks_and_promises(
-                    &mut advanced.open,
+                // A failed compare-and-set reloads the index, so the fold moves the open state
+                // and the coverage without a copy.
+                let folded = fold_finished_webhooks_and_promises(
+                    &mut open,
                     &status.deleted_regions,
                     &entries,
                 );
-                advanced.covered_through = last;
+                metadata.covered_through = last;
 
-                let mut fields = Vec::with_capacity(finished.len() + closed.len() + 1);
-                for record in &finished {
+                let mut fields = Vec::with_capacity(
+                    folded.finished.len() + folded.closed_after_finish.len() + 2,
+                );
+                for record in &folded.finished {
                     fields.push((
                         finished_target_field(record.number),
                         serialize(record).map_err(WorkerExecutorError::runtime)?,
                     ));
                 }
-                for number in closed {
+                for number in folded.closed_after_finish {
                     fields.push((
                         closed_webhook_field(number),
                         serialize(&()).map_err(WorkerExecutorError::runtime)?,
                     ));
                 }
-                let encoded = serialize(&advanced).map_err(WorkerExecutorError::runtime)?;
+                if folded.open_changed {
+                    fields.push((
+                        WEBHOOK_AND_PROMISE_INDEX_OPEN_FIELD.to_string(),
+                        serialize(&open).map_err(WorkerExecutorError::runtime)?,
+                    ));
+                }
+                let encoded = serialize(&metadata).map_err(WorkerExecutorError::runtime)?;
                 fields.push((
                     WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD.to_string(),
                     encoded,
@@ -1012,7 +1033,6 @@ impl WorkerService for DefaultWorkerService {
                     continue 'reload;
                 }
                 expected = fields.pop().map(|(_, value)| value);
-                metadata = advanced;
             }
 
             return Ok(());
