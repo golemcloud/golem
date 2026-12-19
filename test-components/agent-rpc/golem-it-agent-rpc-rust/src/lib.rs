@@ -46,6 +46,7 @@ pub trait RustParent {
     async fn call_ts_agent(&self, name: String) -> f64;
     fn inspect_missing_rpc_type(&self) -> String;
     fn inspect_invalid_rpc_constructor(&self) -> String;
+    async fn inspect_invalid_rpc_constructor_streams(&self, unreachable: bool) -> (String, bool);
 }
 
 struct RustParentImpl {
@@ -91,6 +92,29 @@ impl RustParent for RustParentImpl {
             Ok(_) => "unexpected success".to_string(),
             Err(error) => format!("{error:?}"),
         }
+    }
+
+    async fn inspect_invalid_rpc_constructor_streams(&self, unreachable: bool) -> (String, bool) {
+        let (mut writer, stream) = AgentStream::<u32>::new();
+        let mut constructor = golem_rust::schema::wit::encode_value_async(&SchemaValue::Record {
+            fields: vec![SchemaValue::Stream(stream.into_schema_stream())],
+        })
+        .await
+        .expect("failed to encode stream constructor");
+        if unreachable {
+            constructor.root = constructor.value_nodes.len() as i32;
+            constructor.value_nodes.push(
+                golem_rust::schema::wit::wire::SchemaValueNode::RecordValue(Vec::new()),
+            );
+        }
+        let rejection = match WasmRpc::create("RustChild", constructor, None, Vec::new()) {
+            Ok(_) => "unexpected success".to_string(),
+            Err(error) => format!("{error:?}"),
+        };
+        // The native consumer can acknowledge the item it consumes before discovering that
+        // publication was cancelled. The next write observes the closed reader.
+        let _ = writer.write_one(7).await;
+        (rejection, writer.write_one(11).await.is_err())
     }
 }
 

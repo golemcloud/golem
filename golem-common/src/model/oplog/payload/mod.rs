@@ -812,6 +812,12 @@ oplog_payload! {
         GolemRpcAgentTypeImplementer {
             result: Result<Option<RegisteredAgentTypeImplementer>, String>
         },
+        /// Constructor validation failed against the schema returned by discovery. Recording the
+        /// rejection with the selection lets replay reject without loading component metadata.
+        GolemRpcInvalidConstructor {
+            implemented_by: RegisteredAgentTypeImplementer,
+            error: String,
+        },
     }
 }
 
@@ -856,14 +862,15 @@ impl TryFrom<HostResponse> for HostResponseGolemRpcScheduledInvocationCompat {
 
 /// The recorded result of an RPC agent type resolution. 1.6.4 executors recorded
 /// the resolution as the reflection call `golem::agent::get_agent_type`, whose `End` holds the full
-/// agent type schema (`Legacy`). Later executors record only the selected implementer
-/// (`Implementer`). Replay accepts both; a new resolution always records `Implementer`, and the
-/// live completion of an incomplete legacy `Start` records `Legacy`, so each `End` matches its
-/// `Start`.
+/// agent type schema (`Legacy`). Compact resolutions record the selected implementer
+/// (`Implementer`), or that implementer and a constructor rejection (`InvalidConstructor`).
+/// Replay accepts all three; the live completion of an incomplete legacy `Start` still records
+/// `Legacy`, so each `End` matches its `Start`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostResponseGolemRpcAgentTypeResolution {
     Implementer(HostResponseGolemRpcAgentTypeImplementer),
     Legacy(Box<HostResponseGolemAgentAgentType>),
+    InvalidConstructor(HostResponseGolemRpcInvalidConstructor),
 }
 
 impl From<HostResponseGolemRpcAgentTypeResolution> for HostResponse {
@@ -871,6 +878,7 @@ impl From<HostResponseGolemRpcAgentTypeResolution> for HostResponse {
         match value {
             HostResponseGolemRpcAgentTypeResolution::Implementer(value) => value.into(),
             HostResponseGolemRpcAgentTypeResolution::Legacy(value) => (*value).into(),
+            HostResponseGolemRpcAgentTypeResolution::InvalidConstructor(value) => value.into(),
         }
     }
 }
@@ -882,8 +890,9 @@ impl TryFrom<HostResponse> for HostResponseGolemRpcAgentTypeResolution {
         match value {
             HostResponse::GolemRpcAgentTypeImplementer(value) => Ok(Self::Implementer(value)),
             HostResponse::GolemAgentAgentType(value) => Ok(Self::Legacy(Box::new(value))),
+            HostResponse::GolemRpcInvalidConstructor(value) => Ok(Self::InvalidConstructor(value)),
             other => Err(format!(
-                "Expected GolemRpcAgentTypeImplementer or GolemAgentAgentType, got {other:?}"
+                "Expected an RPC agent type resolution response, got {other:?}"
             )),
         }
     }
@@ -893,9 +902,14 @@ impl crate::schema::FromSchema for HostResponseGolemRpcAgentTypeResolution {
     fn from_value(
         value: &crate::schema::SchemaValue,
     ) -> Result<Self, crate::schema::FromSchemaError> {
-        // A typed value arrives under the `resolve-agent-type` function name, which only ever
-        // records the implementer. Legacy values arrive under `golem::agent::get_agent_type`.
-        HostResponseGolemRpcAgentTypeImplementer::from_value(value).map(Self::Implementer)
+        // Legacy values arrive under `golem::agent::get_agent_type`. Both compact shapes use
+        // `resolve-agent-type`; their distinct fields identify the response without a new wrapper.
+        HostResponseGolemRpcAgentTypeImplementer::from_value(value)
+            .map(Self::Implementer)
+            .or_else(|_| {
+                HostResponseGolemRpcInvalidConstructor::from_value(value)
+                    .map(Self::InvalidConstructor)
+            })
     }
 }
 

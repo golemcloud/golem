@@ -68,6 +68,7 @@ use golem_common::model::oplog::HostResponseGolemRpcActivate;
 use golem_common::model::oplog::HostResponseGolemRpcAgentTypeImplementer;
 use golem_common::model::oplog::HostResponseGolemRpcAgentTypeResolution;
 use golem_common::model::oplog::HostResponseGolemRpcCreate;
+use golem_common::model::oplog::HostResponseGolemRpcInvalidConstructor;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::SpanFinished;
 use golem_common::model::oplog::SpanKind;
@@ -857,9 +858,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 }
 
 /// Durably selects the implementer of `agent_type_name` for an RPC client or agent id. The `End`
-/// records only the implementer, never the agent type schema. Live and replay both load the schema
-/// from the metadata of the recorded component revision, so a completed resolution never consults
-/// current discovery again.
+/// records only the implementer, never the agent type schema. Live execution retains the discovered
+/// schema; replay loads it from the recorded component revision, without consulting discovery.
 ///
 /// 1.6.4 executors recorded this resolution as the reflection call
 /// `golem::agent::get_agent_type`, with the full schema in its `End`. Replay claims such a `Start`
@@ -869,6 +869,29 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     agent_type_name: &AgentTypeName,
 ) -> anyhow::Result<Option<RegisteredAgentTypeSchema>> {
+    resolve_and_validate_rpc_agent_type(ctx, agent_type_name, |_, _| Ok(()))
+        .await?
+        .map(|registered| registered.map(|(registered, ())| registered))
+        .map_err(|error| {
+            anyhow::anyhow!("Unexpected constructor rejection in type lookup: {error}")
+        })
+}
+
+/// Validation uses the authoritative discovery schema before completing a new resolution. Its
+/// rejection shares that End with the selection, so a crash cannot lose the rejection and force
+/// replay to load metadata before returning InvalidInput. Existing compact and legacy Ends retain
+/// their original validation-after-resolution behavior.
+pub(crate) async fn resolve_and_validate_rpc_agent_type<Ctx: WorkerCtx, T>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    agent_type_name: &AgentTypeName,
+    validate: impl FnOnce(
+        &mut DurableWorkerCtx<Ctx>,
+        &golem_common::schema::agent::AgentTypeSchema,
+    ) -> Result<T, String>,
+) -> anyhow::Result<Result<Option<(RegisteredAgentTypeSchema, T)>, String>> {
+    let mut validate = Some(validate);
+    let mut live_registered = None;
+    let mut validated = None;
     let mut handle = DurableCallSession::<GolemRpcWasmRpcResolveAgentType, NotCancellable>::start(
         ctx,
         HostRequestGolemAgentGetAgentType {
@@ -921,6 +944,25 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
             HostResponseGolemRpcAgentTypeResolution::Legacy(Box::new(
                 HostResponseGolemAgentAgentType { result },
             ))
+        } else if let Ok(Some(registered)) = result {
+            let validation =
+                validate.take().expect("validation runs once")(ctx, &registered.agent_type);
+            let response = match &validation {
+                Ok(_) => HostResponseGolemRpcAgentTypeResolution::Implementer(
+                    HostResponseGolemRpcAgentTypeImplementer {
+                        result: Ok(Some(registered.implemented_by.clone())),
+                    },
+                ),
+                Err(error) => HostResponseGolemRpcAgentTypeResolution::InvalidConstructor(
+                    HostResponseGolemRpcInvalidConstructor {
+                        implemented_by: registered.implemented_by.clone(),
+                        error: error.clone(),
+                    },
+                ),
+            };
+            live_registered = Some(registered);
+            validated = Some(validation);
+            response
         } else {
             HostResponseGolemRpcAgentTypeResolution::Implementer(
                 HostResponseGolemRpcAgentTypeImplementer {
@@ -932,7 +974,7 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
         handle.complete(ctx, response).await?
     };
 
-    let implemented_by = match response {
+    let registered = match response {
         HostResponseGolemRpcAgentTypeResolution::Legacy(legacy) => {
             let registered = legacy.result.map_err(|err| anyhow::anyhow!(err))?;
             if let Some(registered) = &registered
@@ -947,34 +989,48 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
                 )
                 .into());
             }
-            return Ok(registered);
+            registered
+        }
+        HostResponseGolemRpcAgentTypeResolution::InvalidConstructor(rejected) => {
+            return Ok(Err(rejected.error));
         }
         HostResponseGolemRpcAgentTypeResolution::Implementer(implementer) => {
-            match implementer.result.map_err(|err| anyhow::anyhow!(err))? {
-                Some(implemented_by) => implemented_by,
-                None => return Ok(None),
+            match live_registered {
+                Some(registered) => Some(registered),
+                None => match implementer.result.map_err(|err| anyhow::anyhow!(err))? {
+                    Some(implemented_by) => {
+                        let component = ctx
+                            .component_service()
+                            .get_metadata(
+                                implemented_by.component_id,
+                                Some(implemented_by.component_revision),
+                            )
+                            .await?;
+                        let agent_type = component
+                            .metadata
+                            .find_agent_type_by_name(agent_type_name)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Agent type {agent_type_name} is missing from component {} revision {}",
+                                    implemented_by.component_id,
+                                    implemented_by.component_revision
+                                )
+                            })?;
+                        Some(RegisteredAgentTypeSchema {
+                            agent_type,
+                            implemented_by,
+                        })
+                    }
+                    None => None,
+                },
             }
         }
     };
-    let component = ctx
-        .component_service()
-        .get_metadata(
-            implemented_by.component_id,
-            Some(implemented_by.component_revision),
-        )
-        .await?;
-    let agent_type = component
-        .metadata
-        .find_agent_type_by_name(agent_type_name)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Agent type {agent_type_name} is missing from component {} revision {}",
-                implemented_by.component_id,
-                implemented_by.component_revision
-            )
-        })?;
-    Ok(Some(RegisteredAgentTypeSchema {
-        agent_type,
-        implemented_by,
-    }))
+    let Some(registered) = registered else {
+        return Ok(Ok(None));
+    };
+    let validation = validated.unwrap_or_else(|| {
+        validate.take().expect("validation runs once")(ctx, &registered.agent_type)
+    });
+    Ok(validation.map(|input| Some((registered, input))))
 }

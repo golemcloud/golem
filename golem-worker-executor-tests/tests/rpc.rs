@@ -11637,6 +11637,13 @@ enum ComponentTraceEvent {
 struct TracingComponentService {
     inner: Arc<dyn golem_worker_executor::services::component::ComponentService>,
     events: Arc<Mutex<Vec<ComponentTraceEvent>>>,
+    outage: Option<Arc<RpcMetadataOutage>>,
+}
+
+#[derive(Default)]
+struct RpcMetadataOutage {
+    provider: Mutex<Option<golem_common::model::component::ComponentId>>,
+    failures_remaining: AtomicUsize,
 }
 
 #[async_trait]
@@ -11670,6 +11677,22 @@ impl golem_worker_executor::services::component::ComponentService for TracingCom
             .lock()
             .unwrap()
             .push(ComponentTraceEvent::Metadata(component_id, forced_revision));
+        if let Some(outage) = &self.outage
+            && Some(component_id) == *outage.provider.lock().unwrap()
+            && forced_revision.is_some()
+            && outage
+                .failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(golem_service_base::error::worker_executor::WorkerExecutorError::ComponentServiceUnavailable {
+                component_id,
+                component_revision: forced_revision,
+                reason: "injected provider metadata outage".to_string(),
+            });
+        }
         self.inner.get_metadata(component_id, forced_revision).await
     }
 
@@ -11698,7 +11721,15 @@ impl golem_worker_executor::services::component::ComponentService for TracingCom
             .lock()
             .unwrap()
             .push(ComponentTraceEvent::Discovery);
-        self.inner.all_cached_metadata().await
+        let mut components = self.inner.all_cached_metadata().await;
+        if let Some(outage) = &self.outage
+            && let Some(provider) = *outage.provider.lock().unwrap()
+        {
+            // Model registry discovery selecting a provider distinct from the caller, even though
+            // both fixture components declare RustChild.
+            components.retain(|component| component.id == provider);
+        }
+        components
     }
 
     async fn invalidate_current_deployed_metadata(&self) {
@@ -11761,6 +11792,7 @@ async fn rpc_target_resolution_records_the_implementer_and_replays_its_revision(
                 Arc::new(TracingComponentService {
                     inner,
                     events: events.clone(),
+                    outage: None,
                 })
             }
         })),
@@ -11944,15 +11976,43 @@ async fn invalid_rpc_constructor_is_rejected_after_resolution_before_connection(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let outage = Arc::new(RpcMetadataOutage::default());
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new({
+            let events = events.clone();
+            let outage = outage.clone();
+            move |inner| {
+                Arc::new(TracingComponentService {
+                    inner,
+                    events: events.clone(),
+                    outage: Some(outage.clone()),
+                })
+            }
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
+    let provider = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .name("constructor-validation-provider")
+        .unique()
+        .store()
+        .await?;
+    assert_ne!(component.id, provider.id);
+    *outage.provider.lock().unwrap() = Some(provider.id);
     let caller_id = agent_id!("RustParent", "invalid-rpc-constructor");
     let caller = executor
         .start_agent(&component.id, caller_id.clone())
         .await?;
+    outage
+        .failures_remaining
+        .store(usize::MAX, Ordering::SeqCst);
+    events.lock().unwrap().clear();
     let rejected = executor
         .invoke_and_await_agent(
             &component,
@@ -11962,7 +12022,10 @@ async fn invalid_rpc_constructor_is_rejected_after_resolution_before_connection(
         )
         .await?
         .into_typed::<String>()?;
-    assert!(rejected.contains("InvalidInput"), "{rejected}");
+    assert_eq!(
+        rejected,
+        "RpcError::RemoteAgentError(AgentError::InvalidInput(\"Invalid constructor input: expected 1 parameters, got 0\"))"
+    );
 
     let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
     assert_no_reflection_lookup(&oplog);
@@ -11970,23 +12033,201 @@ async fn invalid_rpc_constructor_is_rejected_after_resolution_before_connection(
     assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
         PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::new")));
 
-    executor.simulated_crash(&caller).await?;
-    // The first rejection replays during reconstruction; this second, live call must reject the
-    // same way at the same boundary.
-    let repeated = executor
+    // Lose the rejection End after validation. Repair must rediscover and validate at that same
+    // Start, without trying to reconstruct the schema from unavailable provider metadata.
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &caller,
+        golem_common::model::oplog::host_functions::HostFunctionName::GolemRpcWasmRpcResolveAgentType,
+        true,
+    );
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &caller_id,
+        "inspect_invalid_rpc_constructor",
+        data_value!(),
+    );
+    let fail_end = async {
+        entered.await.expect("validation reaches its End");
+        release.send(()).expect("rejection End still waits");
+    };
+    let (repeated, ()) = tokio::join!(invocation, fail_end);
+    let repeated = repeated?.into_typed::<String>()?;
+    assert_eq!(repeated, rejected);
+    // A rejected constructor transfers its stream to the host. Both a reached stream of the
+    // wrong type and an unreachable node must close the reader, live and during cold replay.
+    for unreachable in [false, true] {
+        let (error, reader_closed) = executor
+            .invoke_and_await_agent(
+                &component,
+                &caller_id,
+                "inspect_invalid_rpc_constructor_streams",
+                data_value!(unreachable),
+            )
+            .await?
+            .into_typed::<(String, bool)>()?;
+        assert!(error.contains("InvalidInput"), "{error}");
+        assert!(
+            reader_closed,
+            "rejected constructor must release its stream"
+        );
+    }
+    let recorded = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let resolutions = rpc_resolutions(&recorded);
+    assert_eq!(resolutions.len(), 4);
+    assert!(
+        resolutions[..2]
+            .iter()
+            .all(|(_, response)| response.contains("expected 1 parameters, got 0"))
+    );
+    assert!(resolutions.iter().all(
+        |(_, response)| response.contains(&provider.id.0.to_string())
+            && !response.contains("Payload")
+    ));
+    assert!(!events.lock().unwrap().iter().any(|event| matches!(event,
+        ComponentTraceEvent::Metadata(id, Some(_)) if *id == provider.id)));
+
+    drop(executor);
+    events.lock().unwrap().clear();
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    // A fresh missing-type call drives cold reconstruction of the rejections, without adding a
+    // valid target that legitimately needs provider metadata.
+    let missing = executor
         .invoke_and_await_agent(
             &component,
             &caller_id,
-            "inspect_invalid_rpc_constructor",
+            "inspect_missing_rpc_type",
             data_value!(),
         )
         .await?
         .into_typed::<String>()?;
-    assert_eq!(repeated, rejected);
+    assert!(missing.contains("InvalidType"), "{missing}");
+    let trace = events.lock().unwrap().clone();
+    assert!(
+        !trace.iter().any(|event| matches!(event,
+        ComponentTraceEvent::Metadata(id, Some(_)) if *id == provider.id)),
+        "replayed rejection must not load provider metadata: {trace:?}"
+    );
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|event| **event == ComponentTraceEvent::Discovery)
+            .count(),
+        1,
+        "only the fresh missing-type call discovers: {trace:?}"
+    );
     let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
-    assert_eq!(rpc_resolutions(&oplog).len(), 2);
+    assert_eq!(&rpc_resolutions(&oplog)[..4], &resolutions);
+    assert_eq!(rpc_resolutions(&oplog).len(), 5);
     assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
         PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::new")));
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn valid_rpc_constructor_recovers_from_metadata_outage_after_resolution(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let outage = Arc::new(RpcMetadataOutage::default());
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new({
+            let events = events.clone();
+            let outage = outage.clone();
+            move |inner| {
+                Arc::new(TracingComponentService {
+                    inner,
+                    events: events.clone(),
+                    outage: Some(outage.clone()),
+                })
+            }
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let provider = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .name("valid-constructor-provider")
+        .unique()
+        .store()
+        .await?;
+    assert_ne!(component.id, provider.id);
+    *outage.provider.lock().unwrap() = Some(provider.id);
+    let caller_id = agent_id!("RustParent", "valid-constructor-outage");
+    let caller = executor
+        .start_agent(&component.id, caller_id.clone())
+        .await?;
+    outage.failures_remaining.store(1, Ordering::SeqCst);
+    events.lock().unwrap().clear();
+
+    let uuid = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_id,
+            "spawn_child",
+            data_value!("survived metadata outage"),
+        )
+        .await?
+        .into_typed::<uuid::Uuid>()?;
+    assert_eq!(
+        outage.failures_remaining.load(Ordering::SeqCst),
+        0,
+        "valid input must reach provider metadata"
+    );
+    let trace = events.lock().unwrap().clone();
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|event| **event == ComponentTraceEvent::Discovery)
+            .count(),
+        2,
+        "repair must replay both completed resolutions without rediscovery: {trace:?}"
+    );
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let resolutions = rpc_resolutions(&oplog);
+    assert_eq!(
+        resolutions.len(),
+        2,
+        "the metadata failure must not start another resolution"
+    );
+    assert!(resolutions.iter().all(
+        |(_, response)| response.contains(&provider.id.0.to_string())
+            && !response.contains("Payload")
+            && !response.contains("Invalid constructor")
+    ));
+    assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::new")).count(), 1);
+    let child = executor
+        .invoke_and_await_agent(
+            &provider,
+            &agent_id!("RustChild", uuid),
+            "get",
+            data_value!(),
+        )
+        .await?
+        .into_return_value()
+        .expect("child stores the payload");
+    let SchemaValue::Option {
+        inner: Some(payload),
+    } = child
+    else {
+        panic!("expected the stored child payload");
+    };
+    let SchemaValue::Record { fields } = *payload else {
+        panic!("expected a payload record");
+    };
+    assert_eq!(
+        fields[0],
+        SchemaValue::String("survived metadata outage".to_string())
+    );
     Ok(())
 }
 
@@ -12153,6 +12394,7 @@ async fn v1_6_4_rpc_resolutions_replay_and_new_ones_record_the_implementer(
                 Arc::new(TracingComponentService {
                     inner,
                     events: events.clone(),
+                    outage: None,
                 })
             }
         })),
