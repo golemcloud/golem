@@ -69,9 +69,10 @@ use golem_common::model::oplog::public_oplog_entry::{
     CommittedRemoteTransactionParams, CompletionDeliveredParams, CompletionDiscardedParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
-    HostStreamFrameParams, InterruptedParams, LogParams, ManualUpdateParameters,
-    MemorySizeReconciledParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
-    PendingUpdateParams, PeriodicSnapshotRejectionsParams, PluginInstallationDescription,
+    HostStreamFrameParams, InterruptedParams, InvocationCancelDeliveredParams,
+    InvocationCancelRequestedParams, LogParams, ManualUpdateParameters, MemorySizeReconciledParams,
+    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
+    PeriodicSnapshotRejectionsParams, PluginInstallationDescription,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PublicAgentInvocation,
     PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
     PublicExternalToolResult, PublicSpanAttributes, PublicSpanData, PublicSpanFinished,
@@ -479,6 +480,9 @@ impl From<golem_common::model::oplog::AgentError> for oplog::WorkerError {
             }
             AgentError::PermissionDenied(message) => Self::PermanentError(message),
             AgentError::ReentrantCall(message) => Self::PermanentError(message),
+            AgentError::Cancelled => {
+                Self::PermanentError(AgentError::Cancelled.message().to_string())
+            }
         }
     }
 }

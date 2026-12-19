@@ -265,6 +265,24 @@ Module._load = function (request) {
     return {
       invocationId: missingHostImport("invocationId"),
       caller: (...args) => (globalThis.__golemScalaTestHost?.caller ?? anonymousCaller)(...args),
+      cancelRequested: () => (globalThis.__golemScalaTestHost?.cancelRequested ?? (() => ({ weak: () => new Promise(() => {}) })))(),
+    };
+  }
+  if (request === "wasm-rquickjs:import-abort") {
+    return {
+      withSignal: (signal, operation) => {
+        if (signal.aborted) return Promise.reject(signal.reason);
+        const previous = globalThis.__golemScalaImportSignal;
+        globalThis.__golemScalaImportSignal = signal;
+        let operationResult;
+        try { operationResult = operation(); }
+        finally { globalThis.__golemScalaImportSignal = previous; }
+        return new Promise((resolve, reject) => {
+          const abort = () => reject(signal.reason);
+          signal.addEventListener("abort", abort, { once: true });
+          Promise.resolve(operationResult).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+        });
+      },
     };
   }
   if (request === "golem:tool/host@0.1.0") {

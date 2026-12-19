@@ -104,6 +104,7 @@ object ToolWireInterop {
       case WitToolError.InvalidInput(message)    => JsToolError.invalidInput(message)
       case WitToolError.ConstraintViolation(msg) => JsToolError.constraintViolation(msg)
       case WitToolError.InvalidResult(message)   => JsToolError.invalidResult(message)
+      case WitToolError.Cancelled                => JsToolError.cancelled
       case WitToolError.CustomError(error)       =>
         JsToolError.customError(error.name, SchemaWireInterop.typedToJs(error.payload))
     }
@@ -126,6 +127,7 @@ object ToolWireInterop {
       case "invalid-input"        => WitToolError.InvalidInput(valOf(j).asInstanceOf[String])
       case "constraint-violation" => WitToolError.ConstraintViolation(valOf(j).asInstanceOf[String])
       case "invalid-result"       => WitToolError.InvalidResult(valOf(j).asInstanceOf[String])
+      case "cancelled"            => WitToolError.Cancelled
       case "custom-error"         =>
         val error = valOf(j)
         WitToolError.CustomError(

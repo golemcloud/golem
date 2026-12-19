@@ -44,7 +44,7 @@ let again = Invocation::<u32>::get(&id);
 ```
 
 - `await_result` waits for the result without starting or resubmitting the invocation. It fails with `GolemReflectError::Cancelled` when the invocation was cancelled.
-- `cancel().await` returns `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and fails with `GolemReflectError::CannotCancelRunning` while it runs.
+- `cancel().await` returns `true` when it withdrew an invocation that had not started, or recorded a cancel request for a running one, which its code observes; `false` when it already finished or was already withdrawn.
 - The ID only locates the invocation. Only the agent that triggered it, or a caller with management permission, can read its status, await it or cancel it.
 - `trigger_` never lends a scope card, and it rejects methods with stream parameters or results.
 

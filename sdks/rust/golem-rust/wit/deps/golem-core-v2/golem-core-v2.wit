@@ -702,6 +702,8 @@ interface types {
         invalid-result(string),
         /// Consumers preserve unfamiliar names and typed payloads when forwarding.
         custom-error(custom-tool-error),
+        /// The body cooperatively ended after its own committed cancellation request.
+        cancelled,
     }
 
     variant tool-rpc-error {

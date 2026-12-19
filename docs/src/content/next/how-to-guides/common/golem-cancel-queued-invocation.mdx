@@ -6,7 +6,7 @@ The `<AGENT_ID>` format depends on the agent's language — refer to the languag
 
 ## Background
 
-Agent invocations are processed sequentially — one at a time. When an invocation arrives while the agent is already busy, it is **enqueued** (queued) and waits until the current invocation finishes. A **scheduled** invocation waits until its scheduled time. Pending and scheduled invocations can be canceled before they start processing.
+Agent invocations are processed sequentially — one at a time. When an invocation arrives while the agent is already busy, it is **enqueued** (queued) and waits until the current invocation finishes. A **scheduled** invocation waits until its scheduled time. Pending and scheduled invocations can be canceled before they start processing. A running invocation gets a cancel request instead: its code observes the request and decides when to return.
 
 An invocation is selected in one of two ways:
 
@@ -36,16 +36,17 @@ golem invocation list --agent <AGENT_ID>
 
 Lists invocations newest change first. Filter with `--operation <METHOD>`, `--status <STATE>` (repeatable), `--kind method|constructor|tool`, `--since <RFC 3339 time>` and `--until <RFC 3339 time>`. Pages hold at most `--page-size` invocations (default 100); pass the printed cursor with `--cursor` to get the next page.
 
-## `invocation cancel` — Cancel a Pending or Scheduled Invocation
+## `invocation cancel` — Cancel an Invocation
 
 ```shell
 golem invocation cancel --agent <AGENT_ID> --idempotency-key <IDEMPOTENCY_KEY>
 golem invocation cancel <INVOCATION_ID>
 ```
 
-- Prints the invocation after the cancel: its state is `cancelled` when the cancel took effect
-- An invocation that already finished keeps its state and result. This includes an invocation whose result is recorded while its background work still runs: it is `completed`, and the cancel leaves it unchanged
-- A running invocation cannot be canceled; the command fails
+- Prints the invocation after the cancel: its state is `cancelled` when a pending or scheduled invocation was withdrawn
+- A started invocation records a cancel request and keeps its state (`running`, `waiting`, ...); the output shows `Cancel requested: true`. The invocation ends `cancelled` when its code honours the request, or `completed` when it ignores it
+- `--await` waits until the invocation ends and exits 0 when it ends `cancelled` or `completed`, and with an error when it ends `failed` or `background-failed`
+- An invocation that already finished keeps its state and result. When its result is recorded while its background work still runs, it stays `completed`, and the request reaches the background work
 
 ### Examples
 
@@ -57,6 +58,11 @@ golem invocation cancel --agent 'CounterAgent("my-counter")' --idempotency-key m
 Cancel a queued invocation in a specific environment:
 ```shell
 golem invocation cancel --agent 'my-env/CounterAgent("my-counter")' --idempotency-key my-key-123
+```
+
+Request that a running invocation stops, and wait until it ends:
+```shell
+golem invocation cancel --await --agent 'CounterAgent("my-counter")' --idempotency-key my-key-123
 ```
 
 ## Typical Workflow

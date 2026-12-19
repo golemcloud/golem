@@ -24,19 +24,27 @@ pub(super) async fn wait_for_release(
     invocation_loops: &InvocationLoops,
     released: Weak<()>,
 ) -> anyhow::Result<()> {
+    let mut stage = "tracked shutdown cleanup";
     tokio::time::timeout(RELEASE_TIMEOUT, async {
         shutdown.join_tracked().await;
+        stage = "invocation and actor retirement";
         invocation_loops
             .wait_for_exit()
             .await
             .map_err(anyhow::Error::msg)?;
+        stage = "service graph release";
         while released.upgrade().is_some() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok(())
     })
     .await
-    .map_err(|_| anyhow::anyhow!("the executor was not released within {RELEASE_TIMEOUT:?}"))?
+    .map_err(|_| anyhow::anyhow!(
+        "the executor was not released within {RELEASE_TIMEOUT:?}: waiting for {}; graph references: {}; {}",
+        stage,
+        released.strong_count(),
+        invocation_loops.describe_pending_exit(),
+    ))?
 }
 
 #[cfg(test)]

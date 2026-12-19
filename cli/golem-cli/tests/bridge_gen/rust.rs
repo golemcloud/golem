@@ -1568,7 +1568,7 @@ fn guest_generation_emits_wasm_rpc_cargo_dependencies_and_api_shape() {
         ".trigger(\"run\"",
         ".schedule(golem_bridge_scheduled_time",
         "MissingResult",
-        "CannotCancelRunning { message: String }",
+        "Cancelled { message: String }",
     ] {
         assert!(
             without_whitespace(&lib_rs).contains(&without_whitespace(guest_shape)),

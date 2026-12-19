@@ -88,8 +88,9 @@ object InvocationStatus {
  * detaches: the invocation keeps running.
  *
  * `trigger` and `scheduleAt` reject methods with stream inputs or outputs, and
- * never lend a scope card. Cancelling a running invocation is not supported:
- * [[cancel]] fails with [[AgentRpcError.CannotCancelRunning]].
+ * never lend a scope card. [[cancel]] withdraws an invocation that has not
+ * started, and asks a running one to stop: its code observes the request and
+ * decides when to return.
  *
  * Every operation fails with an [[AgentRpcException]] when the host reports an
  * `rpc-error`.
@@ -110,16 +111,19 @@ final class Invocation[+Out] private (
   /**
    * Awaits the result of the invocation, without starting, resuming or
    * resubmitting it. Fails with [[AgentRpcError.Cancelled]] when the invocation
-   * was cancelled before it started.
+   * was withdrawn before it started, or ended early because a cancel request
+   * reached it.
    */
   def awaitResult(): Future[Out] =
     backend.awaitRaw().flatMap(decode)(GolemExecutionContext.global)
 
   /**
    * Withdraws the invocation if it has not started yet, and returns `true`.
-   * Returns `false` when the invocation already finished or was already
-   * cancelled, and fails with [[AgentRpcError.CannotCancelRunning]] when it is
-   * running.
+   * When it has started, records a cancel request, which the invocation's code
+   * observes, and returns `true`, also when a request was already recorded; the
+   * invocation keeps running until its code returns. Returns `false` when the
+   * invocation already finished and its background work ended, or was already
+   * withdrawn.
    */
   def cancel(): Future[Boolean] = backend.cancel()
 

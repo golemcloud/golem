@@ -133,7 +133,7 @@ pub async fn PollerAgent::cancel(self : Self) -> Unit {
 }
 ```
 
-`cancel()` returns `true` when it withdrew the tick and `false` when the tick already finished or was already cancelled. It raises `RpcError::CannotCancelRunning` for a running invocation; the agent runs one invocation at a time, so its own pending tick is not running while `cancel` runs. The agent that scheduled the tick may cancel it; other callers need management permission. Keep the `cancelled` flag as well: a tick whose ID was not stored, for example one scheduled from the CLI, still exits without doing work.
+`cancel()` returns `true` when it withdrew the tick and `false` when the tick already finished or was already cancelled. For a running invocation it records a cancel request, which the invocation's code observes; the agent runs one invocation at a time, so its own pending tick is not running while `cancel` runs. The agent that scheduled the tick may cancel it; other callers need management permission. Keep the `cancelled` flag as well: a tick whose ID was not stored, for example one scheduled from the CLI, still exits without doing work.
 
 ### Cancellation via State Flag
 

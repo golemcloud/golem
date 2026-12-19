@@ -22,11 +22,12 @@ import golem.host.SchemaWireInterop
 import golem.runtime.{AgentMethod, AgentType, OutputCodec, OutputMetadata}
 import golem.runtime.{WireAgentClientType, WireClientMethod}
 import golem.schema.wire.{ConcreteCodec, WitSchemaValueTree}
-import golem.{AgentId, Datetime}
+import golem.{AgentId, CancellationSignal, Datetime}
 
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.scalajs.js
 import scala.util.control.NonFatal
+import scala.util.{Failure, Success}
 
 object AgentClientRuntime {
   private var remoteResolverOverride: Option[(String, JsSchemaValueTree) => Either[AgentRpcError, RemoteAgentClient]] =
@@ -136,11 +137,14 @@ object AgentClientRuntime {
     lowered: JsSchemaValueTree,
     scopeCard: Option[ScopeCard]
   ) {
+    private[AgentClientRuntime] def discard(): Unit =
+      SchemaWireInterop.returnCapabilityHandles(wit, lowered)
 
     /** Checks the scope card again in the same turn as the host call. */
-    def call[A](host: JsSchemaValueTree => A): A = {
-      if (scopeCard.exists(!_.isPresent)) {
-        SchemaWireInterop.returnCapabilityHandles(wit, lowered)
+    def call[A](host: JsSchemaValueTree => A, signal: CancellationSignal = CancellationSignal.never): A = {
+      if (signal.aborted || scopeCard.exists(!_.isPresent)) {
+        discard()
+        signal.throwIfAborted()
         throw new IllegalStateException(ScopeCardMoved)
       }
       host(lowered)
@@ -151,16 +155,26 @@ object AgentClientRuntime {
    * Checks the scope card before encoding, so a moved card never consumes an
    * argument.
    */
-  private[golem] def awaitedInput(scopeCard: Option[ScopeCard])(
+  private[golem] def awaitedInput(scopeCard: Option[ScopeCard], signal: CancellationSignal = CancellationSignal.never)(
     encode: => Future[(WitSchemaValueTree, JsSchemaValueTree)]
   ): Future[AwaitedInput] =
-    if (scopeCard.exists(!_.isPresent)) Future.failed(new IllegalStateException(ScopeCardMoved))
+    if (signal.aborted) Future.failed(signal.reason)
+    else if (scopeCard.exists(!_.isPresent)) Future.failed(new IllegalStateException(ScopeCardMoved))
     else {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
+      val result      = Promise[AwaitedInput]()
+      val remove      = signal.onAbort { () => result.tryFailure(signal.reason); () }
       (try encode
-      catch { case NonFatal(error) => Future.failed(error) }).map { case (wit, lowered) =>
-        new AwaitedInput(wit, lowered, scopeCard)
+      catch { case NonFatal(error) => Future.failed(error) }).onComplete { completion =>
+        remove()
+        completion match {
+          case Success((wit, lowered)) =>
+            val input = new AwaitedInput(wit, lowered, scopeCard)
+            if (!result.trySuccess(input)) input.discard()
+          case Failure(error) => result.tryFailure(error)
+        }
       }
+      result.future
     }
 
   /**
@@ -168,27 +182,34 @@ object AgentClientRuntime {
    * path: the scope card is checked before encoding and again with
    * [[AwaitedInput.call]].
    */
-  private[golem] def awaitedWireInput(scopeCard: Option[ScopeCard])(
+  private[golem] def awaitedWireInput(
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal = CancellationSignal.never
+  )(
     wit: => WitSchemaValueTree
   ): Future[AwaitedInput] =
-    awaitedInput(scopeCard) {
+    awaitedInput(scopeCard, signal) {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
       val tree        = wit
       SchemaWireInterop.ownedValueTreeToJsAsync(tree).map(lowered => (tree, lowered))
     }
 
   /** Like [[awaitedWireInput]], from a schema value. */
-  private[golem] def awaitedValueInput(scopeCard: Option[ScopeCard])(
+  private[golem] def awaitedValueInput(
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal = CancellationSignal.never
+  )(
     value: => golem.schema.SchemaValue
   ): Future[AwaitedInput] =
-    awaitedInput(scopeCard)(golem.runtime.autowire.SchemaPayload.encodeValueWithWireAsync(value))
+    awaitedInput(scopeCard, signal)(golem.runtime.autowire.SchemaPayload.encodeValueWithWireAsync(value))
 
   private def encodeWireAsync[A](
     codec: ConcreteCodec[A],
     value: A,
-    scopeCard: Option[ScopeCard]
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal
   ): Future[AwaitedInput] =
-    awaitedWireInput(scopeCard)(codec.encodeValue(value))
+    awaitedWireInput(scopeCard, signal)(codec.encodeValue(value))
 
   private def decodeWire[A](codec: Option[ConcreteCodec[A]], value: Option[JsSchemaValueTree]): A =
     codec match {
@@ -270,9 +291,10 @@ object AgentClientRuntime {
   private def encodeInputAsync[In](
     inputCodec: golem.runtime.InputRecordCodec[In],
     input: In,
-    scopeCard: Option[ScopeCard]
+    scopeCard: Option[ScopeCard],
+    signal: CancellationSignal
   ): Future[AwaitedInput] =
-    awaitedValueInput(scopeCard)(inputCodec.toValue(input))
+    awaitedValueInput(scopeCard, signal)(inputCodec.toValue(input))
 
   private def decodeOutputAsync[Out](outputCodec: OutputCodec[Out], result: Option[JsSchemaValueTree]): Future[Out] =
     outputCodec.metadata match {
@@ -333,15 +355,24 @@ object AgentClientRuntime {
      * This enables "await/trigger/schedule for any method" APIs (TS/Rust
      * parity).
      */
-    def await[In, Out](method: AgentMethod[Trait, In, Out], input: In): Future[Out] = {
+    def await[In, Out](
+      method: AgentMethod[Trait, In, Out],
+      input: In,
+      signal: CancellationSignal = CancellationSignal.never
+    ): Future[Out] = {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
-      awaitWithMetadata(method, input).map(_.value)
+      awaitWithMetadata(method, input, signal).map(_.value)
     }
 
-    def awaitWithMetadata[In, Out](method: AgentMethod[Trait, In, Out], input: In): Future[InvocationResult[Out]] = {
+    def awaitWithMetadata[In, Out](
+      method: AgentMethod[Trait, In, Out],
+      input: In,
+      signal: CancellationSignal = CancellationSignal.never
+    ): Future[InvocationResult[Out]] = {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
-      encodeInputAsync(method.inputCodec, input, scopeCard)
-        .flatMap(params => params.call(client.rpc.invokeAndAwait(method.functionName, _, scopeCard)))
+      if (signal.aborted) return Future.failed(signal.reason)
+      encodeInputAsync(method.inputCodec, input, scopeCard, signal)
+        .flatMap(params => params.call(client.rpc.invokeAndAwait(method.functionName, _, scopeCard, signal), signal))
         .flatMap(raw => decodeOutputAsync(method.outputCodec, raw.value).map(InvocationResult(raw.metadata, _)))
     }
 
@@ -412,19 +443,22 @@ object AgentClientRuntime {
 
     def await[In, Out](
       method: WireClientMethod[Trait] { type Input = In; type Output = Out },
-      input: In
+      input: In,
+      signal: CancellationSignal = CancellationSignal.never
     ): Future[Out] = {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
-      awaitWithMetadata(method, input).map(_.value)
+      awaitWithMetadata(method, input, signal).map(_.value)
     }
 
     def awaitWithMetadata[In, Out](
       method: WireClientMethod[Trait] { type Input = In; type Output = Out },
-      input: In
+      input: In,
+      signal: CancellationSignal = CancellationSignal.never
     ): Future[InvocationResult[Out]] = {
       implicit val ec = golem.concurrent.GolemExecutionContext.global
-      encodeWireAsync(method.input, input, scopeCard)
-        .flatMap(params => params.call(client.rpc.invokeAndAwait(method.name, _, scopeCard)))
+      if (signal.aborted) return Future.failed(signal.reason)
+      encodeWireAsync(method.input, input, scopeCard, signal)
+        .flatMap(params => params.call(client.rpc.invokeAndAwait(method.name, _, scopeCard, signal), signal))
         .map(raw => InvocationResult(raw.metadata, decodeWire(method.output, raw.value)))
     }
 

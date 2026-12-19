@@ -252,6 +252,10 @@ struct DriverState {
     /// The number of the last blocked poll of the run that ended the wait of the root in
     /// [`RuntimeStore::idle_or`]: it found the owner idle, or the root's own work ended.
     reached_seq: Option<u64>,
+    /// The waker of the run's last poll that returned pending.
+    run_waker: Option<std::task::Waker>,
+    /// The number of the last blocked poll before the current run started.
+    run_start: u64,
 }
 
 #[derive(Default)]
@@ -261,6 +265,9 @@ struct StoreState {
     delegated: HashSet<ActivityId>,
     /// The open [`Relays`] scopes of the Store.
     relaying: usize,
+    /// The [`CancelDeliveryHold`]s of the Store: committed cancel requests that wait for a guest
+    /// block to reach the guest.
+    cancel_deliveries: usize,
 }
 
 #[derive(Default)]
@@ -385,6 +392,12 @@ impl OwnerSuspension {
         let mut eligible_waits = 0;
         for store in state.stores.values() {
             if store.driver.active_poll {
+                return None;
+            }
+            // A committed cancel request reaches the guest at its next block that no import
+            // holds. A guest inside a synchronous import cannot receive it until the import
+            // returns, so that wait does not keep the agent in memory.
+            if store.cancel_deliveries > 0 && store.driver.blocks.last_holders.is_empty() {
                 return None;
             }
             if store.activities.is_empty()
@@ -1611,6 +1624,31 @@ impl RuntimeStore {
         }
     }
 
+    /// Holds back automatic suspension of the owner while a committed cancel request waits for a
+    /// guest block of this Store, and polls the run again, so a guest that is already blocked
+    /// blocks afresh and the request can reach it. A block that an import holds does not hold
+    /// suspension back.
+    pub(crate) fn hold_cancel_delivery(self: &Arc<Self>) -> CancelDeliveryHold {
+        let (after, waker) = {
+            let mut state = self.owner.state.lock().unwrap();
+            OwnerSuspension::invalidate(&mut state);
+            state
+                .stores
+                .get_mut(&self.store_id)
+                .map_or((0, None), |store| {
+                    store.cancel_deliveries += 1;
+                    (store.driver.blocks.last, store.driver.run_waker.take())
+                })
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        CancelDeliveryHold {
+            store: self.clone(),
+            after,
+        }
+    }
+
     /// Marks that the root of this Store's run waits for work outside the Store's runtime, such
     /// as a spawned cursor operation or an oplog read, until the mark drops.
     pub(crate) fn root_waits_outside(self: &Arc<Self>) -> RootOutsideWait {
@@ -1670,6 +1708,7 @@ impl RuntimeStore {
             .get_mut(&self.store_id)
         {
             store.driver.reached_seq = None;
+            store.driver.run_start = store.driver.blocks.last;
         }
         let mut future = std::pin::pin!(future);
         let driver = std::pin::pin!(std::future::poll_fn(|cx| {
@@ -1707,6 +1746,7 @@ impl RuntimeStore {
                     let mut only_root = false;
                     if let Some(store) = state.stores.get_mut(&self.store_id) {
                         store.driver.active_poll = false;
+                        store.driver.run_waker = result.is_pending().then(|| cx.waker().clone());
                         if result.is_pending() && store.driver.runtime_candidate.is_some() {
                             store.driver.blocked_generation = Some(store.driver.generation);
                             let holders = store
@@ -1857,6 +1897,69 @@ impl RootOutsideWait {
 impl Drop for RootOutsideWait {
     fn drop(&mut self) {
         self.store.update_root_outside_waits(|waits| waits - 1);
+    }
+}
+
+/// See [`RuntimeStore::hold_cancel_delivery`].
+pub(crate) struct CancelDeliveryHold {
+    store: Arc<RuntimeStore>,
+    /// The last blocked poll before the hold woke the run.
+    after: u64,
+}
+
+impl CancelDeliveryHold {
+    /// Completes at the first blocked poll after the hold woke the run that no import holds, and
+    /// consumes its edge. A block published before the hold does not release it: the guest may
+    /// have entered a synchronous import since, and cannot receive the request there.
+    ///
+    /// When another input took the newest free block, the guest may not run again on its own:
+    /// a cancel delivery gives it nothing to run. The hold then polls the run again, so the guest
+    /// blocks afresh.
+    pub(crate) async fn guest_block(&mut self) {
+        loop {
+            let notified = self.store.guest_blocked.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (retired, waker) = {
+                let mut state = self.store.owner.state.lock().unwrap();
+                match state.stores.get_mut(&self.store.store_id) {
+                    None => (true, None),
+                    Some(store) => {
+                        // A block of a run that ended does not deliver: the request must reach
+                        // the guest in a run that polls the delivery.
+                        let after = self.after.max(store.driver.run_start);
+                        let blocks = &mut store.driver.blocks;
+                        if blocks.consume(after, GuestBlockWaiter::Input) {
+                            return;
+                        }
+                        if blocks.last_free > after {
+                            self.after = blocks.last;
+                            (false, store.driver.run_waker.take())
+                        } else {
+                            (false, None)
+                        }
+                    }
+                }
+            };
+            if retired {
+                // A retired Store has no guest left to deliver to.
+                return std::future::pending().await;
+            }
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for CancelDeliveryHold {
+    fn drop(&mut self) {
+        let mut state = self.store.owner.state.lock().unwrap();
+        OwnerSuspension::invalidate(&mut state);
+        if let Some(store) = state.stores.get_mut(&self.store.store_id) {
+            store.cancel_deliveries -= 1;
+        }
     }
 }
 

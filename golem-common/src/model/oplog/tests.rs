@@ -40,12 +40,13 @@ use crate::model::oplog::public_oplog_entry::{
     CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
-    InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
-    RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
-    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
-    SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
-    SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
+    InterruptedParams, InvocationCancelDeliveredParams, InvocationCancelRequestedParams, LogParams,
+    PendingAgentInvocationParams, PendingUpdateParams, PreCommitRemoteTransactionParams,
+    PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams, RestartParams,
+    ResumeRequestedParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
+    RpcWaiterRegisteredParams, RpcWaitersWokenParams, SetRetryPolicyParams, SimulatedCrashParams,
+    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams,
+    SuspendParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -233,6 +234,7 @@ fn end_and_cancelled_desert_roundtrip_with_spans() {
             timestamp: Timestamp::now_utc().rounded(),
             start_index: OplogIndex::from_u64(8),
             partial: None,
+            awaited_rpc_binding: Some(OplogIndex::from_u64(9)),
             span_finished: Some(SpanFinished {
                 span_id,
                 finished_at: Timestamp::now_utc().rounded(),
@@ -3511,6 +3513,61 @@ fn filesystem_ordering_point_is_a_hint_and_roundtrips() {
         panic!("expected non-Create projection");
     };
     assert_eq!(projected, raw);
+}
+
+#[test]
+fn invocation_cancel_entries_are_hints_and_roundtrip() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let invocation_id = crate::model::InvocationId::new();
+    let body = OplogIndex::from_u64(11);
+    let cases = [
+        (
+            OplogEntry::InvocationCancelRequested {
+                timestamp,
+                invocation_id,
+                entity_parent_start_index: Some(body),
+            },
+            PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
+                timestamp,
+                invocation_id,
+                entity_parent_start_index: Some(body),
+            }),
+            "invocation-cancel-requested",
+            Some(body),
+        ),
+        (
+            OplogEntry::InvocationCancelDelivered {
+                timestamp,
+                invocation_id,
+                entity_parent_start_index: Some(body),
+            },
+            PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+                timestamp,
+                invocation_id,
+            }),
+            "invocation-cancel-delivered",
+            Some(body),
+        ),
+    ];
+    for (raw, public, term, entity_parent) in cases {
+        assert!(raw.is_hint());
+        assert_eq!(raw.entity_parent_start_index(), entity_parent);
+
+        let bytes = crate::serialization::serialize(&raw).unwrap();
+        let decoded = crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap();
+        assert_eq!(decoded, raw);
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            raw.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
+
+        let json: PublicOplogEntry = serde_json::from_str(&public.to_json_string()).unwrap();
+        assert_eq!(json, public);
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            public.clone().try_into().unwrap();
+        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+        assert!(public.matches(&CompiledQuery::parse(term).unwrap()));
+        assert!(public.matches(&CompiledQuery::parse(&invocation_id.to_string()).unwrap()));
+    }
 }
 
 #[test]

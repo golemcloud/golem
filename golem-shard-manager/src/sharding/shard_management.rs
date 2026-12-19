@@ -29,6 +29,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinSet;
@@ -72,6 +73,7 @@ pub struct ShardManagement {
     /// use the same value.
     lease_ttl: Duration,
     state_write_timeout: Duration,
+    state_write_uncertain: Arc<AtomicBool>,
     /// The persistence failure of an out-of-loop writer, waiting to be picked up by the loop.
     ///
     /// A failed write means the state may or may not have been stored and, for a lost fence, that
@@ -295,6 +297,7 @@ impl ShardManagement {
             external_revision: Arc::new(Mutex::new(external_revision)),
             lease_ttl,
             state_write_timeout,
+            state_write_uncertain: Arc::new(AtomicBool::new(false)),
             fatal: Arc::new(Mutex::new(None)),
         };
 
@@ -581,6 +584,32 @@ impl ShardManagement {
     /// Gets the current snapshot of the shard lease state
     pub async fn current_snapshot(&self) -> ShardLeaseState {
         self.shard_state.read().await.clone()
+    }
+
+    pub(crate) async fn live_shard_epoch(
+        &self,
+        shard: ShardId,
+    ) -> Result<Option<ShardEpoch>, ShardManagerError> {
+        let state = self.shard_state.read().await;
+        if self.state_write_uncertain.load(Ordering::Relaxed) {
+            return Err(ShardManagerError::Internal(
+                "the persisted shard lease state is uncertain".to_string(),
+            ));
+        }
+        let revision = *self.external_revision.lock().await;
+        let epoch = state.live_shard_epoch(shard, Timestamp::now());
+        timeout(
+            self.state_write_timeout,
+            self.persistence.validate_authoritative_revision(revision),
+        )
+        .await
+        .map_err(|_| ShardManagerError::Internal("shard authority check timed out".into()))??;
+        if epoch != state.live_shard_epoch(shard, Timestamp::now()) {
+            return Err(ShardManagerError::Internal(
+                "shard lease expired during the authority check".into(),
+            ));
+        }
+        Ok(epoch)
     }
 
     async fn worker(
@@ -882,6 +911,8 @@ impl ShardManagement {
                 Ok((outcome, stored_at))
             }
             Err(err) => {
+                // A lost persistence acknowledgement can leave a newer state in storage.
+                self.state_write_uncertain.store(true, Ordering::Relaxed);
                 match &err {
                     ShardManagerError::ConcurrentModification => error!(
                         prev_external_revision,
@@ -1120,6 +1151,122 @@ mod tests {
 
     fn shards(ids: &[i64]) -> BTreeSet<ShardId> {
         ids.iter().copied().map(ShardId::new).collect()
+    }
+
+    #[test]
+    async fn live_shard_epoch_refuses_a_committed_move_with_a_lost_reply() {
+        struct LostWriteReply(Mutex<ShardLeaseState>);
+
+        #[async_trait::async_trait]
+        impl RoutingTablePersistence for LostWriteReply {
+            async fn read(&self) -> Result<(ShardLeaseState, ExternalRevision), ShardManagerError> {
+                let state = self.0.lock().await;
+                Ok((state.clone(), state.revision.0 as i64 + 1))
+            }
+
+            async fn write(
+                &self,
+                state: &ShardLeaseState,
+                _: ExternalRevision,
+            ) -> Result<ExternalRevision, ShardManagerError> {
+                *self.0.lock().await = state.clone();
+                Err(ShardManagerError::Internal("lost reply".into()))
+            }
+        }
+
+        let shard = ShardId::new(0);
+        let mut initial = ShardLeaseState::new(1);
+        for id in [1, 2] {
+            initial.add_executor(executor(id.into()), addr(id), None, Timestamp::now(), TTL);
+        }
+        initial.assign_shard(executor(1), shard);
+        let persistence = Arc::new(LostWriteReply(Mutex::new(initial.clone())));
+        let manager = ShardManagement {
+            shard_state: Arc::new(RwLock::new(initial)),
+            change: Arc::new(Notify::new()),
+            updates: Arc::new(Mutex::new(ShardManagementChanges::new(
+                HashSet::new(),
+                HashSet::new(),
+            ))),
+            persistence: persistence.clone(),
+            external_revision: Arc::new(Mutex::new(1)),
+            lease_ttl: TTL,
+            state_write_timeout: TTL,
+            state_write_uncertain: Arc::new(AtomicBool::new(false)),
+            fatal: Arc::new(Mutex::new(None)),
+        };
+        assert_eq!(
+            manager.live_shard_epoch(shard).await.unwrap(),
+            Some(ShardEpoch(0))
+        );
+
+        assert!(
+            manager
+                .mutate_and_persist(|state| state.assign_shard(executor(2), shard))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            persistence.read().await.unwrap().0.epoch_for_shard(shard),
+            Some(ShardEpoch(1))
+        );
+        assert!(manager.fatal.lock().await.take().is_some());
+        assert!(matches!(
+            manager.live_shard_epoch(shard).await,
+            Err(ShardManagerError::Internal(message))
+                if message == "the persisted shard lease state is uncertain"
+        ));
+    }
+
+    #[test]
+    async fn epoch_lookup_refuses_expiry_during_validation() {
+        struct SlowValidation;
+
+        #[async_trait::async_trait]
+        impl RoutingTablePersistence for SlowValidation {
+            async fn read(&self) -> Result<(ShardLeaseState, ExternalRevision), ShardManagerError> {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                Ok((ShardLeaseState::new(1), 1))
+            }
+
+            async fn write(
+                &self,
+                _: &ShardLeaseState,
+                _: ExternalRevision,
+            ) -> Result<ExternalRevision, ShardManagerError> {
+                panic!("epoch lookup must not write")
+            }
+        }
+
+        let shard = ShardId::new(0);
+        let mut initial = ShardLeaseState::new(1);
+        initial.add_executor(
+            executor(1),
+            addr(1),
+            None,
+            Timestamp::now(),
+            Duration::from_secs(1),
+        );
+        initial.assign_shard(executor(1), shard);
+        let manager = ShardManagement {
+            shard_state: Arc::new(RwLock::new(initial)),
+            change: Arc::new(Notify::new()),
+            updates: Arc::new(Mutex::new(ShardManagementChanges::new(
+                HashSet::new(),
+                HashSet::new(),
+            ))),
+            persistence: Arc::new(SlowValidation),
+            external_revision: Arc::new(Mutex::new(1)),
+            lease_ttl: TTL,
+            state_write_timeout: TTL,
+            state_write_uncertain: Arc::new(AtomicBool::new(false)),
+            fatal: Arc::new(Mutex::new(None)),
+        };
+        assert!(matches!(
+            manager.live_shard_epoch(shard).await,
+            Err(ShardManagerError::Internal(message))
+                if message == "shard lease expired during the authority check"
+        ));
     }
 
     #[test]

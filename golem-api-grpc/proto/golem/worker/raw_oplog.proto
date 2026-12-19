@@ -91,7 +91,14 @@ message RawOplogEntry {
     RawPeriodicSnapshotRejectionsParameters periodic_snapshot_rejections = 78;
     RawSimulatedCrashParameters simulated_crash = 79;
     RawResumeRequestedParameters resume_requested = 80;
+    RawInvocationCancelRequestedParameters invocation_cancel_requested = 81;
+    RawInvocationCancelDeliveredParameters invocation_cancel_delivered = 82;
+    RawAwaitedRpcParameters awaited_rpc = 83;
   }
+}
+
+message RawAwaitedRpcParameters {
+  RawOplogPayload record = 1;
 }
 
 message RawSecretStandInCreatedParameters {
@@ -242,6 +249,7 @@ message RawCancelledParameters {
   uint64 start_index = 1;
   optional RawOplogPayload partial = 2;
   optional RawSpanFinished span_finished = 3;
+  optional uint64 awaited_rpc_binding = 4;
 }
 
 enum RawSpanKind {
@@ -519,6 +527,14 @@ message RawCancelPendingInvocationParameters {
   golem.common.UUID invocation_id = 1;
   // Who asked for the cancel. Absent for internal cleanup.
   optional golem.component.Caller requester = 2;
+}
+
+message RawInvocationCancelRequestedParameters {
+  golem.common.UUID invocation_id = 1;
+}
+
+message RawInvocationCancelDeliveredParameters {
+  golem.common.UUID invocation_id = 1;
 }
 
 message RawBeginRemoteTransactionParameters {

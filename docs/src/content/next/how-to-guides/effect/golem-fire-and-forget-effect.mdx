@@ -62,9 +62,9 @@ const again = yield* InvocationId.get(id, Counter.methods.increment);
 
 - `awaitResult` waits without starting or resubmitting the invocation. It fails with
   `RpcCancelled` when the invocation was cancelled; interrupting it only stops waiting.
-- `cancel` succeeds with `true` when it withdrew an invocation that had not started, `false` when
-  it already finished or was already cancelled, and fails with `RpcCannotCancelRunning` while it
-  runs.
+- `cancel` succeeds with `true` when it withdrew an invocation that had not started, or recorded
+  a cancel request for a running one, which its code observes; `false` when it already finished or
+  was already withdrawn.
 - The ID only locates the invocation. Only the agent that triggered it, or a caller with
   management permission, can read its status, await it or cancel it.
 

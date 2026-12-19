@@ -10,10 +10,13 @@ import {
   getAgentTypeByAgentId,
   getAllAgentTypes,
   getReflectedAgentType,
+  golemAgent200Guest,
+  guest,
   Invocation,
   isRemoteCallError,
   method,
   s,
+  StreamError,
 } from "@golemcloud/golem-ts-sdk";
 import { type PromiseId } from "golem:api/host@1.5.0";
 import * as process from "node:process";
@@ -360,6 +363,8 @@ export const TsBlockingAgent = defineAgent({
   methods: {
     prepareBlock: method({ input: {}, returns: PromiseIdSchema }),
     doBlock: method({ input: {}, returns: z.number() }),
+    waitForCancellation: method({ input: { outcome: z.string() }, returns: z.number() }),
+    produceOnCancellation: method({ input: { outcome: z.string() }, returns: s.stream(s.u32()) }),
     getCompletedCount: method({ input: {}, returns: z.number() }),
   },
 });
@@ -383,16 +388,88 @@ export const TsBlockingAgentImpl = TsBlockingAgent.implement({
       this.completedCount += 1;
       return this.completedCount;
     },
+    async waitForCancellation({ outcome }, ctx) {
+      await new Promise<void>((resolve) => {
+        if (ctx.signal.aborted) resolve();
+        else ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      if (outcome === "cancelled") ctx.signal.throwIfAborted();
+      if (outcome === "failed") throw new Error("unrelated failure after cancellation");
+      this.completedCount += 1;
+      return this.completedCount;
+    },
+    produceOnCancellation({ outcome }, ctx) {
+      const state = this;
+      return AgentStream.from((async function* () {
+        try {
+          yield 31;
+          await new Promise<void>((resolve) => {
+            if (ctx.signal.aborted) resolve();
+            else ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          if (outcome === "cancelled") ctx.signal.throwIfAborted();
+          if (outcome === "failed") throw new Error("unrelated producer failure");
+          yield 79;
+        } finally {
+          state.completedCount += 1;
+        }
+      })());
+    },
     getCompletedCount() {
       return this.completedCount;
     },
   },
 });
 
+export const TsCancellationProbe = defineAgent({
+  name: "TsCancellationProbe",
+  id: { name: z.string() },
+  methods: {
+    waitForCancellation: method({ input: { label: z.string() }, returns: z.string() }),
+    entered: method({ input: {}, returns: z.array(z.string()) }),
+    completed: method({ input: {}, returns: z.array(z.string()) }),
+  },
+});
+
+export const TsCancellationProbeImpl = TsCancellationProbe.implement({
+  init: () => ({ ready: [] as string[], finished: [] as string[] }),
+  methods: {
+    async waitForCancellation({ label }, ctx) {
+      await new Promise<void>((resolve) => {
+        if (ctx.signal.aborted) resolve();
+        else ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        this.ready.push(label);
+      });
+      this.finished.push(label);
+      return label;
+    },
+    entered() {
+      return this.ready;
+    },
+    completed() {
+      return this.finished;
+    },
+  },
+});
+
+// Only this fixture bypasses the SDK's serial-only declaration API. Dispatch is unchanged.
+if (guest !== golemAgent200Guest) throw new Error("guest export aliases differ");
+const discoverProbeTypes = guest.discoverAgentTypes;
+const getProbeDefinition = guest.getDefinition;
+function nonserialProbe(metadata: ReturnType<typeof getProbeDefinition>) {
+  return metadata.typeName === "TsCancellationProbe" ? { ...metadata, serial: false } : metadata;
+}
+guest.discoverAgentTypes = () => discoverProbeTypes().map(nonserialProbe);
+guest.getDefinition = () => nonserialProbe(getProbeDefinition());
+
 export const TsCancelTester = defineAgent({
   name: "TsCancelTester",
   id: { name: z.string() },
   methods: {
+    readCancellingStream: method({
+      input: { blockerName: z.string(), outcome: z.string() },
+      returns: z.string(),
+    }),
     testAbortBeforeAwait: method({
       input: { counterName: z.string() },
       returns: z.string(),
@@ -418,7 +495,7 @@ export const TsCancelTester = defineAgent({
       input: { blockerName: z.string() },
       returns: z.object({
         runningStatus: z.string(),
-        cancelError: z.string(),
+        cancelAnswer: z.string(),
         completed: z.boolean(),
         result: z.number(),
         finalStatus: z.string(),
@@ -452,6 +529,18 @@ async function triggerAndAbandon(
 export const TsCancelTesterImpl = TsCancelTester.implement({
   init: ({ id }) => ({ name: id.name }),
   methods: {
+    async readCancellingStream({ blockerName, outcome }) {
+      const source = await TsBlockingAgent.client.upsert({ name: blockerName })
+        .produceOnCancellation({ outcome });
+      const values: number[] = [];
+      try {
+        for await (const value of source) values.push(value);
+        return `${values.join(",")}|completed`;
+      } catch (error) {
+        if (!(error instanceof StreamError)) throw error;
+        return `${values.join(",")}|${error.failure.tag}`;
+      }
+    },
     /**
      * Starts an abortable RPC call to TsCounter.slowIncBy, aborts after a
      * short delay, and returns "aborted" if the AbortError is caught.
@@ -541,9 +630,9 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
     },
 
     /**
-     * Triggers TsBlockingAgent.doBlock, waits until it started, and checks that
-     * cancelling the running invocation fails with cannot-cancel-running. Then
-     * completes the promise it waits for and awaits its result.
+     * Triggers TsBlockingAgent.doBlock, waits until it started, and requests
+     * the cancellation of the running invocation, which ignores the request.
+     * Then completes the promise it waits for and awaits its result.
      */
     async testCancelRunning({ blockerName }) {
       const blocker = TsBlockingAgent.client.upsert({ name: blockerName });
@@ -556,13 +645,14 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
         runningStatus = await running.status();
       }
 
-      let cancelError = "unexpected:cancelled";
+      let cancelAnswer: string;
       try {
-        const cancelled = await running.cancel();
-        cancelError = `unexpected:${String(cancelled)}`;
+        cancelAnswer = (await running.cancel())
+          ? "requested"
+          : "unexpected:not-pending";
       } catch (error) {
-        cancelError = isRemoteCallError(error)
-          ? error.cause.tag
+        cancelAnswer = isRemoteCallError(error)
+          ? `unexpected:${error.cause.tag}`
           : `unexpected:error:${String(error)}`;
       }
 
@@ -573,7 +663,7 @@ export const TsCancelTesterImpl = TsCancelTester.implement({
       const result = await running.awaitResult();
       return {
         runningStatus,
-        cancelError,
+        cancelAnswer,
         completed,
         result,
         finalStatus: await running.status(),
@@ -607,8 +697,9 @@ export const TsCancelCallerAgent = defineAgent({
   name: "TsCancelCallerAgent",
   id: { name: z.string() },
   methods: {
+    prepareAbort: method({ input: {}, returns: PromiseIdSchema }),
     callAndAbort: method({
-      input: { targetName: z.string(), delayMs: z.number() },
+      input: { targetName: z.string() },
       returns: z.string(),
     }),
     getLastOutcome: method({ input: {}, returns: z.string() }),
@@ -616,16 +707,22 @@ export const TsCancelCallerAgent = defineAgent({
 });
 
 export const TsCancelCallerAgentImpl = TsCancelCallerAgent.implement({
-  init: ({ id }) => ({ name: id.name, lastOutcome: "none" }),
+  init: ({ id }) => ({
+    name: id.name,
+    lastOutcome: "none",
+    abortPromise: undefined as PromiseId | undefined,
+  }),
   methods: {
-    async callAndAbort({ targetName, delayMs }) {
+    prepareAbort() {
+      const id = createPromise();
+      this.abortPromise = id;
+      return id;
+    },
+    async callAndAbort({ targetName }) {
+      if (!this.abortPromise) throw new Error("prepareAbort() must be called first");
       const blocker = TsBlockingAgent.client.upsert({ name: targetName });
       const controller = new AbortController();
-
-      const timer = setTimeout(
-        () => controller.abort("cancelled by test"),
-        delayMs,
-      );
+      void awaitPromise(this.abortPromise).then(() => controller.abort("cancelled by test"));
 
       try {
         await blocker.doBlock({ signal: controller.signal });
@@ -636,8 +733,6 @@ export const TsCancelCallerAgentImpl = TsCancelCallerAgent.implement({
         } else {
           this.lastOutcome = `unexpected:error:${String(e)}`;
         }
-      } finally {
-        clearTimeout(timer);
       }
       return this.lastOutcome;
     },

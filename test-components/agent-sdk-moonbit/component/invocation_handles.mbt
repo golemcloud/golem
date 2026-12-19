@@ -99,7 +99,6 @@ fn status_name(status : @rpc.InvocationStatus) -> String {
 fn rpc_error_name(error : Error) -> String {
   match error {
     @agentHost.RpcError::Cancelled(_) => "cancelled"
-    @agentHost.RpcError::CannotCancelRunning(_) => "cannot-cancel-running"
     error => "unexpected:\{error}"
   }
 }
@@ -154,8 +153,9 @@ pub async fn HandleCaller::invocation_handles(
 }
 
 ///|
-/// Triggers `HandleTarget::wait_gate`, waits until it has started, and tries to
-/// cancel it. The invocation keeps running until its gate is completed.
+/// Triggers `HandleTarget::wait_gate`, waits until it has started, and requests
+/// its cancellation. The invocation ignores the request and keeps running until
+/// its gate is completed.
 pub async fn HandleCaller::cancel_running(
   self : Self,
   target : String,
@@ -174,7 +174,7 @@ pub async fn HandleCaller::cancel_running(
     let cancel_running = try waiting.cancel() catch {
       error => rpc_error_name(error)
     } noraise {
-      true => "unexpected:withdrawn"
+      true => "requested"
       false => "unexpected:not-pending"
     }
     { running_status: status_name(status), cancel_running, }

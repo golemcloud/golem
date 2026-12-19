@@ -534,6 +534,7 @@ fn[E] decode_tool_error_with_ownership(
     @types.ToolError::ConstraintViolation(message) =>
       ConstraintViolation(message)
     @types.ToolError::InvalidResult(message) => InvalidResult(message)
+    @types.ToolError::Cancelled => Cancelled
     @types.ToolError::CustomError(error) => {
       let decoded = match
         @toolCore.decode_typed_value(error.payload, "tool error") {
@@ -577,10 +578,7 @@ pub fn encode_tool_error(
     Denied(message) => @types.ToolError::ConstraintViolation(message)
     InternalError(message) =>
       @types.ToolError::InvalidResult("internal error: \{message}")
-    Cancelled =>
-      @types.ToolError::ConstraintViolation(
-        "underlying invocation was cancelled",
-      )
+    Cancelled => @types.ToolError::Cancelled
     ResourceExhausted(message) =>
       @types.ToolError::ConstraintViolation(
         "underlying invocation exhausted resources: \{message}",

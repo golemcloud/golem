@@ -61,6 +61,7 @@ impl RpcDecorator for DispatchThenHangRpc {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         let hang = self.record(&method, &key);
         let result = inner
@@ -80,6 +81,7 @@ impl RpcDecorator for DispatchThenHangRpc {
                 config,
                 auth,
                 card,
+                awaited_rpc_proof,
             )
             .await;
         if hang {

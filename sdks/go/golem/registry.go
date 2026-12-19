@@ -33,7 +33,7 @@ type methodEntry struct {
 	outType   reflect.Type    // nil => unit output
 	// invoke is the erased dispatcher produced by Implement. Calling it is a
 	// direct func-value call: no reflection is used to reach the handler.
-	invoke func(inst *instance, caller func() Caller, in types.SchemaValueTree) (out *types.SchemaValueTree, err error)
+	invoke func(inst *instance, caller *InvocationContext, in types.SchemaValueTree) (out *types.SchemaValueTree, err error)
 }
 
 type agentEntry struct {
@@ -50,12 +50,12 @@ type agentEntry struct {
 	configs  []configDecl   // declared config keys + secrets
 	idType   reflect.Type
 	idFields []engine.Field
-	newState func(idVal reflect.Value, caller func() Caller) any
+	newState func(idVal reflect.Value, caller *InvocationContext) any
 	// zeroState returns a fresh zero state for a snapshot restore to load into:
 	// a restore does not run the constructor.
 	zeroState func() any
 	// restore is the optional [AgentImpl.OnRestore] hook, run after the load.
-	restore func(state any, idVal reflect.Value, caller func() Caller) error
+	restore func(state any, idVal reflect.Value, caller *InvocationContext) error
 	methods map[string]*methodEntry
 	order   []string
 	// router is set when the entry is an HTTP router rather than an ordinary
@@ -256,21 +256,21 @@ func (i *AgentImpl[Id, S, Cfg]) Handle[In any, Out any](
 // calling it inside func init().
 type Registered struct{}
 
-func simpleNewState[Id any, S any](init func(Id) *S) func(reflect.Value, func() Caller) any {
+func simpleNewState[Id any, S any](init func(Id) *S) func(reflect.Value, *InvocationContext) any {
 	if init == nil {
 		return nil
 	}
-	return func(idVal reflect.Value, _ func() Caller) any { return init(idVal.Interface().(Id)) }
+	return func(idVal reflect.Value, _ *InvocationContext) any { return init(idVal.Interface().(Id)) }
 }
 
-func configuredNewState[Id any, S any, Cfg any](init func(*InitContext[Id, S, Cfg]) *S) func(reflect.Value, func() Caller) any {
+func configuredNewState[Id any, S any, Cfg any](init func(*InitContext[Id, S, Cfg]) *S) func(reflect.Value, *InvocationContext) any {
 	if init == nil {
 		return nil
 	}
 	// No host call here: the constructor reads config lazily via ctx.Config(),
 	// keeping get-config-value out of this always-linked path.
-	return func(idVal reflect.Value, caller func() Caller) any {
-		return init(&InitContext[Id, S, Cfg]{id: idVal.Interface().(Id), caller: caller})
+	return func(idVal reflect.Value, caller *InvocationContext) any {
+		return init(&InitContext[Id, S, Cfg]{id: idVal.Interface().(Id), InvocationContext: caller})
 	}
 }
 
@@ -280,7 +280,7 @@ func configuredNewState[Id any, S any, Cfg any](init func(*InitContext[Id, S, Cf
 func implementInto[Id any, S any, Cfg any](
 	d *definitions,
 	def *AgentDefinition[Id, Cfg],
-	newState func(reflect.Value, func() Caller) any,
+	newState func(reflect.Value, *InvocationContext) any,
 	initNil bool,
 ) *AgentImpl[Id, S, Cfg] {
 	e := d.agents[def.name]
@@ -325,8 +325,8 @@ func (i *AgentImpl[Id, S, Cfg]) OnRestore(fn func(ic *InitContext[Id, S, Cfg], s
 	case i.e.restore != nil:
 		i.d.RecordErr(i.e.name, "", "OnRestore already registered")
 	default:
-		i.e.restore = func(state any, idVal reflect.Value, caller func() Caller) error {
-			ic := &InitContext[Id, S, Cfg]{id: idVal.Interface().(Id), caller: caller}
+		i.e.restore = func(state any, idVal reflect.Value, caller *InvocationContext) error {
+			ic := &InitContext[Id, S, Cfg]{id: idVal.Interface().(Id), InvocationContext: caller}
 			return fn(ic, state.(*S))
 		}
 	}
@@ -387,7 +387,7 @@ func bindMethodInto[Id any, S any, In any, Out any](
 		me.outType = outType
 	}
 
-	me.invoke = func(inst *instance, caller func() Caller, tree types.SchemaValueTree) (out *types.SchemaValueTree, err error) {
+	me.invoke = func(inst *instance, caller *InvocationContext, tree types.SchemaValueTree) (out *types.SchemaValueTree, err error) {
 		// Handler panics fail this invocation. SDK decoding and encoding
 		// faults still trap, with the stage identifying their origin.
 		stage := stageDecode
@@ -408,7 +408,7 @@ func bindMethodInto[Id any, S any, In any, Out any](
 		}
 
 		stage = stageHandler
-		ctx := &Context[S]{State: inst.state.(*S), caller: caller}
+		ctx := &Context[S]{State: inst.state.(*S), InvocationContext: caller}
 		result := h(ctx, inVal.Interface().(In))
 		if me.outCodec == nil {
 			return nil, nil

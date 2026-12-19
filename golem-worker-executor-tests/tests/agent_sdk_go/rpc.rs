@@ -359,13 +359,13 @@ async fn go_invocation_handles(
     Ok(())
 }
 
-/// Cancelling an invocation that has already started fails with the
-/// `RemoteCannotCancelRunning` kind, and the invocation keeps running: it
+/// Cancelling an invocation that has already started records its cancel
+/// request, and the invocation, which ignores the request, keeps running: it
 /// returns once its promise is completed.
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
-async fn go_invocation_handle_cannot_cancel_running(
+async fn go_invocation_handle_requests_the_cancel_of_a_running_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
@@ -402,9 +402,9 @@ async fn go_invocation_handle_cannot_cancel_running(
         "the await should have started: {}",
         report.running_status
     );
-    assert_eq!(report.cancel_running, "cannot cancel running");
+    assert_eq!(report.cancel_running, "requested");
 
-    // The refused cancellation left the await running: completing its promise
+    // The ignored cancel request left the await running: completing its promise
     // lets it finish.
     target.approve(&executor).await?;
     // The target runs its invocations in order, so this one starts only after

@@ -634,6 +634,10 @@ impl GoBridgeGenerator {
             out.push_str(&replace);
             out.push('\n');
         }
+        out.push_str(&format!(
+            "\nreplace go.bytecodealliance.org/pkg => {}\n",
+            versions::go_dep::GO_PKG_FORK
+        ));
         Ok(out)
     }
 
@@ -1103,7 +1107,7 @@ impl GoBridgeGenerator {
         // Parameter names avoid the receiver and the locals the bodies use.
         let param_idents = unique_idents_with_reserved(
             fields.iter().map(|f| to_param_ident(&f.name)).collect(),
-            &["c", "err", "at", "golem", "time"],
+            &["c", "ctx", "context", "err", "at", "golem", "time"],
         );
         let field_idents = unique_idents(fields.iter().map(|f| to_field_ident(&f.name)).collect());
 
@@ -1131,6 +1135,7 @@ impl GoBridgeGenerator {
         let unit = matches!(method.output_schema, OutputSchema::Unit);
         let client = &n.client;
         let streams = method_uses_streams(&self.agent_type.schema, method);
+        writer.import("context");
         if !streams {
             writer.import("time");
         }
@@ -1162,26 +1167,31 @@ impl GoBridgeGenerator {
             (
                 "error".to_string(),
                 vec![
-                    format!("_, err := {descriptor}.Call(c.client, {input})"),
+                    format!("_, err := {descriptor}.Call(ctx, c.client, {input})"),
                     "return err".to_string(),
                 ],
             )
         } else {
             (
                 format!("({output}, error)"),
-                vec![format!("return {descriptor}.Call(c.client, {input})")],
+                vec![format!("return {descriptor}.Call(ctx, c.client, {input})")],
             )
         };
-        func(doc, call, &signature, &ret, body);
+        let call_signature = if signature.is_empty() {
+            "ctx context.Context".to_string()
+        } else {
+            format!("ctx context.Context, {signature}")
+        };
+        func(doc, call, &call_signature, &ret, body);
         func(
             format!("{must_call} is {call} that panics on a failed call."),
             must_call,
-            &signature,
+            &call_signature,
             if unit { "" } else { output },
             vec![if unit {
-                format!("{descriptor}.MustCall(c.client, {input})")
+                format!("{descriptor}.MustCall(ctx, c.client, {input})")
             } else {
-                format!("return {descriptor}.MustCall(c.client, {input})")
+                format!("return {descriptor}.MustCall(ctx, c.client, {input})")
             }],
         );
         // A trigger or a schedule cannot hand a stream back, so a method that

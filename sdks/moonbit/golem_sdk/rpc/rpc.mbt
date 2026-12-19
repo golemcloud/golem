@@ -187,7 +187,7 @@ pub fn AgentClient::check_scope_card(
 /// before any argument card moves.
 ///
 /// Cancelling the calling task withdraws the invocation on a best-effort basis
-/// while it has not started.
+/// while it has not started, and sends it a cancel request while it runs.
 pub async fn AgentClient::invoke_and_await(
   self : AgentClient,
   function_name : String,

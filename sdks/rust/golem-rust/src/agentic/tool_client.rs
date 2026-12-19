@@ -1546,6 +1546,7 @@ fn map_remote_tool_error<E>(
     decode_error: &(impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String> + ?Sized),
 ) -> ToolError<E> {
     match error {
+        WitToolError::Cancelled => ToolError::Rpc(RpcError::Cancelled),
         WitToolError::CustomError(error) => match decode_custom_tool_error_value(error.payload) {
             Ok(value) => match decode_error(error.name.clone(), value.clone()) {
                 Ok(Some(error)) => ToolError::Tool(error),

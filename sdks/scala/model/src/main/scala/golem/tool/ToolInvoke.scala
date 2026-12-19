@@ -70,7 +70,7 @@ object ToolInvokeError {
       case ProtocolError(message)       => WitToolError.InvalidResult(s"protocol error: $message")
       case Denied(message)              => WitToolError.ConstraintViolation(message)
       case InternalError(message)       => WitToolError.InvalidResult(s"internal error: $message")
-      case Cancelled                    => WitToolError.ConstraintViolation("underlying invocation was cancelled")
+      case Cancelled                    => WitToolError.Cancelled
       case ResourceExhausted(message)   =>
         WitToolError.ConstraintViolation(s"underlying invocation exhausted resources: $message")
       case Tool(_) =>
@@ -88,6 +88,7 @@ object ToolInvokeError {
       case WitToolError.InvalidInput(message)    => InvalidInput(message)
       case WitToolError.ConstraintViolation(m)   => ConstraintViolation(m)
       case WitToolError.InvalidResult(message)   => InvalidResult(message)
+      case WitToolError.Cancelled                => Cancelled
       case WitToolError.CustomError(error)       =>
         UnknownToolError(error.name, SchemaWire.typedSchemaValueFromWit(error.payload))
     }

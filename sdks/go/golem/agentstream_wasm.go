@@ -73,41 +73,53 @@ func sinkOf(w *witTypes.StreamWriter[types.SchemaValueTree]) treeSink {
 	}
 }
 
-// streamSourceFromNode takes the reading endpoint out of a received stream
-// value node.
+// streamSourceFromNode keeps an unread stream in its opaque host wrapper.
+// Reading unwraps it; forwarding or retrying an unconsumed send moves the
+// original wrapper without registering a second producer.
 func streamSourceFromNode(n types.SchemaValueNode) (treeSource, bool) {
-	r, outcome := types.SchemaValueStreamUnwrap(n.StreamValue())
-	src := sourceOf(r)
-	src.outcome = func() error {
-		result := outcome.Read()
-		if result.IsErr() {
-			return streamErrorFromWire(result.Err())
+	var src treeSource
+	unwrap := func() treeSource {
+		if src.reader == nil {
+			r, outcome := types.SchemaValueStreamUnwrap(n.StreamValue())
+			src = sourceOf(r)
+			src.outcome = func() error {
+				result := outcome.Read()
+				if result.IsErr() {
+					return streamErrorFromWire(result.Err())
+				}
+				return nil
+			}
+			src.drop = func() { r.Drop(); outcome.Drop() }
 		}
-		return nil
+		return src
 	}
-	src.dropOutcome = outcome.Drop
-	src.drop = func() { r.Drop(); outcome.Drop() }
-	return src, true
+	return treeSource{
+		read:          func(dst []types.SchemaValueTree) uint32 { return unwrap().read(dst) },
+		writerDropped: func() bool { return unwrap().writerDropped() },
+		outcome:       func() error { return unwrap().outcome() },
+		drop: func() {
+			if src.reader == nil {
+				n.StreamValue().Drop()
+			} else {
+				src.drop()
+			}
+		},
+		reader: &n,
+	}, true
 }
 
 // streamNodeFrom turns a reading endpoint back into a value node for transfer.
 // Only an endpoint that came from the host can go back to it.
 func streamNodeFrom(src treeSource) (types.SchemaValueNode, bool) {
+	if n, ok := src.reader.(*types.SchemaValueNode); ok {
+		return *n, true
+	}
 	r, ok := src.reader.(*witTypes.StreamReader[types.SchemaValueTree])
 	if !ok {
 		return types.SchemaValueNode{}, false
 	}
-	outcome, ok := src.future.(*witTypes.FutureReader[witTypes.Option[types.StreamOutcome]])
-	if !ok {
-		// The host recognizes an unread forwarded input and retains its outcome.
-		writer, reader := types.MakeFutureOptionResultUnitStreamError()
-		go func() { writer.Write(witTypes.None[types.StreamOutcome]()) }()
-		outcome = reader
-	}
+	outcome := src.future.(*witTypes.FutureReader[witTypes.Option[types.StreamOutcome]])
 	wrapped := types.SchemaValueStreamWrap(r, outcome)
-	if src.dropOutcome != nil {
-		src.dropOutcome()
-	}
 	return types.MakeSchemaValueNodeStreamValue(wrapped), true
 }
 

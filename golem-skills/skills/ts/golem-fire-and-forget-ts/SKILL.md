@@ -64,7 +64,7 @@ const again = Invocation.get(InvocationId.parse(stored), CounterAgent.methods.in
 ```
 
 - `awaitResult({ signal })` waits without starting or resubmitting the invocation. Aborting `signal` only stops waiting. It rejects with a `cancelled` `RemoteCallError` when the invocation was cancelled.
-- `cancel()` resolves to `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and rejects with `cannot-cancel-running` while it runs.
+- `cancel()` resolves to `true` when it withdrew an invocation that had not started, or recorded a cancel request for a running one, which its code observes; `false` when it already finished or was already withdrawn.
 - The ID only locates the invocation. Only the agent that triggered it, or a caller with management permission, can read its status, await it or cancel it.
 - `.trigger()` never sends a scope card, and it rejects methods with streams.
 

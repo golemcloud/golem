@@ -498,6 +498,7 @@ pub fn encode_agent_error(
         M::InvalidType(s) => wire::AgentError::InvalidType(s.clone()),
         M::InvalidAgentId(s) => wire::AgentError::InvalidAgentId(s.clone()),
         M::CustomError(typed) => wire::AgentError::CustomError(encode_typed(typed)?),
+        M::Cancelled => wire::AgentError::Cancelled,
     })
 }
 
@@ -513,6 +514,7 @@ pub fn decode_agent_error(
         wire::AgentError::InvalidType(s) => M::InvalidType(s),
         wire::AgentError::InvalidAgentId(s) => M::InvalidAgentId(s),
         wire::AgentError::CustomError(typed) => M::CustomError(decode_typed(&typed)?),
+        wire::AgentError::Cancelled => M::Cancelled,
     })
 }
 
@@ -544,6 +546,7 @@ pub fn decode_agent_error_rejecting_quota_with<
         wire::AgentError::InvalidMethod(s) => M::InvalidMethod(s),
         wire::AgentError::InvalidType(s) => M::InvalidType(s),
         wire::AgentError::InvalidAgentId(s) => M::InvalidAgentId(s),
+        wire::AgentError::Cancelled => M::Cancelled,
         wire::AgentError::CustomError(typed) => {
             M::CustomError(decode_typed_rejecting_quota_with(typed, dropper)?)
         }
@@ -1563,6 +1566,7 @@ mod tests {
             crate::model::agent::AgentError::InvalidMethod("nope".to_string()),
             crate::model::agent::AgentError::InvalidType("type".to_string()),
             crate::model::agent::AgentError::InvalidAgentId("id".to_string()),
+            crate::model::agent::AgentError::Cancelled,
         ];
         for original in cases {
             let wire = encode_agent_error(&original).expect("encode");

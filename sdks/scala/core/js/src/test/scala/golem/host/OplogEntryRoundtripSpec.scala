@@ -1056,6 +1056,22 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         parsed.point == BigInt(3)
       )
     },
+    test("InvocationCancelRequested from dynamic") {
+      val raw = wrapEntry(
+        "invocation-cancel-requested",
+        js.Dynamic.literal(timestamp = ts(), invocationId = invocationUuidJs)
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.InvocationCancelRequested]
+      assertTrue(parsed.invocationId == invocationUuid)
+    },
+    test("InvocationCancelDelivered from dynamic") {
+      val raw = wrapEntry(
+        "invocation-cancel-delivered",
+        js.Dynamic.literal(timestamp = ts(), invocationId = invocationUuidJs)
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.InvocationCancelDelivered]
+      assertTrue(parsed.invocationId == invocationUuid)
+    },
     test("SuccessfulUpdate from dynamic") {
       val raw = wrapEntry(
         "successful-update",

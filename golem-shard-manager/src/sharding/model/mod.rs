@@ -594,6 +594,12 @@ impl ShardLeaseState {
         std::mem::take(&mut self.pending_rebalance)
     }
 
+    pub(crate) fn live_shard_epoch(&self, shard_id: ShardId, now: Timestamp) -> Option<ShardEpoch> {
+        let assignment = self.shard_assignments.get(&shard_id)?;
+        let lease = self.executor_leases.get(&assignment.executor_id)?;
+        (now < lease.expires_at).then_some(assignment.epoch)
+    }
+
     /// Whether any stored lease has expired at `now`, by the same rule as [`Self::housekeep`].
     pub fn has_expired_lease(&self, now: Timestamp) -> bool {
         self.executor_leases

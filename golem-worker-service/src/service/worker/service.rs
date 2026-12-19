@@ -3235,6 +3235,14 @@ impl WorkerService {
             .await
     }
 
+    pub async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> WorkerResult<golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result>
+    {
+        self.worker_client.relay_awaited_rpc(request).await
+    }
+
     /// The target, not the routing service, authorizes the persisted starter or manager.
     pub async fn invocation_handle(
         &self,
@@ -4280,6 +4288,7 @@ impl WorkerService {
         };
         let component_revision = invocation_component.revision;
         let mut trusted_start = InvocationStart {
+            awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
             constructor: None,
@@ -4632,6 +4641,7 @@ impl WorkerService {
         validate_identity(&identity)?;
         let caller: golem_api_grpc::proto::golem::component::Caller = caller.into();
         let mut trusted_start = InvocationStart {
+            awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
             constructor: None,
@@ -5480,6 +5490,7 @@ impl WorkerService {
         let caller: golem_api_grpc::proto::golem::component::Caller =
             self.rest_caller(&auth).into();
         let mut start = InvocationStart {
+            awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
             constructor: None,
@@ -7510,6 +7521,14 @@ mod tests {
 
     #[async_trait]
     impl WorkerClient for RecordingWorkerClient {
+        async fn relay_awaited_rpc(
+            &self,
+            _: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+        ) -> WorkerResult<golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result>
+        {
+            unreachable!("this test does not relay awaited RPCs")
+        }
+
         async fn invocation_handle(
             &self,
             _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
@@ -16276,6 +16295,51 @@ mod tests {
             panic!("get of a completed invocation with unknown operation failed: {error}")
         });
         assert!(got.result.is_none());
+    }
+
+    /// A cancel that the executor accepts after the invocation's result reaches its settling
+    /// background work, so it is a request, and the summary keeps the recorded result. A
+    /// withdrawal leaves the invocation cancelled, with no code left to observe a request.
+    #[test]
+    async fn an_accepted_cancel_is_a_request_unless_it_withdrew_the_invocation() {
+        use crate::api::invocation::InvocationState;
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind as ProtoKind, InvocationLifecycleState as ProtoState,
+        };
+        for (state, expected_state, requested) in [
+            (ProtoState::Completed, InvocationState::Completed, true),
+            (ProtoState::Cancelled, InvocationState::Cancelled, false),
+        ] {
+            let harness = RestHarness::new(AgentMode::Durable);
+            harness
+                .worker_client
+                .set_metadata_component_revision(harness.component_revision);
+            let invocation_id = golem_common::model::InvocationId(Uuid::new_v4());
+            let owned = golem_common::model::OwnedInvocationId::new(
+                harness.some_agent_id().agent_id,
+                invocation_id,
+            );
+            *harness.worker_client.invocation_summary.lock().unwrap() = Some(
+                invocation_summary_proto(invocation_id, state, ProtoKind::Method, None),
+            );
+
+            let cancellation = harness
+                .worker_service
+                .cancel_invocation_by_id(
+                    harness.environment_id,
+                    &owned,
+                    AuthCtx::system(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(cancellation.summary.state, expected_state);
+            assert_eq!(
+                cancellation.requested, requested,
+                "an accepted cancel of a {expected_state:?} invocation"
+            );
+        }
     }
 
     #[test]

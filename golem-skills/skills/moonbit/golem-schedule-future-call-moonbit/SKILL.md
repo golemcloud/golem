@@ -77,7 +77,7 @@ AgentClient::scoped_upsert("my-counter", async fn(client) {
 })
 ```
 
-`cancel()` returns `true` when it withdrew the invocation, `false` when it already finished or was already cancelled, and raises `RpcError::CannotCancelRunning` when it is running. `await_result()` on a cancelled invocation raises `RpcError::Cancelled`.
+`cancel()` returns `true` when it withdrew the invocation, or recorded a cancel request for a running one, which its code observes; `false` when it already finished or was already withdrawn. `await_result()` on a cancelled invocation raises `RpcError::Cancelled`.
 
 To cancel from a later invocation of the same agent, keep `run.id().to_string()` in agent state and rebuild the handle with the generated static `get_<method>_invocation` (no remote call):
 

@@ -535,6 +535,7 @@ type OptionalStreamContext = Parameters<
 >[1];
 const contextWithoutOptionalStdin: OptionalStreamContext = {
   caller: undefined as never,
+  signal: new AbortController().signal,
 };
 void contextWithoutOptionalStdin;
 

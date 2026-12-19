@@ -23,6 +23,8 @@ const (
 	Create = oplogwit.PublicOplogEntryCreate
 	// Marks the start of a durable host call (or scope such as a batched-write).
 	Start = oplogwit.PublicOplogEntryStart
+	// Binds an awaited RPC to its exact target before dispatch.
+	AwaitedRpc = oplogwit.PublicOplogEntryAwaitedRpc
 	// Marks the successful completion of a durable host call (or scope) started by a matching `Start`.
 	End = oplogwit.PublicOplogEntryEnd
 	// Marks that a durable host call started by a matching `Start` was cancelled
@@ -153,4 +155,9 @@ const (
 	// An accepted management resume that continues no interrupted invocation, and who
 	// requested it
 	ResumeRequested = oplogwit.PublicOplogEntryResumeRequested
+	// A request to cancel a running invocation was recorded
+	InvocationCancelRequested = oplogwit.PublicOplogEntryInvocationCancelRequested
+	// The cancel request of an invocation was delivered to the agent at this point
+	// in the recorded execution
+	InvocationCancelDelivered = oplogwit.PublicOplogEntryInvocationCancelDelivered
 )

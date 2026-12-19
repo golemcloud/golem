@@ -22,6 +22,7 @@ import { caller as hostCaller } from 'golem:agent/invocation-context@2.0.0';
 import { AgentId } from './agentId';
 import { AccountId, EnvironmentId } from './ids';
 import { Uuid } from './uuid';
+import { currentCancellationSignal } from './internal/pollableUtils';
 
 /**
  * Who caused the running invocation.
@@ -381,6 +382,12 @@ export class Caller {
 export interface InvocationContext {
   /** Who caused the invocation. The context keeps it after the call returned. */
   readonly caller: Caller;
+  /**
+   * Aborted when the host delivers a cancellation request to this invocation. Pass it to
+   * cancellable operations or call `throwIfAborted()`. Ignoring it does not stop the method.
+   * The signal remains live for background work and does not delay invocation settlement.
+   */
+  readonly signal: AbortSignal;
 }
 
 function fromHostRef(ref: HostPrincipalRef): PrincipalRef {
@@ -418,10 +425,10 @@ export function callerFromHost(host: HostCaller): Caller {
  * `serial: false` agent that reached it through shared state.
  */
 export function currentInvocationContext(): InvocationContext {
-  return invocationContextOf(callerFromHost(hostCaller()));
+  return { caller: callerFromHost(hostCaller()), signal: currentCancellationSignal() };
 }
 
 /** The context of an invocation made by `caller`. */
 export function invocationContextOf(caller: Caller): InvocationContext {
-  return { caller };
+  return { caller, signal: new AbortController().signal };
 }

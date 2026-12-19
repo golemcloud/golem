@@ -153,9 +153,7 @@ async fn encode_invocation_error(error: ToolInvokeError<RawCustomToolError>) -> 
         ToolInvokeError::InternalError(message) => {
             wire::ToolError::InvalidResult(format!("internal error: {message}"))
         }
-        ToolInvokeError::Cancelled => {
-            wire::ToolError::ConstraintViolation("underlying invocation cancelled".to_string())
-        }
+        ToolInvokeError::Cancelled => wire::ToolError::Cancelled,
         ToolInvokeError::ResourceExhausted(message) => {
             wire::ToolError::ConstraintViolation(message)
         }
@@ -214,6 +212,10 @@ mod tests {
         assert!(matches!(
             encode_invocation_error(errors[4].clone()).await,
             wire::ToolError::InvalidResult(message) if message == "result"
+        ));
+        assert!(matches!(
+            encode_invocation_error(ToolInvokeError::Cancelled).await,
+            wire::ToolError::Cancelled
         ));
 
         let payload = "custom".to_string().into_typed_schema_value().unwrap();

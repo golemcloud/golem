@@ -1,5 +1,5 @@
 import { describe, it, expect } from "@effect/vitest"
-import { Effect } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import {
   AccountPrincipal,
   AgentPrincipal,
@@ -117,7 +117,7 @@ describe("InvocationContext", () => {
     const context = lazyInvocationContext(() => {
       reads += 1
       return host
-    })
+    }, new AbortController().signal)
     expect(reads).toBe(0)
     const first = context.caller
     const second = context.caller
@@ -130,13 +130,13 @@ describe("InvocationContext", () => {
     const context = lazyInvocationContext(() => {
       reads += 1
       return host
-    })
+    }, new AbortController().signal)
     const first = context.caller
     context.end()
     expect(context.caller).toBe(first)
     expect(reads).toBe(1)
 
-    const late = lazyInvocationContext(() => host)
+    const late = lazyInvocationContext(() => host, new AbortController().signal)
     late.end()
     expect(() => late.caller).toThrow(/belongs to a call that has ended/)
   })
@@ -146,6 +146,7 @@ describe("InvocationContext", () => {
       let kept: unknown
       let reads = 0
       const client = InvocationContextClient.of({
+        cancelRequested: () => new Promise<void>(() => undefined),
         caller: () => {
           reads += 1
           return host
@@ -168,14 +169,22 @@ describe("InvocationContext", () => {
     Effect.gen(function* () {
       const context = yield* InvocationContext
       expect(context.caller.immediate.kind).toBe("anonymous")
-    }).pipe(Effect.provideService(InvocationContext, { caller: Caller.anonymous() })),
+    }).pipe(
+      Effect.provideService(InvocationContext, {
+        caller: Caller.anonymous(),
+        signal: new AbortController().signal,
+      }),
+    ),
   )
 
   it.effect("reads the caller when a call that returns a stream ends, for its producer", () =>
     Effect.gen(function* () {
       let kept: { readonly caller: Caller } | undefined
       let current: typeof host = host
-      const client = InvocationContextClient.of({ caller: () => current })
+      const client = InvocationContextClient.of({
+        caller: () => current,
+        cancelRequested: () => new Promise<void>(() => undefined),
+      })
       const tree = yield* Effect.gen(function* () {
         kept = yield* InvocationContext
         return { root: 0, valueNodes: [{ tag: "stream-value" as const, val: {} }] }
@@ -194,5 +203,73 @@ describe("InvocationContext", () => {
     expect(returnsStream(plainTree)).toBe(false)
     expect(returnsStream({ result: { graph: {}, value: plainTree } })).toBe(false)
     expect(returnsStream(undefined)).toBe(false)
+  })
+
+  it.each([false, true])(
+    "joins cancellation finalizers and retains their defects: %s",
+    async (defect) => {
+      let deliver!: () => void
+      let started!: () => void
+      let finalizing!: () => void
+      let release!: () => void
+      const entered = new Promise<void>((resolve) => (started = resolve))
+      const finalizerEntered = new Promise<void>((resolve) => (finalizing = resolve))
+      const allowed = new Promise<void>((resolve) => (release = resolve))
+      const cancellation = new Promise<void>((resolve) => (deliver = resolve))
+      const client = InvocationContextClient.of({
+        caller: () => host,
+        cancelRequested: () => cancellation,
+      })
+      let finalized = false
+      const failure = new Error("finalizer failed")
+      const program = Effect.sync(started).pipe(
+        Effect.andThen(Effect.never),
+        Effect.ensuring(
+          Effect.promise(async () => {
+            finalizing()
+            await allowed
+            finalized = true
+            if (defect) throw failure
+          }),
+        ),
+        provideInvocationContext,
+        Effect.provideService(InvocationContextClient, client),
+      )
+      let finished = false
+      const result = Effect.runPromiseExit(program).then((exit) => {
+        finished = true
+        return exit
+      })
+      await entered
+      deliver()
+      await finalizerEntered
+      expect(finished).toBe(false)
+      release()
+      const exit = await result
+      expect(finalized).toBe(true)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        expect(Cause.squash(exit.cause)).toEqual(defect ? failure : { tag: "cancelled" })
+      }
+    },
+  )
+
+  it("preserves ordinary outcomes and unrelated interruption", async () => {
+    const client = InvocationContextClient.of({
+      caller: () => host,
+      cancelRequested: () => new Promise<void>(() => undefined),
+    })
+    const run = <A, E>(program: Effect.Effect<A, E>) =>
+      Effect.runPromiseExit(
+        program.pipe(
+          provideInvocationContext,
+          Effect.provideService(InvocationContextClient, client),
+        ),
+      )
+    expect(await run(Effect.succeed("completed"))).toEqual(Exit.succeed("completed"))
+    const failure = await run(Effect.fail("application error"))
+    expect(Exit.isFailure(failure) && Cause.squash(failure.cause)).toBe("application error")
+    const interrupted = await run(Effect.interrupt)
+    expect(Exit.isFailure(interrupted) && Cause.hasInterrupts(interrupted.cause)).toBe(true)
   })
 })

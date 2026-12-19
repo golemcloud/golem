@@ -68,6 +68,10 @@ vi.mock('golem:agent/host@2.0.0', () => ({
 // specific caller override `caller` with `mockReturnValue`.
 vi.mock('golem:agent/invocation-context@2.0.0', () => ({
   invocationId: vi.fn(() => undefined),
+  cancelRequested: vi.fn(() => {
+    const promise = new Promise<void>(() => undefined);
+    return Object.assign(promise, { weak: () => promise });
+  }),
   caller: vi.fn(() => ({
     original: { tag: 'anonymous' },
     immediate: { tag: 'anonymous' },
