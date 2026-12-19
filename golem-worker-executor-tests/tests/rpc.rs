@@ -861,6 +861,11 @@ async fn raw_sync_rpc_recovers_from_committed_crash_prefixes(
                 .count(),
             usize::from(checkpoint == RpcCheckpoint::End)
         );
+        let resolutions_before = rpc_resolutions(&prefix);
+        assert!(
+            !resolutions_before.is_empty(),
+            "the crash prefix holds a completed resolution"
+        );
         let attempts_before = attempts.lock().unwrap().clone();
         gate.abort_return();
         invocation.abort();
@@ -903,6 +908,12 @@ async fn raw_sync_rpc_recovers_from_committed_crash_prefixes(
             }
         }
         let recovered = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+        assert_no_reflection_lookup(&recovered);
+        assert_eq!(
+            rpc_resolutions(&recovered),
+            resolutions_before,
+            "a completed resolution replays without a new lookup at {checkpoint:?}"
+        );
         assert_eq!(recovered.iter().filter(|e| matches!(&e.entry, PublicOplogEntry::Start(s) if s.function_name == "golem::rpc::wasm-rpc::invoke_and_await")).count(), 1);
         assert_eq!(
             recovered
@@ -11607,5 +11618,931 @@ async fn ts_cancel_survives_executor_restart(
     let count_value = count_result.into_typed::<f64>()?;
     assert_eq!(count_value, 1.0);
 
+    Ok(())
+}
+
+const RPC_RESOLVE: &str = "golem::rpc::wasm-rpc::resolve-agent-type";
+
+#[derive(Clone, Debug, PartialEq)]
+enum ComponentTraceEvent {
+    Metadata(
+        golem_common::model::component::ComponentId,
+        Option<golem_common::model::component::ComponentRevision>,
+    ),
+    Discovery,
+}
+
+/// Records which component revisions the executor reads and when it asks agent type discovery
+/// (the local agent types service reads `all_cached_metadata`).
+struct TracingComponentService {
+    inner: Arc<dyn golem_worker_executor::services::component::ComponentService>,
+    events: Arc<Mutex<Vec<ComponentTraceEvent>>>,
+    outage: Option<Arc<RpcMetadataOutage>>,
+}
+
+#[derive(Default)]
+struct RpcMetadataOutage {
+    provider: Mutex<Option<golem_common::model::component::ComponentId>>,
+    failures_remaining: AtomicUsize,
+}
+
+#[async_trait]
+impl golem_worker_executor::services::component::ComponentService for TracingComponentService {
+    async fn get(
+        &self,
+        engine: &wasmtime::Engine,
+        component_id: golem_common::model::component::ComponentId,
+        component_revision: golem_common::model::component::ComponentRevision,
+    ) -> Result<
+        (
+            wasmtime::component::Component,
+            golem_service_base::model::component::Component,
+        ),
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner
+            .get(engine, component_id, component_revision)
+            .await
+    }
+
+    async fn get_metadata(
+        &self,
+        component_id: golem_common::model::component::ComponentId,
+        forced_revision: Option<golem_common::model::component::ComponentRevision>,
+    ) -> Result<
+        golem_service_base::model::component::Component,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.events
+            .lock()
+            .unwrap()
+            .push(ComponentTraceEvent::Metadata(component_id, forced_revision));
+        if let Some(outage) = &self.outage
+            && Some(component_id) == *outage.provider.lock().unwrap()
+            && forced_revision.is_some()
+            && outage
+                .failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(golem_service_base::error::worker_executor::WorkerExecutorError::ComponentServiceUnavailable {
+                component_id,
+                component_revision: forced_revision,
+                reason: "injected provider metadata outage".to_string(),
+            });
+        }
+        self.inner.get_metadata(component_id, forced_revision).await
+    }
+
+    async fn resolve_component(
+        &self,
+        component_reference: String,
+        resolving_environment: golem_common::model::environment::EnvironmentId,
+        resolving_application: golem_common::model::application::ApplicationId,
+        resolving_account: AccountId,
+    ) -> Result<
+        Option<golem_common::model::component::ComponentId>,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner
+            .resolve_component(
+                component_reference,
+                resolving_environment,
+                resolving_application,
+                resolving_account,
+            )
+            .await
+    }
+
+    async fn all_cached_metadata(&self) -> Vec<golem_service_base::model::component::Component> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(ComponentTraceEvent::Discovery);
+        let mut components = self.inner.all_cached_metadata().await;
+        if let Some(outage) = &self.outage
+            && let Some(provider) = *outage.provider.lock().unwrap()
+        {
+            // Model registry discovery selecting a provider distinct from the caller, even though
+            // both fixture components declare RustChild.
+            components.retain(|component| component.id == provider);
+        }
+        components
+    }
+
+    async fn invalidate_current_deployed_metadata(&self) {
+        self.inner.invalidate_current_deployed_metadata().await;
+    }
+
+    async fn invalidate_current_deployed_metadata_for_environment(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+    ) {
+        self.inner
+            .invalidate_current_deployed_metadata_for_environment(environment_id)
+            .await;
+    }
+
+    async fn invalidate_all_metadata_for_environment(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+    ) {
+        self.inner
+            .invalidate_all_metadata_for_environment(environment_id)
+            .await;
+    }
+
+    async fn invalidate_all(&self) {
+        self.inner.invalidate_all().await;
+    }
+}
+
+/// Every RPC target resolution in `oplog`, with its single terminal response.
+fn rpc_resolutions(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, String)> {
+    resolutions_named(oplog, RPC_RESOLVE)
+}
+
+fn assert_no_reflection_lookup(oplog: &[PublicOplogEntryWithIndex]) {
+    assert!(
+        !oplog.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Start(start) if start.function_name.starts_with("golem::agent::get_agent_type")
+                || start.function_name == "golem::agent::get_all_agent_types")),
+        "ordinary RPC must not record guest reflection"
+    );
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn rpc_target_resolution_records_the_implementer_and_replays_its_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new({
+            let events = events.clone();
+            move |inner| {
+                Arc::new(TracingComponentService {
+                    inner,
+                    events: events.clone(),
+                    outage: None,
+                })
+            }
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let recorded_revision = component.revision;
+    let caller_id = agent_id!("RustParent", "compact-rpc-resolution");
+    let caller = executor
+        .start_agent(&component.id, caller_id.clone())
+        .await?;
+    let uuid = executor
+        .invoke_and_await_agent(&component, &caller_id, "spawn_child", data_value!("first"))
+        .await?
+        .into_typed::<uuid::Uuid>()?;
+
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    assert_no_reflection_lookup(&oplog);
+    let resolutions = rpc_resolutions(&oplog);
+    // The generated client resolves once for `make-agent-id` and once for `WasmRpc.create`; both
+    // record only the implementer.
+    assert_eq!(resolutions.len(), 2, "{resolutions:?}");
+    for (_, response) in &resolutions {
+        assert!(
+            response.contains(&component.component_name.0)
+                && response.contains(&component.id.0.to_string()),
+            "the End records the implementer: {response}"
+        );
+        assert!(
+            !response.contains("RustChild") && !response.contains("Payload"),
+            "the End must not record the agent type schema: {response}"
+        );
+    }
+    let new_start = oplog
+        .iter()
+        .find(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::new"))
+        .expect("connection Start")
+        .oplog_index;
+    assert!(
+        resolutions.iter().all(|(start, _)| *start < new_start),
+        "both resolutions precede the connection Start"
+    );
+    let recorded_resolutions = resolutions.clone();
+
+    // The new revision has no `RustChild`: replay must load the recorded revision, not current
+    // discovery or the latest revision.
+    let updated = executor
+        .update_component(&component.id, &host_api_tests.wasm_name)
+        .await?;
+    assert_ne!(updated.revision, recorded_revision);
+    drop(executor);
+    events.lock().unwrap().clear();
+
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let missing = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_id,
+            "inspect_missing_rpc_type",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert!(missing.contains("InvalidType"), "{missing}");
+    let trace = events.lock().unwrap().clone();
+    // Admission reads the latest metadata with `None` for every invocation, so only a pinned read
+    // of another revision would show that replay selected a target other than the recorded one.
+    // Replay reaching the fresh invocation at all shows the schema came from the recorded
+    // revision: the new revision has no `RustChild`.
+    assert!(
+        !trace.iter().any(|event| matches!(event,
+            ComponentTraceEvent::Metadata(id, Some(revision))
+                if *id == component.id && *revision != recorded_revision)),
+        "replay never pins a revision other than the recorded one: {trace:?}"
+    );
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|event| **event == ComponentTraceEvent::Discovery)
+            .count(),
+        1,
+        "only the fresh resolution asks discovery: {trace:?}"
+    );
+
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    assert_no_reflection_lookup(&oplog);
+    let resolutions = rpc_resolutions(&oplog);
+    assert_eq!(resolutions.len(), 3, "{resolutions:?}");
+    assert_eq!(resolutions[..2], recorded_resolutions[..]);
+    assert!(
+        !resolutions[2].1.contains(&component.id.0.to_string()),
+        "the missing type resolves to no implementer: {:?}",
+        resolutions[2]
+    );
+
+    let child = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id!("RustChild", uuid),
+            "get",
+            data_value!(),
+        )
+        .await?;
+    assert!(child.into_return_value().is_some());
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn incomplete_rpc_target_resolution_finishes_live_at_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let caller_id = agent_id!("RustParent", "incomplete-rpc-resolution");
+    let caller = executor
+        .start_agent(&component.id, caller_id.clone())
+        .await?;
+    // Lose the resolution End: recovery must finish the original Start live.
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &caller,
+        golem_common::model::oplog::host_functions::HostFunctionName::GolemRpcWasmRpcResolveAgentType,
+        true,
+    );
+    let invocation =
+        executor.invoke_and_await_agent(&component, &caller_id, "spawn_child", data_value!("x"));
+    let fail_end = async {
+        entered.await.expect("resolution must reach its End");
+        release.send(()).expect("resolution End must still wait");
+    };
+    let (result, ()) = tokio::join!(invocation, fail_end);
+    let uuid = result?.into_typed::<uuid::Uuid>()?;
+
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let resolutions = rpc_resolutions(&oplog);
+    // The gate drops the End of the first resolution (`make-agent-id`); recovery completes that
+    // Start in place, and `WasmRpc.create` resolves once more.
+    assert_eq!(
+        resolutions.len(),
+        2,
+        "each resolution Start is completed once: {resolutions:?}"
+    );
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::new"))
+            .count(),
+        1
+    );
+    let child = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id!("RustChild", uuid),
+            "get",
+            data_value!(),
+        )
+        .await?;
+    assert!(child.into_return_value().is_some());
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn invalid_rpc_constructor_is_rejected_after_resolution_before_connection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let outage = Arc::new(RpcMetadataOutage::default());
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new({
+            let events = events.clone();
+            let outage = outage.clone();
+            move |inner| {
+                Arc::new(TracingComponentService {
+                    inner,
+                    events: events.clone(),
+                    outage: Some(outage.clone()),
+                })
+            }
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let provider = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .name("constructor-validation-provider")
+        .unique()
+        .store()
+        .await?;
+    assert_ne!(component.id, provider.id);
+    *outage.provider.lock().unwrap() = Some(provider.id);
+    let caller_id = agent_id!("RustParent", "invalid-rpc-constructor");
+    let caller = executor
+        .start_agent(&component.id, caller_id.clone())
+        .await?;
+    outage
+        .failures_remaining
+        .store(usize::MAX, Ordering::SeqCst);
+    events.lock().unwrap().clear();
+    let rejected = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_id,
+            "inspect_invalid_rpc_constructor",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(
+        rejected,
+        "RpcError::RemoteAgentError(AgentError::InvalidInput(\"Invalid constructor input: expected 1 parameters, got 0\"))"
+    );
+
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    assert_no_reflection_lookup(&oplog);
+    assert_eq!(rpc_resolutions(&oplog).len(), 1);
+    assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::new")));
+
+    // Lose the rejection End after validation. Repair must rediscover and validate at that same
+    // Start, without trying to reconstruct the schema from unavailable provider metadata.
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &caller,
+        golem_common::model::oplog::host_functions::HostFunctionName::GolemRpcWasmRpcResolveAgentType,
+        true,
+    );
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &caller_id,
+        "inspect_invalid_rpc_constructor",
+        data_value!(),
+    );
+    let fail_end = async {
+        entered.await.expect("validation reaches its End");
+        release.send(()).expect("rejection End still waits");
+    };
+    let (repeated, ()) = tokio::join!(invocation, fail_end);
+    let repeated = repeated?.into_typed::<String>()?;
+    assert_eq!(repeated, rejected);
+    // A rejected constructor transfers its stream to the host. Both a reached stream of the
+    // wrong type and an unreachable node must close the reader, live and during cold replay.
+    for unreachable in [false, true] {
+        let (error, reader_closed) = executor
+            .invoke_and_await_agent(
+                &component,
+                &caller_id,
+                "inspect_invalid_rpc_constructor_streams",
+                data_value!(unreachable),
+            )
+            .await?
+            .into_typed::<(String, bool)>()?;
+        assert!(error.contains("InvalidInput"), "{error}");
+        assert!(
+            reader_closed,
+            "rejected constructor must release its stream"
+        );
+    }
+    let recorded = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let resolutions = rpc_resolutions(&recorded);
+    assert_eq!(resolutions.len(), 4);
+    assert!(
+        resolutions[..2]
+            .iter()
+            .all(|(_, response)| response.contains("expected 1 parameters, got 0"))
+    );
+    assert!(resolutions.iter().all(
+        |(_, response)| response.contains(&provider.id.0.to_string())
+            && !response.contains("Payload")
+    ));
+    assert!(!events.lock().unwrap().iter().any(|event| matches!(event,
+        ComponentTraceEvent::Metadata(id, Some(_)) if *id == provider.id)));
+
+    drop(executor);
+    events.lock().unwrap().clear();
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    // A fresh missing-type call drives cold reconstruction of the rejections, without adding a
+    // valid target that legitimately needs provider metadata.
+    let missing = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_id,
+            "inspect_missing_rpc_type",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert!(missing.contains("InvalidType"), "{missing}");
+    let trace = events.lock().unwrap().clone();
+    assert!(
+        !trace.iter().any(|event| matches!(event,
+        ComponentTraceEvent::Metadata(id, Some(_)) if *id == provider.id)),
+        "replayed rejection must not load provider metadata: {trace:?}"
+    );
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|event| **event == ComponentTraceEvent::Discovery)
+            .count(),
+        1,
+        "only the fresh missing-type call discovers: {trace:?}"
+    );
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    assert_eq!(&rpc_resolutions(&oplog)[..4], &resolutions);
+    assert_eq!(rpc_resolutions(&oplog).len(), 5);
+    assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::new")));
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn valid_rpc_constructor_recovers_from_metadata_outage_after_resolution(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let outage = Arc::new(RpcMetadataOutage::default());
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new({
+            let events = events.clone();
+            let outage = outage.clone();
+            move |inner| {
+                Arc::new(TracingComponentService {
+                    inner,
+                    events: events.clone(),
+                    outage: Some(outage.clone()),
+                })
+            }
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let provider = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .name("valid-constructor-provider")
+        .unique()
+        .store()
+        .await?;
+    assert_ne!(component.id, provider.id);
+    *outage.provider.lock().unwrap() = Some(provider.id);
+    let caller_id = agent_id!("RustParent", "valid-constructor-outage");
+    let caller = executor
+        .start_agent(&component.id, caller_id.clone())
+        .await?;
+    outage.failures_remaining.store(1, Ordering::SeqCst);
+    events.lock().unwrap().clear();
+
+    let uuid = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_id,
+            "spawn_child",
+            data_value!("survived metadata outage"),
+        )
+        .await?
+        .into_typed::<uuid::Uuid>()?;
+    assert_eq!(
+        outage.failures_remaining.load(Ordering::SeqCst),
+        0,
+        "valid input must reach provider metadata"
+    );
+    let trace = events.lock().unwrap().clone();
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|event| **event == ComponentTraceEvent::Discovery)
+            .count(),
+        2,
+        "repair must replay both completed resolutions without rediscovery: {trace:?}"
+    );
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let resolutions = rpc_resolutions(&oplog);
+    assert_eq!(
+        resolutions.len(),
+        2,
+        "the metadata failure must not start another resolution"
+    );
+    assert!(resolutions.iter().all(
+        |(_, response)| response.contains(&provider.id.0.to_string())
+            && !response.contains("Payload")
+            && !response.contains("Invalid constructor")
+    ));
+    assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::rpc::wasm-rpc::new")).count(), 1);
+    let child = executor
+        .invoke_and_await_agent(
+            &provider,
+            &agent_id!("RustChild", uuid),
+            "get",
+            data_value!(),
+        )
+        .await?
+        .into_return_value()
+        .expect("child stores the payload");
+    let SchemaValue::Option {
+        inner: Some(payload),
+    } = child
+    else {
+        panic!("expected the stored child payload");
+    };
+    let SchemaValue::Record { fields } = *payload else {
+        panic!("expected a payload record");
+    };
+    assert_eq!(
+        fields[0],
+        SchemaValue::String("survived metadata outage".to_string())
+    );
+    Ok(())
+}
+
+const LEGACY_RPC_RESOLVE: &str = "golem::agent::get_agent_type";
+
+/// A history that a 1.6.4 executor recorded for `RustParent`: `spawn_child`, then
+/// `inspect_missing_rpc_type`. That executor recorded each RPC target resolution as the reflection
+/// call `golem::agent::get_agent_type`, with the full agent type schema in its `End`. The
+/// component is `golem_it_agent_rpc_rust` as built at 1.6.4.
+///
+/// The history comes from a worker executor test run at the `v1.6.4` tag, with the test component
+/// built there: the test invoked both methods and then read the stored oplog entries of the agent
+/// with the indexed storage of the test context. To capture it again, repeat that at the tag and
+/// replace both golden files.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V164RpcHistory {
+    account_id: AccountId,
+    application_id: golem_common::model::application::ApplicationId,
+    environment_id: golem_common::model::environment::EnvironmentId,
+    component_id: golem_common::model::component::ComponentId,
+    component_name: String,
+    /// The provisioning of each agent type, with the initial permission card that the recorded
+    /// owner wallet refers to.
+    agent_type_provision_configs: BTreeMap<
+        golem_common::model::agent::AgentTypeName,
+        golem_common::base_model::component_metadata::AgentTypeProvisionConfig,
+    >,
+    agent_id: AgentId,
+    /// The SHA-256 of `golem_it_agent_rpc_rust_v1_6_4.wasm`, the component that recorded `oplog`.
+    component_sha256: String,
+    spawn_child_key: IdempotencyKey,
+    child_id: uuid::Uuid,
+    oplog: Vec<V164OplogEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct V164OplogEntry {
+    index: u64,
+    entry: String,
+}
+
+impl V164RpcHistory {
+    const COMPONENT: &'static str = "tests/goldenfiles/golem_it_agent_rpc_rust_v1_6_4.wasm";
+
+    fn load() -> anyhow::Result<Self> {
+        use sha2::Digest;
+        let history: Self = serde_json::from_slice(&std::fs::read(
+            "tests/goldenfiles/rpc_resolution_v1_6_4.json",
+        )?)?;
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(std::fs::read(Self::COMPONENT)?)),
+            history.component_sha256,
+            "the component that recorded the history"
+        );
+        Ok(history)
+    }
+
+    fn raw_oplog(&self) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
+        use base64::Engine;
+        self.oplog
+            .iter()
+            .map(|entry| {
+                Ok((
+                    entry.index,
+                    base64::engine::general_purpose::STANDARD.decode(&entry.entry)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Restores `oplog` as the history of the agent on a fresh context with the recorded
+    /// identities, stores the 1.6.4 component under its recorded id, and starts an executor.
+    async fn restore(
+        &self,
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        overrides: TestExecutorOverrides,
+        oplog: &[(u64, Vec<u8>)],
+    ) -> anyhow::Result<(
+        TestContext,
+        TestWorkerExecutor,
+        ComponentDto,
+        ParsedAgentId,
+        AgentId,
+    )> {
+        let mut context = TestContext::new(last_unique_id);
+        context.account_id = self.account_id;
+        context.application_id = self.application_id;
+        context.default_environment_id = self.environment_id;
+        let caller_id = agent_id!("RustParent", "v1-6-4-rpc-resolution");
+        assert_eq!(
+            AgentId::from_agent_id(self.component_id, &caller_id).map_err(anyhow::Error::msg)?,
+            self.agent_id
+        );
+        golem_worker_executor_test_utils::restore_agent_oplog(
+            deps,
+            &context,
+            &OwnedAgentId::new(self.environment_id, &self.agent_id),
+            oplog,
+        )
+        .await?;
+        let executor = start_with_overrides(deps, &context, overrides).await?;
+        let component = executor
+            .store_component_with_id(
+                std::path::Path::new(Self::COMPONENT),
+                &self.component_name,
+                &self.component_id,
+                self.agent_type_provision_configs.clone(),
+                &self.environment_id,
+            )
+            .await?
+            .into();
+        Ok((
+            context,
+            executor,
+            component,
+            caller_id,
+            self.agent_id.clone(),
+        ))
+    }
+}
+
+/// Every resolution that `oplog` records under `function_name`, with its single `End` response.
+fn resolutions_named(
+    oplog: &[PublicOplogEntryWithIndex],
+    function_name: &str,
+) -> Vec<(OplogIndex, String)> {
+    oplog
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == function_name)
+        })
+        .map(|start| {
+            let ends: Vec<_> = oplog
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::End(end) if end.start_index == start.oplog_index => {
+                        Some(format!("{:?}", end.response))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends.len(), 1, "resolution {} needs one End", start.oplog_index);
+            (start.oplog_index, ends.into_iter().next().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn v1_6_4_rpc_resolutions_replay_and_new_ones_record_the_implementer(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let history = V164RpcHistory::load()?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new({
+            let events = events.clone();
+            move |inner| {
+                Arc::new(TracingComponentService {
+                    inner,
+                    events: events.clone(),
+                    outage: None,
+                })
+            }
+        })),
+        ..Default::default()
+    };
+    let raw = history.raw_oplog()?;
+    let (context, executor, component, caller_id, caller) = history
+        .restore(last_unique_id, deps, overrides, &raw)
+        .await?;
+    let recorded = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let legacy = resolutions_named(&recorded, LEGACY_RPC_RESOLVE);
+    // `spawn_child` resolves for `make-agent-id` and for `WasmRpc.create`, and
+    // `inspect_missing_rpc_type` resolves once, to no implementer.
+    assert_eq!(legacy.len(), 3, "{legacy:?}");
+    assert!(
+        legacy[..2]
+            .iter()
+            .all(|(_, response)| response.contains("RustChild")),
+        "1.6.4 records the full schema: {legacy:?}"
+    );
+    assert!(rpc_resolutions(&recorded).is_empty());
+
+    // The new invocation replays the whole 1.6.4 history first.
+    let uuid = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_id,
+            "spawn_child",
+            data_value!("after upgrade"),
+        )
+        .await?
+        .into_typed::<uuid::Uuid>()?;
+
+    let stored = golem_worker_executor_test_utils::agent_oplog_entries(
+        deps,
+        &context,
+        &OwnedAgentId::new(history.environment_id, &history.agent_id),
+    )
+    .await?;
+    assert!(
+        stored[..raw.len()] == raw[..],
+        "replay leaves the stored 1.6.4 entries unchanged"
+    );
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    assert_eq!(resolutions_named(&oplog, LEGACY_RPC_RESOLVE), legacy);
+    let resolutions = rpc_resolutions(&oplog);
+    assert_eq!(resolutions.len(), 2, "{resolutions:?}");
+    for (start, response) in &resolutions {
+        assert!(u64::from(*start) > recorded.len() as u64);
+        assert!(
+            response.contains(&component.id.0.to_string()) && !response.contains("Payload"),
+            "a new resolution records only the implementer: {response}"
+        );
+    }
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| **event == ComponentTraceEvent::Discovery)
+            .count(),
+        2,
+        "only the two new resolutions ask discovery"
+    );
+
+    let child = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id!("RustChild", uuid),
+            "get",
+            data_value!(),
+        )
+        .await?;
+    assert!(child.into_return_value().is_some());
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn incomplete_v1_6_4_rpc_resolution_finishes_in_the_shape_of_its_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let history = V164RpcHistory::load()?;
+    let full = history.raw_oplog()?;
+    // A 1.6.4 executor that crashed right after it committed the `Start` of the first resolution
+    // of `spawn_child`.
+    let first_resolution = full
+        .iter()
+        .position(|(_, entry)| {
+            matches!(
+                golem_common::serialization::deserialize::<golem_common::model::oplog::OplogEntry>(entry),
+                Ok(golem_common::model::oplog::OplogEntry::Start {
+                    function_name: golem_common::model::oplog::host_functions::HostFunctionName::GolemAgentGetAgentType,
+                    ..
+                })
+            )
+        })
+        .expect("the history records a resolution");
+    let (_context, executor, component, caller_id, caller) = history
+        .restore(
+            last_unique_id,
+            deps,
+            TestExecutorOverrides::default(),
+            &full[..=first_resolution],
+        )
+        .await?;
+
+    let uuid = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &caller_id,
+            &history.spawn_child_key,
+            "spawn_child",
+            data_value!("v1.6.4"),
+        )
+        .await?
+        .into_typed::<uuid::Uuid>()?;
+    assert_eq!(
+        uuid, history.child_id,
+        "the replayed prefix keeps its random id"
+    );
+
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let legacy = resolutions_named(&oplog, LEGACY_RPC_RESOLVE);
+    assert_eq!(legacy.len(), 1, "{legacy:?}");
+    assert_eq!(u64::from(legacy[0].0), full[first_resolution].0);
+    assert!(
+        legacy[0].1.contains("RustChild") && legacy[0].1.contains("Payload"),
+        "the 1.6.4 Start completes with the full schema: {legacy:?}"
+    );
+    let resolutions = rpc_resolutions(&oplog);
+    assert_eq!(resolutions.len(), 1, "{resolutions:?}");
+    assert!(
+        !resolutions[0].1.contains("Payload"),
+        "the next resolution records only the implementer: {resolutions:?}"
+    );
+
+    let child = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id!("RustChild", uuid),
+            "get",
+            data_value!(),
+        )
+        .await?;
+    assert!(child.into_return_value().is_some());
     Ok(())
 }

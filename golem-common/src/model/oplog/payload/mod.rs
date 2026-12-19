@@ -24,6 +24,7 @@ use crate::base_model::oplog::attachment::{
     ByteStreamCloseCause, ByteStreamFailure, ToolAttachmentId,
 };
 use crate::model::agent::AgentTypeName;
+use crate::model::agent::RegisteredAgentTypeImplementer;
 use crate::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use crate::model::card::PermissionTarget;
 use crate::model::card::ScopeCard;
@@ -806,6 +807,17 @@ oplog_payload! {
             wallet_id_hash: Vec<u8>,
             generation: u64,
         },
+        /// The implementer an RPC client selected for its agent type. The agent type schema is
+        /// not recorded: the host loads it from the metadata of the recorded component revision.
+        GolemRpcAgentTypeImplementer {
+            result: Result<Option<RegisteredAgentTypeImplementer>, String>
+        },
+        /// Constructor validation failed against the schema returned by discovery. Recording the
+        /// rejection with the selection lets replay reject without loading component metadata.
+        GolemRpcInvalidConstructor {
+            implemented_by: RegisteredAgentTypeImplementer,
+            error: String,
+        },
     }
 }
 
@@ -845,6 +857,59 @@ impl TryFrom<HostResponse> for HostResponseGolemRpcScheduledInvocationCompat {
                 "Expected GolemRpcScheduledInvocation or GolemRpcScheduledInvocationError, got {other:?}"
             )),
         }
+    }
+}
+
+/// The recorded result of an RPC agent type resolution. 1.6.4 executors recorded
+/// the resolution as the reflection call `golem::agent::get_agent_type`, whose `End` holds the full
+/// agent type schema (`Legacy`). Compact resolutions record the selected implementer
+/// (`Implementer`), or that implementer and a constructor rejection (`InvalidConstructor`).
+/// Replay accepts all three; the live completion of an incomplete legacy `Start` still records
+/// `Legacy`, so each `End` matches its `Start`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostResponseGolemRpcAgentTypeResolution {
+    Implementer(HostResponseGolemRpcAgentTypeImplementer),
+    Legacy(Box<HostResponseGolemAgentAgentType>),
+    InvalidConstructor(HostResponseGolemRpcInvalidConstructor),
+}
+
+impl From<HostResponseGolemRpcAgentTypeResolution> for HostResponse {
+    fn from(value: HostResponseGolemRpcAgentTypeResolution) -> Self {
+        match value {
+            HostResponseGolemRpcAgentTypeResolution::Implementer(value) => value.into(),
+            HostResponseGolemRpcAgentTypeResolution::Legacy(value) => (*value).into(),
+            HostResponseGolemRpcAgentTypeResolution::InvalidConstructor(value) => value.into(),
+        }
+    }
+}
+
+impl TryFrom<HostResponse> for HostResponseGolemRpcAgentTypeResolution {
+    type Error = String;
+
+    fn try_from(value: HostResponse) -> Result<Self, Self::Error> {
+        match value {
+            HostResponse::GolemRpcAgentTypeImplementer(value) => Ok(Self::Implementer(value)),
+            HostResponse::GolemAgentAgentType(value) => Ok(Self::Legacy(Box::new(value))),
+            HostResponse::GolemRpcInvalidConstructor(value) => Ok(Self::InvalidConstructor(value)),
+            other => Err(format!(
+                "Expected an RPC agent type resolution response, got {other:?}"
+            )),
+        }
+    }
+}
+
+impl crate::schema::FromSchema for HostResponseGolemRpcAgentTypeResolution {
+    fn from_value(
+        value: &crate::schema::SchemaValue,
+    ) -> Result<Self, crate::schema::FromSchemaError> {
+        // Legacy values arrive under `golem::agent::get_agent_type`. Both compact shapes use
+        // `resolve-agent-type`; their distinct fields identify the response without a new wrapper.
+        HostResponseGolemRpcAgentTypeImplementer::from_value(value)
+            .map(Self::Implementer)
+            .or_else(|_| {
+                HostResponseGolemRpcInvalidConstructor::from_value(value)
+                    .map(Self::InvalidConstructor)
+            })
     }
 }
 
@@ -1080,7 +1145,8 @@ pub mod host_functions {
         (SocketsTcpConnectPermissionCheck => "sockets::tcp::permissions", "check-connect", SocketsTcpConnectPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (SocketsUdpPermissionCheck => "sockets::udp::permissions", "check", SocketsUdpPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (GolemPermissionsSelfWallet => "golem::permissions::wallet", "self-wallet", NoInput, PermissionWallet),
-        (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion)
+        (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion),
+        (GolemRpcWasmRpcResolveAgentType => "golem::rpc::wasm-rpc", "resolve-agent-type", GolemAgentGetAgentType, GolemRpcAgentTypeResolution)
     }
 }
 

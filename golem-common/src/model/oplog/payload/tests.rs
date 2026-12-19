@@ -1377,6 +1377,111 @@ fn agent_type_by_agent_id_host_payload_pair_roundtrips() {
 }
 
 #[test]
+fn rpc_agent_type_resolution_payloads_roundtrip() {
+    use crate::model::oplog::{
+        HostRequestGolemAgentGetAgentType, HostResponseGolemRpcAgentTypeResolution,
+        HostResponseGolemRpcInvalidConstructor,
+    };
+
+    let implemented_by = crate::model::agent::RegisteredAgentTypeImplementer {
+        component_id: ComponentId::new(),
+        component_revision: ComponentRevision::try_from(3_u64).unwrap(),
+        component_name: "target".to_string(),
+        account_id: crate::model::account::AccountId::new(),
+        account_email: crate::model::account::AccountEmail::new("owner@example.com"),
+    };
+    assert_host_payload_pair_roundtrip::<host_functions::GolemRpcWasmRpcResolveAgentType>(
+        crate::model::oplog::HostRequestGolemAgentGetAgentType {
+            agent_type_name: crate::model::agent::AgentTypeName("Counter".to_string()),
+        },
+        crate::model::oplog::HostResponseGolemRpcAgentTypeResolution::Implementer(
+            crate::model::oplog::HostResponseGolemRpcAgentTypeImplementer {
+                result: Ok(Some(implemented_by.clone())),
+            },
+        ),
+    );
+    let rejected = HostResponseGolemRpcAgentTypeResolution::InvalidConstructor(
+        HostResponseGolemRpcInvalidConstructor {
+            implemented_by,
+            error: "expected 1 parameters, got 0".to_string(),
+        },
+    );
+    assert_host_payload_pair_roundtrip::<host_functions::GolemRpcWasmRpcResolveAgentType>(
+        HostRequestGolemAgentGetAgentType {
+            agent_type_name: crate::model::agent::AgentTypeName("Counter".to_string()),
+        },
+        rejected.clone(),
+    );
+    let typed = HostResponse::from(rejected.clone())
+        .into_typed_schema_value()
+        .unwrap();
+    assert_eq!(
+        HostResponseGolemRpcAgentTypeResolution::from_value(typed.value()).unwrap(),
+        rejected
+    );
+    // The `End` of a resolution that a 1.6.4 executor recorded under `golem::agent::get_agent_type`.
+    assert_host_payload_pair_roundtrip::<host_functions::GolemRpcWasmRpcResolveAgentType>(
+        crate::model::oplog::HostRequestGolemAgentGetAgentType {
+            agent_type_name: crate::model::agent::AgentTypeName("Counter".to_string()),
+        },
+        crate::model::oplog::HostResponseGolemRpcAgentTypeResolution::Legacy(Box::new(
+            crate::model::oplog::HostResponseGolemAgentAgentType {
+                result: Err("discovery failed".to_string()),
+            },
+        )),
+    );
+}
+
+#[test]
+fn rpc_agent_type_resolution_reads_existing_records() {
+    use crate::model::oplog::{
+        HostResponseGolemRpcAgentTypeImplementer, HostResponseGolemRpcAgentTypeResolution,
+    };
+
+    let implemented_by = crate::model::agent::RegisteredAgentTypeImplementer {
+        component_id: ComponentId(uuid::Uuid::from_u128(1)),
+        component_revision: ComponentRevision::try_from(3_u64).unwrap(),
+        component_name: "target".to_string(),
+        account_id: crate::model::account::AccountId(uuid::Uuid::from_u128(2)),
+        account_email: crate::model::account::AccountEmail::new("owner@example.com"),
+    };
+    let responses: Vec<HostResponse> = vec![
+        HostResponseGolemRpcAgentTypeImplementer {
+            result: Ok(Some(implemented_by)),
+        }
+        .into(),
+        HostResponseGolemRpcAgentTypeImplementer { result: Ok(None) }.into(),
+        HostResponseGolemAgentAgentType { result: Ok(None) }.into(),
+        HostResponseGolemAgentAgentType {
+            result: Err("discovery failed".to_string()),
+        }
+        .into(),
+    ];
+    // Existing compact and full-schema response tags and fields must not change when a new
+    // constructor-rejection response is appended to HostResponse.
+    let records: &[&[u8]] = &[
+        &[
+            3, 0, 114, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+            0, 0, 0, 3, 12, 116, 97, 114, 103, 101, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 2, 34, 111, 119, 110, 101, 114, 64, 101, 120, 97, 109, 112, 108, 101, 46, 99, 111,
+            109,
+        ],
+        &[3, 0, 114, 0, 0, 1, 0],
+        &[3, 0, 27, 0, 0, 1, 0],
+        &[
+            3, 0, 27, 0, 0, 0, 32, 100, 105, 115, 99, 111, 118, 101, 114, 121, 32, 102, 97, 105,
+            108, 101, 100,
+        ],
+    ];
+    for (response, bytes) in responses.into_iter().zip(records) {
+        let decoded: HostResponse = crate::serialization::deserialize(bytes).unwrap();
+        assert_eq!(decoded, response);
+        assert_eq!(crate::serialization::serialize(&response).unwrap(), *bytes);
+        HostResponseGolemRpcAgentTypeResolution::try_from(decoded).unwrap();
+    }
+}
+
+#[test]
 fn p3_clock_host_payload_pairs_roundtrip() {
     assert_host_payload_pair_roundtrip::<host_functions::P3SystemClockNow>(
         HostRequestNoInput {},

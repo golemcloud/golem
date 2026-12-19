@@ -155,9 +155,9 @@ pub struct WasmRpcEntryPayload {
     pub target_activation: WasmRpcTargetActivation,
     /// Cached remote agent type, used to resolve per-method input/output
     /// schemas for the in-process [`SchemaValue`] / [`golem_common::schema::TypedSchemaValue`]
-    /// flow. Sourced from the durable `get_agent_type` lookup performed in
-    /// [`HostWasmRpc::new`](crate::preview2::golem::agent::host::HostWasmRpc::new), so it is consistent across live execution and
-    /// replay.
+    /// flow. Loaded from the component revision that the durable `resolve-agent-type` call in
+    /// [`HostWasmRpc::create`](crate::preview2::golem::agent::host::HostWasmRpc::create) recorded,
+    /// so it is consistent across live execution and replay.
     pub remote_agent_type: Arc<AgentTypeSchema>,
     pub remote_method_streams: Arc<BTreeMap<String, bool>>,
     pub remote_component_revision: ComponentRevision,
@@ -271,5 +271,6 @@ use target::*;
 use values::*;
 
 pub use target::construct_wasm_rpc_resource;
+pub(crate) use target::resolve_rpc_agent_type;
 #[cfg(test)]
 mod tests;
