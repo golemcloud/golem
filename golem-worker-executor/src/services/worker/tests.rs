@@ -64,6 +64,7 @@ struct IndexTestOplogService {
     pause_next_read: AtomicBool,
     read_started: Notify,
     resume_read: Notify,
+    retained_start: std::sync::atomic::AtomicU64,
 }
 
 impl IndexTestOplogService {
@@ -76,7 +77,13 @@ impl IndexTestOplogService {
             pause_next_read: AtomicBool::new(false),
             read_started: Notify::new(),
             resume_read: Notify::new(),
+            retained_start: std::sync::atomic::AtomicU64::new(OplogIndex::INITIAL.as_u64()),
         }
+    }
+
+    /// Makes the retained oplog start at `start`. The entries keep their indexes.
+    fn retain_from(&self, start: u64) {
+        self.retained_start.store(start, Ordering::Release);
     }
 
     fn pause_next_read(&self) {
@@ -189,7 +196,10 @@ impl OplogService for IndexTestOplogService {
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        Ok(OplogRetention::FULL)
+        Ok(OplogRetention::at_boundary(
+            OplogIndex::from_u64(self.retained_start.load(Ordering::Acquire)),
+            ComponentRevision::INITIAL,
+        ))
     }
 
     async fn delete(
@@ -1866,6 +1876,94 @@ async fn webhook_and_promise_index_keeps_a_used_webhook_whose_delivery_start_was
         panic!("the index rebuilt from the oplog keeps the used webhook");
     };
     assert!(used_at_the_reverted_start(&indexed));
+}
+
+/// The retained oplog starts after the creation of promise 2 and keeps its completion. A
+/// rebuild of the index from the retained start would miss the creation and answer promise 2 as
+/// unknown, so the catch-up fails as expired. The `Create` entry alone is not needed, and an
+/// index that already covers the dropped entries continues.
+#[test]
+async fn webhook_and_promise_index_catch_up_fails_as_expired_without_a_needed_entry() {
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::recovery_succeeded(),
+        promise_created_entry(2),
+        promise_created_entry(3),
+        promise_completed_entry(2),
+        promise_completed_entry(3),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let status = invocation_status(5, 2, &[], 0, DeletedRegions::new());
+    let catch_up = |service: Arc<DefaultWorkerService>,
+                    owned_agent_id: OwnedAgentId,
+                    status: AgentStatusRecord| async move {
+        service
+            .catch_up_webhook_and_promise_index(
+                &owned_agent_id,
+                AgentMode::Durable,
+                invocation_index_fingerprint(),
+                &status,
+            )
+            .await
+    };
+    let found = |lookup: FinishedTargetLookup| matches!(lookup, FinishedTargetLookup::Found(_));
+
+    let (without_create, oplog, owned_agent_id) = index_test_service(entries.clone());
+    oplog.retain_from(2);
+    catch_up(
+        without_create.clone(),
+        owned_agent_id.clone(),
+        status.clone(),
+    )
+    .await
+    .expect("the fold does not need the Create entry");
+    assert!(found(
+        lookup_finished_target(&without_create, &owned_agent_id, &status, 2).await
+    ));
+
+    let (without_creation, oplog, owned_agent_id) = index_test_service(entries.clone());
+    oplog.retain_from(3);
+    let expired = catch_up(
+        without_creation.clone(),
+        owned_agent_id.clone(),
+        status.clone(),
+    )
+    .await;
+    assert!(
+        matches!(
+            expired,
+            Err(WorkerExecutorError::OplogFailed {
+                failure: golem_service_base::error::worker_executor::OplogFailure::Expired {
+                    retained_start,
+                },
+                ..
+            }) if retained_start == OplogIndex::from_u64(3)
+        ),
+        "the catch-up needs the creation of promise 2: {expired:?}"
+    );
+    assert_eq!(
+        lookup_finished_target(&without_creation, &owned_agent_id, &status, 2).await,
+        FinishedTargetLookup::Incomplete,
+        "the index never answers promise 2 as unknown"
+    );
+
+    let (covered, oplog, owned_agent_id) = index_test_service(entries);
+    catch_up(
+        covered.clone(),
+        owned_agent_id.clone(),
+        invocation_status(2, 2, &[], 0, DeletedRegions::new()),
+    )
+    .await
+    .unwrap();
+    oplog.retain_from(3);
+    catch_up(covered.clone(), owned_agent_id.clone(), status.clone())
+        .await
+        .expect("the index already covers the entries that the oplog dropped");
+    assert!(found(
+        lookup_finished_target(&covered, &owned_agent_id, &status, 2).await
+    ));
 }
 
 /// The catch-up carries the settling invocation in its metadata, so a give-up in a later chunk

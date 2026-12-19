@@ -371,8 +371,9 @@ pub trait WorkerService: Send + Sync {
         Ok(InvocationResultIndexLookup::Incomplete)
     }
 
-    /// Folds the retained oplog after the covered index into the webhook and promise index, up to
-    /// the index of `status`. A newer revert generation resets the index first.
+    /// Folds the oplog after the covered index into the webhook and promise index, up to the
+    /// index of `status`. A newer revert generation resets the index first. Fails as expired when
+    /// the oplog no longer keeps an entry that the fold needs.
     async fn catch_up_webhook_and_promise_index(
         &self,
         _owned_agent_id: &OwnedAgentId,

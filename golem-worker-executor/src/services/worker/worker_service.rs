@@ -862,7 +862,6 @@ impl WorkerService for DefaultWorkerService {
         let _guard = lock.inner.lock().await;
         let namespace = Self::webhook_and_promise_index_namespace(owned_agent_id, fingerprint);
         let status_generation = status.invocation_results.revert_generation();
-        // The index covers the retained oplog: the entries before its start are gone.
         let retention = self
             .oplog_service
             .retention(owned_agent_id, agent_mode)
@@ -931,6 +930,17 @@ impl WorkerService for DefaultWorkerService {
                 }
             };
 
+            // The fold needs every entry after the covered index except the `Create` entry,
+            // which it ignores. When the oplog no longer keeps one of them, the catch-up fails as
+            // expired: a fold from the retained start would miss the creation of a target that
+            // finishes in the retained oplog, and the index would answer the target as unknown.
+            let needed = metadata
+                .covered_through
+                .next()
+                .max(OplogIndex::INITIAL.next());
+            if needed <= status.oplog_idx {
+                retention.check_agent_from(&owned_agent_id.agent_id, needed)?;
+            }
             while let Some(chunk) = retention.chunk(
                 metadata.covered_through.next(),
                 status.oplog_idx,

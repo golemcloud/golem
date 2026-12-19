@@ -52,7 +52,8 @@ rewinding a cursor.
   (`KeyValueStorageNamespace::AgentWebhookAndPromiseIndex`) when the status evicted a finished
   record. The index answers only when it covers the status and has its revert generation; an
   index that is still incomplete after one catch-up is a transient error, never `UnknownWebhook`
-  or `UnknownPromise`.
+  or `UnknownPromise`. A catch-up that needs an entry the oplog no longer keeps fails as
+  expired, because a fold from the retained start would miss the creation of a target.
 - Dedupe by invocation ID before appending (`lookup_invocation_result` ≠ `LookupResult::New`
   returns the existing invocation). Same invocation ID = same invocation, never new work. The
   same raw idempotency key from another caller scope or for another operation is a different

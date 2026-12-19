@@ -201,9 +201,11 @@ finished set in one field, so a status write that changes none of them writes th
 recovery predicate compares `latest_promise_send`, the `PromiseCompleted` entry of the latest first
 send, with `suspend_index`. The rebuildable webhook and promise index
 (`KeyValueStorageNamespace::AgentWebhookAndPromiseIndex`, one per fingerprint) holds every finished
-target of a durable owner. Its catch-up folds the retained oplog in chunks with the same fold,
-carries the open records in its metadata, and records the close of a used webhook that finished in
-an earlier chunk. A lookup answers only when the index covers the status and has its revert
+target of a durable owner. Its catch-up folds the oplog after its covered index in chunks with the
+same fold, and fails as expired when the oplog no longer keeps one of these entries other than the
+`Create` entry: a fold from the retained start would miss the creation of a target. It carries the
+open records in its metadata, and records the close of a used webhook that finished in an earlier
+chunk. A lookup answers only when the index covers the status and has its revert
 generation, so a revert resets the index. It goes with the cached status, as the invocation result
 index does. A webhook delivery (a `WebhookDelivery` pending invocation) and a promise send enter
 only through `Worker::send_to_owner`: it acquires the existing owner pinned to its fingerprint
