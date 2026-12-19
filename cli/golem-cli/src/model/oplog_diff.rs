@@ -143,11 +143,16 @@ fn describe(entry: Option<&DiffEntry>) -> String {
     }
 }
 
-/// What the items of a pair differ in: the compared parts that differ, or the operand that has
-/// no item at the position.
+/// What the items of a pair differ in: the compared parts that differ and the parts that the
+/// diff did not compare, or the operand that has no item at the position.
 fn differences(pair: &DiffPair) -> String {
     match (&pair.a, &pair.b) {
         (Some(a), Some(b)) => {
+            let body_compared = |item: &DiffEntry| {
+                item.request_body
+                    .as_ref()
+                    .is_none_or(|body| body.compared())
+            };
             let differ = [
                 ("kind", a.kind != b.kind),
                 ("function", a.function != b.function),
@@ -155,6 +160,11 @@ fn differences(pair: &DiffPair) -> String {
                 ("result", a.result != b.result),
                 ("request body", a.request_body_differs(b)),
                 ("call", a.call_differs(b)),
+                (
+                    "request body not compared",
+                    !body_compared(a) || !body_compared(b),
+                ),
+                ("call not compared", !a.call_compared || !b.call_compared),
             ];
             differ
                 .iter()

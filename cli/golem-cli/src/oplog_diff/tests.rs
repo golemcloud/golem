@@ -2357,6 +2357,90 @@ async fn a_request_body_that_is_not_compared_is_named_by_the_page() {
     );
 }
 
+/// After the operands part, the text output names a pair whose request body or call the diff
+/// did not compare, also next to a part that differs, so that a pair it could not compare does
+/// not read as the same. A pair that it compared in full and that is the same names nothing.
+#[test]
+fn the_text_output_names_the_parts_of_a_pair_that_the_diff_did_not_compare() {
+    use crate::model::oplog_diff::DiffPageView;
+    let promise = |index: u64| {
+        entry(
+            index,
+            "End",
+            "golem::api::get_promise_result",
+            Some("p"),
+            Some("ok"),
+        )
+    };
+    let call_not_compared = |index: u64| DiffEntry {
+        call_compared: false,
+        ..promise(index)
+    };
+    // The rows of a page after the operands part at position 5, with the pairs of `items`.
+    let rows = |alignment: DiffAlignment, items: Vec<(DiffEntry, DiffEntry)>| {
+        let pairs = items
+            .into_iter()
+            .enumerate()
+            .map(|(at, (a, b))| DiffPair {
+                position: 5 + at as u64,
+                a: Some(a),
+                b: Some(b),
+            })
+            .collect();
+        let text = DiffPageView {
+            alignment,
+            common: 4,
+            pairs,
+            not_compared: vec![],
+            cursor: None,
+            incomplete: false,
+        }
+        .text();
+        text[1].lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    let row = |rows: &[String], a: &str| {
+        rows.iter()
+            .find(|line| line.contains(a))
+            .unwrap_or_else(|| panic!("no row of {a}: {rows:#?}"))
+            .clone()
+    };
+
+    let by_call = rows(
+        DiffAlignment::Call,
+        vec![
+            (
+                ended_send(101, 111, "r", "200"),
+                ended_send(201, 211, "r", "500"),
+            ),
+            (
+                ended_send(102, 112, "r", "200"),
+                ended_send(202, 212, "r", "200"),
+            ),
+            (promise(103), promise(203)),
+        ],
+    );
+    let by_entry = rows(
+        DiffAlignment::Entry,
+        vec![
+            (call_not_compared(101), call_not_compared(201)),
+            (promise(102), promise(202)),
+        ],
+    );
+
+    let parted = row(&by_call, "101-111");
+    assert!(
+        parted.contains("result") && parted.contains("request body not compared"),
+        "{parted}"
+    );
+    let body = row(&by_call, "102-112");
+    assert!(body.contains("request body not compared"), "{body}");
+    let call = row(&by_entry, "101 End");
+    assert!(call.contains("call not compared"), "{call}");
+    for same in [row(&by_call, "103 End"), row(&by_entry, "102 End")] {
+        assert!(!same.contains("not compared"), "{same}");
+    }
+}
+
 /// A send that fails has no `recording_complete_at_end`, and the worker can append the frames
 /// of its body after its `End`. The diff does not compare the body of a failed send, so two
 /// failed sends with other bodies do not vanish into the common part: the item shows the body
