@@ -476,7 +476,14 @@ this executor and never restarted — and the executor that now holds the shard 
 Eviction (`EvictionClass::{LoadedIdle, WarmRunnable}`) never unloads a worker that is executing or
 holds non-durable in-memory work. A `WarmRunnable` eviction starts the worker again in a spawned
 task (`stop_if_evictable_with_outcome`): the callers of its pending invocations already started it
-and only wait, and the start waits for memory admission. Ephemeral agents are fail-stop:
+and only wait, and the start waits for memory admission. A revert also unloads the agent: it
+stops and retires the generation, and keeps pending the invocations that its dropped region did not
+start (`calculate_pending_invocations`). After the retirement, also of a rejected cut, the revert
+starts the replacing generation when that work is due (`should_start_after_revert`: a due pending
+invocation, a pending update, or a retained running or retrying invocation; never an ephemeral or
+`Interrupted` agent, and a never-live agent only for a pending update). A revert refused before
+it stops the agent starts nothing. Test: `revert_runs_the_invocations_it_leaves_pending`.
+Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`). "Started" is durable:
 `Worker::begin_ephemeral_execution` commits a `Restart` entry under the instance mutex before any
