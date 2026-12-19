@@ -81,17 +81,17 @@ const data = await response.json();
 const text = data.choices[0]?.message?.content ?? '';
 ```
 
-See the [`golem-make-http-request-ts`](/v1.6/how-to-guides/ts/golem-make-http-request-ts) skill for more details on making HTTP requests.
+See [Making Outgoing HTTP Requests (TypeScript)](/v1.6/how-to-guides/ts/golem-make-http-request-ts) for more details on making HTTP requests.
 
 ## Setting API Keys
 
-Store provider API keys as **secrets** using Golem's typed config system. See the [`golem-add-secret-ts`](/v1.6/how-to-guides/ts/golem-add-secret-ts) skill for full details. In brief, declare the key as a config field marked with `s.secret(...)`:
+Store provider API keys as **secrets** using Golem's typed config system. See [Adding Secrets to TypeScript Golem Actors](/v1.6/how-to-guides/ts/golem-add-secret-ts) for full details. In brief, declare the key as a config field marked with `s.secret(...)`:
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, s } from '@golemcloud/golem-ts-sdk';
+import { defineActor, s } from '@golemcloud/golem-ts-sdk';
 
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: 'MyAgent',
   id: { name: z.string() },
   config: {
@@ -109,14 +109,14 @@ golem secret create apiKey --type string --value "sk-..."
 
 Access it inside a handler with `this.config.apiKey.get()` — a secret field surfaces as a lazy `Secret<string>` handle; call `.get()` to reveal the current value.
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, s } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, s } from '@golemcloud/golem-ts-sdk';
 import OpenAI from 'openai';
 
-export const ChatAgent = defineAgent({
+export const ChatAgent = defineActor({
   name: 'ChatAgent',
   id: { chatName: z.string() },
   http: http.mount('/chats/{chatName}'),
@@ -161,4 +161,4 @@ export const ChatAgentImpl = ChatAgent.implement({
 - Use npm libraries that internally use `fetch` or `node:http` — these work in Golem's WASM runtime
 - Libraries that depend on native C/C++ bindings (e.g., `onnxruntime-node`) will **not** work
 - API keys should be stored as secrets using Golem's typed config system (See the [`golem-add-secret-ts`](/v1.6/how-to-guides/ts/golem-add-secret-ts) guide)
-- All HTTP requests made from agent code are automatically durably persisted by Golem
+- All HTTP requests made from actor code are automatically durably persisted by Golem

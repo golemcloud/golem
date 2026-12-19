@@ -1,12 +1,14 @@
-# Define a Golem tool in TypeScript
+# Define a command-line function in TypeScript
 
-Build a definition with `toolDefinition(...).body(...)`, then register one implementation object:
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
+
+Build a definition with `functionDefinition(...).body(...)`, then register one implementation object:
 
 ```typescript
-import { ok, toolDefinition } from '@golemcloud/golem-ts-sdk';
+import { ok, functionDefinition } from '@golemcloud/golem-ts-sdk';
 import { z } from 'zod/v4';
 
-export const echo = toolDefinition('echo')
+export const echo = functionDefinition('echo')
   .version('1.0.0')
   .body((body) =>
     body.positional('value', z.string()).returns(z.string()),

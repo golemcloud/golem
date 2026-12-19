@@ -1,5 +1,6 @@
 ---
 title: "The Emerging Landscape of Durable Computing"
+description: "Compare durable computing systems across 13 dimensions and explore a visual guide to the design choices behind them."
 date: "2023-08-24"
 # date sourced from site-deploy timestamp "Thu Aug 24 2023" embedded in first wayback snapshot of post (web.archive.org/web/20230922132236/https://www.golem.cloud/post/the-emerging-landscape-of-durable-computing); post absent from earliest blog snapshot 20230811 (which had 3 posts), present in /post/ wayback snapshot dated 2023-09-22
 author: "John A. De Goes"

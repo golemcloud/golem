@@ -4,7 +4,7 @@ import { Callout } from "nextra/components"
 
 Use a custom HTTP router when an application needs to own HTTP routing, status codes,
 headers, or streaming bodies. Use [code-first endpoints](/v1.6/invoke/making-custom-apis)
-when Golem should map HTTP inputs and outputs to typed agent methods. Both can share
+when Golem should map HTTP inputs and outputs to typed actor methods. Both can share
 a domain. This page describes the behavior and guarantees of routers and file
 serving. For SDK examples and deployment instructions, see
 [Using HTTP routers and files](/v1.6/invoke/making-custom-apis/http-routers).
@@ -14,23 +14,23 @@ these requests in three ways:
 
 | Behavior | Owner | What runs on a request |
 | --- | --- | --- |
-| Custom handler | Parameterless ephemeral router agent | A streaming handler invocation |
+| Custom handler | HTTP router | A streaming handler invocation |
 | Immutable static file | Router's read-only initial files | Gateway reads shared blob storage; no executor call |
-| Live file | Ordinary durable agent | Agent initialization/restoration if needed, then a serialized filesystem read |
+| Live file | Ordinary durable actor | Actor initialization/restoration if needed, then a serialized filesystem read |
 
 ## Router identity and mounts
 
-A router has an application-wide unique agent type name, `http-router` kind,
+A router has an application-wide unique actor type name, `http-router` kind,
 an empty constructor, ephemeral mode, no snapshots, and one **literal** mount.
 `/` is a valid mount; constructor captures such as `/users/{id}` are not router mounts.
-Configuration, secrets, dependencies, and initial files use the normal agent-type
-provisioning mechanisms. A router may call ordinary agents through generated clients.
+Configuration, secrets, dependencies, and initial files use the usual actor type
+provisioning mechanisms. A router may call ordinary actors through generated clients.
 
 A router can declare at most one streaming handler and one OpenAPI provider, or
 neither. Static-only routers need no dummy handler. Provider-only and empty routers
 return 404 for ordinary traffic. Handler and provider names are SDK-defined or
 configurable, not reserved platform method names. Routers are not ordinary callable
-agent clients: use their mounted HTTP interface. Operational inspection can still
+actor clients: use their mounted HTTP interface. Operational inspection can still
 show their worker identities.
 
 The handler binding uses `Any`: a fallback matcher, **not** an HTTP method to send
@@ -48,7 +48,7 @@ keep their own bindings. For other requests:
    for supported methods; live filesystem mounts only for GET and HEAD. Literal
    segments beat parameters, and a longer matching mount beats its prefix.
 3. Golem applies the **selected mount's** authentication/session policy and CORS
-   before any file lookup, agent activation, or handler invocation.
+   before any file lookup, actor activation, or handler invocation.
 4. For GET/HEAD, it tries that mount's matching file mappings in declaration order.
    Only an absent target advances to another mapping.
 5. If all mappings miss, a router invokes its handler, if present. Otherwise the
@@ -104,7 +104,7 @@ and an absent target is a miss. There is **no directory listing, implicit index.
 or automatic slash redirect**. Map `/` explicitly to serve an index file.
 
 <Callout type="warning">
-  Mapping `/*` to `/public/$1` exposes only `/public`, not the rest of the agent
+  Mapping `/*` to `/public/$1` exposes only `/public`, not the rest of the actor
   filesystem. It does expose every eligible file below that root. Keep secrets
   outside it and protect the mount when files are private. Symlinks are forbidden
   even if they point back inside the exposed root.
@@ -119,7 +119,7 @@ Read-write initial files and files created by a handler are not immutable assets
 Deployment compiles an index scoped to the environment, router type, and exact
 component revision, using the upload-time file size and BLAKE3 digest. The gateway
 streams a static hit directly from shared initial-file blob storage. It does not
-create a router agent or contact an executor, including for HEAD and misses.
+create a router or contact an executor, including for HEAD and misses.
 An absent index entry can fall through. A referenced blob that cannot be read is a
 storage failure, not a miss. See [shared storage configuration](/v1.6/operate/http-gateway#configuring-shared-storage).
 
@@ -128,30 +128,30 @@ Immutable does not mean the URL is content-addressed. The default is
 freshness policy. The strong ETag is `"blake3-<lowercase hexadecimal digest>"`.
 No Last-Modified header is emitted.
 
-## Live durable-agent files
+## Live files of durable actors
 
 Declare file mappings on an ordinary, durable,
-non-phantom agent's HTTP mount. Every constructor parameter must occur exactly once
-as a path capture. Header, query, body, or caller identity cannot choose the agent ID.
-For example, `/documents/{owner}` can select the agent whose constructor takes `owner`.
+non-phantom actor's HTTP mount. Every constructor parameter must occur exactly once
+as a path capture. Header, query, body, or caller identity cannot choose the actor ID.
+For example, `/documents/{owner}` can select the actor whose constructor takes `owner`.
 
-The first GET/HEAD can create and initialize that agent. Constructor-created files
-are immediately serveable; a nonresident agent is restored. File serving invokes
+The first GET/HEAD can create and initialize that actor. Constructor-created files
+are immediately serveable; a nonresident actor is restored. File serving invokes
 no exported method, but initialization and replay can execute guest code. Concurrent
-first requests use the normal single-agent initialization lifecycle. Initialization
+first requests use the usual initialization sequence for a single actor. Initialization
 failure is a server error, not a missing file.
 
 A read waits for initialization and is serialized against invocations, mutations,
 updates, reverts, and unloads. Metadata and bytes belong to one filesystem generation;
 a concurrent overwrite cannot mix old and new bytes in a response. The guard lasts
-until completion, error, or consumer drop; slow downloads can delay that agent's
+until completion, error, or consumer drop; slow downloads can delay that actor's
 other work. HEAD releases after metadata. Cancelling a read does not roll back or
 cancel shared initialization.
 
-The selected deployment controls **what paths are exposed**, while the agent's normal
-current lifecycle revision supplies the contents. Serving does not roll the agent
+The selected deployment controls **what paths are exposed**, while the actor's normal
+current lifecycle revision supplies the contents. Serving does not roll the actor
 back to the deployment revision. Later requests can see an updated file; the policy
-does not automatically expand after an agent update.
+does not automatically expand after an actor update.
 
 Live files use `Cache-Control: no-store` and emit neither ETag nor Last-Modified.
 Golem does not hash mutable files into strong validators. See the
@@ -159,7 +159,7 @@ Golem does not hash mutable files into strong validators. See the
 serving deadline and current resource-limit behavior.
 
 Mounts can configure additional file response headers for both live and static file
-bindings. See the SDK examples in [Serving live agent files](/v1.6/invoke/making-custom-apis/http-routers#serving-live-agent-files).
+bindings. See the SDK examples in [Serving live actor files](/v1.6/invoke/making-custom-apis/http-routers#serving-live-actor-files).
 For example, a mount can set
 `Content-Security-Policy: default-src 'self'` and `Referrer-Policy: no-referrer`. Golem applies
 these headers to 200, 206, and 304 file responses, including HEAD responses, but not to handler,
@@ -245,7 +245,7 @@ client as a successfully completed response.
 
 An external disconnect/reset cancels the active invocation and its streams.
 Cancellation is idempotent and does **not** roll back effects already performed,
-including calls to durable agents. Request EOF, normal response completion, and
+including calls to durable actors. Request EOF, normal response completion, and
 host disposal of an unused upload are not client cancellation.
 
 After internal transport loss, Golem can resume the **same** surviving invocation
@@ -268,7 +268,7 @@ for adapter-specific behavior and limitations.
 
 Declare authentication/session and CORS on the selected mount. A child mount does
 not inherit protection from its parent, and a handler cannot override host CORS.
-Golem authenticates before looking up files or activating an agent; an auth failure
+Golem authenticates before looking up files or activating an actor; an auth failure
 cannot fall through to a less-protected mount. Unsafe paths are rejected even before
 route selection/authentication. Do not treat CORS as access control for non-browser clients.
 
@@ -311,7 +311,7 @@ The document describes routes; it does not install them in the handler. See
 
 Providers run lazily when the domain description is requested, not at deployment or
 on ordinary application requests. They receive internal system authorization and
-an anonymous agent principal, not the requester's headers, session, or identity.
+an anonymous actor principal, not the requester's headers, session, or identity.
 Normal router configuration, dependencies, and secrets remain available.
 
 <Callout type="warning">

@@ -148,6 +148,20 @@ fn environment(version: &str) -> String {
     "#, version = version}
 }
 
+/// The environment of an app with the counters component, whose agents bind the built-in `bash` tool.
+fn counters_environment(version: &str) -> String {
+    formatdoc! {r#"
+        {environment}tools:
+          bash:
+            release: {{ account: {account}, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
+    "#,
+        environment = environment(version),
+        account = golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+        bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION,
+    }
+}
+
 fn fixture(name: &str) -> std::path::PathBuf {
     let path = workspace_path().join("test-components").join(name);
     assert!(path.is_file(), "build test-components/{name} first");
@@ -232,7 +246,7 @@ async fn sdk_processors_read_installation_config() -> anyhow::Result<()> {
     ];
     let mut ctx = TestContext::new();
     ctx.start_server().await;
-    let mut manifest = environment(versions::sdk::MANIFEST);
+    let mut manifest = counters_environment(versions::sdk::MANIFEST);
     manifest.push_str("app: processor-sdk-contract\ncomponents:\n  it:agent-counters:\n    componentWasm: counter.wasm\n");
     std::fs::copy(
         fixture("it_agent_counters_release.wasm"),
@@ -448,7 +462,7 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
                     parameters:
                       callback-url: {second_callback_url}
                       settings: {{ batchLimit: 7, labels: [independent] }}
-        "#, environment = environment(versions::sdk::MANIFEST), callback_url = callbacks.url,
+        "#, environment = counters_environment(versions::sdk::MANIFEST), callback_url = callbacks.url,
         second_callback_url = second_callbacks.url},
     )?;
     assert!(
@@ -703,7 +717,7 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
                 config:
                   file: ./fixture-config.txt
                   text: processor fixture
-        "#, environment = environment(versions::sdk::MANIFEST), audit_url = audit.url, metrics_url = metrics.url},
+        "#, environment = counters_environment(versions::sdk::MANIFEST), audit_url = audit.url, metrics_url = metrics.url},
     )?;
     assert!(
         ctx.cli(["install", "../publisher/processor.tar"])
@@ -866,7 +880,7 @@ async fn processor_component_that_changes_only_its_environment_re_pins_its_consu
                         component: {PROCESSOR_COMPONENT}
                         parameters:
                           callback-url: {callback_url}
-            "#, environment = environment(versions::sdk::MANIFEST), callback_url = callbacks.url},
+            "#, environment = counters_environment(versions::sdk::MANIFEST), callback_url = callbacks.url},
         )
     };
 
@@ -946,7 +960,7 @@ async fn package_pack_refuses_a_processor_installation_without_a_source() -> any
               Counter:
                 plugins:
                   - installationName: {INSTALLATION}
-        "#, environment = environment(versions::sdk::MANIFEST)},
+        "#, environment = counters_environment(versions::sdk::MANIFEST)},
     )?;
 
     let packed = ctx

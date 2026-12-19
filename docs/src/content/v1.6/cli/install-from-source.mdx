@@ -19,7 +19,7 @@ rustup default stable
 ## Installing Golem binaries
 
 <Callout type="warning">
-  Note that currently installing from crates.io is not possible because the package requires a patched wasmtime version. Always use the `--git` parameter for our precompiled binaries.
+  Build from the release tag with `--git`. Golem uses a patched version of Wasmtime.
 </Callout>
 
 The Golem binaries come in two flavors:
@@ -37,14 +37,14 @@ To install `golem` or `golem-cli` from source, use `cargo install`:
 <Tabs items={["golem", "golem-cli"]} storageKey="nextra-tabs-golem|golem-cli">
   <Tabs.Tab>
     ```bash copy
-    cargo install golem --git https://github.com/golemcloud/golem --tag v1.6.0 --locked
+    cargo install golem --git https://github.com/golemcloud/golem --tag v1.6.5 --locked
     ```
 
     This will create a binary file named `golem` in the `~/.cargo/bin` directory.
   </Tabs.Tab>
   <Tabs.Tab>
     ```bash copy
-    cargo install golem-cli --git https://github.com/golemcloud/golem --tag v1.6.0 --locked
+    cargo install golem-cli --git https://github.com/golemcloud/golem --tag v1.6.5 --locked
     ```
 
     This will create a binary file named `golem-cli` in the `~/.cargo/bin` directory.

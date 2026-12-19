@@ -1,5 +1,6 @@
 ---
 title: "Golem Cloud Online Session: Writing The Auction App In Go"
+description: "Follow the auction app series into Go and see how a new module works alongside components written in other languages."
 date: "2023-12-04"
 # date sourced from site-deploy timestamp "Mon Dec 04 2023" embedded in first wayback snapshot of post (web.archive.org/web/20231207192834/https://www.golem.cloud/post/golem-cloud-online-session-writing-the-auction-app-in-go)
 author: "Golem Cloud"

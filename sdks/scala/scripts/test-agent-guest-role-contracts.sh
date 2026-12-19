@@ -44,6 +44,7 @@ assert_has "$processor_wit" "import golem:durability/durability@1.6.0;"
 assert_lacks "$processor_wit" "export golem:agent/guest@2.0.0;"
 assert_lacks "$processor_wit" "export golem:tool/guest@0.1.0;"
 assert_lacks "$processor_wit" "export golem:tool/tool-middleware-guest@0.1.0;"
+assert_lacks "$processor_wit" "import golem:websocket/client@1.5.0;"
 
 processor_dts="$(cat "$sdk_root/wit/dts/oplog-processor-exports.d.ts")"
 assert_has "$processor_dts" "export namespace oplogProcessor {"

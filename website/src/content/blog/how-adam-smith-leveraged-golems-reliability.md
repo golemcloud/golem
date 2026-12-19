@@ -1,5 +1,6 @@
 ---
 title: "How Adam Smith Leveraged Golem's Reliability"
+description: "Adam Smith, a founding engineer at Para, discusses how durable computing helped the team build a personalized voice marketing platform."
 date: "2024-08-16"
 # date sourced from site-deploy timestamp "Fri Aug 16 2024" embedded in first wayback snapshot of post (web.archive.org/web/20240816184321/https://www.golem.cloud/post/how-adam-smith-leveraged-golems-reliability)
 author: "Golem Cloud"

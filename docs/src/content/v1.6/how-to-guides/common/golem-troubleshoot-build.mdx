@@ -2,7 +2,7 @@
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-For the normal build workflow and `golem build` usage, load [`golem-build`](/v1.6/how-to-guides/common/golem-build). This skill focuses on what to do when that build fails.
+For the normal build workflow and `golem build` usage, see [Building a Golem Application with `golem build`](/v1.6/how-to-guides/common/golem-build). This guide focuses on what to do when that build fails.
 
 ## Build Pipeline Overview
 
@@ -32,7 +32,7 @@ The **check** step verifies that required system tools are installed and meet mi
 | `cargo` | `cargo version` (minimum version enforced) | Installed with Rust toolchain |
 | `wasm32-wasip2` target | `rustup target list --installed` | `rustup target add wasm32-wasip2` |
 
-Golem 1.6 does not support agents built with Rust 1.100 or newer yet. Build with Rust 1.99.1 and pin it in the application, as [Setting up the development environment](/v1.6/develop/setup) describes. From Golem 1.6.4, `golem build` refuses Rust 1.100 or newer with "is too new". Before Golem 1.6.4, the install hint that `golem build` prints names stable Rust; use Rust 1.99.1 instead.
+Golem 1.6 does not support actors built with Rust 1.100 or newer yet. Build with Rust 1.99.1 and pin it in the application, as [Setting up the development environment](/v1.6/develop/setup) describes. From Golem 1.6.4, `golem build` refuses Rust 1.100 or newer with "is too new". Before Golem 1.6.4, the install hint that `golem build` prints names stable Rust; use Rust 1.99.1 instead.
 
 ### TypeScript and Effect Projects
 | Tool | Check | Install Hint |
@@ -127,11 +127,11 @@ When environment variables, config, plugins, or files are not what you expect at
 golem component manifest-trace
 ```
 
-This command outputs a detailed trace for each component, and for each agent type of a built component, showing:
+This command outputs a detailed trace for each component, and for each actor type of a built component, showing:
 
-- **Applied Layers** — the ordered list of configuration layers that contributed to the final values (e.g., component template, component definition, agent template, agent common, environment presets, custom presets)
+- **Applied Layers** — the ordered list of configuration layers that contributed to the final values (e.g., component template, component definition, actor template, actor common, environment presets, custom presets)
 - **Property Values and Origins** — for each property (`config`, `env`, `wasiConfig`, `plugins`, `files`, `initialCard`, `build`, `clean`, `componentWasm`, `outputWasm`), the final resolved value plus a trace of which layer introduced or modified it
-- **Agents** — under `agents`, the resolved layers of each agent type: its `config`, `env`, `plugins`, `files`, `initialCard` and tool bindings. The agent types come from the built component, so build it first or pass `--build`; for a component that is not built, the command prints a hint and shows no agents
+- **Actors** — under `agents`, the resolved layers of each actor type: its `config`, `env`, `plugins`, `files`, `initialCard` and tool bindings. The actor types come from the built component, so build it first or pass `--build`; for a component that is not built, the command prints a hint and shows no actors
 - **Merge Operations** — whether values were merged (showing inserted/updated entries) or entirely replaced, and from which layer
 
 ### Example Usage
@@ -143,7 +143,7 @@ golem component manifest-trace
 # Trace a specific component
 golem component manifest-trace my-app:main
 
-# Build the component first, so that the trace includes its agent types
+# Build the component first, so that the trace includes its actor types
 golem component manifest-trace my-app:main --build
 ```
 
@@ -153,7 +153,7 @@ golem component manifest-trace my-app:main --build
 2. **Wrong config values**: Check the `config` property trace — a later layer may have replaced the entire config object instead of merging individual fields
 3. **Plugin not applied**: Check the `plugins` property trace to see if the plugin was defined in a layer that is not in the `appliedLayers` list (e.g., an environment that is not active)
 4. **Unexpected merge behavior**: Check `envMergeMode`, `pluginsMergeMode`, or `filesMergeMode` — these control whether later layers merge with or replace earlier values
-5. **Wrong permissions**: Check the `initialCard` trace of the agent type under `agents`. The most specific layer that sets a card replaces the inherited card completely, and an agent with no card in any layer gets the default card
+5. **Wrong permissions**: Check the `initialCard` trace of the actor type under `agents`. The most specific layer that sets a card replaces the inherited card completely, and an actor with no card in any layer gets the default card
 6. **Preset not active**: Verify that the expected preset appears in `appliedLayers` — if it is missing, it may not be set as the default or selected via the environment
 
 ### Combining with Environment Selection
@@ -167,4 +167,4 @@ golem component manifest-trace -E staging
 This activates the `staging` environment's presets, letting you verify that environment-specific overrides are applied correctly.
 
 ### Related Guides
-- Load [`golem-build`](/v1.6/how-to-guides/common/golem-build) for the normal `golem build` workflow and options
+- See [Building a Golem Application with `golem build`](/v1.6/how-to-guides/common/golem-build) for the normal `golem build` workflow and options
