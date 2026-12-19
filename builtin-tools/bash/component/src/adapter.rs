@@ -269,11 +269,11 @@ fn failure(exit_code: u8, message: impl std::fmt::Display) -> CommandOutput {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn install(session: &mut Session) -> Result<Vec<String>, String> {
+pub(crate) async fn install(session: &mut Session) -> Result<Vec<String>, String> {
     use golem_rust::bindings::golem::tool::host;
     use golem_schema::tool::wit::decode_tool;
     let mut tools = BTreeMap::new();
-    for registered in host::get_all_tools() {
+    for registered in host::get_all_tools().await {
         let tool = decode_tool(registered.definition).map_err(|error| {
             log::error!("tool discovery failed: {error:?}");
             format!("tool discovery failed: {error:?}")

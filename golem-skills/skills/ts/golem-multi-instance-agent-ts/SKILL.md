@@ -22,18 +22,18 @@ a09f61a8-677a-80ea-9ebe-437a0df51749                         // ID
 You address another agent through the typed `client` namespace attached to its `defineAgent` definition:
 
 ```typescript
-Def.client.upsert(id)                               // the keyed agent; created when missing
+await Def.client.upsert(id)                         // the keyed agent; created when missing
 await Def.client.create(id, { keyed?, config?, env? })  // a new agent
-Def.client.getById(agentId)                         // an existing agent
+await Def.client.getById(agentId)                   // an existing agent
 ```
 
 | Call | Description |
 |--------|-------------|
-| `Def.client.upsert(id)` | Address the **keyed** agent of the id record, and create it when it is missing. Takes no config or env |
+| `await Def.client.upsert(id)` | Address the **keyed** agent of the id record, and create it when it is missing. Takes no config or env |
 | `await Def.client.create(id)` | Create a **new agent without a key**, with a new agent ID, after its initialization |
 | `await Def.client.create(id, { keyed: true })` | Create the keyed agent; rejects with a `conflict` `RemoteCallError` when it exists |
 | `await Def.client.create(id, { config: { foo }, env: { K: 'v' } })` | Set the new agent's non-secret config values and add environment variables (secrets stay host-provisioned) |
-| `Def.client.getById(agentId)` | Address an **existing** agent by its ID; an unknown ID, or the ID of an agent of another type, throws a `not-found` `RemoteCallError` |
+| `await Def.client.getById(agentId)` | Address an **existing** agent by its ID; an unknown ID, or the ID of an agent of another type, rejects with a `not-found` `RemoteCallError` |
 | `await client.agentId()` | The `AgentId` of the agent the client connects to |
 
 Each method on the client has, besides the awaited call: `.trigger(input)` and `.schedule(at, input)`, which both resolve to an `Invocation` handle once the target accepted the invocation; its `.cancel()` withdraws the invocation while it has not started. Withdraw an awaited call with the trailing `{ signal }` option: `method(input, { signal })`, or `method({ signal })` for a method with no input. Aborting withdraws the invocation on a best-effort basis while it has not started; after it starts, aborting only stops waiting.
@@ -61,7 +61,7 @@ Counter.implement({
 });
 
 // Keyed: always the same agent for the same name
-const shared = Counter.client.upsert({ name: 'shared' });
+const shared = await Counter.client.upsert({ name: 'shared' });
 await shared.increment();
 
 // Without a key: every create makes a new agent with a new ID.
@@ -71,10 +71,10 @@ const second = await Counter.client.create({ name: 'shared' });
 
 // Reconnect to an existing agent by its ID.
 const firstId = await first.agentId();
-const sameAgent = Counter.client.getById(firstId);
+const sameAgent = await Counter.client.getById(firstId);
 
 // A persisted ID string can be restored later.
-const restored = Counter.client.getById(AgentId.parse(savedIdString));
+const restored = await Counter.client.getById(AgentId.parse(savedIdString));
 ```
 
 An `AgentId` is a branded string, so persist the agent ID yourself as text (reparsed with `AgentId.parse(...)`) whenever you need to reach an agent without a key again later.
@@ -84,9 +84,9 @@ An `AgentId` is a branded string, so persist the agent ID yourself as text (repa
 A generated durable guest client has static `upsert`, `create`, and `getById` methods, with flattened id parameters rather than the definition-client id record. `create` takes the options `{ keyed?, config?, env? }` after the id parameters. For example:
 
 ```typescript
-const shared = CounterAgent.upsert('shared');
+const shared = await CounterAgent.upsert('shared');
 const fresh = await CounterAgent.create('shared');
-const existing = CounterAgent.getById(await fresh.agentId());
+const existing = await CounterAgent.getById(await fresh.agentId());
 ```
 
 See the `golem-call-another-agent-ts` skill for cross-component manifest, TypeScript

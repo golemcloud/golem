@@ -45,33 +45,43 @@ import golem.host.PermissionsApi._
 
 ```scala
 // Module level
-val entries: List[WalletCard]                        = wallet()
-val version: WalletVersionToken                      = walletVersion()
-val fromWallet: Either[PermissionError, PersistentCard] =
+val entries: Future[List[WalletCard]]                = wallet()
+val version: Future[WalletVersionToken]              = walletVersion()
+val fromWallet: Future[Either[PermissionError, PersistentCard]] =
   deriveFromWallet(Bounds(lowerPositive = List(grant)), Some(Lifespan(1.hour)))
-val scope: Either[PermissionError, ScopeCard]        = deriveScope(List(parent), Bounds(lowerPositive = List(grant)))
+val scope: Future[Either[PermissionError, ScopeCard]] =
+  deriveScope(List(parent), Bounds(lowerPositive = List(grant)))
 val modules: List[KernelModule]                      = listModules()
 val valid: Either[PermissionError, Unit]             = validateGrant(grant)
 
 // Borrow any Card: it stays usable
-card.id; card.parents; card.expiresAt
-card.inspect()                                  // Either[PermissionError, CardView]
+card.id                                         // Future[CardId]
+card.parents                                    // Future[List[CardId]]
+card.expiresAt                                  // Future[Option[Timestamp]]
+card.inspect()                                  // Future[Either[PermissionError, CardView]]
 
 // PermissionCard and PolymorphicPermissionCard
-card.derive(Bounds(...), Some(Lifespan(10.minutes)))  // Either[PermissionError, PersistentCard]
-card.revoke()                                   // moves the card; Either[PermissionError, Long]: revoked card count
-card.install(Holder.Agent(targetAgentId))     // moves the card; targetAgentId: golem.AgentId
+card.derive(Bounds(...), Some(Lifespan(10.minutes)))  // Future[Either[PermissionError, PersistentCard]]
+card.revoke()                                   // moves the card; Future[Either[PermissionError, Long]]: revoked card count
+card.install(Holder.Agent(targetAgentId))     // moves the card; Future[Either[PermissionError, Unit]]
 
 card.release()                                  // any Card: drop a handle that you do not keep
 ```
 
 ```scala
-wallet().foreach {
+wallet().map(_.foreach {
   case WalletCard.Concrete(card) => card.release()
   case WalletCard.Template(card) => card.release()   // for example the agent's initial card
   case WalletCard.Scope(card)    => card.release()   // the scope card lent to this invocation
-}
+})
 ```
+
+- Every operation except `release()`, `listModules()` and `validateGrant` is an asynchronous host
+  call and returns a `Future`. While `id`, `parents`, `expiresAt`, `inspect()`, `derive` or
+  `deriveScope` is pending it borrows its cards: `release()`, `revoke()`, `install` and sending the
+  card throw `IllegalStateException` until the `Future` completes. Chain the next step on the
+  `Future` instead of moving the card beside it. `revoke()` and `install` move the card when they
+  are called, also when the host returns an error.
 
 - For `card.derive`, the positive lists of `Bounds` are the grants of the parent to retain and the
   negative lists are the denials to add. For `deriveFromWallet` and `deriveScope`, the four lists
@@ -115,14 +125,14 @@ an awaited call of a generated client; only a `ScopeCard` can be attached. Attac
 card; it stays usable after the call.
 
 ```scala
-val target = TargetClient.upsert("b")
+TargetClient.upsert("b").flatMap { target =>
+  target.work.withScopeCard(scope)(input)           // one call
+}
 
-target.work.withScopeCard(scope)(input)           // one call
-
-val scoped = target.withDefaultScopeCard(scope)   // every awaited call of this client
-scoped.work(input)
-scoped.work.trigger(input)                        // never carries a scope card
-scoped.withoutDefaultScopeCard
+val scoped = TargetClient.upsert("b").map(_.withDefaultScopeCard(scope))
+scoped.flatMap(_.work(input))                     // every awaited call carries the scope card
+scoped.flatMap(_.work.trigger(input))             // never carries a scope card
+val unscoped = scoped.map(_.withoutDefaultScopeCard)
 ```
 
 `ScopeCard` has no `revoke`, `install` or `derive` and no codec, so it cannot be sent as an

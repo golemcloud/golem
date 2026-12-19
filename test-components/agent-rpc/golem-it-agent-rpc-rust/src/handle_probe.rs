@@ -65,7 +65,7 @@ pub trait HandleProbe {
         nanoseconds: u32,
     ) -> String;
     /// The runs of the ephemeral target's constructor and of its `inc`.
-    fn ephemeral_effects(&self, target_name: String) -> (u64, u64);
+    async fn ephemeral_effects(&self, target_name: String) -> (u64, u64);
     /// Triggers a `CancelTester.inc_after_stdout` with an unknown mode, which fails, and
     /// returns its ID.
     async fn trigger_failing(&self, tester_name: String, counter_name: String) -> String;
@@ -222,7 +222,7 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn trigger_blocked(&mut self, counter_name: String, promise_id: PromiseId) -> String {
-        let mut counter = RpcBlockingCounterClient::upsert(counter_name);
+        let mut counter = RpcBlockingCounterClient::upsert(counter_name).await;
         let invocation = counter
             .trigger_inc_after_promise(promise_id)
             .await
@@ -233,7 +233,7 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn trigger_inc_by(&self, counter_name: String, value: u64) -> String {
-        let mut counter = RpcBlockingCounterClient::upsert(counter_name);
+        let mut counter = RpcBlockingCounterClient::upsert(counter_name).await;
         counter
             .trigger_inc_by(value)
             .await
@@ -249,7 +249,7 @@ impl HandleProbe for HandleProbeImpl {
         seconds: u64,
         nanoseconds: u32,
     ) -> String {
-        let mut counter = RpcBlockingCounterClient::upsert(counter_name);
+        let mut counter = RpcBlockingCounterClient::upsert(counter_name).await;
         counter
             .schedule_inc_after_promise(promise_id, at(seconds, nanoseconds))
             .await
@@ -265,7 +265,7 @@ impl HandleProbe for HandleProbeImpl {
         seconds: u64,
         nanoseconds: u32,
     ) -> String {
-        let mut server = ScheduledInvocationServerClient::upsert(server_name);
+        let mut server = ScheduledInvocationServerClient::upsert(server_name).await;
         server
             .schedule_inc_global_by(value, at(seconds, nanoseconds))
             .await
@@ -281,7 +281,7 @@ impl HandleProbe for HandleProbeImpl {
         seconds: u64,
         nanoseconds: u32,
     ) -> String {
-        let target = ScheduledEphemeralTargetClient::upsert(target_name);
+        let target = ScheduledEphemeralTargetClient::upsert(target_name).await;
         target
             .schedule_inc(hold_ms, at(seconds, nanoseconds))
             .await
@@ -290,15 +290,15 @@ impl HandleProbe for HandleProbeImpl {
             .to_string()
     }
 
-    fn ephemeral_effects(&self, target_name: String) -> (u64, u64) {
+    async fn ephemeral_effects(&self, target_name: String) -> (u64, u64) {
         (
-            read_effect(&format!("constructed:{target_name}")),
-            read_effect(&format!("inc:{target_name}")),
+            read_effect(&format!("constructed:{target_name}")).await,
+            read_effect(&format!("inc:{target_name}")).await,
         )
     }
 
     async fn trigger_failing(&self, tester_name: String, counter_name: String) -> String {
-        let tester = CancelTesterClient::upsert(tester_name);
+        let tester = CancelTesterClient::upsert(tester_name).await;
         tester
             .trigger_inc_after_stdout(counter_name, "unknown-mode".to_string())
             .await
@@ -308,8 +308,12 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn trigger_stream_output(&self, target_name: String) -> HandleAnswer {
-        let rpc = WasmRpc::upsert("StreamingRpcTarget", encode_single_parameter(target_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "StreamingRpcTarget".into(),
+            encode_single_parameter(target_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         rpc_answer(
             rpc.trigger(
                 "produce".to_string(),
@@ -320,8 +324,12 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn schedule_stream_output(&self, target_name: String) -> HandleAnswer {
-        let rpc = WasmRpc::upsert("StreamingRpcTarget", encode_single_parameter(target_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "StreamingRpcTarget".into(),
+            encode_single_parameter(target_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         rpc_answer(
             rpc.schedule(
                 at(0, 0),
@@ -333,8 +341,12 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn schedule_unknown_method(&self, target_name: String) -> HandleAnswer {
-        let rpc = WasmRpc::upsert("StreamingRpcTarget", encode_single_parameter(target_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "StreamingRpcTarget".into(),
+            encode_single_parameter(target_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         rpc_answer(
             rpc.schedule(
                 at(0, 0),
@@ -346,8 +358,12 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn schedule_mismatched_input(&self, target_name: String) -> HandleAnswer {
-        let rpc = WasmRpc::upsert("StreamingRpcTarget", encode_single_parameter(target_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "StreamingRpcTarget".into(),
+            encode_single_parameter(target_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         rpc_answer(
             rpc.schedule(
                 at(0, 0),

@@ -18,10 +18,10 @@ All functions are in the `golem_rust` crate:
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `create_promise` | `fn create_promise() -> PromiseId` | Creates a new promise and returns its ID |
+| `create_promise` | `async fn create_promise() -> PromiseId` | Creates a new promise and returns its ID |
 | `blocking_await_promise` | `fn blocking_await_promise(id: &PromiseId) -> Vec<u8>` | Blocks until the promise is completed (sync) |
 | `await_promise` | `async fn await_promise(id: &PromiseId) -> Vec<u8>` | Awaits promise completion (async) |
-| `complete_promise` | `fn complete_promise(id: &PromiseId, data: &[u8]) -> bool` | Completes a promise with raw bytes |
+| `complete_promise` | `async fn complete_promise(id: &PromiseId, data: &[u8]) -> bool` | Completes a promise with raw bytes |
 
 ### JSON Helpers
 
@@ -31,7 +31,7 @@ For structured data, use the JSON wrappers reexported from `golem_rust` (with it
 |----------|-----------|
 | `blocking_await_promise_json<T: DeserializeOwned>` | `fn(id: &PromiseId) -> Result<T, serde_json::Error>` |
 | `await_promise_json<T: DeserializeOwned>` | `async fn(id: &PromiseId) -> Result<T, serde_json::Error>` |
-| `complete_promise_json<T: Serialize>` | `fn(id: &PromiseId, value: T) -> Result<bool, serde_json::Error>` |
+| `complete_promise_json<T: Serialize>` | `async fn(id: &PromiseId, value: T) -> Result<bool, serde_json::Error>` |
 
 ## Imports
 
@@ -43,10 +43,10 @@ use golem_rust::{await_promise_json, blocking_await_promise_json, complete_promi
 
 ## Usage Pattern
 
-### 1. Create a Promise and Wait (Sync)
+### 1. Create a Promise Asynchronously, Then Wait with the Blocking API
 
 ```rust
-let promise_id = create_promise();
+let promise_id = create_promise().await;
 // Pass promise_id to an external system...
 let data: Vec<u8> = blocking_await_promise(&promise_id);
 ```
@@ -54,7 +54,7 @@ let data: Vec<u8> = blocking_await_promise(&promise_id);
 ### 2. Create a Promise and Wait (Async)
 
 ```rust
-let promise_id = create_promise();
+let promise_id = create_promise().await;
 // Pass promise_id to an external system...
 let data: Vec<u8> = await_promise(&promise_id).await;
 ```
@@ -62,9 +62,9 @@ let data: Vec<u8> = await_promise(&promise_id).await;
 ### 3. Complete a Promise from Another Agent
 
 ```rust
-complete_promise(&promise_id, b"done");
+complete_promise(&promise_id, b"done").await;
 // Or with JSON:
-complete_promise_json(&promise_id, MyResponse { status: "approved".into() }).unwrap();
+complete_promise_json(&promise_id, MyResponse { status: "approved".into() }).await.unwrap();
 ```
 
 ## PromiseId Structure
@@ -115,7 +115,7 @@ impl WorkflowAgent for WorkflowAgentImpl {
 
     async fn start_approval(&mut self) -> Result<String, String> {
         // 1. Create a promise
-        let promise_id = create_promise();
+        let promise_id = create_promise().await;
 
         // Publish the full ID to an approval service before waiting.
         // That service puts agent_id into the agent REST path of the environment.

@@ -32,7 +32,7 @@ Import these APIs from `golem_rust::agentic`:
 
 | Function / Type | Description |
 |---|---|
-| `create_webhook()` | Creates a webhook (promise + public URL); returns `Result<WebhookHandler, WebhookError>` |
+| `create_webhook().await` | Creates a webhook (promise + public URL); returns `Result<WebhookHandler, WebhookError>` |
 | `WebhookHandler::url()` | Returns the public URL to share with external systems |
 | `WebhookHandler` (await) | Implements `IntoFuture` — use `.await` to get the `WebhookRequestPayload` |
 | `WebhookRequestPayload::json::<T>()` | Decodes the POST body as JSON (`T: DeserializeOwned`) |
@@ -90,7 +90,7 @@ variables such as `{name}` are not:
 ### 1. Create a Webhook, Share the URL, and Await the Callback
 
 ```rust
-let webhook = create_webhook().expect("webhook creation failed");
+let webhook = create_webhook().await.expect("webhook creation failed");
 let url = webhook.url().to_string();
 
 // Share `url` with an external service (e.g., register it as a callback URL)
@@ -110,7 +110,7 @@ struct PaymentEvent {
     amount: u64,
 }
 
-let webhook = create_webhook().expect("webhook creation failed");
+let webhook = create_webhook().await.expect("webhook creation failed");
 // ... share webhook.url() ...
 let payload = webhook.await;
 let event: PaymentEvent = payload.json().map_err(|e| format!("Invalid payload: {e}"))?;
@@ -122,7 +122,7 @@ an error rather than panicking. Completion is first-write-wins; a second POST ca
 ### 3. Use Raw Bytes
 
 ```rust
-let webhook = create_webhook().expect("webhook creation failed");
+let webhook = create_webhook().await.expect("webhook creation failed");
 // ... share webhook.url() ...
 let payload = webhook.await;
 let raw: Vec<u8> = payload.raw_data();
@@ -168,7 +168,7 @@ impl IntegrationAgent for IntegrationAgentImpl {
 
     async fn register_and_wait(&mut self) -> Result<String, String> {
         // 1. Create a webhook
-        let webhook = create_webhook().expect("webhook creation failed");
+        let webhook = create_webhook().await.expect("webhook creation failed");
         let url = webhook.url().to_string();
 
         // The external service must accept this registration and POST the event later.

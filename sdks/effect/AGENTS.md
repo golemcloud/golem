@@ -41,8 +41,11 @@ QuickJS-backed WASI Preview 3 components.
   `@golemcloud/effect-golem/middleware`; it supports universal and typed middleware.
 - Permission cards are opaque affine schema capabilities. Successful encoding transfers them;
   transactional encoding must leave them retryable when preparation fails. `Permissions` manages
-  cards over all six `golem:permissions@0.1.0` interfaces, which the world imports. Borrowing
-  operations peek the handle; `revoke`, `install`, and `release` take it before the host call.
+  cards over all six `golem:permissions@0.1.0` interfaces, which the world imports. Every
+  `PermissionsClient` member except `listModules`, `validateGrant` and `drop` returns the host
+  Promise, and `Permissions` wraps it with `Effect.tryPromise`. Borrowing operations borrow the
+  handle until the host call settles (`withBorrowed`, `withBorrowedAll` for scope parents);
+  `revoke`, `install`, and `release` take it before the host call.
   New cards are wrapped only through `createGuestPermissionCardHandle` with the private key and
   a kind. `PermissionCard` and `PolymorphicPermissionCard` are `GuestPermissionCardHandle<K>` for
   `concrete` and `template`; the kind lives in the shared handle state. A card received on the

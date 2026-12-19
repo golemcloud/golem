@@ -84,6 +84,8 @@ let result = @quota.with_reservation(token, 4000UL, fn(reservation) {
 
 For finer control, use `reserve` and `commit` directly:
 
+Call `reserve`, `commit`, and `with_reservation` from an async function. Reservation and commit yield to other guest tasks while waiting. Token creation, split, and merge remain synchronous.
+
 ```moonbit
 match token.reserve(100UL) {
   Ok(reservation) => {

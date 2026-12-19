@@ -10,7 +10,7 @@ pub(all) struct PromiseResult {
 
 ///|
 /// Creates a new promise.
-pub fn create_promise() -> PromiseId {
+pub async fn create_promise() -> PromiseId {
   @raw.create_promise()
 }
 
@@ -25,7 +25,7 @@ pub fn get_promise(promise_id : PromiseId) -> PromiseResult {
 /// Completes the given promise with the given payload. Returns true if the
 /// promise was completed, false if it was already completed. The payload is
 /// passed to the agent that is awaiting the promise.
-pub fn complete_promise(promise_id : PromiseId, data : Bytes) -> Bool {
+pub async fn complete_promise(promise_id : PromiseId, data : Bytes) -> Bool {
   let fixed : FixedArray[Byte] = FixedArray::make(data.length(), b'\x00')
   for i = 0; i < data.length(); i = i + 1 {
     fixed[i] = data[i]

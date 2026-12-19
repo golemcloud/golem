@@ -15,9 +15,9 @@ All functions are in `@golemcloud/golem-ts-sdk`:
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `createPromise` | `() => PromiseId` | Creates a new promise and returns its ID |
+| `createPromise` | `() => Promise<PromiseId>` | Creates a new promise and returns its ID |
 | `awaitPromise` | `(id: PromiseId) => Promise<Uint8Array>` | Awaits promise completion (non-blocking) |
-| `completePromise` | `(id: PromiseId, data: Uint8Array) => boolean` | Completes a promise with raw bytes |
+| `completePromise` | `(id: PromiseId, data: Uint8Array) => Promise<boolean>` | Completes a promise with raw bytes |
 
 ## Imports
 
@@ -31,7 +31,7 @@ import type { PromiseId } from '@golemcloud/golem-ts-sdk';
 ### 1. Create a Promise and Wait
 
 ```typescript
-const promiseId = createPromise();
+const promiseId = await createPromise();
 // Pass promiseId to an external system...
 
 // Awaiting can suspend the durable agent after the suspension policy delay
@@ -43,13 +43,13 @@ const result = new TextDecoder().decode(resultBytes);
 
 ```typescript
 const data = new TextEncoder().encode(JSON.stringify({ status: "approved" }));
-completePromise(promiseId, data);
+await completePromise(promiseId, data);
 ```
 
 ### 3. Decode JSON from a Completed Promise
 
 ```typescript
-const promiseId = createPromise();
+const promiseId = await createPromise();
 const bytes = await awaitPromise(promiseId);
 const decision = JSON.parse(new TextDecoder().decode(bytes));
 ```
@@ -97,7 +97,7 @@ export const WorkflowAgentImpl = WorkflowAgent.implement({
   methods: {
     async startApproval() {
       // 1. Create a promise
-      const promiseId = createPromise();
+      const promiseId = await createPromise();
 
       // 2. Pass promiseId.agentId, promiseId.fingerprint and promiseId.oplogIdx to an external system.
       // Creation does not suspend the agent; awaiting can suspend it after the policy delay.

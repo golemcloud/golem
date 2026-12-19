@@ -624,7 +624,10 @@ class RpcCodegenSpec extends munit.FunSuite {
 
   test("durable agent generates upsert, create and getById and no removed constructors") {
     val content = durableClient(params = List(ParamSurface("name", "String")))
-    assert(content.contains("def upsert(name: String): CounterRemote"), s"missing upsert in:\n$content")
+    assert(
+      content.contains("def upsert(name: String): _root_.scala.concurrent.Future[CounterRemote]"),
+      s"missing upsert in:\n$content"
+    )
     assert(
       content.contains(
         "def create(name: String, keyed: _root_.scala.Boolean = false, env: _root_.scala.Predef.Map[_root_.scala.Predef.String, _root_.scala.Predef.String] = _root_.scala.Predef.Map.empty): _root_.scala.concurrent.Future[CounterRemote]"
@@ -632,7 +635,7 @@ class RpcCodegenSpec extends munit.FunSuite {
       s"missing create in:\n$content"
     )
     assert(
-      content.contains("def getById(agentId: _root_.golem.AgentId): CounterRemote ="),
+      content.contains("def getById(agentId: _root_.golem.AgentId): _root_.scala.concurrent.Future[CounterRemote] ="),
       s"missing getById in:\n$content"
     )
     removedConstructors.foreach { name =>
@@ -682,7 +685,10 @@ class RpcCodegenSpec extends munit.FunSuite {
     assert(content.contains("ConfigOverride[String](_root_.scala.List(\"db\", \"host\"), v)"), content)
     assert(content.contains("ConfigOverride[Int](_root_.scala.List(\"db\", \"port\"), v)"), content)
     assert(content.contains(").flatten, env)"), s"create must pass the overrides and env:\n$content")
-    assert(content.contains("def upsert(name: String): CounterRemote"), s"upsert takes no overrides:\n$content")
+    assert(
+      content.contains("def upsert(name: String): _root_.scala.concurrent.Future[CounterRemote]"),
+      s"upsert takes no overrides:\n$content"
+    )
     assert(!content.contains("configOverrides: _root_.scala.List"), s"no raw ConfigOverride list:\n$content")
   }
 
@@ -692,7 +698,10 @@ class RpcCodegenSpec extends munit.FunSuite {
       configFields = List(ConfigFieldSurface(List("key"), "String")),
       mode = "ephemeral"
     )
-    assert(content.contains("def upsert(name: String, id: Int): CounterRemote"), s"missing upsert in:\n$content")
+    assert(
+      content.contains("def upsert(name: String, id: Int): _root_.scala.concurrent.Future[CounterRemote]"),
+      s"missing upsert in:\n$content"
+    )
     assert(!content.contains("def create("), s"ephemeral agent types cannot be created:\n$content")
     assert(!content.contains("def getById("), s"ephemeral agent should not have getById:\n$content")
     assert(!content.contains("def bindSelf()"), s"ephemeral agent should not have bindSelf:\n$content")
@@ -707,7 +716,10 @@ class RpcCodegenSpec extends munit.FunSuite {
 
   test("durable agent with unit constructor generates no-param upsert") {
     val content = durableClient()
-    assert(content.contains("def upsert(): CounterRemote"), s"missing no-param upsert in:\n$content")
+    assert(
+      content.contains("def upsert(): _root_.scala.concurrent.Future[CounterRemote]"),
+      s"missing no-param upsert in:\n$content"
+    )
     assert(content.contains("upsertWire[_root_.example.Counter, Id](agentType, ())"), content)
     assert(
       content.contains("def create(keyed: _root_.scala.Boolean = false, env:"),

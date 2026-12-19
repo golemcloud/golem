@@ -211,12 +211,12 @@ describe("tool metadata WIT validation", () => {
       }
     })
     const host = ToolClient.of({
-      getAllTools: () => [],
-      getTool: () => undefined,
+      getAllTools: async () => [],
+      getTool: async () => undefined,
       createStdinFromStream: () => {
         throw new Error("must use concurrent writer pump")
       },
-      createStdin: () => [writer, source, { wait: () => new Promise(() => {}) }],
+      createStdin: async () => [writer, source, { wait: () => new Promise(() => {}) }],
       createOutput: () => {
         throw new Error("no stdout declared")
       },

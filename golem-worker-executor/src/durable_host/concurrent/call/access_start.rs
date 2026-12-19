@@ -230,7 +230,8 @@ where
 }
 
 /// The invocation id of the guest import that `store` belongs to, for a task the import spawns
-/// to make its durable calls. A call observed by a custom durable invocation records none.
+/// to make its durable calls. A call observed by a custom durable invocation records none and
+/// carries the invocation's `Start` as its observational owner instead.
 pub(crate) fn access_invocation_id<T, D, Ctx>(
     store: &Accessor<T, D>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -240,13 +241,20 @@ where
     D: HasData + ?Sized,
     Ctx: WorkerCtx,
 {
-    let observed_by_custom_invocation = store
+    let custom_invocation_scope = store
         .guest_task_context::<GuestTaskContext>()
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
         .as_deref()
-        .and_then(GuestTaskContext::current)
-        .is_some();
-    guest_import_invocation_id(store, get_ctx, observed_by_custom_invocation)
+        .and_then(GuestTaskContext::current);
+    if custom_invocation_scope.is_some() {
+        let owner = store.with(|mut access| {
+            resolve_observational_owner(get_ctx(access.data_mut()), None, custom_invocation_scope)
+        })?;
+        if let Some(owner) = owner {
+            return Ok(InvocationIdSource::Observed(owner));
+        }
+    }
+    guest_import_invocation_id(store, get_ctx, custom_invocation_scope.is_some())
         .map(InvocationIdSource::Reserved)
 }
 
@@ -323,6 +331,7 @@ where
 {
     match claim_options.invocation_id {
         InvocationIdSource::Reserved(invocation_id) => Ok(invocation_id),
+        InvocationIdSource::Observed(_) => Ok(None),
         _ if claim_options.host_internal_owner.is_some() => Ok(claim_options
             .host_internal_owner
             .as_ref()
@@ -441,11 +450,40 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             + Send
             + 'static,
     {
-        let mut handle = Self::start_access_request(
+        Self::start_access_with_options_and_builder(
             store,
             get_ctx,
             function_type,
             AccessClaimOptions::default(),
+            build_request,
+        )
+        .await
+    }
+
+    /// Builds the request at initiation while retaining an explicitly captured call identity.
+    pub(crate) async fn start_access_with_options_and_builder<T, D, Ctx, F>(
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        claim_options: AccessClaimOptions,
+        build_request: F,
+    ) -> wasmtime::Result<Self>
+    where
+        T: 'static,
+        D: HasData + ?Sized + 'static,
+        Ctx: WorkerCtx,
+        F: for<'a> FnOnce(
+                AccessStartContext,
+                InitiationRequestContext<'a, T, D, Ctx>,
+            ) -> BoxFuture<'a, Result<Pair::Req, WorkerExecutorError>>
+            + Send
+            + 'static,
+    {
+        let mut handle = Self::start_access_request(
+            store,
+            get_ctx,
+            function_type,
+            claim_options,
             AccessRequest::<_, T, D, Ctx, wasmtime::Error>::Built(Box::new(
                 move |context, access| {
                     Box::pin(async move { Ok(build_request(context, access).await?) })
@@ -598,6 +636,80 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             None,
             None,
             true,
+        )
+        .await?;
+        handle
+            .supersede_prior_completion_delivery(store, get_ctx)
+            .await?;
+        Ok(handle)
+    }
+
+    /// Starts an accessor call whose request derives from the call's own `Start` index, without
+    /// capturing the agent's authority. `build` runs inside the serialized oplog step that
+    /// appends the immutable `Start`. A replaying call claims its recorded `Start` by its
+    /// execution identity and never runs `build`.
+    pub(crate) async fn start_access_with_options_and_indexed_request<T, D, Ctx, B>(
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        claim_options: AccessClaimOptions,
+        build: B,
+    ) -> wasmtime::Result<Self>
+    where
+        T: 'static,
+        D: HasData + ?Sized + 'static,
+        Ctx: WorkerCtx,
+        B: FnOnce(OplogIndex) -> Result<Pair::Req, WorkerExecutorError> + Send + 'static,
+    {
+        let mut handle = Self::start_access_request(
+            store,
+            get_ctx,
+            function_type,
+            claim_options,
+            AccessRequest::<_, T, D, Ctx, wasmtime::Error>::Indexed(Box::new(
+                move |start_index, _| build(start_index).map(|request| (request, None)),
+            )),
+            None,
+            None,
+            false,
+        )
+        .await?;
+        handle
+            .supersede_prior_completion_delivery(store, get_ctx)
+            .await?;
+        Ok(handle)
+    }
+
+    /// Starts an accessor call that captures an admitted view of the agent's authority for its
+    /// request, as [`Self::start_context_with_agent_authority_capture`] does, with explicit
+    /// [`AccessClaimOptions`]. `build_request` receives the capture of a live call; a replaying
+    /// call claims its recorded `Start` and receives none.
+    pub(crate) async fn start_access_with_options_and_agent_authority_capture<T, D, Ctx, R, C, F>(
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        claim_options: AccessClaimOptions,
+        capture: C,
+        build_request: F,
+    ) -> anyhow::Result<Self>
+    where
+        T: 'static,
+        D: HasData + ?Sized + 'static,
+        Ctx: WorkerCtx,
+        C: FnMut(&mut DurableWorkerCtx<Ctx>) -> R + Send + 'static,
+        R: Send + 'static,
+        F: AsyncFnOnce(AccessStartContext, Option<R>) -> Result<Pair::Req, WorkerExecutorError>,
+    {
+        let mut handle = Self::start_context_with_capture_and_span_builder(
+            store,
+            get_ctx,
+            function_type,
+            claim_options,
+            async move |context, captured| Ok(build_request(context, captured).await?),
+            None,
+            None,
+            false,
+            Some(capture),
         )
         .await?;
         handle

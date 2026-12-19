@@ -234,15 +234,18 @@ export class ReflectedAgentClientFactory {
    * Address the keyed agent of the constructor parameters, and create a durable one when it is
    * missing. For an ephemeral type, each invocation runs on a new one-shot instance.
    */
-  upsert(input: JsonValue, options?: RemoteClientOptions): ReflectedAgentClient {
+  async upsert(input: JsonValue, options?: RemoteClientOptions): Promise<ReflectedAgentClient> {
     return this.upsertValue(this.agentType.constructorInput.packJson(input), options);
   }
 
-  upsertValue(input: SchemaValue, options?: RemoteClientOptions): ReflectedAgentClient {
+  async upsertValue(
+    input: SchemaValue,
+    options?: RemoteClientOptions,
+  ): Promise<ReflectedAgentClient> {
     this.validateConstructorValue(input);
     return new ReflectedAgentClient(
       this.agentType,
-      upsertRemoteAgent(this.agentType.name, input),
+      await upsertRemoteAgent(this.agentType.name, input),
       options?.scopeCard,
     );
   }
@@ -279,11 +282,11 @@ export class ReflectedAgentClientFactory {
    * Address the existing durable agent with this ID. Never creates the agent: an unknown ID, or
    * the ID of an agent of another type, throws a `not-found` `RemoteCallError`.
    */
-  getById(agentId: AgentId, options?: RemoteClientOptions): ReflectedAgentClient {
+  async getById(agentId: AgentId, options?: RemoteClientOptions): Promise<ReflectedAgentClient> {
     this.requireMode('durable', 'getById');
     return new ReflectedAgentClient(
       this.agentType,
-      getRemoteAgentById(this.agentType.name, agentId),
+      await getRemoteAgentById(this.agentType.name, agentId),
       options?.scopeCard,
     );
   }
@@ -492,9 +495,9 @@ export class ReflectedAgentMethod {
   }
 }
 
-export function getAllAgentTypes(): readonly AgentType[] {
+export async function getAllAgentTypes(): Promise<readonly AgentType[]> {
   return Object.freeze(
-    hostGetAllAgentTypes()
+    (await hostGetAllAgentTypes())
       .filter((registered) => registered.agentType.kind === 'regular')
       .map((registered) => new AgentType(registered)),
   );
@@ -507,8 +510,8 @@ export function getAllAgentTypes(): readonly AgentType[] {
  * the current environment. Once returned, each schema operation is strict and throws for malformed
  * JSON or schema values.
  */
-export function getAgentType(name: string): AgentType | undefined {
-  const registered = hostGetAgentType(name);
+export async function getAgentType(name: string): Promise<AgentType | undefined> {
+  const registered = await hostGetAgentType(name);
   return registered?.agentType.kind === 'regular' ? new AgentType(registered) : undefined;
 }
 
@@ -518,8 +521,8 @@ export function getAgentType(name: string): AgentType | undefined {
  * Returns `undefined` for routers, and when no deployed agent type has that tag. It does not check
  * that the agent exists.
  */
-export function getAgentTypeByAgentId(agentId: AgentId): AgentType | undefined {
-  const registered = hostGetAgentTypeByAgentId(AgentId.toWit(agentId));
+export async function getAgentTypeByAgentId(agentId: AgentId): Promise<AgentType | undefined> {
+  const registered = await hostGetAgentTypeByAgentId(AgentId.toWit(agentId));
   return registered?.agentType.kind === 'regular' ? new AgentType(registered) : undefined;
 }
 

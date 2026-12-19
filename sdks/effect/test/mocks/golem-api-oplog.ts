@@ -78,12 +78,12 @@ export const __setEnrichImpl = (
 export type EnvironmentId = { uuid: { highBits: bigint; lowBits: bigint } }
 export type ComponentRevision = bigint
 
-export const enrichOplogEntries = (
+export const enrichOplogEntries = async (
   _environmentId: EnvironmentId,
   _agentId: AgentId,
   entries: ReadonlyArray<readonly [OplogIndex, OplogEntry]>,
   _componentRevision: ComponentRevision,
-): AttributedPublicOplogEntry[] => {
+): Promise<AttributedPublicOplogEntry[]> => {
   if (_enrichImpl === null) {
     throw new Error("test mock: enrichOplogEntries was called but no impl is seeded")
   }
@@ -102,7 +102,7 @@ export class GetOplog {
     this.chunks = _readChunks.get(readKey(agentId, start)) ?? []
   }
 
-  getNext(): AttributedPublicOplogEntry[] | undefined {
+  async getNext(): Promise<AttributedPublicOplogEntry[] | undefined> {
     if (this.cursor >= this.chunks.length) return undefined
     const out = [...this.chunks[this.cursor]!]
     this.cursor += 1
@@ -124,7 +124,7 @@ export class SearchOplog {
     this.chunks = _searchChunks.get(searchKey(agentId, text)) ?? []
   }
 
-  getNext(): Array<[OplogIndex, AttributedPublicOplogEntry]> | undefined {
+  async getNext(): Promise<Array<[OplogIndex, AttributedPublicOplogEntry]> | undefined> {
     if (this.cursor >= this.chunks.length) return undefined
     const out = this.chunks[this.cursor]!.map(
       ([i, e]) => [i, e] as [OplogIndex, AttributedPublicOplogEntry],

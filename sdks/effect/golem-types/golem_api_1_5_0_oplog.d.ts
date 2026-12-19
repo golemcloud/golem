@@ -17,7 +17,7 @@ declare module 'golem:api/oplog@1.5.0' {
    * and created again under the same ID, after the grant check of the call.
    * @throws string
    */
-  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
+  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): Promise<AttributedPublicOplogEntry[]>;
   export class GetOplog {
     constructor(agentId: AgentId, start: OplogIndex);
     /**
@@ -28,7 +28,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * batch read.
      * @throws OplogReadError
      */
-    getNext(): AttributedPublicOplogEntry[] | undefined;
+    getNext(): Promise<AttributedPublicOplogEntry[] | undefined>;
   }
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
@@ -37,7 +37,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * batch of `get-oplog`.
      * @throws OplogReadError
      */
-    getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
+    getNext(): Promise<[OplogIndex, AttributedPublicOplogEntry][] | undefined>;
   }
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AccountId = golemCore200Types.AccountId;

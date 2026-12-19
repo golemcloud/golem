@@ -52,8 +52,8 @@ object HostApi {
     throw new Error(s"trap host call returned unexpectedly: $reason")
   }
 
-  def oplogCommit(replicas: Int): Unit =
-    AgentHostApi.oplogCommit(replicas)
+  def oplogCommit(replicas: Int): Future[Unit] =
+    golem.FutureInterop.fromPromise(AgentHostApi.oplogCommit(replicas))
 
   // ----- Agent management / registry ------------------------------------------------------
 
@@ -125,42 +125,48 @@ object HostApi {
 
   val PromiseIdLiteral: AgentHostApi.PromiseIdLiteral.type = AgentHostApi.PromiseIdLiteral
 
-  def registeredAgentType(typeName: String): Option[RegisteredAgentType] =
-    AgentHostApi.registeredAgentType(typeName).map(fromHostRegisteredAgentType)
+  def registeredAgentType(typeName: String): Future[Option[RegisteredAgentType]] =
+    AgentHostApi
+      .registeredAgentType(typeName)
+      .map(_.map(fromHostRegisteredAgentType))(golem.concurrent.Implicits.global)
 
-  def getAllAgentTypes(): List[RegisteredAgentType] =
-    AgentHostApi.getAllAgentTypes().map(fromHostRegisteredAgentType)
+  def getAllAgentTypes(): Future[List[RegisteredAgentType]] =
+    AgentHostApi.getAllAgentTypes().map(_.map(fromHostRegisteredAgentType))(golem.concurrent.Implicits.global)
 
   /**
    * The deployed agent type that the type tag of an agent ID names, or `None`
    * when no deployed agent type has that tag.
    */
-  def registeredAgentTypeFor(agentId: AgentId): Option[RegisteredAgentType] =
-    AgentHostApi.registeredAgentTypeFor(JsAgentId.fromAgentId(agentId)).map(fromHostRegisteredAgentType)
+  def registeredAgentTypeFor(agentId: AgentId): Future[Option[RegisteredAgentType]] =
+    AgentHostApi
+      .registeredAgentTypeFor(JsAgentId.fromAgentId(agentId))
+      .map(_.map(fromHostRegisteredAgentType))(golem.concurrent.Implicits.global)
 
-  def resolveComponentId(componentReference: String): Option[ComponentIdLiteral] =
+  def resolveComponentId(componentReference: String): Future[Option[ComponentIdLiteral]] =
     AgentHostApi.resolveComponentId(componentReference)
 
-  def getSelfMetadata(): AgentMetadata =
-    fromHostMetadata(AgentHostApi.getSelfMetadata())
+  def getSelfMetadata(): Future[AgentMetadata] =
+    AgentHostApi.getSelfMetadata().map(fromHostMetadata)(golem.concurrent.Implicits.global)
 
-  def getAgentMetadata(agentId: AgentId): Option[AgentMetadata] =
-    AgentHostApi.getAgentMetadata(JsAgentId.fromAgentId(agentId)).map(fromHostMetadata)
+  def getAgentMetadata(agentId: AgentId): Future[Option[AgentMetadata]] =
+    AgentHostApi
+      .getAgentMetadata(JsAgentId.fromAgentId(agentId))
+      .map(_.map(fromHostMetadata))(golem.concurrent.Implicits.global)
 
   /** Enumerates the agents of `agentTypeName` in the current environment. */
   def getAgents(agentTypeName: String, filter: Option[AgentAnyFilter], precise: Boolean): GetAgentsHandle =
     AgentHostApi.getAgents(agentTypeName, filter, precise)
 
-  def nextAgentBatch(handle: GetAgentsHandle): Option[List[AgentMetadata]] =
-    AgentHostApi.nextAgentBatch(handle).map(_.map(fromHostMetadata))
+  def nextAgentBatch(handle: GetAgentsHandle): Future[Option[List[AgentMetadata]]] =
+    AgentHostApi.nextAgentBatch(handle).map(_.map(_.map(fromHostMetadata)))(golem.concurrent.Implicits.global)
 
   def generateIdempotencyKey(): UUID =
     JsUuid.toUuid(AgentHostApi.generateIdempotencyKey())
 
-  def updateAgent(agentId: AgentId, targetVersion: BigInt, mode: UpdateMode): Unit =
+  def updateAgent(agentId: AgentId, targetVersion: BigInt, mode: UpdateMode): Future[Unit] =
     AgentHostApi.updateAgent(JsAgentId.fromAgentId(agentId), toJsBigInt(targetVersion), mode)
 
-  def updateAgentRaw(agentId: AgentId, targetVersion: ComponentVersion, mode: UpdateMode): Unit =
+  def updateAgentRaw(agentId: AgentId, targetVersion: ComponentVersion, mode: UpdateMode): Future[Unit] =
     AgentHostApi.updateAgent(JsAgentId.fromAgentId(agentId), targetVersion, mode)
 
   /**
@@ -168,21 +174,25 @@ object HostApi {
    * and returns the ID that Golem issued for the new agent. The new agent has
    * no key.
    */
-  def forkAgent(sourceAgentId: AgentId, cutOff: OplogIndex): AgentId =
-    JsAgentId.toAgentId(AgentHostApi.forkAgent(JsAgentId.fromAgentId(sourceAgentId), toJsBigInt(cutOff)))
+  def forkAgent(sourceAgentId: AgentId, cutOff: OplogIndex): Future[AgentId] =
+    AgentHostApi
+      .forkAgent(JsAgentId.fromAgentId(sourceAgentId), toJsBigInt(cutOff))
+      .map(JsAgentId.toAgentId)(golem.concurrent.Implicits.global)
 
-  def revertAgent(agentId: AgentId, target: RevertAgentTarget): Unit =
+  def revertAgent(agentId: AgentId, target: RevertAgentTarget): Future[Unit] =
     AgentHostApi.revertAgent(JsAgentId.fromAgentId(agentId), target)
 
-  def fork(): ForkResult = {
-    val (tag, forkedAgentId) = AgentHostApi.fork()
-    val agentId              = JsAgentId.toAgentId(forkedAgentId)
-    tag match {
-      case "original" => ForkResult.Original(agentId)
-      case "forked"   => ForkResult.Forked(agentId)
-      case other      => throw new IllegalStateException(s"Unknown fork result tag: $other")
-    }
-  }
+  def fork(): Future[ForkResult] =
+    AgentHostApi
+      .fork()
+      .map { case (tag, forkedAgentId) =>
+        val agentId = JsAgentId.toAgentId(forkedAgentId)
+        tag match {
+          case "original" => ForkResult.Original(agentId)
+          case "forked"   => ForkResult.Forked(agentId)
+          case other      => throw new IllegalStateException(s"Unknown fork result tag: $other")
+        }
+      }(golem.concurrent.Implicits.global)
 
   object AgentStatus {
     val Running: AgentStatus     = AgentHostApi.AgentStatus.Running
@@ -287,18 +297,18 @@ object HostApi {
 
   type PromiseId = AgentHostApi.PromiseIdLiteral
 
-  def createPromise(): PromiseId =
-    AgentHostApi.createPromise()
+  def createPromise(): Future[PromiseId] =
+    golem.FutureInterop.fromPromise(AgentHostApi.createPromise())
 
   /** Completes a promise with a binary payload. */
-  def completePromise(promiseId: PromiseId, data: Array[Byte]): Boolean =
-    AgentHostApi.completePromise(promiseId, toUint8Array(data))
+  def completePromise(promiseId: PromiseId, data: Array[Byte]): Future[Boolean] =
+    golem.FutureInterop.fromPromise(AgentHostApi.completePromise(promiseId, toUint8Array(data)))
 
   /**
    * Low-level completion using `Uint8Array` (internal; prefer `Array[Byte]`).
    */
-  private[golem] def completePromiseRaw(promiseId: PromiseId, data: Uint8Array): Boolean =
-    AgentHostApi.completePromise(promiseId, data)
+  private[golem] def completePromiseRaw(promiseId: PromiseId, data: Uint8Array): Future[Boolean] =
+    golem.FutureInterop.fromPromise(AgentHostApi.completePromise(promiseId, data))
 
   /**
    * Awaits a promise completion and returns the payload bytes.
@@ -337,7 +347,7 @@ object HostApi {
   def completePromiseJson[A](
     promiseId: PromiseId,
     value: A
-  )(implicit schema: Schema[A]): Boolean = {
+  )(implicit schema: Schema[A]): Future[Boolean] = {
     val codec = jsonCodec[A](rejectExtraFields = false)
     completePromise(promiseId, codec.encode(value))
   }
@@ -354,16 +364,21 @@ object HostApi {
    *
    * Usage:
    * {{{
-   *   val webhook = HostApi.createWebhook()
-   *   // Send webhook.url to an external service
-   *   val data = webhook.await().map(_.json[MyType]())
+   *   val data = HostApi.createWebhook().flatMap { webhook =>
+   *     // Send webhook.url to an external service
+   *     webhook.await().map(_.json[MyType]())
+   *   }
    * }}}
    */
-  def createWebhook(): WebhookHandler = {
-    val promiseId  = AgentHostApi.createPromise()
-    val webhookUrl = AgentHostApi.createWebhook(promiseId)
-    new WebhookHandler(webhookUrl, promiseId)
-  }
+  def createWebhook(): Future[WebhookHandler] =
+    createPromise().flatMap { promiseId =>
+      AgentHostApi
+        .createWebhook(promiseId)
+        .toFuture
+        .map { webhookUrl =>
+          new WebhookHandler(webhookUrl, promiseId)
+        }(golem.concurrent.GolemExecutionContext.global)
+    }(golem.concurrent.GolemExecutionContext.global)
 
   /**
    * A handle to a pending webhook. Provides the webhook URL and methods to

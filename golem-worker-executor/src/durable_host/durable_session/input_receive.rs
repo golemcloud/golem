@@ -922,6 +922,7 @@ impl DurableInputEndpoint {
             queued_events.append(&mut resident_journal);
             Ok(DurableInputRead {
                 reader,
+                reader_id,
                 event,
                 endpoints,
                 guest_bytes,

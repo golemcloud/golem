@@ -348,6 +348,7 @@ pub(super) fn accounted_output_stream_pair(
             publisher,
             lifecycle,
             pending: None,
+            pending_quota_snapshot: None,
             pending_failure: None,
             terminal_requested: false,
             runtime_teardown,
@@ -480,10 +481,16 @@ pub(crate) fn test_output_stream_pair(
 type PublicationFuture =
     Pin<Box<dyn Future<Output = Result<u64, LiveStreamPublishError>> + Send + 'static>>;
 
+struct PendingQuotaSnapshot {
+    item: SchemaValueTree,
+    ready: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
 pub(super) struct LiveOutputConsumer {
     publisher: LiveStreamPublisher<SchemaValue>,
     lifecycle: Arc<SourceLifecycle>,
     pending: Option<PublicationFuture>,
+    pending_quota_snapshot: Option<PendingQuotaSnapshot>,
     pending_failure: Option<String>,
     terminal_requested: bool,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync + 'static>,
@@ -655,34 +662,52 @@ impl<Ctx: WorkerCtx> StreamConsumer<Ctx> for LiveOutputConsumer {
         if self.pending.is_some() {
             return self.poll_pending(cx);
         }
-        match self
-            .lifecycle
-            .poll_native_allowance(self.accepted_items, cx)
-        {
-            Poll::Pending if finish => {
+        if self.pending_quota_snapshot.is_none() {
+            match self
+                .lifecycle
+                .poll_native_allowance(self.accepted_items, cx)
+            {
+                Poll::Pending if finish => {
+                    self.begin_terminal_publication();
+                    return self.poll_pending(cx);
+                }
+                Poll::Pending => {
+                    if let Poll::Ready(kind) = self.interrupt.as_mut().poll(cx) {
+                        return Poll::Ready(Err(wasmtime::Error::from_anyhow(kind.into())));
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(0) => return Poll::Ready(Ok(StreamResult::Dropped)),
+                Poll::Ready(_) => {}
+            }
+            if finish {
                 self.begin_terminal_publication();
                 return self.poll_pending(cx);
             }
-            Poll::Pending => {
-                if let Poll::Ready(kind) = self.interrupt.as_mut().poll(cx) {
-                    return Poll::Ready(Err(wasmtime::Error::from_anyhow(kind.into())));
-                }
-                return Poll::Pending;
-            }
-            Poll::Ready(0) => return Poll::Ready(Ok(StreamResult::Dropped)),
-            Poll::Ready(_) => {}
-        }
-        if finish {
-            self.begin_terminal_publication();
-            return self.poll_pending(cx);
-        }
 
-        let mut item = None;
-        source.read(&mut store, &mut item)?;
-        let Some(item) = item else {
-            return Poll::Ready(Ok(StreamResult::Completed));
-        };
-        self.accepted_items += 1;
+            let mut item = None;
+            source.read(&mut store, &mut item)?;
+            let Some(item) = item else {
+                return Poll::Ready(Ok(StreamResult::Completed));
+            };
+            self.accepted_items += 1;
+            let ready = store
+                .data_mut()
+                .durable_ctx_mut()
+                .await_quota_snapshots(&item);
+            self.pending_quota_snapshot = Some(PendingQuotaSnapshot {
+                item,
+                ready: Box::pin(ready),
+            });
+        }
+        let pending = self.pending_quota_snapshot.as_mut().unwrap();
+        if pending.ready.as_mut().poll(cx).is_pending() {
+            if let Poll::Ready(kind) = self.interrupt.as_mut().poll(cx) {
+                return Poll::Ready(Err(wasmtime::Error::from_anyhow(kind.into())));
+            }
+            return Poll::Pending;
+        }
+        let item = self.pending_quota_snapshot.take().unwrap().item;
 
         let decoded = {
             let mut resolver = StoreValueResolver::new(&mut store);
@@ -854,6 +879,10 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for LiveInputProducer {
             return Poll::Ready(Ok(StreamResult::Cancelled));
         }
 
+        let guest_capacity = destination.remaining(&mut store);
+        if guest_capacity == Some(0) {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
         if self.pending.is_none() {
             let subscriber = self
                 .subscriber
@@ -888,7 +917,12 @@ impl<Ctx: WorkerCtx> StreamProducer<Ctx> for LiveInputProducer {
             Some(Ok(event)) => match event.payload {
                 LiveStreamEventPayload::Item(value) => {
                     let encoded = {
-                        let mut resolver = StoreValueResolver::new(&mut store);
+                        let mut resolver = match event.durable_item_position {
+                            Some((reader, ordinal)) if guest_capacity.is_some() => {
+                                StoreValueResolver::for_stream_item(&mut store, reader, ordinal)
+                            }
+                            _ => StoreValueResolver::new(&mut store),
+                        };
                         encode_value_with_streams(&value, &mut resolver)
                             .map_err(|error| wasmtime::Error::msg(error.to_string()))?
                     };

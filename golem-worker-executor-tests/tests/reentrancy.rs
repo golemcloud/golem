@@ -1123,7 +1123,7 @@ async fn a_cycle_from_background_work_of_a_serial_agent_is_refused(
 }
 
 /// A call that creates its target runs the constructor with the call's call tree. A creator
-/// that calls `upsert` waits in that synchronous import until the constructor ends, so a
+/// that calls `upsert` waits in that import until the constructor ends, so a
 /// constructor that awaits a call back to its creator is refused, on a serial creator and on a
 /// creator that is not serial and has a free running slot, instead of hanging. Each creator
 /// accepts the triggered call, because nothing waits for it, and runs it after its invocation.

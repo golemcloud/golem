@@ -15,7 +15,7 @@
 use std::io::Cursor;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use bytes::BytesMut;
@@ -330,25 +330,28 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostOutgoingValueWithStore<U>
             )
         })?;
 
-        if let Some(mut fill) = entry.cache_fill.take()
-            && let Some(handle) = fill.handle.take()
-        {
-            let value = entry.body.read().unwrap().clone();
-            let live = handle.is_live();
-            let activity = accessor.with(|mut access| access.get().tail_work_tracker().activity());
-            let task = CacheFillTask::<Ctx> {
-                handle,
-                fill,
-                value,
-                activity,
-                _phantom: PhantomData,
-            };
-            if live {
-                task.run(accessor).await?;
-            } else {
-                let captured =
-                    with_import_access(accessor, |mut access| access.get().attribution.capture());
-                accessor.spawn(async move |accessor| captured.run(task.run(accessor)).await)?;
+        if let Some(fill) = entry.cache_fill.take() {
+            let handle = fill.handle.lock().unwrap().take();
+            if let Some(handle) = handle {
+                let value = entry.body.read().unwrap().clone();
+                let live = handle.is_live();
+                let activity =
+                    accessor.with(|mut access| access.get().tail_work_tracker().activity());
+                let task = CacheFillTask::<Ctx> {
+                    handle,
+                    fill,
+                    value,
+                    activity,
+                    _phantom: PhantomData,
+                };
+                if live {
+                    task.run(accessor).await?;
+                } else {
+                    let captured = with_import_access(accessor, |mut access| {
+                        access.get().attribution.capture()
+                    });
+                    accessor.spawn(async move |accessor| captured.run(task.run(accessor)).await)?;
+                }
             }
         }
         Ok(())
@@ -535,7 +538,7 @@ impl OutgoingValueEntry {
 }
 
 pub(crate) struct CacheFillState {
-    pub handle: Option<DurableCallSession<P3KeyvalueCacheVacancyFill, Cancellable>>,
+    pub handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheVacancyFill, Cancellable>>>>,
     pub environment_id: EnvironmentId,
     pub key: String,
     pub _permit: Option<LiveAuthorizationPermit>,

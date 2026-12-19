@@ -70,7 +70,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
     )
     val rpc = js.Dynamic.literal(
       "asyncInvokeAndAwait" -> js.Any.fromFunction5 { (_: js.Any, _: js.Any, _: js.Any, _: js.Any, _: js.Any) =>
-        observer
+        js.Promise.resolve[js.Dynamic](observer)
       }
     )
     var outputs                                                          = 0
@@ -104,7 +104,7 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
     val transport = new JsWireToolRpcTransport(
       rpc.asInstanceOf[ToolHostApi.RawToolRpc],
       _ => encoded.future,
-      () => output()
+      () => Future.successful(output())
     )
     val started = transport
       .start(Nil, null.asInstanceOf[WitTypedSchemaValue], None, stdout = true, stderr = true)

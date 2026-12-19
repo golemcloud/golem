@@ -2,16 +2,18 @@ mod model;
 
 use std::collections::HashMap;
 
-use golem_rust::agentic::{ExclusiveAgent, MultimodalAdvanced, Multimodal, UnstructuredBinary, UnstructuredText};
-use golem_rust::{agent_definition, agent_implementation, description};
 use golem_rust::ScheduledTime;
+use golem_rust::agentic::{
+    ExclusiveAgent, Multimodal, MultimodalAdvanced, UnstructuredBinary, UnstructuredText,
+};
+use golem_rust::{agent_definition, agent_implementation, description};
 
 use model::*;
 
 #[agent_definition]
 #[description("Rust Code First FooAgent")]
 trait FooAgent {
-    fn new(opt_string: Option<String>) -> Self;
+    async fn new(opt_string: Option<String>) -> Self;
 
     fn get_id(&self) -> String;
 
@@ -93,15 +95,24 @@ trait FooAgent {
         enum_with_only_literals: EnumWithOnlyLiterals,
     ) -> EnumWithOnlyLiterals;
 
-    async fn fun_multi_modal(&self, input: MultimodalAdvanced<TextImageData>) -> MultimodalAdvanced<TextImageData>;
+    async fn fun_multi_modal(
+        &self,
+        input: MultimodalAdvanced<TextImageData>,
+    ) -> MultimodalAdvanced<TextImageData>;
 
     async fn fun_multi_modal_basic(&self, input: Multimodal) -> Multimodal;
 
     async fn fun_unstructured_text(&self, input: UnstructuredText) -> UnstructuredText;
 
-    async fn fun_unstructured_text_lc(&self, input: UnstructuredText<MyLang>) -> UnstructuredText<MyLang>;
+    async fn fun_unstructured_text_lc(
+        &self,
+        input: UnstructuredText<MyLang>,
+    ) -> UnstructuredText<MyLang>;
 
-    async fn fun_unstructured_binary(&self, input: UnstructuredBinary<MyMimeType>) -> UnstructuredBinary<MyMimeType>;
+    async fn fun_unstructured_binary(
+        &self,
+        input: UnstructuredBinary<MyMimeType>,
+    ) -> UnstructuredBinary<MyMimeType>;
 }
 
 struct FooAgentImpl {
@@ -110,9 +121,9 @@ struct FooAgentImpl {
 
 #[agent_implementation]
 impl FooAgent for FooAgentImpl {
-    fn new(opt_string: Option<String>) -> Self {
+    async fn new(opt_string: Option<String>) -> Self {
         FooAgentImpl {
-            client: BarAgentClient::upsert(opt_string),
+            client: BarAgentClient::upsert(opt_string).await,
         }
     }
 
@@ -129,7 +140,13 @@ impl FooAgent for FooAgentImpl {
     }
 
     async fn fun_string_later(&self, string: String) {
-        self.client.schedule_fun_string(string, ScheduledTime { seconds: 1, nanoseconds: 1 });
+        self.client.schedule_fun_string(
+            string,
+            ScheduledTime {
+                seconds: 1,
+                nanoseconds: 1,
+            },
+        );
     }
 
     async fn fun_u8(&mut self, number: u8) -> u8 {
@@ -195,10 +212,7 @@ impl FooAgent for FooAgentImpl {
         self.client.fun_tuple_complex(tuple).await
     }
 
-    async fn fun_map(
-        &mut self,
-        map: HashMap<String, i32>,
-    ) -> HashMap<String, i32> {
+    async fn fun_map(&mut self, map: HashMap<String, i32>) -> HashMap<String, i32> {
         self.client.fun_map(map).await
     }
 
@@ -262,10 +276,14 @@ impl FooAgent for FooAgentImpl {
         enum_with_only_literals: EnumWithOnlyLiterals,
     ) -> EnumWithOnlyLiterals {
         self.client
-            .fun_enum_with_only_literals(enum_with_only_literals).await
+            .fun_enum_with_only_literals(enum_with_only_literals)
+            .await
     }
 
-    async fn fun_multi_modal(&self, input: MultimodalAdvanced<TextImageData>) -> MultimodalAdvanced<TextImageData> {
+    async fn fun_multi_modal(
+        &self,
+        input: MultimodalAdvanced<TextImageData>,
+    ) -> MultimodalAdvanced<TextImageData> {
         self.client.fun_multi_modal(input).await
     }
 
@@ -277,11 +295,17 @@ impl FooAgent for FooAgentImpl {
         self.client.fun_unstructured_text(input).await
     }
 
-    async fn fun_unstructured_text_lc(&self, input: UnstructuredText<MyLang>) -> UnstructuredText<MyLang> {
+    async fn fun_unstructured_text_lc(
+        &self,
+        input: UnstructuredText<MyLang>,
+    ) -> UnstructuredText<MyLang> {
         self.client.fun_unstructured_text_lc(input).await
     }
 
-    async fn fun_unstructured_binary(&self, input: UnstructuredBinary<MyMimeType>) -> UnstructuredBinary<MyMimeType> {
+    async fn fun_unstructured_binary(
+        &self,
+        input: UnstructuredBinary<MyMimeType>,
+    ) -> UnstructuredBinary<MyMimeType> {
         self.client.fun_unstructured_binary(input).await
     }
 }
@@ -289,7 +313,7 @@ impl FooAgent for FooAgentImpl {
 #[agent_definition]
 #[description("Rust Code First BarAgent")]
 trait BarAgent {
-    fn new(opt_string: Option<String>) -> Self;
+    async fn new(opt_string: Option<String>) -> Self;
 
     fn get_id(&self) -> String;
 
@@ -328,10 +352,7 @@ trait BarAgent {
         tuple: (String, f64, AllPrimitives, bool),
     ) -> (String, f64, AllPrimitives, bool);
 
-    fn fun_map(
-        &mut self,
-        map: HashMap<String, i32>,
-    ) -> HashMap<String, i32>;
+    fn fun_map(&mut self, map: HashMap<String, i32>) -> HashMap<String, i32>;
 
     fn fun_collections(&mut self, collections: Collections) -> Collections;
 
@@ -367,15 +388,22 @@ trait BarAgent {
         enum_with_only_literals: EnumWithOnlyLiterals,
     ) -> EnumWithOnlyLiterals;
 
-    fn fun_multi_modal(&self, input: MultimodalAdvanced<TextImageData>) -> MultimodalAdvanced<TextImageData>;
+    fn fun_multi_modal(
+        &self,
+        input: MultimodalAdvanced<TextImageData>,
+    ) -> MultimodalAdvanced<TextImageData>;
 
     fn fun_multi_modal_basic(&self, input: Multimodal) -> Multimodal;
 
     fn fun_unstructured_text(&self, input: UnstructuredText) -> UnstructuredText;
 
-    fn fun_unstructured_text_lc(&self, input: UnstructuredText<MyLang>) -> UnstructuredText<MyLang>;
+    fn fun_unstructured_text_lc(&self, input: UnstructuredText<MyLang>)
+    -> UnstructuredText<MyLang>;
 
-    fn fun_unstructured_binary(&self, input: UnstructuredBinary<MyMimeType>) -> UnstructuredBinary<MyMimeType>;
+    fn fun_unstructured_binary(
+        &self,
+        input: UnstructuredBinary<MyMimeType>,
+    ) -> UnstructuredBinary<MyMimeType>;
 }
 
 struct BarAgentImpl {
@@ -384,8 +412,8 @@ struct BarAgentImpl {
 
 #[agent_implementation]
 impl BarAgent for BarAgentImpl {
-    fn new(opt_string: Option<String>) -> Self {
-        let _ = SingletonAgentClient::upsert();
+    async fn new(opt_string: Option<String>) -> Self {
+        let _ = SingletonAgentClient::upsert().await;
 
         BarAgentImpl {
             _id: opt_string.unwrap_or_else(|| "default_id".to_string()),
@@ -463,10 +491,7 @@ impl BarAgent for BarAgentImpl {
         tuple
     }
 
-    fn fun_map(
-        &mut self,
-        map: HashMap<String, i32>,
-    ) -> HashMap<String, i32> {
+    fn fun_map(&mut self, map: HashMap<String, i32>) -> HashMap<String, i32> {
         map
     }
 
@@ -532,7 +557,10 @@ impl BarAgent for BarAgentImpl {
         enum_with_only_literals
     }
 
-    fn fun_multi_modal(&self, input: MultimodalAdvanced<TextImageData>) -> MultimodalAdvanced<TextImageData> {
+    fn fun_multi_modal(
+        &self,
+        input: MultimodalAdvanced<TextImageData>,
+    ) -> MultimodalAdvanced<TextImageData> {
         input
     }
 
@@ -544,11 +572,17 @@ impl BarAgent for BarAgentImpl {
         input
     }
 
-    fn fun_unstructured_text_lc(&self, input: UnstructuredText<MyLang>) -> UnstructuredText<MyLang> {
+    fn fun_unstructured_text_lc(
+        &self,
+        input: UnstructuredText<MyLang>,
+    ) -> UnstructuredText<MyLang> {
         input
     }
 
-    fn fun_unstructured_binary(&self, input: UnstructuredBinary<MyMimeType>) -> UnstructuredBinary<MyMimeType> {
+    fn fun_unstructured_binary(
+        &self,
+        input: UnstructuredBinary<MyMimeType>,
+    ) -> UnstructuredBinary<MyMimeType> {
         input
     }
 }
@@ -559,12 +593,12 @@ trait SingletonAgent {
     fn get_value(&self) -> u32;
 }
 
-struct SingletonImpl{}
+struct SingletonImpl {}
 
 #[agent_implementation]
 impl SingletonAgent for SingletonImpl {
     fn new() -> Self {
-        SingletonImpl{}
+        SingletonImpl {}
     }
 
     fn get_value(&self) -> u32 {

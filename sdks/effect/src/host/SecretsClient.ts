@@ -7,7 +7,7 @@ export interface SecretsClientShape {
   readonly reveal: (
     secret: CoreTypes.Secret,
     expected: CoreTypes.SchemaGraph,
-  ) => CoreTypes.SchemaValueTree
+  ) => Promise<CoreTypes.SchemaValueTree>
   readonly id: (secret: CoreTypes.Secret) => SecretsHost.SecretId
   readonly metadata: (secret: CoreTypes.Secret) => SecretsHost.SecretMetadata
 }

@@ -47,9 +47,14 @@ impl GcTimingTarget for GcTimingTargetImpl {
             value
                 .outgoing_value_write_body_sync(replacement.as_bytes())
                 .unwrap();
-            cache::set(&key, &value, None).get().await.unwrap();
+            cache::set(key.clone(), &value, None)
+                .await
+                .get()
+                .await
+                .unwrap();
         }
-        cache::get(&key)
+        cache::get(key)
+            .await
             .get()
             .await
             .unwrap()
@@ -114,7 +119,7 @@ pub trait GcTimingCaller {
     fn new(name: String) -> Self;
     fn configure(&mut self, release: ReleaseSchedule, release_after_restore: ReleaseSchedule);
     fn configure_abandon(&mut self, live: AbandonSchedule, after_restore: AbandonSchedule);
-    fn create_promise(&self) -> PromiseId;
+    async fn create_promise(&self) -> PromiseId;
     /// Creates one client per iteration, increments the target through it and checks that the
     /// target saw exactly the increments of this caller.
     async fn run(&mut self, count: u32) -> u64;
@@ -201,9 +206,13 @@ fn decode_u64(tree: golem_rust::schema::wit::wire::SchemaValueTree) -> u64 {
     u64::from_value(&golem_rust::decode_schema_value(tree).unwrap()).unwrap()
 }
 
-fn target(name: &str) -> WasmRpc {
-    WasmRpc::upsert("GcTimingTarget", encode_single_parameter(name.to_string()))
-        .expect("failed to create the RPC client")
+async fn target(name: &str) -> WasmRpc {
+    WasmRpc::upsert(
+        "GcTimingTarget".into(),
+        encode_single_parameter(name.to_string()),
+    )
+    .await
+    .expect("failed to create the RPC client")
 }
 
 async fn increment(rpc: &WasmRpc) -> u64 {
@@ -244,7 +253,7 @@ impl GcTimingCallerImpl {
 
     async fn iterate(&mut self, count: u32) {
         for _ in 0..count {
-            let client = target(&self.name);
+            let client = target(&self.name).await;
             let observed = increment(&client).await;
             self.completed += 1;
             assert_eq!(
@@ -259,8 +268,8 @@ impl GcTimingCallerImpl {
     async fn iterate_two_targets(&mut self, count: u32) {
         let other = format!("{}-b", self.name);
         for _ in 0..count {
-            let a = target(&self.name);
-            let b = target(&other);
+            let a = target(&self.name).await;
+            let b = target(&other).await;
             let observed_b = increment(&b).await;
             let observed_a = increment(&a).await;
             self.completed += 1;
@@ -311,8 +320,8 @@ impl GcTimingCaller for GcTimingCallerImpl {
         self.abandon_after_restore = after_restore;
     }
 
-    fn create_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     async fn run(&mut self, count: u32) -> u64 {
@@ -352,23 +361,24 @@ impl GcTimingCaller for GcTimingCallerImpl {
         if self.restored {
             match kind.as_str() {
                 "extra" => {
-                    let client = target(&self.name);
+                    let client = target(&self.name).await;
                     increment(&client).await;
                     increment(&client).await;
                 }
                 "function" => {
                     target(&self.name)
+                        .await
                         .trigger("increment".to_string(), no_input())
                         .await
                         .unwrap();
                 }
                 "owner" => {
-                    increment(&target(&format!("{}-other", self.name))).await;
+                    increment(&target(&format!("{}-other", self.name)).await).await;
                 }
                 _ => panic!("unknown divergence: {kind}"),
             }
         } else {
-            increment(&target(&self.name)).await;
+            increment(&target(&self.name).await).await;
         }
         golem_rust::await_promise(&promise_id).await;
         self.completed += 1;
@@ -383,9 +393,10 @@ impl GcTimingCaller for GcTimingCallerImpl {
         promise_id: PromiseId,
     ) -> u64 {
         let blocking = WasmRpc::upsert(
-            "RpcBlockingCounter",
+            "RpcBlockingCounter".into(),
             encode_single_parameter(blocking_counter),
         )
+        .await
         .expect("failed to create the RPC client");
         let invocation = blocking
             .trigger(
@@ -411,7 +422,7 @@ impl GcTimingCaller for GcTimingCallerImpl {
             drop(invocation.take());
         }
         golem_rust::retry::remove_retry_policy("gc-timing-unused");
-        let observed = increment(&target(&self.name)).await;
+        let observed = increment(&target(&self.name).await).await;
         self.completed += 1;
         assert_eq!(observed, self.completed);
         self.checksum += observed;
@@ -446,17 +457,21 @@ impl GcTimingCaller for GcTimingCallerImpl {
         let key = format!("{}-cache", self.name);
         let value = OutgoingValue::new_outgoing_value();
         value.outgoing_value_write_body_sync(b"original").unwrap();
-        cache::set(&key, &value, None).get().await.unwrap();
+        cache::set(key.clone(), &value, None)
+            .await
+            .get()
+            .await
+            .unwrap();
         let replacement = OutgoingValue::new_outgoing_value();
         replacement
             .outgoing_value_write_body_sync(b"replacement")
             .unwrap();
         let mut futures = Some((
-            cache::get(&key),
-            cache::exists(&key),
-            cache::get_or_set(&key),
-            cache::set(&key, &replacement, None),
-            cache::delete(&key),
+            cache::get(key.clone()).await,
+            cache::exists(key.clone()).await,
+            cache::get_or_set(key.clone()).await,
+            cache::set(key.clone(), &replacement, None).await,
+            cache::delete(key).await,
         ));
         if self.abandon.drop_at == 0 {
             drop(futures.take());
@@ -476,17 +491,18 @@ impl GcTimingCaller for GcTimingCallerImpl {
 
     async fn inspect_cache(&self) -> bool {
         let key = format!("{}-cache", self.name);
-        let value = cache::get(&key).get().await.unwrap().unwrap();
+        let value = cache::get(key).await.get().await.unwrap().unwrap();
         value.incoming_value_consume_sync().unwrap() == b"original"
     }
 
     async fn fill_cache_then_await(&mut self, promise_id: PromiseId) {
         let key = format!("{}-fill", self.name);
-        let cache::GetOrSetEntry::Vacant(vacancy) = cache::get_or_set(&key).get().await.unwrap()
+        let cache::GetOrSetEntry::Vacant(vacancy) =
+            cache::get_or_set(key).await.get().await.unwrap()
         else {
             panic!("fill requires a vacant key")
         };
-        let mut value = Some(vacancy.vacancy_fill(None));
+        let mut value = Some(vacancy.vacancy_fill(None).await);
         value
             .as_ref()
             .unwrap()

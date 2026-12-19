@@ -18,8 +18,8 @@ When a promise is completed, an arbitrary byte array can be attached to it as a 
         ```typescript
         import {createPromise, PromiseId} from "@golemcloud/golem-ts-sdk"
 
-        function createPromiseId(): PromiseId {
-            const promiseId: PromiseId = createPromise()
+        async function createPromiseId(): Promise<PromiseId> {
+            const promiseId: PromiseId = await createPromise()
             return promiseId
         }
         ```
@@ -42,8 +42,8 @@ When a promise is completed, an arbitrary byte array can be attached to it as a 
         ```rust
         use golem_rust::{create_promise, PromiseId};
 
-        fn create_promise_id() -> PromiseId {
-            let promise_id: PromiseId = create_promise();
+        async fn create_promise_id() -> PromiseId {
+            let promise_id: PromiseId = create_promise().await;
             promise_id
         }
         ```
@@ -53,18 +53,17 @@ When a promise is completed, an arbitrary byte array can be attached to it as a 
 
         ```scala
         import golem.HostApi
+        import scala.concurrent.Future
 
-        def createPromiseId(): HostApi.PromiseId = {
-          val promiseId: HostApi.PromiseId = HostApi.createPromise()
-          promiseId
-        }
+        def createPromiseId(): Future[HostApi.PromiseId] =
+          HostApi.createPromise()
         ```
     </Tabs.Tab>
     <Tabs.Tab>
         Assuming the `golemcloud/golem_sdk/api` package is imported as `@api`, call the `create_promise` function:
 
         ```moonbit
-        fn create_promise_id() -> @api.PromiseId {
+        async fn create_promise_id() -> @api.PromiseId {
           let promise_id : @api.PromiseId = @api.create_promise()
           promise_id
         }
@@ -214,7 +213,7 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
     ```typescript
     import { completePromise, PromiseId } from "@golemcloud/golem-ts-sdk"
 
-    function completeFromAgent(promiseId: PromiseId): boolean {
+    function completeFromAgent(promiseId: PromiseId): Promise<boolean> {
       const payload = {
         id: "value",
         meta: "data",
@@ -251,13 +250,13 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
         meta: String,
     }
 
-    fn complete_from_agent(promise_id: PromiseId) -> Result<bool, serde_json::Error> {
+    async fn complete_from_agent(promise_id: PromiseId) -> Result<bool, serde_json::Error> {
         let data = Data {
             id: "value".to_string(),
             meta: "data".to_string(),
         };
 
-        complete_promise_json(&promise_id, data)
+        complete_promise_json(&promise_id, data).await
     }
     ```
     </Tabs.Tab>
@@ -266,11 +265,12 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
 
     ```scala
     import golem.HostApi
+    import scala.concurrent.Future
     import zio.blocks.schema.Schema
 
     final case class Data(id: String, meta: String) derives Schema
 
-    def completeFromAgent(promiseId: HostApi.PromiseId): Boolean = {
+    def completeFromAgent(promiseId: HostApi.PromiseId): Future[Boolean] = {
       val payload = Data(id = "value", meta = "data")
       HostApi.completePromiseJson(promiseId, payload)
     }
@@ -285,7 +285,7 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
       meta : String
     } derive(ToJson)
 
-    fn complete_from_agent(promise_id : @api.PromiseId) -> Bool {
+    async fn complete_from_agent(promise_id : @api.PromiseId) -> Bool {
       let payload = Data::{
         id: "value",
         meta: "data",

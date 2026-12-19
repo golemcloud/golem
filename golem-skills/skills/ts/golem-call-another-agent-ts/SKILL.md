@@ -23,7 +23,7 @@ Use the `.client` attached to the agent's **definition** (the value returned by
 import { Counter } from './counter-agent.js';
 
 // Get a handle to the keyed agent of this id record.
-const c1 = Counter.client.upsert({ name: 'my-counter' });
+const c1 = await Counter.client.upsert({ name: 'my-counter' });
 ```
 
 The id argument is the record declared in the target agent's `id: { … }` (for a
@@ -52,8 +52,8 @@ and `.unwrapErr()` rather than catching it as an RPC failure.
 For durable agents, `await Def.client.create(id)` creates a new agent with a new agent
 ID (a UUID) and no key, even when another agent has the same id record. Read its ID
 with `await client.agentId()`, save it, and reconnect later with
-`Def.client.getById(agentId)`. `getById` never creates an agent: an unknown ID
-throws a `not-found` `RemoteCallError`. See the
+`await Def.client.getById(agentId)`. `getById` never creates an agent: an unknown ID
+rejects with a `not-found` `RemoteCallError`. See the
 `golem-multi-instance-agent-ts` skill.
 
 ## Different Component: Generated Guest Client
@@ -104,7 +104,7 @@ durable agent:
 ```typescript
 import { CounterAgent } from 'counter-agent-guest-client';
 
-const counter = CounterAgent.upsert('my-counter');
+const counter = await CounterAgent.upsert('my-counter');
 const count = await counter.increment();
 
 const triggered = await counter.increment.trigger();

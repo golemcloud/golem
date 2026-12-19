@@ -31,8 +31,11 @@ import golem.schema.{
 }
 import golem.schema.wire.{ConcreteCodec, WitSchemaTypeBody, WitSchemaValueNode}
 
+import golem.concurrent.Implicits.global
+
 import java.util.UUID
 import scala.collection.immutable.ListMap
+import scala.concurrent.Future
 import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 import scala.scalajs.js
@@ -50,6 +53,13 @@ import scala.scalajs.js.annotation.JSImport
  * the host: from [[wallet]], from a derivation, or as a value received through
  * an agent or tool invocation. No API turns a [[CardId]], a UUID, a string or
  * other data into a card.
+ *
+ * Every operation except [[Card.release]], [[listModules]] and
+ * [[validateGrant]] returns a `Future`: the host completes it asynchronously.
+ * While [[Card.id]], [[Card.parents]], [[Card.expiresAt]], [[Card.inspect]],
+ * `derive` or [[deriveScope]] borrows a card, the card cannot move: `revoke`,
+ * `install`, [[Card.release]] and sending the card throw until the `Future`
+ * completes. `revoke` and `install` move the card when they are called.
  *
  * Expected failures are returned as `Left(PermissionError)`. Host traps are not
  * converted: the card accessors [[Card.id]], [[Card.parents]] and
@@ -313,32 +323,29 @@ object PermissionsApi {
     /**
      * The identifier of this card. Traps if the host does not know the handle.
      */
-    final def id: CardId =
-      borrow(raw => CardId.fromJs(TypesModule.id(raw)))
+    final def id: Future[CardId] =
+      borrowAsync(raw => TypesModule.id(raw).toFuture).map(CardId.fromJs)
 
     /**
      * The parent identifiers in the derivation graph; for a scope card, its
      * root cards. Traps if the host does not know the handle.
      */
-    final def parents: List[CardId] =
-      borrow(raw => TypesModule.parents(raw).toList.map(CardId.fromJs))
+    final def parents: Future[List[CardId]] =
+      borrowAsync(raw => TypesModule.parents(raw).toFuture).map(_.toList.map(CardId.fromJs))
 
     /**
      * The expiry of the card, if it has a bounded lifespan. For a
      * [[ScopeCard]], the earliest expiry of its root cards. Traps if the host
      * does not know the handle.
      */
-    final def expiresAt: Option[Timestamp] =
-      borrow(raw =>
-        TypesModule
-          .expiresAt(raw)
-          .toOption
-          .map(ts => Timestamp(BigInt(ts.seconds.toString).toLong, ts.nanoseconds.toInt))
+    final def expiresAt: Future[Option[Timestamp]] =
+      borrowAsync(raw => TypesModule.expiresAt(raw).toFuture).map(
+        _.toOption.map(ts => Timestamp(BigInt(ts.seconds.toString).toLong, ts.nanoseconds.toInt))
       )
 
     /** The complete grant lattice of the card. Requires `card:inspect`. */
-    final def inspect(): Either[PermissionError, CardView] =
-      borrow(raw => hostCall(CardViewJs.fromJs(InspectModule.inspectCard(raw))))
+    final def inspect(): Future[Either[PermissionError, CardView]] =
+      asyncHostCall(borrowAsync(raw => InspectModule.inspectCard(raw).toFuture)).map(_.map(CardViewJs.fromJs))
 
     /**
      * Drop the handle without revoking the card. Use it for handles that the
@@ -358,6 +365,18 @@ object PermissionsApi {
       handle
         .withHandle(raw => f(raw.asInstanceOf[JsPermissionCardResource]))
         .getOrElse(throw new IllegalStateException(CARD_MOVED))
+
+    /**
+     * Borrow the raw resource for an asynchronous host call. The card cannot
+     * move until the returned `Future` completes. A moved card gives a failed
+     * `Future`.
+     */
+    private[PermissionsApi] final def borrowAsync[A](f: JsPermissionCardResource => Future[A]): Future[A] =
+      try
+        handle
+          .withHandleAsync(raw => f(raw.asInstanceOf[JsPermissionCardResource]))
+          .getOrElse(Future.failed(new IllegalStateException(CARD_MOVED)))
+      catch { case NonFatal(error) => Future.failed(error) }
   }
 
   /**
@@ -427,21 +446,23 @@ object PermissionsApi {
      * `bounds` are the grants of this card to retain, the negative lists are
      * the denials to add. Requires `card:derive`. This card stays usable.
      */
-    def derive(bounds: Bounds, lifespan: Option[Lifespan] = None): Either[PermissionError, PersistentCard] =
-      borrow(deriveChild(_, bounds, lifespan))
+    def derive(bounds: Bounds, lifespan: Option[Lifespan] = None): Future[Either[PermissionError, PersistentCard]] =
+      deriveChild(this, bounds, lifespan)
 
     /**
      * Revoke this card and every card derived from it. Returns the number of
-     * revoked cards. Requires `card:revoke`. Moves the card, also when the host
-     * returns an error.
+     * revoked cards. Requires `card:revoke`. Moves the card when called, also
+     * when the host returns an error; throws while a pending host call borrows
+     * the card.
      */
-    def revoke(): Either[PermissionError, Long] = revokeCard(handle)
+    def revoke(): Future[Either[PermissionError, Long]] = revokeCard(handle)
 
     /**
      * Install this card into the wallet of `target`. Requires `card:install`.
-     * Moves the card, also when the host returns an error.
+     * Moves the card when called, also when the host returns an error; throws
+     * while a pending host call borrows the card.
      */
-    def install(target: Holder): Either[PermissionError, Unit] = installCard(handle, target)
+    def install(target: Holder): Future[Either[PermissionError, Unit]] = installCard(handle, target)
 
     override def toString: String = "PermissionCard(<opaque>)"
   }
@@ -498,21 +519,23 @@ object PermissionsApi {
      * lists are the denials to add. The host resolves the slot variables of
      * this card for the holder. Requires `card:derive`. This card stays usable.
      */
-    def derive(bounds: Bounds, lifespan: Option[Lifespan] = None): Either[PermissionError, PersistentCard] =
-      borrow(deriveChild(_, bounds, lifespan))
+    def derive(bounds: Bounds, lifespan: Option[Lifespan] = None): Future[Either[PermissionError, PersistentCard]] =
+      deriveChild(this, bounds, lifespan)
 
     /**
      * Revoke this card and every card derived from it. Returns the number of
-     * revoked cards. Requires `card:revoke`. Moves the card, also when the host
-     * returns an error.
+     * revoked cards. Requires `card:revoke`. Moves the card when called, also
+     * when the host returns an error; throws while a pending host call borrows
+     * the card.
      */
-    def revoke(): Either[PermissionError, Long] = revokeCard(handle)
+    def revoke(): Future[Either[PermissionError, Long]] = revokeCard(handle)
 
     /**
      * Install this card into the wallet of `target`. Requires `card:install`.
-     * Moves the card, also when the host returns an error.
+     * Moves the card when called, also when the host returns an error; throws
+     * while a pending host call borrows the card.
      */
-    def install(target: Holder): Either[PermissionError, Unit] = installCard(handle, target)
+    def install(target: Holder): Future[Either[PermissionError, Unit]] = installCard(handle, target)
 
     override def toString: String = "PolymorphicPermissionCard(<opaque>)"
   }
@@ -581,32 +604,49 @@ object PermissionsApi {
   }
 
   private def deriveChild(
-    raw: JsPermissionCardResource,
+    parent: Card,
     bounds: Bounds,
     lifespan: Option[Lifespan]
-  ): Either[PermissionError, PersistentCard] =
-    hostCall(
-      PersistentCard.fromJs(
-        DeriveModule.derive(
-          raw,
-          PatternGrantJs.toJsArray(bounds.lowerPositive),
-          PatternGrantJs.toJsArray(bounds.lowerNegative),
-          PatternGrantJs.toJsArray(bounds.upperPositive),
-          PatternGrantJs.toJsArray(bounds.upperNegative),
-          lifespanToJs(lifespan)
-        )
+  ): Future[Either[PermissionError, PersistentCard]] = {
+    val lowerPositive = PatternGrantJs.toJsArray(bounds.lowerPositive)
+    val lowerNegative = PatternGrantJs.toJsArray(bounds.lowerNegative)
+    val upperPositive = PatternGrantJs.toJsArray(bounds.upperPositive)
+    val upperNegative = PatternGrantJs.toJsArray(bounds.upperNegative)
+    val duration      = lifespanToJs(lifespan)
+    asyncHostCall(
+      parent.borrowAsync(raw =>
+        DeriveModule.derive(raw, lowerPositive, lowerNegative, upperPositive, upperNegative, duration).toFuture
       )
-    )
-
-  private def revokeCard(handle: GuestPermissionCardHandle): Either[PermissionError, Long] = {
-    val raw = take(handle)
-    hostCall(RevokeModule.revokeCard(raw).toLong)
+    ).map(_.map(PersistentCard.fromJs))
   }
 
-  private def installCard(handle: GuestPermissionCardHandle, target: Holder): Either[PermissionError, Unit] = {
+  private def revokeCard(handle: GuestPermissionCardHandle): Future[Either[PermissionError, Long]] = {
+    val raw = take(handle)
+    asyncHostCall(RevokeModule.revokeCard(raw).toFuture).map(_.map(_.toLong))
+  }
+
+  private def installCard(handle: GuestPermissionCardHandle, target: Holder): Future[Either[PermissionError, Unit]] = {
     val jsTarget = Holder.toJs(target)
     val raw      = take(handle)
-    hostCall(WalletModule.installCard(raw, jsTarget))
+    asyncHostCall(WalletModule.installCard(raw, jsTarget).toFuture)
+  }
+
+  /**
+   * Borrow every card in `cards` for one asynchronous host call. Each card is
+   * borrowed before `f` runs, and none can move until the returned `Future`
+   * completes.
+   */
+  private def borrowAllAsync[A](cards: List[Card])(f: js.Array[JsPermissionCardResource] => Future[A]): Future[A] = {
+    val raws                                    = js.Array[JsPermissionCardResource]()
+    def borrowFrom(rest: List[Card]): Future[A] = rest match {
+      case Nil          => f(raws)
+      case card :: tail =>
+        card.borrowAsync { raw =>
+          raws.push(raw)
+          borrowFrom(tail)
+        }
+    }
+    borrowFrom(cards)
   }
 
   private def take(handle: GuestPermissionCardHandle): JsPermissionCardResource =
@@ -646,11 +686,14 @@ object PermissionsApi {
     def card: Card
     private[golem] final def handle: GuestPermissionCardHandle = card.handle
 
-    final def derive(bounds: Bounds, lifespan: Option[Lifespan] = None): Either[PermissionError, PersistentCard] =
-      borrow(deriveChild(_, bounds, lifespan))
+    final def derive(
+      bounds: Bounds,
+      lifespan: Option[Lifespan] = None
+    ): Future[Either[PermissionError, PersistentCard]] =
+      deriveChild(card, bounds, lifespan)
 
-    final def revoke(): Either[PermissionError, Long]                = revokeCard(handle)
-    final def install(target: Holder): Either[PermissionError, Unit] = installCard(handle, target)
+    final def revoke(): Future[Either[PermissionError, Long]]                = revokeCard(handle)
+    final def install(target: Holder): Future[Either[PermissionError, Unit]] = installCard(handle, target)
   }
 
   object PersistentCard {
@@ -793,8 +836,10 @@ object PermissionsApi {
    * wrapped are released, the other handles are dropped unless another card
    * object holds them, and the failure is rethrown.
    */
-  def wallet(): List[WalletCard] = {
-    val entries = WalletModule.selfWallet().toList
+  def wallet(): Future[List[WalletCard]] =
+    WalletModule.selfWallet().toFuture.map(entries => wrapWallet(entries.toList))
+
+  private def wrapWallet(entries: List[JsWalletCard]): List[WalletCard] = {
     entries.find(entry => !WalletCard.witTags.contains(entry.tag)).foreach { unknown =>
       disposeUnheld(entries.map(_.card))
       throw new IllegalStateException(s"unknown wallet-card case: ${unknown.tag}")
@@ -830,54 +875,51 @@ object PermissionsApi {
     catch { case NonFatal(_) => () }
 
   /** The current version of the caller's wallet. */
-  def walletVersion(): WalletVersionToken = {
-    val raw = WalletModule.selfVersion()
-    WalletVersionToken(
-      raw.walletIdHash.toArray.iterator.map(_.toByte).toVector,
-      BigInt(raw.generation.toString)
-    )
-  }
+  def walletVersion(): Future[WalletVersionToken] =
+    WalletModule.selfVersion().toFuture.map { raw =>
+      WalletVersionToken(
+        raw.walletIdHash.toArray.iterator.map(_.toByte).toVector,
+        BigInt(raw.generation.toString)
+      )
+    }
 
   /**
    * Derive a card from the caller's wallet. `bounds` is the complete requested
    * lattice. Requires `card:derive`.
    */
-  def deriveFromWallet(bounds: Bounds, lifespan: Option[Lifespan] = None): Either[PermissionError, PersistentCard] =
-    hostCall(
-      PersistentCard.fromJs(
-        DeriveModule.deriveFromWallet(
+  def deriveFromWallet(
+    bounds: Bounds,
+    lifespan: Option[Lifespan] = None
+  ): Future[Either[PermissionError, PersistentCard]] =
+    asyncHostCall(
+      DeriveModule
+        .deriveFromWallet(
           PatternGrantJs.toJsArray(bounds.lowerPositive),
           PatternGrantJs.toJsArray(bounds.lowerNegative),
           PatternGrantJs.toJsArray(bounds.upperPositive),
           PatternGrantJs.toJsArray(bounds.upperNegative),
           lifespanToJs(lifespan)
         )
-      )
-    )
+        .toFuture
+    ).map(_.map(PersistentCard.fromJs))
 
   /**
    * Derive an invocation-local [[ScopeCard]] from one or more parents, which
    * can be persistent cards and scope cards. `bounds` is the complete requested
-   * lattice. The parents are borrowed and stay usable. Requires `card:derive`.
-   * Bounds must be concrete; the host rejects slots with
-   * [[PermissionError.InvalidPattern]].
+   * lattice. The parents are borrowed until the `Future` completes and stay
+   * usable. Requires `card:derive`. Bounds must be concrete; the host rejects
+   * slots with [[PermissionError.InvalidPattern]].
    */
-  def deriveScope(parents: List[Card], bounds: Bounds): Either[PermissionError, ScopeCard] = {
-    val rawParents = js.Array[JsPermissionCardResource]()
-    parents.foreach(parent => rawParents.push(parent.borrowRaw(_.asInstanceOf[JsPermissionCardResource])))
-    hostCall(
-      new ScopeCard(
-        GuestPermissionCardHandle.fromRaw(
-          DeriveModule.deriveScope(
-            rawParents,
-            PatternGrantJs.toJsArray(bounds.lowerPositive),
-            PatternGrantJs.toJsArray(bounds.lowerNegative),
-            PatternGrantJs.toJsArray(bounds.upperPositive),
-            PatternGrantJs.toJsArray(bounds.upperNegative)
-          )
-        )
+  def deriveScope(parents: List[Card], bounds: Bounds): Future[Either[PermissionError, ScopeCard]] = {
+    val lowerPositive = PatternGrantJs.toJsArray(bounds.lowerPositive)
+    val lowerNegative = PatternGrantJs.toJsArray(bounds.lowerNegative)
+    val upperPositive = PatternGrantJs.toJsArray(bounds.upperPositive)
+    val upperNegative = PatternGrantJs.toJsArray(bounds.upperNegative)
+    asyncHostCall(
+      borrowAllAsync(parents)(raws =>
+        DeriveModule.deriveScope(raws, lowerPositive, lowerNegative, upperPositive, upperNegative).toFuture
       )
-    )
+    ).map(_.map(raw => new ScopeCard(GuestPermissionCardHandle.fromRaw(raw))))
   }
 
   /** Every resource class of the permission kernel, with its verbs. */
@@ -906,6 +948,18 @@ object PermissionsApi {
         }
     }
 
+  private def asyncHostCall[A](call: => Future[A]): Future[Either[PermissionError, A]] = {
+    val started =
+      try call
+      catch { case NonFatal(error) => Future.failed(error) }
+    started.map[Either[PermissionError, A]](Right(_)).recover { case e @ js.JavaScriptException(thrown) =>
+      PermissionError.fromJs(thrown) match {
+        case Some(error) => Left(error)
+        case None        => throw e
+      }
+    }
+  }
+
   private[golem] def dispose(raw: Any): Unit = {
     val symbol   = js.Dynamic.global.Symbol.selectDynamic("dispose")
     val disposer = js.Dynamic.global.Reflect.applyDynamic("get")(raw.asInstanceOf[js.Any], symbol)
@@ -917,15 +971,15 @@ object PermissionsApi {
   @js.native
   @JSImport("golem:permissions/types@0.1.0", JSImport.Namespace)
   private object TypesModule extends js.Object {
-    def id(card: JsPermissionCardResource): JsCardId                                 = js.native
-    def parents(card: JsPermissionCardResource): js.Array[JsCardId]                  = js.native
-    def expiresAt(card: JsPermissionCardResource): js.UndefOr[JsPermissionTimestamp] = js.native
+    def id(card: JsPermissionCardResource): js.Promise[JsCardId]                                 = js.native
+    def parents(card: JsPermissionCardResource): js.Promise[js.Array[JsCardId]]                  = js.native
+    def expiresAt(card: JsPermissionCardResource): js.Promise[js.UndefOr[JsPermissionTimestamp]] = js.native
   }
 
   @js.native
   @JSImport("golem:permissions/inspect@0.1.0", JSImport.Namespace)
   private object InspectModule extends js.Object {
-    def inspectCard(card: JsPermissionCardResource): JsCardView = js.native
+    def inspectCard(card: JsPermissionCardResource): js.Promise[JsCardView] = js.native
   }
 
   @js.native
@@ -938,7 +992,7 @@ object PermissionsApi {
       upperPositiveToRetain: js.Array[JsPatternGrant],
       upperNegativeToAdd: js.Array[JsPatternGrant],
       lifespan: js.UndefOr[JsPermissionDuration]
-    ): JsPersistentCard = js.native
+    ): js.Promise[JsPersistentCard] = js.native
 
     def deriveFromWallet(
       lowerPositive: js.Array[JsPatternGrant],
@@ -946,7 +1000,7 @@ object PermissionsApi {
       upperPositive: js.Array[JsPatternGrant],
       upperNegative: js.Array[JsPatternGrant],
       lifespan: js.UndefOr[JsPermissionDuration]
-    ): JsPersistentCard = js.native
+    ): js.Promise[JsPersistentCard] = js.native
 
     def deriveScope(
       parents: js.Array[JsPermissionCardResource],
@@ -954,21 +1008,21 @@ object PermissionsApi {
       lowerNegative: js.Array[JsPatternGrant],
       upperPositive: js.Array[JsPatternGrant],
       upperNegative: js.Array[JsPatternGrant]
-    ): JsPermissionCardResource = js.native
+    ): js.Promise[JsPermissionCardResource] = js.native
   }
 
   @js.native
   @JSImport("golem:permissions/revoke@0.1.0", JSImport.Namespace)
   private object RevokeModule extends js.Object {
-    def revokeCard(card: JsPermissionCardResource): Double = js.native
+    def revokeCard(card: JsPermissionCardResource): js.Promise[Double] = js.native
   }
 
   @js.native
   @JSImport("golem:permissions/wallet@0.1.0", JSImport.Namespace)
   private object WalletModule extends js.Object {
-    def selfWallet(): js.Array[JsWalletCard]                                = js.native
-    def selfVersion(): JsWalletVersionToken                                 = js.native
-    def installCard(card: JsPermissionCardResource, target: JsHolder): Unit = js.native
+    def selfWallet(): js.Promise[js.Array[JsWalletCard]]                                = js.native
+    def selfVersion(): js.Promise[JsWalletVersionToken]                                 = js.native
+    def installCard(card: JsPermissionCardResource, target: JsHolder): js.Promise[Unit] = js.native
   }
 
   @js.native

@@ -16,10 +16,10 @@ pub(all) struct MethodOnlyAgentClient {
 ///|
 /// Connects to the keyed agent of the constructor input, which the host
 /// creates when it is missing.
-pub fn[C : @schema.IntoSchema] FullAgentClient::upsert(
+pub async fn[C : @schema.IntoSchema] FullAgentClient::upsert(
   type_name : String,
   constructor_input : C,
-) -> FullAgentClient raise ReflectError {
+) -> FullAgentClient {
   {
     transport: Transport::upsert(
       type_name,
@@ -31,10 +31,10 @@ pub fn[C : @schema.IntoSchema] FullAgentClient::upsert(
 ///|
 /// Connects to the existing agent of the type with the given ID. An unknown
 /// ID, or the ID of an agent of another type, raises `Remote(NotFound(_))`.
-pub fn FullAgentClient::get_by_id(
+pub async fn FullAgentClient::get_by_id(
   type_name : String,
   agent_id : @schema.AgentId,
-) -> FullAgentClient raise ReflectError {
+) -> FullAgentClient {
   { transport: Transport::get_by_id(type_name, agent_id), }
 }
 
@@ -75,10 +75,10 @@ pub async fn[C : @schema.IntoSchema] FullAgentClient::create(
 ///|
 /// Addresses an ephemeral agent type: every invocation runs on a new one-shot
 /// instance, whose ID the invocation metadata returns.
-pub fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(
+pub async fn[C : @schema.IntoSchema] FullAgentClient::ephemeral(
   type_name : String,
   constructor_input : C,
-) -> FullAgentClient raise ReflectError {
+) -> FullAgentClient {
   FullAgentClient::upsert(type_name, constructor_input)
 }
 
@@ -95,9 +95,9 @@ pub async fn FullAgentClient::agent_id(
 /// Binds to the existing agent with the given ID. Raises `Discovery` when no
 /// deployed agent type has the type tag of the ID, and `Remote(NotFound(_))`
 /// when no agent has the ID.
-pub fn MethodOnlyAgentClient::bind(
+pub async fn MethodOnlyAgentClient::bind(
   agent_id : @schema.AgentId,
-) -> MethodOnlyAgentClient raise ReflectError {
+) -> MethodOnlyAgentClient {
   guard @agentHost.get_agent_type_by_agent_id(agent_id.to_wit())
     is Some(registered) else {
     raise Discovery("no deployed agent type has the type of agent \{agent_id}")

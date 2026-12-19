@@ -2326,6 +2326,7 @@ mod tests {
                         expected_use: 1,
                         last_credit: 0,
                         last_credit_at: jiff::Timestamp::new(1_700_000_001, 0).unwrap(),
+                        transfer_id: None,
                     }),
                     SchemaValue::PermissionCard(PermissionCardValuePayload {
                         card_id: permission_card_id,

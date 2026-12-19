@@ -301,7 +301,7 @@ fn emit_client(
       "/// Binds the current durable incarnation without creating it or waiting for initialization.\n///\n/// Use this to schedule work on self from inside the constructor. `upsert` reuses\n/// an initialized agent without rerunning its constructor, but waits for an unfinished\n/// constructor. Calling `upsert` on self from that constructor would therefore deadlock.\n///\n/// Scheduled work runs after construction finishes. This does not make awaited\n/// self-calls reentrant or bypass method permissions. A different client type raises\n/// an error. Replay preserves the recorded incarnation.\n",
     )
     buf.write_string(
-      "pub fn \{client}::bind_self() -> \{client} raise {\n  { client: @rpc.AgentClient::bind_self(\"\{type_name}\"), }\n}\n\n",
+      "pub async fn \{client}::bind_self() -> \{client} {\n  { client: @rpc.AgentClient::bind_self(\"\{type_name}\"), }\n}\n\n",
     )
   }
   // upsert
@@ -316,7 +316,7 @@ fn emit_client(
     )
   }
   buf.write_string(
-    "pub fn \{client}::upsert(\{ctor_sig}) -> \{client} raise {\n",
+    "pub async fn \{client}::upsert(\{ctor_sig}) -> \{client} {\n",
   )
   buf.write_string("  let constructor_input = \{ctor_input}\n")
   buf.write_string(
@@ -335,7 +335,7 @@ fn emit_client(
       "/// Connects to the existing agent with the given ID. Never creates an agent: an\n/// unknown ID, or the ID of an agent of another type, raises `RpcError::NotFound`.\n",
     )
     buf.write_string(
-      "pub fn \{client}::get_by_id(agent_id : @schema.AgentId) -> \{client} raise @agentHost.RpcError {\n",
+      "pub async fn \{client}::get_by_id(agent_id : @schema.AgentId) -> \{client} {\n",
     )
     buf.write_string(
       "  let client = @rpc.AgentClient::get_by_id(\"\{type_name}\", agent_id)\n",

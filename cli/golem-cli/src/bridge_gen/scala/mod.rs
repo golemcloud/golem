@@ -1226,23 +1226,26 @@ impl ScalaBridgeGenerator {
         };
 
         writer.line(upsert_doc(self.agent_type.mode));
-        writer.line(format!("def upsert({param_decls}): {remote_name} = {{"));
+        writer.line(format!(
+            "def upsert({param_decls}): {FUTURE}[{remote_name}] ="
+        ));
         writer.indent();
+        writer.line(format!("{FUTURE}.fromTry(_root_.scala.util.Try {{"));
+        writer.indent();
+        writer.line(format!("{encoder}(constructorParameters({invoke_args}))"));
+        writer.dedent();
         writer.line(format!(
-            "val constructorPayload = {encoder}(constructorParameters({invoke_args}))"
+            "}}).flatMap(constructorPayload => {GUEST_AGENT_IDENTITY}.upsert(agentTypeName, constructorPayload))({GUEST_JS_QUEUE})"
         ));
-        writer.line(format!(
-            "{GUEST_AGENT_IDENTITY}.upsert(agentTypeName, constructorPayload) match {{"
-        ));
+        writer.line("  .map {");
         writer.indent();
         writer.line("case _root_.scala.Right(resolved) => bindRemote(resolved)");
         writer.line(format!(
             "case _root_.scala.Left(err) => throw {GUEST_AGENT_RPC_EXCEPTION}(err)"
         ));
         writer.dedent();
-        writer.line("}");
+        writer.line(format!("}}({GUEST_JS_QUEUE})"));
         writer.dedent();
-        writer.line("}");
 
         if self.agent_type.mode == AgentMode::Ephemeral {
             return Ok(());
@@ -1286,11 +1289,11 @@ impl ScalaBridgeGenerator {
 
         writer.line(GET_BY_ID_DOC);
         writer.line(format!(
-            "def getById(agentId: {GUEST_AGENT_ID}): {remote_name} ="
+            "def getById(agentId: {GUEST_AGENT_ID}): {FUTURE}[{remote_name}] ="
         ));
         writer.indent();
         writer.line(format!(
-            "{GUEST_AGENT_IDENTITY}.getById(agentTypeName, agentId) match {{"
+            "{GUEST_AGENT_IDENTITY}.getById(agentTypeName, agentId).map {{"
         ));
         writer.indent();
         writer.line("case _root_.scala.Right(resolved) => bindRemote(resolved)");
@@ -1298,7 +1301,7 @@ impl ScalaBridgeGenerator {
             "case _root_.scala.Left(err) => throw {GUEST_AGENT_RPC_EXCEPTION}(err)"
         ));
         writer.dedent();
-        writer.line("}");
+        writer.line(format!("}}({GUEST_JS_QUEUE})"));
         writer.dedent();
         Ok(())
     }

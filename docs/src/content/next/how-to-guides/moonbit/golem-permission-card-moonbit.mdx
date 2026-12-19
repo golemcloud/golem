@@ -50,6 +50,12 @@ a card that an agent receives. The host keeps the real kind of every card.
 
 The card rows apply to both `PermissionCard` and `PolymorphicPermissionCard`.
 
+Every operation except `drop`, `is_moved`, `drop_all`, `list_modules` and `validate_grant` is an
+`async fn`, because its host import is asynchronous; call it from an `async` agent method. While
+`id`, `parents`, `expires_at`, `inspect`, `derive_child` or `derive_scope` is pending it borrows its
+cards: moving or dropping a card meanwhile aborts the invocation. `revoke` and `install` move the
+card when they are called.
+
 `derive` is a MoonBit keyword, so the card method is `derive_child`.
 
 Persistent derivation returns `PersistentCard`, with `Concrete(PermissionCard)` and
@@ -75,13 +81,19 @@ wallet; a card that you derived, or received as an agent or tool value, fails th
 `NotPermitted`.
 
 Expected failures raise `@permissions.PermissionError` (one case per WIT `permission-error` case,
-with `kind()` and `message()`). `inspect`, `derive_child`, `derive_scope` and `install` on a card
+with `kind()` and `message()`). The async operations declare the general `Error`, because a
+cancelled host call also raises; their refusals are `PermissionError` values, which a `catch`
+matches as `@permissions.PermissionError::NotPermitted(message)` and so on. `inspect`,
+`derive_child`, `derive_scope` and `install` on a card
 that is revoked or expired raise `CardRevoked` or `CardExpired`, so `inspect` detects revocation.
 Host traps stay traps: `id`, `parents` and `expires_at` trap on an unknown handle, and on a card
 that is revoked or expired.
 
 ```moonbit
-pub fn MyAgent::delegate(self : Self, target : @types.AgentId) -> Result[UInt, String] {
+pub async fn MyAgent::delegate(
+  self : Self,
+  target : @types.AgentId,
+) -> Result[UInt, String] {
   ignore(self)
   let grant : @permissions.PatternGrant = {
     class: "card",

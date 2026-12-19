@@ -115,18 +115,18 @@ pub fn get_remote_client_for_type(
     let upsert_impl = if construction_fallible {
         quote! {
             #[doc = #upsert_doc]
-            pub fn #upsert_method_ident(#(#constructor_data_value_param_defs,)*) -> Result<Self, golem_rust::GolemReflectError> {
+            pub async fn #upsert_method_ident(#(#constructor_data_value_param_defs,)*) -> Result<Self, golem_rust::GolemReflectError> {
                 #encode_constructor
-                let wasm_rpc = golem_rust::agentic::__upsert_agent(#type_name, #constructor_tree)?;
+                let wasm_rpc = golem_rust::agentic::__upsert_agent(#type_name, #constructor_tree).await?;
                 Ok(#new_client)
             }
         }
     } else {
         quote! {
             #[doc = #upsert_doc]
-            pub fn #upsert_method_ident(#(#constructor_data_value_param_defs,)*) -> Self {
+            pub async fn #upsert_method_ident(#(#constructor_data_value_param_defs,)*) -> Self {
                 #encode_constructor
-                let wasm_rpc = golem_rust::agentic::__upsert_agent_or_panic(#type_name, #constructor_tree);
+                let wasm_rpc = golem_rust::agentic::__upsert_agent_or_panic(#type_name, #constructor_tree).await;
                 #new_client
             }
         }
@@ -182,8 +182,8 @@ pub fn get_remote_client_for_type(
             /// Connects to the existing agent of this type with the given ID. Never creates the
             /// agent: an unknown ID, or the ID of an agent of another type, is
             /// [`golem_rust::GolemReflectError::RemoteNotFound`].
-            pub fn #get_by_id_method_ident(agent_id: &golem_rust::AgentId) -> Result<Self, golem_rust::GolemReflectError> {
-                let wasm_rpc = golem_rust::agentic::__get_agent_by_id(#type_name, agent_id)?;
+            pub async fn #get_by_id_method_ident(agent_id: &golem_rust::AgentId) -> Result<Self, golem_rust::GolemReflectError> {
+                let wasm_rpc = golem_rust::agentic::__get_agent_by_id(#type_name, agent_id).await?;
                 Ok(#new_client)
             }
         }
@@ -209,8 +209,8 @@ pub fn get_remote_client_for_type(
             /// Scheduled work runs after construction finishes. This does not make awaited
             /// self-calls reentrant or bypass method permissions. A different client type
             /// returns an error. Replay preserves the recorded incarnation.
-            pub fn #bind_self_ident() -> Result<Self, golem_rust::GolemReflectError> {
-                let wasm_rpc = golem_rust::agentic::__bind_self(#type_name)?;
+            pub async fn #bind_self_ident() -> Result<Self, golem_rust::GolemReflectError> {
+                let wasm_rpc = golem_rust::agentic::__bind_self(#type_name).await?;
                 Ok(#new_client)
             }
         }

@@ -14,7 +14,7 @@ The `#[agent_definition]` macro auto-generates a `<AgentName>Client` type for ea
 Use `<AgentName>Client::upsert(...)` with the target agent's constructor parameters:
 
 ```rust
-let counter = CounterAgentClient::upsert("my-counter".to_string());
+let counter = CounterAgentClient::upsert("my-counter".to_string()).await;
 ```
 
 `upsert` connects to the **keyed** agent of these constructor parameters. If the agent does not exist yet, `upsert` creates it and returns after its initialization. If it already exists, you get a handle to the existing instance, and its constructor does not run again.
@@ -23,7 +23,7 @@ To connect to an existing agent by its agent ID (a UUID that Golem issues), use 
 
 ```rust
 let id: golem_rust::AgentId = counter.agent_id().await?;
-let same = CounterAgentClient::get_by_id(&id)?;
+let same = CounterAgentClient::get_by_id(&id).await?;
 ```
 
 ## Awaited Call

@@ -51,7 +51,7 @@ async fn invocation_commands_get_list_and_cancel(_tracing: &Tracing) {
             panic!("constructor rejected");
         }
         if name == "blocked-constructor" {
-            let promise = golem_rust::create_promise();
+            let promise = golem_rust::create_promise().await;
             golem_rust::await_promise(&promise).await;
         }
         Self {

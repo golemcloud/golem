@@ -21,8 +21,8 @@ import {
   getReflectedAgentType,
 } from '@golemcloud/golem-ts-sdk';
 
-const available = getAllAgentTypes();
-const counterType = getReflectedAgentType('CounterAgent');
+const available = await getAllAgentTypes();
+const counterType = await getReflectedAgentType('CounterAgent');
 
 if (!counterType) {
   throw new Error('CounterAgent is not visible in this environment');
@@ -63,7 +63,7 @@ Use the reflected type's client factory just like a typed definition factory,
 then select the method by name:
 
 ```typescript
-const counter = counterType.client.upsert({ name: 'main' });
+const counter = await counterType.client.upsert({ name: 'main' });
 const invocation = await counter.method('add').invoke({ by: 5 });
 
 console.log(invocation.value);
@@ -114,14 +114,14 @@ const PingClient = defineAgentClient({
   },
 });
 
-const client = PingClient.getById(existingAgentId);
+const client = await PingClient.getById(existingAgentId);
 const result = await client.ping();
 ```
 
 A method-only client contains only `methods`; it cannot declare `name`,
 `id`, `config`, or `mode`. It performs no discovery and uses durable result
 semantics. An ID whose type tag names no deployed agent type, an ephemeral agent
-type, or an unknown agent throws a `not-found` `RemoteCallError`.
+type, or an unknown agent rejects with a `not-found` `RemoteCallError`.
 `AgentId.parse` checks only the text form and throws a `TypeError` for text that
 is not a UUID.
 
@@ -144,18 +144,18 @@ const CounterClient = defineAgentClient({
   },
 });
 
-const counter = CounterClient.client.upsert({ name: 'main' });
+const counter = await CounterClient.client.upsert({ name: 'main' });
 const first = await counter.echo({ message: 'from Zod' });
 
 const agentId = await counter.agentId();
-const same = CounterClient.client.getById(agentId);
+const same = await CounterClient.client.getById(agentId);
 const second = await same.echo({ message: 'by ID' });
 ```
 
 The factories validate and pack constructor fields through the caller's
 schema library before opening RPC. `getById` connects only to an agent of the
 declared agent type; an unknown ID, or the ID of an agent of another type,
-throws a `not-found` `RemoteCallError`. For infrastructure that already
+rejects with a `not-found` `RemoteCallError`. For infrastructure that already
 owns a Golem `SchemaValue` for the constructor, use the reflected factory's
 `upsertValue(value)` or `createValue(value, options)`; record fields must be in
 the target constructor's declared order. When runtime metadata is available,
@@ -169,19 +169,19 @@ ID and bind it:
 ```typescript
 import { AgentId, getAgentTypeByAgentId } from '@golemcloud/golem-ts-sdk';
 
-function bindExisting(agentId: AgentId) {
-  const reflected = getAgentTypeByAgentId(agentId);
+async function bindExisting(agentId: AgentId) {
+  const reflected = await getAgentTypeByAgentId(agentId);
   if (!reflected || reflected.mode !== 'durable') {
     throw new Error('No deployed durable agent type has the type tag of this ID');
   }
-  return reflected.client.getById(agentId);
+  return await reflected.client.getById(agentId);
 }
 ```
 
 `getAgentTypeByAgentId` reads the agent type from the type tag of the ID. It
 does not check that the agent exists, and returns `undefined` when no deployed
-agent type has that tag. `getById` never creates the agent: an unknown ID throws
-a `not-found` `RemoteCallError`. `AgentId.parse(text)` is the strict local
+agent type has that tag. `getById` never creates the agent: an unknown ID rejects
+with a `not-found` `RemoteCallError`. `AgentId.parse(text)` is the strict local
 operation when malformed ID text must be reported. Use
 `DynamicAgentClient.getById(agentId)` only for lifecycle-free
 infrastructure that already holds schema-native values and intentionally
@@ -196,20 +196,20 @@ without a key; only its ID reaches it again:
 ```typescript
 const created = await counterType.client.create({ name: 'main' });
 const createdId = await created.agentId();
-const again = counterType.client.getById(createdId);
+const again = await counterType.client.getById(createdId);
 ```
 
 For an ephemeral reflected type, only `upsert` and `upsertValue` are available;
-`create` rejects with a `TypeError`, and `getById` and the client's `agentId()`
-throw one. Each invocation returns its allocated one-shot identity in metadata:
+`create` and `getById` reject with a `TypeError`, and the client's `agentId()`
+throws one. Each invocation returns its allocated one-shot identity in metadata:
 
 ```typescript
-const requestType = getReflectedAgentType('RequestAgent');
+const requestType = await getReflectedAgentType('RequestAgent');
 if (!requestType || requestType.mode !== 'ephemeral') {
   throw new Error('RequestAgent must be ephemeral');
 }
 
-const request = requestType.client.upsert({ route: 'summarize' });
+const request = await requestType.client.upsert({ route: 'summarize' });
 
 const result = await request.method('run').invoke({ text: 'hello' });
 console.log(result.metadata.agentId, result.metadata.invocationId.toString());
@@ -232,13 +232,14 @@ In Normal RPC and caller-defined static inputs, declare optional fields with the
 ```typescript
 import { getReflectedAgentType } from '@golemcloud/golem-ts-sdk';
 
-const type = getReflectedAgentType('SearchAgent');
+const type = await getReflectedAgentType('SearchAgent');
 const search = type?.method('search');
 if (!type || !search || type.mode !== 'durable') throw new Error('SearchAgent.search unavailable');
 
 const checked = search.input.validateJson({ query: 'golem' });
 if (!checked.success) throw new Error(JSON.stringify(checked.issues));
-const result = await type.client.upsert({ tenant: 'docs' }).method('search').invoke({
+const client = await type.client.upsert({ tenant: 'docs' });
+const result = await client.method('search').invoke({
   query: 'golem',
 });
 console.log(result.value);
@@ -255,9 +256,9 @@ Withdraw an awaited agent call with `AbortSignal`: an abort before the invocatio
 ```typescript
 import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-sdk';
 
-const type = getReflectedAgentType('CounterAgent');
+const type = await getReflectedAgentType('CounterAgent');
 if (!type || type.mode !== 'durable') throw new Error('CounterAgent unavailable');
-const client = type.client.upsert({ name: 'main' });
+const client = await type.client.upsert({ name: 'main' });
 const add = client.method('add');
 const abort = new AbortController();
 
@@ -290,7 +291,7 @@ import {
 } from '@golemcloud/golem-ts-sdk';
 
 async function callDynamically() {
-  const type = getReflectedAgentType('SearchAgent');
+  const type = await getReflectedAgentType('SearchAgent');
   const method = type?.method('search');
   if (!type || type.mode !== 'durable' || !method) {
     throw new Error('SearchAgent.search is unavailable');
@@ -301,8 +302,9 @@ async function callDynamically() {
   if (!inputCheck.success) throw new Error(JSON.stringify(inputCheck.issues));
 
   try {
-    const id = await type.client.upsert({ tenant: 'docs' }).agentId();
-    const dynamic = DynamicAgentClient.getById(id);
+    const client = await type.client.upsert({ tenant: 'docs' });
+    const id = await client.agentId();
+    const dynamic = await DynamicAgentClient.getById(id);
     const result = await dynamic.method(method.name).invokeValue(input);
     if (!method.output || result.value === undefined) {
       throw new Error('search returned an unexpected unit result');

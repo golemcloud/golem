@@ -46,7 +46,7 @@ export const DurableStreamsLive = Layer.succeed(
     makeReader: (options, auth) =>
       Effect.map(
         scopedAttempt(
-          () => new Host.DurableStreamReader(options, auth),
+          () => Host.DurableStreamReader.open(options, auth),
           (reader, request: Host.DurableStreamReadRequest) => reader.read(request),
         ),
         (read) => ({ read }),
@@ -54,7 +54,7 @@ export const DurableStreamsLive = Layer.succeed(
     makeWriter: (options, auth) =>
       Effect.map(
         scopedAttempt(
-          () => new Host.DurableStreamWriter(options, auth),
+          () => Host.DurableStreamWriter.open(options, auth),
           (writer, request: Host.DurableStreamAppendRequest) => writer.append(request),
         ),
         (append) => ({ append }),
@@ -64,13 +64,14 @@ export const DurableStreamsLive = Layer.succeed(
 
 // WIT async methods borrow their resource until their Promise settles. Effect interruption
 // stops waiting, not the HTTP attempt: scope exit must defer drop while any borrow is live.
+// Opening is part of the uninterruptible acquisition, so an opened resource always has its
+// release registered.
 const scopedAttempt = <Resource extends object, Request, Response>(
-  make: () => Resource,
+  make: () => Promise<Resource>,
   run: (resource: Resource, request: Request) => Promise<Response>,
 ) =>
   Effect.acquireRelease(
-    Effect.sync(() => {
-      const resource = make()
+    Effect.map(Effect.promise(make), (resource) => {
       let active = 0
       let released = false
       const dispose = () => {

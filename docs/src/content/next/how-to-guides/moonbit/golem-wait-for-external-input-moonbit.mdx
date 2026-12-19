@@ -10,9 +10,9 @@ All functions are in the `@api` package of the Golem MoonBit SDK:
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `@api.create_promise` | `() -> PromiseId` | Creates a new promise and returns its ID |
+| `@api.create_promise` | `async () -> PromiseId` | Creates a new promise and returns its ID |
 | `@api.await_promise` | `async (PromiseId) -> Bytes` | Suspends until the promise is completed |
-| `@api.complete_promise` | `(PromiseId, Bytes) -> Bool` | Completes a promise with a byte payload |
+| `@api.complete_promise` | `async (PromiseId, Bytes) -> Bool` | Completes a promise with a byte payload |
 | `@api.get_promise` | `(PromiseId) -> PromiseResult` | Gets an owned handle for async result retrieval |
 
 ## Usage Pattern
@@ -31,6 +31,8 @@ let data : Bytes = @api.await_promise(promise_id)
 ```
 
 ### 2. Complete a Promise from Another Agent
+
+Run completion inside an `async fn` too.
 
 ```moonbit
 let payload = "approved"

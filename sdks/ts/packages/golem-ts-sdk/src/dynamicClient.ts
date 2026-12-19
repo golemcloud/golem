@@ -56,8 +56,8 @@ export class DynamicAgentClient implements DynamicAgentClientSurface {
    * creates the agent: an ID whose tag names no deployed agent type, or an unknown agent, throws
    * a `not-found` {@link RemoteCallError}.
    */
-  static getById(agentId: AgentId): DynamicAgentClient {
-    const registered = getAgentTypeByAgentId(AgentId.toWit(agentId));
+  static async getById(agentId: AgentId): Promise<DynamicAgentClient> {
+    const registered = await getAgentTypeByAgentId(AgentId.toWit(agentId));
     if (registered === undefined) {
       throw new RemoteCallError(`Failed to connect to remote agent ${agentId.toString()}`, {
         tag: 'not-found',
@@ -66,7 +66,7 @@ export class DynamicAgentClient implements DynamicAgentClientSurface {
     }
     return new DynamicAgentClient(
       agentId,
-      getRemoteAgentById(registered.agentType.typeName, agentId),
+      await getRemoteAgentById(registered.agentType.typeName, agentId),
     );
   }
 

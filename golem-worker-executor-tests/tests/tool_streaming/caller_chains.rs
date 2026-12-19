@@ -620,14 +620,12 @@ async fn a_tools_start_up_code_reads_the_tool_calls_caller(
     Ok(())
 }
 
-/// A middleware's start-up code runs while the middleware's Store starts the component, under the
-/// tool call's invocation. Its calls carry the same identity as the calls of the middleware's body:
-/// the user as the original caller and the wrapped tool as the immediate caller. Each of the two
-/// calls creates a report agent, which records the caller of its creation. The middleware is built
-/// with Rust 1.100 or newer, which runs its constructors while the component starts.
+/// A middleware runs under the tool call's invocation, so the calls of its body carry the user as
+/// the original caller and the wrapped tool as the immediate caller. The body creates a report
+/// agent, which records the caller of its creation.
 #[test]
 #[timeout("3m")]
-async fn a_middlewares_start_up_code_calls_out_as_the_wrapped_tool(
+async fn a_middleware_calls_out_as_the_wrapped_tool(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
@@ -635,7 +633,7 @@ async fn a_middlewares_start_up_code_calls_out_as_the_wrapped_tool(
     #[tagged_as("bash")] bash: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    // The Rust middleware component calls out only in the Stores of this agent.
+    // The Rust middleware calls out only in the Stores of this agent.
     const AGENT: &str = "middleware-outgoing-identity";
     let harness = ChainHarness::start_with_middleware(
         last_unique_id,
@@ -650,18 +648,19 @@ async fn a_middlewares_start_up_code_calls_out_as_the_wrapped_tool(
 
     harness.run_mode(AGENT, &user, "caller").await?;
 
-    let expected = with_immediate(&user, harness.streaming_tool());
-    for report in [format!("{AGENT}-start-up"), format!("{AGENT}-body")] {
-        let recorded = harness
-            .executor
-            .recorded_callers(&harness.report_agent(&report).agent_id)
-            .await;
-        let created = recorded
-            .iter()
-            .find(|(operation, _)| operation == "create")
-            .map(|(_, caller)| caller);
-        assert_eq!(created, Some(&expected), "{report}: {recorded:?}");
-    }
+    let recorded = harness
+        .executor
+        .recorded_callers(&harness.report_agent(&format!("{AGENT}-body")).agent_id)
+        .await;
+    let created = recorded
+        .iter()
+        .find(|(operation, _)| operation == "create")
+        .map(|(_, caller)| caller);
+    assert_eq!(
+        created,
+        Some(&with_immediate(&user, harness.streaming_tool())),
+        "{recorded:?}"
+    );
     Ok(())
 }
 

@@ -117,14 +117,14 @@ const result = await withReservation(token, 4000n, async (reservation) => {
 
 For finer control, use `reserve` and `commit` directly:
 
-`token.reserve(amount)` returns a `Result<Reservation, FailedReservation>`. Inspect it with `.isOk()` / `.isErr()` and read the value with `.unwrap()` / `.unwrapErr()`:
+`token.reserve(amount)` returns a `Promise<Result<Reservation, FailedReservation>>`. Await it, then inspect the result with `.isOk()` / `.isErr()` and read the value with `.unwrap()` / `.unwrapErr()`. `reservation.commit(used)` returns a `Promise<void>`; await it too. Both operations yield to other guest tasks while waiting. Token creation, split, and merge remain synchronous:
 
 ```typescript
-const reservationResult = token.reserve(100n);
+const reservationResult = await token.reserve(100n);
 if (reservationResult.isOk()) {
   const reservation = reservationResult.unwrap();
   const result = doWork();
-  reservation.commit(BigInt(result.actualUsage));
+  await reservation.commit(BigInt(result.actualUsage));
 } else {
   console.warn("Quota unavailable:", reservationResult.unwrapErr());
 }

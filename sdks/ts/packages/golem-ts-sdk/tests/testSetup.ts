@@ -32,19 +32,19 @@ function makeWasmRpc() {
 
 const MockWasmRpc = Object.assign(vi.fn(), {
   bindSelf: vi.fn(),
-  upsert: vi.fn(makeWasmRpc),
-  getById: vi.fn(makeWasmRpc),
+  upsert: vi.fn(async () => makeWasmRpc()),
+  getById: vi.fn(async () => makeWasmRpc()),
   create: vi.fn(async () => ({ client: makeWasmRpc(), agentId: MOCK_REMOTE_AGENT_ID })),
 });
 
 vi.mock('golem:agent/durable-streams@2.0.0', () => ({
-  DurableStreamReader: vi.fn(),
-  DurableStreamWriter: vi.fn(),
+  DurableStreamReader: { open: vi.fn() },
+  DurableStreamWriter: { open: vi.fn() },
 }));
 
 vi.mock('golem:agent/host@2.0.0', () => ({
-  getAllAgentTypes: vi.fn(() => []),
-  getAgentType: vi.fn((agentTypeName: string) => {
+  getAllAgentTypes: vi.fn(async () => []),
+  getAgentType: vi.fn(async (agentTypeName: string) => {
     if (agentTypeName === 'FooAgent') {
       const agentType = AgentTypeRegistry.get(new AgentClassName('FooAgent'));
       if (!agentType) {
@@ -54,7 +54,7 @@ vi.mock('golem:agent/host@2.0.0', () => ({
     }
     return undefined;
   }),
-  getAgentTypeByAgentId: vi.fn(() => undefined),
+  getAgentTypeByAgentId: vi.fn(async () => undefined),
   lookupAgentId: vi.fn(() => undefined),
   getConfigValue: vi.fn(() => {
     throw new Error('getConfigValue is not mocked in this test setup');
@@ -123,7 +123,7 @@ vi.mock('golem:core/types@2.0.0', () => ({
 }));
 
 vi.mock('golem:api/host@1.5.0', () => ({
-  getSelfMetadata: vi.fn(() => ({
+  getSelfMetadata: vi.fn(async () => ({
     agentId: { uuid: { highBits: 0x00000007_0000_8000n, lowBits: 0x8000_0000_0000_0001n } },
     agentTypeName: 'TestAgent',
     fingerprint: { highBits: 0n, lowBits: 3n },

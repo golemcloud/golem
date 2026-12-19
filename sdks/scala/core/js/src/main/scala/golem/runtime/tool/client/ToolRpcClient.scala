@@ -59,12 +59,12 @@ object ToolRpcClient {
     commandPath: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream]
-  ): Either[ToolRpcFailure, Unit] =
+  ): Future[Either[ToolRpcFailure, Unit]] =
     try new JsToolRpcTransport(ToolHostApi.RawToolRpc.create(toolName)).trigger(commandPath, input, stdin)
     catch {
-      case js.JavaScriptException(error)      => Left(ToolHostApi.decodeRpcFailure(error))
+      case js.JavaScriptException(error)      => Future.successful(Left(ToolHostApi.decodeRpcFailure(error)))
       case scala.util.control.NonFatal(error) =>
-        Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
+        Future.successful(Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage))))
     }
 
   def wireTransport(toolName: String): WireToolRpcTransport =
@@ -82,7 +82,7 @@ object ToolRpcClient {
 private[golem] final class JsWireToolRpcTransport(
   rpc: ToolHostApi.RawToolRpc,
   encode: WitTypedSchemaValue => Future[JsTypedSchemaValue] = SchemaWireInterop.typedToJsAsync,
-  createOutput: () => (ToolHostApi.RawToolOutput, ToolHostApi.RawByteStream) = () => ToolHostApi.createOutput()
+  createOutput: () => Future[(ToolHostApi.RawToolOutput, ToolHostApi.RawByteStream)] = () => ToolHostApi.createOutput()
 ) extends WireToolRpcTransport {
   private implicit val ec: scala.concurrent.ExecutionContext = ToolInvokerRuntime.executionContext
 
@@ -95,54 +95,67 @@ private[golem] final class JsWireToolRpcTransport(
   ): Either[WireToolRpcFailure, WireToolRpcStarted] = {
     val lease = new ToolResultObserver[Either[WireToolRpcFailure, WireToolInvokeResult]]
     try {
-      val stdoutEndpoints = if (stdout) Some(createOutput()) else None
-      val stderrEndpoints = if (stderr) Some(createOutput()) else None
-      val stdoutStream    = stdoutEndpoints.map(e => new JsToolInputStream(e._2))
-      val stderrStream    = stderrEndpoints.map(e => new JsToolInputStream(e._2))
+      // The host creates each endpoint in turn; the returned streams read once it exists.
+      val stdoutEndpoints = ToolRpcEndpoints.output(stdout, Future.successful(()), createOutput)
+      val stderrEndpoints = ToolRpcEndpoints.output(stderr, stdoutEndpoints, createOutput)
+      val stdoutStream    = ToolRpcEndpoints.stream(stdout, stdoutEndpoints)
+      val stderrStream    = ToolRpcEndpoints.stream(stderr, stderrEndpoints)
       val pumpTransport   = new JsToolRpcTransport(rpc)
-      val encoded         = encode(input).recoverWith { case error =>
+      val encoded         = stderrEndpoints.flatMap(_ => encode(input)).recoverWith { case error =>
         Future.sequence((stdoutStream.toList ++ stderrStream.toList).map(_.close())).flatMap(_ => Future.failed(error))
       }
-      val result = encoded.flatMap { jsInput =>
-        val stdinEndpoints = stdin.map(_ => ToolHostApi.createStdin())
-        stdinEndpoints.foreach { case (writer, _, closed) => pumpTransport.pump(stdin.get, writer, closed) }
-        val started = rpc.asyncInvokeAndAwait(
-          commandPath.toJSArray,
-          jsInput,
-          stdinEndpoints.map(_._2).orUndefined,
-          stdoutEndpoints.map(_._1).orUndefined,
-          stderrEndpoints.map(_._1).orUndefined
-        )
-        lease.observe(started)(
-          value => Right(WireToolInvokeResult(value.result.toOption.map(SchemaWireInterop.typedFromJs))),
-          {
-            case js.JavaScriptException(error) => Left(ToolHostApi.decodeWireRpcFailure(error))
-            case scala.util.control.NonFatal(error)
-                if !error.isInstanceOf[java.util.concurrent.CancellationException] =>
-              Left(
-                WireToolRpcFailure.ProtocolError(s"failed to decode tool result: ${String.valueOf(error.getMessage)}")
-              )
-            case error => throw error
-          },
-          {
-            case Right(_) | Left(WireToolRpcFailure.RemoteToolError(_)) => true
-            case _                                                      => false
-          },
-          {
-            case Right(result) =>
-              result.result.foreach(value => SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(value).value))
-            case Left(WireToolRpcFailure.RemoteToolError(error)) =>
-              SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(error.payload).value)
-            case _ => ()
-          }
-        )
-      }.recover {
+      val result = for {
+        jsInput        <- encoded
+        stdoutTarget   <- stdoutEndpoints
+        stderrTarget   <- stderrEndpoints
+        stdinEndpoints <- ToolRpcEndpoints.stdin(stdin)
+        started        <- {
+          stdinEndpoints.foreach { case (writer, _, closed) => pumpTransport.pump(stdin.get, writer, closed) }
+          FutureInterop.fromPromise(
+            rpc.asyncInvokeAndAwait(
+              commandPath.toJSArray,
+              jsInput,
+              stdinEndpoints.map(_._2).orUndefined,
+              stdoutTarget.map(_._1).orUndefined,
+              stderrTarget.map(_._1).orUndefined
+            )
+          )
+        }
+        observed <- lease.observe(started)(
+                      value => Right(WireToolInvokeResult(value.result.toOption.map(SchemaWireInterop.typedFromJs))),
+                      {
+                        case js.JavaScriptException(error) => Left(ToolHostApi.decodeWireRpcFailure(error))
+                        case scala.util.control.NonFatal(error)
+                            if !error.isInstanceOf[java.util.concurrent.CancellationException] =>
+                          Left(
+                            WireToolRpcFailure.ProtocolError(
+                              s"failed to decode tool result: ${String.valueOf(error.getMessage)}"
+                            )
+                          )
+                        case error => throw error
+                      },
+                      {
+                        case Right(_) | Left(WireToolRpcFailure.RemoteToolError(_)) => true
+                        case _                                                      => false
+                      },
+                      {
+                        case Right(result) =>
+                          result.result.foreach(value =>
+                            SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(value).value)
+                          )
+                        case Left(WireToolRpcFailure.RemoteToolError(error)) =>
+                          SchemaWire.releaseOwned(SchemaWire.typedSchemaValueFromWit(error.payload).value)
+                        case _ => ()
+                      }
+                    )
+      } yield observed
+      val settled = result.recover {
         case scala.util.control.NonFatal(error)
             if !error.isInstanceOf[java.util.concurrent.CancellationException] && !error
               .isInstanceOf[ToolResultDetached] =>
           Left(WireToolRpcFailure.ProtocolError(s"failed to encode tool input: ${String.valueOf(error.getMessage)}"))
       }
-      result.onComplete(lease.complete)
+      settled.onComplete(lease.complete)
       Right(
         WireToolRpcStarted(
           stdoutStream,
@@ -186,50 +199,59 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
       case Left(failure) =>
         Left(failure)
       case Right(jsInput) =>
-        try {
-          val stdinEndpoints  = stdin.map(_ => ToolHostApi.createStdin())
-          val stdoutEndpoints = if (stdout) Some(ToolHostApi.createOutput()) else None
-          val stderrEndpoints = if (stderr) Some(ToolHostApi.createOutput()) else None
-          stdinEndpoints.foreach { case (writer, _, closed) => pump(stdin.get, writer, closed) }
-          val observer = rpc.asyncInvokeAndAwait(
-            commandPath.toJSArray,
-            jsInput,
-            stdinEndpoints.map(_._2).orUndefined,
-            stdoutEndpoints.map(_._1).orUndefined,
-            stderrEndpoints.map(_._1).orUndefined
-          )
-          val lease = new ToolResultObserver[Either[ToolRpcFailure, ToolInvokeResult]]
-          Right(
-            ToolRpcStarted(
-              stdoutEndpoints.map(e => new JsToolInputStream(e._2)),
-              stderrEndpoints.map(e => new JsToolInputStream(e._2)),
-              lease.observe(observer)(
-                decodeResult,
-                {
-                  case js.JavaScriptException(error) => Left(ToolHostApi.decodeRpcFailure(error))
-                  case error                         => throw error
-                },
-                {
-                  case Right(_) | Left(ToolRpcFailure.RemoteToolError(_)) => true
-                  case _                                                  => false
-                },
-                {
-                  case Right(result)                                                                               => result.result.foreach(value => SchemaWire.releaseOwned(value.value))
-                  case Left(ToolRpcFailure.RemoteToolError(golem.tool.ToolInvokeError.UnknownToolError(_, value))) =>
-                    SchemaWire.releaseOwned(value.value)
-                  case Left(ToolRpcFailure.RemoteToolError(golem.tool.ToolInvokeError.Tool(value))) =>
-                    SchemaWire.releaseOwned(value.value)
-                  case _ => ()
-                }
-              ),
-              () => lease.cancel(),
-              () => lease.detach()
+        val lease           = new ToolResultObserver[Either[ToolRpcFailure, ToolInvokeResult]]
+        val stdinEndpoints  = ToolRpcEndpoints.stdin(stdin)
+        val stdoutEndpoints = ToolRpcEndpoints.output(stdout, stdinEndpoints, () => ToolHostApi.createOutput())
+        val stderrEndpoints = ToolRpcEndpoints.output(stderr, stdoutEndpoints, () => ToolHostApi.createOutput())
+        val result          = for {
+          stdinTarget  <- stdinEndpoints
+          stdoutTarget <- stdoutEndpoints
+          stderrTarget <- stderrEndpoints
+          observer     <- {
+            stdinTarget.foreach { case (writer, _, closed) => pump(stdin.get, writer, closed) }
+            FutureInterop.fromPromise(
+              rpc.asyncInvokeAndAwait(
+                commandPath.toJSArray,
+                jsInput,
+                stdinTarget.map(_._2).orUndefined,
+                stdoutTarget.map(_._1).orUndefined,
+                stderrTarget.map(_._1).orUndefined
+              )
             )
+          }
+          observed <- lease.observe(observer)(
+                        decodeResult,
+                        {
+                          case js.JavaScriptException(error) => Left(ToolHostApi.decodeRpcFailure(error))
+                          case error                         => throw error
+                        },
+                        {
+                          case Right(_) | Left(ToolRpcFailure.RemoteToolError(_)) => true
+                          case _                                                  => false
+                        },
+                        {
+                          case Right(result) => result.result.foreach(value => SchemaWire.releaseOwned(value.value))
+                          case Left(
+                                ToolRpcFailure.RemoteToolError(golem.tool.ToolInvokeError.UnknownToolError(_, value))
+                              ) =>
+                            SchemaWire.releaseOwned(value.value)
+                          case Left(ToolRpcFailure.RemoteToolError(golem.tool.ToolInvokeError.Tool(value))) =>
+                            SchemaWire.releaseOwned(value.value)
+                          case _ => ()
+                        }
+                      )
+        } yield observed
+        result.recover { case js.JavaScriptException(error) => Left(ToolHostApi.decodeRpcFailure(error)) }
+          .onComplete(lease.complete)
+        Right(
+          ToolRpcStarted(
+            ToolRpcEndpoints.stream(stdout, stdoutEndpoints),
+            ToolRpcEndpoints.stream(stderr, stderrEndpoints),
+            lease.result,
+            () => lease.cancel(),
+            () => lease.detach()
           )
-        } catch {
-          case js.JavaScriptException(e) =>
-            Left(ToolHostApi.decodeRpcFailure(e))
-        }
+        )
     }
   }
 
@@ -237,18 +259,22 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
     commandPath: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream]
-  ): Either[ToolRpcFailure, Unit] =
-    encodeInput(input).flatMap { encoded =>
-      try {
-        val endpoints = stdin.map(_ => ToolHostApi.createStdin())
-        endpoints.foreach { case (writer, _, closed) => pump(stdin.get, writer, closed) }
-        rpc.invoke(commandPath.toJSArray, encoded, endpoints.map(_._2).orUndefined)
-        Right(())
-      } catch {
-        case js.JavaScriptException(error)      => Left(ToolHostApi.decodeRpcFailure(error))
-        case scala.util.control.NonFatal(error) =>
-          Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
-      }
+  ): Future[Either[ToolRpcFailure, Unit]] =
+    encodeInput(input) match {
+      case Left(failure)  => Future.successful(Left(failure))
+      case Right(encoded) =>
+        val admitted = for {
+          endpoints <- ToolRpcEndpoints.stdin(stdin)
+          _         <- {
+            endpoints.foreach { case (writer, _, closed) => pump(stdin.get, writer, closed) }
+            FutureInterop.fromPromise(rpc.invoke(commandPath.toJSArray, encoded, endpoints.map(_._2).orUndefined))
+          }
+        } yield Right(()): Either[ToolRpcFailure, Unit]
+        admitted.recover {
+          case js.JavaScriptException(error)      => Left(ToolHostApi.decodeRpcFailure(error))
+          case scala.util.control.NonFatal(error) =>
+            Left(ToolRpcFailure.ProtocolError(String.valueOf(error.getMessage)))
+        }
     }
 
   private def encodeInput(input: TypedSchemaValue): Either[ToolRpcFailure, JsTypedSchemaValue] =
@@ -333,6 +359,43 @@ private[golem] final class JsToolRpcTransport(rpc: ToolHostApi.RawToolRpc) exten
  * Owns one host result observer, independently of invocation and output
  * lifetimes.
  */
+/**
+ * Host endpoint creation for one invocation, in the order the host records it.
+ */
+private object ToolRpcEndpoints {
+  type Output = (ToolHostApi.RawToolOutput, ToolHostApi.RawByteStream)
+
+  private implicit val ec: scala.concurrent.ExecutionContext = ToolInvokerRuntime.executionContext
+
+  def stdin(
+    source: Option[ToolInputStream]
+  ): Future[Option[(ToolHostApi.RawToolStdinWriter, ToolHostApi.RawToolStdin, ToolHostApi.RawToolStdinClosed)]] =
+    source.fold(
+      Future.successful(
+        Option.empty[(ToolHostApi.RawToolStdinWriter, ToolHostApi.RawToolStdin, ToolHostApi.RawToolStdinClosed)]
+      )
+    )(_ => ToolHostApi.createStdin().map(Some(_)))
+
+  /**
+   * Creates an output after `previous` settles; a failed `previous` fails it
+   * too.
+   */
+  def output(requested: Boolean, previous: Future[Any], create: () => Future[Output]): Future[Option[Output]] =
+    previous.flatMap(_ => if (requested) create().map(Some(_)) else Future.successful(None))
+
+  def stream(requested: Boolean, endpoints: Future[Option[Output]]): Option[ToolInputStream] =
+    Option.when(requested)(
+      new JsToolInputStream(
+        ToolHostApi.deferredByteStream(
+          endpoints.flatMap {
+            case Some((_, stream)) => Future.successful(stream)
+            case None              => Future.failed(new IllegalStateException("requested output was not created"))
+          }
+        )
+      )
+    )
+}
+
 private final class ToolResultObserver[A] {
   private implicit val ec: scala.concurrent.ExecutionContext = ToolInvokerRuntime.executionContext
   private var observer                                       = Option.empty[ToolHostApi.RawToolFutureInvokeResult]

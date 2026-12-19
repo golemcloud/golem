@@ -36,7 +36,9 @@ use camino::Utf8Path;
 use golem_common::model::component::ComponentName;
 use std::path::Path;
 use tokio::process::Command;
-use wasm_rquickjs::{EmbeddingMode, JsModuleSpec};
+use wasm_rquickjs::{
+    DependencySpec, EmbeddingMode, GenerationTarget, JsModuleSpec, WrapperCrateOptions,
+};
 
 pub async fn execute_build_command(
     ctx: &BuildContext<'_>,
@@ -299,11 +301,19 @@ fn execute_quickjs_create(
                     ),
                 );
 
-                wasm_rquickjs::generate_wrapper_crate(
+                wasm_rquickjs::generate_wrapper_crate_with_options(
                     &wit,
                     &js_modules,
                     &generate_quickjs_crate,
                     command.world.as_deref(),
+                    GenerationTarget::WasiP3,
+                    &WrapperCrateOptions {
+                        dependencies: vec![DependencySpec {
+                            key: "golem-websocket".to_string(),
+                            value: r#"{ git = "https://github.com/golemcloud/wasm-rquickjs", rev = "8148b87ee54d34cc64d8627d60da40cd73819ee1", default-features = false, optional = true }"#.to_string(),
+                        }],
+                        ..Default::default()
+                    },
                 )
             },
             || {
