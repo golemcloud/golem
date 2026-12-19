@@ -339,7 +339,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     {
         let worker = Self::get_existing_suspended(deps, owned_agent_id, principal).await?;
         worker.ensure_component_agent_ingress("update")?;
-        let metadata = worker.get_latest_worker_metadata().await;
         if worker.deletion_owns_retirement().await {
             return Err(WorkerExecutorError::invalid_request(
                 "Worker is being deleted",
@@ -348,14 +347,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         // The decision, the revision comparison and the duplicate checks read a repaired status.
         // A detached status can still show a healthy source that the oplog records as failed.
-        let status = worker.get_repaired_status().await?;
+        // Deletion can stop the state actor after the check above, so the read must not panic.
+        let status = worker.try_get_repaired_status().await?;
         if status.component_revision == target_revision {
             return Err(WorkerExecutorError::invalid_request(
                 "Worker is already at the target version",
             ));
         }
 
-        if metadata.agent_mode == AgentMode::Ephemeral {
+        let persisted_mode = worker.agent_mode();
+        if persisted_mode == AgentMode::Ephemeral {
             return Err(WorkerExecutorError::invalid_request(
                 "Ephemeral workers cannot be updated",
             ));
@@ -385,21 +386,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             && let Some(target_agent_type) = target_component_metadata
                 .metadata
                 .find_agent_type_by_name_ref(&agent_id.agent_type)
+            && target_agent_type.mode != persisted_mode
         {
-            let persisted_mode = metadata.agent_mode;
-            if target_agent_type.mode != persisted_mode {
-                return Err(WorkerExecutorError::invalid_request(format!(
-                    "Cannot update worker {} from {:?} to component revision {}: the agent type \
-                     '{}' has mode {:?} in the target revision but the worker was created with \
-                     mode {:?}. Changing an agent type's mode across revisions is not supported.",
-                    owned_agent_id,
-                    persisted_mode,
-                    target_revision,
-                    agent_id.agent_type,
-                    target_agent_type.mode,
-                    persisted_mode,
-                )));
-            }
+            return Err(WorkerExecutorError::invalid_request(format!(
+                "Cannot update worker {} from {:?} to component revision {}: the agent type \
+                 '{}' has mode {:?} in the target revision but the worker was created with \
+                 mode {:?}. Changing an agent type's mode across revisions is not supported.",
+                owned_agent_id,
+                persisted_mode,
+                target_revision,
+                agent_id.agent_type,
+                target_agent_type.mode,
+                persisted_mode,
+            )));
         }
 
         match mode {

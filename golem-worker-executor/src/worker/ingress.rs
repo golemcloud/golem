@@ -915,8 +915,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if let Some(err) = instance_guard.startup_failure().cloned() {
                 drop(instance_guard);
                 if matches!(invocation, AgentInvocation::ManualUpdate { .. })
-                    && let Some(refusal) =
-                        UpdateRefusal::of_manual_update(self.get_repaired_status().await?.status)
+                    && let Some(refusal) = UpdateRefusal::of_manual_update(
+                        self.try_get_repaired_status().await?.status,
+                    )
                 {
                     return Err(refusal.error());
                 }
