@@ -667,7 +667,7 @@ impl Services {
                 &plugin_registration_service,
             )
             .await
-            .map_err(|error| anyhow::anyhow!("Failed to provision built-in plugins: {error}"))?;
+            .context("Failed to provision built-in plugins")?;
 
             crate::services::builtin_tool_provisioner::provision_builtin_tools(
                 &artifact_resolver,
@@ -684,7 +684,7 @@ impl Services {
                 &tool_middleware_release_service,
             )
             .await
-            .map_err(|error| anyhow::anyhow!("Failed to provision built-in tools: {error}"))?;
+            .context("Failed to provision built-in tools")?;
         }
 
         let builtin_tool_owner = &config.initial_accounts["builtin_tool_owner"];
