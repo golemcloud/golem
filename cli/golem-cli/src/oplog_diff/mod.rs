@@ -26,7 +26,7 @@
 //! says that its recording was complete at the `End`, so every frame lies between the `Start` and
 //! the `End`, and those frames hold the terminal frame and every byte, and the bytes after the
 //! last full block of SHA-256 come from at most 16 frames. A body whose recording
-//! finished after the `End` is not compared. A page lists the common positions whose body it did
+//! finished after the `End`, and the body of a send that failed, are not compared. A page lists the common positions whose body it did
 //! not compare in [`DiffPage::not_compared`]. Items are in the order of their first entry,
 //! the `Start` of a call. This alignment answers which operation first had another request or
 //! result: the worker records the delivery of a completion and the ends of concurrent calls in an
@@ -234,11 +234,11 @@ pub struct DiffEntry {
     /// worker sets by timing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<DiffResult>,
-    /// Aligned by call, the request body of an HTTP `send` that recorded one, from the frames
-    /// under its `Start` before its `End`. The diff compares it only when the oplog shows it
-    /// complete: the result of the send says that its recording was complete at the `End`,
-    /// and those frames hold its terminal frame and every byte. The output shows its length and
-    /// digests, or that the diff did not compare it.
+    /// Aligned by call, the request body of an HTTP `send`, from the frames under its `Start`
+    /// before its `End`. The diff compares it only when the oplog shows it complete: the result
+    /// of the send says that its recording was complete at the `End`, and those frames hold its
+    /// terminal frame and every byte. The result of a send that failed does not say so. The
+    /// output shows its length and digests, or that the diff did not compare it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_body: Option<RequestBody>,
     /// Aligned by entry, the call of an entry that ends or continues a call, such as an `End` or
@@ -389,7 +389,9 @@ fn fold(items: &mut [DiffEntry], start: OplogIndex, index: OplogIndex, entry: &P
         item.kind = entry.entry_type().to_string();
         item.end_index = Some(index);
         let complete = result.as_ref().and_then(recording_complete);
-        if complete.is_some() && item.function.as_deref() == Some(SEND) {
+        // A send that failed has no `recording_complete_at_end`, and the worker can append the
+        // frames of its body after its `End`, so the diff does not compare its body.
+        if item.function.as_deref() == Some(SEND) {
             item.request_body.get_or_insert_default();
         }
         if let Some(body) = &mut item.request_body {

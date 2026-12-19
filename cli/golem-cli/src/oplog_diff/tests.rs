@@ -22,8 +22,8 @@ use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::payload::types::{
-    SerializableP3HttpClientSendResult, SerializableP3HttpRequestBodyFrame,
-    SerializableResponseHeaders,
+    SerializableHttpErrorCode, SerializableP3HttpClientSendResult,
+    SerializableP3HttpRequestBodyFrame, SerializableResponseHeaders,
 };
 use golem_common::model::oplog::payload::{
     HostRequestP3HttpClientRequestBodyFrame, HostResponseP3HttpClientSendResult,
@@ -186,6 +186,25 @@ fn open_send(index: u64, request: &str) -> DiffEntry {
     }
 }
 
+/// The item of a send at `index` with `request` that `end` ended with `result`, which is not the
+/// result of a send and so does not say that the recording of its request body was complete:
+/// its request body is not compared.
+fn ended_send(index: u64, end: u64, request: &str, result: &str) -> DiffEntry {
+    let mut body = RequestBody::default();
+    body.finish(None);
+    DiffEntry {
+        request_body: Some(body),
+        ..call(
+            index,
+            Some(end),
+            "End",
+            "http::client::send",
+            request,
+            Some(result),
+        )
+    }
+}
+
 fn entry(
     index: u64,
     kind: &str,
@@ -271,14 +290,7 @@ async fn a_call_is_one_item_that_compares_by_function_request_and_result() {
     assert_eq!(
         first[1..],
         [
-            call(
-                5,
-                Some(7),
-                "End",
-                "http::client::send",
-                "GET /a",
-                Some("200")
-            ),
+            ended_send(5, 7, "GET /a", "200"),
             call(
                 9,
                 Some(10),
@@ -518,17 +530,7 @@ async fn the_items_of_an_invocation_are_its_steps_and_its_calls() {
 
     let (entries, reads) = entries_of(Some(0xa), page, oplog).await;
 
-    assert_eq!(
-        entries,
-        vec![call(
-            12,
-            Some(16),
-            "End",
-            "http::client::send",
-            "mine",
-            Some("mine")
-        )]
-    );
+    assert_eq!(entries, vec![ended_send(12, 16, "mine", "mine")]);
     assert_eq!(reads, vec![at(3), at(2)]);
 }
 
@@ -634,8 +636,8 @@ async fn the_pair_where_two_runs_part_holds_both_calls() {
             1,
             vec![DiffPair {
                 position: 2,
-                a: Some(call(2, Some(4), "End", send, "1", Some("200"))),
-                b: Some(call(12, Some(13), "End", send, "1", Some("500"))),
+                a: Some(ended_send(2, 4, "1", "200")),
+                b: Some(ended_send(12, 13, "1", "500")),
             }]
         )
     );
@@ -666,8 +668,8 @@ async fn a_call_whose_end_is_on_a_later_page_has_its_result() {
         result(&pages).1[0],
         DiffPair {
             position: 1,
-            a: Some(call(1, Some(4), "End", send, "r", Some("a"))),
-            b: Some(call(1, Some(4), "End", send, "r", Some("b"))),
+            a: Some(ended_send(1, 4, "r", "a")),
+            b: Some(ended_send(1, 4, "r", "b")),
         }
     );
 
@@ -688,7 +690,7 @@ async fn a_call_whose_end_is_on_a_later_page_has_its_result() {
         DiffPair {
             position: 1,
             a: Some(open_send(1, "r")),
-            b: Some(call(1, Some(4), "End", send, "r", Some("b"))),
+            b: Some(ended_send(1, 4, "r", "b")),
         }
     );
 }
@@ -2339,6 +2341,71 @@ async fn a_request_body_that_is_not_compared_is_named_by_the_page() {
     );
 }
 
+/// A send that fails has no `recording_complete_at_end`, and the worker can append the frames
+/// of its body after its `End`. The diff does not compare the body of a failed send, so two
+/// failed sends with other bodies do not vanish into the common part: the item shows the body
+/// as not compared, the page names its position, and the text output prints a line for it.
+#[test]
+async fn the_request_body_of_a_failed_send_is_not_compared() {
+    use crate::model::oplog_diff::DiffPageView;
+    let failed = |bytes: &str| {
+        let mut run = recorded_send(
+            vec![],
+            vec![data(0, bytes), SerializableP3HttpRequestBodyFrame::End],
+            0,
+            true,
+        );
+        if let PublicOplogEntry::End(params) = &mut run[1].1 {
+            params.response = Some(
+                HostResponseP3HttpClientSendResult {
+                    result: SerializableP3HttpClientSendResult::HttpError(
+                        SerializableHttpErrorCode::ConnectionRefused,
+                    ),
+                }
+                .into_typed_schema_value()
+                .unwrap(),
+            );
+        }
+        run
+    };
+
+    assert_eq!(
+        shown_body(failed("SECRET")).await,
+        serde_json::json!({ "compared": false })
+    );
+    assert_eq!(
+        not_compared_at_every_size(DiffAlignment::Call, &failed("SECRET"), &failed("OTHER!")).await,
+        vec![NotCompared {
+            position: 1,
+            a: at(1),
+            b: at(1),
+        }]
+    );
+    let oplog = |run: Vec<(OplogIndex, PublicOplogEntry)>| {
+        run.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>()
+    };
+    let mut oplogs = FakeOplogs::new(vec![
+        (1, oplog(failed("SECRET"))),
+        (2, oplog(failed("OTHER!"))),
+    ]);
+    let page = diff_page(
+        &mut oplogs,
+        &agent_operand(1),
+        &agent_operand(2),
+        DiffAlignment::Call,
+        None,
+        ONE_PAGE,
+    )
+    .await
+    .unwrap();
+    let text = DiffPageView::from(page).text();
+    assert!(
+        text.iter()
+            .any(|line| line.starts_with("Not compared:") && line.contains('1')),
+        "{text:?}"
+    );
+}
+
 /// The request body of the item of the first operand in the first pair of a diff of `a` and a
 /// `GET`, from `cursor` or from the start, as the output shows it.
 async fn body_against_get(
@@ -2928,8 +2995,8 @@ async fn the_calls_of_an_invocation_include_the_calls_of_their_owners_across_pag
             vec![
                 DiffPair {
                     position: 4,
-                    a: Some(call(6, Some(7), "End", send, "req", Some("ok"))),
-                    b: Some(call(6, Some(7), "End", send, "req", Some("no"))),
+                    a: Some(ended_send(6, 7, "req", "ok")),
+                    b: Some(ended_send(6, 7, "req", "no")),
                 },
                 DiffPair {
                     position: 5,
@@ -3171,8 +3238,8 @@ async fn a_call_after_a_long_open_call_has_its_end() {
             .map(|pair| pair.a.clone())
             .collect::<Vec<_>>(),
         vec![
-            Some(call(1, Some(8), "End", send, "r", Some("r done"))),
-            Some(call(2, Some(3), "End", send, "s", Some("s done"))),
+            Some(ended_send(1, 8, "r", "r done")),
+            Some(ended_send(2, 3, "s", "s done")),
         ]
     );
 }
