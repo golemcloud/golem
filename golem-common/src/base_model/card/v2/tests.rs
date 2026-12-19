@@ -441,7 +441,38 @@ fn id_payloads_preserve_entity_and_declaration_identity() {
         EntityRef::Artifact(id_text.clone()),
         EntityRef::Secret(id_text.clone()),
         EntityRef::Package(id_text),
-    ];
+    ]
+    .into_iter()
+    .chain(
+        [
+            (environment_id, fingerprint, tool("search"), 41),
+            (environment_id, fingerprint, tool("search"), 59),
+            (environment_id, fingerprint, middleware("search"), 41),
+            (environment_id, fingerprint, tool("searcher"), 41),
+            (
+                environment_id,
+                AgentFingerprint(Uuid::from_u128(38)),
+                tool("search"),
+                41,
+            ),
+            (
+                EnvironmentId(Uuid::from_u128(12)),
+                fingerprint,
+                tool("search"),
+                41,
+            ),
+        ]
+        .into_iter()
+        .map(|(environment_id, fingerprint, entity, start)| {
+            EntityRef::Invocation(entity_invocation(
+                environment_id,
+                agent_id,
+                fingerprint,
+                entity,
+                start,
+            ))
+        }),
+    );
     let ids: Vec<_> = entities
         .into_iter()
         .map(|entity| CardId::Creation {
@@ -569,11 +600,22 @@ fn card_records_keep_metadata_outside_grant_text() {
         },
         issuance: 3,
         creator: Some(Pair::new("issuer", "creator")),
-        creating_instance: Some(invocation),
-        grants: vec![grant],
+        creating_instance: Some(InvocationRef::Entity(
+            crate::base_model::entity::EntityInvocationRef::new(
+                crate::base_model::environment::EnvironmentId(Uuid::from_u128(11)),
+                agent_id,
+                fingerprint,
+                crate::base_model::entity::AgentEntity::ToolMiddleware("audit".try_into().unwrap()),
+                OplogIndex::from_u64(41),
+            )
+            .unwrap(),
+        )),
+        grants: vec![grant.clone()],
+        except: vec![grant],
         bounds: card.bounds.clone(),
         conditions,
         token_permission: true,
+        confinement: Some(invocation),
         revoked_at: Some(instant),
     });
     assert_json_and_binary_round_trip(&Token {
@@ -1104,4 +1146,99 @@ fn grants_from_new_decode_or_new_refuses() {
             ),
         }
     }
+}
+
+fn tool(name: &str) -> crate::base_model::entity::AgentEntity {
+    crate::base_model::entity::AgentEntity::Tool(name.try_into().unwrap())
+}
+
+fn middleware(name: &str) -> crate::base_model::entity::AgentEntity {
+    crate::base_model::entity::AgentEntity::ToolMiddleware(name.try_into().unwrap())
+}
+
+fn entity_invocation(
+    environment_id: crate::base_model::environment::EnvironmentId,
+    agent_id: AgentId,
+    fingerprint: AgentFingerprint,
+    entity: crate::base_model::entity::AgentEntity,
+    start: u64,
+) -> InvocationRef {
+    InvocationRef::Entity(
+        crate::base_model::entity::EntityInvocationRef::new(
+            environment_id,
+            agent_id,
+            fingerprint,
+            entity,
+            OplogIndex::from_u64(start),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn entity_invocation_refs_refuse_a_zero_start_index() {
+    use crate::base_model::entity::{AgentEntity, EntityInvocationRef};
+    use crate::base_model::environment::EnvironmentId;
+    let environment_id = EnvironmentId(Uuid::from_u128(11));
+    let agent_id = AgentId::from_parts(7, 19);
+    let fingerprint = AgentFingerprint(Uuid::from_u128(37));
+    assert!(
+        EntityInvocationRef::new(
+            environment_id,
+            agent_id,
+            fingerprint,
+            tool("search"),
+            OplogIndex::NONE
+        )
+        .is_err()
+    );
+    let valid = entity_invocation(environment_id, agent_id, fingerprint, tool("search"), 1);
+    assert_json_and_binary_round_trip(&valid);
+
+    let mut json = serde_json::to_value(&valid).unwrap();
+    json["Entity"]["start_index"] = serde_json::json!(0);
+    assert!(serde_json::from_value::<InvocationRef>(json).is_err());
+
+    #[derive(desert_rust::BinaryCodec)]
+    #[desert(evolution())]
+    struct SameFields {
+        environment_id: EnvironmentId,
+        agent_id: AgentId,
+        fingerprint: AgentFingerprint,
+        entity: AgentEntity,
+        start_index: OplogIndex,
+    }
+    let encode = |start| {
+        desert_rust::serialize_to_byte_vec(&SameFields {
+            environment_id,
+            agent_id,
+            fingerprint,
+            entity: tool("search"),
+            start_index: OplogIndex::from_u64(start),
+        })
+        .unwrap()
+    };
+    assert!(desert_rust::deserialize::<EntityInvocationRef>(&encode(1)).is_ok());
+    assert!(desert_rust::deserialize::<EntityInvocationRef>(&encode(0)).is_err());
+
+    // The start index is the last eight bytes before the four issuance bytes.
+    let id = CardId::Creation {
+        entity: EntityRef::Invocation(valid),
+        issuance: 2,
+    };
+    let text = id.to_string();
+    let payload = text.strip_prefix("card_c_").unwrap();
+    let mut bytes = data_encoding::BASE32_NOPAD
+        .decode(payload.to_ascii_uppercase().as_bytes())
+        .unwrap();
+    let start = bytes.len() - 12;
+    assert_eq!(bytes[start..start + 8], 1_u64.to_be_bytes());
+    bytes[start..start + 8].copy_from_slice(&0_u64.to_be_bytes());
+    let zero = format!(
+        "card_c_{}",
+        data_encoding::BASE32_NOPAD
+            .encode(&bytes)
+            .to_ascii_lowercase()
+    );
+    assert_eq!(zero.parse::<CardId>(), Err(CardIdError::Payload));
 }

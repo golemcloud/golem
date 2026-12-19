@@ -26,7 +26,7 @@ use super::{
 use crate::base_model::account::AccountId;
 use crate::base_model::account_path::AccountPath;
 use crate::base_model::authority::{
-    ApplicationVerb, CardTokenId, CardVerb, Class, EntityIdText, NetworkVerb, SessionRef, Verb,
+    ApplicationVerb, CardVerb, Class, EntityIdText, NetworkVerb, SessionRef, Verb,
 };
 use crate::base_model::caller::Pair;
 use crate::base_model::card::ResourcePattern as _;
@@ -144,7 +144,7 @@ pub struct Check<'a> {
 pub struct Support<'a> {
     /// The card, with its full ancestor list.
     pub card: &'a Card,
-    pub token: Option<CardTokenId>,
+    pub token: Option<&'a Token>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,7 +260,7 @@ fn try_evaluate<'a>(
                     let support = Support {
                         card: candidate.card,
                         token: match candidate.provenance {
-                            Provenance::Token(token) => Some(token.id),
+                            Provenance::Token(token) => Some(token),
                             _ => None,
                         },
                     };
