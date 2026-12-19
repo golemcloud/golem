@@ -838,6 +838,20 @@ impl GoBridgeGenerator {
         self.write_external_config(&mut codecs, &mut w)?;
 
         let names = ExternalMethodNames::new(&n.methods);
+        w.doc(&format!(
+            "{} returns the same underlying bridge actor as Agent.",
+            names.actor
+        ));
+        w.line(format!(
+            "func (c {}) {}() *bridge.Actor {{",
+            n.client, names.actor
+        ));
+        w.indent();
+        w.line("return c.Agent()");
+        w.dedent();
+        w.line("}");
+        w.blank();
+
         for (idx, method) in self.agent_type.methods.iter().enumerate() {
             self.write_external_method(idx, method, &names, &mut codecs, &mut w)?;
         }
@@ -1184,6 +1198,7 @@ struct ExternalMethodNames {
     call: Vec<String>,
     trigger: Vec<String>,
     schedule: Vec<String>,
+    actor: String,
 }
 
 impl ExternalMethodNames {
@@ -1195,10 +1210,23 @@ impl ExternalMethodNames {
         let mut unique = unique_idents_with_reserved(all, &["Agent", "AgentID"]);
         let schedule = unique.split_off(2 * count);
         let trigger = unique.split_off(count);
+        // Allocate only the new accessor after all existing method forms, so
+        // neither user methods nor previously allocated helpers move.
+        let taken = unique
+            .iter()
+            .chain(&trigger)
+            .chain(&schedule)
+            .map(String::as_str)
+            .chain(std::iter::once("Agent"))
+            .collect::<Vec<_>>();
+        let actor = unique_idents_with_reserved(vec!["Actor".to_string()], &taken)
+            .pop()
+            .expect("an accessor name");
         Self {
             call: unique,
             trigger,
             schedule,
+            actor,
         }
     }
 }
@@ -1220,5 +1248,60 @@ mod tests {
     fn a_method_named_agent_does_not_shadow_the_accessor() {
         let names = ExternalMethodNames::new(&["Agent".to_string()]);
         assert_eq!(names.call, ["Agent2"]);
+    }
+
+    #[test]
+    fn actor_accessor_preserves_user_method_allocations() {
+        let names = ExternalMethodNames::new(&["Actor".to_string(), "Actor1".to_string()]);
+        assert_eq!(names.call, ["Actor", "Actor1"]);
+        assert_eq!(names.trigger, ["TriggerActor", "TriggerActor1"]);
+        assert_eq!(names.schedule, ["ScheduleActor", "ScheduleActor1"]);
+        assert_eq!(names.actor, "Actor2");
+    }
+
+    #[test]
+    fn actor_accessor_forwards_to_the_original_accessor() {
+        use crate::bridge_gen::go::GoBridgeMode;
+        use golem_common::model::agent::{AgentTypeName, Snapshotting};
+        use golem_common::schema::agent::{AgentConstructorSchema, AgentTypeKind, InputSchema};
+        use golem_schema::Empty;
+
+        let agent = golem_common::schema::AgentTypeSchema {
+            kind: AgentTypeKind::Regular,
+            type_name: AgentTypeName("Counter".to_string()),
+            description: String::new(),
+            source_language: String::new(),
+            schema: SchemaGraph::empty(),
+            constructor: AgentConstructorSchema {
+                name: None,
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![]),
+            },
+            methods: vec![],
+            dependencies: vec![],
+            mode: AgentMode::Durable,
+            serial: true,
+            http_mount: None,
+            snapshotting: Snapshotting::Disabled(Empty {}),
+            config: vec![],
+            a2a: None,
+        };
+        let generator = GoBridgeGenerator::new_with_mode(
+            agent,
+            camino::Utf8Path::new("unused"),
+            GoBridgeMode::ExternalRest,
+        )
+        .unwrap();
+        let (client, _) = generator.external_files().unwrap();
+        assert!(
+            client
+                .contains("func (c CounterClient) Actor() *bridge.Actor {\n\treturn c.Agent()\n}"),
+            "{client}"
+        );
+        assert!(
+            client.contains("func (c CounterClient) Agent() *bridge.Agent {\n\treturn c.agent\n}"),
+            "{client}"
+        );
     }
 }

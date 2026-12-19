@@ -2,7 +2,7 @@
 
 ## Overview
 
-A **Golem promise** lets a durable agent wait for an external event. Creating a promise does not
+A **Golem promise** lets a durable actor wait for an external event. Creating a promise does not
 suspend execution. Publish its ID before awaiting it. An incomplete wait can durably suspend after
 the runtime's suspension delay; this is not an immediate zero-resource guarantee. Completion is
 first-write-wins: subsequent completions do not replace the original bytes.
@@ -54,7 +54,7 @@ let promise_id = create_promise();
 let data: Vec<u8> = await_promise(&promise_id).await;
 ```
 
-### 3. Complete a Promise from Another Agent
+### 3. Complete a Promise from Another Actor
 
 ```rust
 complete_promise(&promise_id, b"done");
@@ -64,7 +64,7 @@ complete_promise_json(&promise_id, MyResponse { status: "approved".into() }).unw
 
 ## PromiseId Structure
 
-A `PromiseId` contains an `agent_id`, a `fingerprint` and an `oplog_idx`. The `agent_id` is the agent ID, a UUID. The `fingerprint` is a UUID that identifies the agent incarnation that created the promise: after the agent is deleted and created again, the old ID no longer completes anything. To let an external system complete the promise via the Golem REST API, the agent must expose all three fields. The external caller also needs the ID of the agent's environment, and then sends:
+A `PromiseId` contains an `agent_id`, a `fingerprint` and an `oplog_idx`. The `agent_id` is the actor ID, a UUID. The `fingerprint` is a UUID that identifies the actor incarnation that created the promise: after the actor is deleted and created again, the old ID no longer completes anything. To let an external system complete the promise via the Golem REST API, the actor must expose all three fields. The external caller also needs the ID of the actor's environment, and then sends:
 
 ```
 POST /v1/runtime/envs/{environment_id}/agents/{agent_id}/complete
@@ -113,7 +113,7 @@ impl WorkflowAgent for WorkflowAgentImpl {
         let promise_id = create_promise();
 
         // Publish the full ID to an approval service before waiting.
-        // That service puts agent_id into the agent REST path of the environment.
+        // That service puts agent_id into the actor REST path of the environment.
         let request = golem_rust::http::Request::post("https://approvals.example.com/register")
             .header("Content-Type", "application/json")
             .body(serde_json::to_vec(&promise_id).map_err(|e| e.to_string())?)
@@ -155,5 +155,5 @@ JSON returns a domain error in the example; a later completion cannot repair the
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One agent creates a promise, another completes it
+- **Inter-actor synchronization**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

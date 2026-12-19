@@ -3,13 +3,13 @@ import { Tabs } from "@/components/tabs"
 
 # Webhooks
 
-Golem **webhooks** are built on top of [Golem Promises](/next/develop/promises). They let an agent generate a temporary public URL that, when POSTed to by an external system, delivers the request body to the agent. The agent is durably suspended without consuming active compute while it waits. Each URL completes one promise; treat it as a secret, not as a recurring endpoint.
+Golem **webhooks** are built on top of [Golem Promises](/next/develop/promises). They let an actor generate a temporary public URL that, when POSTed to by an external system, delivers the request body to the actor. The actor is durably suspended without consuming active compute while it waits. Each URL completes one promise; treat it as a secret, not as a recurring endpoint.
 
 Webhooks are useful for:
 
 - Integrating with **webhook-driven APIs** such as payment gateways, CI/CD systems, GitHub, and Stripe
 - Receiving **async callbacks** from external services
-- Building **event-driven workflows** where agents react to external events
+- Building **event-driven workflows** where actors react to external events
 
 <Callout type="info">
   Webhooks use Golem Promises under the hood. See the [Promises](/next/develop/promises) page to learn more about the underlying mechanism.
@@ -17,9 +17,9 @@ Webhooks are useful for:
 
 ### Prerequisites
 
-To use webhooks, your agent must:
+To use webhooks, your actor must:
 
-- Have an **HTTP mount** defined in its agent annotations
+- Have an **HTTP mount** defined in its actor annotations
 - Be **deployed** via the `httpApi` section in `golem.yaml`
 
 ### Creating a webhook
@@ -155,14 +155,14 @@ When a webhook is created, Golem generates a URL with the following format:
 <scheme>://<domain>/<prefix>/<suffix>/<id>
 ```
 
-- **`<domain>`** — the domain of the HTTP API deployment. An agent type can be listed in only one HTTP API deployment per environment, so its webhook URLs always use one domain
+- **`<domain>`** — the domain of the HTTP API deployment. An actor type can be listed in only one HTTP API deployment per environment, so its webhook URLs always use one domain
 - **`<prefix>`** — defaults to `/webhooks`, customizable via the `webhookUrl` field in the `httpApi` deployment configuration in `golem.yaml`
-- **`<suffix>`** — defaults to the agent type name in kebab-case (e.g., `my-webhook-agent`), customizable via `webhookSuffix` in agent annotations
+- **`<suffix>`** — defaults to the actor type name in kebab-case (e.g., `my-webhook-agent`), customizable via `webhookSuffix` in actor annotations
 - **`<id>`** — a unique identifier for this particular webhook instance
 
 ### Customizing the webhook URL
 
-You can customize the webhook URL suffix using the `webhookSuffix` annotation on your agent:
+You can customize the webhook URL suffix using the `webhookSuffix` annotation on your actor:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
@@ -218,7 +218,7 @@ You can customize the webhook URL suffix using the `webhookSuffix` annotation on
         ```
     </Tabs.Tab>
     <Tabs.Tab>
-        In the Go SDK the suffix is the `WebhookSuffix` field of the agent's `golem.Mount`. It must consist of literal path segments only:
+        In the Go SDK the suffix is the `WebhookSuffix` field of the actor's `golem.Mount`. It must consist of literal path segments only:
 
         ```go
         type ID struct{ ID string }
@@ -233,13 +233,13 @@ You can customize the webhook URL suffix using the `webhookSuffix` annotation on
 
 ### Calling the webhook
 
-The webhook URL expects a **POST** request with an arbitrary body. When the external system sends the POST request, the awaiting agent resumes and receives the payload.
+The webhook URL expects a **POST** request with an arbitrary body. When the external system sends the POST request, the awaiting actor resumes and receives the payload.
 
 All SDKs expose the raw request-body bytes. Text and JSON decoding helpers vary by SDK, as shown in the examples above. Plain TypeScript's generic `json<T>()` parses and casts but does not validate `T`; use a schema validator when the payload is untrusted.
 
 ### Configuring webhook URL in golem.yaml
 
-To configure the base URL for webhooks and deploy agents with webhook support, use the `httpApi` section in `golem.yaml`:
+To configure the base URL for webhooks and deploy actors with webhook support, use the `httpApi` section in `golem.yaml`:
 
 ```yaml
 httpApi:
@@ -251,4 +251,4 @@ httpApi:
         WebhookAgent: {}
 ```
 
-The `webhookUrl` field sets the path prefix that Golem uses when generating webhook URLs (defaults to `/webhooks`). It is combined with the agent's `webhookSuffix` and the generated webhook ID to form the full callback URL, for example `http://my-app.localhost:9006/my-custom-webhooks/webhook-agent/<id>`.
+The `webhookUrl` field sets the path prefix that Golem uses when generating webhook URLs (defaults to `/webhooks`). It is combined with the actor's `webhookSuffix` and the generated webhook ID to form the full callback URL, for example `http://my-app.localhost:9006/my-custom-webhooks/webhook-agent/<id>`.

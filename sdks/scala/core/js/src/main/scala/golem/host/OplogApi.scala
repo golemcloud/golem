@@ -35,6 +35,17 @@ import scala.scalajs.js.annotation.JSImport
  */
 object OplogApi {
 
+  type ActorInvocationStartedParameters = AgentInvocationStartedParameters
+  val ActorInvocationStartedParameters: AgentInvocationStartedParameters.type = AgentInvocationStartedParameters
+  type ActorInvocationFinishedParameters = AgentInvocationFinishedParameters
+  val ActorInvocationFinishedParameters: AgentInvocationFinishedParameters.type = AgentInvocationFinishedParameters
+  type ActorMethodInvocationParameters = AgentMethodInvocationParameters
+  val ActorMethodInvocationParameters: AgentMethodInvocationParameters.type = AgentMethodInvocationParameters
+  type ActorInvocation = AgentInvocation
+  val ActorInvocation: AgentInvocation.type = AgentInvocation
+  type PendingActorInvocationParameters = PendingAgentInvocationParameters
+  val PendingActorInvocationParameters: PendingAgentInvocationParameters.type = PendingAgentInvocationParameters
+
   type OplogIndex = BigInt
 
   // ---------------------------------------------------------------------------

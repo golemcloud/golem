@@ -1,23 +1,23 @@
 ---
 name: golem-configure-durability-effect
-description: "Choosing durable or ephemeral agent modes and writing custom durable functions in an Effect-based Golem project. Use when changing agent persistence, making an agent ephemeral, or controlling custom durable sections."
+description: "Choosing durable or ephemeral actor (agent) modes and writing custom durable functions in an Effect-based Golem project. Use when changing actor persistence, making an actor ephemeral, or controlling custom durable sections."
 ---
 
-# Configuring Agent Durability (Effect)
+# Configuring Actor Durability (Effect)
 
 Effect Golem has two related but different controls:
 
-1. `defineAgent({ mode: ... })` declares the agent type as durable or ephemeral.
+1. `defineAgent({ mode: ... })` declares the actor type as durable or ephemeral.
 2. The `Durability` namespace lets specialized library code record its own durable function calls
-   while an agent is running.
+   while an actor is running.
 
-Use the declaration mode when the request is to make an agent durable, ephemeral, persistent, or
-stateless. A durable agent cannot opt out of oplog writes for part of its execution; there are no
+Use the declaration mode when the request is to make an actor durable, ephemeral, persistent, or
+stateless. A durable actor cannot opt out of oplog writes for part of its execution; there are no
 persistence levels in Golem 1.6.
 
-## Durable Agents (Default)
+## Durable Actors (Default)
 
-Durable agents have a persistent oplog. Golem records durable side effects and recovers the agent
+Durable actors have a persistent oplog. Golem records durable side effects and recovers the actor
 by replaying that oplog after a failure or restart. Omitting `mode` defaults to `"durable"`, but an
 explicit value is often clearest:
 
@@ -34,13 +34,13 @@ export const Counter = defineAgent({
 ```
 
 Do not try to disable oplog writes while retaining normal durable recovery. If replay becomes slow
-because the oplog is long, keep the agent durable and add snapshots.
+because the oplog is long, keep the actor durable and add snapshots.
 
 ## Durable with Periodic Snapshots
 
-Snapshots keep the durable agent mode but let recovery restore saved state before replaying newer
+Snapshots keep the durable actor mode but let recovery restore saved state before replaying newer
 oplog entries. Define snapshot state with Effect Schema and select a snapshot strategy in the
-agent implementation:
+actor implementation:
 
 ```typescript
 import { Duration, Effect, Ref, Schema } from "effect";
@@ -59,7 +59,7 @@ const periodicSnapshot = Snapshot.define({
 });
 ```
 
-Set the chosen definition as the agent's top-level `snapshotting` field and use `Snapshot.ref<Saved>()`
+Set the chosen definition as the actor's top-level `snapshotting` field and use `Snapshot.ref<Saved>()`
 when the runtime state is a `Ref` of that schema:
 
 ```typescript
@@ -82,13 +82,13 @@ Keep the saved value schema-serializable. `everyN` accepts a positive
 integer from 1 through 65,535. `periodic` accepts an Effect `Duration.Input` such as
 `Duration.seconds(30)`.
 
-These policies request snapshots at invocation boundaries or while the agent is idle, not in
+These policies request snapshots at invocation boundaries or while the actor is idle, not in
 the middle of a running handler. `periodic` does not interrupt a long-running method every thirty
 seconds, and `everyN` does not count arbitrary effects inside that method.
 
-## Ephemeral Agents
+## Ephemeral Actors
 
-An ephemeral agent writes oplog history to archive storage. If the executor restarts while preparing
+An ephemeral actor writes oplog history to archive storage. If the executor restarts while preparing
 an invocation, Golem can replay the recorded initialization so that the method can still start. Once
 the method starts, a failure is terminal; Golem does not replay the method. Use ephemeral mode only
 when the work does not require durable method recovery, such as stateless transformations or request
@@ -103,11 +103,11 @@ export const StatelessHandler = defineAgent({
 }).implement({ init: () => Effect.void, methods: () => ({}) });
 ```
 
-Ephemeral agents are not addressable by agent ID through the Effect SDK's generated client: their
+Ephemeral actors are not addressable by actor ID through the Effect SDK's generated client: their
 client exposes only `upsert`, and each invocation runs on a new one-shot instance. Do not depend
 on in-memory state surviving failures or restarts.
 
-## Switching an Existing Agent
+## Switching an Existing Actor
 
 Change only the top-level `mode` field in the existing `defineAgent` metadata unless the request
 also requires a state redesign.
@@ -124,10 +124,10 @@ To switch back to durable:
 mode: "durable",
 ```
 
-The values are lowercase TypeScript string literals. Preserve the agent's name, constructor
+The values are lowercase TypeScript string literals. Preserve the actor's name, constructor
 parameters, methods, and implementation registration when the task only asks for a mode change.
 When switching to ephemeral, remove the `snapshotting` definition and associated implementation
-`snapshot` strategy: ephemeral agents cannot declare snapshotting. Run `golem build` after editing;
+`snapshot` strategy: ephemeral actors cannot declare snapshotting. Run `golem build` after editing;
 do not edit generated files under `golem-temp/`.
 
 ## Custom Durable Functions
@@ -141,8 +141,8 @@ body under the operation that started them, not under a sibling. Obey these limi
 
 - A parent operation finishes only after every child operation that started in its body closes.
 - Work that continues after its operation closes (a detached fiber, a promise that is not awaited)
-  runs in the nearest open enclosing operation, or else in the agent invocation. Do not let work
-  continue after the agent method returns.
+  runs in the nearest open enclosing operation, or else in the actor invocation. Do not let work
+  continue after the actor method returns.
 - Fibers yield through Promise jobs, so `Effect.yieldNow` does not let host I/O continue. Wait for
   I/O with an effect such as `Deferred.await`, not with a polling loop.
 
@@ -186,8 +186,8 @@ do not wrap them again.
 | ------------------------------------------------------------------- | ------------------------------------ |
 | Counter, shopping cart, workflow, or recoverable external calls     | Durable (default)                    |
 | Stateless transformer or adapter with no recovery requirement       | Ephemeral                            |
-| Long-running durable agent with a growing oplog                     | Durable with snapshots               |
+| Long-running durable actor with a growing oplog                     | Durable with snapshots               |
 | Custom library effect that Golem does not record on its own         | `Durability.wrap`                    |
 
-When in doubt, keep the agent durable. Treat ephemeral mode as an explicit opt-out from durability
+When in doubt, keep the actor durable. Treat ephemeral mode as an explicit opt-out from durability
 guarantees, not as a general performance switch.

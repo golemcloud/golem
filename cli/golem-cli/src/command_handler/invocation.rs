@@ -264,7 +264,9 @@ impl InvocationCommandHandler {
             return Ok((environment.environment_id.0, vec![invocation_id]));
         }
         let Some(idempotency_key) = idempotency_key else {
-            bail!("select an invocation by its ID, or by --agent or --tool and --idempotency-key");
+            bail!(
+                "select an invocation by its ID, or by --actor or --function and --idempotency-key"
+            );
         };
         let (environment_id, agent_id) = if let Some(agent) = agent {
             let (environment_id, agent_id) = self.resolve_agent(agent).await?;

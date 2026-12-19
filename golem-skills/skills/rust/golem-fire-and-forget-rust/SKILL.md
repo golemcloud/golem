@@ -1,13 +1,13 @@
 ---
 name: golem-fire-and-forget-rust
-description: "Triggering an agent invocation without waiting for the result in a Rust Golem project. Use when the user asks about fire-and-forget calls, async triggers, or enqueuing agent work."
+description: "Triggering an actor (agent) invocation without waiting for the result in a Rust Golem project. Use when the user asks about fire-and-forget calls, async triggers, or enqueuing actor work."
 ---
 
-# Fire-and-Forget Agent Invocation (Rust)
+# Fire-and-Forget Actor Invocation (Rust)
 
 ## Overview
 
-A **fire-and-forget** call enqueues a method invocation on the target agent and continues without waiting for the result. The call returns once the target has durably accepted the invocation, and the target agent processes it asynchronously.
+A **fire-and-forget** call enqueues a method invocation on the target actor and continues without waiting for the result. The call returns once the target has durably accepted the invocation, and the target actor processes it asynchronously.
 
 ## Usage
 
@@ -39,21 +39,21 @@ let id: OwnedInvocationId = invocation.id().clone(); // text form `<agent-id>.<u
 let status: InvocationStatus = invocation.status().await?; // Pending, Running, Completed, ...
 let count: u32 = invocation.await_result().await?;
 
-// In a later invocation of this agent, rebuild the handle from the ID (no remote call):
+// In a later invocation of this actor, rebuild the handle from the ID (no remote call):
 let again = Invocation::<u32>::get(&id);
 ```
 
 - `await_result` waits for the result without starting or resubmitting the invocation. It fails with `GolemReflectError::Cancelled` when the invocation was cancelled.
 - `cancel().await` returns `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and fails with `GolemReflectError::CannotCancelRunning` while it runs.
-- The ID only locates the invocation. Only the agent that triggered it, or a caller with management permission, can read its status, await it or cancel it.
+- The ID only locates the invocation. Only the actor that triggered it, or a caller with management permission, can read its status, await it or cancel it.
 - `trigger_` never lends a scope card, and it rejects methods with stream parameters or results.
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `trigger_` for the callback; an awaited callback fails with `reentrant-call`
-- **Background work**: Enqueue work on another agent without blocking the current agent
-- **Fan-out**: Trigger work on many agents in parallel without waiting for all results
-- **Event-driven patterns**: Notify other agents about events without coupling to their processing time
+- **Breaking RPC cycles**: If actor A calls actor B and B needs to call back to A, use `trigger_` for the callback; an awaited callback fails with `reentrant-call`
+- **Background work**: Enqueue work on another actor without blocking the current actor
+- **Fan-out**: Trigger work on many actors in parallel without waiting for all results
+- **Event-driven patterns**: Notify other actors about events without coupling to their processing time
 
 ## Example: Calling Back the Caller
 
@@ -74,5 +74,5 @@ The direction matters. If A *triggers* B instead, an awaited call from B back to
 From the command line, use `--trigger`:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("my-counter")' increment
+golem actor invoke --trigger 'CounterAgent("my-counter")' increment
 ```

@@ -359,6 +359,7 @@ pub(all) struct EncodedAgentGraph {
 /// `graph`. (Encoding each root with `schema_graph_to_wit` separately would
 /// produce indices that are only valid within their own graph — never do that
 /// for agent-layer carriers.)
+#alias(encode_merged_actor_graph)
 pub fn encode_merged_agent_graph(
   merged : MergedAgentGraph,
 ) -> EncodedAgentGraph raise SchemaModelError {

@@ -1,9 +1,9 @@
 ---
 name: golem-define-tool-moonbit
-description: "Defines a typed Golem tool provider in MoonBit. Use when creating tool commands, metadata, arguments, or errors."
+description: "Defines a typed Golem function (tool) provider in MoonBit. Use when creating function commands, metadata, arguments, or errors."
 ---
 
-# Define a Golem tool in MoonBit
+# Define a Golem function in MoonBit
 
 Annotate an empty struct with `#derive.tool` and implement commands as public static methods:
 
@@ -26,7 +26,7 @@ files.
 
 ## Prompt hints and environment defaults
 
-Put `#derive.prompt_hint("Use this command to report status.")` on a tool method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Tool subtree declarations cannot carry a hint. Omission differs from `#derive.prompt_hint("")`. This is discovery metadata, not MCP prompt serving.
+Put `#derive.prompt_hint("Use this command to report status.")` on a function method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Function subtree declarations cannot carry a hint. Omission differs from `#derive.prompt_hint("")`. This is discovery metadata, not MCP prompt serving.
 
 Use `#derive.arg("cwd", scope="option", env="PWD", default="/")` and `#derive.arg("verbose", kind="flag", env="VERBOSE")` on the method. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
 
@@ -47,6 +47,6 @@ This declares `GET /reports/status/{id}`. Add `#derive.endpoint(prefix="/admin")
 
 Use `mode="plain"` and `route_id="status"` on the endpoint, `#derive.endpoint_header("X-Token", "token")`, and `#derive.endpoint_response_header("X-Result", "ready")` for additional metadata. Query templates such as `?format={format}` bind declared inputs. Durable Streams slots use `#derive.durable_stream_slot(input="stdin", name="upload", content_type="text/plain")` or `output="stdout"`/`"stderr"`. Load limits require **quoted numeric attributes**, for example `#derive.durable_streams(max_concurrent_readers_per_stream="7", max_append_requests_per_second_per_stream="11")`.
 
-Path captures require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount/prefix captures must name globals in scope. Plain stdin routes cannot leave required inputs in the JSON body. Tools reject agent auth/CORS/system variables and platform-managed response headers.
+Path captures require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount/prefix captures must name globals in scope. Plain stdin routes cannot leave required inputs in the JSON body. Functions reject actor auth/CORS/system variables and platform-managed response headers.
 
 Omitted mode resolves to `durableStreams` for a non-idempotent command with any declared standard stream, otherwise `plain`. Only the command's own idempotent annotation controls the default; explicit mode wins. Default route IDs are dot-separated canonical command paths. HTTP declarations do not change invocation compatibility or implement serving.

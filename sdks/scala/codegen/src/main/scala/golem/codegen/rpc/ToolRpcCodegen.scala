@@ -458,6 +458,7 @@ ${methods.mkString("\n\n")}
 
       sb.append(s"object $clientName {\n\n")
       sb.append(s"""  val toolName: _root_.scala.Predef.String = "${root.toolName}"\n\n""")
+      sb.append("  def functionName: _root_.scala.Predef.String = toolName\n\n")
       sb.append(s"  def apply(): $clientName = apply(toolName)\n\n")
       sb.append(s"  def apply(lookupName: _root_.scala.Predef.String): $clientName = new Root(lookupName)\n\n")
 

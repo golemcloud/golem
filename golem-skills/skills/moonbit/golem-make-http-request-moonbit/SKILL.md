@@ -1,6 +1,6 @@
 ---
 name: golem-make-http-request-moonbit
-description: "Makes outgoing HTTP requests from MoonBit Golem agents. Use when calling an external API, sending an HTTP request, or handling HTTP retry and recovery."
+description: "Makes outgoing HTTP requests from MoonBit Golem actors (agents). Use when calling an external API, sending an HTTP request, or handling HTTP retry and recovery."
 ---
 
 # Making Outgoing HTTP Requests (MoonBit)

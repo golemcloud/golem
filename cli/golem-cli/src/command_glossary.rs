@@ -47,8 +47,8 @@ is reached only this way. Both ID forms take the same prefixes.
 Components:
   <AGENT_TYPE>        Name of a deployed agent type, in the agent's source-language
                       casing (e.g. `CounterAgent`). Discover with:
-                        golem-cli agent-type list
-                        golem-cli agent-type get <AGENT_TYPE>
+                        golem-cli actor-type list
+                        golem-cli actor-type get <AGENT_TYPE>
   <AGENT_PARAMETERS>  Constructor arguments for the agent. The parentheses are
                       MANDATORY even when the agent takes no parameters
                       (e.g. `MyAgent()`). See \"Parameter syntax\" below.
@@ -63,7 +63,7 @@ Components:
 Parameter syntax:
   Use the agent component's source-language literal syntax. Discover the
   language with:
-    golem-cli agent-type get <AGENT_TYPE>     (or `golem-cli component get`)
+    golem-cli actor-type get <AGENT_TYPE>     (or `golem-cli component get`)
 
   Per-language examples for the same agent type `MyAgent(name: string, age: u32)`:
     Rust:        MyAgent(\"alice\", 42)
@@ -85,15 +85,15 @@ Parameter syntax:
 Shell quoting:
   Wrap the whole AGENT_ID in single quotes so the parens and any inner
   double quotes survive shell processing:
-    golem-cli agent get 'MyAgent(\"alice\")'
+    golem-cli actor get 'MyAgent(\"alice\")'
 
 Examples:
-  golem-cli agent get 'CounterAgent(\"c1\")'
-  golem-cli agent get 'staging/CounterAgent(\"c1\")'
-  golem-cli agent get 'my-app/staging/CounterAgent(\"c1\")'
-  golem-cli agent get 'acc-123/my-app/staging/CounterAgent(\"c1\")'";
+  golem-cli actor get 'CounterAgent(\"c1\")'
+  golem-cli actor get 'staging/CounterAgent(\"c1\")'
+  golem-cli actor get 'my-app/staging/CounterAgent(\"c1\")'
+  golem-cli actor get 'acc-123/my-app/staging/CounterAgent(\"c1\")'";
 
-// ── [ARGUMENTS]... on `agent invoke` ─────────────────────────────────────────
+// ── [ARGUMENTS]... on `actor invoke` ─────────────────────────────────────────
 
 pub const INVOKE_ARGS_SHORT: &str = "Agent function arguments specified using the agent component's language syntax \
      (or the canonical structural form). One shell positional per function argument.";
@@ -104,7 +104,7 @@ argument — do NOT join them with commas.
 
 Each argument uses the agent component's source-language literal syntax (the
 same syntax used for <AGENT_PARAMETERS>). Discover the component's language
-with `golem-cli agent-type get <AGENT_TYPE>` (or `golem-cli component get`).
+with `golem-cli actor-type get <AGENT_TYPE>` (or `golem-cli component get`).
 
 Per-language examples (agent function `update_profile(name: string, age: u32, cfg: MyConfig)`):
   Rust:        '\"alice\"' 42 'MyConfig { region: \"us-east\" }'
@@ -126,18 +126,18 @@ Structural quick reference (same syntax as for <AGENT_PARAMETERS>):
 Shell quoting:
   Wrap each string-typed argument in single quotes so inner double quotes
   survive shell processing:
-    golem-cli agent invoke 'MyAgent()' set_name '\"alice\"'";
+    golem-cli actor invoke 'MyAgent()' set_name '\"alice\"'";
 
-// ── Group-level summary for `golem-cli agent --help` ─────────────────────────
+// ── Group-level summary for `golem-cli actor --help` ─────────────────────────
 
 pub const AGENT_GROUP_AFTER: &str =
     "For the AGENT_ID grammar (forms, parameter syntax, shell quoting,
 per-language examples, and the universal structural fallback), run any leaf
 command with --help, e.g.:
-  golem-cli agent get --help
+  golem-cli actor get --help
 
-For the function argument grammar on `agent invoke`, see:
-  golem-cli agent invoke --help";
+For the function argument grammar on `actor invoke`, see:
+  golem-cli actor invoke --help";
 
 // ── Retry policy: --predicate ────────────────────────────────────────────────
 

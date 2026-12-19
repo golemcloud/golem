@@ -1,10 +1,10 @@
-# Scheduling a Future Agent Call from Go Code
+# Scheduling a Future Actor Call from Go Code
 
 ## Overview
 
 `Method.Schedule(client, at, in)` enqueues a **one-off** invocation of a method to run at a specific future time. It returns once the target has durably accepted the invocation, with a `*golem.Invocation[Out]` handle whose `Cancel()` withdraws the invocation if it has not started yet, or an error if the invocation was not accepted; `MustSchedule` panics instead.
 
-Like `Trigger`, `Schedule` does not wait for a result — so it is safe to target **another** agent or the **same** instance (a synchronous self-`Call` fails with a `reentrant-call` RPC error). The scheduled time is recorded durably and survives restarts.
+Like `Trigger`, `Schedule` does not wait for a result — so it is safe to target **another** actor or the **same** instance (a synchronous self-`Call` fails with a `reentrant-call` RPC error). The scheduled time is recorded durably and survives restarts.
 
 For a task that **reschedules itself** on an interval (a periodic / cron-like loop), see [`golem-recurring-task-go`](/next/how-to-guides/go/golem-recurring-task-go); this skill covers scheduling a single future call and canceling it.
 
@@ -15,7 +15,7 @@ For a task that **reschedules itself** on an interval (a periodic / cron-like lo
 3. **Keep the returned handle's `ID()`** in state if you may need to cancel it.
 4. **Cancel** with `Method.Invocation(id).Cancel()` before the scheduled time to prevent it.
 
-## Scheduling a future call on another agent
+## Scheduling a future call on another actor
 
 ```go
 package impl
@@ -74,11 +74,11 @@ func init() {
 }
 ```
 
-`Cancel()` returns `(bool, error)`: `true` when it withdrew the invocation, `false` when the invocation already finished or was already canceled, and a `*golem.RemoteCallError` of kind `golem.RemoteCannotCancelRunning` when it is running. `AwaitResult()` on a canceled invocation fails with kind `golem.RemoteCancelled`. The ID only locates the invocation: only the agent that scheduled it, or a caller with management permission, may observe or cancel it.
+`Cancel()` returns `(bool, error)`: `true` when it withdrew the invocation, `false` when the invocation already finished or was already canceled, and a `*golem.RemoteCallError` of kind `golem.RemoteCannotCancelRunning` when it is running. `AwaitResult()` on a canceled invocation fails with kind `golem.RemoteCancelled`. The ID only locates the invocation: only the actor that scheduled it, or a caller with management permission, may observe or cancel it.
 
 ## Scheduling a future call to itself
 
-To message its own instance an agent gets a client for its own agent ID (see [`golem-recurring-task-go`](/next/how-to-guides/go/golem-recurring-task-go) for the full pattern):
+To message its own instance an actor gets a client for its own actor ID (see [`golem-recurring-task-go`](/next/how-to-guides/go/golem-recurring-task-go) for the full pattern):
 
 ```go
 self := counter.Agent.MustGetByID(ctx.AgentID())
@@ -95,7 +95,7 @@ counter.Increment.MustSchedule(self, time.Now().Add(time.Minute), golem.Unit{})
 
 - `Schedule` / `Trigger` are called on the **method descriptor** (`counter.Increment.Schedule(c, ...)`), and the client comes from the callee's **definition** (`counter.Agent.Upsert(id)`).
 - Compute the time with `time.Now().Add(d)` (a `time.Time`); it is recorded durably.
-- To cancel later, retain the handle's `ID()` in agent state and rebuild the handle with `Method.Invocation(id)`. A handle cannot be sent to another agent; send its ID.
+- To cancel later, retain the handle's `ID()` in actor state and rebuild the handle with `Method.Invocation(id)`. A handle cannot be sent to another actor; send its ID.
 - `Schedule` never carries a scope card, and it panics for a method that takes or returns a stream.
 - For a self-scheduling recurring loop, don't hand-roll it here — use [`golem-recurring-task-go`](/next/how-to-guides/go/golem-recurring-task-go).
 
@@ -104,5 +104,5 @@ counter.Increment.MustSchedule(self, time.Now().Add(time.Minute), golem.Unit{})
 |-------|--------------|
 | [`golem-recurring-task-go`](/next/how-to-guides/go/golem-recurring-task-go) | A self-rescheduling / periodic (cron-like) task |
 | [`golem-fire-and-forget-go`](/next/how-to-guides/go/golem-fire-and-forget-go) | Enqueue an immediate invocation (`Trigger`) |
-| [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go) | Await a result from another agent (`Call`) |
+| [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go) | Await a result from another actor (`Call`) |
 | [`golem-schedule-agent-go`](/next/how-to-guides/go/golem-schedule-agent-go) | Schedule a future invocation from the CLI |

@@ -1,12 +1,12 @@
 ---
 name: golem-fire-and-forget-effect
-description: "Triggering agent-to-agent invocations without waiting for their results in an Effect-based Golem project. Use for fire-and-forget RPC, breaking awaited RPC cycles, background work, fan-out, or event notifications with @golemcloud/effect-golem."
+description: "Triggering actor-to-actor (agent-to-agent) invocations without waiting for their results in an Effect-based Golem project. Use for fire-and-forget RPC, breaking awaited RPC cycles, background work, fan-out, or event notifications with @golemcloud/effect-golem."
 ---
 
-# Fire-and-Forget Agent Invocation with Effect
+# Fire-and-Forget Actor Invocation with Effect
 
-A fire-and-forget call submits an invocation to another agent and continues without waiting for
-that method's result. Every typed remote method obtained through an Effect Golem agent's `client`
+A fire-and-forget call submits an invocation to another actor and continues without waiting for
+that method's result. Every typed remote method obtained through an Effect Golem actor's `client`
 has a `.trigger(input)` form for this purpose.
 
 ## Trigger a Remote Method
@@ -60,7 +60,7 @@ const text = InvocationId.format(invocation.id); // `<agent-id>.<uuid>`; keep it
 const status = yield* invocation.status; // "pending", "running", "completed", ...
 const count = yield* invocation.awaitResult; // fails with the method's declared error too
 
-// In a later invocation of this agent, rebuild the handle from the ID (no remote call):
+// In a later invocation of this actor, rebuild the handle from the ID (no remote call):
 const id = yield* InvocationId.parse(text);
 const again = yield* InvocationId.get(id, Counter.methods.increment);
 ```
@@ -70,7 +70,7 @@ const again = yield* InvocationId.get(id, Counter.methods.increment);
 - `cancel` succeeds with `true` when it withdrew an invocation that had not started, `false` when
   it already finished or was already cancelled, and fails with `RpcCannotCancelRunning` while it
   runs.
-- The ID only locates the invocation. Only the agent that triggered it, or a caller with
+- The ID only locates the invocation. Only the actor that triggered it, or a caller with
   management permission, can read its status, await it or cancel it.
 
 Handle the client and submission errors when the calling method exposes a matching typed error. If
@@ -94,12 +94,12 @@ result is intentionally not needed.
 
 ## Break an Awaited RPC Cycle
 
-If agent A awaits agent B and B then awaits A, B's call back would wait for the invocation that
+If actor A awaits actor B and B then awaits A, B's call back would wait for the invocation that
 waits for it, so Golem refuses it with the `reentrant-call` RPC error. Trigger the callback so B does
 not wait for A to become available:
 
 ```typescript
-// Agent A may await work performed by B.
+// Actor A may await work performed by B.
 const worker = yield* AgentB.client.upsert({ name: "b1" });
 const result = yield* worker.doWork({ data });
 
@@ -126,13 +126,13 @@ for (const region of ["us-east", "us-west", "eu-central"]) {
 ```
 
 Each `yield*` waits only for that submission to be accepted. Run the loop inside `Effect.scoped`
-(or a scoped handler) because each `trigger` allocates a handle in the current scope. The target agents execute the reports
+(or a scoped handler) because each `trigger` allocates a handle in the current scope. The target actors execute the reports
 asynchronously.
 
-## Agent Definitions and Imports
+## Actor Definitions and Imports
 
 The typed client is attached to the value returned by `defineAgent(...)`. Import that exported
-agent spec to access `.client`. For agents shared across components or involved in module cycles,
+actor spec to access `.client`. For actors shared across components or involved in module cycles,
 keep the spec and implementation separate:
 
 - `agents/Counter.ts` exports the `defineAgent(...)` spec without implementing it;
@@ -140,9 +140,9 @@ keep the spec and implementation separate:
 - the hosting component's `src/main.ts` imports `Counter.impl.js` for registration;
 - RPC callers import only `Counter.js`, avoiding implementation side effects.
 
-Use emitted `.js` suffixes for local imports in generated Effect projects. To bind an agent ID in
+Use emitted `.js` suffixes for local imports in generated Effect projects. To bind an actor ID in
 text form, use `AgentId.parse` followed by `Client.bind(id, Target)` or `Target.client.getById(id)`.
-Binding rejects an ID of another agent type and binding an ID to an ephemeral definition. Handle
+Binding rejects an ID of another actor type and binding an ID to an ephemeral definition. Handle
 parse and binding errors too.
 For a separately deployed component, declare `dependencies.agents` in `golem.yaml`, run
 `golem build`, and import its generated Effect guest client; see
@@ -152,7 +152,7 @@ For a separately deployed component, declare `dependencies.agents` in `golem.yam
 
 - **Breaking RPC cycles** when a callback must not wait for the original caller
 - **Background work** whose return value and remote domain error are intentionally ignored
-- **Fan-out** to enqueue work on multiple target agents
+- **Fan-out** to enqueue work on multiple target actors
 - **Event notifications** that should not couple the sender to receiver completion time
 
 Use a normal `yield* remote.method(input)` call instead when the result or typed domain error is
@@ -160,9 +160,9 @@ required before the caller can continue.
 
 ## CLI Equivalent
 
-This skill covers agent-to-agent calls in Effect code. From the CLI, `--trigger` performs a
+This skill covers actor-to-actor calls in Effect code. From the CLI, `--trigger` performs a
 fire-and-forget invocation; Effect applications use TypeScript casing and value syntax:
 
 ```shell
-golem agent invoke --trigger 'Counter("my-counter")' increment
+golem actor invoke --trigger 'Counter("my-counter")' increment
 ```

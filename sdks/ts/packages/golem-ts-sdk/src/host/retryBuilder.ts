@@ -140,6 +140,7 @@ export class Props {
   static readonly function = 'function';
   static readonly targetComponentId = 'target-component-id';
   static readonly targetAgentType = 'target-agent-type';
+  static readonly targetActorType = Props.targetAgentType;
   static readonly dbType = 'db-type';
   static readonly trapType = 'trap-type';
 

@@ -4,7 +4,7 @@
 
 Golem supports the **saga pattern** for multi-step operations where each step has a compensation (undo) action. If a step fails, previously completed steps are automatically compensated in reverse order.
 
-All transaction APIs are **async**. Agent methods using transactions must be `async fn`.
+All transaction APIs are **async**. Actor methods using transactions must be `async fn`.
 
 ## Defining Operations
 
@@ -79,9 +79,9 @@ match result {
 On a domain failure, compensates completed steps and starts a fresh guest-code attempt.
 Each attempt appends new durable calls; it does not rewind earlier effects. The loop has no
 guarantee of eventual success: the host policy bounds retries and supplies backoff.
-After complete compensation, resolve verb `saga`, noun the agent URN, with `attempt` and
+After complete compensation, resolve verb `saga`, noun the actor URN, with `attempt` and
 `error-kind`. `next-retry-delay` uses the host evaluator and opaque binary continuation state;
-the SDK uses durable clocks and timers. No matching policy selects the agent default.
+the SDK uses durable clocks and timers. No matching policy selects the actor default.
 Unbounded policies are rejected, not silently capped. Count/time/never exhaustion and policy
 selector/evaluator errors return typed failures retaining the original operation error:
 

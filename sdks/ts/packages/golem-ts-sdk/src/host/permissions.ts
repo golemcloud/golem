@@ -252,6 +252,10 @@ export class Holder {
   static agent(agentId: AgentId): Holder {
     return new Holder('agent', agentId);
   }
+
+  static actor(actorId: AgentId): Holder {
+    return Holder.agent(actorId);
+  }
 }
 
 // ============================================================

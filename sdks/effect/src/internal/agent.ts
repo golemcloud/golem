@@ -2,6 +2,7 @@
  * @since 1.5.0
  */
 import { Cause, Effect, Exit, Layer, ManagedRuntime, Predicate, Schema, Scope } from "effect"
+import { nonEnumerableAliases } from "./nonEnumerableAliases.js"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as ApiHost from "golem:api/host@1.5.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
@@ -49,6 +50,7 @@ import {
   type BoundSnapshot,
   type CompiledSnapshot,
   type SnapshotDef,
+  type SnapshotRestorationContextView,
   type Strategy as SnapshotStrategy,
 } from "../Snapshot.js"
 import {
@@ -319,7 +321,8 @@ type StateStrategy<
     SavedState<S>,
     Scope.Scope | InvocationContext | HostServices | CfgTagOf<F>,
     MethodInput<C>,
-    CfgTagOf<F>
+    CfgTagOf<F>,
+    SnapshotRestorationContextView<MethodInput<C>, CfgTagOf<F>>
   >
 >
 
@@ -1149,11 +1152,20 @@ const initAgentInstance = async (
         ? compiled.impl.init(constructorInput)
         : compiled.impl.snapshot === undefined
           ? Effect.succeed(restoration.saved)
-          : compiled.impl.snapshot.restore(restoration.saved as never, {
-              id: constructorInput,
-              agentId: await runUserPromise(SelfAgentId),
-              config: configShape as never,
-            })
+          : compiled.impl.snapshot.restore(
+              restoration.saved as never,
+              nonEnumerableAliases(
+                {
+                  id: constructorInput,
+                  agentId: await runUserPromise(SelfAgentId),
+                  get actorId() {
+                    return this.agentId
+                  },
+                  config: configShape as never,
+                },
+                "actorId",
+              ),
+            )
     let program = Effect.gen(function* () {
       const state = yield* stateProgram
       if (compiled.compiledSnapshot !== null) {

@@ -4,8 +4,8 @@ import { Tabs } from "@/components/tabs"
 # Using HTTP routers and files
 
 Use an HTTP router to handle streaming requests, serve static assets, or integrate
-an HTTP framework. To publish files created by a durable agent, add live file
-mappings to that agent instead. The [router and file semantics](/next/invoke/making-custom-apis/http-routers/semantics)
+an HTTP framework. To publish files created by a durable actor, add live file
+mappings to that actor instead. The [router and file semantics](/next/invoke/making-custom-apis/http-routers/semantics)
 page explains how these features interact with code-first endpoints, authentication,
 and durable execution.
 
@@ -496,9 +496,8 @@ directory, declare two `/assets/*` mappings, first to `/overrides/$1`, then to
   roots and protect private mounts with authentication.
 </Callout>
 
-## Serving live agent files
-
-Use a normal durable agent when files are created or modified at runtime. Bind its
+## Serving live actor files
+Use a normal durable actor when files are created or modified at runtime. Bind its
 constructor parameters in the mount and expose only the desired files. This
 `FileOwner` creates `/value.txt` during initialization and overwrites it on `update`:
 
@@ -695,22 +694,22 @@ Add `FileOwner: {}` beside the routers in the deployment's `agents` map, then:
 ```shell
 golem deploy -L -Y
 curl http://localhost:9006/files/alice/value
-golem agent create -L --keyed 'FileOwner("alice")'
+golem actor create -L --keyed 'FileOwner("alice")'
 curl http://localhost:9006/files/alice/value
-golem agent invoke -L 'FileOwner("alice")' update
+golem actor invoke -L 'FileOwner("alice")' update
 curl http://localhost:9006/files/alice/value
 ```
 
-The first read returns 404, because a file read never creates the agent. After
-`golem agent create --keyed`, the read returns `initial:alice`; after `update`, it returns
+The first read returns 404, because a file read never creates the actor. After
+`golem actor create --keyed`, the read returns `initial:alice`; after `update`, it returns
 `updated`. Reads use `Cache-Control: no-store` with no ETag. No exported method is
 called to serve the file. A slow download can delay other
-work on that agent; see [live-file lifecycle](/next/invoke/making-custom-apis/http-routers/semantics#live-durable-agent-files).
+work on that actor; see [live-file lifecycle](/next/invoke/making-custom-apis/http-routers/semantics#live-durable-actor-files).
 
-### Calling an agent from a router
+### Calling an actor from a router
 
-Call ordinary agents through the same clients used for
-[agent-to-agent communication](/next/develop/rpc). For example, inside an async
+Call ordinary actors through the same clients used for
+[actor-to-actor communication](/next/develop/rpc). For example, inside an async
 handler, update the file owner before constructing the response:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
@@ -764,8 +763,8 @@ fileowner.Update.MustCall(fileowner.FileOwner.Upsert(fileowner.FileOwnerID{Name:
 </Tabs>
 
 For cross-component calls, declare the dependency and generate its client as described
-in [Calling an agent in another component](/next/develop/rpc#calling-an-agent-in-another-component).
-A router's cancellation does not roll back completed agent calls. Client retries are
+in [Calling an actor in another component](/next/develop/rpc#calling-an-actor-in-another-component).
+A router's cancellation does not roll back completed actor calls. Client retries are
 new requests and can repeat effects; see
 [cancellation and recovery](/next/invoke/making-custom-apis/http-routers/semantics#cancellation-and-ephemeral-recovery).
 

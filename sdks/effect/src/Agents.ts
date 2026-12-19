@@ -577,3 +577,29 @@ export const Promises = {
       return true as const
     }),
 } as const
+/** Actor management synonyms. @since 1.6.0 @category models */
+export {
+  AgentsHostError as ActorsHostError,
+  AgentsValidationError as ActorsValidationError,
+  getAgentMetadata as getActorMetadata,
+  updateAgent as updateActor,
+  forkAgent as forkActor,
+  revertAgent as revertActor,
+  getAgents as getActors,
+} from "./Agents.js"
+/** Actor management model synonyms. @since 1.6.0 @category models */
+export type {
+  AgentId as ActorId,
+  AgentMetadata as ActorMetadata,
+  AgentStatus as ActorStatus,
+  AgentKeyFilter as ActorKeyFilter,
+  AgentStatusFilter as ActorStatusFilter,
+  AgentVersionFilter as ActorVersionFilter,
+  AgentCreatedAtFilter as ActorCreatedAtFilter,
+  AgentEnvFilter as ActorEnvFilter,
+  AgentConfigVarsFilter as ActorConfigVarsFilter,
+  AgentPropertyFilter as ActorPropertyFilter,
+  AgentAllFilter as ActorAllFilter,
+  AgentAnyFilter as ActorAnyFilter,
+  RevertAgentTarget as RevertActorTarget,
+} from "./Agents.js"

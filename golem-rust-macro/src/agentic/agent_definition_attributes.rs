@@ -107,6 +107,13 @@ pub fn parse_agent_definition_attributes(
             _ if is_call_to(expr, "a2a") => Some("a2a".into()),
             _ => None,
         };
+        let key = key.map(|key| {
+            if key == "phantom_actor" {
+                "phantom_agent".to_string()
+            } else {
+                key
+            }
+        });
         if let Some(key) = key
             && !seen.insert(key)
         {
@@ -763,7 +770,7 @@ fn parse_http_expr(expr: &Expr, out: &mut ParsedHttpMount) -> Result<(), Error> 
                     ))
                 };
             }
-            "phantom_agent" => {
+            "phantom_agent" | "phantom_actor" => {
                 return if let Expr::Lit(ExprLit {
                     lit: Lit::Bool(b), ..
                 }) = &*assign.right
@@ -1198,6 +1205,17 @@ mod tests {
                 .to_string()
                 .contains("Unknown agent_definition parameter")
         );
+    }
+
+    #[test]
+    fn phantom_actor_option_shares_duplicate_detection() {
+        let error = parse_agent_definition_attributes(
+            quote! { phantom_agent = true, phantom_actor = true },
+            AgentDefinitionKind::Regular,
+        )
+        .err()
+        .expect("synonymous options must be duplicates");
+        assert!(error.to_string().contains("duplicate agent option"));
     }
 
     #[test]

@@ -1,12 +1,12 @@
 ---
 name: golem-add-webhook-effect
-description: "Using one-shot webhooks in an Effect-based Golem agent. Use when an @golemcloud/effect-golem agent must create a public callback URL, durably await an external POST, decode its body, or customize its webhook path."
+description: "Using one-shot webhooks in an Effect-based Golem actor (agent). Use when an @golemcloud/effect-golem actor must create a public callback URL, durably await an external POST, decode its body, or customize its webhook path."
 ---
 
-# Using Webhooks in an Effect Golem Agent
+# Using Webhooks in an Effect Golem Actor
 
 `Webhook.create` allocates a Golem promise and mints a temporary public URL for it. Posting to the
-URL completes the promise. Creation does not suspend the agent. For durable agents awaiting a
+URL completes the promise. Creation does not suspend the actor. For durable actors awaiting a
 callback, suspension can occur after the suspension policy delay when all active work permits it.
 Suspension frees guest execution resources; persisted state and other resources remain.
 
@@ -16,7 +16,7 @@ instead when an external system needs a stable recurring route.
 
 ## Prerequisites
 
-The agent that calls `Webhook.create` must:
+The actor that calls `Webhook.create` must:
 
 1. declare an HTTP mount with `Http.mount(...)`; and
 2. be included in the active `httpApi` deployment in `golem.yaml`.
@@ -100,7 +100,7 @@ const registerWebhook = (callbackUrl: string) =>
 
 ## Mount and Webhook URL
 
-Declare the ordinary agent mount and, optionally, a custom webhook suffix together:
+Declare the ordinary actor mount and, optionally, a custom webhook suffix together:
 
 ```typescript
 export const PaymentWatcher = defineAgent({
@@ -140,12 +140,12 @@ https://<domain>/<webhook-prefix>/<webhook-suffix>/<signed-id>
 ```
 
 - The deployment's `webhookUrl` controls the prefix and defaults to `/webhooks`.
-- The suffix defaults to the agent type name in kebab-case.
+- The suffix defaults to the actor type name in kebab-case.
 - `webhookSuffix` accepts literal segments, constructor variables such as `{accountName}`, and
   system variables such as `{agent-type}`.
 - Suffixes cannot contain query parameters or catch-all variables.
 
-Deploy the agent without removing existing entries:
+Deploy the actor without removing existing entries:
 
 ```yaml
 httpApi:
@@ -160,9 +160,9 @@ httpApi:
 After `golem build` and `golem deploy --yes`, an external HTTP client completes a webhook by
 POSTing its payload directly to `handle.url`.
 
-## Sharing a URL with Another Agent
+## Sharing a URL with Another Actor
 
-Use the typed client on an agent spec for same-component RPC:
+Use the typed client on an actor spec for same-component RPC:
 
 ```typescript
 const shareCallbackUrl = Effect.gen(function* () {
@@ -178,12 +178,12 @@ fire-and-forget and the creator should enter `handle.await` immediately. A norma
 `yield* receiver.receiveUrl(...)` waits for the remote method to finish before reaching the
 webhook wait; use that form only when acknowledgement is required.
 
-A separate agent can store or expose the URL while the webhook creator is suspended. For a real
+A separate actor can store or expose the URL while the webhook creator is suspended. For a real
 webhook integration, an external system must still POST to that URL.
 
 ## Register the Callback over Outgoing HTTP
 
-Use Effect's HTTP client when the agent must register the one-shot callback URL with an external
+Use Effect's HTTP client when the actor must register the one-shot callback URL with an external
 provider. `FetchHttpClient.layer` executes through QuickJS's WASI-backed `globalThis.fetch`; do not
 replace it with a raw `fetch` wrapped in `Effect.tryPromise`.
 
@@ -215,15 +215,15 @@ the signed webhook URL and its HTTP routing.
   `await` and `poll` fields are Effects and are not schema-serializable.
 - Snapshot only plain data such as the URL and result. This SDK revision cannot reconstruct a
   handle from a persisted `promiseId`.
-- Only the creating agent may call `handle.await`, `handle.poll`, or the corresponding raw promise
-  read operations. Another agent may complete a shared promise ID.
+- Only the creating actor may call `handle.await`, `handle.poll`, or the corresponding raw promise
+  read operations. Another actor may complete a shared promise ID.
 - The URL accepts a POST body only and completes one promise once.
-- The URL and `handle.promiseId` carry the fingerprint of the agent incarnation that created the
-  promise. A deleted and re-created agent gets a new fingerprint, so URLs of the deleted
+- The URL and `handle.promiseId` carry the fingerprint of the actor incarnation that created the
+  promise. A deleted and re-created actor gets a new fingerprint, so URLs of the deleted
   incarnation do not complete promises of the new one.
 - Treat the signed URL as a one-shot bearer capability: share it only with the intended caller and
   do not write it to application logs.
 - Let Golem persist the suspension and replay. Do not add polling loops or manual retries around
   `handle.await`.
-- Register every implemented agent module from `src/main.ts` with an emitted `.js` side-effect
+- Register every implemented actor module from `src/main.ts` with an emitted `.js` side-effect
   import, and do not edit files under `golem-temp/`.

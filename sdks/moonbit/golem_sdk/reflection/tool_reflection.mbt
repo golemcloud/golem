@@ -146,11 +146,13 @@ pub fn ToolType::implemented_by(self : ToolType) -> @types.ComponentId {
 }
 
 ///|
+#alias(function)
 pub fn ReflectedToolClient::tool(self : ReflectedToolClient) -> ToolType {
   self.tool
 }
 
 ///|
+#alias(function)
 pub fn ToolCommand::tool(self : ToolCommand) -> ToolType {
   self.tool
 }
@@ -312,6 +314,7 @@ pub fn[Client] ToolClientDefinition::client_for(
 }
 
 ///|
+#alias(get_all_function_types)
 pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError {
   let result : Array[ToolType] = []
   for registered in @toolHost.get_all_tools() {
@@ -321,6 +324,7 @@ pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError {
 }
 
 ///|
+#alias(get_function_type)
 pub fn get_tool_type(name : String) -> ToolType raise ReflectError {
   match @toolHost.get_tool(name) {
     Some(registered) => ToolType::from_registered(registered)

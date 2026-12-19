@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `golem agent oplog --obfuscate`: the export over the REST oplog reads of the CLI.
+//! `golem actor oplog --obfuscate`: the export over the REST oplog reads of the CLI.
 
 use crate::command::shared_args::{OplogExportArgs, OplogViewerArgs};
 use crate::command_handler::Handlers;

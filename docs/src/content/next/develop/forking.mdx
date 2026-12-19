@@ -1,11 +1,11 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Forking Agents
+# Forking Actors
 
 ## Explanation
 
-Golem agents are single threaded. To achieve parallel execution, it is possible to spawn _child agents_ and communicate with them using RPC, as described on the [Agent to Agent communication page](/next/develop/rpc).
+Golem actors are single threaded. To achieve parallel execution, it is possible to spawn _child agents_ and communicate with them using RPC, as described on the [Actor to Actor communication page](/next/develop/rpc).
 
 A simpler way is to use the **fork API**, defined as follows:
 
@@ -23,22 +23,22 @@ declare module 'golem:api/host@1.5.0' {
   };
 
   /**
-   * Indicates which agent the code is running on after `fork`.
+   * Indicates which actor the code is running on after `fork`.
    * The parameter contains details about the fork result, such as the ID of the newly
-   * created agent.
+   * created actor.
    */
   export type ForkResult =
-    /** The original agent that called `fork` */
+    /** The original actor that called `fork` */
     { tag: 'original'; val: ForkDetails } |
-    /** The new agent */
+    /** The new actor */
     { tag: 'forked'; val: ForkDetails };
 
   /**
-   * Forks the current agent at the current execution point.
-   * The new agent has the same agent type, a new agent ID that Golem issues, and no key.
-   * The agent ID of the forked agent is returned in `fork-result` on both sides.
-   * The newly created agent continues running from the same point,
-   * but the return value is going to be different in this agent and the forked agent.
+   * Forks the current actor at the current execution point.
+   * The new actor has the same actor type, a new actor ID that Golem issues, and no key.
+   * The actor ID of the forked actor is returned in `fork-result` on both sides.
+   * The newly created actor continues running from the same point,
+   * but the return value is going to be different in this actor and the forked actor.
    */
   export function fork(): ForkResult;
 }
@@ -65,19 +65,19 @@ pub struct ForkDetails {
     pub forked_agent_id: AgentId,
 }
 
-/// Indicates which agent the code is running on after `fork`.
+/// Indicates which actor the code is running on after `fork`.
 /// The parameter contains details about the fork result, such as the ID of the newly
-/// created agent.
+/// created actor.
 pub enum ForkResult {
     Original(ForkDetails),
     Forked(ForkDetails),
 }
 
-/// Forks the current agent at the current execution point.
-/// The new agent has the same agent type, a new agent ID that Golem issues, and no key.
-/// The agent ID of the forked agent is returned in `fork-result` on both sides.
-/// The newly created agent continues running from the same point, but the return value is going to be different
-/// in this agent and the forked agent.
+/// Forks the current actor at the current execution point.
+/// The new actor has the same actor type, a new actor ID that Golem issues, and no key.
+/// The actor ID of the forked actor is returned in `fork-result` on both sides.
+/// The newly created actor continues running from the same point, but the return value is going to be different
+/// in this actor and the forked actor.
 pub fn fork() -> Result<ForkResult, AgentOperationError>;
 ```
 </Tabs.Tab>
@@ -110,30 +110,30 @@ pub(all) struct ForkDetails {
   forked_agent_id : @rpcTypes.AgentId
 } derive(Debug, Eq)
 
-/// Indicates which agent the code is running on after `fork`.
+/// Indicates which actor the code is running on after `fork`.
 /// The parameter contains details about the fork result, such as the ID of the newly
-/// created agent.
+/// created actor.
 pub(all) enum ForkResult {
   Original(ForkDetails)
   Forked(ForkDetails)
 } derive(Debug, Eq)
 
-/// Forks the current agent at the current execution point.
-/// The new agent has the same agent type, a new agent ID that Golem issues, and no key.
-/// The agent ID of the forked agent is returned in `fork-result` on both sides.
-/// The newly created agent continues running from the same point,
-/// but the return value is going to be different in this agent and the forked agent.
+/// Forks the current actor at the current execution point.
+/// The new actor has the same actor type, a new actor ID that Golem issues, and no key.
+/// The actor ID of the forked actor is returned in `fork-result` on both sides.
+/// The newly created actor continues running from the same point,
+/// but the return value is going to be different in this actor and the forked actor.
 pub fn fork() -> ForkResult
 ```
 </Tabs.Tab>
 
 <Tabs.Tab>
-`ForkSelf` and `MustForkSelf` are in the root `golem` package. Instead of a result variant, they return a `forked` flag that tells the two agents apart:
+`ForkSelf` and `MustForkSelf` are in the root `golem` package. Instead of a result variant, they return a `forked` flag that tells the two actors apart:
 
 ```go
 import "github.com/golemcloud/golem/sdks/go/golem"
 
-// ForkSelf copies the running agent into a new agent of the same type, with a
+// ForkSelf copies the running actor into a new actor of the same type, with a
 // new ID that Golem issues and no key. Both copies continue from here: forked
 // tells them apart, and forkedID is the copy's ID in both.
 func ForkSelf() (forked bool, forkedID golem.AgentID, err error)
@@ -195,10 +195,10 @@ The following code snippet demonstrates calling `fork` and continuing on two dif
 
     switch (result.tag) {
       case "original":
-        // Continue in the original agent.
+        // Continue in the original actor.
         break
       case "forked":
-        // Continue in the forked agent.
+        // Continue in the forked actor.
         break
     }
   })
@@ -333,16 +333,16 @@ func init() {
 
 ## Join
 
-Once the agent has been forked, the two agent instances are running simultaneously and independently. [Golem promises](/next/develop/promises) provide a way to resynchronize the two agents.
+Once the actor has been forked, the two actor instances are running simultaneously and independently. [Golem promises](/next/develop/promises) provide a way to resynchronize the two actors.
 
 The high level idea is the following:
 
-- The original agent creates a Golem promise and stores the resulting `PromiseId` in a variable.
-- Then forks the new agent. Both the new and the old agents have the promise id.
-- When the new agent is done with the work it was forked for, it completes the promise and includes some arbitrary payload it wants to send back to the original agent.
-- The original agent, after doing some additional work in parallel to the forked one, can suspend its execution to wait for the promise to be completed. When the promise is completed, the original agent resumes execution and receives the payload sent by the forked agent.
+- The original actor creates a Golem promise and stores the resulting `PromiseId` in a variable.
+- Then forks the new actor. Both the new and the old actors have the promise id.
+- When the new actor is done with the work it was forked for, it completes the promise and includes some arbitrary payload it wants to send back to the original actor.
+- The original actor, after doing some additional work in parallel to the forked one, can suspend its execution to wait for the promise to be completed. When the promise is completed, the original actor resumes execution and receives the payload sent by the forked actor.
 
-Each example below creates a promise before forking. The original agent prepares a local greeting, then waits for a JSON-encoded greeting from the forked agent and logs both messages. Both greetings include the agent's `name` constructor parameter.
+Each example below creates a promise before forking. The original actor prepares a local greeting, then waits for a JSON-encoded greeting from the forked actor and logs both messages. Both greetings include the actor's `name` constructor parameter.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -666,6 +666,6 @@ func init() {
 }
   ```
 
-  `NewPromise[T]` carries a JSON-encoded payload of type `T`. `Await` durably suspends the original agent until the forked agent completes the promise.
+  `NewPromise[T]` carries a JSON-encoded payload of type `T`. `Await` durably suspends the original actor until the forked actor completes the promise.
   </Tabs.Tab>
 </Tabs>

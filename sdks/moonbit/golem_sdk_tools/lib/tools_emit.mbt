@@ -2829,6 +2829,7 @@ fn subtree_tool_sources(
 }
 
 ///|
+#alias(generate_function_registration)
 pub fn generate_tool_registration(
   tools : Array[ToolInfo],
 ) -> @list.List[@syntax.Impl] raise ToolEmitError {
@@ -3231,6 +3232,7 @@ fn emit_client_scope(
 }
 
 ///|
+#alias(generate_function_client_code)
 pub fn generate_tool_client_code(
   tools : Array[ToolInfo],
 ) -> @list.List[@syntax.Impl] raise ToolEmitError {

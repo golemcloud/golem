@@ -44,6 +44,7 @@ fn set_cli_option(
 }
 
 ///|
+#alias(parse_actors_command_args)
 pub fn parse_agents_command_args(
   args : Array[String],
 ) -> AgentsCommandOptions raise ComponentRoleError {
@@ -94,10 +95,7 @@ pub fn parse_reexports_command_args(
 
 ///|
 fn is_middleware_attribute(attr : @attribute.Attribute) -> Bool {
-  attr.raw == "#derive.tool_middleware" ||
-  attr.raw.has_prefix("#derive.tool_middleware(") ||
-  attr.raw == "#derive.universal_tool_middleware" ||
-  attr.raw.has_prefix("#derive.universal_tool_middleware(")
+  middleware_annotation_kind(attr) is Some(_)
 }
 
 ///|

@@ -1,24 +1,24 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Embedded Databases in Agents
+# Embedded Databases in Actors
 
-An agent can own an embedded SQL database when its data is local to that agent. Golem supports
-embedded SQLite databases in TypeScript, Effect TypeScript, and Rust agents. SQLite can run in
-memory or store data in the agent filesystem. An experimental in-memory Turso integration is also
+An actor can own an embedded SQL database when its data is local to that actor. Golem supports
+embedded SQLite databases in TypeScript, Effect TypeScript, and Rust actors. SQLite can run in
+memory or store data in the actor filesystem. An experimental in-memory Turso integration is also
 available for Rust.
 
 Embedded databases are not a replacement for a shared database. Use [Golem's relational database
-API](/next/develop/rdbms) when multiple agents need to query the same data, when an independent
-service must own the data, or when the data can exceed one agent's resource limits.
+API](/next/develop/rdbms) when multiple actors need to query the same data, when an independent
+service must own the data, or when the data can exceed one actor's resource limits.
 
 ## SQLite
 
-SQLite can run in memory or store a database in the agent's isolated filesystem.
+SQLite can run in memory or store a database in the actor's isolated filesystem.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
-    TypeScript agents have `node:sqlite` built in. Do not install a native npm SQLite package.
+    TypeScript actors have `node:sqlite` built in. Do not install a native npm SQLite package.
 
     ```typescript
     import { DatabaseSync } from "node:sqlite"
@@ -35,10 +35,10 @@ SQLite can run in memory or store a database in the agent's isolated filesystem.
     before a handler returns, and do not retain statement or session objects in snapshotted state.
 
     See [Using Embedded SQLite from TypeScript](/next/how-to-guides/ts/golem-add-sqlite-ts) for a
-    complete agent.
+    complete actor.
   </Tabs.Tab>
   <Tabs.Tab>
-    Effect agents can use the SDK's SQLite client with Effect's SQL APIs:
+    Effect actors can use the SDK's SQLite client with Effect's SQL APIs:
 
     ```typescript
     import { Effect } from "effect"
@@ -59,10 +59,10 @@ SQLite can run in memory or store a database in the agent's isolated filesystem.
     the schema-defined state.
 
     See [Using Embedded SQLite from Effect TypeScript](/next/how-to-guides/effect/golem-add-sqlite-effect)
-    for a complete agent.
+    for a complete actor.
   </Tabs.Tab>
   <Tabs.Tab>
-    Rust agents can use the patched `rusqlite` configuration:
+    Rust actors can use the patched `rusqlite` configuration:
 
     ```toml
     [dependencies]
@@ -73,57 +73,57 @@ SQLite can run in memory or store a database in the agent's isolated filesystem.
     libsqlite3-sys = { git = "https://github.com/golemcloud/rusqlite", rev = "a7b98c0ba4537935e5cdf1def8ec6c3cff8f6461" }
     ```
 
-    `Connection::open_in_memory()` stores the database in memory. To store it in the agent
+    `Connection::open_in_memory()` stores the database in memory. To store it in the actor
     filesystem, create the parent directory and use `Connection::open("/data/agent.db")`. Rust does
     not automatically include a `Connection` in snapshots; snapshotting database state requires
     explicit serialization and restoration. File-backed databases also require their contents to
     be saved and restored during manual updates. See [Snapshotting](/next/develop/snapshotting) and
-    [Agent Filesystem](/next/develop/agent-filesystem) for the relevant lifecycle details.
+    [Actor Filesystem](/next/develop/agent-filesystem) for the relevant lifecycle details.
 
     See [Using Embedded SQLite from Rust](/next/how-to-guides/rust/golem-add-sqlite-rust) for the
     full setup.
   </Tabs.Tab>
   <Tabs.Tab>
     The Scala SDK has no supported embedded SQLite binding or SQLite snapshot integration.
-    Scala agents run on the JavaScript guest runtime, not a JVM; JDBC SQLite drivers do not work
+    Scala actors run on the JavaScript guest runtime, not a JVM; JDBC SQLite drivers do not work
     there. The runtime's `node:sqlite` support for TypeScript does not provide a Scala SDK API.
-    Use ordinary agent state for local structured data. For shared SQL data, use the Scala
+    Use ordinary actor state for local structured data. For shared SQL data, use the Scala
     `golem.host.Rdbms` wrappers for [PostgreSQL or MySQL](/next/develop/rdbms), or call a
     database service over [HTTP](/next/develop/http).
   </Tabs.Tab>
   <Tabs.Tab>
     The MoonBit SDK has no supported embedded SQLite binding or SQLite snapshot integration.
-    Do not assume a native SQLite library can be linked into a MoonBit WebAssembly agent.
-    Use ordinary agent state for local structured data. For shared SQL data, use the generated
+    Do not assume a native SQLite library can be linked into a MoonBit WebAssembly actor.
+    Use ordinary actor state for local structured data. For shared SQL data, use the generated
     [PostgreSQL or MySQL bindings](/next/develop/rdbms) under
     `golemcloud/golem_sdk/interface/golem/rdbms`, or call a database service through the SDK's
     outgoing [HTTP API](/next/develop/http).
   </Tabs.Tab>
   <Tabs.Tab>
-    The Go SDK has no supported embedded SQLite integration. Go agents that need SQL use
+    The Go SDK has no supported embedded SQLite integration. Go actors that need SQL use
     [Golem's relational database API](/next/develop/rdbms) through the
     `github.com/golemcloud/golem/sdks/go/golem/rdbms` package.
   </Tabs.Tab>
 </Tabs>
 
 <Callout type="warning">
-  In TypeScript and Effect TypeScript agents, keep one connection open per database file.
+  In TypeScript and Effect TypeScript actors, keep one connection open per database file.
   Concurrent connections to the same file are not supported.
 </Callout>
 
-### SQLite file locks in Rust agents
+### SQLite file locks in Rust actors
 
-With the patched `rusqlite`, SQLite file locks work in a Rust agent. The agent and the bodies of
-its tool calls see the same database files, and their connections share the locks of each file:
+With the patched `rusqlite`, SQLite file locks work in a Rust actor. The actor and the bodies of
+its function calls see the same database files, and their connections share the locks of each file:
 
-- The agent and its tool calls use a file one at a time. A connection waits while a connection of
+- The actor and its function calls use a file one at a time. A connection waits while a connection of
   another one reads or writes the file.
 - The connections of one call follow the rules of SQLite: readers continue beside one writer, and
   a second writer gets `SQLITE_BUSY` at once.
 - A connection waits at most the executor's file lock wait bound (5 seconds by default). It then
   gets `SQLITE_BUSY`.
 - A wait that would close a cycle of waits gets `SQLITE_BUSY` at once.
-- The locks of a tool call that traps or ends are released with it.
+- The locks of a function call that traps or ends are released with it.
 
 ### SQLite limitations
 
@@ -162,23 +162,23 @@ support file-backed persistence, snapshot recovery, or remote Turso service conn
     </Callout>
 
     See [Using In-Memory Turso from Rust](/next/how-to-guides/rust/golem-add-turso-rust) for a
-    complete agent.
+    complete actor.
   </Tabs.Tab>
 </Tabs>
 
 ## Memory and disk limits
 
-Embedded databases share the agent's resource limits:
+Embedded databases share the actor's resource limits:
 
 - In-memory SQLite and Turso databases, temporary tables, caches, and query results consume
   WebAssembly linear memory.
-- File-backed SQLite databases, journals, and auxiliary files consume the agent's filesystem
+- File-backed SQLite databases, journals, and auxiliary files consume the actor's filesystem
   allowance.
 - Snapshot payloads copy an in-memory database during snapshot creation, so leave memory headroom
   for both the live database and serialization work.
 - A file-backed database can temporarily need more disk than the main database file because of its
   journal and other auxiliary files.
 
-Run `golem account limits show` against the selected environment to see the effective per-agent
+Run `golem account limits show` against the selected environment to see the effective per-actor
 memory and filesystem limits. Limits depend on the account plan and deployment configuration; do
 not design against a hard-coded value.

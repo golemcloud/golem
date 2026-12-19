@@ -91,7 +91,7 @@ Schema transports store JSON text and preserve it without parsing. Value accepta
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
 
-TypeScript agents declare runtime schemas. An arbitrary interface, type alias, or TypeScript union does not define the transport schema. The table uses the Zod adapter as a concrete example. Valibot, ArkType, and Effect adapters have their own supported constructors; do not assume that every schema library feature is supported.
+TypeScript actors declare runtime schemas. An arbitrary interface, type alias, or TypeScript union does not define the transport schema. The table uses the Zod adapter as a concrete example. Valibot, ArkType, and Effect adapters have their own supported constructors; do not assume that every schema library feature is supported.
 
 | Schema                                                | Canonical JSON                        | Guest value / remarks                                        |
 | ----------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------ |
@@ -157,7 +157,7 @@ The SDK and generated TypeScript bridges, external and guest, use these types:
 | `datetime`  | `Datetime`, a `{ seconds: bigint, nanoseconds: number }` object | Seconds since the Unix epoch in UTC   |
 | `duration`  | `bigint`                                                        | Signed nanoseconds in the `s64` range |
 | `url`       | `string`                                                        | The URL text as is                    |
-| `path`      | `string`                                                        | A path in the agent's file system     |
+| `path`      | `string`                                                        | A path in the actor's file system     |
 
 The SDK exports `Datetime` from `@golemcloud/golem-ts-sdk`. External bridges get the same type and the same helpers from `@golemcloud/golem-ts-bridge`:
 
@@ -170,7 +170,7 @@ The SDK exports `Datetime` from `@golemcloud/golem-ts-sdk`. External bridges get
 </Tabs.Tab>
 <Tabs.Tab>
 
-Effect agents use `Schema` values. Custom schemas work only when the SDK codec supports their encoded shape; this is not a promise to support arbitrary classes or index signatures.
+Effect actors use `Schema` values. Custom schemas work only when the SDK codec supports their encoded shape; this is not a promise to support arbitrary classes or index signatures.
 
 | Effect schema                                      | Canonical JSON                   | Remarks                                         |
 | -------------------------------------------------- | -------------------------------- | ----------------------------------------------- |
@@ -272,7 +272,7 @@ With the `serde` feature of an external bridge, a datetime serializes as UTC RFC
 
 Two bridge types differ from the SDK types on purpose:
 
-- A `path` value is a path in the agent's file system, not in the caller's. A caller-side `PathBuf` invites local file-system calls on the wrong machine, and a `String` cannot fail to encode.
+- A `path` value is a path in the actor's file system, not in the caller's. A caller-side `PathBuf` invites local file-system calls on the wrong machine, and a `String` cannot fail to encode.
 - A `map` value is a list of key-value pairs. `Vec<(K, V)>` keeps the pairs as they arrive, order included, works for every key type, and lets the caller collect into the map type it wants.
 
 </Tabs.Tab>
@@ -326,7 +326,7 @@ Generated Scala bridges, external and guest, use these types:
 | `datetime`  | `java.time.Instant`      | A year outside `0000..9999` is an encode and a decode error           |
 | `duration`  | `java.time.Duration`     | Signed; a value outside the `s64` nanosecond range is an encode error |
 | `url`       | `java.net.URI`           | A URL that `URI` cannot parse is a decode error                       |
-| `path`      | `golem.schema.GolemPath` | A path in the agent's file system                                     |
+| `path`      | `golem.schema.GolemPath` | A path in the actor's file system                                     |
 
 An external bridge has its own copy of `GolemPath` in `golem.bridge.runtime`. The time argument of `scheduleAt` is a `java.time.Instant` in both modes.
 
@@ -391,12 +391,12 @@ Generated MoonBit bridges, external and guest, use these types. The external run
 | `datetime`      | `@schema.Datetime` | A UTC year outside `0000..9999` is a decode error  |
 | `duration`      | `@schema.Duration` | Signed nanoseconds                                 |
 | `url`           | `@schema.Url`      |                                                    |
-| `path`          | `@schema.Path`     | A path in the agent's file system                  |
+| `path`          | `@schema.Path`     | A path in the actor's file system                  |
 | `s8`            | `Int`              | A value outside `-128..127` is an encode error     |
 | `s16`, `u16`    | `Int16`, `UInt16`  |                                                    |
 | `fixed-list<T>` | `FixedArray[T]`    | A different length is an encode and a decode error |
 
-Fixed-size lists are supported in generated bridges only. A MoonBit agent uses `Array[T]`, which publishes a `list` schema, because MoonBit types cannot carry the length.
+Fixed-size lists are supported in generated bridges only. A MoonBit actor uses `Array[T]`, which publishes a `list` schema, because MoonBit types cannot carry the length.
 
 </Tabs.Tab>
 <Tabs.Tab>
@@ -704,9 +704,9 @@ update := golem.ArtifactUpdate{ID: "summary", Parts: reply, Last: true}
 
 ### A2A handler declaration
 
-An agent type declares one method as its A2A handler: `a2a` in TypeScript's `defineAgent` and Effect's agent definition, `#[agent_definition(a2a(handler = "..."))]` in Rust, `@agentDefinition(a2a = A2a(handler = "..."))` in Scala, `#derive.a2a(handler="...")` in MoonBit, and `Spec.A2A` in Go. The declaration can also list the media types the handler accepts and produces, and the skills of its agent card.
+An actor type declares one method as its A2A handler: `a2a` in TypeScript's `defineAgent` and Effect's actor definition, `#[agent_definition(a2a(handler = "..."))]` in Rust, `@agentDefinition(a2a = A2a(handler = "..."))` in Scala, `#derive.a2a(handler="...")` in MoonBit, and `Spec.A2A` in Go. The declaration can also list the media types the handler accepts and produces, and the skills of its agent card.
 
-The handler takes exactly one standard multimodal parameter. It returns nothing, a multimodal value, a stream of multimodal values or a stream of task updates. Each of these may be the `Ok` case of a result. A case named `rejected` in the result's error variant or enum rejects the A2A task. Each SDK checks the handler name and its parameter when it builds the agent. `golem deploy` and the registry check the complete rule.
+The handler takes exactly one standard multimodal parameter. It returns nothing, a multimodal value, a stream of multimodal values or a stream of task updates. Each of these may be the `Ok` case of a result. A case named `rejected` in the result's error variant or enum rejects the A2A task. Each SDK checks the handler name and its parameter when it builds the actor. `golem deploy` and the registry check the complete rule.
 
 ## Custom multimodal values
 

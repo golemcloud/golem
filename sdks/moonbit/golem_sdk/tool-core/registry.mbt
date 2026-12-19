@@ -31,6 +31,7 @@ fn ensure_tool_name_available(name : String) -> Unit {
 }
 
 ///|
+#alias(register_function_def)
 pub fn register_tool_def(tool : ToolDef) -> Unit raise ToolBuildError {
   let wire = tool.to_tool()
   let name = match tool.tool_name() {
@@ -42,6 +43,7 @@ pub fn register_tool_def(tool : ToolDef) -> Unit raise ToolBuildError {
 }
 
 ///|
+#alias(register_subfunction_def)
 pub fn register_subtool_def(tool : ToolDef) -> Unit raise ToolBuildError {
   let name = match tool.tool_name() {
     Ok(name) => name
@@ -52,11 +54,13 @@ pub fn register_subtool_def(tool : ToolDef) -> Unit raise ToolBuildError {
 }
 
 ///|
+#alias(register_wire_function)
 pub fn register_wire_tool(tool : @toolCommon.Tool) -> Unit raise ToolBuildError {
   register_wire_tool_inner(tool)
 }
 
 ///|
+#alias(register_wire_subfunction)
 pub fn register_wire_subtool(
   tool : @toolCommon.Tool,
 ) -> Unit raise ToolBuildError {
@@ -81,11 +85,13 @@ fn register_wire_tool_inner(
 }
 
 ///|
+#alias(discover_functions)
 pub fn discover_tools() -> Array[@toolCommon.Tool] {
   state.tools.to_array().map(fn(kv) { kv.1 })
 }
 
 ///|
+#alias(get_registered_function)
 pub fn get_registered_tool(
   name : String,
 ) -> Result[@toolCommon.Tool, @types.ToolError] {
@@ -96,6 +102,7 @@ pub fn get_registered_tool(
 }
 
 ///|
+#alias(registered_function_def)
 pub fn registered_tool_def(name : String) -> ToolDef? {
   match state.defs.get(name) {
     Some(def) => Some(def)
@@ -114,6 +121,7 @@ pub fn registered_tool_def(name : String) -> ToolDef? {
 }
 
 ///|
+#alias(release_registered_subfunction_input)
 pub fn release_registered_subtool_input(
   fields : Array[CanonicalInputValue],
 ) -> Unit {

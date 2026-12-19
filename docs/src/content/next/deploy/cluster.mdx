@@ -33,7 +33,7 @@ Each store has its own schema in the same database. These are the schema names t
 | Executor scheduler | `golem_worker_executor_scheduler` |
 | Worker service sessions | `golem_worker_service_session_store` |
 
-Set `GOLEM__STATE_STORE=postgres` and the common `GOLEM__POSTGRES__HOST`, `PORT`, `DATABASE`, `USERNAME`, `PASSWORD` and `MAX_CONNECTIONS` fields on each service. The module assigns these schemas. With sessions in PostgreSQL, the cluster needs no Redis. To use a Redis cache, set `GOLEM__CACHE__ENABLED=true` and its connection under `GOLEM__CACHE__*`, for example `GOLEM__CACHE__HOST`. This also selects Redis for gateway sessions. To override the gateway session store, use `advanced.worker_service.gateway_session_storage`. Agent state remains in PostgreSQL. The server does not copy sessions between stores. Cache loss or switching session stores can require users to authenticate again.
+Set `GOLEM__STATE_STORE=postgres` and the common `GOLEM__POSTGRES__HOST`, `PORT`, `DATABASE`, `USERNAME`, `PASSWORD` and `MAX_CONNECTIONS` fields on each service. The module assigns these schemas. With sessions in PostgreSQL, the cluster needs no Redis. To use a Redis cache, set `GOLEM__CACHE__ENABLED=true` and its connection under `GOLEM__CACHE__*`, for example `GOLEM__CACHE__HOST`. This also selects Redis for gateway sessions. To override the gateway session store, use `advanced.worker_service.gateway_session_storage`. Actor state remains in PostgreSQL. The server does not copy sessions between stores. Cache loss or switching session stores can require users to authenticate again.
 
 ### S3
 
@@ -68,25 +68,24 @@ The registry service's default login is GitHub OAuth2 with placeholder credentia
 The registry service creates the `default` plan from `initial_plans.default` at every start, and updates the plan when the values change. The defaults of the image limit applications, components, storage and uploads; set `GOLEM_ADVANCED__REGISTRY_SERVICE__INITIAL_PLANS__DEFAULT__<LIMIT>` to change them.
 
 <Callout type="warning">
-  The default `Temporary` agent filesystem storage cannot enforce a storage quota. Keep `GOLEM_ADVANCED__REGISTRY_SERVICE__INITIAL_PLANS__DEFAULT__MAX_STORAGE_PER_AGENT_ENABLED=false`, the current default, unless the executors use [`ManagedXfs` storage](/next/operate/filesystem_snapshots/xfs#prepare-storage-with-project-quotas). To enforce a limit there, set it to `true` and set `GOLEM_ADVANCED__REGISTRY_SERVICE__INITIAL_PLANS__DEFAULT__MAX_STORAGE_PER_AGENT` to the number of bytes. Executors cache the limits they have read, so restart them after you change the plan.
+  The default `Temporary` actor filesystem storage cannot enforce a storage quota. Keep `GOLEM_ADVANCED__REGISTRY_SERVICE__INITIAL_PLANS__DEFAULT__MAX_STORAGE_PER_AGENT_ENABLED=false`, the current default, unless the executors use [`ManagedXfs` storage](/next/operate/filesystem_snapshots/xfs#prepare-storage-with-project-quotas). To enforce a limit there, set it to `true` and set `GOLEM_ADVANCED__REGISTRY_SERVICE__INITIAL_PLANS__DEFAULT__MAX_STORAGE_PER_AGENT` to the number of bytes. Executors cache the limits they have read, so restart them after you change the plan.
 </Callout>
 
-## Built-in plugins and tools
-
-At every start, the registry service inspects and provisions Golem's built-in plugins and tools. The [local image build](https://github.com/golemcloud/golem/blob/main/docker-examples/README.md) embeds the artifacts, so a new container needs no GitHub download for them. URL-backed artifacts, including source overrides, are fetched when the cache has no valid copy. Only artifacts sourced from GitHub need outgoing HTTPS connections to GitHub. A required fetch that fails stops startup. See [Built-in plugins and tools](/next/deploy/server#built-in-plugins-and-tools).
+## Built-in plugins and functions
+At every start, the registry service inspects and provisions Golem's built-in plugins and functions. The [local image build](https://github.com/golemcloud/golem/blob/main/docker-examples/README.md) embeds the artifacts, so a new container needs no GitHub download for them. URL-backed artifacts, including source overrides, are fetched when the cache has no valid copy. Only artifacts sourced from GitHub need outgoing HTTPS connections to GitHub. A required fetch that fails stops startup. See [Built-in plugins and functions](/next/deploy/server#built-in-plugins-and-functions).
 
 In the registry image, the cache is `/app/builtin-artifacts`. Mount a persistent volume there to reuse fetched artifacts and extracted metadata across container replacements. The volume must be writable by uid 65534, the user of the image; see [User and Permissions](/next/deploy#user-and-permissions).
 
 ## Shard manager
 
-Run **one** shard manager replica in SQL mode (`GOLEM_ADVANCED__SHARD_MANAGER__PERSISTENCE__TYPE=Postgres`), and configure the platform to stop the old replica before it starts the new one. Two shard managers on one database can run the same agent twice. See [One shard manager](/next/deploy/modes#one-shard-manager).
+Run **one** shard manager replica in SQL mode (`GOLEM_ADVANCED__SHARD_MANAGER__PERSISTENCE__TYPE=Postgres`), and configure the platform to stop the old replica before it starts the new one. Two shard managers on one database can run the same actor twice. See [One shard manager](/next/deploy/modes#one-shard-manager).
 
 While the shard manager restarts, the executors keep their shards until their lease runs out (1 minute by default), but new executors cannot register. Raise `GOLEM_ADVANCED__WORKER_EXECUTOR__SHARD_MANAGER__RETRIES__MAX_ATTEMPTS` on the executors, so that an executor that starts during a shard manager restart retries its registration until the shard manager is back.
 
 etcd mode (`GOLEM_ADVANCED__SHARD_MANAGER__PERSISTENCE__TYPE=Etcd`) allows more than one replica. Every replica opens its gRPC port. A standby returns a retry response that names the leader once the leader is ready. Use `/readyz` for readiness, not TCP reachability to select the leader. A standby is ready while etcd answers it and its advertised address is reachable. Keep etcd on persistent volumes and the private network. Configure `etcd.tls` to use TLS for its connections. See [Shard Manager](/next/deploy#shard-manager).
 
 <Callout type="warning">
-  Do not move the shard manager to another store, such as from Postgres to etcd, in a cluster that already runs agents. A new store starts the shard epochs over, and the executors refuse to write the oplogs of existing agents until the epochs are cleared as [Shard Manager](/next/deploy#shard-manager) describes.
+  Do not move the shard manager to another store, such as from Postgres to etcd, in a cluster that already runs actors. A new store starts the shard epochs over, and the executors refuse to write the oplogs of existing actors until the epochs are cleared as [Shard Manager](/next/deploy#shard-manager) describes.
 </Callout>
 
 ## Worker executors
@@ -95,7 +94,7 @@ Set the number of executors with the replica count of the platform. Each executo
 
 The shard manager records the source IP address of each executor's registration, and the worker service and the shard manager dial the executor's gRPC port at that address. On a network that translates source addresses, set `GOLEM_ADVANCED__WORKER_EXECUTOR__GRPC__ADVERTISED_IP` on each executor to its own reachable IP address. On an IPv6 network, set `GOLEM_ADVANCED__<SERVICE>__BIND_ADDRESS=::` on every service. See [Network Addresses](/next/deploy#network-addresses).
 
-The executor's agent files are in temporary directories by default, and nothing of an executor needs a volume. To keep agent files across executors, see [Filesystem snapshots](/next/operate/filesystem_snapshots).
+The executor's actor files are in temporary directories by default, and nothing of an executor needs a volume. To keep actor files across executors, see [Filesystem snapshots](/next/operate/filesystem_snapshots).
 
 ## TLS between the services
 
