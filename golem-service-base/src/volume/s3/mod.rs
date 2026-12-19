@@ -42,6 +42,51 @@ use std::time::Duration;
 use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum S3TargetError {
+    #[error(
+        "S3 bucket name without a custom endpoint must be 3 to 63 bytes of lowercase ASCII letters, digits, dots, or hyphens; start and end with a letter or digit; contain none of '..', '.-', or '-.'; and not consist of four groups of digits separated by dots."
+    )]
+    DefaultBucket,
+    #[error(
+        "S3 bucket name with a custom endpoint must be 3 to 255 bytes of ASCII letters, digits, dots, underscores, or hyphens."
+    )]
+    CustomBucket,
+    #[error(
+        "S3 region without a custom endpoint must be one lowercase DNS label: 1 to 63 bytes of lowercase ASCII letters, digits, or hyphens, starting and ending with a letter or digit."
+    )]
+    DefaultRegion,
+    #[error(
+        "S3 region with a custom endpoint must be 1 to 63 bytes of ASCII letters, digits, dots, underscores, or hyphens."
+    )]
+    CustomRegion,
+    #[error(
+        "S3 bucket name ends with a reserved suffix (--x-s3, --xa-s3 or --op-s3), which is not supported."
+    )]
+    BucketReservedSuffix,
+    #[error(
+        "S3 endpoint must be a valid HTTP or HTTPS URI with a host and no user info or query string. Add a trailing '/' if the endpoint has a non-root path."
+    )]
+    Endpoint,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum S3VolumeError {
+    #[error(transparent)]
+    Target(#[from] S3TargetError),
+    #[error(transparent)]
+    Volume(#[from] VolumeError),
+}
+
+impl From<S3VolumeError> for VolumeError {
+    fn from(error: S3VolumeError) -> Self {
+        match error {
+            S3VolumeError::Target(_) => Self::InvalidRequest,
+            S3VolumeError::Volume(error) => error,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct S3VolumeConfig {
     pub endpoint: Option<Box<str>>,
@@ -283,32 +328,93 @@ fn failure<E: ProvideErrorMetadata + Error + 'static>(
     }
 }
 
+fn is_lowercase_alphanumeric(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit()
+}
+
+fn has_lowercase_alphanumeric_ends(value: &str) -> bool {
+    value.bytes().next().is_some_and(is_lowercase_alphanumeric)
+        && value
+            .bytes()
+            .next_back()
+            .is_some_and(is_lowercase_alphanumeric)
+}
+
+pub(crate) fn validate_target(
+    bucket: &str,
+    region: &str,
+    endpoint: Option<&str>,
+) -> Result<(), S3TargetError> {
+    if ["--x-s3", "--xa-s3", "--op-s3"]
+        .into_iter()
+        .any(|suffix| bucket.ends_with(suffix))
+    {
+        return Err(S3TargetError::BucketReservedSuffix);
+    }
+
+    if let Some(endpoint) = endpoint {
+        let custom_byte =
+            |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+        if !(3..=255).contains(&bucket.len()) || !bucket.bytes().all(custom_byte) {
+            return Err(S3TargetError::CustomBucket);
+        }
+        if !(1..=63).contains(&region.len()) || !region.bytes().all(custom_byte) {
+            return Err(S3TargetError::CustomRegion);
+        }
+        let uri: http::Uri = endpoint.parse().map_err(|_| S3TargetError::Endpoint)?;
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.host().is_none()
+            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+            || uri.query().is_some()
+            || !uri.path().ends_with('/')
+        {
+            return Err(S3TargetError::Endpoint);
+        }
+    } else {
+        let mut groups = bucket.split('.');
+        if !(3..=63).contains(&bucket.len())
+            || !has_lowercase_alphanumeric_ends(bucket)
+            || !bucket
+                .bytes()
+                .all(|byte| is_lowercase_alphanumeric(byte) || matches!(byte, b'.' | b'-'))
+            || ["..", ".-", "-."]
+                .into_iter()
+                .any(|pair| bucket.contains(pair))
+            || (groups.clone().count() == 4
+                && groups.all(|group| {
+                    !group.is_empty() && group.bytes().all(|byte| byte.is_ascii_digit())
+                }))
+        {
+            return Err(S3TargetError::DefaultBucket);
+        }
+        if !(1..=63).contains(&region.len())
+            || !has_lowercase_alphanumeric_ends(region)
+            || !region
+                .bytes()
+                .all(|byte| is_lowercase_alphanumeric(byte) || byte == b'-')
+        {
+            return Err(S3TargetError::DefaultRegion);
+        }
+    }
+
+    Ok(())
+}
+
 impl S3Volume {
     pub fn new(
         config: S3VolumeConfig,
         credentials: AwsCredentials,
         policy: ConnectionPolicy,
-    ) -> Result<Self, VolumeError> {
-        if config.bucket.is_empty()
-            || config.region.is_empty()
-            || config.prefix.len() > 1024
+    ) -> Result<Self, S3VolumeError> {
+        validate_target(&config.bucket, &config.region, config.endpoint.as_deref())?;
+        if config.prefix.len() > 1024
             || (!config.prefix.is_empty()
                 && config
                     .prefix
                     .strip_suffix('/')
                     .is_none_or(|prefix| prefix.is_empty() || VolumePath::new(prefix).is_err()))
         {
-            return Err(VolumeError::InvalidRequest);
-        }
-        if let Some(endpoint) = &config.endpoint {
-            let uri: http::Uri = endpoint.parse().map_err(|_| VolumeError::InvalidRequest)?;
-            if !matches!(uri.scheme_str(), Some("http" | "https"))
-                || uri.host().is_none()
-                || uri.authority().is_some_and(|a| a.as_str().contains('@'))
-                || uri.query().is_some()
-            {
-                return Err(VolumeError::InvalidRequest);
-            }
+            return Err(VolumeError::InvalidRequest.into());
         }
         let transport = SharedHttpConnector::new(
             Transport::new(policy, Arc::new(SystemResolver))
