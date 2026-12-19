@@ -95,6 +95,38 @@ describe("Retry.toSchedule — leaf strategies", () => {
 })
 
 describe("Retry.toSchedule — combinators", () => {
+  for (const exhausted of ["zero-count", "zero-time", "spent-count"] as const) {
+    for (const status of [503, false]) {
+      it.effect(`${exhausted} hands off without reading status=${status}`, () =>
+        Effect.gen(function* () {
+          const filtered = Retry.Policy.periodic(Duration.millis(50)).onlyWhen(
+            Retry.Predicate.eq("status", 503),
+          )
+          const bounded =
+            exhausted === "zero-time"
+              ? filtered.within(Duration.zero)
+              : filtered.maxRetries(exhausted === "zero-count" ? 0 : 1)
+          let reads = 0
+          const schedule = yield* Retry.toSchedule<{ status: number | boolean }>(
+            bounded.andThen(Retry.Policy.periodic(Duration.millis(200))),
+            {
+              properties: (input) => {
+                reads++
+                return input
+              },
+            },
+          )
+          const inputs = exhausted === "spent-count" ? [{ status: 503 }, { status }] : [{ status }]
+          const { decisions } = yield* collect(schedule, inputs)
+          expect(decisions.map((d) => d.delayMillis)).toEqual(
+            exhausted === "spent-count" ? [50, 200] : [200],
+          )
+          expect(reads).toBe(exhausted === "spent-count" ? 1 : 0)
+        }),
+      )
+    }
+  }
+
   it.effect("count-box (maxRetries) caps the number of recurrences", () =>
     Effect.gen(function* () {
       const schedule = yield* Retry.toSchedule(Retry.Policy.immediate().maxRetries(3))
@@ -229,15 +261,33 @@ describe("Retry.toSchedule — combinators", () => {
           { code: 500 }, // filtered active → 50
         ]
         const { decisions } = yield* collect(schedule, inputs)
-        // Effect's `Schedule.while` is per-step, not permanent — when the
-        // predicate is false for one input the branch yields `Cause.done`
-        // for that step, and `Schedule.min` emits only the other side's
-        // delay. On the next input the predicate is re-evaluated; if true
-        // the branch participates again. This matches host semantics for
-        // `filtered-on` inside `policy-union` more closely than a
-        // permanent extinguish would.
+        // Predicate rejection skips this input without removing the branch
+        // from the union. The next matching input can use its delay again.
         expect(decisions.map((d) => d.delayMillis)).toEqual([50, 200, 50, 50])
       }),
+  )
+
+  it.effect("rejected outer filters preserve the inner retry count and backoff", () =>
+    Effect.gen(function* () {
+      const filtered = Retry.Policy.exponential(Duration.millis(1), 2)
+        .maxRetries(2)
+        .onlyWhen(Retry.Predicate.eq("flag", 503))
+        .onlyWhen(Retry.Predicate.eq("status", 503))
+      const schedule = yield* Retry.toSchedule(
+        filtered.union(Retry.Policy.periodic(Duration.millis(200))),
+        {
+          properties: (input: Record<string, number | boolean>) => input,
+        },
+      )
+      const { decisions } = yield* collect(schedule, [
+        { flag: false },
+        { flag: false, status: 404 },
+        { flag: 503, status: 503 },
+        { flag: 503, status: 503 },
+        { flag: 503, status: 503 },
+      ])
+      expect(decisions.map((d) => d.delayMillis)).toEqual([200, 200, 1, 2, 200])
+    }),
   )
 
   it.effect("time-box may overshoot when inner's next delay exceeds the remaining budget", () =>
@@ -365,6 +415,112 @@ describe("Retry.toSchedule — host integration", () => {
 })
 
 describe("Retry.evaluatePredicate", () => {
+  it.effect("validates numeric property values against the host integer domain", () =>
+    Effect.gen(function* () {
+      const integer = yield* Retry.toRawPredicate(Retry.Predicate.eq("value", 503))
+      const text = yield* Retry.toRawPredicate(Retry.Predicate.startsWith("value", "9"))
+      for (const value of [
+        Number.MAX_SAFE_INTEGER + 1,
+        1.5,
+        Infinity,
+        1n << 63n,
+        -(1n << 63n) - 1n,
+      ]) {
+        expect(() => Retry.evaluatePredicate(integer, { value })).toThrow()
+        expect(() => Retry.evaluatePredicate(text, { value })).toThrow()
+      }
+      for (const value of [
+        Number.MAX_SAFE_INTEGER,
+        Number.MIN_SAFE_INTEGER,
+        (1n << 63n) - 1n,
+        -(1n << 63n),
+      ]) {
+        const raw = yield* Retry.toRawPredicate(Retry.Predicate.eq("value", value))
+        expect(Retry.evaluatePredicate(raw, { value })).toBe(true)
+      }
+    }),
+  )
+
+  it.effect("treats inherited object properties as missing", () =>
+    Effect.gen(function* () {
+      for (const property of ["constructor", "toString"]) {
+        for (const predicate of [
+          Retry.Predicate.eq(property, "retryable"),
+          Retry.Predicate.oneOf(property, ["retryable"]),
+          Retry.Predicate.startsWith(property, "retry"),
+        ]) {
+          const raw = yield* Retry.toRawPredicate(predicate.not())
+          expect(Retry.evaluatePredicate(raw, {})).toBe(false)
+          expect(Retry.evaluatePredicate(raw, { [property]: "stop" })).toBe(true)
+          const filtered = Retry.Policy.periodic(Duration.millis(50)).onlyWhen(predicate)
+          const fallback = Retry.Policy.periodic(Duration.millis(200))
+          for (const policy of [filtered.union(fallback), filtered.andThen(fallback)]) {
+            const schedule = yield* Retry.toSchedule(policy)
+            const { decisions } = yield* collect(schedule, [null])
+            expect(decisions.map((decision) => decision.delayMillis)).toEqual([200])
+          }
+        }
+      }
+    }),
+  )
+
+  it.effect("preserves missing properties and follows host coercions", () =>
+    Effect.gen(function* () {
+      const missing = Retry.Predicate.eq("status", 503)
+      const cases: Array<[Retry.Predicate, Retry.PredicateContext, boolean]> = [
+        [missing.not(), {}, false],
+        [missing.or(Retry.Predicate.always()), {}, true],
+        [missing.and(Retry.Predicate.never()).not(), {}, true],
+        [missing.or(Retry.Predicate.never()).not(), {}, false],
+        [missing, { status: "503" }, true],
+        [Retry.Predicate.gt("status", "10"), { status: 9 }, true],
+        [Retry.Predicate.gt("text", "\uE000"), { text: "\u{10000}" }, true],
+        [Retry.Predicate.lt("flag", true), { flag: false }, true],
+        [Retry.Predicate.startsWith("status", "50"), { status: 503 }, true],
+        [Retry.Predicate.oneOf("status", [false, 503]), { status: "503" }, true],
+      ]
+      for (const [predicate, properties, expected] of cases) {
+        const raw = yield* Retry.toRawPredicate(predicate)
+        expect(Retry.evaluatePredicate(raw, properties)).toBe(expected)
+      }
+      const raw = yield* Retry.toRawPredicate(missing)
+      for (const status of [false, "0x1f7", "5_03", "503\n", "9223372036854775808"]) {
+        expect(() => Retry.evaluatePredicate(raw, { status })).toThrow()
+      }
+      const oneOf = yield* Retry.toRawPredicate(Retry.Predicate.oneOf("status", [false, 502]))
+      expect(() => Retry.evaluatePredicate(oneOf, { status: "503" })).toThrow()
+      const shortCircuit = yield* Retry.toRawPredicate(Retry.Predicate.always().or(missing))
+      expect(Retry.evaluatePredicate(shortCircuit, { status: false })).toBe(true)
+    }),
+  )
+
+  it.effect("missing filters give up their branch while coercion errors propagate", () =>
+    Effect.gen(function* () {
+      const missing = Retry.Predicate.eq("status", 503)
+      const filtered = Retry.Policy.periodic(Duration.millis(50)).onlyWhen(missing.not())
+      const fallback = Retry.Policy.periodic(Duration.millis(200))
+      for (const policy of [
+        filtered.union(fallback),
+        fallback.union(filtered),
+        filtered.andThen(fallback),
+      ]) {
+        const schedule = yield* Retry.toSchedule(policy)
+        const { decisions } = yield* collect(schedule, [null])
+        expect(decisions.map((d) => d.delayMillis)).toEqual([200])
+      }
+      const intersect = yield* Retry.toSchedule(filtered.intersect(fallback))
+      const { decisions, done } = yield* collect(intersect, [null])
+      expect(decisions).toHaveLength(0)
+      expect(done).toBe(true)
+      const invalid = Retry.Policy.immediate().onlyWhen(missing)
+      for (const policy of [invalid.union(fallback), invalid.andThen(fallback)]) {
+        const schedule = yield* Retry.toSchedule(policy, { properties: () => ({ status: false }) })
+        const exit = yield* Effect.exit(collect(schedule, [null]))
+        expect(exit._tag).toBe("Failure")
+      }
+    }),
+  )
+
   it("evaluates equality, inequality and ordering on integers", () =>
     Effect.gen(function* () {
       const pred = yield* Retry.toRawPredicate(

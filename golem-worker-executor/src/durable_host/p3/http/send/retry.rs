@@ -126,10 +126,7 @@ where
                 || policy.policy.references_property("status-code")
         })
         .collect();
-    match NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-        &status_policies,
-        &properties,
-    ) {
+    match NamedRetryPolicy::resolve(&status_policies, &properties) {
         Ok(policy) => policy.cloned(),
         Err(error) => {
             tracing::warn!(?error, "Failed resolving p3 HTTP status retry policy");

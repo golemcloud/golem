@@ -452,13 +452,15 @@ fn filtered_on_uses_predicate_and_propagates_errors() {
     assert_eq!(verdict_give_up, RetryVerdict::GiveUp);
 
     let empty_props = RetryProperties::new();
-    let (_, verdict_err) = policy.step(&state, Duration::ZERO, &empty_props, &mut rng);
-    match verdict_err {
-        RetryVerdict::Error(RetryEvaluationError::PropertyNotFound { property }) => {
-            assert_eq!(property, "status-code");
-        }
-        other => panic!("expected property-not-found error, got {other:?}"),
-    }
+    let (_, verdict_missing) = policy.step(&state, Duration::ZERO, &empty_props, &mut rng);
+    assert_eq!(verdict_missing, RetryVerdict::GiveUp);
+
+    props.set("status-code", PredicateValue::Boolean(true));
+    let (_, verdict_err) = policy.step(&state, Duration::ZERO, &props, &mut rng);
+    assert!(matches!(
+        verdict_err,
+        RetryVerdict::Error(RetryEvaluationError::CoercionFailed { .. })
+    ));
 }
 
 #[test]
@@ -518,8 +520,9 @@ fn predicate_comparisons_and_text_operators_work() {
             property: "status".to_string(),
             value: PredicateValue::Integer(500),
         }
-        .matches(&props)
+        .evaluate(&props)
         .unwrap()
+            == PredicateMatch::Matched
     );
 
     assert!(
@@ -527,8 +530,9 @@ fn predicate_comparisons_and_text_operators_work() {
             property: "service".to_string(),
             pattern: "billing-*".to_string(),
         }
-        .matches(&props)
+        .evaluate(&props)
         .unwrap()
+            == PredicateMatch::Matched
     );
 
     assert!(
@@ -536,8 +540,9 @@ fn predicate_comparisons_and_text_operators_work() {
             property: "service".to_string(),
             prefix: "bill".to_string(),
         }
-        .matches(&props)
+        .evaluate(&props)
         .unwrap()
+            == PredicateMatch::Matched
     );
 
     assert!(
@@ -545,8 +550,9 @@ fn predicate_comparisons_and_text_operators_work() {
             property: "service".to_string(),
             substring: "api".to_string(),
         }
-        .matches(&props)
+        .evaluate(&props)
         .unwrap()
+            == PredicateMatch::Matched
     );
 }
 
@@ -676,8 +682,9 @@ fn coercion_supports_text_integer_and_rejects_boolean_to_integer() {
             property: "attempt".to_string(),
             value: PredicateValue::Integer(42),
         }
-        .matches(&props)
+        .evaluate(&props)
         .unwrap()
+            == PredicateMatch::Matched
     );
 
     props.set("attempt", PredicateValue::Integer(42));
@@ -686,8 +693,9 @@ fn coercion_supports_text_integer_and_rejects_boolean_to_integer() {
             property: "attempt".to_string(),
             value: PredicateValue::Text("42".to_string()),
         }
-        .matches(&props)
+        .evaluate(&props)
         .unwrap()
+            == PredicateMatch::Matched
     );
 
     props.set("attempt", PredicateValue::Boolean(true));
@@ -695,7 +703,7 @@ fn coercion_supports_text_integer_and_rejects_boolean_to_integer() {
         property: "attempt".to_string(),
         value: PredicateValue::Integer(42),
     }
-    .matches(&props)
+    .evaluate(&props)
     .unwrap_err();
 
     match error {
@@ -720,7 +728,7 @@ fn prop_in_propagates_coercion_error() {
         property: "attempt".to_string(),
         values: vec![PredicateValue::Integer(1), PredicateValue::Integer(2)],
     }
-    .matches(&props)
+    .evaluate(&props)
     .unwrap_err();
 
     assert!(matches!(
@@ -733,7 +741,7 @@ fn prop_in_propagates_coercion_error() {
 }
 
 #[test]
-fn errors_propagate_through_filtered_union_and_intersect() {
+fn missing_filter_gives_up_its_branch_in_composed_policies() {
     let missing_predicate = Predicate::PropEq {
         property: "missing".to_string(),
         value: PredicateValue::Integer(1),
@@ -743,23 +751,51 @@ fn errors_propagate_through_filtered_union_and_intersect() {
         inner: Box::new(RetryPolicy::Immediate),
     };
     let union = RetryPolicy::Union(Box::new(filtered.clone()), Box::new(RetryPolicy::Immediate));
+    let and_then =
+        RetryPolicy::AndThen(Box::new(filtered.clone()), Box::new(RetryPolicy::Immediate));
     let intersect = RetryPolicy::Intersect(Box::new(filtered), Box::new(RetryPolicy::Immediate));
 
     let props = RetryProperties::new();
     let mut rng = FixedRng(0.0);
 
     let (_, union_verdict) = union.step(&union.initial_state(), Duration::ZERO, &props, &mut rng);
-    assert!(matches!(
-        union_verdict,
-        RetryVerdict::Error(RetryEvaluationError::PropertyNotFound { .. })
-    ));
+    assert_eq!(union_verdict, RetryVerdict::Retry(Duration::ZERO));
+
+    let (_, and_then_verdict) =
+        and_then.step(&and_then.initial_state(), Duration::ZERO, &props, &mut rng);
+    assert_eq!(and_then_verdict, RetryVerdict::Retry(Duration::ZERO));
 
     let (_, intersect_verdict) =
         intersect.step(&intersect.initial_state(), Duration::ZERO, &props, &mut rng);
-    assert!(matches!(
-        intersect_verdict,
-        RetryVerdict::Error(RetryEvaluationError::PropertyNotFound { .. })
-    ));
+    assert_eq!(intersect_verdict, RetryVerdict::GiveUp);
+
+    for (policy, expected_name) in [
+        (union, "composed"),
+        (and_then, "composed"),
+        (intersect, "fallback"),
+    ] {
+        let policies = vec![
+            NamedRetryPolicy {
+                name: "composed".into(),
+                priority: 20,
+                predicate: Predicate::True,
+                policy,
+            },
+            NamedRetryPolicy {
+                name: "fallback".into(),
+                priority: 0,
+                predicate: Predicate::True,
+                policy: RetryPolicy::Never,
+            },
+        ];
+        assert_eq!(
+            NamedRetryPolicy::resolve(&policies, &props)
+                .unwrap()
+                .unwrap()
+                .name,
+            expected_name
+        );
+    }
 }
 
 #[test]
@@ -807,7 +843,7 @@ fn named_policy_resolution_respects_priority_order() {
 }
 
 #[test]
-fn resolve_treating_missing_properties_as_no_match_skips_property_not_found() {
+fn resolution_skips_missing_selector_properties() {
     // A status-code-keyed policy that would normally apply to outgoing HTTP
     // responses, plus a fallback policy keyed on the trap context.
     let status_code_policy = NamedRetryPolicy {
@@ -838,33 +874,22 @@ fn resolve_treating_missing_properties_as_no_match_skips_property_not_found() {
         PredicateValue::Text("transient-error".to_string()),
     );
 
-    // The strict resolver errors because `status-code` is referenced but missing.
-    let strict = NamedRetryPolicy::resolve(&policies, &trap_props);
-    assert!(matches!(
-        strict,
-        Err(RetryEvaluationError::PropertyNotFound { ref property }) if property == "status-code"
-    ));
-
-    // The lenient resolver skips the status-code policy and selects the trap one.
-    let resolved =
-        NamedRetryPolicy::resolve_treating_missing_properties_as_no_match(&policies, &trap_props)
-            .expect("resolution should succeed")
-            .expect("trap-fallback policy should be selected");
+    // The resolver skips the status-code policy and selects the trap one.
+    let resolved = NamedRetryPolicy::resolve(&policies, &trap_props)
+        .expect("resolution should succeed")
+        .expect("trap-fallback policy should be selected");
     assert_eq!(resolved.name, "trap-fallback");
 
     // When no policy matches and missing properties are skipped, returns None
     // instead of an error.
     let unmatched_props = RetryProperties::new();
-    let resolved = NamedRetryPolicy::resolve_treating_missing_properties_as_no_match(
-        &policies,
-        &unmatched_props,
-    )
-    .expect("resolution should succeed");
+    let resolved =
+        NamedRetryPolicy::resolve(&policies, &unmatched_props).expect("resolution should succeed");
     assert!(resolved.is_none());
 }
 
 #[test]
-fn resolve_applicable_treating_missing_properties_skips_policy_body_property_references() {
+fn resolution_skips_missing_body_properties() {
     // Status-code retry policies can encode their status predicate inside
     // the policy body rather than in the named-policy selector. Trap
     // recovery has no `status-code` property, so this policy cannot apply
@@ -898,42 +923,224 @@ fn resolve_applicable_treating_missing_properties_skips_policy_body_property_ref
     );
 
     let policies = vec![status_code_policy, trap_policy];
-    let resolved = NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-        &policies,
-        &trap_props,
-    )
-    .expect("resolution should succeed")
-    .expect("trap fallback should be selected when status-code is missing");
+    let resolved = NamedRetryPolicy::resolve(&policies, &trap_props)
+        .expect("resolution should succeed")
+        .expect("trap fallback should be selected when status-code is missing");
 
     assert_eq!(resolved.name, "trap-fallback");
 }
 
 #[test]
-fn lenient_predicate_not_missing_property_does_not_match() {
+fn body_filter_distinguishes_missing_from_nonmatching_property() {
+    let policies = vec![
+        NamedRetryPolicy {
+            name: "http-status".into(),
+            priority: 20,
+            predicate: Predicate::True,
+            policy: RetryPolicy::FilteredOn {
+                predicate: Predicate::PropEq {
+                    property: "error-type".into(),
+                    value: PredicateValue::Text("http-status".into()),
+                },
+                inner: Box::new(RetryPolicy::Immediate),
+            },
+        },
+        NamedRetryPolicy {
+            name: "fallback".into(),
+            priority: 0,
+            predicate: Predicate::True,
+            policy: RetryPolicy::Immediate,
+        },
+    ];
+    let mut properties = RetryProperties::new();
+    let mut rng = FixedRng(0.0);
+    for (error_type, expected_name, expected_verdict) in [
+        (None, "fallback", RetryVerdict::Retry(Duration::ZERO)),
+        (Some("transient"), "http-status", RetryVerdict::GiveUp),
+        (
+            Some("http-status"),
+            "http-status",
+            RetryVerdict::Retry(Duration::ZERO),
+        ),
+    ] {
+        if let Some(error_type) = error_type {
+            properties.set("error-type", PredicateValue::Text(error_type.into()));
+        }
+        let selected = NamedRetryPolicy::resolve(&policies, &properties)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.name, expected_name);
+        let (_, verdict) = selected.policy.step(
+            &selected.policy.initial_state(),
+            Duration::ZERO,
+            &properties,
+            &mut rng,
+        );
+        assert_eq!(verdict, expected_verdict);
+    }
+}
+
+#[test]
+fn filtered_union_selects_one_strategy_or_gives_up_without_fallback() {
+    let policies = vec![
+        NamedRetryPolicy {
+            name: "http-status".into(),
+            priority: 20,
+            predicate: Predicate::True,
+            policy: RetryPolicy::Union(
+                Box::new(RetryPolicy::FilteredOn {
+                    predicate: Predicate::PropEq {
+                        property: "status-code".into(),
+                        value: PredicateValue::Integer(429),
+                    },
+                    inner: Box::new(RetryPolicy::CountBox {
+                        max_retries: 5,
+                        inner: Box::new(RetryPolicy::Exponential {
+                            base_delay: Duration::from_secs(1),
+                            factor: 2.0,
+                        }),
+                    }),
+                }),
+                Box::new(RetryPolicy::FilteredOn {
+                    predicate: Predicate::PropIn {
+                        property: "status-code".into(),
+                        values: vec![502, 503, 504]
+                            .into_iter()
+                            .map(PredicateValue::Integer)
+                            .collect(),
+                    },
+                    inner: Box::new(RetryPolicy::CountBox {
+                        max_retries: 3,
+                        inner: Box::new(RetryPolicy::Periodic(Duration::from_secs(5))),
+                    }),
+                }),
+            ),
+        },
+        NamedRetryPolicy {
+            name: "fallback".into(),
+            priority: 0,
+            predicate: Predicate::True,
+            policy: RetryPolicy::Immediate,
+        },
+    ];
+    for (status, expected_name, delays) in [
+        (None, "fallback", vec![0]),
+        (Some(429), "http-status", vec![1, 2, 4, 8, 16]),
+        (Some(503), "http-status", vec![5, 5, 5]),
+        (Some(404), "http-status", vec![]),
+    ] {
+        let mut properties = RetryProperties::new();
+        if let Some(status) = status {
+            properties.set("status-code", PredicateValue::Integer(status));
+        }
+        let selected = NamedRetryPolicy::resolve(&policies, &properties)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.name, expected_name);
+        let mut state = selected.policy.initial_state();
+        let mut rng = FixedRng(0.0);
+        for delay in delays {
+            let (next, verdict) =
+                selected
+                    .policy
+                    .step(&state, Duration::ZERO, &properties, &mut rng);
+            assert_eq!(verdict, RetryVerdict::Retry(Duration::from_secs(delay)));
+            state = next;
+        }
+        if status.is_some() {
+            let (_, verdict) = selected
+                .policy
+                .step(&state, Duration::ZERO, &properties, &mut rng);
+            assert_eq!(verdict, RetryVerdict::GiveUp);
+        }
+    }
+}
+
+#[test]
+fn predicate_combinators_preserve_three_valued_results_and_short_circuit() {
+    use PredicateMatch::{Matched, MissingProperty, NotMatched};
+
+    let missing = Predicate::PropEq {
+        property: "status-code".into(),
+        value: PredicateValue::Integer(503),
+    };
+    let predicates = [Predicate::True, Predicate::False, missing];
+    let and_results = [
+        [Matched, NotMatched, MissingProperty],
+        [NotMatched, NotMatched, NotMatched],
+        [MissingProperty, NotMatched, MissingProperty],
+    ];
+    let or_results = [
+        [Matched, Matched, Matched],
+        [Matched, NotMatched, MissingProperty],
+        [Matched, MissingProperty, MissingProperty],
+    ];
+    let mut props = RetryProperties::new();
+    for (left_idx, left) in predicates.iter().enumerate() {
+        for (right_idx, right) in predicates.iter().enumerate() {
+            assert_eq!(
+                Predicate::And(Box::new(left.clone()), Box::new(right.clone()))
+                    .evaluate(&props)
+                    .unwrap(),
+                and_results[left_idx][right_idx]
+            );
+            assert_eq!(
+                Predicate::Or(Box::new(left.clone()), Box::new(right.clone()))
+                    .evaluate(&props)
+                    .unwrap(),
+                or_results[left_idx][right_idx]
+            );
+        }
+    }
+    assert_eq!(
+        Predicate::Not(Box::new(Predicate::PropExists("status-code".into())))
+            .evaluate(&props)
+            .unwrap(),
+        Matched
+    );
+
+    props.set("verb", PredicateValue::Text("POST".into()));
+    let invalid = Predicate::PropEq {
+        property: "verb".into(),
+        value: PredicateValue::Integer(123),
+    };
+    assert_eq!(
+        Predicate::Or(Box::new(Predicate::True), Box::new(invalid.clone()))
+            .evaluate(&props)
+            .unwrap(),
+        Matched
+    );
+    assert_eq!(
+        Predicate::And(Box::new(Predicate::False), Box::new(invalid.clone()))
+            .evaluate(&props)
+            .unwrap(),
+        NotMatched
+    );
+    assert!(matches!(
+        Predicate::Or(Box::new(predicates[2].clone()), Box::new(invalid)).evaluate(&props),
+        Err(RetryEvaluationError::CoercionFailed { .. })
+    ));
+}
+
+#[test]
+fn predicate_not_preserves_missing_property() {
     let predicate = Predicate::Not(Box::new(Predicate::PropEq {
         property: "status-code".to_string(),
         value: PredicateValue::Integer(500),
     }));
 
-    assert!(
-        !predicate
-            .matches_treating_missing_properties_as_false(&RetryProperties::new())
-            .expect("lenient predicate evaluation should succeed"),
-        "missing properties under Not must remain a no-match"
+    assert_eq!(
+        predicate.evaluate(&RetryProperties::new()).unwrap(),
+        PredicateMatch::MissingProperty
     );
 
     let mut props = RetryProperties::new();
     props.set("status-code", PredicateValue::Integer(404));
-    assert!(
-        predicate
-            .matches_treating_missing_properties_as_false(&props)
-            .expect("lenient predicate evaluation should succeed"),
-        "Not should still match when the referenced property exists and does not match"
-    );
+    assert_eq!(predicate.evaluate(&props).unwrap(), PredicateMatch::Matched);
 }
 
 #[test]
-fn resolve_treating_missing_properties_as_no_match_propagates_other_errors() {
+fn resolution_propagates_coercion_errors() {
     // A predicate that would fail with a coercion error (text vs integer),
     // not with PropertyNotFound. That kind of error must still surface.
     let bad_policy = NamedRetryPolicy {
@@ -949,10 +1156,7 @@ fn resolve_treating_missing_properties_as_no_match_propagates_other_errors() {
     let mut props = RetryProperties::new();
     props.set("verb", PredicateValue::Text("trap".to_string()));
 
-    let resolved = NamedRetryPolicy::resolve_treating_missing_properties_as_no_match(
-        std::slice::from_ref(&bad_policy),
-        &props,
-    );
+    let resolved = NamedRetryPolicy::resolve(std::slice::from_ref(&bad_policy), &props);
     assert!(matches!(
         resolved,
         Err(RetryEvaluationError::CoercionFailed { .. })
