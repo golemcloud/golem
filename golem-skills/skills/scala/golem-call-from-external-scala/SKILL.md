@@ -1,13 +1,13 @@
 ---
 name: golem-call-from-external-scala
-description: "Calling Golem agents from external applications when the agent is written in Scala. Use when the user wants to invoke Scala agents from outside the Golem platform."
+description: "Calling Golem actors (agents) from external applications when the actor is written in Scala. Use when the user wants to invoke Scala actors from outside the Golem platform."
 ---
 
-# Calling Agents from External Applications (Scala)
+# Calling Actors from External Applications (Scala)
 
 ## Generate a Scala Bridge SDK
 
-Golem can generate typed Scala bridge SDKs for calling agents from external JVM applications. The bridge target language is independent of the agent's source language: a Scala bridge can call agents written in Rust, TypeScript, Scala, or MoonBit.
+Golem can generate typed Scala bridge SDKs for calling actors from external JVM applications. The bridge target language is independent of the actor's source language: a Scala bridge can call actors written in Rust, TypeScript, Scala, or MoonBit.
 
 Configure bridge generation in `golem.yaml`:
 
@@ -25,11 +25,11 @@ Then let `golem build` produce the bridge as part of the normal build:
 golem build --yes
 ```
 
-Without `outputDir`, the bridge is generated under `golem-temp/bridge-sdk/scala/`. Re-running `golem build` after agent changes keeps the generated client in sync automatically.
+Without `outputDir`, the bridge is generated under `golem-temp/bridge-sdk/scala/`. Re-running `golem build` after actor changes keeps the generated client in sync automatically.
 
 Avoid invoking `golem generate-bridge` manually — it exists as a low-level escape hatch, but the manifest-driven flow above is the supported way to keep bridges configured, reproducible, and up to date.
 
-The generated output is a self-contained sbt project per agent type (e.g., `counter-agent-client/`). For an agent type named `CounterAgent`, the client package is `golem.bridge.client.counter_agent` and the generated client object is `CounterAgentClient`.
+The generated output is a self-contained sbt project per actor type (e.g., `counter-agent-client/`). For an actor type named `CounterAgent`, the client package is `golem.bridge.client.counter_agent` and the generated client object is `CounterAgentClient`.
 
 ### Setup
 
@@ -77,11 +77,11 @@ sbt run
 - **Golem Cloud**: Use `GolemServer.Cloud(token)` with your API token.
 - **Custom deployment**: Use `GolemServer.Custom(url, token)`.
 
-### Agent Constructors and Methods
+### Actor Constructors and Methods
 
-Generated Scala bridge clients follow the same conventions as agent-to-agent RPC:
+Generated Scala bridge clients follow the same conventions as actor-to-actor RPC:
 
-- `Client.get(...)` addresses a durable agent; ephemeral clients have only the phantom factories.
+- `Client.get(...)` addresses a durable actor; ephemeral clients have only the phantom factories.
 - Durable bridges expose `Client.getPhantom(...)` to address a specific phantom UUID. Ephemeral CLI bridges (guest and JVM) do not expose it.
 - `Client.newPhantom(...)` returns a logical proxy; the first invocation creates the instance, not the factory call.
 - For durable targets, awaited methods return `Future[T]`; stream-free trigger and schedule methods return `Future[Unit]`.
@@ -107,7 +107,7 @@ cancellation.cancel()
 
 ## Generate Scala Internal Clients for Component-to-Component Calls
 
-When one Golem component needs to call another agent or tool from Scala code, generate an **internal** Scala client instead of an external REST bridge:
+When one Golem component needs to call another actor or function from Scala code, generate an **internal** Scala client instead of an external REST bridge:
 
 ```yaml
 bridge:
@@ -124,8 +124,8 @@ The `internal` mode generates client code that is linked into a Golem component.
 
 Re-running `golem build` generates one Scala.js sbt project per selected internal dependency:
 
-- agent clients use `<agent-name>-guest-client/`, for example `counter-agent-guest-client/`;
-- tool clients use `<tool-name>-tool-guest-client/`, for example `echo-tool-guest-client/`.
+- actor clients use `<agent-name>-guest-client/`, for example `counter-agent-guest-client/`;
+- function clients use `<tool-name>-tool-guest-client/`, for example `echo-tool-guest-client/`.
 
 With no custom `outputDir`, generated internal clients are written under `golem-temp/bridge-sdk/scala/internal/`. With `outputDir`, they are written directly under that directory.
 
@@ -144,7 +144,7 @@ Internal clients use SDK-side types such as `golem.schema.SchemaValue` and `gole
 
 ## Using a Generated TypeScript or Rust Bridge
 
-You can also generate a **TypeScript** or **Rust** bridge SDK for agents written in Scala. The bridge target language is independent of the agent's source language:
+You can also generate a **TypeScript** or **Rust** bridge SDK for actors written in Scala. The bridge target language is independent of the actor's source language:
 
 ```yaml
 bridge:

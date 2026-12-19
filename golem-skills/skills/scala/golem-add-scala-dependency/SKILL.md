@@ -43,7 +43,7 @@ description: "Add a new library dependency to a Scala Golem project. Use when th
 
 These are already in the project's `build.sbt` — do NOT add them again:
 
-- `golem-scala-sdk` — Golem agent framework, durability, transactions
+- `golem-scala-sdk` — Golem actor framework, durability, transactions
 - `scala-js-dom` — DOM API bindings (if present)
 
 ## HTTP and networking

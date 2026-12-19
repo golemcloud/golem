@@ -1,4 +1,4 @@
-# Defining Environment Variables for Golem Agents
+# Defining Environment Variables for Golem Actors
 
 Environment variables in Golem can be set at multiple levels in the application manifest (`golem.yaml`) and via CLI parameters. They follow a **cascade property system** where values defined at lower (more specific) levels override or merge with values from higher (more general) levels.
 
@@ -12,7 +12,7 @@ componentTemplates (including their selected presets)
 
 Each level can define `env` (a map of key-value pairs) and `envMergeMode` (how to combine with the parent level). More specific levels are applied on top of less specific ones.
 
-Presets apply within their owning layer, not after all other layers. Golem resolves the base component, including its template and component presets, before applying agent overrides and agent presets.
+Presets apply within their owning layer, not after all other layers. Golem resolves the base component, including its template and component presets, before applying actor overrides and actor presets.
 
 ## 1. Component Template Level
 
@@ -41,9 +41,9 @@ components:
       LOG_LEVEL: debug   # overrides template's LOG_LEVEL
 ```
 
-## 3. Agent Type Level
+## 3. Actor Type Level
 
-Define environment variables for a specific agent type within a component:
+Define environment variables for a specific actor type within a component:
 
 ```yaml
 agents:
@@ -53,9 +53,9 @@ agents:
       FEATURE_FLAG: enabled
 ```
 
-## 4. Preset Level (Component and Agent)
+## 4. Preset Level (Component and Actor)
 
-Both components and agents support **presets** that can add or override environment variables. Presets are selected at build/deploy time.
+Both components and actors support **presets** that can add or override environment variables. Presets are selected at build/deploy time.
 
 ### Component preset:
 
@@ -75,7 +75,7 @@ components:
           LOG_LEVEL: warn
 ```
 
-### Agent preset:
+### Actor preset:
 
 ```yaml
 agents:
@@ -182,9 +182,9 @@ The same `{{ VAR }}` syntax also works in:
 - Custom server `auth.staticToken` (under `environments.*.server.auth.staticToken`) — see the [`golem-profiles-and-environments`](/next/how-to-guides/common/golem-profiles-and-environments) guide.
 - `secretDefaults` values.
 
-## Reading Environment Variables in Agent Code
+## Reading Environment Variables in Actor Code
 
-**Rust, TypeScript, and Go** agents use the standard APIs to read environment variables (`std::env::var` in Rust, `process.env` in TypeScript, `os.Getenv` / `os.Environ` in Go). Go needs no special wiring — the std-library `os` package works inside the WASM runtime because `componentize-go`'s `wasi_snapshot_preview1` adapter maps Go's environ calls onto `wasi:cli/environment`. Example:
+**Rust, TypeScript, and Go** actors use the standard APIs to read environment variables (`std::env::var` in Rust, `process.env` in TypeScript, `os.Getenv` / `os.Environ` in Go). Go needs no special wiring — the std-library `os` package works inside the WASM runtime because `componentize-go`'s `wasi_snapshot_preview1` adapter maps Go's environ calls onto `wasi:cli/environment`. Example:
 
 ```go
 import "os"
@@ -192,7 +192,7 @@ import "os"
 appMode := os.Getenv("APP_MODE") // "" if unset
 ```
 
-**Scala** agents must use `golem.wasi.Environment.getEnvironment()` which returns a `Map[String, String]` of all environment variables via the WASI `wasi:cli/environment@0.2.3` interface. Standard Scala `sys.env` does **not** work inside the WASM runtime. Example:
+**Scala** actors must use `golem.wasi.Environment.getEnvironment()` which returns a `Map[String, String]` of all environment variables via the WASI `wasi:cli/environment@0.2.3` interface. Standard Scala `sys.env` does **not** work inside the WASM runtime. Example:
 
 ```scala
 import golem.wasi.Environment
@@ -201,26 +201,26 @@ val env = Environment.getEnvironment()
 val appMode = env.getOrElse("APP_MODE", "default")
 ```
 
-## Passing Env Vars to Individual Agent Instances via CLI
+## Passing Env Vars to Individual Actor Instances via CLI
 
-When creating an agent instance directly (outside `golem deploy`), you can pass environment variables with the `--env` / `-e` flag:
+When creating an actor instance directly (outside `golem deploy`), you can pass environment variables with the `--env` / `-e` flag:
 
 ```shell
-golem agent new 'MyAgent("my-agent-1")' \
+golem actor new 'MyAgent("my-agent-1")' \
   --env API_KEY=secret123 \
   --env LOG_LEVEL=debug
 ```
 
-Multiple `--env` flags can be provided, each in `KEY=VALUE` format. These are set only on that specific agent instance and do not affect the manifest or other instances.
+Multiple `--env` flags can be provided, each in `KEY=VALUE` format. These are set only on that specific actor instance and do not affect the manifest or other instances.
 
 ## Summary of All Methods
 
 | Method | Scope | Where |
 |---|---|---|
 | `componentTemplates.*.env` | All components using the template | `golem.yaml` |
-| `components.*.env` | Single component, all its agents | `golem.yaml` |
-| `agents.*.env` | Single agent type | `golem.yaml` |
-| `*.presets.*.env` | Component or agent preset | `golem.yaml` |
+| `components.*.env` | Single component, all its actors | `golem.yaml` |
+| `agents.*.env` | Single actor type | `golem.yaml` |
+| `*.presets.*.env` | Component or actor preset | `golem.yaml` |
 | `envMergeMode` | Controls merge at any level | `golem.yaml` |
 | `{{ VAR }}` substitution | Any env value | `golem.yaml` |
-| `golem agent new --env KEY=VAL` | Single agent instance | CLI |
+| `golem actor new --env KEY=VAL` | Single actor instance | CLI |

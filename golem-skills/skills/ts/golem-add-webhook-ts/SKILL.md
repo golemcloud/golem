@@ -1,22 +1,22 @@
 ---
 name: golem-add-webhook-ts
-description: "Using webhooks in a TypeScript Golem agent. Use when the user asks to create webhooks, receive webhook callbacks, integrate with webhook-driven external APIs, or generate temporary callback URLs for external services."
+description: "Using webhooks in a TypeScript Golem actor (agent). Use when the user asks to create webhooks, receive webhook callbacks, integrate with webhook-driven external APIs, or generate temporary callback URLs for external services."
 ---
 
-# Using Webhooks in a TypeScript Golem Agent
+# Using Webhooks in a TypeScript Golem Actor
 
 ## Overview
 
-Golem webhooks let an agent generate a public URL that, when POSTed to by an external system, delivers the request body to the agent. Under the hood, a webhook is backed by a Golem promise. Creation does not suspend the agent. For durable agents awaiting a callback, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
+Golem webhooks let an actor generate a public URL that, when POSTed to by an external system, delivers the request body to the actor. Under the hood, a webhook is backed by a Golem promise. Creation does not suspend the actor. For durable actors awaiting a callback, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
 
 This is useful for:
 - Integrating with webhook-driven APIs (payment gateways, CI/CD, GitHub, Stripe, etc.)
 - Receiving asynchronous callbacks from external services
-- Building event-driven workflows where an external system notifies the agent
+- Building event-driven workflows where an external system notifies the actor
 
 ### Prerequisites
 
-The agent type **must** be deployed via an HTTP API mount (`http.mount(...)` on `defineAgent(...)` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
+The actor type **must** be deployed via an HTTP API mount (`http.mount(...)` on `defineAgent(...)` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
 
 ### Related Skills
 
@@ -63,12 +63,12 @@ https://<domain>/<prefix>/<suffix>/<id>
         agents:
           OrderAgent: {}
   ```
-- **`<suffix>`** — defaults to the agent type name in `kebab-case` (e.g., `OrderAgent` → `order-agent`), customizable via `webhookSuffix`
+- **`<suffix>`** — defaults to the actor type name in `kebab-case` (e.g., `OrderAgent` → `order-agent`), customizable via `webhookSuffix`
 - **`<id>`** — a unique identifier for the specific webhook instance
 
 ## Webhook Suffix
 
-You can configure a `webhookSuffix` in the mount options of `http.mount(...)` to override the default kebab-case agent name in the webhook URL:
+You can configure a `webhookSuffix` in the mount options of `http.mount(...)` to override the default kebab-case actor name in the webhook URL:
 
 ```typescript
 export const OrderAgent = defineAgent({
@@ -94,7 +94,7 @@ const webhook = createWebhook();
 const url = webhook.getUrl();
 
 // Share `url` with an external service (e.g., register it as a callback URL)
-// Awaiting can suspend the durable agent after the suspension policy delay
+// Awaiting can suspend the durable actor after the suspension policy delay
 
 const payload = await webhook;
 ```
@@ -147,7 +147,7 @@ export const IntegrationAgentImpl = IntegrationAgent.implement({
 
       // 2. In a real scenario, you would register `url` with an external service here.
       //    For this example, the URL is created so the caller can POST to it.
-      //    Awaiting can suspend the durable agent after the suspension policy delay.
+      //    Awaiting can suspend the durable actor after the suspension policy delay.
 
       // 3. Wait for the external POST
       const payload = await webhook;
@@ -165,8 +165,8 @@ export const IntegrationAgentImpl = IntegrationAgent.implement({
 
 ## Key Constraints
 
-- The agent **must** have an HTTP mount (`http.mount(...)` on `defineAgent(...)`) and be deployed via `httpApi` in `golem.yaml`
+- The actor **must** have an HTTP mount (`http.mount(...)` on `defineAgent(...)`) and be deployed via `httpApi` in `golem.yaml`
 - Completion is first-write-wins: duplicate POSTs return HTTP 204 without replacing the first payload; completion does not immediately invalidate the URL
 - Only `POST` requests to the webhook URL will complete the promise
 - `WebhookHandler` implements `PromiseLike`, so use `await` to wait for the callback
-- A durable agent can suspend after the suspension policy delay while waiting — it survives failures, restarts, and updates
+- A durable actor can suspend after the suspension policy delay while waiting — it survives failures, restarts, and updates

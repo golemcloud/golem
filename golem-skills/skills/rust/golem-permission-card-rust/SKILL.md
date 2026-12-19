@@ -1,12 +1,12 @@
 ---
 name: golem-permission-card-rust
-description: "Managing permission cards (delegated authority) from Rust agents with golem_rust::permissions: deriving, inspecting, installing, and revoking cards, lending scope cards to agent calls, and passing cards through agent and tool calls. Use when the user asks about permission cards, delegated authority, card derivation, wallets, scope cards, or revoking granted access."
+description: "Managing permission cards (delegated authority) from Rust actors (agents) with golem_rust::permissions: deriving, inspecting, installing, and revoking cards, lending scope cards to actor calls, and passing cards through actor and function (tool) calls. Use when the user asks about permission cards, delegated authority, card derivation, wallets, scope cards, or revoking granted access."
 ---
 
 # Permission cards in Rust
 
 A permission card is an unforgeable capability that grants authority, for example to read a
-secret, call a tool, or manage other cards. The host keeps the card; the agent holds a handle to
+secret, call a function, or manage other cards. The host keeps the card; the actor holds a handle to
 it. `golem_rust::permissions` is the typed API over the handle.
 
 ```rust
@@ -16,21 +16,21 @@ use golem_rust::permissions::{
 };
 ```
 
-Every operation is checked by the host against the agent's own cards: deriving needs
+Every operation is checked by the host against the actor's own cards: deriving needs
 `card:derive`, inspecting needs `card:inspect`, revoking needs `card:revoke`, and installing needs
-`card:install`. Grant these to the agent type in the manifest. A refusal is returned as
+`card:install`. Grant these to the actor type in the manifest. A refusal is returned as
 `Err(PermissionError)`; it is not a panic.
 
 ## The wallet
 
-The wallet holds the cards installed for the agent, including its initial card. `wallet()` returns
+The wallet holds the cards installed for the actor, including its initial card. `wallet()` returns
 each card as a `WalletCard`, labelled with its kind:
 
 | Case | Card type | Card |
 |------|-----------|------|
 | `WalletCard::Concrete` | `PermissionCard` | every grant names concrete owners and resources |
-| `WalletCard::Template` | `PolymorphicPermissionCard` | the grants may contain slot variables (`?agent`, `?env`, ...), which resolve for each holder; the agent's initial card is one |
-| `WalletCard::Scope` | `ScopeCard` | the scope card lent to the current invocation, listed only if the agent holds `card:inspect` |
+| `WalletCard::Template` | `PolymorphicPermissionCard` | the grants may contain slot variables (`?agent`, `?env`, ...), which resolve for each holder; the actor's initial card is one |
+| `WalletCard::Scope` | `ScopeCard` | the scope card lent to the current invocation, listed only if the actor holds `card:inspect` |
 
 ```rust
 for card in permissions::wallet() {
@@ -49,7 +49,7 @@ Each returned card is an owned handle. Drop the cards you do not keep; dropping 
 handle only, it does not revoke the card or remove it from the wallet.
 
 A `PolymorphicPermissionCard` has the same operations and rules as a `PermissionCard`. Its `derive`
-resolves the parent template for the agent and returns a `PersistentCard`. Its `install` resolves
+resolves the parent template for the actor and returns a `PersistentCard`. Its `install` resolves
 the template for the target and installs the resolved card; the template stays in the wallet.
 
 ## Deriving cards
@@ -87,7 +87,7 @@ Explicit derivation inherits the parent's exact denials and adds the requested d
 derivation takes complete bounds. Slot-bearing denials cannot prove universal attenuation, so
 the host may conservatively refuse a request; concrete inherited denials remain.
 Scope cards stay concrete: requested slots fail with `PermissionError::InvalidPattern` and an
-explicit message. For a slot-bearing tool owner, the host does not resolve aliases against caller
+explicit message. For a slot-bearing function owner, the host does not resolve aliases against caller
 metadata and rejects metadata-dependent short flags. Use primary names.
 
 A lifespan has the form `PnDTnHnMnS` (days, hours, minutes, seconds); `Lifespan::iso8601`
@@ -111,10 +111,10 @@ handle is unknown or its card is revoked or expired. `inspect`, `derive`, `deriv
 ## Lending authority for one call: scope cards
 
 A `ScopeCard` lives only in memory and is valid only during the invocation that derived it. Lend
-it to an awaited agent call; the callee holds the extra authority until that call ends. Lending
+it to an awaited actor call; the callee holds the extra authority until that call ends. Lending
 borrows the card and never consumes it.
 
-The parents are cards in the agent's wallet (concrete or template) or scope cards of the current
+The parents are cards in the actor's wallet (concrete or template) or scope cards of the current
 invocation. A `&WalletCard` converts into a parent.
 
 ```rust
@@ -152,7 +152,7 @@ passed as a method argument.
 Both consume the card, even when the host refuses the operation.
 
 ```rust
-child.install(&Holder::Agent(target_agent_id))?;  // only agent targets are supported
+child.install(&Holder::Agent(target_agent_id))?;  // only actor targets are supported
 let revoked: u32 = card.revoke()?;                // revokes the card and every card derived from it
 ```
 
@@ -160,9 +160,9 @@ let revoked: u32 = card.revoke()?;                // revokes the card and every 
 card's recipient patterns. Account and application targets are refused with
 `PermissionError::NotPermitted`.
 
-## Passing cards through agent and tool calls
+## Passing cards through actor and function calls
 
-`PermissionCard` and `PolymorphicPermissionCard` can be agent or tool method parameters or results.
+`PermissionCard` and `PolymorphicPermissionCard` can be actor or function method parameters or results.
 Sending a card moves it to the receiver:
 
 ```rust
@@ -183,7 +183,7 @@ not match the declared kind.
 - Cards cannot be constructed, cloned from data, serialized with serde, or persisted. Nothing turns
   a `CardId`, a UUID, or a grant list into a card.
 - `CardId` supports only equality and hashing; printing it shows a redacted placeholder. It has no
-  constructor and cannot be an agent method parameter or result. Compare ids within the agent, for
+  constructor and cannot be an actor method parameter or result. Compare ids within the actor, for
   example `permissions::wallet().into_iter().find(|card| card.id() == wanted)`. Ids grant nothing.
 - `PermissionCard`, `PolymorphicPermissionCard` and `ScopeCard` are distinct types, and the SDK
   offers no conversion between them. A card value that goes through the schema-value codec takes

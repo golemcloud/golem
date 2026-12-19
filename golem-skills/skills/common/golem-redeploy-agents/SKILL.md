@@ -1,53 +1,53 @@
 ---
 name: golem-redeploy-agents
-description: "Redeploying existing agents by deleting and recreating them. Use when asked to redeploy agents, reset agent state while keeping the same identity, or force agents to start fresh with the latest component version."
+description: "Redeploying existing actors (agents) by deleting and recreating them. Use when asked to redeploy actors, reset actor state while keeping the same identity, or force actors to start fresh with the latest component version."
 ---
 
-# Redeploying Existing Agents
+# Redeploying Existing Actors
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
 ## Overview
 
-Redeploying an agent means **deleting** it and **recreating** it with the same name and stored per-agent environment and local configuration overrides, but using the currently deployed component version. Defaults come from that component, so effective environment variables and configuration can change. Unlike an in-place update, redeployment destroys the agent's execution state, including its operation log (oplog) and internal WASM state. Guest key-value storage is scoped by environment, bucket, and key, not by the agent lifecycle: redeploy and reset do not clear it. Clean up application KV data separately when a fully clean start is required.
+Redeploying an actor means **deleting** it and **recreating** it with the same name and stored per-actor environment and local configuration overrides, but using the currently deployed component version. Defaults come from that component, so effective environment variables and configuration can change. Unlike an in-place update, redeployment destroys the actor's execution state, including its operation log (oplog) and internal WASM state. Guest key-value storage is scoped by environment, bucket, and key, not by the actor lifecycle: redeploy and reset do not clear it. Clean up application KV data separately when a fully clean start is required.
 
 Use redeployment when:
 
-- The agent's persisted state is incompatible with the new component version and cannot be migrated via snapshot-based updates.
-- You want to force a clean start for all agents without manually deleting and recreating them one by one.
-- During iterative development when preserving agent state is not important.
+- The actor's persisted state is incompatible with the new component version and cannot be migrated via snapshot-based updates.
+- You want to force a clean start for all actors without manually deleting and recreating them one by one.
+- During iterative development when preserving actor state is not important.
 
-If you need to preserve agent state across component version changes, use **update** (`--update-agents`) instead — see the `golem-update-running-agents` skill.
+If you need to preserve actor state across component version changes, use **update** (`--update-actors`) instead — see the `golem-update-running-agents` skill.
 
 ## Method 1: Redeploy During Deploy
 
-The simplest approach — pass `--redeploy-agents` to `golem deploy`:
+The simplest approach — pass `--redeploy-actors` to `golem deploy`:
 
 ```shell
-golem deploy --yes --redeploy-agents
+golem deploy --yes --redeploy-actors
 ```
 
-This applies deployment changes, if any, and then processes existing **durable** agents across **all components in the resulting deployment**, including unchanged components. Redeployment also runs when there is no deployment diff. Ephemeral agents are not enumerated for redeployment.
+This applies deployment changes, if any, and then processes existing **durable** actors across **all components in the resulting deployment**, including unchanged components. Redeployment also runs when there is no deployment diff. Ephemeral actors are not enumerated for redeployment.
 
-1. Lists the durable agents of each deployed component.
-2. Deletes each agent (destroying its oplog and stored state).
-3. Recreates each agent with the same name and stored per-agent environment and local configuration overrides, using the currently deployed component and its defaults.
+1. Lists the durable actors of each deployed component.
+2. Deletes each actor (destroying its oplog and stored state).
+3. Recreates each actor with the same name and stored per-actor environment and local configuration overrides, using the currently deployed component and its defaults.
 
 ### Comparison with Other Post-Deploy Flags
 
 | Flag | Behavior |
 |------|----------|
-| `--redeploy-agents` | Delete and recreate agents (loses execution state, retains guest KV data) |
-| `--update-agents <MODE>` | Update agents in-place via oplog replay (`auto`) or snapshots (`manual`) — preserves state |
-| `--reset` | Deploy, then delete existing agents of the deployed components; their state is lost, and the environment is retained |
+| `--redeploy-actors` | Delete and recreate actors (loses execution state, retains guest KV data) |
+| `--update-actors <MODE>` | Update actors in-place via oplog replay (`auto`) or snapshots (`manual`) — preserves state |
+| `--reset` | Deploy, then delete existing actors of the deployed components; their state is lost, and the environment is retained |
 
 These flags are mutually exclusive — only one can be used at a time; the CLI rejects combining them.
 
-Unlike `--redeploy-agents`, `--reset` does not recreate agents; they are created again on invocation. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources. Reset also permits incompatible component configuration changes and replacement of incompatible agent secrets.
+Unlike `--redeploy-actors`, `--reset` does not recreate actors; they are created again on invocation. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources. Reset also permits incompatible component configuration changes and replacement of incompatible actor secrets.
 
 ## Method 2: Environment-Level Default
 
-You can configure `--redeploy-agents` as the default behavior for an environment in the application manifest (`golem.yaml`). This is useful during development so you don't have to pass the flag every time:
+You can configure `--redeploy-actors` as the default behavior for an environment in the application manifest (`golem.yaml`). This is useful during development so you don't have to pass the flag every time:
 
 ```yaml
 environments:
@@ -56,15 +56,15 @@ environments:
       redeployAgents: true
 ```
 
-With this configuration, every `golem deploy` targeting the `local` environment will automatically redeploy agents. Passing `--update-agents`, `--redeploy-agents`, or `--reset` on the command line overrides this setting.
+With this configuration, every `golem deploy` targeting the `local` environment will automatically redeploy actors. Passing `--update-actors`, `--redeploy-actors`, or `--reset` on the command line overrides this setting.
 
 ## What Gets Preserved
 
 | Aspect | Preserved? |
 |--------|------------|
-| Agent name (identity) | ✅ Yes |
-| Stored per-agent environment overrides | ✅ Yes — effective defaults can change |
-| Stored per-agent local configuration overrides | ✅ Yes — effective defaults can change |
+| Actor name (identity) | ✅ Yes |
+| Stored per-actor environment overrides | ✅ Yes — effective defaults can change |
+| Stored per-actor local configuration overrides | ✅ Yes — effective defaults can change |
 | Component configuration defaults | ❌ No — taken from the currently deployed component |
 | Component version | ❌ No — upgraded to latest |
 | Operation log (oplog) | ❌ No — deleted |
@@ -75,26 +75,26 @@ With this configuration, every `golem deploy` targeting the `local` environment 
 
 | Scenario | Recommended Approach |
 |----------|---------------------|
-| Iterative development, state doesn't matter | `--redeploy-agents` or `--reset` |
-| Backward-compatible code change, preserve state | `--update-agents auto` |
-| Breaking change with snapshot migration implemented | `--update-agents manual` |
-| Breaking change, no snapshot migration, state expendable | `--redeploy-agents` |
-| Clear existing agent state without recreating agents | `--reset` |
+| Iterative development, state doesn't matter | `--redeploy-actors` or `--reset` |
+| Backward-compatible code change, preserve state | `--update-actors auto` |
+| Breaking change with snapshot migration implemented | `--update-actors manual` |
+| Breaking change, no snapshot migration, state expendable | `--redeploy-actors` |
+| Clear existing actor state without recreating actors | `--reset` |
 
 ## Example Workflow
 
 ```shell
 # 1. Make code changes to your component
 
-# 2. Deploy and redeploy all agents
-golem deploy --yes --redeploy-agents
+# 2. Deploy and redeploy all actors
+golem deploy --yes --redeploy-actors
 
-# 3. Verify agents are running with the new version
-golem agent list --component-name my-component
+# 3. Verify actors are running with the new version
+golem actor list --component-name my-component
 ```
 
 ## Notes
 
 - Redeployment requires confirmation in interactive mode. Always pass `--yes` to skip the prompt.
-- If no agents exist for a component, the redeploy step is skipped with a warning.
-- Redeployment is performed sequentially — agents are deleted and recreated one at a time.
+- If no actors exist for a component, the redeploy step is skipped with a warning.
+- Redeployment is performed sequentially — actors are deleted and recreated one at a time.

@@ -1,13 +1,13 @@
 ---
 name: golem-schedule-future-call-scala
-description: "Scheduling a future agent invocation in a Scala Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed agent execution."
+description: "Scheduling a future actor (agent) invocation in a Scala Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed actor execution."
 ---
 
-# Scheduling a Future Agent Invocation (Scala)
+# Scheduling a Future Actor Invocation (Scala)
 
 ## Overview
 
-A **scheduled invocation** enqueues a method call on the target agent to be executed at a specific future time. The call returns immediately; the target agent processes it when the scheduled time arrives.
+A **scheduled invocation** enqueues a method call on the target actor to be executed at a specific future time. The call returns immediately; the target actor processes it when the scheduled time arrives.
 
 ## Usage
 

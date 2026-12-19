@@ -1,11 +1,11 @@
 ---
 name: golem-tools-middleware-go
-description: "Defines Golem tool middleware in Go. Use for validation, policy, auditing, caching, adapting one tool to another, or rewriting tool calls and results, either typed for one tool or universal for any tool, in a Go Golem project."
+description: "Defines Golem function (tool) middleware in Go. Use for validation, policy, auditing, caching, adapting one function to another, or rewriting function calls and results, either typed for one function or universal for any function, in a Go Golem project."
 ---
 
-# Tool Middleware in Go
+# Function Middleware in Go
 
-A middleware wraps the invocations of a tool: it sees a call on its way in, hands it to the layer beneath, and sees the outcome on its way back. Prefer the **typed** form: it is declared on the tool it presents, and handles that tool's commands with their own argument and result types. Use the **universal** form only for middleware that must work with any tool, such as an audit log.
+A middleware wraps the invocations of a function: it sees a call on its way in, hands it to the layer beneath, and sees the outcome on its way back. Prefer the **typed** form: it is declared on the function it presents, and handles that function's commands with their own argument and result types. Use the **universal** form only for middleware that must work with any function, such as an audit log.
 
 ## Typed Middleware
 
@@ -34,9 +34,9 @@ var _ = Policy.Handle(inventory.Adjust, func(ctx *tool.MiddlewareContext[Params]
 })
 ```
 
-- `Tool.Middleware` is **transparent**: it presents and wraps the same tool, and every command it does not `Handle` goes straight to the tool.
-- The handler has a tool handler's shape: it returns the command's result, a declared error with `ErrX.New(payload)`, or an SDK rejection with `tool.InvalidInput(...)` or `tool.ConstraintViolation(...)`. Malformed results and undeclared named errors fail as invalid results. An unclassified returned error or an ordinary panic traps the component. Returning an error from the layer beneath passes it on: the tool's own errors unchanged (so `ErrX.Match` still works for the caller), and a denied, cancelled or exhausted call as a constraint violation.
-- `Policy.Underlying(ctx, cmd)` reaches a command of the wrapped tool: `Forward(a)` sends complete arguments unchanged, and `Call(fill)` starts from the command's defaults. Passing a command of another tool is a compile error.
+- `Tool.Middleware` is **transparent**: it presents and wraps the same function, and every command it does not `Handle` goes straight to the function.
+- The handler has a function handler's shape: it returns the command's result, a declared error with `ErrX.New(payload)`, or an SDK rejection with `tool.InvalidInput(...)` or `tool.ConstraintViolation(...)`. Malformed results and undeclared named errors fail as invalid results. An unclassified returned error or an ordinary panic traps the component. Returning an error from the layer beneath passes it on: the function's own errors unchanged (so `ErrX.Match` still works for the caller), and a denied, cancelled or exhausted call as a constraint violation.
+- `Policy.Underlying(ctx, cmd)` reaches a command of the wrapped function: `Forward(a)` sends complete arguments unchanged, and `Call(fill)` starts from the command's defaults. Passing a command of another function is a compile error.
 - `ctx.Parameters()`, `ctx.Principal()`, `ctx.ToolName()` and `ctx.CommandPath()` describe the invocation. Standard input travels in the args struct, so forwarding `a` forwards it.
 
 Blank-import the package from `main.go`. Use `golem.Unit` as the parameter type for a middleware that takes none.
@@ -62,7 +62,7 @@ var _ = Policy.HandleOutput(inventory.Import, func(ctx *tool.MiddlewareOutputCon
 
 ## Adapters
 
-An adapter presents one tool over another — for example a new version of a tool's interface over the old implementation:
+An adapter presents one function over another — for example a new version of a function's interface over the old implementation:
 
 ```go
 var Compat = invv2.Tool.Adapter[golem.Unit]("inventory-v2-on-v1", invv1.Tool, tool.MiddlewareSpec{Version: "1.0.0"})
@@ -72,11 +72,11 @@ var _ = Compat.Handle(invv2.Show, func(ctx *tool.MiddlewareContext[golem.Unit], 
 })
 ```
 
-An adapter must handle every command of the tool it presents; a missing one is a definition error. The wrapped tool can be one this component defines, or a tool client (`tool.DefineToolClient`, see `golem-call-tool-go`).
+An adapter must handle every command of the function it presents; a missing one is a definition error. The wrapped function can be one this component defines, or a function client (`tool.DefineToolClient`, see `golem-call-tool-go`).
 
 ## Universal Middleware
 
-A universal middleware has no Go types for the tools it wraps: the arguments and the result travel as `golem.TypedValue`, which carries its own schema.
+A universal middleware has no Go types for the functions it wraps: the arguments and the result travel as `golem.TypedValue`, which carries its own schema.
 
 ```go
 type AuditParams struct {
@@ -103,11 +103,11 @@ var _ = Audit.Handle(func(ctx *tool.UniversalMiddlewareContext[AuditParams]) (go
 - `ctx.Input().WithJSON(newArgs)` rewrites the arguments before `Next`; read and build values with `v.JSON()`, `golem.DecodeTypedValue[T]` and `golem.EncodeTypedValue`.
 - `ctx.Start(input)` returns the running invocation, for rewriting an output; one not taken passes through to `ctx.Stdout()` / `ctx.Stderr()`.
 - A failure beneath is a `*tool.CallError`; return it to pass it on unchanged.
-- `reflection.ToolOf(ctx.Metadata())` describes the wrapped tool (commands, arguments, results and errors), as in `golem-call-tool-go`.
+- `reflection.ToolOf(ctx.Metadata())` describes the wrapped function (commands, arguments, results and errors), as in `golem-call-tool-go`.
 
 ## Install
 
-Declare the middleware, then install it on a tool binding or for a whole environment:
+Declare the middleware, then install it on a function binding or for a whole environment:
 
 ```yaml
 tools:
@@ -138,6 +138,6 @@ Parameter keys are the canonical field names (`MaxAdjust` → `maxAdjust`).
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-define-tool-go` | Defining the tools a middleware wraps |
-| `golem-call-tool-go` | Calling a tool through its middleware chain |
-| `golem-edit-manifest` | Tool bindings and middleware installation |
+| `golem-define-tool-go` | Defining the functions a middleware wraps |
+| `golem-call-tool-go` | Calling a function through its middleware chain |
+| `golem-edit-manifest` | Function bindings and middleware installation |

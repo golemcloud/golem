@@ -1,11 +1,11 @@
 ---
 name: golem-logging-rust
-description: "Adding logging to a Rust Golem agent. Use when the user asks about logging, log messages, log levels, the log crate, or printing debug/info/error output from a Rust agent."
+description: "Adding logging to a Rust Golem actor (agent). Use when the user asks about logging, log messages, log levels, the log crate, or printing debug/info/error output from a Rust actor."
 ---
 
-# Logging from a Rust Agent
+# Logging from a Rust Actor
 
-Golem provides structured logging via the standard `log` crate. The SDK initializes the logger automatically when the agent starts — no setup code is needed.
+Golem provides structured logging via the standard `log` crate. The SDK initializes the logger automatically when the actor starts — no setup code is needed.
 
 ## Quick Start
 
@@ -49,26 +49,26 @@ println!("stdout message");   // captured as stdout
 eprintln!("stderr message");  // captured as stderr
 ```
 
-These appear in `golem agent stream` output but lack log levels and context. Prefer `log::*` macros for structured, filterable logging.
+These appear in `golem actor stream` output but lack log levels and context. Prefer `log::*` macros for structured, filterable logging.
 
 ## Viewing Logs
 
-Stream live agent output (stdout, stderr, and log channels):
+Stream live actor output (stdout, stderr, and log channels):
 
 ```shell
-golem agent stream '<agent-id>'
+golem actor stream '<agent-id>'
 ```
 
 Or during an invocation:
 
 ```shell
-golem agent invoke '<agent-id>' '<method>' [args]
+golem actor invoke '<agent-id>' '<method>' [args]
 # Logs stream automatically; use --no-stream to suppress
 ```
 
 ## Key Points
 
-- **No initialization needed** — `golem-rust` installs the logger automatically during agent startup
+- **No initialization needed** — `golem-rust` installs the logger automatically during actor startup
 - **`log` crate is pre-configured** — it is already in the template `Cargo.toml` with the `kv` feature
-- Logs are recorded in the **oplog** and visible via `golem agent stream` and `golem agent invoke`
+- Logs are recorded in the **oplog** and visible via `golem actor stream` and `golem actor invoke`
 - Logging is a **side effect** — during replay (crash recovery), log calls from replayed operations are skipped; only new invocations produce log output

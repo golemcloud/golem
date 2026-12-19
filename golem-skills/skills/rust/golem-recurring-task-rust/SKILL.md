@@ -1,12 +1,12 @@
 ---
 name: golem-recurring-task-rust
-description: "Implements recurring Rust agent work by self-scheduling future invocations. Use for periodic jobs, polling loops, heartbeats, cleanup, or retry backoff."
+description: "Implements recurring Rust actor (agent) work by self-scheduling future invocations. Use for periodic jobs, polling loops, heartbeats, cleanup, or retry backoff."
 ---
 
 # Recurring tasks via self-scheduling (Rust)
 
-A durable agent can schedule its own next invocation after completing each tick. Scheduled
-invocations survive recovery and execute sequentially with the agent's other invocations.
+A durable actor can schedule its own next invocation after completing each tick. Scheduled
+invocations survive recovery and execute sequentially with the actor's other invocations.
 
 Use the current `#[agent_definition]` and `#[agent_implementation]` macros, construct a
 `golem_rust::ScheduledTime`, pass method arguments before the scheduled time, and handle the
@@ -58,14 +58,14 @@ impl PollerAgent for PollerAgentImpl {
 }
 ```
 
-Generated durable-agent scheduling methods return
+Generated durable-actor scheduling methods return
 `Result<(), golem_rust::golem_agentic::golem::agent::host::RpcError>`. Never discard
 that result: a failed enqueue breaks the recurring chain. For a method with arguments, the
 signature is `schedule_<method>(arguments..., scheduled_time)`; `ScheduledTime` is always last.
 
 ## Backoff
 
-Store the consecutive failure count in agent state. Reset it after success; otherwise compute a
+Store the consecutive failure count in actor state. Reset it after success; otherwise compute a
 capped delay and schedule one next invocation. For example:
 
 ```rust
@@ -85,7 +85,7 @@ PollerAgentClient::get(self.name.clone())
 ## Cancel the pending tick
 
 `schedule_cancelable_<method>(arguments..., scheduled_time)` returns
-`Result<CancellationToken, RpcError>` for a durable agent. Store the token in agent state
+`Result<CancellationToken, RpcError>` for a durable actor. Store the token in actor state
 and call `cancel()` to prevent that scheduled invocation from starting:
 
 ```rust

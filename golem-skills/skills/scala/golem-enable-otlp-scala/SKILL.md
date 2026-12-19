@@ -1,15 +1,15 @@
 ---
 name: golem-enable-otlp-scala
-description: "Enabling the OpenTelemetry (OTLP) plugin for a Scala Golem agent — exporting traces, logs, and metrics to an OTLP collector, adding custom spans with the invocation context API."
+description: "Enabling the OpenTelemetry (OTLP) plugin for a Scala Golem actor (agent) — exporting traces, logs, and metrics to an OTLP collector, adding custom spans with the invocation context API."
 ---
 
-# Enabling OpenTelemetry for a Scala Agent
+# Enabling OpenTelemetry for a Scala Actor
 
-The `golem-otlp-exporter` is a built-in plugin that exports agent telemetry (traces, logs, metrics) to any OTLP-compatible collector via OTLP/HTTP. No plugin installation is needed — just enable it in the application manifest.
+The `golem-otlp-exporter` is a built-in plugin that exports actor telemetry (traces, logs, metrics) to any OTLP-compatible collector via OTLP/HTTP. No plugin installation is needed — just enable it in the application manifest.
 
 ## Step 1 — Enable the Plugin in golem.yaml
 
-Add the plugin to the component (or agent) that should emit telemetry:
+Add the plugin to the component (or actor) that should emit telemetry:
 
 ```yaml
 components:
@@ -37,15 +37,15 @@ components:
 golem deploy --yes
 ```
 
-After deployment, newly created agents from this component automatically send telemetry to the configured collector.
+After deployment, newly created actors from this component automatically send telemetry to the configured collector.
 
 ## What Gets Exported
 
 ### Traces
 
 Spans are created automatically for:
-- Agent invocations
-- RPC calls to other agents
+- Actor invocations
+- RPC calls to other actors
 - Outgoing HTTP requests
 
 Trace and span IDs propagate from inbound HTTP requests (via code-first routes) and are included in outgoing HTTP request headers automatically.
@@ -88,7 +88,7 @@ When `metrics` is included in `signals`, exported metrics include the following 
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `golem.invocation.count` | Counter | Number of agent method invocations |
+| `golem.invocation.count` | Counter | Number of actor method invocations |
 | `golem.invocation.duration_ns` | Counter | Invocation duration |
 | `golem.invocation.fuel_consumed` | Counter | Fuel consumed by invocations |
 | `golem.invocation.pending_count` | Counter | Queued invocation events, not current queue depth |
@@ -172,7 +172,7 @@ components:
 - **Deploy required** — run `golem deploy` after adding the plugin configuration
 - Trace context propagates automatically through HTTP routes and RPC calls
 - Use `ContextApi.startSpan` from `golem.host.ContextApi` for custom spans
-- Plugin can be activated/deactivated per agent with `golem agent activate-plugin` / `golem agent deactivate-plugin`
+- Plugin can be activated/deactivated per actor with `golem actor activate-plugin` / `golem actor deactivate-plugin`
 
 ## Related Skills
 
