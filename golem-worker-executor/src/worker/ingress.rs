@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::lifecycle::UpdateRefusal;
 use crate::worker::*;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
@@ -900,7 +901,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         async {
             self.accept_ephemeral_invocation(&invocation)?;
-            let instance_guard = self.lock_non_stopping_worker().await;
+            let instance_guard = self.lock_non_stopping_worker_owned().await;
 
             if instance_guard.ensure_not_deleting().is_err() {
                 return Err(WorkerExecutorError::invalid_request(
@@ -911,11 +912,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 return Err(self.retirement_error());
             }
 
-            if let Some(err) = instance_guard.startup_failure() {
+            if let Some(err) = instance_guard.startup_failure().cloned() {
+                drop(instance_guard);
+                if matches!(invocation, AgentInvocation::ManualUpdate { .. })
+                    && let Some(refusal) = UpdateRefusal::of_manual_update(
+                        self.try_get_repaired_status().await?.status,
+                    )
+                {
+                    return Err(refusal.error());
+                }
                 if self.agent_mode() == AgentMode::Ephemeral {
                     crate::metrics::ephemeral::record_inactive_invocation_failure();
                 }
-                return Err(err.clone());
+                return Err(err);
             }
 
             if let Some(idempotency_key) = invocation.idempotency_key()
@@ -943,9 +952,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 | read_only_cache::InvocationEffect::UnknownAssumeMutating => None,
             };
 
-            let mut caller_instance_guard = Some(instance_guard);
             let admission_index = if let Some(idempotency_key) = semantic_idempotency_key.as_ref() {
-                drop(caller_instance_guard.take());
+                drop(instance_guard);
                 loop {
                     let status = self.state_actor.status().await;
                     if self.lookup_invocation_result(idempotency_key).await != LookupResult::New {
@@ -987,12 +995,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 None
             } else {
                 Some(
-                    self.add_and_commit_oplog_internal(
-                        caller_instance_guard.as_ref().unwrap(),
-                        entry,
-                        None,
-                    )
-                    .await?,
+                    self.state_actor
+                        .append_manual_update(entry, instance_guard)
+                        .await
+                        .inspect_err(|error| {
+                            self.retire_if_shard_lost(error);
+                        })?,
                 )
             };
 
@@ -1011,14 +1019,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                     .insert(idempotency_key, origin);
             }
-
-            if let Some(instance_guard) = caller_instance_guard.as_ref()
-                && let WorkerInstance::Running(running) = &**instance_guard
-            {
-                running.sender.send(WorkerCommand::WorkAvailable).unwrap();
-            };
-
-            drop(caller_instance_guard);
 
             Ok((read_only_epoch_snapshot, admission_index))
         }
