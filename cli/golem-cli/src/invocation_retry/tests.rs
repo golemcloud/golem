@@ -39,8 +39,9 @@ use golem_common::model::caller::{PublicCaller, PublicPrincipal};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
+use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::public_oplog_entry::{
-    AgentInvocationStartedParams, CreateParams, SuspendParams,
+    AgentInvocationStartedParams, CreateParams, RevertParams, SuspendParams,
 };
 use golem_common::model::oplog::{
     AgentMethodInvocationParameters, OmittedOplogEntry, OplogCursor, OplogIndex,
@@ -49,6 +50,7 @@ use golem_common::model::oplog::{
 use golem_common::model::oplog::{
     OplogRevisionScan, OplogScan, OplogScanAllowance, PublicOplogEntryRead,
 };
+use golem_common::model::regions::OplogRegion;
 use golem_common::schema::IntoTypedSchemaValue;
 use golem_schema::Empty;
 use std::collections::HashMap;
@@ -154,6 +156,8 @@ struct Server {
     omitted: HashMap<u64, u64>,
     /// The entries that the oplog gains on each search read, which never match.
     growth: u64,
+    /// The last entries, which the oplog gains after the first search read.
+    later: u64,
     searches: AtomicU64,
     entry_reads: Mutex<Vec<u64>>,
     invokes: Mutex<Vec<AgentInvocationRequest>>,
@@ -166,6 +170,7 @@ impl Server {
             entries: vec![],
             omitted: HashMap::new(),
             growth: 0,
+            later: 0,
             searches: AtomicU64::new(0),
             entry_reads: Mutex::new(vec![]),
             invokes: Mutex::new(vec![]),
@@ -232,6 +237,23 @@ impl Server {
                 ancestors: vec![],
             },
         ));
+    }
+
+    /// Adds a `Revert` entry that drops the entries from `start` to `end`.
+    fn push_revert(&mut self, start: u64, end: u64) {
+        self.push(PublicOplogEntry::Revert(RevertParams {
+            timestamp: Timestamp::from(0),
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(start),
+                end: OplogIndex::from_u64(end),
+            },
+            restored_revision: ComponentRevision::new(0).unwrap(),
+            requester: PublicCaller {
+                original: PublicPrincipal::Anonymous(Empty {}),
+                immediate: PublicPrincipal::Anonymous(Empty {}),
+                tokens: vec![],
+            },
+        }));
     }
 
     /// Adds `count` entries that are not a start.
@@ -464,14 +486,20 @@ impl WorkerClient for Server {
         assert_eq!(expected_fingerprint, Some(&FINGERPRINT));
         let reads = self.searches.fetch_add(1, Ordering::SeqCst);
         assert!(reads < MAX_READS, "the search does not end");
-        let last_index = self.entries.len() as u64 + reads * self.growth;
+        let later = if reads == 0 { self.later } else { 0 };
+        let last_index = self.entries.len() as u64 - later + reads * self.growth;
+        let query = CompiledQuery::parse(query.unwrap()).unwrap();
         let start = cursor.map_or(1, |cursor| cursor.next_oplog_index);
         let end = start + SEARCH_WINDOW;
         let entries = self
             .entries
             .iter()
             .filter(|entry| (start..end).contains(&entry.oplog_index.as_u64()))
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+            // The search can match a start entry by any text, so the fake returns every start.
+            .filter(|entry| {
+                matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
+                    || entry.entry.matches(&query)
+            })
             .map(
                 |entry| match self.omitted.get(&entry.oplog_index.as_u64()) {
                     Some(size) => PublicOplogPageEntry::Omitted(OmittedOplogEntry {
@@ -827,4 +855,74 @@ async fn the_search_for_the_start_ends_at_the_first_end_of_the_oplog() {
         first_end.div_ceil(SEARCH_WINDOW),
         "the search reads the pages up to the first end of the oplog only"
     );
+}
+
+/// The retry also fetches and applies a `Revert` entry that the search page omits.
+#[test]
+async fn a_start_that_a_revert_dropped_is_not_retried() {
+    for omit_revert in [false, true] {
+        let mut server = Server::new();
+        server.push_start(ORIGINAL, METHOD, native(record(vec![SchemaValue::S64(5)])));
+        server.push_start(ORIGINAL, METHOD, native(record(vec![SchemaValue::S64(6)])));
+        server.omitted.insert(3, MAX_ENTRY_BYTES + 1);
+        server.push_revert(2, 3);
+        if omit_revert {
+            server.omitted.insert(4, MAX_ENTRY_BYTES);
+        }
+        assert!(
+            matches!(server.refusal().await, RetryError::NotStarted { .. }),
+            "omitted revert: {omit_revert}"
+        );
+    }
+}
+
+#[test]
+async fn a_kept_start_larger_than_the_limit_is_not_replaced_by_a_dropped_start() {
+    let mut server = Server::new();
+    server.push_start(ORIGINAL, METHOD, native(record(vec![SchemaValue::S64(5)])));
+    server.push_revert(2, 2);
+    server.push_start(ORIGINAL, METHOD, native(record(vec![SchemaValue::S64(7)])));
+    server.omitted.insert(4, MAX_ENTRY_BYTES + 1);
+    assert!(matches!(
+        server.refusal().await,
+        RetryError::RequestUnavailable { .. }
+    ));
+}
+
+/// A revert and a new run with the original's key after the first search read do not change the
+/// request that the retry sends, also when the last search page holds them, whole or omitted.
+#[test]
+async fn the_retry_ignores_entries_after_the_end_of_its_search() {
+    for omit_later in [false, true] {
+        let parameters = record(vec![SchemaValue::S64(5)]);
+        let mut server = Server::new();
+        server.push_start(ORIGINAL, METHOD, native(parameters.clone()));
+        server.fill(SEARCH_WINDOW - 1);
+        server.push_revert(2, 2 + SEARCH_WINDOW - 1);
+        server.push_start(ORIGINAL, METHOD, native(record(vec![SchemaValue::S64(7)])));
+        server.later = 2;
+        let later = [server.entries.len() as u64 - 1, server.entries.len() as u64];
+        if omit_later {
+            for index in later {
+                server.omitted.insert(index, MAX_ENTRY_BYTES);
+            }
+        }
+
+        server.retry().await.unwrap();
+
+        let invokes = server.invokes.lock().unwrap();
+        let [invoke] = invokes.as_slice() else {
+            panic!("the retry sends one invocation: {invokes:?}");
+        };
+        assert_eq!(
+            invoke.method_parameters,
+            ExternalSchemaValue::try_from(parameters).unwrap(),
+            "the retry sends the start that its search end keeps (omitted: {omit_later})"
+        );
+        let entry_reads = server.entry_reads.lock().unwrap();
+        assert!(
+            later.iter().all(|index| !entry_reads.contains(index)),
+            "the retry fetches no entry after the end of its search: {entry_reads:?}"
+        );
+    }
 }
