@@ -116,6 +116,15 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
     }
 }
 
+/// Whether a revert starts the agent it unloaded. An explicit interrupt stays, as in shard
+/// recovery. A cut inside an invocation leaves it running or retrying, and pending invocations
+/// and updates run only in the invocation loop.
+fn starts_after_revert(status: &golem_common::model::AgentStatusRecord) -> bool {
+    status.status != AgentStatus::Interrupted
+        && (matches!(status.status, AgentStatus::Running | AgentStatus::Retrying)
+            || status.has_pending_work())
+}
+
 pub(super) fn has_duplicate_pending_update(
     status: &golem_common::model::AgentStatusRecord,
     target_revision: ComponentRevision,
@@ -440,9 +449,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
-        let worker = Self::get_existing_suspended(deps, owned_agent_id, principal).await?;
+        let worker = Self::get_existing_suspended(deps, owned_agent_id, principal.clone()).await?;
         worker.ensure_component_agent_ingress("revert")?;
-        worker.revert_internal(target, resolved_revert).await
+        let fingerprint = worker.get_initial_worker_metadata().fingerprint;
+        let result = worker.revert_internal(target, resolved_revert).await;
+
+        // The revert stops and retires `worker`, also when it refuses the cut, and only the
+        // invocation loop runs pending work, so the same durable incarnation is started again
+        // when its status needs it. A revert refused before the stop leaves `worker` cached,
+        // and it is not started. A failed start does not change the result of the revert.
+        match deps
+            .active_agents()
+            .get_existing_with_fingerprint(deps, owned_agent_id, principal, Some(fingerprint))
+            .await
+        {
+            Ok(reverted) => {
+                if !Arc::ptr_eq(&reverted, &worker)
+                    && reverted.agent_mode() == AgentMode::Durable
+                    && starts_after_revert(reverted.get_last_known_status().await.as_ref())
+                    && let Err(error) = Self::start_if_needed(reverted).await
+                {
+                    warn!(%error, "Failed to start a reverted worker");
+                }
+            }
+            Err(WorkerExecutorError::AgentNotFound { .. }) => {}
+            Err(error) => warn!(%error, "Failed to load a reverted worker"),
+        }
+        result
     }
 
     pub async fn resolve_revert_last_invocations<T>(
@@ -587,7 +620,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 mod tests {
     use super::*;
     use golem_common::model::{
-        AgentStatusRecord, AssistedSelection, PendingUpdateRef, UsableAutomaticSnapshot,
+        AgentStatusRecord, AssistedSelection, IdempotencyKey, PendingInvocationRef,
+        PendingUpdateRef, UsableAutomaticSnapshot,
     };
     use test_r::test;
 
@@ -630,6 +664,47 @@ mod tests {
             })),
         });
         assert!(has_duplicate_pending_update(&status, target_revision));
+    }
+
+    #[test]
+    fn revert_start_policy_covers_every_status() {
+        let expected_without_work = [true, false, false, false, true, false, false];
+        let expected_with_work = [true, true, true, false, true, true, true];
+
+        for ((status, without_work), with_work) in STATUSES
+            .iter()
+            .zip(expected_without_work)
+            .zip(expected_with_work)
+        {
+            let mut record = AgentStatusRecord {
+                status: *status,
+                ..AgentStatusRecord::default()
+            };
+            assert_eq!(starts_after_revert(&record), without_work, "{status:?}");
+
+            record.pending_updates.push_back(PendingUpdateRef {
+                timestamp: Timestamp::now_utc(),
+                oplog_index: OplogIndex::from_u64(5),
+                admission_index: OplogIndex::from_u64(5),
+                target_revision: ComponentRevision::new(2).unwrap(),
+                kind: PendingUpdateKind::Automatic,
+            });
+            assert_eq!(starts_after_revert(&record), with_work, "{status:?}");
+        }
+
+        let mut interrupted = AgentStatusRecord {
+            status: AgentStatus::Interrupted,
+            ..AgentStatusRecord::default()
+        };
+        interrupted.pending_invocations.push(PendingInvocationRef {
+            timestamp: Timestamp::now_utc(),
+            oplog_index: OplogIndex::from_u64(6),
+            idempotency_key: Some(IdempotencyKey::fresh()),
+            manual_update_target_revision: None,
+        });
+        assert!(!starts_after_revert(&interrupted));
+        interrupted.status = AgentStatus::Idle;
+        assert!(starts_after_revert(&interrupted));
     }
 
     #[test]

@@ -2749,6 +2749,14 @@ are available. This is input preflight, not speculative replay; a later replay f
 undo the committed `Revert`. After the `Revert` entry commits, the revert deletes the filesystem
 snapshot names of the dropped region that no live record outside it uses
 (`reverted_snapshot_names`, `RevertHold::delete_snapshots`). A refused commit deletes nothing.
+The revert unloads the agent and retires its `Worker`, also when `append_revert` refuses the cut.
+`Worker::revert` then acquires the same durable incarnation again and starts it when its status
+needs the invocation loop (`starts_after_revert`): it has pending work
+(`AgentStatusRecord::has_pending_work`: an invocation of the dropped region that never started
+stays pending, and so does a retained pending update), or a cut inside an invocation left it
+`Running` or `Retrying`. An `Interrupted` agent stays interrupted, as in shard recovery. Tests:
+`tests/revert.rs::{revert_starts_the_agent_for_an_invocation_that_stays_pending,
+refused_revert_starts_the_agent_it_stopped}`.
 
 Guest `revert-agent` resolves a count-based target only after its call resolves as new work,
 before authorization and `Start`. The permission resource is the resolved oplog index, and the
