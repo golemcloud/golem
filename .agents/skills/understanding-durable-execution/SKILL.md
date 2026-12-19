@@ -280,7 +280,21 @@ this executor and never restarted — and the executor that now holds the shard 
 Eviction (`EvictionClass::{LoadedIdle, WarmRunnable}`) never unloads a
 worker that is executing or holds non-durable in-memory work. A `WarmRunnable` eviction starts the
 worker again in a spawned task (`stop_if_evictable_with_outcome`): the callers of its pending
-invocations already started it and only wait, and the start waits for memory admission. Ephemeral agents are fail-stop:
+invocations already started it and only wait, and the start waits for memory admission.
+Memory admission (`services/active_agents/admission/mod.rs`) evicts idle, then warm, once per
+attempt. The measured RSS shows the freed memory only after a delay, so when that eviction
+reclaimed bytes but the reservation still does not fit, admission re-checks the atomic reservation
+every 10 ms until one 150 ms deadline after the eviction, without evicting again. A rejected
+start then backs off for `acquire_retry_delay`; a memory grow (`ActiveAgents::try_acquire`) can
+await the same window but has no backoff loop, and its rejection traps with `WorkerOutOfMemory`.
+Each victim's stop (`stop_if_evictable`: fence entity admission, stop, then reopen or restart)
+runs in its own task, so a caller that cancels the admission, such as a durable-stream attempt
+whose deadline passed, cannot leave the victim fenced or half stopped. A durable-stream attempt
+checks its deadline again after admission returns, before it reads the result or charges HTTP
+quota, because `timeout_at` polls admission before its timer. A tool attachment write keeps one
+memory reservation while it stays accepted, so a consumed chunk or Pending → Live does not start
+its admission again.
+Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`).
 

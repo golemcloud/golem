@@ -162,13 +162,15 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         (grant, charge)
     }
 
-    /// Non-blocking memory admission for a growing worker. A single gate attempt:
-    /// returns the additional [`MemoryGrant`] when the grow is admitted, or `None`
-    /// when real headroom is insufficient even after eviction (the caller turns
-    /// `None` into a retriable out-of-memory trap). The returned grant should be
-    /// merged into the worker's existing grant so its whole reservation is
-    /// released together on unload. With measured admission disabled the grow is
-    /// always admitted with an inert grant.
+    /// Memory admission for a growing worker. A single gate attempt without the
+    /// backoff loop of [`Self::acquire_memory`]: returns the additional
+    /// [`MemoryGrant`] when the grow is admitted, or `None` when real headroom is
+    /// insufficient even after eviction (the caller turns `None` into a retriable
+    /// out-of-memory trap). When the attempt evicts memory, it can await the
+    /// gate's short post-eviction observation window before it returns. The
+    /// returned grant should be merged into the worker's existing grant so its
+    /// whole reservation is released together on unload. With measured admission
+    /// disabled the grow is always admitted with an inert grant.
     pub(crate) async fn try_acquire(&self, memory: u64) -> Option<MemoryGrant> {
         let Some(admission) = &self.admission else {
             return Some(MemoryGrant::inert(memory));
@@ -457,12 +459,30 @@ async fn evict_at_most_memory<Ctx: WorkerCtx>(
         candidates.into_iter().take(planned_stops)
     {
         debug!("Trying to stop {target_class:?} {agent_id} to free up memory");
-        if worker.stop_if_evictable(target_class).await {
-            debug!("Stopped {target_class:?} {agent_id} to free up {mem} memory");
-            crate::metrics::workers::record_worker_eviction(match priority {
-                EvictionPriority::Idle => "LoadedIdle",
-                EvictionPriority::Warm => "WarmRunnable",
-            });
+        // The stop fences the victim's entity admission before it unloads, then reopens or
+        // restarts it. It runs in its own task so that cancelling the admission that asked for
+        // it, as a timed-out or interrupted caller does, cannot leave the victim half stopped.
+        // The task also records the eviction, so a stop that outlives its caller is counted.
+        let stop = tokio::spawn(async move {
+            let stopped = worker.stop_if_evictable(target_class).await;
+            if stopped {
+                debug!("Stopped {target_class:?} {agent_id} to free up {mem} memory");
+                crate::metrics::workers::record_worker_eviction(match priority {
+                    EvictionPriority::Idle => "LoadedIdle",
+                    EvictionPriority::Warm => "WarmRunnable",
+                });
+            }
+            stopped
+        });
+        let stopped = match stop.await {
+            Ok(stopped) => stopped,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // Only a runtime shutdown cancels the stop task; no further stop can run.
+                Err(_) => return freed,
+            },
+        };
+        if stopped {
             // Credit the worker's linear memory plus, when this stop removes the
             // last resident worker of its component, the shared module bytes.
             freed += credit_eviction_stop(&mut remaining, &component, mem, charge_bytes);
