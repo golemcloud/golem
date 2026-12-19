@@ -1723,3 +1723,95 @@ async fn waiters_of_a_cancelled_inline_fill_share_one_refill() {
     assert_eq!(first, Ok(7));
     assert_eq!(second, Ok(7));
 }
+
+#[test]
+async fn fill_finishing_after_removal_does_not_restore_the_key() {
+    let cache: Cache<u64, (), u64, String> = test_cache("fill_after_removal");
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut stale =
+        Box::pin(cache.get_or_insert_simple_spawned(&10, || async move {
+            Ok::<u64, String>(rx.await.unwrap())
+        }));
+    assert!(futures::poll!(stale.as_mut()).is_pending());
+
+    cache.remove(&10).await;
+
+    tx.send(1).unwrap();
+    let stale = tokio::time::timeout(Duration::from_secs(5), stale)
+        .await
+        .expect("the stale fill must complete");
+    assert_eq!(stale, Ok(1));
+    assert!(
+        !cache.contains_key(&10).await,
+        "a fill that finishes after its key was removed must not store its value"
+    );
+    assert_eq!(
+        cache
+            .get_or_insert_simple(&10, async || Ok::<u64, String>(5))
+            .await,
+        Ok(5)
+    );
+}
+
+#[test]
+async fn stale_fills_do_not_replace_or_remove_a_newer_fill() {
+    let cache: Cache<u64, (), u64, String> = test_cache("stale_fills");
+
+    let (ok_tx, ok_rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut stale_ok = Box::pin(cache.get_or_insert_simple_spawned(&11, || async move {
+        Ok::<u64, String>(ok_rx.await.unwrap())
+    }));
+    assert!(futures::poll!(stale_ok.as_mut()).is_pending());
+    cache.remove(&11).await;
+
+    let (err_tx, err_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut stale_err = Box::pin(cache.get_or_insert_simple_spawned(&11, || async move {
+        err_rx.await.unwrap();
+        Err::<u64, String>("failed".to_string())
+    }));
+    assert!(futures::poll!(stale_err.as_mut()).is_pending());
+    cache.remove(&11).await;
+
+    let (new_tx, new_rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut newer = Box::pin(cache.get_or_insert_simple_spawned(&11, || async move {
+        Ok::<u64, String>(new_rx.await.unwrap())
+    }));
+    assert!(futures::poll!(newer.as_mut()).is_pending());
+
+    ok_tx.send(1).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), stale_ok)
+            .await
+            .expect("the stale fill must complete"),
+        Ok(1)
+    );
+    assert_eq!(
+        cache.try_get(&11).await,
+        None,
+        "a stale fill must not replace the newer pending fill"
+    );
+
+    err_tx.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), stale_err)
+            .await
+            .expect("the stale fill must complete")
+            .is_err()
+    );
+    assert!(
+        cache.contains_key(&11).await,
+        "a failed stale fill must not remove the newer pending fill"
+    );
+
+    let mut later = Box::pin(cache.get_or_insert_simple(&11, async || Ok::<u64, String>(0)));
+    assert!(futures::poll!(later.as_mut()).is_pending());
+
+    new_tx.send(7).unwrap();
+    let (newer, later) =
+        tokio::time::timeout(Duration::from_secs(5), futures::future::join(newer, later))
+            .await
+            .expect("the newer fill must complete");
+    assert_eq!(newer, Ok(7));
+    assert_eq!(later, Ok(7));
+}

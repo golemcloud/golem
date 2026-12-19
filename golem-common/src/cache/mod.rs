@@ -327,29 +327,7 @@ impl<
                     let fill = PendingFill::new(&self.state, key, own_id);
                     let f2 = f2.take().expect("a caller owns at most one fill");
                     let value = f2(&pending_value).await;
-                    let mut eviction_needed = false;
-                    if let Ok(success_value) = &value {
-                        self.state
-                            .items
-                            .upsert_async(
-                                key.clone(),
-                                Item::Cached {
-                                    value: success_value.clone(),
-                                    last_access: Instant::now(),
-                                },
-                            )
-                            .await;
-                        let old_count = self.state.count.fetch_add(1, Ordering::Relaxed);
-                        let new_count = old_count.saturating_add(1);
-
-                        record_cache_size(self.name, new_count);
-
-                        if self.capacity.is_some_and(|capacity| new_count > capacity) {
-                            eviction_needed = true;
-                        }
-                    } else {
-                        self.state.items.remove_async(key).await;
-                    }
+                    let eviction_needed = self.complete_fill(key, own_id, &value).await;
                     // `send_replace` instead of `send`: a plain `send` fails
                     // without storing the value when the channel has no
                     // receivers, and waiters that found the pending entry but
@@ -404,8 +382,11 @@ impl<
     /// `tokio::task::spawn` instead of being awaited inline. The caller
     /// subscribes to the same `tokio::sync::watch` channel as other waiters,
     /// so if the caller's future is dropped the spawned owner still runs to
-    /// completion and resolves the pending entry — either upserting the
-    /// cached value (on `Ok`) or removing the pending entry (on `Err`).
+    /// completion and resolves the pending entry — either storing the
+    /// cached value (on `Ok`) or removing the pending entry (on `Err`). When
+    /// the entry was removed or replaced while the fill ran, for example by an
+    /// invalidation, the fill leaves the newer state in place, and only the
+    /// callers that waited for this fill receive its result.
     ///
     /// Without this guarantee, a cancelled caller could leave the pending
     /// entry in the map forever, permanently blocking subsequent callers
@@ -449,37 +430,11 @@ impl<
                         let key_clone = key.clone();
                         let tx_clone = tx.clone();
                         let self_clone = self.clone();
-                        let mut eviction_needed = false;
                         tokio::task::spawn(
                             async move {
                                 let value = f2(&pending_value).await;
-                                if let Ok(success_value) = &value {
-                                    self_clone
-                                        .state
-                                        .items
-                                        .upsert_async(
-                                            key_clone.clone(),
-                                            Item::Cached {
-                                                value: success_value.clone(),
-                                                last_access: Instant::now(),
-                                            },
-                                        )
-                                        .await;
-                                    let old_count =
-                                        self_clone.state.count.fetch_add(1, Ordering::Relaxed);
-                                    let new_count = old_count.saturating_add(1);
-
-                                    record_cache_size(self_clone.name, new_count);
-
-                                    if self_clone
-                                        .capacity
-                                        .is_some_and(|capacity| new_count > capacity)
-                                    {
-                                        eviction_needed = true;
-                                    }
-                                } else {
-                                    self_clone.state.items.remove_async(&key_clone).await;
-                                }
+                                let eviction_needed =
+                                    self_clone.complete_fill(&key_clone, own_id, &value).await;
                                 // `send_replace` instead of `send`: the spawned owner
                                 // can finish before the caller subscribes, and a plain
                                 // `send` on a receiver-less channel fails without
@@ -568,32 +523,8 @@ impl<
                         // because this owner outlives the caller that started it.
                         tokio::task::spawn(async move {
                             let value = f2(&pending_value_clone).await;
-                            if let Ok(success_value) = &value {
-                                self_clone
-                                    .state
-                                    .items
-                                    .upsert_async(
-                                        key_clone.clone(),
-                                        Item::Cached {
-                                            value: success_value.clone(),
-                                            last_access: Instant::now(),
-                                        },
-                                    )
-                                    .await;
-                                let old_count =
-                                    self_clone.state.count.fetch_add(1, Ordering::Relaxed);
-                                let new_count = old_count.saturating_add(1);
-
-                                record_cache_size(self_clone.name, new_count);
-
-                                if self_clone
-                                    .capacity
-                                    .is_some_and(|capacity| new_count > capacity)
-                                {
-                                    self_clone.evict().await;
-                                }
-                            } else {
-                                self_clone.state.items.remove_async(&key_clone).await;
+                            if self_clone.complete_fill(&key_clone, own_id, &value).await {
+                                self_clone.evict().await;
                             }
                             // `send_replace` instead of `send`: a plain `send`
                             // fails without storing the value when no waiter
@@ -917,6 +848,52 @@ impl<
             .fetch_sub(removed, Ordering::Relaxed)
             .saturating_sub(removed);
         record_cache_size(self.name, new_count);
+    }
+
+    /// Stores the result of the fill with `own_id` if that fill's pending entry still holds
+    /// `key`. A successful value replaces the pending entry, and an error removes it. When the
+    /// entry was removed or replaced while the fill ran, for example by [`Self::remove`] during
+    /// an invalidation, the newer state stays in place. Returns whether the cache now holds more
+    /// entries than its capacity.
+    async fn complete_fill(&self, key: &K, own_id: u64, value: &Result<V, E>) -> bool {
+        let owns =
+            |item: &Item<V, PV, E>| matches!(item, Item::Pending { id, .. } if *id == own_id);
+        match value {
+            Ok(success_value) => {
+                let stored = self
+                    .state
+                    .items
+                    .update_async(key, |_, item| {
+                        let owned = owns(item);
+                        if owned {
+                            *item = Item::Cached {
+                                value: success_value.clone(),
+                                last_access: Instant::now(),
+                            };
+                        }
+                        owned
+                    })
+                    .await
+                    .unwrap_or(false);
+                if !stored {
+                    return false;
+                }
+                let new_count = self
+                    .state
+                    .count
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                record_cache_size(self.name, new_count);
+                self.capacity.is_some_and(|capacity| new_count > capacity)
+            }
+            Err(_) => {
+                self.state
+                    .items
+                    .remove_if_async(key, |item| owns(item))
+                    .await;
+                false
+            }
+        }
     }
 
     async fn update_last_access(&self, key: &K) {
