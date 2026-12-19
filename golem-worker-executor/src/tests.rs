@@ -499,7 +499,7 @@ async fn executor_directory_cleanup_waits_for_invocation_drain_and_is_joined_by_
     let (entered, started) = tokio::sync::oneshot::channel();
     let (draining, drain_started) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
-    loops.spawn(
+    let invocation = loops.spawn(
         async move {
             let _ = entered.send(());
             std::future::pending::<()>().await;
@@ -512,6 +512,17 @@ async fn executor_directory_cleanup_waits_for_invocation_drain_and_is_joined_by_
         },
     );
     started.await.unwrap();
+    let (continuation, continued) = tokio::sync::oneshot::channel();
+    let (release_transaction, released_transaction) = tokio::sync::oneshot::channel();
+    drop(
+        loops
+            .spawn_transaction(async move {
+                invocation.await.unwrap();
+                continuation.send(()).unwrap();
+                released_transaction.await.unwrap();
+            })
+            .unwrap(),
+    );
     filesystems.track_shutdown(&shutdown, loops, snapshots);
     shutdown.cancel();
     drain_started.await.unwrap();
@@ -521,6 +532,11 @@ async fn executor_directory_cleanup_waits_for_invocation_drain_and_is_joined_by_
     assert!(root.path().join(".scratch").is_dir());
     assert!(root.path().join(".initial-files").is_dir());
     release.send(()).unwrap();
+    continued.await.unwrap();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(root.path().join(".scratch").is_dir());
+    assert!(root.path().join(".initial-files").is_dir());
+    release_transaction.send(()).unwrap();
     assert!(waiting.await);
     assert!(!root.path().join(".scratch").exists());
     assert!(!root.path().join(".initial-files").exists());

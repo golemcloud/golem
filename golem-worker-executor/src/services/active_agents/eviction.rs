@@ -466,11 +466,6 @@ async fn evict_at_most_memory<Ctx: WorkerCtx>(
     {
         debug!("Trying to stop {target_class:?} {agent_id} to free up memory");
         if worker.stop_if_evictable(target_class).await {
-            debug!("Stopped {target_class:?} {agent_id} to free up {mem} memory");
-            crate::metrics::workers::record_worker_eviction(match priority {
-                EvictionPriority::Idle => "LoadedIdle",
-                EvictionPriority::Warm => "WarmRunnable",
-            });
             // Credit the worker's linear memory plus, when this stop removes the
             // last resident worker of its component, the shared module bytes.
             freed += credit_eviction_stop(&mut remaining, component.as_ref(), mem, charge_bytes);

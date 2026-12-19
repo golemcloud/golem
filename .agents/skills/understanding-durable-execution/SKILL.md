@@ -481,6 +481,8 @@ Eviction (`EvictionClass::{LoadedIdle, WarmRunnable}`) never unloads a worker th
 holds non-durable in-memory work. Memory-pressure eviction owns its entire fence, stop or reopen,
 cleanup and restart sequence in an independent task; cancelling admission only stops waiting for it.
 The task does not belong to the victim's `WorkerTasks`, which stopping the victim can drain.
+`InvocationLoops::spawn_transaction` admits it under the same shutdown gate as worker construction.
+Shutdown refuses new transactions and joins admitted ones before draining worker metadata and oplogs.
 A `WarmRunnable` eviction starts the worker again in a spawned
 task (`stop_if_evictable_with_outcome`): the callers of its pending invocations already started it
 and only wait, and the start waits for memory admission. Ephemeral agents are fail-stop:
@@ -1331,12 +1333,14 @@ finalization, joins Store destruction and retained callbacks, then joins those c
 layers. These distinctions prevent an old owner from removing, reopening, or writing lifecycle
 state for its replacement without adding a second recovery path.
 
-The production shutdown token closes construction admission, fences oplogs and cancels worker
+The production shutdown token closes transaction admission, fences oplogs and cancels worker
 tasks through the `InvocationLoops` watcher before gRPC stops. `server.rs` waits for tracked
 shutdown work within `SHUTDOWN_GRACE`, then stops the server join set. This interval can therefore
 refuse requests even though the transport remains open. `wait_for_exit()` also stops worker roots
-and joins cleanup; it is an active drain, not a passive wait. Concurrent drain callers serialize,
-and a failed drain keeps registrations for retry.
+and joins cleanup; it is an active drain, not a passive wait. Worker construction and memory-eviction
+transactions admitted before shutdown finish before worker metadata and captured oplog layers close.
+An explicit drain also closes transaction admission without relying on external token cancellation.
+Concurrent drain callers serialize, and a failed drain keeps registrations for retry.
 
 On executor shutdown, the active-agent cache task removes its cached workers regardless of TTL.
 Each worker owns the service graph that owns the cache, so leaving the entries cached would

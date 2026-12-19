@@ -968,7 +968,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             }
                         }
                     };
-                    if !invocation_loops.spawn_construction(construction) {
+                    if invocation_loops.spawn_transaction(construction).is_none() {
                         initializing.construction_failed();
                         return (
                             false,
