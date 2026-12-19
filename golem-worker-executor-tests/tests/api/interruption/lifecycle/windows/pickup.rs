@@ -101,6 +101,24 @@ async fn interrupt_queued(
     Ok(interrupt)
 }
 
+/// Releases the permit that keeps the agents of the account from starting and takes it again for
+/// the same holder. The scheduler grants permits in FIFO order, so a start attempt that still
+/// waited for the released permit would get it first; a re-acquisition that does not wait shows
+/// that no such attempt is left.
+async fn release_and_reacquire_permit(
+    executor: &TestWorkerExecutor,
+    held_permit: golem_worker_executor::services::active_agents::ConcurrentAgentPermit,
+    holder: AgentId,
+) -> anyhow::Result<golem_worker_executor::services::active_agents::ConcurrentAgentPermit> {
+    drop(held_permit);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.acquire_account_concurrent_agent_permit(holder),
+    )
+    .await
+    .context("a start attempt of the interrupted agent kept the released permit")
+}
+
 async fn assert_interrupted(
     waiter: tokio::task::JoinHandle<anyhow::Result<AgentResult>>,
     what: &str,
@@ -250,10 +268,12 @@ async fn cancel_then_interrupt_during_hydration_keeps_the_taken_invocation_from_
 }
 
 /// The other order of the router's cleanup: the interrupt is accepted while the invocation loop
-/// hydrates the invocation it took, and the cancellation of that invocation follows it. A
-/// cancellation that arrives while the stop is outstanding waits for the stop
-/// (`lock_non_stopping_worker`), so it always finds the agent stopped. The interrupt alone keeps
-/// the taken invocation pending without starting it, and the cancellation then withdraws it.
+/// hydrates the invocation it took, and the cancellation of that invocation follows the stop.
+/// The interrupt alone keeps the taken invocation pending without starting it, and the
+/// cancellation then withdraws it. A cancellation that arrives while the stop is outstanding
+/// waits for it (`lock_non_stopping_worker`). One that arrives after the interrupt is accepted
+/// but before the instance is `Stopping` withdraws the entry under the instance lock before the
+/// loop's recheck, as in the cancel-then-interrupt test; this test does not force that order.
 #[test]
 #[timeout("60s")]
 async fn interrupt_then_cancel_during_hydration_keeps_the_taken_invocation_from_running(
@@ -362,15 +382,14 @@ async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from
     })
     .await
     .context("the idle agent was not unloaded")?;
+    let holder = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("Counter", "interrupt-unloaded-permit-holder"),
+    )
+    .agent_id;
     let held_permit = tokio::time::timeout(
         Duration::from_secs(10),
-        executor.acquire_account_concurrent_agent_permit(
-            crate::agent::keyed_agent_id(
-                component.environment_id,
-                &agent_key!("Counter", "interrupt-unloaded-permit-holder"),
-            )
-            .agent_id,
-        ),
+        executor.acquire_account_concurrent_agent_permit(holder),
     )
     .await
     .context("the unloaded agent kept its permit")?;
@@ -401,6 +420,15 @@ async fn interrupt_of_an_unloaded_agent_with_pending_invocations_keeps_them_from
         .await?;
     assert_interrupted(waiter, "the pending invocation").await?;
 
+    let held_permit = release_and_reacquire_permit(&executor, held_permit, holder).await?;
+    let metadata = executor.get_worker_metadata(&id).await?;
+    assert_eq!(metadata.status, AgentStatus::Interrupted);
+    assert_eq!(metadata.pending_invocation_count, 1);
+    assert_eq!(
+        invocation_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?),
+        started_before,
+        "the pending invocation started before the resume"
+    );
     drop(held_permit);
     executor.resume(&id, false).await?;
     let result = executor
@@ -447,15 +475,14 @@ async fn interrupt_of_a_never_started_ephemeral_agent_is_terminal(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
+    let holder = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("Counter", "ephemeral-interrupt-permit-holder"),
+    )
+    .agent_id;
     let held_permit = tokio::time::timeout(
         Duration::from_secs(10),
-        executor.acquire_account_concurrent_agent_permit(
-            crate::agent::keyed_agent_id(
-                component.environment_id,
-                &agent_key!("Counter", "ephemeral-interrupt-permit-holder"),
-            )
-            .agent_id,
-        ),
+        executor.acquire_account_concurrent_agent_permit(holder),
     )
     .await
     .context("the permit was not free")?;
@@ -494,12 +521,12 @@ async fn interrupt_of_a_never_started_ephemeral_agent_is_terminal(
         .await?;
     assert_interrupted(waiter, "the ephemeral invocation").await?;
 
+    let held_permit = release_and_reacquire_permit(&executor, held_permit, holder).await?;
     drop(held_permit);
     assert!(
         executor.resume(&id, false).await.is_err(),
         "an interrupted ephemeral agent was resumed"
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         invocation_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?),
         0,
