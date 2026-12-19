@@ -267,7 +267,7 @@ agents:
     tools: []
 ```
 
-Top-level `tools.<name>` owns tool-specific binding `parameters`, implementation component local `config`, `initialCard`, filesystem and key scopes, and per-tool middleware. `parameters` and provision `config` are distinct; do not substitute one for the other. Caller lists cannot override those settings. Declare separate names for different configurations of one implementation. Standalone invocation and MCP exports resolve declarations directly and need no caller list. Default Bash reachability requires an explicit `tools.bash.release` with `account: builtin-tool-owner@golem.cloud`, `name: bash`, `version: "0.3.2"`, and `filesystemAccess: allowed` on the consumer declaration. The CLI never adds an implicit release. Opt out with `environments.<environment>.tools.defaults: []` or explicit caller lists that omit Bash.
+Top-level `tools.<name>` owns tool-specific binding `parameters`, implementation component local `config`, `initialCard`, filesystem and key scopes, and per-tool middleware. `parameters` and provision `config` are distinct; do not substitute one for the other. Caller lists cannot override those settings. Declare separate names for different configurations of one implementation. Standalone invocation and MCP exports resolve declarations directly and need no caller list. Default Bash reachability requires an explicit `tools.bash.release` with `account: builtin-tool-owner@golem.cloud`, `name: bash`, `version: "0.4.0"`, and `filesystemAccess: allowed` on the consumer declaration. The CLI never adds an implicit release. Opt out with `environments.<environment>.tools.defaults: []` or explicit caller lists that omit Bash.
 
 ## Local tool declarations
 

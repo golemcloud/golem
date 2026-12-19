@@ -13,7 +13,7 @@ add it to the consumer's `dependencies.tools`, and configure its runtime binding
 bridge selection. Wire the generated package into the consumer. Do not copy the
 existing tool's schema into `toolDefinition`.
 
-For the built-in `bash` release `0.3.2`, call from an agent method:
+For the built-in `bash` release `0.4.0`, call from an agent method:
 
 ```typescript
 import { BashClient } from 'bash-tool-guest-client';

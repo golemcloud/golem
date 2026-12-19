@@ -10,7 +10,7 @@ Use `golem ssh` to run shell commands on an agent through its built-in Bash tool
 golem ssh 'MyAgent("m1")'
 ```
 
-Declare `tools.bash.release` explicitly with `account: builtin-tool-owner@golem.cloud`, `name: bash`, and `version: "0.3.2"`. Set `filesystemAccess: allowed` on that consumer declaration for file access. Environment defaults supply Bash reachability only; they never create an implicit release. An explicit caller list replaces inherited reachability, including Bash. See [Default tools](/next/app-manifest#default-tools).
+Declare `tools.bash.release` explicitly with `account: builtin-tool-owner@golem.cloud`, `name: bash`, and `version: "0.4.0"`. Set `filesystemAccess: allowed` on that consumer declaration for file access. Environment defaults supply Bash reachability only; they never create an implicit release. An explicit caller list replaces inherited reachability, including Bash. See [Default tools](/next/app-manifest#default-tools).
 
 | Option | Purpose |
 | --- | --- |

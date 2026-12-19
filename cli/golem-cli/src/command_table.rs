@@ -801,6 +801,16 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     CommandRow {
         path: &["tool", "invoke"],
         modes: &[
+            // Without `--agent`, a standalone invocation. The server runs it in
+            // a fresh owner agent today; the classification is that of a
+            // standalone tool invocation.
+            tool_start(mode(
+                "standalone-start",
+                &[],
+                InvocationGrant,
+                C::InvokeTool,
+                TOOL,
+            )),
             tool_start(mode(
                 "hosted-start",
                 &[arg("agent")],
@@ -808,29 +818,20 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
                 C::HostedExec,
                 AGENT_AND_TOOL,
             )),
-            // The server runs this invocation in a fresh owner agent today;
-            // the classification is that of a standalone tool invocation.
-            tool_start(mode(
-                "standalone-start",
-                &[arg("component")],
-                InvocationGrant,
-                C::InvokeTool,
-                TOOL,
-            )),
             // The tool's help is its description alone.
+            mode(
+                "standalone-help",
+                &[Selector::ToolHelp("tool_args")],
+                ManagementRead,
+                C::ViewTool,
+                TOOL,
+            ),
             mode(
                 "hosted-help",
                 &[arg("agent"), Selector::ToolHelp("tool_args")],
                 ManagementRead,
                 C::ViewHostedTool,
                 AGENT_AND_TOOL,
-            ),
-            mode(
-                "standalone-help",
-                &[arg("component"), Selector::ToolHelp("tool_args")],
-                ManagementRead,
-                C::ViewTool,
-                TOOL,
             ),
         ],
         interactive: false,
