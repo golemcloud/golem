@@ -785,10 +785,11 @@ impl CursorTx<'_> {
                     claim.matches_recorded(recorded)
                 });
                 // A conflicting identity can be rejected at its Start. Waiting for a later
-                // delivery would deadlock if the changed guest can no longer produce it.
+                // delivery would deadlock if the changed guest can no longer produce it, and so
+                // would waiting for a delivery of another invocation when no Start has the id.
                 let bound = start
                     .or_else(|| self.unclaimed_start_ahead(invocation_id, |_| true))
-                    .unwrap_or_else(|| self.cursor.replay_target().next());
+                    .unwrap_or_else(|| self.missing_start_bound(invocation_id));
                 if self.delivery_boundary_before(bound) {
                     StartAhead::Blocked
                 } else if let Some(index) = start {
@@ -881,6 +882,30 @@ impl CursorTx<'_> {
                     && accepts(recorded)
             })
             .map(|(index, _)| *index)
+    }
+
+    /// The bound of the delivery boundaries that gate a claim of `invocation_id` when no `Start`
+    /// ahead has that id: the next terminal of its invocation while the invocation's export has
+    /// not returned, otherwise the index after the replay target. The cursor passes that terminal
+    /// only after the claiming guest call returns, so a delivery boundary after it, which belongs
+    /// to another invocation, cannot come first. After the export returned, background work of
+    /// the invocation can still record calls after the terminal.
+    fn missing_start_bound(&self, invocation_id: DurableInvocationId) -> OplogIndex {
+        let end = self.cursor.replay_target().next();
+        self.st
+            .owners
+            .invocation_of_anchor(invocation_id.anchor)
+            .filter(|anchor| {
+                self.st
+                    .owners
+                    .open_invocation_at(*anchor)
+                    .is_some_and(|open| !open.has_returned())
+            })
+            .and_then(|anchor| {
+                self.cursor
+                    .invocation_terminal_ahead(anchor, end, &self.st.skipped_regions)
+            })
+            .unwrap_or(end)
     }
 
     /// Whether a guest delivery boundary (a `CompletionDelivered` marker or a guest stream
