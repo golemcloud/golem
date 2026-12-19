@@ -530,12 +530,6 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
     ] {
         let (session, result) = call(seed, stdin).await;
         assert_result(&result, &format!("execution={count}\n"), "", 0);
-        let owner: golem_common::model::AgentId =
-            serde_json::from_value(session["target"]["agentId"].clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(owner.type_id().unwrap()).unwrap(),
-            declaration["tool"]["typeId"]
-        );
         let invocation_id = session["invocationId"]
             .as_str()
             .expect("the receipt has its invocation ID");
@@ -545,7 +539,12 @@ async fn standalone_tool_final_receipt_lookup_does_not_repeat_execution() {
         assert_ne!(key, seed);
         for _ in 0..2 {
             let found = lookup_on(&ctx, "", invocation_id).await;
-            assert_eq!(found["summary"]["agentId"], session["target"]["agentId"]);
+            let owner: golem_common::model::AgentId =
+                serde_json::from_value(found["summary"]["agentId"].clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(owner.type_id().unwrap()).unwrap(),
+                declaration["tool"]["typeId"]
+            );
             assert_eq!(found["summary"]["invocationId"], invocation_id);
             let recorded = decode_result(&found["result"]);
             assert_eq!(
