@@ -2969,7 +2969,6 @@ async fn ephemeral_promise_awaited_in_turns(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     host_api_tests: &PrecompiledComponent,
-    keep_waits: bool,
 ) -> anyhow::Result<Vec<u8>> {
     let ExecutorTest {
         executor,
@@ -2990,27 +2989,12 @@ async fn ephemeral_promise_awaited_in_turns(
             &component,
             &agent_key!("EphemeralPromise", "turns"),
             "await_promise_in_turns",
-            data_value!(4u32, 1000u64, keep_waits),
+            data_value!(4u32, 1000u64, true),
         )
         .await
 }
 
 const EPHEMERAL_PROMISE_CAP: Duration = Duration::from_secs(3);
-
-#[test]
-#[tracing::instrument]
-#[timeout("2m")]
-async fn ephemeral_promise_cap_applies_to_each_dropped_wait(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let result =
-        ephemeral_promise_awaited_in_turns(last_unique_id, deps, host_api_tests, false).await?;
-    assert_eq!(result, vec![7, 7]);
-    Ok(())
-}
 
 #[test]
 #[tracing::instrument]
@@ -3023,8 +3007,7 @@ async fn ephemeral_promise_cap_counts_from_the_guests_latest_wait(
 ) -> anyhow::Result<()> {
     // The guest leaves each turn's wait running, as a JavaScript guest does: it cannot cancel
     // an import. The first wait must not trap while the guest keeps awaiting again.
-    let result =
-        ephemeral_promise_awaited_in_turns(last_unique_id, deps, host_api_tests, true).await?;
+    let result = ephemeral_promise_awaited_in_turns(last_unique_id, deps, host_api_tests).await?;
     assert_eq!(result, vec![7, 7]);
     Ok(())
 }

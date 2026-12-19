@@ -297,17 +297,45 @@ async fn ephemeral_promise_at_zero_cap_reads_a_completed_promise() {
     );
 }
 
+/// Tokio rounds a timer's deadline up, so a deadline at the last representable instant must not
+/// reach the timer as an instant.
 #[test]
-async fn ephemeral_promise_cap_beyond_any_instant_never_expires() {
-    let promise = PromiseHandle::new();
-    let mut wait = Box::pin(wait_for_ready(
-        AgentMode::Ephemeral,
-        Duration::MAX,
-        WaitBound::Promise(&promise),
-        Box::pin(pending()),
-        promise.await_ready(),
-    ));
-    assert!(futures::poll!(&mut wait).is_pending());
-    assert!(promise.complete(vec![7]).await);
-    assert_eq!(wait.await, ParkOutcome::Ready);
+fn ephemeral_promise_cap_beyond_any_instant_never_expires() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let now = Instant::now();
+            let (mut fits, mut overflows) = (0u128, Duration::MAX.as_nanos() + 1);
+            while overflows - fits > 1 {
+                let mid = fits + (overflows - fits) / 2;
+                if now.checked_add(nanos(mid)).is_some() {
+                    fits = mid;
+                } else {
+                    overflows = mid;
+                }
+            }
+            for cap in [nanos(fits), Duration::MAX] {
+                let promise = PromiseHandle::new();
+                let mut wait = Box::pin(wait_for_ready(
+                    AgentMode::Ephemeral,
+                    cap,
+                    WaitBound::Promise(&promise),
+                    Box::pin(pending()),
+                    promise.await_ready(),
+                ));
+                assert!(futures::poll!(&mut wait).is_pending());
+                assert!(promise.complete(vec![7]).await);
+                assert_eq!(wait.await, ParkOutcome::Ready);
+            }
+        });
+}
+
+fn nanos(nanos: u128) -> Duration {
+    Duration::new(
+        (nanos / 1_000_000_000) as u64,
+        (nanos % 1_000_000_000) as u32,
+    )
 }
