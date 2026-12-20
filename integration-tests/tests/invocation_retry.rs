@@ -333,6 +333,8 @@ struct HostedToolInvocation {
     env: Environment,
     agent: OwnedAgentId,
     original: OwnedInvocationId,
+    /// The idempotency key of the original.
+    key: IdempotencyKey,
 }
 
 async fn hosted_tool_invocation(
@@ -354,13 +356,14 @@ async fn hosted_tool_invocation(
     let agent = user
         .start_agent(&caller.id, agent_key!("ToolStreamingCaller", "retry"))
         .await?;
+    let key = IdempotencyKey::fresh();
     let response = deps
         .worker_service()
         .agent_http_client(&user.token)
         .await
         .invoke_tool(
             &env.id.0,
-            Some(&IdempotencyKey::fresh().value),
+            Some(&key.value),
             &no_stream_request(&agent, None)?,
         )
         .await?;
@@ -368,6 +371,7 @@ async fn hosted_tool_invocation(
         provider,
         app,
         original: response.invocation_id.parse().map_err(anyhow::Error::msg)?,
+        key,
         user,
         env,
         agent,
@@ -459,8 +463,8 @@ async fn tool_invocations(
     .len())
 }
 
-/// The retry of a hosted tool starts the recorded command again on the agent, as a new
-/// invocation.
+/// The retry of a hosted tool refuses the key of the original, and with another key starts the
+/// recorded command again on the agent, as a new invocation.
 #[test]
 #[timeout("4m")]
 async fn a_hosted_tool_invocation_is_retried_on_its_agent(
@@ -468,6 +472,26 @@ async fn a_hosted_tool_invocation_is_retried_on_its_agent(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let fixture = hosted_tool_invocation(deps).await?;
+
+    let reused = retry(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &fixture.original,
+        &fixture.key,
+    )
+    .await
+    .expect_err("the key of the original would return the original");
+    assert_refused(
+        &reused,
+        |error| matches!(error, RetryError::ReusesOriginalKey { .. }),
+        "the retry refuses the key of the original",
+    );
+    assert_eq!(
+        tool_invocations(deps, &fixture).await?,
+        1,
+        "the refused retry starts nothing"
+    );
 
     let retried = retry(
         deps,
