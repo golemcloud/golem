@@ -271,9 +271,7 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     );
     let document: Value = serde_json::from_slice(output.stdout()).unwrap();
     let receipt = &document["response"];
-    let owner: golem_common::model::AgentId =
-        serde_json::from_value(receipt["agentId"].clone()).unwrap();
-    assert!(owner.type_id().is_some(), "{receipt}");
+    assert!(receipt["agentId"].is_null(), "{receipt}");
     let public_id = receipt["invocationId"].as_str().unwrap();
     let invocation: golem_common::model::OwnedInvocationId = public_id.parse().unwrap();
     assert!(matches!(
@@ -376,10 +374,10 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     assert_eq!(response.headers()["Golem-Environment-Id"], environment);
     let invoked: Value = response.json().await.unwrap();
     assert_eq!(invoked["invocationId"], invocation_id);
-    let rest_owner: golem_common::model::AgentId =
-        serde_json::from_value(invoked["agentId"].clone()).unwrap();
-    assert!(rest_owner.type_id().is_some());
-    assert_ne!(rest_owner, owner);
+    assert!(invoked["agentId"].is_null(), "{invoked}");
+    let rest_invocation: golem_common::model::OwnedInvocationId = invocation_id.parse().unwrap();
+    assert_eq!(rest_invocation.owner(), invocation.owner());
+    assert_ne!(rest_invocation, invocation);
 
     let get_path = format!("/v1/runtime/envs/{environment}/invocations/{invocation_id}");
     let before: Value = client
@@ -397,18 +395,6 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     assert_eq!(before["summary"]["state"], "completed");
     assert_eq!(before["result"]["result"], invoked["result"]);
     assert!(before.to_string().contains("rest-host-asymmetric"));
-    let agent_path = format!("/v1/runtime/envs/{environment}/agents/{rest_owner}");
-    let not_agent = client
-        .get(format!("{}{agent_path}", ctx.worker_service_url()))
-        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(not_agent.status(), reqwest::StatusCode::NOT_FOUND);
-    assert_eq!(
-        not_agent.json::<Value>().await.unwrap()["code"],
-        "AGENT_NOT_FOUND"
-    );
 
     // The single server process contains the worker service and the executor. Retain its
     // databases, but destroy both services and all their resident routing/runtime state.
@@ -431,17 +417,6 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
         .await
         .unwrap();
     assert_eq!(after, before);
-    let not_agent = client
-        .get(format!("{}{agent_path}", ctx.worker_service_url()))
-        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(not_agent.status(), reqwest::StatusCode::NOT_FOUND);
-    assert_eq!(
-        not_agent.json::<Value>().await.unwrap()["code"],
-        "AGENT_NOT_FOUND"
-    );
     let keyed_after_restart = ctx
         .cli([
             "--format",

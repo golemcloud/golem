@@ -1540,6 +1540,7 @@ impl TestWorkerExecutor {
             .worker_service()
             .get(&owned_agent_id)
             .await?
+            .filter(|metadata| metadata.status_is_cached)
             .and_then(|metadata| metadata.last_known_status)
             .map(|status| status.oplog_idx))
     }
