@@ -38,7 +38,7 @@ use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
+use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep, timeout};
 use uuid::{Uuid, uuid};
 
 const SVC: &str = "test";
@@ -430,6 +430,7 @@ define_matrix_dimension!(kvs: Arc<dyn GetKeyValueStorage + Send + Sync> -> "in_m
 define_matrix_dimension!(nss: Namespaces -> "ns1", "ns2", "ns3", "ns4");
 
 #[test]
+#[timeout("30s")]
 #[tracing::instrument]
 async fn get_set_get(
     _deps: &WorkerExecutorTestDependencies,
