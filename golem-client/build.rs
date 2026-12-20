@@ -663,6 +663,14 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::oplog::PublicOplogEntryWithIndex",
             ),
             (
+                "PublicOplogEntryRead",
+                "golem_common::model::oplog::PublicOplogEntryRead",
+            ),
+            (
+                "OplogRevisionScan",
+                "golem_common::model::oplog::OplogRevisionScan",
+            ),
+            (
                 "PublicOplogPageEntry",
                 "golem_common::model::oplog::PublicOplogPageEntry",
             ),

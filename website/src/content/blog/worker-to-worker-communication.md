@@ -1,5 +1,6 @@
 ---
 title: "Worker-to-Worker Communication"
+description: "Learn how Golem workers call each other through WebAssembly RPC and how those calls fit into a distributed application."
 date: "2024-03-14"
 # date sourced from site-deploy timestamp "Thu Mar 14 2024" embedded in first /post/ wayback snapshot (web.archive.org/web/20240407005816/https://www.golem.cloud/post/worker-to-worker-communication); post first appeared in blog index snapshot 2024-03-10, absent from 2024-03-01 snapshot
 author: "Daniel Vigovszky"
@@ -235,7 +236,7 @@ With this, `cargo component build` now compiles the new `purchase_history.wasm` 
 
 At this point, the only outstanding task in our example is to **invoke the appropriate purchase history worker** in the `checkout` implementation of the shopping cart.
 
-To find all the available options for doing this, check the [Worker-to-Worker communication's documentation](https://learn.golem.cloud/docs/rpc). In this example, we have both the target (the purchase history) and the caller (the shopping cart) in **the same cargo workspace**, so we can use Golem's [cargo-make](https://github.com/sagiegurari/cargo-make) based solution for enabling communication between the different sub-projects of the workspace.
+To find all the available options for doing this, check the [Worker-to-Worker communication's documentation](https://learn.golem.cloud/v1.5/develop/rpc). In this example, we have both the target (the purchase history) and the caller (the shopping cart) in **the same cargo workspace**, so we can use Golem's [cargo-make](https://github.com/sagiegurari/cargo-make) based solution for enabling communication between the different sub-projects of the workspace.
 
 Let's initialize this using `golem-cli` (or `golem-cloud-cli`):
 
@@ -390,7 +391,7 @@ The following diagram demonstrates how the components in the example are interac
 
 ## **Conclusion**
 
-We have seen how the new Golem tools enable simple, fully-typed communication between **workers**. Although the above demonstrated `cargo-make`-based build is Rust specific, the other `stubgen` commands are not: they can be used with any language that has WIT binding generator support (see [Golem's Tier 2 languages](https://learn.golem.cloud/docs/building-templates/tier-2))—Rust, C, Go, JavaScript, Python and Scala.js.
+We have seen how the new Golem tools enable simple, fully-typed communication between **workers**. Although the above demonstrated `cargo-make`-based build is Rust specific, the other `stubgen` commands are not: they can be used with any language that has WIT binding generator support—Rust, C, Go, JavaScript, Python and Scala.js.
 
 The remote calls are not only simple to use, they are also efficient, and they get translated to direct function calls when the source and the target workers are running on the same **worker executor**. They are also fully durable, as all other external interaction running on Golem. This means we don't have to worry about failures when calling remote workers. Additionally, Golem applies retry policies in case of transient failures, and it makes sure that a remote invocation only happens once.
 

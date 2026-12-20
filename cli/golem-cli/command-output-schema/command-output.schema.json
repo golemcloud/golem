@@ -70,6 +70,9 @@
       "$ref": "#/definitions/invocation.trace"
     },
     {
+      "$ref": "#/definitions/invocation.timeline"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -125,6 +128,9 @@
     },
     {
       "$ref": "#/definitions/agent.oplog-page"
+    },
+    {
+      "$ref": "#/definitions/agent.timeline"
     },
     {
       "$ref": "#/definitions/agent.processor-toggle"
@@ -1939,6 +1945,164 @@
         "$type": { "const": "invocation.trace" },
         "root": { "$ref": "#/definitions/CallTreeNode" },
         "complete": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "agent.timeline": {
+      "type": "object",
+      "description": "One page of an agent's timeline: its invocations, waits, outgoing calls, controls with the principal that asked for each, and errors, emitted by `golem agent timeline`, in oplog order. A page can be empty and still have a cursor, when the server's scan budget ended the search before a match.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent timeline",
+      "required": ["$type", "entries"],
+      "properties": {
+        "$type": { "const": "agent.timeline" },
+        "entries": { "type": "array", "items": { "$ref": "#/definitions/TimelineEntry" } },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when the oplog has entries after this page or the page is incomplete. Pass it back unchanged as `--cursor`."
+        },
+        "incomplete": {
+          "type": "boolean",
+          "description": "Present and true when the scan budget of the page ended before the page found the invocation of each of its entries. The page ends before the first entry whose invocation it did not find, and the cursor continues from that entry."
+        }
+      },
+      "additionalProperties": false
+    },
+    "invocation.timeline": {
+      "type": "object",
+      "description": "One page of the timeline of an agent's invocation: the entries of the agent's timeline that belong to the invocation, emitted by `golem invocation timeline`, in oplog order. A page can be empty and still have a cursor, when the server's scan budget ended the search before a match.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation timeline",
+      "required": ["$type", "entries"],
+      "properties": {
+        "$type": { "const": "invocation.timeline" },
+        "entries": { "type": "array", "items": { "$ref": "#/definitions/TimelineEntry" } },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when the oplog has entries after this page or the page is incomplete. Pass it back unchanged as `--cursor`."
+        },
+        "incomplete": {
+          "type": "boolean",
+          "description": "Present and true when the scan budget of the page ended before the page found the invocation of each of its entries. The page ends before the first entry whose invocation it did not find, and the cursor continues from that entry."
+        }
+      },
+      "additionalProperties": false
+    },
+    "TimelineEntry": {
+      "description": "One entry of a timeline, with the oplog index and the timestamp of the oplog entry that records it.",
+      "oneOf": [
+        { "$ref": "#/definitions/TimelineInvocationEntry" },
+        { "$ref": "#/definitions/TimelineWaitEntry" },
+        { "$ref": "#/definitions/TimelineCallEntry" },
+        { "$ref": "#/definitions/TimelineRejectedCallEntry" },
+        { "$ref": "#/definitions/TimelineControlEntry" },
+        { "$ref": "#/definitions/TimelineErrorEntry" }
+      ]
+    },
+    "TimelineInvocationEntry": {
+      "type": "object",
+      "description": "A step of an invocation. The acceptance and the start have the operation and the caller; a failure has the error.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "phase"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "invocation" },
+        "phase": {
+          "enum": ["pending", "scheduled", "started", "returned", "finished", "failed", "settled", "cancelled"]
+        },
+        "operation": { "type": "string" },
+        "caller": { "$ref": "#/definitions/PublicCaller" },
+        "error": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "TimelineWaitEntry": {
+      "type": "object",
+      "description": "The start of a wait, such as for a promise, a timer or the result of a call, by its host function.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "function"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "wait" },
+        "function": { "type": "string" },
+        "denial": { "type": "string", "description": "The reason why the host denied the wait before it ran." }
+      },
+      "additionalProperties": false
+    },
+    "TimelineCallEntry": {
+      "type": "object",
+      "description": "The start of an outgoing call: an agent call, a tool call or an HTTP request, by its host function.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "function"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "call" },
+        "function": { "type": "string" },
+        "denial": { "type": "string", "description": "The reason why the host denied the call before it ran." }
+      },
+      "additionalProperties": false
+    },
+    "TimelineRejectedCallEntry": {
+      "type": "object",
+      "description": "A tool call that the host rejected before the tool ran, by its host function.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "function"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "rejectedCall" },
+        "function": { "type": "string" },
+        "denial": { "type": "string", "description": "The reason why the host denied the call before it ran." }
+      },
+      "additionalProperties": false
+    },
+    "TimelineControlEntry": {
+      "type": "object",
+      "description": "A control of the agent, or the cancel of a pending invocation, with the principal that asked for it.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "action", "actor"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "control" },
+        "action": {
+          "enum": ["simulate-crash", "resume", "cancel-invocation", "update", "revert", "activate-processor", "deactivate-processor"]
+        },
+        "actor": { "$ref": "#/definitions/PublicCaller" }
+      },
+      "additionalProperties": false
+    },
+    "TimelineErrorEntry": {
+      "type": "object",
+      "description": "A failure of the agent, or of the invocation that the entry names.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "error"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "error" },
+        "error": { "type": "string" }
       },
       "additionalProperties": false
     },
@@ -6186,50 +6350,14 @@
       "additionalProperties": false
     },
     "AgentLayerToolBindingsTraceElem": {
-      "oneOf": [
-        {
-          "$ref": "#/definitions/AgentLayerToolBindingsUpsertTraceElem"
-        },
-        {
-          "$ref": "#/definitions/AgentLayerToolBindingsReplaceTraceElem"
-        },
-        {
-          "$ref": "#/definitions/AgentLayerToolBindingsRemoveTraceElem"
-        }
-      ]
-    },
-    "AgentLayerToolBindingsUpsertTraceElem": {
-      "type": "object",
-      "required": [
-        "type",
-        "id",
-        "bindings"
-      ],
-      "properties": {
-        "type": {
-          "const": "upsert"
-        },
-        "id": {
-          "$ref": "#/definitions/AgentLayerId"
-        },
-        "selection": {
-          "type": "string"
-        },
-        "bindings": {
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/definitions/ManifestToolBinding"
-          }
-        }
-      },
-      "additionalProperties": false
+      "$ref": "#/definitions/AgentLayerToolBindingsReplaceTraceElem"
     },
     "AgentLayerToolBindingsReplaceTraceElem": {
       "type": "object",
       "required": [
         "type",
         "id",
-        "bindings"
+        "names"
       ],
       "properties": {
         "type": {
@@ -6241,33 +6369,7 @@
         "selection": {
           "type": "string"
         },
-        "bindings": {
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/definitions/ManifestToolBinding"
-          }
-        }
-      },
-      "additionalProperties": false
-    },
-    "AgentLayerToolBindingsRemoveTraceElem": {
-      "type": "object",
-      "required": [
-        "type",
-        "id",
-        "removedNames"
-      ],
-      "properties": {
-        "type": {
-          "const": "remove"
-        },
-        "id": {
-          "$ref": "#/definitions/AgentLayerId"
-        },
-        "selection": {
-          "type": "string"
-        },
-        "removedNames": {
+        "names": {
           "type": "array",
           "items": {
             "type": "string"
@@ -6864,48 +6966,19 @@
       "additionalProperties": false
     },
     "ComponentLayerToolBindingsTraceElem": {
-      "oneOf": [
-        { "$ref": "#/definitions/ComponentLayerToolBindingsUpsertTraceElem" },
-        { "$ref": "#/definitions/ComponentLayerToolBindingsReplaceTraceElem" },
-        { "$ref": "#/definitions/ComponentLayerToolBindingsRemoveTraceElem" }
-      ]
-    },
-    "ComponentLayerToolBindingsUpsertTraceElem": {
-      "type": "object",
-      "required": ["type", "id", "bindings"],
-      "properties": {
-        "type": { "const": "upsert" },
-        "id": { "$ref": "#/definitions/ComponentLayerId" },
-        "selection": { "type": "string" },
-        "bindings": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/definitions/ManifestToolBinding" }
-        }
-      },
-      "additionalProperties": false
+      "$ref": "#/definitions/ComponentLayerToolBindingsReplaceTraceElem"
     },
     "ComponentLayerToolBindingsReplaceTraceElem": {
       "type": "object",
-      "required": ["type", "id", "bindings"],
+      "required": ["type", "id", "names"],
       "properties": {
         "type": { "const": "replace" },
         "id": { "$ref": "#/definitions/ComponentLayerId" },
         "selection": { "type": "string" },
-        "bindings": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/definitions/ManifestToolBinding" }
+        "names": {
+          "type": "array",
+          "items": { "type": "string" }
         }
-      },
-      "additionalProperties": false
-    },
-    "ComponentLayerToolBindingsRemoveTraceElem": {
-      "type": "object",
-      "required": ["type", "id", "removedNames"],
-      "properties": {
-        "type": { "const": "remove" },
-        "id": { "$ref": "#/definitions/ComponentLayerId" },
-        "selection": { "type": "string" },
-        "removedNames": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },
@@ -6942,22 +7015,6 @@
             { "type": "null" }
           ]
         }
-      },
-      "additionalProperties": false
-    },
-    "ManifestToolBinding": {
-      "type": "object",
-      "properties": {
-        "version": { "type": "string" },
-        "parametersMergeMode": { "$ref": "#/definitions/MapMergeMode" },
-        "parameters": { "type": "object" },
-        "account": { "type": "string" },
-        "secretKeysReadableMergeMode": { "const": "intersect" },
-        "secretKeysReadable": { "$ref": "#/definitions/ManifestSecretKeyScope" },
-        "secretKeysRevealableMergeMode": { "const": "intersect" },
-        "secretKeysRevealable": { "$ref": "#/definitions/ManifestSecretKeyScope" },
-        "middleware": { "type": "array", "items": { "$ref": "#/definitions/ManifestToolMiddlewareInstallation" } },
-        "middlewareMergeMode": { "$ref": "#/definitions/ToolMiddlewareMergeMode" }
       },
       "additionalProperties": false
     },
@@ -7296,24 +7353,41 @@
     },
     "ToolDeploymentMetadata": {
       "type": "object",
-      "required": ["definition", "provision", "environmentBinding", "componentBindings", "agentBindings"],
+      "required": ["definition", "configuration", "components", "agents"],
       "properties": {
         "definition": { "$ref": "#/definitions/Tool" },
+        "configuration": { "$ref": "#/definitions/ToolDeclarationConfig" },
+        "components": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "agents": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+      },
+      "additionalProperties": false
+    },
+    "ToolDeclarationConfig": {
+      "type": "object",
+      "required": ["provision", "binding", "initialPermissions", "tools"],
+      "properties": {
         "provision": { "$ref": "#/definitions/ToolProvisionConfig" },
-        "environmentBinding": {
-          "oneOf": [
-            { "$ref": "#/definitions/ToolBindingInput" },
-            { "type": "null" }
-          ]
-        },
-        "componentBindings": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/definitions/ToolBindingInput" }
-        },
-        "agentBindings": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/definitions/ToolBindingInput" }
-        }
+        "binding": { "$ref": "#/definitions/ToolBindingInput" },
+        "initialPermissions": { "$ref": "#/definitions/AgentTypeInitialPermissions" },
+        "tools": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "AgentTypeInitialPermissions": {
+      "type": "object",
+      "required": ["lowerBound", "upperBound"],
+      "properties": {
+        "lowerBound": { "$ref": "#/definitions/AgentTypeInitialPermissionsBound" },
+        "upperBound": { "$ref": "#/definitions/AgentTypeInitialPermissionsBound" }
+      },
+      "additionalProperties": false
+    },
+    "AgentTypeInitialPermissionsBound": {
+      "type": "object",
+      "required": ["positive", "negative"],
+      "properties": {
+        "positive": { "type": "array", "items": { "$ref": "#/definitions/PolymorphicCardPermissionPattern" } },
+        "negative": { "type": "array", "items": { "$ref": "#/definitions/PolymorphicCardPermissionPattern" } }
       },
       "additionalProperties": false
     },
@@ -7418,8 +7492,9 @@
     },
     "CommandBody": {
       "type": "object",
-      "required": ["positionals", "options", "flags", "constraints", "stdin", "stdout", "stderr", "result", "errors", "annotations"],
+      "required": ["prompt_hint", "positionals", "options", "flags", "constraints", "stdin", "stdout", "stderr", "result", "errors", "annotations"],
       "properties": {
+        "prompt_hint": { "type": ["string", "null"] },
         "positionals": { "$ref": "#/definitions/ToolPositionals" },
         "options": { "type": "array", "items": { "$ref": "#/definitions/ToolOptionSpec" } },
         "flags": { "type": "array", "items": { "$ref": "#/definitions/ToolFlagSpec" } },
@@ -8053,6 +8128,16 @@
       },
       "additionalProperties": false
     },
+    "PublicAgentAncestors": {
+      "type": "object",
+      "required": ["agentId", "invocationIds", "agentWork"],
+      "properties": {
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "invocationIds": { "type": "array", "items": { "type": "string" } },
+        "agentWork": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
     "PublicInvocationWalletPin": {
       "type": "object",
       "required": ["walletToken", "scopeCardId"],
@@ -8662,13 +8747,14 @@
     },
     "PublicOplogEntryAgentInvocationStarted": {
       "type": "object",
-      "required": ["type", "timestamp", "invocationId", "invocation", "walletPin"],
+      "required": ["type", "timestamp", "invocationId", "invocation", "walletPin", "ancestors"],
       "properties": {
         "type": { "const": "AgentInvocationStarted" },
         "timestamp": { "type": "string" },
         "invocationId": { "type": "string" },
         "invocation": { "$ref": "#/definitions/PublicAgentInvocation" },
-        "walletPin": { "$ref": "#/definitions/PublicInvocationWalletPin" }
+        "walletPin": { "$ref": "#/definitions/PublicInvocationWalletPin" },
+        "ancestors": { "type": "array", "items": { "$ref": "#/definitions/PublicAgentAncestors" } }
       },
       "additionalProperties": false
     },
@@ -8760,8 +8846,8 @@
     },
     "PublicOplogEntryPendingAgentInvocation": {
       "type": "object",
-      "required": ["type", "timestamp", "invocation"],
-      "properties": { "type": { "const": "PendingAgentInvocation" }, "timestamp": { "type": "string" }, "invocation": { "$ref": "#/definitions/PublicAgentInvocation" }, "notBefore": { "type": ["string", "null"] } },
+      "required": ["type", "timestamp", "invocation", "ancestors"],
+      "properties": { "type": { "const": "PendingAgentInvocation" }, "timestamp": { "type": "string" }, "invocation": { "$ref": "#/definitions/PublicAgentInvocation" }, "notBefore": { "type": ["string", "null"] }, "ancestors": { "type": "array", "items": { "$ref": "#/definitions/PublicAgentAncestors" } } },
       "additionalProperties": false
     },
     "PublicOplogEntryPendingUpdate": {
@@ -9500,6 +9586,7 @@
     "RemoteToolDeploymentDiffPayload": {
       "type": "object",
       "required": [
+        "tool",
         "releaseId",
         "version",
         "sourceDigest",
@@ -9508,10 +9595,13 @@
         "metadataVersion",
         "metadataDigest",
         "provision",
-        "componentBindings",
-        "bindings"
+        "initialPermissions",
+        "binding",
+        "components",
+        "agents"
       ],
       "properties": {
+        "tool": { "type": "string" },
         "releaseId": { "type": "string", "format": "uuid" },
         "version": { "type": "string" },
         "sourceDigest": { "type": "string" },
@@ -9530,22 +9620,17 @@
           },
           "additionalProperties": false
         },
-        "componentBindings": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/definitions/EffectiveToolBindingDiffPayload" }
+        "initialPermissions": { "$ref": "#/definitions/AgentTypeInitialPermissions" },
+        "binding": { "$ref": "#/definitions/ToolBindingInput" },
+        "components": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
         },
-        "bindings": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/definitions/EffectiveToolBindingDiffPayload" }
-        },
-        "environmentMiddlewareBinding": { "$ref": "#/definitions/ToolMiddlewareBindingInput" },
-        "componentMiddlewareBindings": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/definitions/ToolMiddlewareBindingInput" }
-        },
-        "agentMiddlewareBindings": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/definitions/ToolMiddlewareBindingInput" }
+        "agents": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
         }
       },
       "additionalProperties": false
@@ -9560,55 +9645,6 @@
         "version": { "type": "string" },
         "grantId": { "type": ["string", "null"], "format": "uuid" },
         "parameters": { "$ref": "#/definitions/StringMap" }
-      },
-      "additionalProperties": false
-    },
-    "ToolMiddlewareBindingInput": {
-      "type": "object",
-      "required": [
-        "configKeysReadable",
-        "secretKeysReadable",
-        "secretKeysRevealable",
-        "middleware",
-        "middlewareMergeMode"
-      ],
-      "properties": {
-        "configKeysReadable": { "$ref": "#/definitions/ConfigKeyScope" },
-        "secretKeysReadable": { "$ref": "#/definitions/SecretKeyScope" },
-        "secretKeysRevealable": { "$ref": "#/definitions/SecretKeyScope" },
-        "middleware": {
-          "oneOf": [
-            {
-              "type": "array",
-              "items": { "$ref": "#/definitions/ToolMiddlewareInstallation" }
-            },
-            { "type": "null" }
-          ]
-        },
-        "middlewareMergeMode": {
-          "oneOf": [
-            { "$ref": "#/definitions/ToolMiddlewareMergeMode" },
-            { "type": "null" }
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
-    "EffectiveToolBindingDiffPayload": {
-      "type": "object",
-      "required": [
-        "parameters",
-        "configKeysReadable",
-        "secretKeysReadable",
-        "secretKeysRevealable",
-        "filesystemAccess"
-      ],
-      "properties": {
-        "parameters": {},
-        "configKeysReadable": { "$ref": "#/definitions/ConfigKeyScope" },
-        "secretKeysReadable": { "$ref": "#/definitions/SecretKeyScope" },
-        "secretKeysRevealable": { "$ref": "#/definitions/SecretKeyScope" },
-        "filesystemAccess": { "type": "string", "enum": ["unset", "allowed", "denied"] }
       },
       "additionalProperties": false
     },
@@ -9786,9 +9822,8 @@
     },
     "McpDeploymentToolOptionsDiffPayload": {
       "type": "object",
-      "required": ["ownerComponentChanged", "securitySchemeChanged", "includeChanged", "excludeChanged"],
+      "required": ["securitySchemeChanged", "includeChanged", "excludeChanged"],
       "properties": {
-        "ownerComponentChanged": { "type": "boolean" },
         "securitySchemeChanged": { "type": "boolean" },
         "includeChanged": { "type": "boolean" },
         "excludeChanged": { "type": "boolean" }
@@ -10638,6 +10673,8 @@
       "type": "object",
       "required": [
         "typeId",
+        "name",
+        "declarationRevision",
         "deploymentRevision",
         "releaseId",
         "definition",
@@ -10649,6 +10686,8 @@
       ],
       "properties": {
         "typeId": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "name": { "type": "string" },
+        "declarationRevision": { "type": "integer", "minimum": 0 },
         "deploymentRevision": { "type": "integer", "minimum": 0 },
         "releaseId": {
           "oneOf": [
@@ -10705,7 +10744,7 @@
           "required": ["invocationId", "agentId", "idempotencyKey", "result", "status", "componentRevision", "agentFingerprint", "oplogIndex"],
           "properties": {
             "invocationId": { "type": "string" },
-            "agentId": { "type": "string", "format": "uuid" },
+            "agentId": { "type": ["string", "null"], "format": "uuid" },
             "idempotencyKey": { "type": "string" },
             "result": { "type": ["object", "null"] },
             "status": {},
@@ -10758,10 +10797,9 @@
         },
         {
           "type": "object",
-          "required": ["kind", "componentId"],
+          "required": ["kind"],
           "properties": {
-            "kind": { "const": "component" },
-            "componentId": { "type": "string", "format": "uuid" }
+            "kind": { "const": "standalone" }
           },
           "additionalProperties": false
         }
@@ -13036,6 +13074,10 @@
       "rustType": "InvocationTraceView"
     },
     {
+      "type": "invocation.timeline",
+      "rustType": "InvocationTimelineView"
+    },
+    {
       "type": "agent.create",
       "rustType": "AgentCreateView"
     },
@@ -13110,6 +13152,10 @@
     {
       "type": "agent.oplog-page",
       "rustType": "AgentOplogPageView"
+    },
+    {
+      "type": "agent.timeline",
+      "rustType": "AgentTimelineView"
     },
     {
       "type": "agent.processor-toggle",

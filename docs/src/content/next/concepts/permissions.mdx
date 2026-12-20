@@ -68,7 +68,7 @@ agents:
         positive:
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
-          - "tool(?component/bash) @ ?agent : invoke : *"
+          - "tool(?env/bash) @ ?agent : invoke : *"
           - "filesystem(?agent) @ ?agent : read : /workspace/**"
           - "filesystem(?agent) @ ?agent : delete : /workspace/*"
           - "network() @ ?agent : connect : api.openai.com:443"

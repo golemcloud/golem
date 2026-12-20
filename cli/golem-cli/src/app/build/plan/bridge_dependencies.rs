@@ -13,13 +13,10 @@
 // limitations under the License.
 
 use super::{BuildEffect, BuildPlanLimits, BuildStage};
-use crate::app::build::gen_bridge::{build_owner_components, component_tool_dependency_components};
 use crate::app::context::{BuildContext, ResolvedEnvironmentTools};
 use crate::model::app::{ComponentDependency, EnvironmentToolBridgeRequests, SubjectSource};
-use crate::model::cascade::property::Property;
 use crate::model::cascade::property::tool_bindings::ToolBindingState;
 use anyhow::ensure;
-use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::extraction::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentName;
 use golem_common::model::environment::EnvironmentName;
@@ -54,15 +51,7 @@ pub struct BridgeDependencyAction {
 }
 
 #[derive(Clone, Debug)]
-enum MiddlewareOwner {
-    Environment,
-    Component(ComponentName),
-    Agent(ComponentName, AgentTypeName),
-}
-
-#[derive(Clone, Debug)]
 struct MiddlewareInput {
-    owner: MiddlewareOwner,
     tool: String,
     middleware: BTreeSet<ToolMiddlewareName>,
 }
@@ -183,56 +172,13 @@ impl BridgeDependencyPlan {
                 },
             );
         }
-        for (tool, binding) in app.environment_tool_bindings() {
-            plan.add_binding(MiddlewareOwner::Environment, &tool, &binding)?;
-        }
-        for component in build_owner_components(ctx) {
-            let tool_names = component_tool_dependency_components(ctx, &component)
-                .iter()
-                .flat_map(|name| app.component(name).properties().dependencies.clone())
-                .filter_map(|dependency| match dependency {
-                    ComponentDependency::Tool { tool_name, .. } => Some(tool_name.to_string()),
-                    _ => None,
-                })
-                .collect::<BTreeSet<_>>();
-            for (tool, binding) in app
-                .component(&component)
-                .layer_properties()
-                .tool_bindings
-                .value()
-            {
-                if tool_names.contains(tool) {
-                    plan.add_binding(MiddlewareOwner::Component(component.clone()), tool, binding)?;
-                }
-            }
-            let mapping = app
-                .agent_ids()
-                .cloned()
-                .map(|agent| (agent, component.clone()))
-                .collect();
-            let agents = app.resolve_agents(&mapping)?;
-            for agent in app.agent_ids() {
-                for (tool, binding) in agents.agent(agent).expect("declared agent").tool_bindings()
-                {
-                    if tool_names.contains(tool) {
-                        plan.add_binding(
-                            MiddlewareOwner::Agent(component.clone(), agent.clone()),
-                            tool,
-                            binding,
-                        )?;
-                    }
-                }
-            }
+        for (tool, binding) in app.environment_tool_bindings()? {
+            plan.add_binding(&tool, &binding)?;
         }
         Ok(plan)
     }
 
-    fn add_binding(
-        &mut self,
-        owner: MiddlewareOwner,
-        tool: &str,
-        binding: &ToolBindingState,
-    ) -> anyhow::Result<()> {
+    fn add_binding(&mut self, tool: &str, binding: &ToolBindingState) -> anyhow::Result<()> {
         let middleware = binding
             .middleware_installations()
             .map_err(anyhow::Error::msg)?
@@ -245,7 +191,6 @@ impl BridgeDependencyPlan {
             })
             .collect();
         self.middleware_inputs.push(MiddlewareInput {
-            owner,
             tool: tool.into(),
             middleware,
         });
@@ -360,33 +305,13 @@ impl BridgeDependencyPlan {
             if !tools.contains(&input.tool) {
                 continue;
             }
-            let active = match &input.owner {
-                MiddlewareOwner::Environment => true,
-                MiddlewareOwner::Component(component) => {
-                    components.contains(component)
-                        && metadata.get(component).is_none_or(|metadata| {
-                            !metadata.tools.is_empty() || metadata.agent_types.is_empty()
-                        })
-                }
-                MiddlewareOwner::Agent(component, agent) => {
-                    components.contains(component)
-                        && metadata.get(component).is_some_and(|metadata| {
-                            metadata
-                                .agent_types
-                                .iter()
-                                .any(|definition| definition.type_name == *agent)
-                        })
-                }
-            };
-            if active {
-                selected.extend(
-                    input
-                        .middleware
-                        .iter()
-                        .cloned()
-                        .map(BridgeDependencyId::Middleware),
-                );
-            }
+            selected.extend(
+                input
+                    .middleware
+                    .iter()
+                    .cloned()
+                    .map(BridgeDependencyId::Middleware),
+            );
         }
         self.validate_selection(&selected, limits)?;
         Ok(selected)
@@ -507,17 +432,11 @@ app: bridge-dependency-inputs
 environments:
   local:
     server: local
-    tools:
-      search:
-        middleware: [audit]
 components:
   app:early:
     componentWasm: early.wasm
     dependencies:
       tools: [search]
-    tools:
-      search:
-        middleware: [owner-audit]
   app:late:
     componentWasm: late.wasm
     dependencies:
@@ -526,6 +445,7 @@ tools:
   search:
     release:
       releaseId: 00000000-0000-0000-0000-000000000001
+    middleware: [audit, owner-audit]
   middleware:
     audit:
       release:

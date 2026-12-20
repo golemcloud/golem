@@ -18,7 +18,8 @@ use crate::dsl::invocation_session::{InvocationSession, InvocationStartBuilder};
 use crate::dsl::{
     AgentResult, EnvironmentOptions, StoreComponentBuilder, TestDsl, TestDslExtended,
     WorkerLogEventStream, build_ifs_archive, default_agent_initial_permissions_without_card_grants,
-    default_agent_type_provision_config_creation_for_account, deployment_from_plan,
+    default_agent_type_provision_config_creation_for_account,
+    default_test_tool_initial_permissions, deployment_from_plan,
 };
 use crate::model::IFSEntry;
 use anyhow::{Context, anyhow};
@@ -51,6 +52,7 @@ use golem_common::model::application::{
     Application, ApplicationCreation, ApplicationId, ApplicationName,
 };
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::ToolPermissionMonomorphizationContext;
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate, ComponentCreation,
@@ -65,9 +67,9 @@ use golem_common::model::environment::{
 };
 use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::oplog::{
-    AgentLogLine, AgentLogPageEntry, OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    AgentLogLine, AgentLogPageEntry, OplogInclude, OplogRevisionScan, PublicOplogEntryWithIndex,
+    PublicOplogPageEntry,
 };
-use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::model::{
@@ -75,7 +77,7 @@ use golem_common::model::{
 };
 use golem_common::schema::{ExternalSchemaValue, TypedSchemaValue};
 use golem_service_base::model::auth::AuthCtx;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,6 +121,9 @@ pub fn fixture_agent_secret_defaults(wasm_name: &str) -> Vec<DeploymentAgentSecr
 
 fn default_tool_deployment_configs(
     tools: &[golem_common::schema::tool::Tool],
+    account: &AccountEmail,
+    application: &ApplicationName,
+    environment: &EnvironmentName,
 ) -> anyhow::Result<BTreeMap<ToolName, ToolDeploymentConfigCreation>> {
     tools
         .iter()
@@ -129,15 +134,24 @@ fn default_tool_deployment_configs(
             Ok((
                 ToolName::try_from(name).map_err(anyhow::Error::msg)?,
                 ToolDeploymentConfigCreation {
+                    tool: ToolName::try_from(name).map_err(anyhow::Error::msg)?,
                     provision: ToolProvisionConfigCreation {
                         config: serde_json::json!({}).into(),
                         env: BTreeMap::new(),
                         plugin_installations: Vec::new(),
                         files: BTreeMap::new(),
                     },
-                    environment_binding: None,
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::new(),
+                    binding: Default::default(),
+                    initial_permissions: default_test_tool_initial_permissions(
+                        &ToolPermissionMonomorphizationContext {
+                            account: account.clone(),
+                            application: application.clone(),
+                            environment: environment.clone(),
+                            tool_name: ToolName::try_from(name).map_err(anyhow::Error::msg)?,
+                        },
+                    ),
+                    components: BTreeSet::new(),
+                    agents: BTreeSet::new(),
                 },
             ))
         })
@@ -166,31 +180,63 @@ fn default_tool_middleware_provision_configs(
 
 fn default_tool_deployment_config_updates(
     tools: &[golem_common::schema::tool::Tool],
+    previous: &BTreeMap<ToolName, golem_common::model::component_metadata::ComponentToolDto>,
+    account: &AccountEmail,
+    application: &ApplicationName,
+    environment: &EnvironmentName,
 ) -> anyhow::Result<BTreeMap<ToolName, ToolDeploymentConfigUpdate>> {
-    tools
-        .iter()
-        .map(|tool| {
-            let name = tool
-                .name()
-                .ok_or_else(|| anyhow!("Discovered tool has no root command name"))?;
-            Ok((
-                ToolName::try_from(name).map_err(anyhow::Error::msg)?,
+    let defaults = default_tool_deployment_configs(tools, account, application, environment)?;
+    let mut selected_sources = BTreeSet::new();
+    let mut updates = BTreeMap::new();
+    for (name, metadata) in previous {
+        let source =
+            ToolName::try_from(metadata.declaration.definition.name().ok_or_else(|| {
+                anyhow!("Tool declaration {name} has no source root command name")
+            })?)
+            .map_err(anyhow::Error::msg)?;
+        if defaults.contains_key(&source) {
+            selected_sources.insert(source.clone());
+            updates.insert(
+                name.clone(),
                 ToolDeploymentConfigUpdate {
-                    provision: Some(ToolProvisionConfigUpdate {
-                        config: None,
-                        env: None,
-                        plugin_updates: Vec::new(),
-                        files_to_add_or_update: BTreeMap::new(),
-                        files_to_remove: Vec::new(),
-                        file_permission_updates: BTreeMap::new(),
-                    }),
-                    environment_binding: OptionalFieldUpdate::NoChange,
-                    component_bindings: None,
-                    agent_bindings: None,
+                    tool: Some(source),
+                    provision: None,
+                    binding: None,
+                    initial_permissions: None,
+                    components: None,
+                    agents: None,
                 },
-            ))
-        })
-        .collect()
+            );
+        }
+    }
+    for (name, config) in defaults {
+        if selected_sources.contains(&config.tool) {
+            continue;
+        }
+        anyhow::ensure!(
+            !updates.contains_key(&name),
+            "New source tool {name} conflicts with an existing declaration alias"
+        );
+        updates.insert(
+            name,
+            ToolDeploymentConfigUpdate {
+                tool: Some(config.tool),
+                provision: Some(ToolProvisionConfigUpdate {
+                    config: Some(config.provision.config),
+                    env: Some(config.provision.env),
+                    plugin_updates: Vec::new(),
+                    files_to_add_or_update: config.provision.files,
+                    files_to_remove: Vec::new(),
+                    file_permission_updates: BTreeMap::new(),
+                }),
+                binding: Some(config.binding),
+                initial_permissions: Some(config.initial_permissions),
+                components: Some(config.components),
+                agents: Some(config.agents),
+            },
+        );
+    }
+    Ok(updates)
 }
 
 pub struct NameResolutionCache {
@@ -431,12 +477,33 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             (None, None)
         };
 
-        let mut tool_deployment_configs = default_tool_deployment_configs(&tools)?;
+        let environment = client.get_environment(&environment_id.0).await?;
+        let application = self
+            .name_cache
+            .resolve_app_name(&environment.application_id, &client)
+            .await?;
+        let mut tool_deployment_configs = default_tool_deployment_configs(
+            &tools,
+            &self.account_email,
+            &application,
+            &environment.name,
+        )?;
         for (tool_name, agent_bindings) in tool_agent_bindings {
             let config = tool_deployment_configs
                 .get_mut(&tool_name)
                 .ok_or_else(|| anyhow!("Component does not declare tool {tool_name}"))?;
-            config.agent_bindings.extend(agent_bindings);
+            let mut bindings = agent_bindings.into_iter();
+            if let Some((agent, binding)) = bindings.next() {
+                config.agents.insert(agent);
+                for (agent, other) in bindings {
+                    anyhow::ensure!(
+                        other == binding,
+                        "Tool declaration {tool_name} has conflicting per-agent configurations; use separate declarations for different policies"
+                    );
+                    config.agents.insert(agent);
+                }
+                config.binding = binding;
+            }
         }
 
         let component = client
@@ -513,10 +580,25 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             None
         };
 
+        let mut tool_deployment_config_updates = None;
         let agent_type_provision_config_updates = if let Some((_wasm, metadata)) = &updated_wasm {
             let previous_component = client
                 .get_component_revision(&component_id.0, previous_revision.get())
                 .await?;
+            let environment = client
+                .get_environment(&previous_component.environment_id.0)
+                .await?;
+            let application = self
+                .name_cache
+                .resolve_app_name(&environment.application_id, &client)
+                .await?;
+            tool_deployment_config_updates = Some(default_tool_deployment_config_updates(
+                &metadata.tools,
+                &previous_component.metadata.tools,
+                &self.account_email,
+                &application,
+                &environment.name,
+            )?);
             let mut updates = agent_type_provision_config_updates.unwrap_or_default();
 
             for agent_type in &metadata.agent_types {
@@ -563,12 +645,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                         .as_ref()
                         .map(|(_wasm, metadata)| metadata.tool_middlewares.clone()),
                     tool_middleware_provision_config_updates: None,
-                    tool_deployment_config_updates: updated_wasm
-                        .as_ref()
-                        .map(|(_wasm, metadata)| {
-                            default_tool_deployment_config_updates(&metadata.tools)
-                        })
-                        .transpose()?,
+                    tool_deployment_config_updates,
                     allow_incompatible_config: false,
                 },
                 updated_wasm.map(|(wasm, _metadata)| wasm),
@@ -884,22 +961,9 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 match entry {
                     AgentLogPageEntry::Line(line) => result.push(line),
                     AgentLogPageEntry::Omitted(omitted) => {
-                        let entry = client
-                            .get_oplog_entry(
-                                &agent_id.environment_id.0,
-                                &agent_id.agent_id.0,
-                                omitted.oplog_index.as_u64(),
-                                None,
-                                None,
-                                None,
-                            )
-                            .await
-                            .map_err(|e| {
-                                anyhow!(
-                                    "get_oplog_entry failed for agent {agent_id}, oplog index {}: {e}",
-                                    omitted.oplog_index
-                                )
-                            })?;
+                        let entry =
+                            read_oplog_entry(&client, agent_id, omitted.oplog_index, None, None)
+                                .await?;
                         result.extend(AgentLogLine::from_oplog_entry(entry));
                     }
                 }
@@ -1528,26 +1592,55 @@ async fn full_oplog_entries(
         match page_entry {
             PublicOplogPageEntry::Included(entry) => result.push(entry),
             PublicOplogPageEntry::Omitted(omitted) => result.push(
-                client
-                    .get_oplog_entry(
-                        &agent_id.environment_id.0,
-                        &agent_id.agent_id.0,
-                        omitted.oplog_index.as_u64(),
-                        Some(omitted.component_revision.into()),
-                        include,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| {
-                        anyhow!(
-                            "get_oplog_entry failed for agent {agent_id}, oplog index {}: {e}",
-                            omitted.oplog_index
-                        )
-                    })?,
+                read_oplog_entry(
+                    client,
+                    agent_id,
+                    omitted.oplog_index,
+                    Some(omitted.component_revision),
+                    include,
+                )
+                .await?,
             ),
         }
     }
     Ok(result)
+}
+
+/// Reads one oplog entry in full. A read whose scan for the component revision spends the
+/// server's allowance gives no entry; the next read continues the scan where it stopped.
+async fn read_oplog_entry(
+    client: &impl WorkerClient,
+    agent_id: &OwnedAgentId,
+    oplog_index: OplogIndex,
+    component_revision: Option<ComponentRevision>,
+    include: Option<&OplogInclude>,
+) -> anyhow::Result<PublicOplogEntryWithIndex> {
+    let mut revision_scan: Option<OplogRevisionScan> = None;
+    loop {
+        let point = revision_scan.map(|point| point.to_string());
+        let read = client
+            .get_oplog_entry(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                oplog_index.as_u64(),
+                component_revision.map(Into::into),
+                include,
+                None,
+                point.as_deref(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "get_oplog_entry failed for agent {agent_id}, oplog index {oplog_index}: {e}"
+                )
+            })?;
+        match read.entry {
+            Some(entry) => return Ok(entry),
+            None => revision_scan = Some(read.revision_scan),
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

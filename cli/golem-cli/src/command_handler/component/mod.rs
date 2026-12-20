@@ -58,7 +58,7 @@ use crate::model::plugin::PluginGrantKey;
 use crate::model::text_format::log_text_view;
 use crate::model::tool_deployment::{
     DiscoveredToolImplementation, ToolEntityPath, ToolImplementationSource, ToolValidationCode,
-    ToolValidationIssue, ToolValidationPhase, add_tool_issues,
+    ToolValidationIssue, ToolValidationPhase, add_tool_issues, resolve_local_tool_declarations,
 };
 use crate::model::tool_release::ResolvedToolGrants;
 use crate::validation::ValidationBuilder;
@@ -1131,9 +1131,8 @@ impl ComponentCommandHandler {
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<BTreeSet<_>>();
-        // A default tool is left to the server when the server has a native tool with its name.
         let native_default_tools = app.default_tools_with_a_native_tool(&ambient_names);
-        let tool_declarations = app.deployed_tool_declarations(&native_default_tools);
+        let mut tool_declarations = app.deployed_tool_declarations(&native_default_tools);
         let mut issues = Vec::new();
         let mut implementations = BTreeMap::<ToolName, Vec<DiscoveredToolImplementation>>::new();
 
@@ -1173,15 +1172,6 @@ impl ComponentCommandHandler {
                         continue;
                     }
                 };
-                if let Some(declaration) = tool_declarations.get(&name)
-                    && declaration
-                        .value
-                        .component
-                        .as_ref()
-                        .is_some_and(|selected| selected != component_name)
-                {
-                    continue;
-                }
                 if let Err(errors) = validate_tool(definition) {
                     issues.push(ToolValidationIssue::error(
                         ToolValidationPhase::StructuralMetadata,
@@ -1207,6 +1197,17 @@ impl ComponentCommandHandler {
             }
         }
 
+        let package_components = components
+            .iter()
+            .filter(|(_, properties)| properties.package_metadata.is_some())
+            .map(|(name, _)| name.clone())
+            .collect();
+        implementations = resolve_local_tool_declarations(
+            &mut tool_declarations,
+            implementations,
+            &package_components,
+        );
+
         for (tool_name, declaration) in &tool_declarations {
             let Some(release) = declaration.value.release.as_ref() else {
                 continue;
@@ -1223,18 +1224,6 @@ impl ComponentCommandHandler {
                 ));
                 continue;
             };
-            if &grant.release.name != tool_name {
-                issues.push(ToolValidationIssue::error(
-                    ToolValidationPhase::DeclarationDiscoveryIdentity,
-                    ToolValidationCode::InvalidName,
-                    ToolEntityPath::tool(tool_name, "tools.release"),
-                    Some(declaration.source.clone()),
-                    format!(
-                        "Declaration key must equal resolved published tool name '{}'",
-                        grant.release.name
-                    ),
-                ));
-            }
             if let Err(errors) = validate_tool(&grant.release.definition) {
                 issues.push(ToolValidationIssue::error(
                     ToolValidationPhase::StructuralMetadata,
@@ -1312,7 +1301,7 @@ impl ComponentCommandHandler {
             .collect::<BTreeMap<_, _>>();
         let resolved_agents = app.resolve_agents(&agent_components)?;
         let environment_tool_bindings =
-            app.deployed_environment_tool_bindings(&native_default_tools);
+            app.deployed_environment_tool_bindings(&native_default_tools)?;
         let has_mcp_imports = app
             .mcp_imports(app.environment_name())
             .is_some_and(|imports| !imports.is_empty());
@@ -1341,7 +1330,6 @@ impl ComponentCommandHandler {
             }
         }
         let mut dynamic_environment_bindings = BTreeMap::new();
-        let mut dynamic_agent_bindings = BTreeMap::new();
         if has_mcp_imports {
             for (raw_name, state) in &environment_tool_bindings {
                 if let Ok(name) = ToolName::try_from(raw_name.as_str())
@@ -1359,32 +1347,6 @@ impl ComponentCommandHandler {
                             app.selected_environment_source(),
                         ),
                     );
-                }
-            }
-            for agent_name in agent_components.keys() {
-                let Some(agent) = resolved_agents.agent(agent_name) else {
-                    continue;
-                };
-                for (raw_name, state) in agent.tool_bindings() {
-                    if let Ok(name) = ToolName::try_from(raw_name.as_str())
-                        && !implementations.contains_key(&name)
-                        && !ambient_names.contains(&name)
-                    {
-                        dynamic_agent_bindings
-                            .entry(agent_name.clone())
-                            .or_insert_with(BTreeMap::new)
-                            .insert(
-                                name.clone(),
-                                resolve_dynamic_tool_binding_input(
-                                    &mut issues,
-                                    &name,
-                                    state,
-                                    "agents.tools",
-                                    Some(agent_name),
-                                    Some(agent.source()),
-                                ),
-                            );
-                    }
                 }
             }
         }
@@ -1479,128 +1441,6 @@ impl ComponentCommandHandler {
         let mut diffable_remote_tool_deployments = BTreeMap::new();
         let mut pending_remote_initial_files = Vec::new();
 
-        let manifest_environment_tool_bindings = app.environment_tool_bindings();
-        for ambient in ambient_tools {
-            if implementations.contains_key(&ambient.name)
-                || app.tool_declarations().contains_key(&ambient.name)
-            {
-                issues.push(ToolValidationIssue::error(
-                    ToolValidationPhase::DeclarationDiscoveryIdentity,
-                    ToolValidationCode::DuplicateImplementation,
-                    ToolEntityPath::tool(&ambient.name, "agents.tools"),
-                    None,
-                    "Ambient tool collides with an application tool; ambient tools must not have top-level declarations",
-                ));
-                continue;
-            }
-
-            // The server keeps its own environment binding for a native tool. When the native
-            // tool takes the place of a default tool, the environment binding that the manifest
-            // gives the tool goes to each agent type and to each bound component, so that its
-            // limits stay.
-            let manifest_environment_binding = native_default_tools
-                .contains(&ambient.name)
-                .then(|| manifest_environment_tool_bindings.get(ambient.name.as_str()))
-                .flatten()
-                .and_then(|state| {
-                    resolve_tool_binding_input(
-                        &mut issues,
-                        &ambient.name,
-                        &ambient.definition,
-                        &ambient.owner_account_email,
-                        state,
-                        "environments.tools",
-                        None,
-                        app.selected_environment_source(),
-                    )
-                });
-            let manifest_environment_binding_path = format!(
-                "environments.{}.tools.{}",
-                app.environment_name(),
-                ambient.name
-            );
-            if manifest_environment_binding.is_some() {
-                log_action(
-                    "Applying",
-                    format!(
-                        "{} to each agent type, because the server keeps its own environment binding for its native tool {}",
-                        manifest_environment_binding_path.log_color_highlight(),
-                        ambient.name.as_str().log_color_highlight()
-                    ),
-                );
-            }
-
-            let agent_bindings = native_tool_agent_bindings(
-                &mut issues,
-                ambient,
-                manifest_environment_binding
-                    .as_ref()
-                    .map(|binding| (binding, manifest_environment_binding_path.as_str())),
-                agent_components.keys().map(|agent_name| {
-                    let binding = resolved_agents.agent(agent_name).and_then(|agent| {
-                        agent
-                            .tool_bindings()
-                            .get(ambient.name.as_str())
-                            .map(|state| (state.clone(), agent.source().to_path_buf()))
-                    });
-                    (agent_name.clone(), binding)
-                }),
-            );
-            let mut component_bindings = BTreeMap::new();
-            for component_name in app.component_names() {
-                let component = app.component(component_name);
-                let Some(state) = component
-                    .layer_properties()
-                    .tool_bindings
-                    .value()
-                    .get(ambient.name.as_str())
-                else {
-                    continue;
-                };
-                if let Some(binding) = resolve_tool_binding_input(
-                    &mut issues,
-                    &ambient.name,
-                    &ambient.definition,
-                    &ambient.owner_account_email,
-                    state,
-                    "components.tools",
-                    None,
-                    Some(component.source()),
-                ) {
-                    let binding = match &manifest_environment_binding {
-                        Some(environment) => {
-                            environment_binding_through_owner(environment, Some(binding))
-                        }
-                        None => binding,
-                    };
-                    component_bindings.insert(component_name.clone(), binding);
-                }
-            }
-            diffable_remote_tool_deployments.insert(
-                ambient.name.to_string(),
-                ambient
-                    .to_diffable(
-                        agent_components.keys().cloned(),
-                        &agent_bindings,
-                        &component_bindings,
-                    )
-                    .into(),
-            );
-            remote_tool_deployments.insert(
-                ambient.name.clone(),
-                RemoteToolDeployment {
-                    name: ambient.name.clone(),
-                    release: ToolReleaseReference::ById(ToolReleaseById {
-                        release_id: ambient.release_id,
-                    }),
-                    provision: ambient.provision.clone(),
-                    environment_binding: Some(ambient.environment_binding.clone()),
-                    agent_bindings,
-                    component_bindings,
-                },
-            );
-        }
-
         for (tool_name, sources) in &implementations {
             let Some(source) = sources.as_slice().first() else {
                 continue;
@@ -1618,78 +1458,39 @@ impl ComponentCommandHandler {
                 .get(tool_name)
                 .map(|declaration| declaration.source.clone());
 
-            let environment_binding =
-                environment_tool_bindings
-                    .get(tool_name.as_str())
-                    .and_then(|state| {
-                        resolve_tool_binding_input(
-                            &mut issues,
-                            tool_name,
-                            definition,
-                            owner,
-                            state,
-                            "environments.tools",
-                            None,
-                            app.selected_environment_source(),
-                        )
-                    });
-            let mut agent_bindings = BTreeMap::new();
+            let state = app.resolve_tool_binding(tool_name)?;
+            let Some(declaration_binding) = resolve_tool_binding_input(
+                &mut issues,
+                tool_name,
+                definition,
+                owner,
+                &state,
+                "tools",
+                None,
+                declaration_source.as_deref(),
+            ) else {
+                continue;
+            };
+            let mut agents = BTreeSet::new();
             for agent_name in agent_components.keys() {
                 let Some(agent) = resolved_agents.agent(agent_name) else {
                     continue;
                 };
-                let Some(state) = agent.tool_bindings().get(tool_name.as_str()) else {
-                    continue;
-                };
-                if let Some(binding) = resolve_tool_binding_input(
-                    &mut issues,
-                    tool_name,
-                    definition,
-                    owner,
-                    state,
-                    "agents.tools",
-                    Some(agent_name),
-                    Some(agent.source()),
-                ) {
-                    validate_effective_tool_binding(
-                        &mut issues,
-                        tool_name,
-                        environment_binding.as_ref(),
-                        Some(&format!(
-                            "environments.{}.tools.{tool_name}",
-                            app.environment_name()
-                        )),
-                        &binding,
-                        !state.secret_keys_revealable.is_empty(),
-                        agent_name,
-                        agent.source(),
-                    );
-                    agent_bindings.insert(agent_name.clone(), binding);
+                if agent.tool_bindings().contains_key(tool_name.as_str()) {
+                    agents.insert(agent_name.clone());
                 }
             }
 
-            let mut component_bindings = BTreeMap::new();
+            let mut caller_components = BTreeSet::new();
             for component_name in app.component_names() {
                 let component = app.component(component_name);
-                let Some(state) = component
+                if component
                     .layer_properties()
                     .tool_bindings
                     .value()
-                    .get(tool_name.as_str())
-                else {
-                    continue;
-                };
-                if let Some(binding) = resolve_tool_binding_input(
-                    &mut issues,
-                    tool_name,
-                    definition,
-                    owner,
-                    state,
-                    "components.tools",
-                    None,
-                    Some(component.source()),
-                ) {
-                    component_bindings.insert(component_name.clone(), binding);
+                    .contains_key(tool_name.as_str())
+                {
+                    caller_components.insert(component_name.clone());
                 }
             }
 
@@ -1764,16 +1565,34 @@ impl ComponentCommandHandler {
                 }
             };
 
+            let initial_permissions =
+                crate::model::component::tool_initial_permission_from_manifest_card(
+                    provision.properties.initial_card.as_ref(),
+                    &golem_common::model::card::ToolPermissionMonomorphizationContext {
+                        account: environment.server_environment.owner_account_email.clone(),
+                        application: environment.application_name.clone(),
+                        environment: environment.environment_name.clone(),
+                        tool_name: tool_name.clone(),
+                    },
+                )?;
+            let selected_tool = ToolName::try_from(
+                definition
+                    .name()
+                    .ok_or_else(|| anyhow!("Selected tool definition has no name"))?,
+            )
+            .map_err(anyhow::Error::msg)?;
             let manifest_config = ToolManifestDeploymentConfig {
+                tool: selected_tool,
                 provision: ToolManifestProvisionConfig {
                     config: NormalizedJsonValue::new(config),
                     env,
                     files: provision.properties.files,
                     plugins,
                 },
-                component_bindings,
-                environment_binding,
-                agent_bindings,
+                binding: declaration_binding,
+                initial_permissions,
+                components: caller_components,
+                agents,
             };
 
             if let Some(component_name) = source.implementation.local_component_name() {
@@ -1795,19 +1614,19 @@ impl ComponentCommandHandler {
                     release: ToolReleaseReference::ById(ToolReleaseById {
                         release_id: grant.release.id,
                     }),
-                    provision: provision.clone(),
-                    environment_binding: manifest_config.environment_binding.clone(),
-                    component_bindings: manifest_config.component_bindings.clone(),
-                    agent_bindings: manifest_config.agent_bindings.clone(),
+                    configuration: golem_common::model::tool::ToolDeclarationConfig {
+                        provision: provision.clone(),
+                        binding: manifest_config.binding.clone(),
+                        initial_permissions: manifest_config.initial_permissions.clone(),
+                        tools: Default::default(),
+                    },
+                    components: manifest_config.components.clone(),
+                    agents: manifest_config.agents.clone(),
                 };
-                let bindings = effective_remote_tool_bindings(
-                    &agent_components,
-                    manifest_config.environment_binding.as_ref(),
-                    &manifest_config.agent_bindings,
-                );
                 diffable_remote_tool_deployments.insert(
                     tool_name.to_string(),
                     diff::RemoteToolDeployment {
+                        tool: manifest_config.tool.clone(),
                         release_id: grant.release.id,
                         version: grant.release.version.clone(),
                         source_digest: grant.release.source_digest,
@@ -1816,42 +1635,10 @@ impl ComponentCommandHandler {
                         metadata_version: grant.release.metadata_version.clone(),
                         metadata_digest: grant.release.metadata_digest,
                         provision: (&provision).into(),
-                        component_bindings: manifest_config
-                            .component_bindings
-                            .iter()
-                            .filter_map(|(name, binding)| {
-                                diff::effective_tool_binding(
-                                    manifest_config.environment_binding.as_ref(),
-                                    Some(binding),
-                                )
-                                .map(|(binding, _)| (name.0.clone(), binding))
-                            })
-                            .collect(),
-                        bindings,
-                        environment_middleware_binding: manifest_config
-                            .environment_binding
-                            .as_ref()
-                            .map(diff::ToolMiddlewareBindingInput::from),
-                        component_middleware_bindings: manifest_config
-                            .component_bindings
-                            .iter()
-                            .map(|(component, binding)| {
-                                (
-                                    component.0.clone(),
-                                    diff::ToolMiddlewareBindingInput::from(binding),
-                                )
-                            })
-                            .collect(),
-                        agent_middleware_bindings: manifest_config
-                            .agent_bindings
-                            .iter()
-                            .map(|(agent, binding)| {
-                                (
-                                    agent.clone(),
-                                    diff::ToolMiddlewareBindingInput::from(binding),
-                                )
-                            })
-                            .collect(),
+                        binding: manifest_config.binding.clone(),
+                        initial_permissions: manifest_config.initial_permissions.clone(),
+                        components: manifest_config.components.clone(),
+                        agents: manifest_config.agents.clone(),
                     }
                     .into(),
                 );
@@ -1914,7 +1701,7 @@ impl ComponentCommandHandler {
             },
             published_tools,
             dynamic_environment_bindings,
-            dynamic_agent_bindings,
+            BTreeMap::new(),
         ))
     }
 
@@ -2316,12 +2103,14 @@ impl ComponentCommandHandler {
             .collect::<BTreeMap<_, _>>();
         let mut tool_deployment_configs = BTreeMap::new();
         for (tool_name, manifest_config) in &properties.tool_deployment_configs {
-            let definition = tools_by_name.get(tool_name.as_str()).ok_or_else(|| {
-                anyhow!(
-                    "Missing discovered definition for resolved tool {}",
-                    tool_name.as_str().log_color_error_highlight()
-                )
-            })?;
+            let definition = tools_by_name
+                .get(manifest_config.tool.as_str())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Missing discovered definition for resolved tool {}",
+                        tool_name.as_str().log_color_error_highlight()
+                    )
+                })?;
             let resolved_files = manifest_config
                 .provision
                 .files
@@ -2389,23 +2178,15 @@ impl ComponentCommandHandler {
                 tool_name.as_str().to_string(),
                 diff::ToolDeploymentConfig {
                     definition: (*definition).clone(),
+                    tool: manifest_config.tool.clone(),
+                    initial_permissions: manifest_config.initial_permissions.clone(),
                     config: manifest_config.provision.config.clone(),
                     env: manifest_config.provision.env.clone(),
                     files_by_path,
                     plugins_by_installation_name,
-                    environment_binding: manifest_config.environment_binding.clone(),
-                    component_bindings: manifest_config
-                        .component_bindings
-                        .iter()
-                        .map(|(component_name, binding)| {
-                            (component_name.0.clone(), binding.clone())
-                        })
-                        .collect(),
-                    agent_bindings: manifest_config
-                        .agent_bindings
-                        .iter()
-                        .map(|(agent_name, binding)| (agent_name.0.clone(), binding.clone()))
-                        .collect(),
+                    binding: manifest_config.binding.clone(),
+                    components: manifest_config.components.clone(),
+                    agents: manifest_config.agents.clone(),
                 }
                 .into(),
             );
@@ -2825,6 +2606,7 @@ impl ComponentCommandHandler {
 /// the manifest gives it. When the manifest also gives the tool an environment binding
 /// (`manifest_environment_binding`, with its place in the manifest), each agent type gets that
 /// binding: as it is, or combined with its own.
+#[cfg(test)]
 fn native_tool_agent_bindings(
     issues: &mut Vec<ToolValidationIssue>,
     native_tool: &golem_common::model::deployment::DeploymentPlanAmbientToolEntry,
@@ -2888,6 +2670,7 @@ fn native_tool_agent_bindings(
 /// manifest gives the tool an environment binding. The server keeps its own environment binding
 /// for a native tool, so the environment binding of the manifest goes to each owner: as it is,
 /// or combined with the binding of the owner in the way that a deployment combines the two.
+#[cfg(test)]
 fn environment_binding_through_owner(
     environment: &ToolBindingInput,
     owner: Option<ToolBindingInput>,
@@ -2944,10 +2727,8 @@ fn validate_tool_binding_references<'a>(
             continue;
         }
         match ToolName::try_from(raw_name.as_str()) {
-            Ok(tool_name)
-                if implementations.contains_key(&tool_name)
-                    || ambient_names.contains(&tool_name) => {}
-            Ok(_) if allow_dynamic_tools => issues.push(ToolValidationIssue::warning(
+            Ok(tool_name) if implementations.contains_key(&tool_name) => {}
+            Ok(tool_name) if allow_dynamic_tools && !ambient_names.contains(&tool_name) => issues.push(ToolValidationIssue::warning(
                 ToolValidationPhase::BindingReferences,
                 ToolValidationCode::UnknownToolReference,
                 path,
@@ -2959,7 +2740,7 @@ fn validate_tool_binding_references<'a>(
                 ToolValidationCode::UnknownToolReference,
                 path,
                 source.map(std::path::Path::to_path_buf),
-                "Binding references a tool that is not implemented by this application",
+                "Binding references a tool without an implementation selected by a top-level declaration",
             )),
             Err(message) => issues.push(ToolValidationIssue::error(
                 ToolValidationPhase::BindingReferences,
@@ -3165,6 +2946,7 @@ fn resolve_tool_binding_input(
     })
 }
 
+#[cfg(test)]
 fn validate_effective_tool_binding(
     issues: &mut Vec<ToolValidationIssue>,
     tool_name: &ToolName,
@@ -3272,6 +3054,7 @@ fn validate_effective_tool_binding(
     }
 }
 
+#[cfg(test)]
 fn effective_remote_tool_bindings(
     agent_components: &BTreeMap<AgentTypeName, ComponentName>,
     environment: Option<&ToolBindingInput>,
@@ -3816,7 +3599,6 @@ mod tool_binding_tests {
             ..Default::default()
         };
         let tool_name = ToolName::try_from("projected-tool").unwrap();
-        let agent_name = AgentTypeName("CoderAgent".to_string());
         let mut issues = Vec::new();
 
         let environment = resolve_dynamic_tool_binding_input(
@@ -3827,14 +3609,6 @@ mod tool_binding_tests {
             None,
             Some(Path::new("golem.yaml")),
         );
-        let agent = resolve_dynamic_tool_binding_input(
-            &mut issues,
-            &tool_name,
-            &state,
-            "agents.tools",
-            Some(&agent_name),
-            Some(Path::new("agents.yaml")),
-        );
 
         assert!(issues.is_empty());
         assert_eq!(environment.version, None);
@@ -3842,15 +3616,10 @@ mod tool_binding_tests {
         assert_eq!(environment.parameters.0, serde_json::json!({}));
         assert_eq!(environment.middleware, Some(Vec::new()));
         assert_eq!(environment.middleware_merge_mode, None);
-        assert_eq!(agent.middleware, Some(Vec::new()));
-        assert_eq!(
-            agent.middleware_merge_mode,
-            Some(ToolMiddlewareMergeMode::Replace)
-        );
     }
 
     #[test]
-    fn a_binding_of_a_native_tool_is_not_an_unknown_reference() {
+    fn a_native_tool_reference_requires_a_selected_declaration_even_with_mcp_imports() {
         let native = BTreeSet::from([ToolName::try_from("bash").unwrap()]);
         let names = ["bash".to_string()];
         let agent_name = AgentTypeName("ReviewAgent".to_string());
@@ -3860,18 +3629,22 @@ mod tool_binding_tests {
             ("agents.tools", Some(&agent_name)),
             ("components.tools", None),
         ] {
-            let mut issues = Vec::new();
-            validate_tool_binding_references(
-                &mut issues,
-                names.iter(),
-                field_prefix,
-                agent_name,
-                Some(Path::new("golem.yaml")),
-                &BTreeMap::new(),
-                &native,
-                false,
-            );
-            assert!(issues.is_empty(), "{field_prefix}");
+            for allow_dynamic in [false, true] {
+                let mut issues = Vec::new();
+                validate_tool_binding_references(
+                    &mut issues,
+                    names.iter(),
+                    field_prefix,
+                    agent_name,
+                    Some(Path::new("golem.yaml")),
+                    &BTreeMap::new(),
+                    &native,
+                    allow_dynamic,
+                );
+                assert_eq!(issues.len(), 1, "{field_prefix}");
+                assert_eq!(issues[0].code, ToolValidationCode::UnknownToolReference);
+                assert_eq!(issues[0].severity, ToolValidationSeverity::Error);
+            }
 
             // A name that the deployment does not know at all stays an error.
             let mut issues = Vec::new();

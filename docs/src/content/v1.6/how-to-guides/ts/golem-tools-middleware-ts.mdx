@@ -4,10 +4,10 @@ Call `.middleware(...)` on the presented definition. Omit `wraps` for transparen
 provide another definition in `wraps` for an adapter:
 
 ```typescript
-import { ToolInvokeError, toolDefinition } from '@golemcloud/golem-ts-sdk';
+import { ToolInvokeError, functionDefinition } from '@golemcloud/golem-ts-sdk';
 import { z } from 'zod/v4';
 
-const echo = toolDefinition('echo').body((body) =>
+const echo = functionDefinition('echo').body((body) =>
   body.positional('value', z.string()).returns(z.string()),
 );
 
@@ -33,4 +33,4 @@ and result shape follows the command's arguments, declared errors, and streams; 
 infer it rather than casting. Use `underlying` only during the middleware handler; it may make
 multiple calls before the handler settles. Do not retain it for later invocations. Do not reuse
 transferred streams or permission-card handles. Returned stdout and stderr may be consumed lazily
-after the handler returns; forward, consume, or cancel each channel independently. Golem checks each underlying call against the calling agent's tool permissions, using the command and arguments the next layer receives, so an adapter that changes them needs the agent to hold grants for both forms.
+after the handler returns; forward, consume, or cancel each channel independently. Golem checks each underlying call against the calling actor's tool permissions, using the command and arguments the next layer receives, so an adapter that changes them needs the actor to hold grants for both forms.

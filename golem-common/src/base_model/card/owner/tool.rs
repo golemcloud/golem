@@ -15,7 +15,6 @@
 use super::*;
 use crate::model::account::AccountEmail;
 use crate::model::application::ApplicationName;
-use crate::model::component::ComponentName;
 use crate::model::environment::EnvironmentName;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,17 +33,10 @@ pub enum ToolOwnerPattern {
         application: ApplicationName,
         environment: EnvironmentName,
     },
-    ComponentTools {
-        account: AccountEmail,
-        application: ApplicationName,
-        environment: EnvironmentName,
-        component: ComponentName,
-    },
     Tool {
         account: AccountEmail,
         application: ApplicationName,
         environment: EnvironmentName,
-        component: ComponentName,
         tool: String,
     },
 }
@@ -52,30 +44,23 @@ pub enum ToolOwnerPattern {
 impl ToolOwnerPattern {
     pub fn parse(value: &str) -> Result<Self, String> {
         match parse_segments(value)?.as_slice() {
-            ["*", "*", "*", "*", "*"] => Ok(Self::AnyTools),
-            [account, "*", "*", "*", "*"] => Ok(Self::AccountTools {
+            ["*", "*", "*", "*"] => Ok(Self::AnyTools),
+            [account, "*", "*", "*"] => Ok(Self::AccountTools {
                 account: AccountEmail::new(parse_concrete_segment(account)?),
             }),
-            [account, application, "*", "*", "*"] => Ok(Self::ApplicationTools {
-                account: AccountEmail::new(parse_concrete_segment(account)?),
-                application: ApplicationName::try_from(parse_concrete_segment(application)?)?,
-            }),
-            [account, application, environment, "*", "*"] => Ok(Self::EnvironmentTools {
+            [account, application, "*", "*"] => Ok(Self::ApplicationTools {
                 account: AccountEmail::new(parse_concrete_segment(account)?),
                 application: ApplicationName::try_from(parse_concrete_segment(application)?)?,
-                environment: EnvironmentName::try_from(parse_concrete_segment(environment)?)?,
             }),
-            [account, application, environment, component, "*"] => Ok(Self::ComponentTools {
+            [account, application, environment, "*"] => Ok(Self::EnvironmentTools {
                 account: AccountEmail::new(parse_concrete_segment(account)?),
                 application: ApplicationName::try_from(parse_concrete_segment(application)?)?,
                 environment: EnvironmentName::try_from(parse_concrete_segment(environment)?)?,
-                component: ComponentName(parse_concrete_segment(component)?.to_string()),
             }),
-            [account, application, environment, component, tool] => Ok(Self::Tool {
+            [account, application, environment, tool] => Ok(Self::Tool {
                 account: AccountEmail::new(parse_concrete_segment(account)?),
                 application: ApplicationName::try_from(parse_concrete_segment(application)?)?,
                 environment: EnvironmentName::try_from(parse_concrete_segment(environment)?)?,
-                component: ComponentName(parse_concrete_segment(component)?.to_string()),
                 tool: parse_concrete_segment(tool)?.to_string(),
             }),
             _ => Err(value.to_string()),
@@ -88,7 +73,6 @@ impl ToolOwnerPattern {
             Self::AccountTools { account }
             | Self::ApplicationTools { account, .. }
             | Self::EnvironmentTools { account, .. }
-            | Self::ComponentTools { account, .. }
             | Self::Tool { account, .. } => Some(account),
         }
     }
@@ -100,11 +84,6 @@ impl ToolOwnerPattern {
                 application,
             }
             | Self::EnvironmentTools {
-                account,
-                application,
-                ..
-            }
-            | Self::ComponentTools {
                 account,
                 application,
                 ..
@@ -125,12 +104,6 @@ impl ToolOwnerPattern {
                 application,
                 environment,
             }
-            | Self::ComponentTools {
-                account,
-                application,
-                environment,
-                ..
-            }
             | Self::Tool {
                 account,
                 application,
@@ -138,35 +111,6 @@ impl ToolOwnerPattern {
                 ..
             } => Some((account, application, environment)),
             Self::AnyTools | Self::AccountTools { .. } | Self::ApplicationTools { .. } => None,
-        }
-    }
-
-    fn component_part(
-        &self,
-    ) -> Option<(
-        &AccountEmail,
-        &ApplicationName,
-        &EnvironmentName,
-        &ComponentName,
-    )> {
-        match self {
-            Self::ComponentTools {
-                account,
-                application,
-                environment,
-                component,
-            }
-            | Self::Tool {
-                account,
-                application,
-                environment,
-                component,
-                ..
-            } => Some((account, application, environment, component)),
-            Self::AnyTools
-            | Self::AccountTools { .. }
-            | Self::ApplicationTools { .. }
-            | Self::EnvironmentTools { .. } => None,
         }
     }
 }
@@ -183,40 +127,21 @@ pub enum PolymorphicToolOwnerPattern {
         application: ApplicationName,
         environment: EnvironmentName,
     },
-    AccountComponentTools {
-        application: ApplicationName,
-        environment: EnvironmentName,
-        component: ComponentName,
-    },
     AccountTool {
         application: ApplicationName,
         environment: EnvironmentName,
-        component: ComponentName,
         tool: String,
     },
     ApplicationTools,
     ApplicationEnvironmentTools {
         environment: EnvironmentName,
     },
-    ApplicationComponentTools {
-        environment: EnvironmentName,
-        component: ComponentName,
-    },
     ApplicationTool {
         environment: EnvironmentName,
-        component: ComponentName,
         tool: String,
     },
     EnvTools,
-    EnvComponentTools {
-        component: ComponentName,
-    },
     EnvTool {
-        component: ComponentName,
-        tool: String,
-    },
-    ComponentTools,
-    ComponentTool {
         tool: String,
     },
 }
@@ -230,78 +155,47 @@ impl OwnerPattern for ToolOwnerPattern {
 
     fn parse_polymorphic(value: &str) -> Result<Self::Polymorphic, String> {
         match split_leftmost_owner_slot(value)? {
-            Some(("?account", rest)) if rest.as_slice() == ["*", "*", "*", "*"] => {
+            Some(("?account", rest)) if rest.as_slice() == ["*", "*", "*"] => {
                 Ok(PolymorphicToolOwnerPattern::AccountTools)
             }
-            Some(("?account", rest))
-                if rest.len() == 4 && rest[1] == "*" && rest[2] == "*" && rest[3] == "*" =>
-            {
+            Some(("?account", rest)) if rest.len() == 3 && rest[1] == "*" && rest[2] == "*" => {
                 Ok(PolymorphicToolOwnerPattern::AccountApplicationTools {
                     application: ApplicationName::try_from(parse_concrete_segment(rest[0])?)?,
                 })
             }
-            Some(("?account", rest)) if rest.len() == 4 && rest[2] == "*" && rest[3] == "*" => {
+            Some(("?account", rest)) if rest.len() == 3 && rest[2] == "*" => {
                 Ok(PolymorphicToolOwnerPattern::AccountEnvironmentTools {
                     application: ApplicationName::try_from(parse_concrete_segment(rest[0])?)?,
                     environment: EnvironmentName::try_from(parse_concrete_segment(rest[1])?)?,
                 })
             }
-            Some(("?account", rest)) if rest.len() == 4 && rest[3] == "*" => {
-                Ok(PolymorphicToolOwnerPattern::AccountComponentTools {
-                    application: ApplicationName::try_from(parse_concrete_segment(rest[0])?)?,
-                    environment: EnvironmentName::try_from(parse_concrete_segment(rest[1])?)?,
-                    component: ComponentName(parse_concrete_segment(rest[2])?.to_string()),
-                })
-            }
-            Some(("?account", rest)) if rest.len() == 4 => {
+            Some(("?account", rest)) if rest.len() == 3 => {
                 Ok(PolymorphicToolOwnerPattern::AccountTool {
                     application: ApplicationName::try_from(parse_concrete_segment(rest[0])?)?,
                     environment: EnvironmentName::try_from(parse_concrete_segment(rest[1])?)?,
-                    component: ComponentName(parse_concrete_segment(rest[2])?.to_string()),
-                    tool: parse_concrete_segment(rest[3])?.to_string(),
+                    tool: parse_concrete_segment(rest[2])?.to_string(),
                 })
             }
-            Some(("?app", rest)) if rest.as_slice() == ["*", "*", "*"] => {
+            Some(("?app", rest)) if rest.as_slice() == ["*", "*"] => {
                 Ok(PolymorphicToolOwnerPattern::ApplicationTools)
             }
-            Some(("?app", rest)) if rest.len() == 3 && rest[1] == "*" && rest[2] == "*" => {
+            Some(("?app", rest)) if rest.len() == 2 && rest[1] == "*" => {
                 Ok(PolymorphicToolOwnerPattern::ApplicationEnvironmentTools {
                     environment: EnvironmentName::try_from(parse_concrete_segment(rest[0])?)?,
                 })
             }
-            Some(("?app", rest)) if rest.len() == 3 && rest[2] == "*" => {
-                Ok(PolymorphicToolOwnerPattern::ApplicationComponentTools {
-                    environment: EnvironmentName::try_from(parse_concrete_segment(rest[0])?)?,
-                    component: ComponentName(parse_concrete_segment(rest[1])?.to_string()),
-                })
-            }
-            Some(("?app", rest)) if rest.len() == 3 => {
+            Some(("?app", rest)) if rest.len() == 2 => {
                 Ok(PolymorphicToolOwnerPattern::ApplicationTool {
                     environment: EnvironmentName::try_from(parse_concrete_segment(rest[0])?)?,
-                    component: ComponentName(parse_concrete_segment(rest[1])?.to_string()),
-                    tool: parse_concrete_segment(rest[2])?.to_string(),
+                    tool: parse_concrete_segment(rest[1])?.to_string(),
                 })
             }
-            Some(("?env", rest)) if rest.as_slice() == ["*", "*"] => {
+            Some(("?env", rest)) if rest.as_slice() == ["*"] => {
                 Ok(PolymorphicToolOwnerPattern::EnvTools)
             }
-            Some(("?env", rest)) if rest.len() == 2 && rest[1] == "*" => {
-                Ok(PolymorphicToolOwnerPattern::EnvComponentTools {
-                    component: ComponentName(parse_concrete_segment(rest[0])?.to_string()),
-                })
-            }
-            Some(("?env", rest)) if rest.len() == 2 => Ok(PolymorphicToolOwnerPattern::EnvTool {
-                component: ComponentName(parse_concrete_segment(rest[0])?.to_string()),
-                tool: parse_concrete_segment(rest[1])?.to_string(),
+            Some(("?env", rest)) if rest.len() == 1 => Ok(PolymorphicToolOwnerPattern::EnvTool {
+                tool: parse_concrete_segment(rest[0])?.to_string(),
             }),
-            Some(("?component", rest)) if rest.as_slice() == ["*"] => {
-                Ok(PolymorphicToolOwnerPattern::ComponentTools)
-            }
-            Some(("?component", rest)) if rest.len() == 1 => {
-                Ok(PolymorphicToolOwnerPattern::ComponentTool {
-                    tool: parse_concrete_segment(rest[0])?.to_string(),
-                })
-            }
             Some(_) => Err(value.to_string()),
             None => Self::parse(value).map(PolymorphicToolOwnerPattern::Concrete),
         }
@@ -333,32 +227,19 @@ impl OwnerPattern for ToolOwnerPattern {
                 .environment_part()
                 .is_some_and(|(ba, bp, be)| aa == ba && ap == bp && ae == be),
             (
-                Self::ComponentTools {
-                    account: aa,
-                    application: ap,
-                    environment: ae,
-                    component: ac,
-                },
-                other,
-            ) => other
-                .component_part()
-                .is_some_and(|(ba, bp, be, bc)| aa == ba && ap == bp && ae == be && ac == bc),
-            (
                 Self::Tool {
                     account: aa,
                     application: ap,
                     environment: ae,
-                    component: ac,
                     tool: at,
                 },
                 Self::Tool {
                     account: ba,
                     application: bp,
                     environment: be,
-                    component: bc,
                     tool: bt,
                 },
-            ) => aa == ba && ap == bp && ae == be && ac == bc && at == bt,
+            ) => aa == ba && ap == bp && ae == be && at == bt,
             (Self::Tool { .. }, _) => false,
         }
     }

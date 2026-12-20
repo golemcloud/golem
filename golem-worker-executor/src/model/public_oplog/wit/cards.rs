@@ -163,3 +163,72 @@ pub(super) fn card_install_failure_from_wit(
         oplog::CardInstallFailure::NotPermitted => CardInstallFailure::NotPermitted,
     }
 }
+
+pub(super) fn invocation_ancestors_to_wit(
+    value: &golem_common::base_model::InvocationAncestors,
+) -> Vec<oplog::AgentAncestors> {
+    value
+        .iter()
+        .map(|(agent_id, invocations)| oplog::AgentAncestors {
+            agent_id: (*agent_id).into(),
+            invocations: invocations
+                .iter()
+                .map(|invocation| match invocation {
+                    golem_common::base_model::AncestorInvocation::Invocation(id) => {
+                        oplog::AncestorInvocation::Invocation(id.0.into())
+                    }
+                    golem_common::base_model::AncestorInvocation::AgentWork => {
+                        oplog::AncestorInvocation::AgentWork
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+pub(super) fn invocation_ancestors_from_wit(
+    value: Vec<oplog::AgentAncestors>,
+) -> golem_common::base_model::InvocationAncestors {
+    value
+        .into_iter()
+        .flat_map(|agent| {
+            let agent_id = golem_common::model::AgentId::from(agent.agent_id);
+            agent.invocations.into_iter().map(move |invocation| {
+                (
+                    agent_id,
+                    match invocation {
+                        oplog::AncestorInvocation::Invocation(id) => {
+                            golem_common::base_model::AncestorInvocation::Invocation(
+                                golem_common::model::InvocationId(id.into()),
+                            )
+                        }
+                        oplog::AncestorInvocation::AgentWork => {
+                            golem_common::base_model::AncestorInvocation::AgentWork
+                        }
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+pub(super) fn public_agent_ancestors_to_wit(
+    value: Vec<golem_common::base_model::oplog::PublicAgentAncestors>,
+) -> Vec<oplog::AgentAncestors> {
+    value
+        .into_iter()
+        .map(|agent| oplog::AgentAncestors {
+            agent_id: agent.agent_id.into(),
+            invocations: agent
+                .invocation_ids
+                .into_iter()
+                .map(|id| oplog::AncestorInvocation::Invocation(id.0.into()))
+                .chain(
+                    agent
+                        .agent_work
+                        .then_some(oplog::AncestorInvocation::AgentWork),
+                )
+                .collect(),
+        })
+        .collect()
+}

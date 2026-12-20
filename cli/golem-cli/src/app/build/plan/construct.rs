@@ -38,7 +38,6 @@ fn plan_selection(
                 .iter()
                 .flat_map(|rule| rule.components.iter().cloned()),
         );
-        let owners = build::build_owner_components(ctx);
         let mut inspected = BTreeSet::new();
         loop {
             ensure!(
@@ -76,9 +75,6 @@ fn plan_selection(
                         subject: None,
                         components: candidates,
                     });
-                }
-                if owners.contains(&name) {
-                    rules.extend(build::owner_middleware_selection_rules(ctx, &name)?);
                 }
                 components.extend(
                     rules

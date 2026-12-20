@@ -23,6 +23,41 @@ use golem_common::model::tool::{
 use golem_common::schema::SchemaGraph;
 use golem_common::schema::tool::{CommandTree, Tool};
 
+pub(crate) fn consumer_identity(
+    environment_id: golem_common::model::environment::EnvironmentId,
+) -> golem_common::model::environment::EnvironmentIdentity {
+    golem_common::model::environment::EnvironmentIdentity {
+        environment_id,
+        account_id: AccountId::new(),
+        account_email: "consumer@example.com".into(),
+        application_id: golem_common::model::application::ApplicationId::new(),
+        application_name: "consumer".try_into().unwrap(),
+        environment_name: "test".try_into().unwrap(),
+    }
+}
+
+pub(crate) fn standalone_owner() -> golem_common::model::agent::ResolvedOwnerContext {
+    let consumer = consumer_identity(golem_common::model::environment::EnvironmentId::new());
+    golem_common::model::agent::ResolvedOwnerContext::StandaloneTool(Box::new(
+        golem_common::model::oplog::StandaloneToolInvocation {
+            activation: tool_activation(
+                "standalone".try_into().unwrap(),
+                ToolSource::Host {
+                    host_tool_id: "test-host".to_string().try_into().unwrap(),
+                    implementation_version: "1".into(),
+                },
+                ToolBindingOwner::Declaration,
+                AccountId::new(),
+            ),
+            consumer,
+            tool_name: "standalone".try_into().unwrap(),
+            command_path: Vec::new(),
+            invocation_id: golem_common::model::InvocationId::new(),
+            caller: golem_common::model::caller::Caller::anonymous(),
+        },
+    ))
+}
+
 pub(crate) fn tool_activation(
     tool_name: ToolName,
     source: ToolSource,
@@ -30,7 +65,10 @@ pub(crate) fn tool_activation(
     account_id: AccountId,
 ) -> ToolActivationSnapshot {
     ToolActivationSnapshot {
+        declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
         registered_tool: ToolRegistration {
+            shell: false,
+            name: tool_name.clone(),
             deployment_revision: DeploymentRevision::INITIAL,
             release_id: None,
             definition: Tool {
@@ -40,13 +78,18 @@ pub(crate) fn tool_activation(
                 commands: CommandTree { nodes: Vec::new() },
                 schema: SchemaGraph::empty(),
             },
-            provision: Default::default(),
-            component_bindings: Default::default(),
+            configuration: golem_common::model::tool::ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: Default::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
             source: source.clone(),
             owner_account_id: account_id,
             owner_account_email: "owner@example.com".into(),
             metadata_version: String::new(),
             metadata_digest: Default::default(),
+            initial_card: None,
         },
         binding: CompiledToolBinding {
             deployment_revision: DeploymentRevision::INITIAL,

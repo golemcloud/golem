@@ -38,6 +38,131 @@ pub struct AgentPermissionMonomorphizationContext {
     pub owner: RecipientOwnerContext,
 }
 
+/// The consumer environment and declaration, not the implementation's publisher or host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+pub struct ToolPermissionMonomorphizationContext {
+    pub account: AccountEmail,
+    pub application: ApplicationName,
+    pub environment: EnvironmentName,
+    pub tool_name: crate::model::tool::ToolName,
+}
+
+impl ToolPermissionMonomorphizationContext {
+    pub fn recipient(&self) -> RecipientPattern {
+        RecipientPattern::Tool {
+            account: self.account.clone(),
+            application: self.application.clone(),
+            environment: self.environment.clone(),
+            tool_name: self.tool_name.clone(),
+        }
+    }
+
+    pub fn owner_pattern(&self) -> ToolOwnerPattern {
+        ToolOwnerPattern::Tool {
+            account: self.account.clone(),
+            application: self.application.clone(),
+            environment: self.environment.clone(),
+            tool: self.tool_name.to_string(),
+        }
+    }
+}
+
+pub fn tool_effective_surface_from_wallet<'a>(
+    context: &ToolPermissionMonomorphizationContext,
+    wallet_cards: impl IntoIterator<Item = &'a StoredCard>,
+) -> Result<EffectiveSurface, String> {
+    let cards = wallet_cards
+        .into_iter()
+        .map(|card| monomorphize_card_for_tool(card, context))
+        .collect::<Result<Vec<_>, _>>()?;
+    EffectiveSurface::from_cards(&cards, &context.recipient()).map_err(|error| error.to_string())
+}
+
+pub fn monomorphize_card_for_tool(
+    card: &StoredCard,
+    context: &ToolPermissionMonomorphizationContext,
+) -> Result<Card, String> {
+    let card = match card {
+        StoredCard::Concrete(card) => return Ok(card.clone()),
+        StoredCard::Polymorphic(card) => card,
+    };
+    let positives = card
+        .lower_positive
+        .iter()
+        .filter(|permission| permission.recipient().subsumes(&context.recipient()))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(Card {
+        card_id: card.card_id,
+        parent_ids: card.parent_ids.clone(),
+        lower_positive: resolve_permissions_for_tool_context(&positives, context)?,
+        lower_negative: resolve_permissions_for_tool_context(&card.lower_negative, context)?,
+        upper_positive: resolve_permissions_for_tool_context(&card.upper_positive, context)?,
+        upper_negative: resolve_permissions_for_tool_context(&card.upper_negative, context)?,
+        created_at: card.created_at,
+        expires_at: card.expires_at,
+        system_card: card.system_card,
+        managed_by: None,
+    })
+}
+
+pub(crate) fn resolve_permissions_for_tool_context(
+    permissions: &[PolymorphicPermissionPattern],
+    context: &ToolPermissionMonomorphizationContext,
+) -> Result<Vec<PermissionPattern>, String> {
+    use super::rendering::RenderFragment;
+    permissions.iter().map(|permission| {
+        if let Some(concrete) = permission.as_concrete() {
+            return Ok(concrete);
+        }
+        macro_rules! resolve {
+            ($($variant:ident: $class:ty,)+) => {
+                match permission {
+                    $(PolymorphicPermissionPattern::$variant(pattern) => {
+                        let path = pattern.owner.render_fragment()?;
+                        let path = resolve_owner_path_for_tool(&path, context)?;
+                        Ok(PermissionPattern::$variant(ClassPermissionPattern::<$class> {
+                            owner: <<$class as PermissionClass>::Owner as OwnerPattern>::parse(&path)?,
+                            recipient: pattern.recipient.clone(),
+                            verb: pattern.verb,
+                            resource: pattern.resource.clone(),
+                        }))
+                    },)+
+                }
+            };
+        }
+        super::class::card_permission_classes!(resolve)
+    }).collect()
+}
+
+fn resolve_owner_path_for_tool(
+    path: &str,
+    context: &ToolPermissionMonomorphizationContext,
+) -> Result<String, String> {
+    let (slot, suffix) = path.split_once('/').unwrap_or((path, ""));
+    let prefix = match slot {
+        "?account" => context.account.to_string(),
+        "?app" => format!("{}/{}", context.account, context.application.0),
+        "?env" => format!(
+            "{}/{}/{}",
+            context.account, context.application.0, context.environment.0
+        ),
+        "?component" | "?agent" => {
+            return Err(format!(
+                "tool declaration '{}' cannot resolve agent/component-relative owner '{path}'",
+                context.tool_name
+            ));
+        }
+        _ => return Ok(path.to_string()),
+    };
+    Ok(if suffix.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}/{suffix}")
+    })
+}
+
 pub fn agent_effective_surface_from_wallet<'a>(
     context: &AgentPermissionMonomorphizationContext,
     wallet_cards: impl IntoIterator<Item = &'a StoredCard>,
@@ -295,6 +420,18 @@ fn monomorphize_permission(
 
 trait MonomorphizeOwner<T> {
     fn monomorphize(&self, context: &AgentPermissionMonomorphizationContext) -> T;
+}
+
+impl MonomorphizeOwner<FilesystemOwnerPattern> for PolymorphicFilesystemOwnerPattern {
+    fn monomorphize(
+        &self,
+        context: &AgentPermissionMonomorphizationContext,
+    ) -> FilesystemOwnerPattern {
+        match self {
+            Self::Agent(owner) => FilesystemOwnerPattern::Agent(owner.monomorphize(context)),
+            Self::Tool(owner) => FilesystemOwnerPattern::Tool(owner.monomorphize(context)),
+        }
+    }
 }
 
 impl MonomorphizeOwner<EmptyOwnerPattern> for PolymorphicEmptyOwnerPattern {
@@ -593,26 +730,14 @@ impl MonomorphizeOwner<ToolOwnerPattern> for PolymorphicToolOwnerPattern {
                 application: application.clone(),
                 environment: environment.clone(),
             },
-            Self::AccountComponentTools {
-                application,
-                environment,
-                component,
-            } => ToolOwnerPattern::ComponentTools {
-                account: context.account.clone(),
-                application: application.clone(),
-                environment: environment.clone(),
-                component: component.clone(),
-            },
             Self::AccountTool {
                 application,
                 environment,
-                component,
                 tool,
             } => ToolOwnerPattern::Tool {
                 account: context.account.clone(),
                 application: application.clone(),
                 environment: environment.clone(),
-                component: component.clone(),
                 tool: tool.clone(),
             },
             Self::ApplicationTools => ToolOwnerPattern::ApplicationTools {
@@ -626,24 +751,10 @@ impl MonomorphizeOwner<ToolOwnerPattern> for PolymorphicToolOwnerPattern {
                     environment: environment.clone(),
                 }
             }
-            Self::ApplicationComponentTools {
-                environment,
-                component,
-            } => ToolOwnerPattern::ComponentTools {
+            Self::ApplicationTool { environment, tool } => ToolOwnerPattern::Tool {
                 account: context.account.clone(),
                 application: context.application.clone(),
                 environment: environment.clone(),
-                component: component.clone(),
-            },
-            Self::ApplicationTool {
-                environment,
-                component,
-                tool,
-            } => ToolOwnerPattern::Tool {
-                account: context.account.clone(),
-                application: context.application.clone(),
-                environment: environment.clone(),
-                component: component.clone(),
                 tool: tool.clone(),
             },
             Self::EnvTools => ToolOwnerPattern::EnvironmentTools {
@@ -651,30 +762,10 @@ impl MonomorphizeOwner<ToolOwnerPattern> for PolymorphicToolOwnerPattern {
                 application: context.application.clone(),
                 environment: context.environment.clone(),
             },
-            Self::EnvComponentTools { component } => ToolOwnerPattern::ComponentTools {
+            Self::EnvTool { tool } => ToolOwnerPattern::Tool {
                 account: context.account.clone(),
                 application: context.application.clone(),
                 environment: context.environment.clone(),
-                component: component.clone(),
-            },
-            Self::EnvTool { component, tool } => ToolOwnerPattern::Tool {
-                account: context.account.clone(),
-                application: context.application.clone(),
-                environment: context.environment.clone(),
-                component: component.clone(),
-                tool: tool.clone(),
-            },
-            Self::ComponentTools => ToolOwnerPattern::ComponentTools {
-                account: context.account.clone(),
-                application: context.application.clone(),
-                environment: context.environment.clone(),
-                component: context.component.clone(),
-            },
-            Self::ComponentTool { tool } => ToolOwnerPattern::Tool {
-                account: context.account.clone(),
-                application: context.application.clone(),
-                environment: context.environment.clone(),
-                component: context.component.clone(),
                 tool: tool.clone(),
             },
         }
@@ -712,6 +803,67 @@ mod tests {
                 agent_type: Some(AgentTypeName("Cart".to_string())),
             },
             owner: RecipientOwnerContext::AgentType(AgentTypeName("Cart".to_string())),
+        }
+    }
+
+    #[test]
+    fn agent_and_hosted_defaults_keep_their_agent_filesystem_owner() {
+        for owner in [
+            RecipientOwnerContext::AgentType(AgentTypeName("Cart".to_string())),
+            RecipientOwnerContext::ComponentExternalToolOwner,
+        ] {
+            let context = AgentPermissionMonomorphizationContext { owner, ..context() };
+            let defaults =
+                default_agent_initial_permission_grants(agent_recipient_pattern(&context));
+            let resolved = resolve_permissions_for_agent_context(&defaults, &context);
+            let PermissionPattern::Filesystem(filesystem) = &resolved[0] else {
+                panic!()
+            };
+            assert_eq!(
+                filesystem.owner,
+                FilesystemOwnerPattern::Agent(AgentOwnerPattern::Agent {
+                    account: context.account.clone(),
+                    application: context.application.clone(),
+                    environment: context.environment.clone(),
+                    component: context.component.clone(),
+                    agent: AgentOwnerLeafPattern::Agent(context.agent.clone()),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn environment_tool_owner_does_not_depend_on_host_component() {
+        let context = context();
+        let expected = ToolOwnerPattern::parse("owner@example.com/shop/prod/grep").unwrap();
+        for text in ["?account/shop/prod/grep", "?app/prod/grep", "?env/grep"] {
+            let pattern = ToolOwnerPattern::parse_polymorphic(text).unwrap();
+            assert_eq!(pattern.monomorphize(&context), expected);
+            let mut other_host = context.clone();
+            other_host.component = ComponentName("another-host".to_string());
+            assert_eq!(pattern.monomorphize(&other_host), expected);
+        }
+        let defaults = default_agent_initial_permission_grants(agent_recipient_pattern(&context));
+        let tool = defaults
+            .iter()
+            .find(|grant| matches!(grant, PolymorphicPermissionPattern::Tool(_)))
+            .unwrap();
+        let resolved = resolve_permissions_for_agent_context(std::slice::from_ref(tool), &context);
+        for (owner, allowed) in [
+            ("owner@example.com/shop/prod/grep", true),
+            ("owner@example.com/shop/prod/git", true),
+            ("owner@example.com/shop/dev/grep", false),
+            ("owner@example.com/another/prod/grep", false),
+            ("other@example.com/shop/prod/grep", false),
+        ] {
+            let target = parse_permission(&format!("tool({owner}) @ * : view : *"))
+                .unwrap()
+                .to_target();
+            assert_eq!(
+                resolved[0].to_target().subsumes(&target),
+                allowed,
+                "{owner}"
+            );
         }
     }
 

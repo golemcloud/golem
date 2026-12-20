@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 10: WebSocket client"
+description: "Connect to a WebSocket server from a Golem application and compare the client API with higher-level libraries."
 date: "2026-04-18T11:50:30Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

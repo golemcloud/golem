@@ -1,5 +1,6 @@
 ---
 title: "We CHALLENGED our CEO"
+description: "Could John A. De Goes build a scalable NoSQL database in two hours? Read the brief for a live coding challenge on Golem."
 date: "2025-10-20"
 # date sourced from site-deploy timestamp "Mon Oct 20 2025" embedded in first wayback snapshot of post (web.archive.org/web/20260207*/https://www.golem.cloud/post/we-challenged-our-ceo); post announces a "December 12th at 9am EST" live event consistent with Dec 12 2025 (post was absent from May 2025 wayback blog snapshot)
 author: "Golem Cloud"

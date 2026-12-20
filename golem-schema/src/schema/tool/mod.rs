@@ -290,6 +290,7 @@ pub struct CommandBody {
     pub result: Option<ResultSpec>,
     pub errors: Vec<ErrorCase>,
     pub annotations: Option<CommandAnnotations>,
+    pub prompt_hint: Option<String>,
 }
 
 /// Behavioral hints surfaced to MCP and other LLM-facing surfaces, following

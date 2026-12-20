@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.0 Hackathon 1st Place Winner: Daniele Torelli"
+description: "Hackathon winner Daniele Torelli discusses resilient backend services and where durable execution fits in business and financial workflows."
 author: "Golem Cloud"
 tags: ["Announcements", "Hackathon", "Interview", "Durable Computing"]
 slug: "golem-1-0-hackathon-1st-place-winner-daniele-torelli"

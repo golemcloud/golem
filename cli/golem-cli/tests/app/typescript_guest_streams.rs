@@ -65,6 +65,10 @@ async fn native_stream_guest_bridge_e2e(method_name: &str, expected: Result<&str
         formatdoc! {r#"
         manifestVersion: {version}
         app: ts-native-streams
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -79,7 +83,7 @@ async fn native_stream_guest_bridge_e2e(method_name: &str, expected: Result<&str
             dependencies:
               agents:
                 - ts-native-streams:provider/StreamProvider
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     fs::write_str(ctx.cwd_path_join("provider/src/counter-agent.ts"), indoc! {r#"

@@ -162,6 +162,18 @@ Prefer structure over parsing strings yourself:
 
 The command tree is metadata, not a spawned shell. A component cannot currently run an arbitrary native executable. Implement operations with code and libraries compiled into the component, or call an external service through supported network APIs.
 
+### Add command-local prompt hints
+
+A prompt hint describes when and how to call one command body. It does not inherit from a parent or apply to siblings. Bodyless groups cannot carry a hint; omission differs from an explicitly empty string. Use the SDK's supported authoring form:
+
+- TypeScript and Effect: `.promptHint("Use this command to report status.")` on the body builder.
+- Rust: `#[prompt("Use this command to report status.")]` on the trait method.
+- Scala: `@prompt("Use this command to report status.")`, imported from `golem.runtime.annotations`, on the tool method.
+- MoonBit: `#derive.prompt_hint("Use this command to report status.")` on the tool method, not a subtree declaration.
+- Go: `s.PromptHint("Use this command to report status.")` inside the command spec.
+
+These hints are discovery metadata, not MCP prompt serving. Environment fallback for options and flags is separate; see [Give a tool the caller's directory](#give-a-tool-the-callers-directory) and the language's tool-authoring guide for its annotation syntax.
+
 On a command line, an enum value is matched without regard to letter case when that names exactly one case, so `literal` selects a case named `Literal`. Generated `--help` lists the positional arguments of a command with their summaries, and shows the possible values of an argument or option whose value is an enum.
 
 ### Pick an exit code for a declared error
@@ -178,7 +190,7 @@ The built-in Bash tool returns the declared code as the status of the failed com
 
 ### Give a tool the caller's directory
 
-A tool is not a child process of its caller. It does not inherit a working directory or an environment; it receives only its input record. To start where the caller is, declare an option for the directory and name the `PWD` variable on it:
+A tool is not a child process of its caller. It does not inherit a working directory or an environment; it receives only its input record. Declare an option for the directory and pass it explicitly. An `env` annotation records the variable to use if command-line parsing receives a supplied call environment:
 
 ```rust
 #[arg(cwd = "option", env = "PWD", default = "/")]
@@ -188,9 +200,9 @@ A tool is not a child process of its caller. It does not inherit a working direc
 .option("cwd", z.string(), { default: "/", env: "PWD" })
 ```
 
-An option or flag that the command line leaves out, and that declares an environment variable, takes the value of that variable when the caller supplies variables. The built-in Bash tool does: a tool called from a script or from a `golem ssh` session gets the shell's exported variables, and `PWD` is always the directory the shell is in. A value on the command line still wins, and the default applies when the caller supplies no such variable. From a variable, a boolean flag reads `1`, `true`, `yes`, `on`, `y` or `t` as set and `0`, `false`, `no`, `off`, `n` or `f` as not set, in any letter case, and refuses other text; a count flag reads a number. A value that comes from a variable counts as given, also for the command's constraints. Resolve relative path arguments against this option inside the tool.
+For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. From a supplied variable, a boolean flag reads `1`, `true`, `yes`, `on`, `y` or `t` as set and `0`, `false`, `no`, `off`, `n` or `f` as not set, in any letter case, and refuses other text; a count flag reads a number. A value that comes from a variable counts as given, also for the command's constraints. Resolve relative path arguments against the directory option inside the tool.
 
-Callers that are not a shell supply no variables: `golem tool invoke`, generated typed clients and MCP. For them the option is an ordinary input that they pass or leave at its default.
+The annotation is metadata: it does not read host environment variables or make Bash forward exported variables. Bash integration is not yet implemented, including forwarding `PWD` from scripts or `golem ssh`. `golem tool invoke`, generated typed clients and MCP do not supply a shell environment. Pass the directory option explicitly or use its declared default.
 
 ## Call through a typed client
 
@@ -204,8 +216,7 @@ components:
     # Keep the component's existing dir, templates and build settings.
     dependencies:
       tools: [files]
-    tools:
-      files: {}
+    tools: [files]
 ```
 
 `golem build` selects the consumer's language, not the provider's language. The
@@ -326,40 +337,38 @@ Effect exports typed and universal middleware from `@golemcloud/effect-golem/mid
 
 ## Declare and bind
 
-A local declaration identifies the component that implements the tool. A binding exposes it to a component's agents, then an agent entry can override, replace, or remove inherited settings:
+A local declaration identifies the implementation and owns its configuration and policy. Tool-specific binding `parameters` and implementation component local `config` are distinct fields on that declaration. Caller `tools` lists select declaration names only:
 
 ```yaml filename="golem.yaml"
 tools:
   files:
     component: acme:file-tools
-    config:
+    parameters:
       root: /workspace
+    configKeysReadable: [workspace.root]
+    filesystemAccess: denied
+    middleware:
+      - name: audit
+        parameters: { channel: security }
 
 components:
   acme:assistant:
     dependencies:
       tools: [files]
-    tools:
-      files:
-        configKeysReadable: [workspace.root]
+    tools: [files]
 
 agents:
   ReadOnlyAssistant:
-    tools:
-      files:
-        filesystemAccess: denied
-        middleware:
-          - name: audit
-            parameters: { channel: security }
+    tools: [files]
 ```
 
-Bindings expose a tool; permission cards authorize calls. Component bindings provide defaults that agent entries can override, replace, or remove. Readable configuration and secret scopes intersect across retained layers and between environment and owner bindings; revealable secrets are also limited to readable secrets. Filesystem access uses the last explicit cascade value, with denial taking precedence when environment and owner bindings are combined. `toolsMergeMode` can `upsert`, `replace`, or `remove` inherited bindings. Middleware order is environment-wide middleware, then the merged per-tool list (universal or monomorphic), then the leaf tool; `middlewareMergeMode` is `prepend` (the default), `append`, or `replace` and changes only the per-tool list.
+Reachability does not grant runtime authority. Declarations own `initialCard`, filesystem policy, readable configuration and secret scopes, and per-tool middleware. Scopes narrow the caller's authority; revealable secrets are also limited to readable secrets. Omission of a caller list inherits the previous list. An explicit list replaces it completely, including environment defaults; `tools: []` selects no tools. Component and agent templates and presets follow the same rule. Callers cannot override declaration policy. Declare separate names when callers need different configurations or middleware for one implementation. Middleware order is the environment-wide list, then the declaration's per-tool list, then the leaf tool.
 
 The example assumes that the `audit` middleware is declared separately under `tools.middleware`.
 
 `dependencies.tools: [files]` automatically generates the client in the consumer's
 language during `golem build`, after the local provider builds. No explicit bridge
-selection is needed. The separate `tools.files` binding exposes the tool at runtime;
+selection is needed. The separate caller `tools: [files]` list exposes the tool at runtime;
 a dependency does not add a binding, and a binding alone does not generate a client.
 For a tool defined in the same component, use the language SDK's definition-owned
 client instead of a guest-bridge self-dependency.
@@ -387,7 +396,7 @@ tools:
       account: tools@example.com
       name: files
       version: "1.0.0"
-    config: { root: /workspace }
+    parameters: { root: /workspace }
 ```
 
 Deployment reconciles the environment's release grant before reading metadata or generating clients. Publication is additive: removing `toolReleases` does not de-publish. Existing deployment snapshots stay pinned. Use `golem tool release list|get|de-publish|restore` and `golem tool grant create|list|get|delete|restore` for explicit lifecycle operations.
@@ -398,7 +407,7 @@ Deployment reconciles the environment's release grant before reading metadata or
 
 ## Wrap MCP or a CLI
 
-- **MCP:** configure an MCP import in the environment. Golem discovers and projects its tools into the registry; generated clients still call `tool-rpc`. Resolve naming collisions explicitly—application and ambient names cannot collide, ambient tools take precedence over MCP projections, and earlier MCP imports precede later ones.
+- **MCP:** configure an MCP import in the environment. Golem discovers and projects its tools into the registry; generated clients still call `tool-rpc`. Application declarations, including explicitly selected native releases, take precedence over MCP projections, and earlier MCP imports precede later ones. Native releases require an explicit environment grant and declaration; a host implementation alone does not expose a tool.
 - **CLI-shaped operation:** reproduce the required operation with libraries compiled into the component, or call an external service. Represent arguments as command metadata, stream bytes through stdin/stdout/stderr, and map failures to declared errors. Spawning an arbitrary native CLI inside a component is not currently supported.
 
 ## Test the whole contract

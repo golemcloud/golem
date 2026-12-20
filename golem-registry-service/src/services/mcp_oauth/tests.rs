@@ -21,8 +21,10 @@ use golem_common::model::card::{
     PortPattern,
 };
 use golem_common::model::mcp_import::{McpImportAuthInput, McpImportDeployment};
-use golem_common::model::tool::ToolBindingInput;
-use golem_common::model::tool_middleware::{CompiledToolMiddlewareChain, RegisteredToolMiddleware};
+use golem_common::model::tool::{ToolBindingInput, ToolName};
+use golem_common::model::tool_middleware::{
+    CompiledToolDeclarationMiddlewareChain, RegisteredToolMiddleware,
+};
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{self, PoolApi};
 use golem_service_base::migration::{Migrations, MigrationsDir};
@@ -79,7 +81,8 @@ impl Fixture {
         db.execute(sqlx::query("INSERT INTO security_scheme_revisions (security_scheme_id,revision_id,provider_type,client_id,client_secret,redirect_url,scopes,custom_provider_name,custom_issuer_url,created_at,created_by,deleted) VALUES ($1,1,'custom','client','private-secret','\"https://callback.example/complete\"','[\"tools\"]','provider','https://issuer.example',$2,$3,false)").bind(scheme).bind(now.clone()).bind(owner.0)).await.unwrap();
         for revision in [1_i64, 2] {
             db.execute(sqlx::query("INSERT INTO deployment_revisions (environment_id,revision_id,version,hash,created_at,created_by) VALUES ($1,$2,$3,$4,$5,$6)").bind(env).bind(revision).bind(format!("v{revision}")).bind(vec![0_u8;32]).bind(now.clone()).bind(owner.0)).await.unwrap();
-            db.execute(sqlx::query("INSERT INTO deployment_tool_middleware_snapshots (environment_id,deployment_revision_id,registered_middlewares,compiled_chains,compatibility_mode) VALUES ($1,$2,$3,$4,$5)").bind(env).bind(revision).bind(Blob::new(Vec::<RegisteredToolMiddleware>::new())).bind(Blob::new(Vec::<CompiledToolMiddlewareChain>::new())).bind("strict-equality")).await.unwrap();
+            db.execute(sqlx::query("INSERT INTO deployment_tool_middleware_snapshots (environment_id,deployment_revision_id,registered_middlewares,compatibility_mode,declaration_chains) VALUES ($1,$2,$3,$4,$5)").bind(env).bind(revision).bind(Blob::new(Vec::<RegisteredToolMiddleware>::new())).bind("strict-equality")
+                .bind(Blob::new(BTreeMap::<ToolName, CompiledToolDeclarationMiddlewareChain>::new()))).await.unwrap();
             let binding = ToolBindingInput::default();
             db.execute(sqlx::query("INSERT INTO deployment_tool_middleware_bindings (environment_id,deployment_revision_id,scope,agent_type_name,tool_name,merge_mode,has_installations,config_keys_readable,secret_keys_readable,secret_keys_revealable) VALUES ($1,$2,'universal','',$3,NULL,true,$4,$5,$6)").bind(env).bind(revision).bind("").bind(Blob::new(binding.config_keys_readable)).bind(Blob::new(binding.secret_keys_readable)).bind(Blob::new(binding.secret_keys_revealable))).await.unwrap();
         }
@@ -172,6 +175,7 @@ impl Fixture {
             include: None,
             exclude: None,
             version: None,
+            initial_card: None,
         };
         let (import, credential) = deployment.into_parts(self.source.environment_id).unwrap();
         self.pool.with_rw("oauth-service-test", "import").execute(sqlx::query("INSERT INTO deployment_mcp_imports (environment_id,deployment_revision_id,import_index,import_hash,import_config,inline_credential) VALUES ($1,$2,$3,$4,$5,$6)")
@@ -1112,12 +1116,14 @@ async fn declared_consent_and_refresh_work_before_first_deployment_and_grant_is_
     let fixture = Fixture::new().await;
     let target = McpImportTarget::Declared {
         environment_id: fixture.source.environment_id,
-        import: fixture
-            .service
-            .resolve(&fixture.source)
-            .await
-            .unwrap()
-            .import,
+        import: Box::new(
+            fixture
+                .service
+                .resolve(&fixture.source)
+                .await
+                .unwrap()
+                .import,
+        ),
     };
     let mut db = fixture.pool.with_rw("oauth-service-test", "undeploy");
     db.execute(sqlx::query("DELETE FROM deployment_mcp_imports"))
@@ -1200,8 +1206,9 @@ async fn declared_consent_and_refresh_work_before_first_deployment_and_grant_is_
             .bind(fixture.source.environment_id.0).bind(vec![0_u8;32]).bind(SqlDateTime::now()).bind(fixture.owner.0)
     ).await.unwrap();
     fixture.pool.with_rw("oauth-service-test", "deploy").execute(
-        sqlx::query("INSERT INTO deployment_tool_middleware_snapshots (environment_id,deployment_revision_id,registered_middlewares,compiled_chains,compatibility_mode) VALUES ($1,1,$2,$3,$4)")
-            .bind(fixture.source.environment_id.0).bind(Blob::new(Vec::<RegisteredToolMiddleware>::new())).bind(Blob::new(Vec::<CompiledToolMiddlewareChain>::new())).bind("strict-equality")
+        sqlx::query("INSERT INTO deployment_tool_middleware_snapshots (environment_id,deployment_revision_id,registered_middlewares,compatibility_mode,declaration_chains) VALUES ($1,1,$2,$3,$4)")
+            .bind(fixture.source.environment_id.0).bind(Blob::new(Vec::<RegisteredToolMiddleware>::new())).bind("strict-equality")
+            .bind(Blob::new(BTreeMap::<ToolName, CompiledToolDeclarationMiddlewareChain>::new()))
     ).await.unwrap();
     let binding = ToolBindingInput::default();
     fixture.pool.with_rw("oauth-service-test", "deploy").execute(
@@ -1242,7 +1249,7 @@ async fn declared_callback_rejects_changed_declaration_before_token_exchange() {
         .import;
     let target = McpImportTarget::Declared {
         environment_id: fixture.source.environment_id,
-        import: import.clone(),
+        import: Box::new(import.clone()),
     };
     let url = fixture
         .service
@@ -1251,10 +1258,10 @@ async fn declared_callback_rejects_changed_declaration_before_token_exchange() {
         .unwrap();
     let changed = McpImportTarget::Declared {
         environment_id: fixture.source.environment_id,
-        import: McpImport {
+        import: Box::new(McpImport {
             prefix: Some("changed".into()),
             ..import
-        },
+        }),
     };
     let mut sender = Queue::token();
     assert!(matches!(

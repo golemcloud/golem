@@ -1,5 +1,6 @@
 ---
 title: "Golem Goes Open Source: Join Our Webinar on March 6th"
+description: "The March 6 webinar announcement outlines the Golem team’s plans to open the source code and demonstrate the platform."
 date: "2025-03-06"
 author: "Sandra Wolf"
 slug: "golem-goes-open-source-join-our-webinar-on-march-6th"

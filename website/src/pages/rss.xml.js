@@ -15,7 +15,7 @@ export async function GET(context) {
     items: sorted.map((p) => ({
       title: p.data.title,
       pubDate: p.data.date ?? new Date(2024, 0, 1),
-      description: p.data.description ?? "",
+      description: p.data.description,
       link: `/blog/${p.data.slug ?? p.id}/`,
       author: p.data.author ?? "Golem Cloud Team",
       categories: p.data.tags,

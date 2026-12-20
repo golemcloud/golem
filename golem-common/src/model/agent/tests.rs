@@ -127,15 +127,14 @@ fn owner_context_distinguishes_guest_workers_from_host_only_owners() {
             )
             .is_err()
         );
-        assert_eq!(
+        assert!(
             ResolvedOwnerContext::from_authoritative_kind(
                 OwnerKind::StandaloneTool,
                 &typed_id,
                 None,
                 metadata,
             )
-            .unwrap(),
-            ResolvedOwnerContext::ComponentBaseline,
+            .is_err(),
         );
         assert!(
             ResolvedOwnerContext::from_authoritative_kind(
@@ -1036,7 +1035,7 @@ fn recorded_constructor_parameters_with_delimiters_round_trip() {
     assert_eq!(parameters, r#"@t"a(b), c)",@t")(,""#);
 
     let metadata = AgentMetadata {
-        component_id: ComponentId(Uuid::from_u128(1)),
+        component_id: Some(ComponentId(Uuid::from_u128(1))),
         agent_type_name: Some(key.agent_type.clone()),
         canonical_key: Some(key.to_string()),
         constructor_parameters: Some(parameters.clone()),

@@ -1,5 +1,6 @@
 use crate::app::{TestContext, cmd, flag};
 use golem_cli::{fs, versions};
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use indoc::{formatdoc, indoc};
 use test_r::{test, timeout};
 
@@ -48,14 +49,22 @@ async fn moonbit_ambient_native_client_executes_through_golem() {
                 dir: middleware
                 templates: rust
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
+              native-conformance:
+                release:
+                  account: builtin-tool-owner@golem.cloud
+                  name: native-conformance
+                  version: "1.0.0"
               middleware:
                 native-conformance-audit:
                   component: moonbit-native-client:middleware
             agents:
               NativeMoonbitConsumer:
-                tools:
-                  native-conformance: {{}}
+                tools: [native-conformance]
               UnauthorizedNativeMoonbitConsumer:
+                tools: [native-conformance]
                 initialCard:
                   lowerBound:
                     positive:
@@ -73,7 +82,7 @@ async fn moonbit_ambient_native_client_executes_through_golem() {
                       - 'rdbms(?env) @ ?agent : * : *.*.*'
                       - 'card(?account) @ ?agent : * : *'
                     negative:
-                      - 'tool(?env/*/*) @ ?agent : * : *'
+                      - 'tool(?env/*) @ ?agent : * : *'
                   upperBound: {{ positive: [], negative: [] }}
             bridge:
               moonbit:

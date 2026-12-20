@@ -10,6 +10,13 @@ message OplogCursor {
   string query_hash = 3;
 }
 
+// A point of a component revision scan of an oplog: the next entry that the scan reads, and the
+// component revision after the entries before it, which decodes that entry.
+message OplogRevisionScan {
+  uint64 next_oplog_index = 1;
+  uint64 component_revision = 2;
+}
+
 // The scan allowance of an oplog range read: the number of oplog entries that it may read, and
 // how long it may read.
 message OplogScanAllowance {

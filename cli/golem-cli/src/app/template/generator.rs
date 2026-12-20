@@ -22,6 +22,7 @@ use crate::versions;
 use anyhow::{anyhow, bail};
 use golem_common::base_model::application::ApplicationName;
 use golem_common::base_model::component::ComponentName;
+use golem_common::base_model::tool::{BUILTIN_BASH_TOOL_VERSION, BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL};
 use heck::{ToKebabCase, ToSnakeCase};
 use include_dir::{Dir, DirEntry};
 use std::collections::BTreeMap;
@@ -449,6 +450,14 @@ fn transform(
                     versions::sdk::MANIFEST.to_string(),
                 );
                 replacements.insert(
+                    "golem-builtin-tool-owner",
+                    BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL.to_string(),
+                );
+                replacements.insert(
+                    "golem-builtin-bash-version",
+                    BUILTIN_BASH_TOOL_VERSION.to_string(),
+                );
+                replacements.insert(
                     "    # golem-app-manifest-dep-env-vars-doc",
                     DEP_ENV_VARS_DOC.to_string(),
                 );
@@ -762,6 +771,58 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use test_r::test;
+
+    #[test]
+    fn common_templates_declare_the_pinned_bash_release() {
+        use crate::app::template::AppTemplateRepo;
+        use crate::model::app_raw::{Application, ToolDeclaration};
+        use crate::model::language::GuestLanguage;
+        use golem_common::base_model::tool::{
+            BUILTIN_BASH_TOOL_NAME, BUILTIN_BASH_TOOL_VERSION, BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+        };
+        use strum::IntoEnumIterator;
+
+        let repo = AppTemplateRepo::get(false).unwrap();
+        let target = Path::new("generated-app");
+        for language in GuestLanguage::iter() {
+            let template = repo.common_template(language).unwrap();
+            let generated = super::generate_commons_by_template(
+                &template.as_ref().unwrap().0,
+                &golem_common::base_model::application::ApplicationName("generated-app".into()),
+                target,
+                super::InMemoryFs::new(),
+            )
+            .unwrap();
+            let yaml = generated.get(&target.join("golem.yaml")).unwrap();
+            let manifest: Application = serde_yaml::from_str(yaml).unwrap();
+            let value: serde_json::Value = serde_yaml::from_str(yaml).unwrap();
+            let schema: serde_json::Value =
+                serde_json::from_str(crate::APP_MANIFEST_JSON_SCHEMA).unwrap();
+            assert!(
+                jsonschema::is_valid(&schema, &value),
+                "{language:?}: {yaml}"
+            );
+            assert_eq!(
+                manifest.manifest_version.as_deref(),
+                Some(crate::versions::sdk::MANIFEST)
+            );
+            let declarations: Vec<_> = manifest.tools.into_entries().collect();
+            assert_eq!(declarations.len(), 1, "{language:?}");
+            assert_eq!(declarations[0].0, BUILTIN_BASH_TOOL_NAME);
+            let declaration: ToolDeclaration =
+                serde_json::from_value(declarations[0].1.clone()).unwrap();
+            assert!(declaration.component.is_none());
+            assert_eq!(
+                declarations[0].1["release"],
+                serde_json::json!({
+                    "account": BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+                    "name": BUILTIN_BASH_TOOL_NAME,
+                    "version": BUILTIN_BASH_TOOL_VERSION,
+                })
+            );
+            assert_eq!(declarations[0].1["filesystemAccess"], "allowed");
+        }
+    }
 
     #[test]
     fn moonbit_common_template_generates_module_and_workspace() {

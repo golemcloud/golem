@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.0 Launches August 23rd 2024"
+description: "Read the original announcement for the August 23, 2024 launch of Golem 1.0 and the events around the release."
 date: "2024-08-23"
 author: "Golem Cloud"
 tags: ["Announcements"]

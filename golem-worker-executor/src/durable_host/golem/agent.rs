@@ -173,7 +173,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             let Some(owner) = self
                 .state
                 .environment_state_service
-                .get_environment_owner(self.owner_component_metadata().environment_id)
+                .get_environment_owner(self.owner_environment_identity().environment_id)
                 .await?
             else {
                 return Ok(true);
@@ -209,7 +209,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return Ok(Vec::new());
         }
 
-        config_segments_target(agent_owner(self), path)
+        config_segments_target(agent_owner(self).map_err(|_| ())?, path)
             .map_err(|_| ())
             .map(|target| vec![target])
     }
@@ -218,14 +218,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         match self.owner_context() {
             ResolvedOwnerContext::Agent(agent_id) => self
                 .owner_component_metadata()
-                .metadata
-                .find_agent_type_by_name(&agent_id.agent_type)
+                .and_then(|component| {
+                    component
+                        .metadata
+                        .find_agent_type_by_name(&agent_id.agent_type)
+                })
                 .is_some_and(|agent_type| {
                     agent_type.config.iter().any(|entry| {
                         entry.path == path && entry.source == AgentConfigSource::Secret
                     })
                 }),
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => false,
+            ResolvedOwnerContext::StandaloneTool(_) | ResolvedOwnerContext::OplogProcessor => false,
         }
     }
 
@@ -274,7 +277,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         declared_type: &SchemaType,
     ) -> impl Future<Output = anyhow::Result<SchemaValue>> + Send + 'static + use<Ctx> {
         let service = self.state.environment_state_service.clone();
-        let environment_id = self.owner_component_metadata().environment_id;
+        let environment_id = self.owner_environment_identity().environment_id;
         let path_str = path_str.to_string();
         let declared_graph = declared_graph.clone();
         let declared_type = declared_type.clone();
@@ -399,12 +402,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             ResolvedOwnerContext::Agent(agent_id) => {
                 let agent_type = self
                     .owner_component_metadata()
-                    .metadata
-                    .find_agent_type_by_name(&agent_id.agent_type)
+                    .and_then(|component| {
+                        component
+                            .metadata
+                            .find_agent_type_by_name(&agent_id.agent_type)
+                    })
                     .expect("Active agent type of agent was not declared in component metadata");
                 (agent_type.config, agent_type.schema)
             }
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
+            ResolvedOwnerContext::StandaloneTool(_) | ResolvedOwnerContext::OplogProcessor => {
                 (Vec::new(), SchemaGraph::empty())
             }
         };
@@ -496,12 +502,35 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         Ok(Ok(encode_value(entry.value.value())?))
     }
 
+    /// The component whose deployment answers agent-type lookups: the owner's component, or the
+    /// pinned implementation component of a standalone tool. It is resolved before the durable
+    /// call opens, so a missing component never drops an unfinished call.
+    pub(crate) fn agent_type_lookup_component(
+        &self,
+    ) -> Result<
+        (
+            golem_common::model::component::ComponentId,
+            golem_common::model::component::ComponentRevision,
+        ),
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.owner_component_metadata()
+            .or_else(|| self.executable_component_metadata())
+            .map(|component| (component.id, component.revision))
+            .ok_or_else(|| {
+                golem_service_base::error::worker_executor::WorkerExecutorError::invalid_request(
+                    "operation requires a component owner",
+                )
+            })
+    }
+
     /// Durable lookup of all registered agent types, returning the schema-native
     /// [`RegisteredAgentTypeSchema`] model directly. The WIT wire form is
     /// produced at the host-import boundary in [`Host::get_all_agent_types`].
     pub(crate) async fn get_all_agent_types_model(
         &mut self,
     ) -> anyhow::Result<Vec<RegisteredAgentTypeSchema>> {
+        let (owner_component_id, component_revision) = self.agent_type_lookup_component()?;
         let mut handle = DurableCallSession::<GolemAgentGetAllAgentTypes, NotCancellable>::start(
             self,
             HostRequestNoInput {},
@@ -517,14 +546,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 }
             }
 
-            let owner_component_id = self.owner_component_metadata().id;
             let result = loop {
                 let result = self
                     .agent_types_service()
                     .get_all(
                         self.owned_agent_id.environment_id,
                         owner_component_id,
-                        self.owner_component_metadata().revision,
+                        component_revision,
                     )
                     .await
                     .map_err(|err| err.to_string());
@@ -555,6 +583,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         agent_type_name: AgentTypeName,
     ) -> anyhow::Result<Option<RegisteredAgentType>> {
+        let (owner_component_id, component_revision) = self.agent_type_lookup_component()?;
         let mut handle = DurableCallSession::<GolemAgentGetAgentType, NotCancellable>::start(
             self,
             HostRequestGolemAgentGetAgentType {
@@ -572,8 +601,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 }
             }
 
-            let component_revision = self.owner_component_metadata().revision;
-            let owner_component_id = self.owner_component_metadata().id;
             let result = loop {
                 let result = self
                     .agent_types_service()
@@ -789,7 +816,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             let mut handle = match begun.resolve(self).await? {
                 ResolvedCall::Live(begun) => {
                     let denied = match agent_method_target(
-                        agent_owner(self),
+                        agent_owner(self)?,
                         AgentVerb::Invoke,
                         "create-webhook",
                     ) {
@@ -843,7 +870,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                 .state
                 .agent_webhooks_service
                 .get_agent_webhook_url_for_promise(
-                    self.owner_component_metadata().environment_id,
+                    self.owner_environment_identity().environment_id,
                     &agent_type,
                     &promise_id,
                 )
@@ -965,7 +992,7 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
             (
                 ctx.config_permission_targets(path, is_secret_config, check_wallet),
                 is_secret_config,
-                ctx.owner_component_metadata().environment_id,
+                ctx.owner_environment_identity().environment_id,
                 ctx.state.environment_state_service.clone(),
             )
         });

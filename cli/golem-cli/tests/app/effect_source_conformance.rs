@@ -2,6 +2,7 @@ use crate::app::{TestContext, cmd, flag};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use golem_cli::{fs, versions};
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use indoc::{formatdoc, indoc};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,10 @@ async fn effect_stream_outcome_is_catchable_through_rpc() {
               effect-stream-outcome:main:
                 dir: .
                 templates: effect
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
         "#, version = versions::sdk::MANIFEST},
     )
     .unwrap();
@@ -165,14 +170,22 @@ async fn effect_ambient_native_client_executes_through_golem() {
                 dir: middleware
                 templates: rust
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
+              native-conformance:
+                release:
+                  account: builtin-tool-owner@golem.cloud
+                  name: native-conformance
+                  version: "1.0.0"
               middleware:
                 native-conformance-audit:
                   component: effect-native-source:middleware
             agents:
               EffectNativeConsumer:
-                tools:
-                  native-conformance: {{}}
+                tools: [native-conformance]
               UnauthorizedEffectNativeConsumer:
+                tools: [native-conformance]
                 initialCard:
                   lowerBound:
                     positive:
@@ -190,7 +203,7 @@ async fn effect_ambient_native_client_executes_through_golem() {
                       - 'rdbms(?env) @ ?agent : * : *.*.*'
                       - 'card(?account) @ ?agent : * : *'
                     negative:
-                      - 'tool(?env/*/*) @ ?agent : * : *'
+                      - 'tool(?env/*) @ ?agent : * : *'
                   upperBound: {{ positive: [], negative: [] }}
             bridge:
               effect:
@@ -443,13 +456,15 @@ async fn effect_imported_mcp_client_projects_contract_and_runs_middleware() {
                       bearer: effect-mcp-token
                     prefix: catalog
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               middleware:
                 effect-mcp-audit:
                   component: effect-mcp-source:middleware
             agents:
               EffectMcpConsumer:
-                tools:
-                  catalog-lookup: {{}}
+                tools: [catalog-lookup]
             bridge:
               effect:
                 internal:

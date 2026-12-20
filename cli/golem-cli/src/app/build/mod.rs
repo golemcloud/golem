@@ -17,8 +17,8 @@ use self::extract_component_metadata::extract_and_store_component_metadata;
 use self::plan::bridge_dependencies;
 use crate::app::build::componentize::build_component;
 use crate::app::build::gen_bridge::{
-    BridgeGenerationPlan, build_owner_components, component_tool_dependency_components,
-    gen_bridge_sdk_targets, local_tool_middleware_components, plan_custom_bridge_generation,
+    BridgeGenerationPlan, gen_bridge_sdk_targets, local_tool_middleware_components,
+    plan_custom_bridge_generation,
     plan_explicit_manifest_guest_bridge_generation_for_components_lenient,
     plan_manifest_external_bridge_generation_for_components_lenient,
     plan_repl_bridge_generation_lenient, resolve_dependency_guest_bridge_inputs,
@@ -33,7 +33,6 @@ use crate::log::{LogColorize, LogIndent, log_action, log_error, logln};
 use crate::model::app::{
     AppBuildStep, BridgeSdkTarget, ComponentDependency, CustomBridgeSdkTarget,
 };
-use crate::model::cascade::property::Property;
 use crate::model::language::GuestLanguage;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::extraction::ExtractedComponentMetadata;
@@ -758,7 +757,7 @@ fn report_guest_bridge_dependency_ordering_cycle(
                     .join(", "),
             ));
         }
-        let bindings = ctx.application().environment_tool_bindings();
+        let bindings = ctx.application().environment_tool_bindings()?;
         for dependency in component_guest_bridge_requirements(ctx, component_name) {
             let ComponentDependency::Tool { tool_name, .. } = dependency else {
                 continue;
@@ -865,7 +864,7 @@ fn component_environment_tool_middleware_requirements(
     component_name: &ComponentName,
     extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
 ) -> anyhow::Result<BTreeSet<ComponentName>> {
-    let bindings = ctx.application().environment_tool_bindings();
+    let bindings = ctx.application().environment_tool_bindings()?;
     let mut components = BTreeSet::new();
     for dependency in &ctx
         .application()
@@ -915,84 +914,12 @@ fn needs_dependency_guest_bridges(
                 })
 }
 
-fn owner_middleware_selection_rules(
-    ctx: &BuildContext<'_>,
-    component_name: &ComponentName,
-) -> anyhow::Result<Vec<plan::BuildSelectionRule>> {
-    let tool_names = component_tool_dependency_components(ctx, component_name)
-        .iter()
-        .flat_map(|name| {
-            ctx.application()
-                .component(name)
-                .properties()
-                .dependencies
-                .clone()
-        })
-        .filter_map(|dependency| match dependency {
-            ComponentDependency::Tool { tool_name, .. } => Some(tool_name.to_string()),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    if tool_names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let agent_names = ctx
-        .application()
-        .agent_ids()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mapping = agent_names
-        .iter()
-        .map(|name| (name.clone(), component_name.clone()))
-        .collect();
-    let agents = ctx.application().resolve_agents(&mapping)?;
-    let component = ctx.application().component(component_name);
-    let bindings = component
-        .layer_properties()
-        .tool_bindings
-        .value()
-        .iter()
-        .filter(|(name, _)| tool_names.contains(*name))
-        .map(|(_, binding)| binding)
-        .collect::<Vec<_>>();
-    let mut rules = Vec::new();
-    for binding in bindings {
-        rules.push(plan::BuildSelectionRule {
-            owner: component_name.clone(),
-            after_metadata: true,
-            subject: None,
-            components: local_tool_middleware_components(ctx, Some(binding), &BTreeMap::new())?,
-        });
-    }
-    for agent in &agent_names {
-        for (_, binding) in agents
-            .agent(agent)
-            .expect("declared agent has resolved bindings")
-            .tool_bindings()
-            .iter()
-            .filter(|(name, _)| tool_names.contains(*name))
-        {
-            rules.push(plan::BuildSelectionRule {
-                owner: component_name.clone(),
-                after_metadata: true,
-                subject: Some(ComponentDependency::Agent {
-                    component_name: component_name.clone(),
-                    agent_type_name: agent.clone(),
-                }),
-                components: local_tool_middleware_components(ctx, Some(binding), &BTreeMap::new())?,
-            });
-        }
-    }
-    rules.retain(|rule| !rule.components.is_empty());
-    Ok(rules)
-}
-
 fn manifest_middleware_selection_rules(
     ctx: &BuildContext<'_>,
 ) -> anyhow::Result<Vec<plan::BuildSelectionRule>> {
     let mut rules = Vec::new();
     if ctx.should_run_step(AppBuildStep::GenBridge) && ctx.custom_bridge_sdk_target().is_none() {
-        let bindings = ctx.application().environment_tool_bindings();
+        let bindings = ctx.application().environment_tool_bindings()?;
         for (_, mode, targets) in ctx.application().bridge_sdks().for_all_used_modes() {
             if mode != BridgeMode::Guest {
                 continue;

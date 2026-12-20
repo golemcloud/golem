@@ -188,6 +188,7 @@ pub(crate) fn resolve_mcp_import_env_vars(
         include: render_list("include", import.include)?,
         exclude: render_list("exclude", import.exclude)?,
         version: import.version.map(|v| render("version", v)).transpose()?,
+        initial_card: import.initial_card,
     })
 }
 
@@ -3479,7 +3480,6 @@ impl AppCommandHandler {
                             Ok((
                                 k.clone(),
                                 golem_common::model::mcp_deployment::McpDeploymentToolOptions {
-                                    owner_component: v.owner_component.clone(),
                                     security_scheme: v
                                         .security_scheme
                                         .as_ref()
@@ -5114,6 +5114,7 @@ mod tests {
             include: None,
             exclude: None,
             version: None,
+            initial_card: None,
         };
 
         let error = resolve_mcp_import_env_vars(import, 4)

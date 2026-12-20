@@ -256,6 +256,12 @@ pub struct ToolDeclaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<ComponentName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolName>,
+    #[serde(flatten)]
+    pub binding: ToolBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_card: Option<ManifestInitialCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<RegistrySubject>,
     #[serde(default, skip_serializing_if = "LenientTokenList::is_empty")]
     pub templates: LenientTokenList,
@@ -280,6 +286,8 @@ pub struct ToolDeclaration {
 impl ToolDeclaration {
     pub fn tool_layer_properties(&self) -> ToolLayerProperties {
         ToolLayerProperties {
+            binding: self.binding.clone(),
+            initial_card: self.initial_card.clone(),
             config: self.config.clone(),
             env_merge_mode: self.env_merge_mode,
             env: self.env.clone(),
@@ -465,6 +473,8 @@ pub struct ToolMiddlewareDeclaration {
 impl ToolMiddlewareDeclaration {
     pub fn tool_layer_properties(&self) -> ToolLayerProperties {
         ToolLayerProperties {
+            binding: Default::default(),
+            initial_card: None,
             config: self.config.clone(),
             env_merge_mode: self.env_merge_mode,
             env: self.env.clone(),
@@ -489,6 +499,10 @@ pub struct RegistrySubjectByCoordinates {
 pub struct ToolPreset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Marker>,
+    #[serde(flatten)]
+    pub binding: ToolBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_card: Option<ManifestInitialCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -508,6 +522,8 @@ pub struct ToolPreset {
 impl ToolPreset {
     pub fn into_tool_layer_properties(self) -> ToolLayerProperties {
         ToolLayerProperties {
+            binding: self.binding,
+            initial_card: self.initial_card,
             config: self.config,
             env_merge_mode: self.env_merge_mode,
             env: self.env,
@@ -522,6 +538,10 @@ impl ToolPreset {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolLayerProperties {
+    #[serde(default)]
+    pub binding: ToolBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_card: Option<ManifestInitialCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -649,19 +669,15 @@ impl<'de> Deserialize<'de> for ManifestConfigKeyScope {
     }
 }
 
-fn deserialize_tool_bindings<'de, D>(
-    deserializer: D,
-) -> Result<Option<IndexMap<String, ToolBinding>>, D::Error>
+fn deserialize_tool_bindings<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let bindings = Option::<IndexMap<String, ToolBinding>>::deserialize(deserializer)?;
-    if let Some(bindings) = &bindings {
-        for name in bindings.keys() {
-            ToolName::try_from(name.as_str()).map_err(serde::de::Error::custom)?;
-        }
+    let bindings = Vec::<String>::deserialize(deserializer)?;
+    for name in &bindings {
+        ToolName::try_from(name.as_str()).map_err(serde::de::Error::custom)?;
     }
-    Ok(bindings)
+    Ok(Some(bindings))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1014,10 +1030,12 @@ pub struct ComponentTemplate {
     pub files_merge_mode: Option<VecMergeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<InitialComponentFile>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools_merge_mode: Option<MapMergeMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<IndexMap<String, ToolBinding>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tool_bindings"
+    )]
+    pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub presets: IndexMap<String, ComponentPreset>,
 }
@@ -1042,7 +1060,6 @@ impl ComponentTemplate {
                 plugins: self.plugins.clone(),
                 files_merge_mode: self.files_merge_mode,
                 files: self.files.clone(),
-                tools_merge_mode: self.tools_merge_mode,
                 tools: self.tools.clone(),
             },
         }
@@ -1090,10 +1107,12 @@ pub struct Component {
     pub files_merge_mode: Option<VecMergeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<InitialComponentFile>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools_merge_mode: Option<MapMergeMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<IndexMap<String, ToolBinding>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tool_bindings"
+    )]
+    pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub presets: IndexMap<String, ComponentPreset>,
 }
@@ -1118,7 +1137,6 @@ impl Component {
                 plugins: self.plugins.clone(),
                 files_merge_mode: self.files_merge_mode,
                 files: self.files.clone(),
-                tools_merge_mode: self.tools_merge_mode,
                 tools: self.tools.clone(),
             },
         }
@@ -1164,10 +1182,12 @@ pub struct ComponentPreset {
     pub files_merge_mode: Option<VecMergeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<InitialComponentFile>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools_merge_mode: Option<MapMergeMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<IndexMap<String, ToolBinding>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tool_bindings"
+    )]
+    pub tools: Option<Vec<String>>,
 }
 
 impl ComponentPreset {
@@ -1190,7 +1210,6 @@ impl ComponentPreset {
                 plugins: self.plugins,
                 files_merge_mode: self.files_merge_mode,
                 files: self.files,
-                tools_merge_mode: self.tools_merge_mode,
                 tools: self.tools,
             },
         }
@@ -1221,10 +1240,8 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<InitialComponentFile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools_merge_mode: Option<MapMergeMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(deserialize_with = "deserialize_tool_bindings")]
-    pub tools: Option<IndexMap<String, ToolBinding>>,
+    pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub presets: IndexMap<String, AgentPreset>,
 }
@@ -1240,7 +1257,6 @@ impl Agent {
             plugins: self.plugins.clone(),
             files_merge_mode: self.files_merge_mode,
             files: self.files.clone(),
-            tools_merge_mode: self.tools_merge_mode,
             tools: self.tools.clone(),
         }
     }
@@ -1268,10 +1284,8 @@ pub struct AgentPreset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<InitialComponentFile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools_merge_mode: Option<MapMergeMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(deserialize_with = "deserialize_tool_bindings")]
-    pub tools: Option<IndexMap<String, ToolBinding>>,
+    pub tools: Option<Vec<String>>,
 }
 
 impl AgentPreset {
@@ -1285,7 +1299,6 @@ impl AgentPreset {
             plugins: self.plugins,
             files_merge_mode: self.files_merge_mode,
             files: self.files,
-            tools_merge_mode: self.tools_merge_mode,
             tools: self.tools,
         }
     }
@@ -1397,7 +1410,6 @@ pub struct McpDeploymentAgentOptions {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpDeploymentToolOptions {
-    pub owner_component: ComponentName,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security_scheme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1478,54 +1490,14 @@ pub struct Environment {
     pub tools: Option<EnvironmentTools>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvironmentTools {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub middleware: Vec<ToolMiddlewareInstallation>,
-    /// The default tools that the CLI adds to every deployment of this environment: all of
-    /// them when absent.
+    /// The initial caller tool list, before explicit lists replace it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defaults: Option<ManifestDefaultTools>,
-    #[serde(flatten)]
-    pub bindings: IndexMap<String, ToolBinding>,
-}
-
-impl<'de> Deserialize<'de> for EnvironmentTools {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = IndexMap::<String, serde_json::Value>::deserialize(deserializer)?;
-        let mut middleware = Vec::new();
-        let mut defaults = None;
-        let mut bindings = IndexMap::new();
-        for (name, value) in value {
-            if name == "middleware" {
-                middleware = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            } else if name == "defaults" {
-                defaults = Some(serde_json::from_value(value).map_err(|error| {
-                    serde::de::Error::custom(format!(
-                        "defaults selects the default tools of the environment: {error}"
-                    ))
-                })?);
-            } else {
-                let binding: ToolBinding =
-                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-                if binding.middleware_merge_mode.is_some() {
-                    return Err(serde::de::Error::custom(format!(
-                        "middlewareMergeMode is only valid on agent tool bindings, not environment tool binding `{name}`"
-                    )));
-                }
-                bindings.insert(name, binding);
-            }
-        }
-        Ok(Self {
-            middleware,
-            defaults,
-            bindings,
-        })
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1853,9 +1825,7 @@ pub struct AgentLayerProperties {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<InitialComponentFile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools_merge_mode: Option<MapMergeMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<IndexMap<String, ToolBinding>>,
+    pub tools: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

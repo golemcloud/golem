@@ -189,8 +189,8 @@ fn remove_pinned_installation_parameters(activation: &mut ToolActivationSnapshot
             ]
         });
     let mut changed = false;
-    for plugins in
-        std::iter::once(&mut activation.registered_tool.provision.plugins).chain(middleware)
+    for plugins in std::iter::once(&mut activation.registered_tool.configuration.provision.plugins)
+        .chain(middleware)
     {
         for plugin in plugins
             .iter_mut()

@@ -88,6 +88,7 @@ fn invoke_request() -> HostRequest {
         remote_agent_type: None,
         remote_agent_parameters: None,
         scope_card: None,
+        ancestors: Default::default(),
     })
 }
 

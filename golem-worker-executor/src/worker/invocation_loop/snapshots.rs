@@ -306,10 +306,13 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             ctx.set_current_idempotency_key(idempotency_key).await;
             idempotency_key
         };
-        let component_metadata = or_return!(self.store.exclusive_ref(), |error| Err(
-            self.invocation_failure_recovery(&error)
-        ))
-        .component_metadata()
+        let component_metadata = or_return!(
+            or_return!(self.store.exclusive_ref(), |error| Err(
+                self.invocation_failure_recovery(&error)
+            ))
+            .require_component_metadata(),
+            |error| Err(self.invocation_failure_recovery(&error))
+        )
         .metadata
         .clone();
 
@@ -568,10 +571,13 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         ))
         .set_current_idempotency_key(idempotency_key)
         .await;
-        let component_metadata = or_return!(self.store.exclusive_ref(), |error| Err(
-            self.invocation_failure_recovery(&error)
-        ))
-        .component_metadata()
+        let component_metadata = or_return!(
+            or_return!(self.store.exclusive_ref(), |error| Err(
+                self.invocation_failure_recovery(&error)
+            ))
+            .require_component_metadata(),
+            |error| Err(self.invocation_failure_recovery(&error))
+        )
         .metadata
         .clone();
 
@@ -616,7 +622,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .await;
 
         if let Some(outcome) = periodic_snapshot_failure_outcome(&result) {
-            let message = match &result {
+            let (message, error_kind) = match &result {
                 Ok(
                     InvokeResult::Failed { error, .. } | InvokeResult::MethodFailed { error, .. },
                 ) => {
@@ -625,14 +631,31 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     ))
                     .get_public_state()
                     .event_service()
-                    .get_last_invocation_errors();
-                    let error = snapshot_hook_error_text(error, &stderr);
-                    format!("Periodic snapshot save function failed: {error}")
+                    .get_periodic_save_errors();
+                    let text = snapshot_hook_error_text(error, &stderr);
+                    // The text of a read-only violation leaves out stderr; the agent event keeps it.
+                    let text = match error {
+                        AgentError::ReadOnlyViolation(_) if !stderr.is_empty() => {
+                            format!("{text}\n\n{stderr}")
+                        }
+                        _ => text,
+                    };
+                    (
+                        format!("Periodic snapshot save function failed: {text}"),
+                        "guest_error",
+                    )
                 }
-                Err(err) => format!("Periodic snapshot save invocation error: {err}"),
+                Err(err) => (
+                    format!("Periodic snapshot save invocation error: {err}"),
+                    "invocation_error",
+                ),
                 _ => unreachable!(),
             };
-            warn!("{message}; restarting worker to recover the store");
+            warn!(
+                agent_id = %self.owned_agent_id.agent_id,
+                error_kind,
+                "Periodic snapshot save function failed; restarting worker to recover the store"
+            );
             // The agent's event stream says why the period wrote no snapshot.
             or_return!(self.store.exclusive_ref(), |error| Err(
                 self.invocation_failure_recovery(&error)

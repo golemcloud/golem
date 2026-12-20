@@ -2544,12 +2544,13 @@ fs.copyFileSync(`../inputs/${name}.wasm`, 'component.wasm');
             .unwrap_or_else(|| serde_json::json!({}));
         let mut manifest = serde_json::json!({
             "manifestVersion": "2.0.0", "app": "cold-bootstrap",
-            "environments": {"local": {"server": "local", "tools": {
-                "tool-x": {"filesystemAccess": "allowed", "middleware": [{"name": "layer-x", "filesystemAccess": "allowed"}]},
-                "tool-y": {"filesystemAccess": "allowed", "middleware": [{"name": "layer-y", "filesystemAccess": "allowed"}]}
-            }}},
+            "environments": {"local": {"server": "local"}},
             "components": {},
-            "tools": {"tool-x": {}, "tool-y": {}, "middleware": {"layer-x": declaration, "layer-y": declaration}}
+            "tools": {
+                "tool-x": {"component": "app:r", "filesystemAccess": "allowed", "middleware": [{"name": "layer-x", "filesystemAccess": "allowed"}]},
+                "tool-y": {"component": "app:r", "filesystemAccess": "allowed", "middleware": [{"name": "layer-y", "filesystemAccess": "allowed"}]},
+                "middleware": {"layer-x": declaration, "layer-y": declaration}
+            }
         });
         for (name, dependency) in [("r", None), ("p", Some("tool-y")), ("q", Some("tool-x"))] {
             let mut component = serde_json::json!({
