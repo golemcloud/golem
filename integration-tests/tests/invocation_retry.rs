@@ -992,6 +992,212 @@ async fn a_tool_retry_keeps_the_env_overlay_of_the_original(
     Ok(())
 }
 
+/// Reverts the last invocation of `agent`.
+async fn revert_last_invocation(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    user.revert(
+        agent,
+        RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
+            number_of_invocations: 1,
+        }),
+    )
+    .await
+}
+
+/// The number of `AgentInvocationStarted` entries of `invocation` in the oplog of `agent`.
+async fn starts_of(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    agent: &OwnedAgentId,
+    invocation: &OwnedInvocationId,
+) -> anyhow::Result<usize> {
+    Ok(user
+        .get_oplog(agent, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(params)
+                if params.invocation_id == invocation.id())
+        })
+        .count())
+}
+
+/// A run of the probe's `observe` command with the env overlay `COLUMNS=columns`.
+fn observe_request(
+    fixture: &HostedProbe,
+    columns: &str,
+) -> anyhow::Result<NativeToolInvocationRequest> {
+    Ok(NativeToolInvocationRequest {
+        agent_id: Some(fixture.agent.as_uuid()),
+        tool_name: PROBE.to_string(),
+        command_path: vec![OBSERVE.to_string()],
+        input: Some(
+            ExternalTypedSchemaValue::try_from(empty_input()?).map_err(anyhow::Error::msg)?,
+        ),
+        mode: NativeToolInvocationMode::Await,
+        schedule_at: None,
+        expected_fingerprint: None,
+        expected_deployment_revision: None,
+        refuse_provisioned_files: None,
+        env_overlay: Some(std::collections::HashMap::from([(
+            "COLUMNS".to_string(),
+            columns.to_string(),
+        )])),
+    })
+}
+
+/// A revert drops attempt A of a hosted tool invocation, and its key starts attempt B with the
+/// same invocation ID and another env overlay. The retry runs with the overlay of B.
+#[test]
+#[timeout("4m")]
+async fn a_hosted_tool_retry_after_a_revert_keeps_the_overlay_that_survived(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = HostedProbe::deploy(deps).await?;
+    let agent = OwnedAgentId::new(fixture.env.id, &fixture.agent);
+    let agents = deps
+        .worker_service()
+        .agent_http_client(&fixture.user.token)
+        .await;
+    let key = IdempotencyKey::fresh();
+    let a = agents
+        .invoke_tool(
+            &fixture.env.id.0,
+            Some(&key.value),
+            &observe_request(&fixture, "80")?,
+        )
+        .await?;
+    revert_last_invocation(&fixture.user, &agent).await?;
+    let b = agents
+        .invoke_tool(
+            &fixture.env.id.0,
+            Some(&key.value),
+            &observe_request(&fixture, "132")?,
+        )
+        .await?;
+    let original: OwnedInvocationId = b.invocation_id.parse().map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        a.invocation_id, b.invocation_id,
+        "the key gives attempt B the ID of the reverted attempt A"
+    );
+    assert_eq!(starts_of(&fixture.user, &agent, &original).await?, 2);
+
+    let retried = retry(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &original,
+        &IdempotencyKey::fresh(),
+    )
+    .await?;
+
+    let Some(InvocationOutcome::Tool(tool)) = retried.result else {
+        anyhow::bail!("the retry has a tool result: {:?}", retried.result);
+    };
+    assert_eq!(
+        rest_observation(Some(tool.result))?.columns.as_deref(),
+        Some("132"),
+        "the retry runs with the overlay of the attempt that survived, not of the reverted one"
+    );
+    Ok(())
+}
+
+/// A revert drops attempt A of a hosted tool invocation, which read no stdin, and its key starts
+/// attempt B with the same invocation ID and stdin attached. The retry is refused for the stdin of
+/// B and starts nothing.
+#[test]
+#[timeout("4m")]
+async fn a_hosted_tool_retry_after_a_revert_refuses_the_stdin_of_the_attempt_that_survived(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = hosted_tool_invocation(deps).await?;
+    let key = IdempotencyKey::fresh();
+    let start = |stdin: bool| -> anyhow::Result<PublicClientMessage> {
+        Ok(PublicClientMessage::ToolStart {
+            attempt_id: Uuid::new_v4(),
+            application: fixture.app.name.to_string(),
+            environment: fixture.env.name.to_string(),
+            idempotency_key: key.value.clone(),
+            tool_name: STREAMING_TOOL.to_string(),
+            command_path: vec![OPTIONAL_STREAMS.to_string()],
+            target: PublicNativeToolTarget::Agent {
+                agent_id: fixture.agent.agent_id,
+                expected_fingerprint: None,
+            },
+            input: Box::new(public_empty_input()?),
+            stdin,
+            stdout: false,
+            stderr: false,
+            env_overlay: BTreeMap::new(),
+            expected_deployment_revision: None,
+            refuse_provisioned_files: false,
+            version: INVOCATION_SESSION_VERSION,
+        })
+    };
+    let (a, _) = run_tool_session(
+        deps,
+        fixture.env.id,
+        &fixture.user.token,
+        start(false)?,
+        None,
+    )
+    .await?;
+    revert_last_invocation(&fixture.user, &fixture.agent).await?;
+    let (original, _) = run_tool_session(
+        deps,
+        fixture.env.id,
+        &fixture.user.token,
+        start(true)?,
+        Some(b"stdin-fed".to_vec()),
+    )
+    .await?;
+    assert_eq!(
+        a, original,
+        "the key gives attempt B the ID of the reverted attempt A"
+    );
+    assert_eq!(
+        starts_of(&fixture.user, &fixture.agent, &original).await?,
+        2
+    );
+    let operation = format!("tool:{STREAMING_TOOL}/{OPTIONAL_STREAMS}");
+    let count = async || {
+        anyhow::Ok(
+            invocations_of(
+                deps,
+                &fixture.user.token,
+                &fixture.env,
+                &fixture.agent,
+                Some(&operation),
+                None,
+            )
+            .await?
+            .len(),
+        )
+    };
+    let before = count().await?;
+
+    let refused = retry(
+        deps,
+        &fixture.env,
+        &fixture.user.token,
+        &original,
+        &IdempotencyKey::fresh(),
+    )
+    .await
+    .expect_err("the stdin of the attempt that survived refuses the retry");
+
+    assert_refused(
+        &refused,
+        |error| matches!(error, RetryError::NeedsStreamInput { .. }),
+        "the retry reads the attempt that survived, which read stdin",
+    );
+    assert_eq!(count().await?, before, "the refused retry starts nothing");
+    Ok(())
+}
+
 /// Asserts that `refused` is the retry error `expected`.
 fn assert_refused(refused: &anyhow::Error, expected: fn(&RetryError) -> bool, what: &str) {
     assert!(

@@ -318,8 +318,24 @@ impl Server {
         streams: Streams,
     ) -> Self {
         let mut server = Self::new();
-        let start_index = OplogIndex::from_u64(server.entries.len() as u64 + 1);
-        server.push(PublicOplogEntry::AgentInvocationStarted(
+        let start_index = server.push_tool_start(input);
+        server.push_entity_start(
+            OplogIndex::from_u64(1),
+            Some(BTreeMap::from([("DECOY".to_string(), "1".to_string())])),
+            Streams {
+                stdin: true,
+                stdout: true,
+                stderr: true,
+            },
+        );
+        server.push_entity_start(start_index, env_overlay, streams);
+        server
+    }
+
+    /// Adds the start of the original as a command of a hosted tool, and returns its index.
+    fn push_tool_start(&mut self, input: TypedSchemaValue) -> OplogIndex {
+        let start_index = OplogIndex::from_u64(self.entries.len() as u64 + 1);
+        self.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
                 timestamp: Timestamp::from(0),
                 invocation_id: InvocationId(ORIGINAL),
@@ -347,17 +363,7 @@ impl Server {
                 ancestors: vec![],
             },
         ));
-        server.push_entity_start(
-            OplogIndex::from_u64(1),
-            Some(BTreeMap::from([("DECOY".to_string(), "1".to_string())])),
-            Streams {
-                stdin: true,
-                stdout: true,
-                stderr: true,
-            },
-        );
-        server.push_entity_start(start_index, env_overlay, streams);
-        server
+        start_index
     }
 
     /// Adds a root `golem::entity::invoke` start whose enclosing scope starts at
@@ -1290,6 +1296,51 @@ async fn a_hosted_tool_retry_whose_description_fails_starts_nothing() {
         request.expected_deployment_revision,
         Some(DESCRIBED_REVISION)
     );
+}
+
+/// A revert dropped attempt A of the original, and the same key started attempt B with the same
+/// invocation ID, another input and another env overlay. The retry reads the request and the root
+/// tool start of B: with stdin attached to B it is refused and sends nothing, and without stdin it
+/// sends the input and the overlay of B. A and B are on separate search pages.
+#[test]
+async fn a_hosted_tool_retry_after_a_revert_reads_the_attempt_that_survived() {
+    let overlay = |term: &str| Some(BTreeMap::from([("TERM".to_string(), term.to_string())]));
+    for b_reads_stdin in [true, false] {
+        let mut server = Server::new();
+        let a = server.push_tool_start(native(SchemaValue::Bool(false)));
+        server.push_entity_start(a, overlay("old"), Streams::default());
+        server.push_revert(a.as_u64(), a.as_u64() + 1);
+        let b = server.push_tool_start(native(SchemaValue::Bool(true)));
+        server.push_entity_start(
+            b,
+            overlay("new"),
+            Streams {
+                stdin: b_reads_stdin,
+                ..Streams::default()
+            },
+        );
+
+        if b_reads_stdin {
+            assert!(
+                matches!(server.refusal().await, RetryError::NeedsStreamInput { .. }),
+                "the stdin of the attempt that survived refuses the retry"
+            );
+            continue;
+        }
+        server.retry().await.unwrap();
+        let sent = server.tool_invokes.lock().unwrap().clone();
+        let [request] = sent.as_slice() else {
+            panic!("the retry sends one tool invocation: {sent:?}");
+        };
+        assert_eq!(
+            (request.input.clone(), request.env_overlay.clone()),
+            (
+                Some(ExternalTypedSchemaValue::try_from(native(SchemaValue::Bool(true))).unwrap()),
+                Some(HashMap::from([("TERM".to_string(), "new".to_string())])),
+            ),
+            "the retry sends the input and the overlay of the attempt that survived"
+        );
+    }
 }
 
 #[test]
