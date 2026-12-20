@@ -195,6 +195,23 @@ impl CompileWorker {
                     "Wasm hash mismatch for {component_with_revision}"
                 )));
             }
+            // GOL-1213 spike: instrument for runtime images, as the executor's local fallback does.
+            let bytes = if std::env::var("GOLEM_SPIKE_RUNTIME_IMAGE")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+            {
+                match wasmtime_wizer::Wizer::new().instrument_component_for_runtime_image(&bytes) {
+                    Ok((_, instrumented)) => {
+                        tracing::info!("GOL-1213: instrumented component for runtime images");
+                        instrumented
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "GOL-1213: component cannot be instrumented");
+                        bytes
+                    }
+                }
+            } else {
+                bytes
+            };
             Component::from_binary(&engine, &bytes).map_err(|e| {
                 CompilationError::CompileFailure(format!(
                     "Failed to compile component {component_with_revision:?}: {e}"

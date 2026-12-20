@@ -32,6 +32,7 @@ mod recovery;
 mod replay_to_live;
 mod resources;
 pub(crate) mod snapshots;
+pub(crate) mod runtime_image;
 mod wasi;
 pub(crate) use attribution::{InvocationAttribution, InvocationKey, with_import_access};
 pub(crate) use authorization::context::{
@@ -755,6 +756,36 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// guest export handles.
     pub(crate) fn agent_export_funcs_mut(&mut self) -> &mut AgentExportFuncs {
         &mut self.agent_export_funcs
+    }
+
+    /// GOL-1213 spike: the number of live entries in the host `ResourceTable`.
+    pub(crate) fn host_resource_count(&self) -> usize {
+        self.table
+            .lock()
+            .expect("ResourceTable mutex must never fail")
+            .iter_mut()
+            .count()
+    }
+
+    /// GOL-1213 spike: the agent, component revision and Wasm hash a runtime image binds to.
+    pub(crate) fn runtime_image_binding(
+        &self,
+        oplog_index: OplogIndex,
+    ) -> Option<runtime_image::Binding> {
+        let component = self.component_metadata()?;
+        Some(runtime_image::Binding {
+            agent: self.owned_agent_id().clone(),
+            fingerprint: self
+                .public_state
+                .worker()
+                .get_initial_worker_metadata()
+                .fingerprint
+                .to_string(),
+            oplog_index,
+            component_revision: component.revision,
+            wasm_hash: component.wasm_hash.to_string(),
+            bootstrap_empty: self.bootstrap_range().is_none(),
+        })
     }
 
     pub(crate) fn table(&mut self) -> &mut ResourceTable {

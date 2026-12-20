@@ -518,10 +518,52 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             &self.owned_agent_id,
             self.parent.initial_worker_metadata.fingerprint,
         );
-        match periodic_snapshot(&mut PeriodicHost(self), &snapshots, &agent_snapshots).await {
-            PeriodicResult::Continue => CommandOutcome::Continue,
+        let mut host = PeriodicHost(self, std::sync::atomic::AtomicU64::new(0));
+        let result = periodic_snapshot(&mut host, &snapshots, &agent_snapshots).await;
+        let snapshot_index = host.1.into_inner();
+        match result {
+            PeriodicResult::Continue => {
+                if snapshot_index != 0 {
+                    self.take_runtime_image(OplogIndex::from_u64(snapshot_index))
+                        .await;
+                }
+                CommandOutcome::Continue
+            }
             PeriodicResult::Guest(outcome) => outcome,
             PeriodicResult::NotWritten(failure) => periodic_failure_outcome(&failure),
+        }
+    }
+
+    /// GOL-1213 spike: takes a runtime image bound to the committed `Snapshot` entry at
+    /// `snapshot_index`, while the agent is idle between invocations.
+    async fn take_runtime_image(&mut self, snapshot_index: OplogIndex) {
+        use crate::durable_host::runtime_image;
+        if !runtime_image::enabled() {
+            return;
+        }
+        let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
+            return;
+        };
+        let (host_resources, binding) = {
+            let ctx = store.data().durable_ctx();
+            (
+                ctx.host_resource_count(),
+                ctx.runtime_image_binding(snapshot_index),
+            )
+        };
+        let Some(binding) = binding else {
+            return;
+        };
+        if let Err(reason) =
+            runtime_image::capture_and_store(store, instance, host_resources, binding).await
+        {
+            tracing::info!(%snapshot_index, %reason, "GOL-1213: runtime image declined");
+            runtime_image::event(serde_json::json!({
+                "event": "capture-declined",
+                "agent": self.owned_agent_id.to_string(),
+                "oplog_index": snapshot_index.as_u64(),
+                "reason": reason.to_string(),
+            }));
         }
     }
 
@@ -857,6 +899,18 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
     async fn snapshot_guest(
         &mut self,
     ) -> Result<golem_common::model::oplog::RawSnapshotData, CommandOutcome> {
+        // GOL-1213 measurement-only mode: the `Snapshot` entry is only the restore point of the
+        // runtime image, so the guest save (and the heap it dirties) is skipped. The empty
+        // payload cannot be loaded, so a declined image falls back to an earlier record or a
+        // full replay instead of this application snapshot.
+        if crate::durable_host::runtime_image::enabled()
+            && std::env::var("GOLEM_SPIKE_RUNTIME_IMAGE_SKIP_SAVE").as_deref() == Ok("1")
+        {
+            return Ok(golem_common::model::oplog::RawSnapshotData {
+                data: Vec::new(),
+                mime_type: "application/x-gol-1213-image-only".to_string(),
+            });
+        }
         self.0.snapshot_guest_for_periodic().await
     }
 
@@ -928,7 +982,7 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
         confirmed_at_once: Option<FilesystemSnapshotName>,
         entry: OplogEntry,
     ) -> Result<(), OplogError> {
-        match confirmed_at_once {
+        let index = match confirmed_at_once {
             Some(name) => match self
                 .0
                 .parent
@@ -939,17 +993,19 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
                 )
                 .await
             {
-                Ok(_) => Ok(()),
+                Ok((index, _)) => Ok(index),
                 Err(OplogError::Fenced(fence)) => Err(self.0.parent.retired_by(fence)),
                 Err(error) => Err(error),
             },
-            None => self.0.parent.add_to_oplog(entry).await.map(drop),
+            None => self.0.parent.add_to_oplog(entry).await,
         }?;
         self.0
             .parent
             .commit_oplog_and_update_state(CommitLevel::Always)
             .await?;
         debug!("Periodic snapshot saved successfully");
+        self.1
+            .store(index.as_u64(), std::sync::atomic::Ordering::Relaxed);
         // A snapshot is committed between invocations, so no jumpable region is open: a clean
         // boundary to checkpoint the status, aligning the checkpoint with the snapshot index.
         self.0

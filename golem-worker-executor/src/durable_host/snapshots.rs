@@ -341,6 +341,30 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .state
             .last_snapshot_index;
 
+        // GOL-1213 spike: a new instance without a snapshot to load passes here before replay,
+        // so its memory is the fresh-instance base of delta images.
+        if snapshot_index.is_none() && super::runtime_image::enabled() {
+            let base = {
+                let context = store.as_context();
+                let ctx = context.data().durable_ctx();
+                ctx.component_metadata().map(|component| {
+                    (
+                        component.wasm_hash.to_string(),
+                        ctx.bootstrap_range().is_none(),
+                    )
+                })
+            };
+            if let Some((wasm_hash, bootstrap_empty)) = base {
+                super::runtime_image::remember_base(
+                    &mut store.as_context_mut(),
+                    instance,
+                    &wasm_hash,
+                    bootstrap_empty,
+                )
+                .await;
+            }
+        }
+
         let snapshot_index = match snapshot_index {
             Some(idx) => idx,
             None => return SnapshotRecoveryResult::NotAttempted,
@@ -359,6 +383,57 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Ok(oplog_entry) => oplog_entry,
             Err(error) => return snapshot_entry_read_failure(error),
         };
+
+        // GOL-1213 spike: an image stored at this `Snapshot` entry replaces the guest load.
+        if matches!(oplog_entry, OplogEntry::Snapshot { .. }) && super::runtime_image::enabled() {
+            let (host_resources, binding) = {
+                let context = store.as_context();
+                let ctx = context.data().durable_ctx();
+                (ctx.host_resource_count(), ctx.runtime_image_binding(snapshot_index))
+            };
+            if let Some(binding) = binding {
+                match super::runtime_image::restore(
+                    &mut store.as_context_mut(),
+                    instance,
+                    host_resources,
+                    binding,
+                )
+                .await
+                {
+                    super::runtime_image::Restore::Restored => {
+                        let ctx = store.as_context();
+                        let ctx = ctx.data().durable_ctx();
+                        if ctx.is_live()
+                            && let Err(error) = ctx.reconcile_memory_accounting(true).await
+                        {
+                            return SnapshotRecoveryResult::Unavailable(
+                                error,
+                                FailureProvenance::Host,
+                            );
+                        }
+                        Self::emit_snapshot_recovery_event(store, snapshot_index, true, None);
+                        return SnapshotRecoveryResult::Success;
+                    }
+                    super::runtime_image::Restore::Declined(reason) => {
+                        tracing::info!(%snapshot_index, %reason, "GOL-1213: runtime image not used");
+                        super::runtime_image::event(serde_json::json!({
+                            "event": "restore-declined",
+                            "oplog_index": snapshot_index.as_u64(),
+                            "reason": reason.to_string(),
+                        }));
+                    }
+                    super::runtime_image::Restore::Broken(error) => {
+                        warn!(%snapshot_index, %error, "GOL-1213: runtime image restore broke the instance; retrying without it");
+                        super::runtime_image::event(serde_json::json!({
+                            "event": "restore-broken",
+                            "oplog_index": snapshot_index.as_u64(),
+                            "error": error,
+                        }));
+                        return SnapshotRecoveryResult::Retry(RetryDecision::Immediate);
+                    }
+                }
+            }
+        }
 
         let (data_payload, mime_type) = match oplog_entry {
             OplogEntry::Snapshot {

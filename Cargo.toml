@@ -394,7 +394,8 @@ zstd = "0.13"
 wasmtime = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
 wasmtime-wasi = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
 wasmtime-wasi-http = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
-wasmtime-wizer = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
+# GOL-1213 spike: vendored Wizer with instrument_component_for_runtime_image.
+wasmtime-wizer = { path = "spike-gol-1213/wasmtime-wizer" }
 # Windows read-only metadata support on the fork's `fix-windows-permissions` branch.
 rustic_core = { git = "https://github.com/golemcloud/rustic_core", rev = "1b451593a0aa152438703d381fd718f47d4d2542" }
 

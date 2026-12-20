@@ -1579,7 +1579,11 @@ enum PeriodicSnapshotAction {
     Wait(Duration),
 }
 
-struct PeriodicHost<'i, 'a, Ctx: WorkerCtx>(&'i mut Invocation<'a, Ctx>);
+// The second field is the index of the `Snapshot` entry that `write` committed (GOL-1213 spike).
+struct PeriodicHost<'i, 'a, Ctx: WorkerCtx>(
+    &'i mut Invocation<'a, Ctx>,
+    std::sync::atomic::AtomicU64,
+);
 
 struct UpdateHost<'i, 'a, Ctx: WorkerCtx> {
     invocation: &'i mut Invocation<'a, Ctx>,

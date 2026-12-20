@@ -518,13 +518,22 @@ impl LifecycleRun {
                 "agent lifecycle benchmarks require spawned mode, one executor and compilation caching",
             ));
         }
-        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        // GOL-1213 spike: local measurement opt-in.
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            && std::env::var("GOLEM_BENCHMARK_LOCAL_LIFECYCLE").as_deref() != Ok("1")
+        {
             return Err(error(
                 "setup-context",
                 "lifecycle measurements require GitHub Actions",
             ));
         }
         let mut executor_env = Vec::new();
+        // GOL-1213 spike: runtime images in the restarted executor.
+        for key in ["GOLEM_SPIKE_RUNTIME_IMAGE", "GOLEM_SPIKE_RUNTIME_IMAGE_DIR"] {
+            if let Ok(value) = std::env::var(key) {
+                executor_env.push((key.to_string(), value));
+            }
+        }
         let source = kind.recovery_source();
         let unload = matches!(kind, LifecycleKind::Unload(_));
         if source.is_some() {
@@ -1000,6 +1009,10 @@ impl LifecycleRun {
                     == checksum,
                 "incorrect state after restart"
             );
+            if std::env::var("GOL1213_VERIFY").as_deref() == Ok("1") {
+                self.gol1213_verify(context, iteration, &target, &id, turn, checksum)
+                    .await?;
+            }
         } else {
             ensure!(
                 decode::<u32>(&output(result)?)? == 0,
@@ -1007,6 +1020,117 @@ impl LifecycleRun {
             );
         }
         recorder.duration(&ResultKey::primary("first-response"), elapsed);
+        Ok(())
+    }
+
+    /// GOL-1213 spike: puts a recorded host call (`deploymentMarker` reads the environment) into
+    /// the oplog after the restore point, restarts the executor again, and checks that recovery
+    /// replays that tail without divergence and gives the same state checksum.
+    async fn gol1213_verify(
+        &self,
+        context: &LifecycleContext,
+        iteration: &LifecycleIteration,
+        target: &ParsedAgentKey,
+        id: &OwnedAgentId,
+        turn: u32,
+        checksum: u32,
+    ) -> anyhow::Result<()> {
+        let history = async || -> anyhow::Result<Vec<(u64, OplogEntry)>> {
+            let store = context.oplog.as_ref().context("missing primary oplog reader")?;
+            let namespace = IndexedStorageNamespace::OpLog {
+                owned_agent_id: id.clone(),
+                agent_mode: AgentMode::Durable,
+            };
+            store
+                .read(
+                    "recovery",
+                    "inspect",
+                    "oplog",
+                    namespace,
+                    &id.storage_key(),
+                    OplogIndex::INITIAL.as_u64(),
+                    100_000,
+                )
+                .await?
+                .into_iter()
+                .map(|(index, bytes)| Ok((index, golem_common::serialization::decode(&bytes)?)))
+                .collect()
+        };
+        let marker = iteration.call(target, "deploymentMarker", data_value!()).await?;
+        let marker: String = decode(&output(marker)?)?;
+        tokio::time::timeout(PHASE, async {
+            loop {
+                let metadata = iteration.user.get_worker_metadata(id).await?;
+                if metadata.status == AgentStatus::Idle && metadata.pending_invocation_count == 0 {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
+        let before = history().await?;
+        context.restart(None).await?;
+        let recovered = iteration.call(target, "checksum", data_value!()).await?;
+        let recovered = decode::<Result<u32, String>>(&output(recovered)?)?
+            .map_err(anyhow::Error::msg)?;
+        let probe: u32 = decode(&output(iteration.call(target, "probe", data_value!()).await?)?)?;
+        // With the verify fixture variant, `deploymentMarker` returns `first:now`, where `first`
+        // is the `Date.now()` the tail recorded; replay must give the guest the same value.
+        let marker_after: String =
+            decode(&output(iteration.call(target, "deploymentMarker", data_value!()).await?)?)?;
+        let first = |m: &str| m.split(':').next().unwrap_or_default().to_string();
+        let replayed_host_value_matches = first(&marker) == first(&marker_after);
+        let metadata = iteration.user.get_worker_metadata(id).await?;
+        let after = history().await?;
+        let snapshot = before
+            .iter()
+            .rev()
+            .find(|(_, entry)| matches!(entry, OplogEntry::Snapshot { .. }))
+            .map(|(index, _)| *index)
+            .context("no snapshot")?;
+        let tail_host_calls = before
+            .iter()
+            .filter(|(index, _)| *index > snapshot)
+            .filter_map(|(index, entry)| match entry {
+                OplogEntry::Start { function_name, .. } => Some(format!("{index}:{function_name:?}")),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let errors_after = after
+            .iter()
+            .filter(|(index, _)| Some(*index) > before.last().map(|(i, _)| *i))
+            .filter(|(_, entry)| {
+                matches!(
+                    entry,
+                    OplogEntry::Error { .. } | OplogEntry::FailedUpdate { .. } | OplogEntry::Exited { .. }
+                )
+            })
+            .count();
+        let ok = recovered == checksum
+            && probe == turn
+            && errors_after == 0
+            && replayed_host_value_matches;
+        eprintln!(
+            "GOL1213_VERIFY {}",
+            serde_json::json!({
+                "agent": id.to_string(),
+                "state_size": self.config.size,
+                "snapshot_index": snapshot,
+                "oplog_end_before_restart": before.last().map(|(index, _)| *index),
+                "tail_host_calls": tail_host_calls,
+                "deployment_marker": marker,
+                "deployment_marker_after_recovery": marker_after,
+                "replayed_host_value_matches": replayed_host_value_matches,
+                "checksum_expected": checksum,
+                "checksum_after_second_recovery": recovered,
+                "probe": probe,
+                "turn": turn,
+                "status": format!("{:?}", metadata.status),
+                "error_entries_after_restart": errors_after,
+                "ok": ok,
+            })
+        );
+        ensure!(ok, "GOL-1213 verification failed");
         Ok(())
     }
 

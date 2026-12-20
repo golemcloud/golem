@@ -4397,6 +4397,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wasmtime",
+ "wasmtime-wizer",
 ]
 
 [[package]]
@@ -5055,6 +5056,7 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",
+ "wasmtime-wizer",
  "wat",
  "windows-sys 0.61.2",
  "zstd",
@@ -13355,7 +13357,6 @@ dependencies = [
 [[package]]
 name = "wasmtime-wizer"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "log",
  "rayon",

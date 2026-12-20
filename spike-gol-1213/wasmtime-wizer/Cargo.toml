@@ -1,0 +1,31 @@
+[package]
+description = "The WebAssembly Pre-Initializer (GOL-1213 spike copy with runtime image restore accessors)"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+name = "wasmtime-wizer"
+version = "50.0.1"
+
+[dependencies]
+log = { version = "0.4.28", default-features = false }
+rayon = { version = "1.5.3", optional = true }
+wasm-encoder = { version = "0.261.0", features = ['wasmparser'] }
+wasmparser = { version = "0.261.0", features = ['validate', 'features'] }
+wasmtime = { version = "=50.0.1", default-features = false }
+
+[features]
+default = ["rayon"]
+rayon = ["dep:rayon"]
+wasmprinter = []
+wasmtime = [
+  'wasmtime/std',
+  'wasmtime/runtime',
+  'wasmtime/cranelift',
+  'wasmtime/cache',
+  'wasmtime/threads',
+  'wasmtime/gc',
+  'wasmtime/gc-null',
+  'wasmtime/async',
+  'wasmtime/wave',
+  'wasmtime/wit-parser',
+]
+component-model = ['wasmtime/component-model', 'wasmtime/anyhow']

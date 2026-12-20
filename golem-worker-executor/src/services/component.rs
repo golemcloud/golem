@@ -422,6 +422,8 @@ impl ComponentServiceDefault {
                 if blake3::hash(&bytes) != *wasm_hash.as_blake3_hash() {
                     return Err(WorkerExecutorError::component_download_failed(component_id, component_revision, "Wasm hash mismatch".to_string()));
                 }
+                // GOL-1213 spike: instrument for runtime images where the component is compiled.
+                let bytes = crate::durable_host::runtime_image::instrument(bytes);
                 wasmtime::component::Component::from_binary(&engine, &bytes)
                     .map_err(|error| WorkerExecutorError::ComponentParseFailed { component_id, component_revision, reason: error.to_string() })
             }).await.map_err(compilation_join_error)??;

@@ -40,6 +40,7 @@ tonic-tracing-opentelemetry = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 wasmtime = { workspace = true }
+wasmtime-wizer = { workspace = true }
 
 [dev-dependencies]
 aws-sdk-s3 = { workspace = true }

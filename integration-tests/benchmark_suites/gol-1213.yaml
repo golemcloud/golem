@@ -1,0 +1,16 @@
+name: GOL-1213 spike
+# GOL-1213 spike (throwaway branch, never merged): GOL-1196 recovery points for TS and Effect,
+# run once per runtime-image mode by the branch's benchmark workflow.
+benchmarks:
+  - {name: recovery-restart-replay-oplog1000-state1024-ts, version: 1, iterations: 5, clusterSize: [1], size: [1024], length: [1000]}
+  - {name: recovery-restart-replay-oplog1000-state1048576-ts, version: 1, iterations: 5, clusterSize: [1], size: [1048576], length: [1000]}
+  - {name: recovery-restart-replay-oplog1000-state16777216-ts, version: 1, iterations: 5, clusterSize: [1], size: [16777216], length: [1000]}
+  - {name: recovery-restart-app-oplog1000-state1024-ts, version: 1, iterations: 5, clusterSize: [1], size: [1024], length: [1000]}
+  - {name: recovery-restart-app-oplog1000-state1048576-ts, version: 1, iterations: 5, clusterSize: [1], size: [1048576], length: [1000]}
+  - {name: recovery-restart-app-oplog1000-state16777216-ts, version: 1, iterations: 5, clusterSize: [1], size: [16777216], length: [1000]}
+  - {name: recovery-restart-replay-oplog1000-state1024-effect, version: 1, iterations: 5, clusterSize: [1], size: [1024], length: [1000]}
+  - {name: recovery-restart-replay-oplog1000-state1048576-effect, version: 1, iterations: 5, clusterSize: [1], size: [1048576], length: [1000]}
+  - {name: recovery-restart-replay-oplog1000-state16777216-effect, version: 1, iterations: 5, clusterSize: [1], size: [16777216], length: [1000]}
+  - {name: recovery-restart-app-oplog1000-state1024-effect, version: 1, iterations: 5, clusterSize: [1], size: [1024], length: [1000]}
+  - {name: recovery-restart-app-oplog1000-state1048576-effect, version: 1, iterations: 5, clusterSize: [1], size: [1048576], length: [1000]}
+  - {name: recovery-restart-app-oplog1000-state16777216-effect, version: 1, iterations: 5, clusterSize: [1], size: [16777216], length: [1000]}

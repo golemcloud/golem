@@ -122,6 +122,7 @@ uuid = { workspace = true }
 wasmtime = { workspace = true, features = ["call-hook", "task-group-hook"] }
 wasmtime-wasi = { workspace = true }
 wasmtime-wasi-http = { workspace = true }
+wasmtime-wizer = { workspace = true }
 zstd = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

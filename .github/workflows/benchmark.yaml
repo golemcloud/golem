@@ -129,7 +129,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [startup, durability-echo, bulk, streaming]
+        # GOL-1213 spike: one job per runtime-image mode instead of the CI partitions.
+        image: [off, delta, delta-nosave]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -147,49 +148,47 @@ jobs:
         with:
           redis-version: '8.0.2'
           auto-start: false
-      - name: Run benchmark partition
+      - name: Run GOL-1213 recovery suite
         id: benchmark
         continue-on-error: true
         env:
-          PARTITION: ${{ matrix.partition }}
+          IMAGE: ${{ matrix.image }}
           LOGICAL_TIMESTAMP: ${{ needs.build-benchmarks.outputs.timestamp }}
-          BUILD_ATTEMPT: ${{ needs.build-benchmarks.outputs.attempt }}
-          SDK_DATE: ${{ needs.build-benchmarks.outputs.sdk-date }}
-          FULL_MATRIX: ${{ inputs.full_matrix || false }}
         run: |
-          # Re-running only measurements would mix logical attempts.
-          if [[ "$GITHUB_RUN_ATTEMPT" != "$BUILD_ATTEMPT" ]]; then
-            echo 'Measurement retries require Re-run all jobs.' >&2
-            exit 1
-          fi
-          sdk_args=(--sdk-date "$SDK_DATE")
-          if [[ "$FULL_MATRIX" == true ]]; then sdk_args+=(--full-matrix); fi
+          case "$IMAGE" in
+            delta) export GOLEM_SPIKE_RUNTIME_IMAGE=delta ;;
+            delta-nosave) export GOLEM_SPIKE_RUNTIME_IMAGE=delta GOLEM_SPIKE_RUNTIME_IMAGE_SKIP_SAVE=1 ;;
+          esac
+          export GOLEM_SPIKE_RUNTIME_IMAGE_DIR="$RUNNER_TEMP/runtime-images"
           target/benchmarks/benchmarks \
             --primary-only --retain-selected-zero-counts \
-            suite --partition "$PARTITION" "${sdk_args[@]}" \
-            --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            suite \
+            --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$IMAGE" \
             --timestamp "$LOGICAL_TIMESTAMP" \
-            --save-to-json "$RUNNER_TEMP/partial-$PARTITION.json" \
+            --save-to-json "$RUNNER_TEMP/gol-1213-$IMAGE.json" \
             --runner-id github-actions-blacksmith-32vcpu \
             --runner-label "GitHub Actions (Blacksmith 32 vCPU)" \
             --source-repository "$GITHUB_REPOSITORY" \
             --source-commit-sha "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
-            integration-tests/benchmark_suites/ci.yaml spawned
-      - name: Upload partial result
+            integration-tests/benchmark_suites/gol-1213.yaml spawned
+      - name: Upload GOL-1213 result
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: benchmark-partial-${{ matrix.partition }}-attempt${{ github.run_attempt }}
-          path: ${{ runner.temp }}/partial-${{ matrix.partition }}.json
-          if-no-files-found: error
-          retention-days: 7
+          name: gol-1213-${{ matrix.image }}-attempt${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gol-1213-${{ matrix.image }}.json
+            ${{ runner.temp }}/runtime-images/events.jsonl
+          if-no-files-found: warn
+          retention-days: 14
       - name: Fail on recorded benchmark failures
         if: steps.benchmark.outcome != 'success'
         run: exit 1
 
   merge-and-publish:
     needs: [build-benchmarks, run-benchmark]
-    if: ${{ always() && !cancelled() && needs.build-benchmarks.result == 'success' }}
+    # GOL-1213 spike: never merge or publish from this branch.
+    if: false
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
