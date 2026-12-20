@@ -111,7 +111,10 @@ pub struct RedisLabelledApi<'a> {
 impl RedisLabelledApi<'_> {
     pub async fn ensure_connected(&self) -> Result<(), RedisError> {
         if !self.connected.swap(true, atomic::Ordering::Relaxed) {
-            let _connection = self.pool.init().await?;
+            let _connection = self.pool.init().await.inspect_err(|_| {
+                // Fred resets every client router when any initial connection fails.
+                self.connected.store(false, atomic::Ordering::Relaxed);
+            })?;
         }
         Ok(())
     }
