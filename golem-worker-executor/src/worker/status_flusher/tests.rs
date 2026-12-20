@@ -160,6 +160,14 @@ impl WorkerService for MockWorkerService {
         });
         Ok(status_value)
     }
+    async fn read_cached_status(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
+        Ok(None)
+    }
     async fn read_status_checkpoint(
         &self,
         _owned_agent_id: &OwnedAgentId,

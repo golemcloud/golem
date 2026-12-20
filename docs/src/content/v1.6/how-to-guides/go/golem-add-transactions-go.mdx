@@ -122,9 +122,9 @@ if result.IsErr() {
 On a step failure, the completed steps are compensated in reverse and the helper
 starts a new guest-code attempt. Each attempt appends new durable calls and keeps the
 earlier attempts and compensations in history. After each completely compensated failure,
-resolve verb `saga`, noun the agent URN, with `attempt`/`error-kind`. `next-retry-delay` uses
+resolve verb `saga`, noun the actor URN, with `attempt`/`error-kind`. `next-retry-delay` uses
 the existing host evaluator and opaque binary continuation; the SDK uses durable clocks and
-timers. No matching policy selects the agent default. Unbounded policies are rejected rather
+timers. No matching policy selects the actor default. Unbounded policies are rejected rather
 than silently capped. Count/time/never exhaustion and selector/evaluator errors return typed
 failures retaining the original failure. The helper returns a Result:
 
@@ -174,6 +174,6 @@ so the error type comes from the transaction itself.
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Steps that call other agents via RPC |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Steps that call other actors via RPC |
 | [`golem-make-http-request-go`](/v1.6/how-to-guides/go/golem-make-http-request-go) | Steps that call external HTTP APIs |
 | [`golem-retry-policies-go`](/v1.6/how-to-guides/go/golem-retry-policies-go) | Tune how failing steps/operations are retried |

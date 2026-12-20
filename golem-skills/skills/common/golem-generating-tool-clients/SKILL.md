@@ -23,7 +23,7 @@ These manifest entries have different roles:
 
 | Entry | Role |
 |-------|------|
-| Top-level `tools.<name>` | Selects a registry release or local implementing component; MCP imported and ambient native names need no declaration |
+| Top-level `tools.<name>` | Selects a registry release, including a native release, or local implementing component; MCP imported names need no declaration |
 | `components.<consumer>.dependencies.tools` | Requests automatic client generation during `golem build`; local providers build before their consumers |
 | `components.<consumer>.tools` or an agent's `tools` | Binds the tool for runtime invocation; a binding alone does not request generation |
 
@@ -44,8 +44,7 @@ components:
   my-app:consumer:
     dependencies:
       tools: [echo]
-    tools:
-      echo: {}
+    tools: [echo]
 ```
 
 Keep both components' existing directories and language templates. A structured
@@ -71,7 +70,8 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: bash
-      version: "0.2.1"
+      version: "0.4.0"
+    filesystemAccess: allowed
 
 components:
   my-app:consumer:
@@ -79,27 +79,21 @@ components:
     templates: ts
     dependencies:
       tools: [bash]
-    tools:
-      bash:
-        filesystemAccess: allowed
+    tools: [bash]
 ```
 
-The dependency automatically generates the TypeScript client. The component
-binding exposes `bash` to its agents and permits filesystem access. Use an agent
-binding instead when only one agent needs the tool. Bindings do not replace the
-calling agent's runtime permissions or the deployer's authority.
+The dependency generates the TypeScript client. The component list exposes `bash` to its agents; the declaration permits filesystem access. Use an agent list when only one agent needs the tool. Omission inherits reachability; explicit lists replace it completely, including environment defaults. Templates and presets follow the same rule. Reachability does not replace runtime permissions or the deployer's authority. Put tool-specific `parameters`, implementation component local `config`, middleware, `initialCard`, filesystem policy, and readable key scopes on the declaration, never on a caller entry. Binding `parameters` and provision `config` are distinct fields.
 
 The release declaration selects the registry metadata used for generation. A build
 can create the environment grant needed to read that metadata; the CLI shows the
 grant plan before applying it. Authenticate to the selected server with an account
 that can make those grant changes. The release must exist on that server.
 
-Deployment default tools are not build selections. Although a normal deployment
-adds `bash` by default, declare `tools.bash` to generate its registry client. This
-explicit declaration also replaces the deployment default, so supply its binding
-yourself. If the server instead provides an ambient native tool, select its
-canonical name without a registry declaration; generation reads its metadata from
-the selected environment.
+Deployment defaults select reachability, not implementations or client generation. Default Bash requires an explicit pinned `tools.bash.release`; the CLI never creates an implicit release. Opt out through environment defaults or an explicit caller list that omits Bash. A native implementation in the server does not replace the declaration.
+To select a native release, declare its release explicitly and create an ordinary
+environment grant. Native releases have no automatic grant lifecycle. Each
+declaration supplies shared configuration and reachability; an alias cannot widen
+`configKeysReadable` beyond the host descriptor's readable scope.
 
 Generate before adding the new import to consumer code:
 
@@ -136,17 +130,25 @@ Call the generated client inside an agent method:
 ```typescript
 import { BashClient } from 'bash-tool-guest-client';
 
-const result = await BashClient.newClient().run("printf 'hello\\n'", '', 600);
-if (result.exitCode !== 0) {
-  throw new Error(`bash exited with ${result.exitCode}: ${result.stderr}`);
+const run = BashClient.newClient().run("printf 'hello\\n'", '', 600);
+const { result, stdout, stderr } = await run.collect();
+if (result.status === 'rejected') throw result.reason;
+if (stdout.status === 'rejected') throw stdout.reason;
+if (stderr.status === 'rejected') throw stderr.reason;
+const text = (bytes?: Uint8Array) => new TextDecoder().decode(bytes);
+if (result.value.exitCode !== 0) {
+  throw new Error(`bash exited with ${result.value.exitCode}: ${text(stderr.value)}`);
 }
-return result.stdout;
+return text(stdout.value);
 ```
 
 The generated arguments are positional: `script`, `cwd`, and `timeout` in seconds.
-Pass all three. The empty `cwd` selects the default working directory. Bash returns
-stdout and stderr as strings in the result, not output stream handles. A nonzero
-shell exit code is a result, distinct from a declared tool or RPC failure.
+Pass all three. The empty `cwd` selects the default working directory. Bash
+streams the script's stdout and stderr while it runs, so `run` starts an
+invocation synchronously; its result holds only `exitCode` and `cwd`.
+`collect()` drains both outputs concurrently; read `run.stdout` and `run.stderr`
+to see output as it arrives. A nonzero shell exit code is a result, distinct from
+a declared tool or RPC failure.
 
 Run `golem build --yes` again to compile the consumer, then
 `golem deploy --yes` to deploy the release selection, binding, and consumer.
@@ -176,15 +178,14 @@ components:
     templates: ts
     dependencies:
       tools: [catalog-lookup]
-    tools:
-      catalog-lookup: {}
+    tools: [catalog-lookup]
 ```
 
 Upstream names are sanitized to kebab-case before filtering: `catalog.lookup`
 becomes `catalog-lookup`. An import `prefix: remote` would make the canonical name
 `remote-catalog-lookup`; change the dependency and binding to
-that name too. Application and ambient native tools take precedence over imported
-names, and earlier imports take precedence over later imports. No top-level
+that name too. Application declarations, including explicitly selected native releases,
+take precedence over imported names, and earlier imports take precedence over later imports. No top-level
 `tools.catalog-lookup` declaration is needed.
 
 Select the environment whose import list you configured. The CLI resolves the

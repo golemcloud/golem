@@ -1,4 +1,4 @@
-# Agent Reflection and Client Approaches (Scala)
+# Actor Reflection and Client Approaches (Scala)
 
 Golem exposes four composable client approaches:
 
@@ -25,7 +25,7 @@ val method = target.flatMap(
 )
 ```
 
-Agent type names are unique in an environment. An `AgentType` exposes its
+Actor type names are unique in an environment. An `AgentType` exposes its
 current component ID, lifecycle mode, constructor
 `SchemaRef`, and method `SchemaRef`s. `SchemaRef` validates `SchemaValue`, packs
 and unpacks canonical `zio.blocks.schema.json.Json`, and renders JSON Schema.
@@ -201,7 +201,7 @@ by that codec.
 - Use `DynamicAgentClient.ephemeral(typeName, constructorValue)`
   for a raw ephemeral invocation address.
 
-Method-only and fully dynamic agent clients do not expose lifecycle factories.
+Method-only and fully dynamic actor clients do not expose lifecycle factories.
 Packed streams and owned handles still follow the Scala SDK's transfer and
 cleanup rules.
 

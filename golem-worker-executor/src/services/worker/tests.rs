@@ -343,6 +343,51 @@ impl ComponentService for IndexTestComponentService {
     async fn invalidate_all_metadata_for_environment(&self, _environment_id: EnvironmentId) {}
 }
 
+struct UnavailableComponentService;
+
+#[async_trait]
+#[golem_async_trait::region_simple]
+impl ComponentService for UnavailableComponentService {
+    async fn get(
+        &self,
+        _engine: &wasmtime::Engine,
+        _component_id: ComponentId,
+        _component_revision: ComponentRevision,
+    ) -> Result<(wasmtime::component::Component, Component), WorkerExecutorError> {
+        Err(WorkerExecutorError::runtime(
+            "component service is unavailable",
+        ))
+    }
+
+    async fn get_metadata(
+        &self,
+        _component_id: ComponentId,
+        _forced_revision: Option<ComponentRevision>,
+    ) -> Result<Component, WorkerExecutorError> {
+        Err(WorkerExecutorError::runtime(
+            "component metadata is unavailable",
+        ))
+    }
+
+    async fn resolve_component(
+        &self,
+        _component_reference: String,
+        _resolving_environment: EnvironmentId,
+        _resolving_application: ApplicationId,
+        _resolving_account: AccountId,
+    ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+        Err(WorkerExecutorError::runtime(
+            "component resolution is unavailable",
+        ))
+    }
+
+    async fn all_cached_metadata(&self) -> Vec<Component> {
+        Vec::new()
+    }
+
+    async fn invalidate_all_metadata_for_environment(&self, _environment_id: EnvironmentId) {}
+}
+
 fn invocation_pair(
     entries: &mut BTreeMap<OplogIndex, OplogEntry>,
     started_at: u64,
@@ -351,6 +396,7 @@ fn invocation_pair(
     entries.insert(
         OplogIndex::from_u64(started_at),
         OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: *key,
             operation: Box::new(InvocationRequestOperation::ManualUpdate {
@@ -473,6 +519,15 @@ fn index_test_service_with(
 
 #[test]
 async fn get_recovers_non_agent_standalone_tool_owner() {
+    assert_recovers_standalone_tool_owner(false).await;
+}
+
+#[test]
+async fn get_recovers_componentless_host_standalone_tool_owner() {
+    assert_recovers_standalone_tool_owner(true).await;
+}
+
+async fn assert_recovers_standalone_tool_owner(host_only: bool) {
     use golem_common::model::entity::FilesystemCapability;
     use golem_common::model::oplog::StandaloneToolInvocation;
     use golem_common::model::tool::{
@@ -488,14 +543,24 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
         invocation_id,
     );
     let tool_name = ToolName::try_from("stored-tool").unwrap();
-    let source = ToolSource::Component {
-        component_id,
-        component_revision: ComponentRevision::INITIAL,
-        component_name: "test:tool".parse().unwrap(),
+    let source = if host_only {
+        ToolSource::Host {
+            host_tool_id: "test-host".to_string().try_into().unwrap(),
+            implementation_version: "1".into(),
+        }
+    } else {
+        ToolSource::Component {
+            component_id,
+            component_revision: ComponentRevision::INITIAL,
+            component_name: "test:tool".parse().unwrap(),
+        }
     };
     let account_id = AccountId::new();
     let activation = ToolActivationSnapshot {
+        declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
         registered_tool: ToolRegistration {
+            shell: false,
+            name: tool_name.clone(),
             deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
             release_id: None,
             definition: golem_common::schema::tool::Tool {
@@ -505,18 +570,23 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
                 commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
                 schema: golem_common::schema::SchemaGraph::empty(),
             },
-            provision: Default::default(),
+            configuration: golem_common::model::tool::ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: Default::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
             source: source.clone(),
             owner_account_id: account_id,
             owner_account_email: "test@golem".into(),
             metadata_version: String::new(),
             metadata_digest: Default::default(),
-            component_bindings: Default::default(),
+            initial_card: None,
         },
         binding: CompiledToolBinding {
             deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
             release_id: None,
-            owner: ToolBindingOwner::ComponentBaseline { component_id },
+            owner: ToolBindingOwner::Declaration,
             tool_name: tool_name.clone(),
             version: "1.0.0".into(),
             metadata_version: String::new(),
@@ -538,10 +608,12 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
         mcp_import: None,
     };
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let consumer = crate::test_tools::consumer_identity(environment_id);
     let create = OplogEntry::Create {
         timestamp: Timestamp::now_utc(),
         parameters: Box::new(golem_common::model::oplog::CreateParameters {
             standalone_tool: Some(Box::new(StandaloneToolInvocation {
+                consumer: consumer.clone(),
                 tool_name,
                 command_path: vec![],
                 invocation_id,
@@ -549,7 +621,7 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
                 activation,
             })),
             agent_id,
-            component_id,
+            component_id: (!host_only).then_some(component_id),
             agent_type_name: None,
             canonical_key: None,
             owner_kind: golem_common::model::agent::OwnerKind::StandaloneTool,
@@ -557,9 +629,9 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
             component_revision: ComponentRevision::INITIAL,
             env: Vec::new(),
             environment_id,
-            created_by: AccountId::new(),
+            created_by: consumer.account_id,
             parent: None,
-            component_size: 1,
+            component_size: u64::from(!host_only),
             initial_total_linear_memory_size: 0,
             initial_active_plugins: HashSet::new(),
             local_agent_config: Vec::new(),
@@ -583,13 +655,30 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
             OplogIndex::INITIAL,
             create,
         )]))),
-        Arc::new(IndexTestComponentService),
+        Arc::new(UnavailableComponentService),
         Arc::new(GolemConfig::default()),
     );
 
     let result = service.get(&owned_agent_id).await.unwrap().unwrap();
 
     assert_eq!(result.initial_worker_metadata.agent_id, agent_id);
+    assert_eq!(
+        result.initial_worker_metadata.component_id,
+        (!host_only).then_some(component_id)
+    );
+    let accepted = result
+        .initial_worker_metadata
+        .standalone_tool
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        result.initial_worker_metadata.created_by_email,
+        accepted.consumer.account_email
+    );
+    assert_ne!(
+        accepted.consumer.account_id,
+        accepted.activation.registered_tool.owner_account_id
+    );
     assert!(result.last_known_status.is_some());
 }
 
@@ -1587,6 +1676,8 @@ async fn webhook_and_promise_index_resumes_across_chunks_and_keeps_a_later_close
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Box::default(),
+            false,
         ),
         promise_completed_entry(1),
         promise_created_entry(2),
@@ -1777,8 +1868,11 @@ async fn webhook_and_promise_index_keeps_a_used_webhook_whose_delivery_start_was
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Box::default(),
+            false,
         ),
         OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: delivery,
             operation: Box::new(operation),
@@ -2807,14 +2901,14 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
 
     assert_eq!(
         service
-            .read_cached_status(&owned_agent_id, first)
+            .read_cached_status(&owned_agent_id, first, AgentMode::Durable)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         service
-            .read_cached_status(&owned_agent_id, second)
+            .read_cached_status(&owned_agent_id, second, AgentMode::Durable)
             .await
             .unwrap(),
         Some(second_status.clone())
@@ -2862,6 +2956,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
         ..AgentStatusRecord::default()
     };
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
@@ -2870,6 +2965,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
             golem_common::model::component::ComponentRevision::INITIAL,
         ),
         operation: None,
+        caller_waits: true,
     });
 
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
@@ -3479,7 +3575,9 @@ fn test_create_entry(
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id: owned_agent_id.agent_id,
-        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        component_id: Some(golem_common::model::component::ComponentId(
+            uuid::Uuid::nil(),
+        )),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -4307,6 +4405,8 @@ async fn invocation_result_index_keeps_a_result_when_a_later_chunk_withdraws_its
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ),
     );
     entries.insert(
@@ -4414,6 +4514,8 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ),
     );
     entries.insert(
@@ -4432,12 +4534,14 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
         oplog_idx: OplogIndex::from_u64(8),
         invocation_results,
         pending_invocations: vec![PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             oplog_index: OplogIndex::from_u64(8),
             idempotency_key: Some(cancelled),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }],
         ..AgentStatusRecord::default()
     };
@@ -4683,6 +4787,8 @@ async fn a_background_failure_after_newer_results_is_not_answered_from_an_older_
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         )
     };
 

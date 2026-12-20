@@ -450,7 +450,6 @@ impl ApiDeploymentCommandHandler {
                 Ok((
                     k.clone(),
                     golem_common::model::mcp_deployment::McpDeploymentToolOptions {
-                        owner_component: v.owner_component.clone(),
                         security_scheme: v
                             .security_scheme
                             .as_ref()

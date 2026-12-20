@@ -676,6 +676,7 @@ fn no_recent_results() -> TestExecutorOverrides {
 
 fn create_promise(idempotency_key: InvocationId) -> AgentInvocation {
     AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key,
         method_name: "create_promise".to_string(),
         allow_streams: false,
@@ -1771,9 +1772,12 @@ async fn a_used_webhook_whose_delivery_start_was_reverted_keeps_its_refusal_afte
         TraceId::generate(),
         Vec::new(),
         Vec::new(),
+        Box::default(),
+        false,
     ))
     .await?;
     let started_at = commit(OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: reverted,
         operation: Box::new(operation),

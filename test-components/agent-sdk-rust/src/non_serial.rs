@@ -47,6 +47,9 @@ pub trait SharedTally {
     /// Waits for `release` when it is given, then panics, which traps the agent.
     async fn trap_when_released(&self, release: Option<PromiseId>) -> u64;
 
+    /// Writes `lines` numbered lines to stderr and returns `lines`.
+    fn write_stderr(&self, lines: u32) -> u32;
+
     /// Sends a `POST` to `url` and reads the response, then adds `amount` and returns the new
     /// total.
     async fn add_after_http(&self, url: String, amount: u64) -> u64;
@@ -320,6 +323,13 @@ impl SharedTally for SharedTallyImpl {
             await_promise(&release).await;
         }
         panic!("trap_when_released traps")
+    }
+
+    fn write_stderr(&self, lines: u32) -> u32 {
+        for line in 0..lines {
+            eprintln!("write_stderr line {line}");
+        }
+        lines
     }
 
     async fn add_after_http(&self, url: String, amount: u64) -> u64 {

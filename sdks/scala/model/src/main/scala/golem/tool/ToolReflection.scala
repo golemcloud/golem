@@ -104,7 +104,8 @@ object ToolReflection {
           b.stderr,
           b.result.map(r => ExtendedResultSpec(graph(r.tpe), r.doc, r.formatters, r.defaultFormatter)),
           b.errors.map(e => ExtendedErrorCase(e.name, e.doc, e.kind, e.exitCode, e.payload.map(graph))),
-          b.annotations
+          b.annotations,
+          promptHint = b.promptHint
         )
       }
       ExtendedCommandNode(

@@ -236,7 +236,7 @@ impl<Ctx: WorkerCtx> OplogProcessorPlugin for PerExecutorOplogProcessorPlugin<Ct
                         .map(|name| name.0.clone()),
                     canonical_key: worker_metadata.canonical_key.clone(),
                     constructor_parameters: worker_metadata.constructor_parameters.clone(),
-                    component_id: Some(worker_metadata.component_id.into()),
+                    component_id: worker_metadata.component_id.map(Into::into),
                     environment_id: Some(worker_metadata.environment_id.into()),
                     env: HashMap::from_iter(worker_metadata.env.iter().cloned()),
                     config: worker_metadata

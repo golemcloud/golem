@@ -94,6 +94,7 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
 
 pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
     AgentStatusRecord {
+        agent_id: status.agent_id,
         status: status.status,
         last_error_kind: status.last_error_kind,
         terminal_failure_at: status.terminal_failure_at,
@@ -621,25 +622,6 @@ impl DefaultWorkerService {
             owned_agent_id: owned_agent_id.clone(),
             fingerprint,
         }
-    }
-
-    /// Reads the cached `AgentStatusRecord` for `owned_agent_id`, if any, reassembling it from the
-    /// split hash fields (`core`, `membership`, `regions`, `updates`, `tr:{transfer_id}`,
-    /// `ts:{transfer_id}`). Returns `None` if the `core` field is missing (cache miss) or any
-    /// field cannot be deserialized in the current format (treated as a cache miss).
-    ///
-    /// `agent_mode` is `#[transient]` and not part of `core`, so the returned record carries the
-    /// `Durable` deserialization default; callers must restore it from the authoritative source.
-    pub(super) async fn read_cached_status(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
-        self.read_split_status(
-            owned_agent_id,
-            Self::status_namespace(owned_agent_id, fingerprint),
-        )
-        .await
     }
 
     /// Reads a split status record (live cache or checkpoint) from `namespace`, reassembling it

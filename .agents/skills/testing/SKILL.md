@@ -5,6 +5,8 @@ description: "Running and debugging tests in the Golem workspace. Use when writi
 
 # Testing in Golem
 
+When adding, refactoring or reviewing worker-executor tests, their test-utils helpers, or runtime hooks and instrumentation added for tests, load `writing-executor-tests` before editing. It covers authoring and readability; this skill covers test execution. Running unchanged tests does not need the authoring skill.
+
 Root-workspace Rust tests use [test-r](https://test-r.vigoo.dev). Each test crate or integration-test
 entry point using test-r must call `test_r::enable!()`, and `test_r::test` must be in lexical scope
 wherever `#[test]` is used. Separate workspaces may have their own harness setup.

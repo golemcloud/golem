@@ -3,7 +3,7 @@
 _Status: normative, frozen for protocol version 1_
 
 This document defines the public protocol used by external bridge clients and
-`golem agent invoke` for invoking stream-bearing agent methods. The key words
+`golem actor invoke` for invoking actor methods that carry streams. The key words
 MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, RECOMMENDED,
 NOT RECOMMENDED, MAY, and OPTIONAL have the meanings defined by RFC 2119 and
 RFC 8174.
@@ -39,7 +39,7 @@ Sec-WebSocket-Protocol: golem.agent-invocation.v1
 The server MUST select exactly `golem.agent-invocation.v1`. Missing or
 unsupported subprotocols fail the HTTP upgrade with error code
 `unsupported-subprotocol`. Authentication is performed before upgrade.
-Authorization for the selected application, environment, agent type, agent,
+Authorization for the selected application, environment, actor type, actor,
 and method is performed before a start is accepted. Authentication and
 authorization are repeated on every resume or takeover; an opaque protocol
 token is not an authorization capability.
@@ -192,7 +192,7 @@ Method value results carry the returned self-contained graph alongside the
 bare value as `{"graph":<SchemaGraph>,"value":<SchemaValue>}` inside the
 `result` envelope. Dynamic native-tool values use the same typed pair.
 
-Agent configuration is intentionally different: each configuration entry's
+Actor configuration works differently. Each configuration entry's
 `value` remains application JSON under the existing configuration contract.
 It is not wrapped in `kind`/`value`. Custom HTTP bodies, reflection payloads,
 and the standard Durable Streams APIs likewise keep their own application
@@ -228,7 +228,7 @@ An optional configuration entry is:
 ```
 
 `path` is a non-empty array of non-empty UTF-8 strings. `value` is a normalized
-JSON value under the existing agent-configuration contract. Configuration
+JSON value under the actor configuration contract. Configuration
 must not contain stream references.
 
 ### 4.3 Stream mapping
@@ -682,7 +682,7 @@ Session fields:
 | --- | --- |
 | 16 | application identity UTF-8 |
 | 17 | environment identity UTF-8 |
-| 18 | agent identity UTF-8 |
+| 18 | actor identity encoded as UTF-8 |
 | 19 | invocation idempotency key UTF-8 |
 | 20 | logical invocation UUID |
 | 21 | attachment UUID |
@@ -748,7 +748,7 @@ The v1 code set is frozen:
 | `unsupported-subprotocol` | required WebSocket subprotocol missing or unsupported |
 | `authentication-failed` | bearer authentication failed |
 | `unauthorized` | authenticated principal lacks permission or differs from token binding |
-| `not-found` | selected public application/environment/type/agent/method does not exist |
+| `not-found` | selected public application/environment/type/actor/method does not exist |
 | `validation-error` | selector, config, or value violates its public schema |
 | `unsupported-value` | capability, future, or other value cannot cross this boundary |
 | `malformed-message` | invalid UTF-8, JSON, binary envelope, duplicate/unknown field, or canonical form |
@@ -770,7 +770,7 @@ The v1 code set is frozen:
 | `resource-exhausted` | a frozen protocol or configured account/session resource limit was exceeded |
 | `producer-error` | output producer terminated one stream with an application error |
 | `invocation-failed` | invocation failed after acceptance |
-| `routing-miss` | the agent's shard is moving between executors; `retryable` is `true` and a new attempt reaches its owner |
+| `routing-miss` | the actor's shard is moving between executors; `retryable` is `true` and a new attempt reaches its owner |
 | `internal-error` | safe, non-sensitive internal failure |
 
 Handshake failures use the existing public HTTP error envelope. Before

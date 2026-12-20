@@ -62,8 +62,8 @@ use golem_common::model::filesystem::{
     FileReadMode, FileReadSource, validate_file_read_path,
 };
 use golem_common::model::oplog::{
-    OplogCursor, OplogIndex, OplogScan, OplogScanAllowance, PublicOplogEntryWithIndex,
-    PublicOplogPageEntry,
+    OplogCursor, OplogIndex, OplogRevisionScan, OplogScan, OplogScanAllowance,
+    PublicOplogEntryRead, PublicOplogEntryWithIndex, PublicOplogPageEntry,
 };
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
@@ -597,10 +597,61 @@ where
 #[derive(Clone, Debug)]
 pub struct ExistingAgent {
     pub metadata: AgentMetadataDto,
-    pub component_id: ComponentId,
+    pub component_id: Option<ComponentId>,
+    pub standalone_tool: Option<golem_common::model::oplog::StandaloneToolInvocation>,
+    pub standalone_tool_input: Option<AcceptedToolInput>,
     /// The index of the latest oplog entry other than an invocation settlement.
     pub state_oplog_index: OplogIndex,
     pub retained_start: Option<OplogIndex>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcceptedToolInput {
+    pub input: golem_common::schema::TypedSchemaValue,
+    pub stdin: bool,
+}
+
+impl ExistingAgent {
+    pub(crate) fn set_standalone_tool_input(
+        &mut self,
+        evidence: Option<workerexecutor::v1::StandaloneToolInput>,
+    ) -> Result<(), String> {
+        self.standalone_tool_input = match evidence {
+            None => None,
+            Some(evidence) => {
+                let pin = self
+                    .standalone_tool
+                    .as_ref()
+                    .ok_or("accepted tool input has no standalone pin")?;
+                if evidence.agent_id != Some(self.metadata.agent_id.into())
+                    || evidence.environment_id != Some(self.metadata.environment_id.into())
+                    || evidence.agent_fingerprint != Some(self.metadata.fingerprint.0.into())
+                    || evidence.invocation_id != Some(pin.invocation_id.0.into())
+                {
+                    return Err("accepted tool input does not belong to this owner, incarnation and invocation".into());
+                }
+                Some(AcceptedToolInput {
+                    input: evidence
+                        .input
+                        .ok_or("accepted tool input is missing")?
+                        .try_into()?,
+                    stdin: evidence.stdin,
+                })
+            }
+        };
+        Ok(())
+    }
+
+    pub fn agent_component_id(&self) -> WorkerResult<ComponentId> {
+        if self.standalone_tool.is_some() {
+            return Err(WorkerServiceError::TypeChecker(
+                "standalone tools require tool management, not component-agent management".into(),
+            ));
+        }
+        self.component_id.ok_or_else(|| {
+            WorkerServiceError::Internal("Component-agent metadata has no component".into())
+        })
+    }
 }
 
 impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAgent {
@@ -609,14 +660,13 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAg
     fn try_from(
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
     ) -> Result<Self, Self::Error> {
-        let component_id = metadata
-            .component_id
-            .ok_or("Missing component_id in agent metadata")?
-            .try_into()?;
+        let component_id = metadata.component_id.map(TryInto::try_into).transpose()?;
         let state_oplog_index = OplogIndex::from_u64(metadata.state_oplog_idx);
         Ok(Self {
             metadata: metadata.try_into()?,
             component_id,
+            standalone_tool: None,
+            standalone_tool_input: None,
             state_oplog_index,
             retained_start: None,
         })
@@ -669,6 +719,7 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -685,6 +736,7 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)>;
@@ -737,6 +789,25 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         environment_id: EnvironmentId,
         include_retained_start: bool,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<ExistingAgent> {
+        self.get_metadata_with_tool_input(
+            agent_id,
+            environment_id,
+            include_retained_start,
+            None,
+            auth_ctx,
+        )
+        .await
+    }
+
+    /// Requests accepted input only after the service proves the exact invocation's starter.
+    async fn get_metadata_with_tool_input(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+        include_retained_start: bool,
+        accepted_tool_input: Option<(AgentFingerprint, golem_common::model::InvocationId)>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ExistingAgent>;
 
@@ -826,18 +897,22 @@ pub trait WorkerClient: Send + Sync {
     ) -> Result<GetOplogResponse, WorkerServiceError>;
 
     /// Reads one oplog entry in full. The executor streams the entry in chunks, so the entry
-    /// can be larger than the gRPC message size limit. `claims` is as for
-    /// [`WorkerClient::get_oplog`].
+    /// can be larger than the gRPC message size limit. Without `component_revision`, the
+    /// executor scans for the revision from `revision_scan`, or else from the retained start,
+    /// within `allowance` or else its configured allowance, and gives no entry when the scan
+    /// spends it. `claims` is as for [`WorkerClient::get_oplog`].
     async fn get_oplog_entry(
         &self,
         agent_id: &AgentId,
         oplog_index: OplogIndex,
         component_revision: Option<ComponentRevision>,
+        revision_scan: Option<OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
-    ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError>;
+    ) -> Result<PublicOplogEntryRead, WorkerServiceError>;
 
     /// Lists the node at `path` of the agent in `mode`, as a file read in that mode finds the
     /// files, and gives where the listing found them.
@@ -977,6 +1052,7 @@ pub trait WorkerClient: Send + Sync {
         account_id: AccountId,
         auth_ctx: AuthCtx,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
         requires_own_record: bool,
@@ -1428,6 +1504,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -1456,6 +1533,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         invocation_context: invocation_context.clone(),
                         idempotency_key: idempotency_key.clone().map(Into::into),
                         invocation: invocation.clone(),
+                        ancestors: ancestors.clone(),
                         freshness_disposition: match freshness_disposition {
                             InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
                             InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
@@ -1489,6 +1567,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)> {
@@ -1523,6 +1602,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             idempotency_key: Some(idempotency_key.clone().into()),
                             freshness_disposition: 0,
                             invocation: invocation.clone(),
+                            ancestors: ancestors.clone(),
                         }),
                     )
                 },
@@ -1775,11 +1855,12 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         Ok(())
     }
 
-    async fn get_metadata(
+    async fn get_metadata_with_tool_input(
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
         include_retained_start: bool,
+        accepted_tool_input: Option<(AgentFingerprint, golem_common::model::InvocationId)>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ExistingAgent> {
         let agent_id = *agent_id;
@@ -1794,6 +1875,10 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         include_retained_start,
+                        accepted_tool_input: accepted_tool_input.map(|(fingerprint, invocation_id)| workerexecutor::v1::AcceptedToolInputRequest {
+                            agent_fingerprint: Some(fingerprint.0.into()),
+                            invocation_id: Some(invocation_id.0.into()),
+                        }),
                     }
                 ))
             },
@@ -1803,11 +1888,39 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         result:
                         Some(workerexecutor::v1::get_agent_metadata_response::Result::Success(metadata)),
                         retained_start,
+                        standalone_tool,
+                        standalone_tool_input,
                     } => {
                         let mut existing: ExistingAgent = metadata
                             .try_into()
                             .map_err(|err: String| ResponseMapResult::Other(WorkerServiceError::Internal(err)))?;
                         existing.retained_start = retained_start.map(OplogIndex::from_u64);
+                        existing.standalone_tool = standalone_tool
+                            .map(|bytes| golem_common::serialization::deserialize(&bytes))
+                            .transpose()
+                            .map_err(|error| ResponseMapResult::Other(WorkerServiceError::Internal(
+                                format!("Invalid standalone tool pin in agent metadata: {error}")
+                            )))?;
+                        if let Some(pin) = &existing.standalone_tool {
+                            pin.validate_owner(agent_id, environment_id, existing.component_id)
+                                .map_err(|error| ResponseMapResult::Other(WorkerServiceError::Internal(error)))?;
+                        } else if existing.component_id.is_none() {
+                            return Err(ResponseMapResult::Other(WorkerServiceError::Internal(
+                                "Agent metadata has neither a component nor a standalone tool pin".into()
+                            )));
+                        }
+                        if existing.metadata.agent_id != agent_id || existing.metadata.environment_id != environment_id {
+                            return Err(ResponseMapResult::Other(WorkerServiceError::Internal("Agent metadata does not match the requested owner".into())));
+                        }
+                        existing.set_standalone_tool_input(standalone_tool_input)
+                            .map_err(|error| ResponseMapResult::Other(WorkerServiceError::Internal(error)))?;
+                        if let Some((fingerprint, invocation_id)) = accepted_tool_input {
+                            if existing.metadata.fingerprint != fingerprint || existing.standalone_tool.as_ref().map(|pin| pin.invocation_id) != Some(invocation_id) {
+                                return Err(ResponseMapResult::Other(WorkerServiceError::AgentNotFound(agent_id)));
+                            }
+                        } else if existing.standalone_tool_input.is_some() {
+                            return Err(ResponseMapResult::Other(WorkerServiceError::Internal("Unrequested accepted tool input evidence".into())));
+                        }
                         Ok(existing)
                     }
                     workerexecutor::v1::GetAgentMetadataResponse {
@@ -2158,11 +2271,13 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         oplog_index: OplogIndex,
         component_revision: Option<ComponentRevision>,
+        revision_scan: Option<OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
         claims: ClaimVisibility,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
-    ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError> {
+    ) -> Result<PublicOplogEntryRead, WorkerServiceError> {
         let _admission = self
             .oplog_entry_reads
             .acquire()
@@ -2181,6 +2296,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     component_revision: component_revision.map(Into::into),
                     claims: claims.to_protobuf(),
                     expected_fingerprint: Some(expected_fingerprint.0.into()),
+                    revision_scan: revision_scan.map(Into::into),
+                    scan_allowance: allowance.map(Into::into),
                 };
                 Box::pin(async move {
                     use workerexecutor::v1::get_oplog_entry_response::Result as Frame;
@@ -2189,29 +2306,51 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         .get_oplog_entry(request)
                         .await?
                         .into_inner();
+                    let mut scan = None;
                     let mut encoded = Vec::new();
                     while let Some(response) = stream.message().await? {
                         match response.result {
+                            Some(Frame::Scan(frame)) => scan = Some(frame),
                             Some(Frame::Chunk(chunk)) => encoded.extend(chunk),
                             Some(Frame::Failure(error)) => return Ok(Err(error)),
                             None => return Err(Status::internal("Empty oplog entry response")),
                         }
                     }
-                    Ok(Ok(encoded))
+                    let scan =
+                        scan.ok_or_else(|| Status::internal("Oplog entry response without scan"))?;
+                    Ok(Ok((scan, encoded)))
                 })
             },
             |result| match result {
-                Ok(encoded) => {
-                    let entry: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex =
-                        prost::Message::decode(encoded.as_slice()).map_err(|err| {
-                            WorkerExecutorError::unknown(format!(
-                                "Failed to decode oplog entry: {err}"
-                            ))
-                        })?;
-                    drop(encoded);
-                    Ok(entry.try_into().map_err(|err| {
-                        WorkerExecutorError::unknown(format!("Unexpected oplog entry: {err}"))
-                    })?)
+                Ok((scan, encoded)) => {
+                    let unexpected = |err: String| {
+                        WorkerExecutorError::unknown(format!("Unexpected oplog entry read: {err}"))
+                    };
+                    let entry = if encoded.is_empty() {
+                        None
+                    } else {
+                        let entry: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex =
+                            prost::Message::decode(encoded.as_slice()).map_err(|err| {
+                                WorkerExecutorError::unknown(format!(
+                                    "Failed to decode oplog entry: {err}"
+                                ))
+                            })?;
+                        drop(encoded);
+                        Some(PublicOplogEntryWithIndex::try_from(entry).map_err(unexpected)?)
+                    };
+                    Ok(PublicOplogEntryRead {
+                        entry,
+                        revision_scan: scan
+                            .revision_scan
+                            .ok_or("Missing revision_scan field".to_string())
+                            .and_then(TryInto::try_into)
+                            .map_err(unexpected)?,
+                        scan: scan
+                            .scan
+                            .ok_or("Missing scan field".to_string())
+                            .and_then(TryInto::try_into)
+                            .map_err(unexpected)?,
+                    })
                 }
                 Err(error) => Err(error.into()),
             },
@@ -3112,6 +3251,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         account_id: AccountId,
         auth_ctx: AuthCtx,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
         requires_own_record: bool,
@@ -3177,6 +3317,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         scope_card: scope_card.clone(),
                         origin_invocation: None,
                         external_tool: None,
+                        ancestors: ancestors.clone(),
                     };
                     target.apply(&mut start);
                     let accepted = attempt_acceptance.clone();
@@ -5109,10 +5250,32 @@ mod rejection_mapping_tests {
                 }
                 .try_into()
                 .unwrap();
-            let frame = GetOplogEntryResponse {
-                result: Some(Frame::Chunk(prost::Message::encode_to_vec(&entry))),
+            let scan = golem_api_grpc::proto::golem::workerexecutor::v1::OplogEntryScan {
+                revision_scan: Some(golem_api_grpc::proto::golem::worker::OplogRevisionScan {
+                    next_oplog_index: request.oplog_index,
+                    component_revision: 0,
+                }),
+                scan: Some(golem_api_grpc::proto::golem::worker::OplogScan {
+                    limit: Some(golem_api_grpc::proto::golem::worker::OplogScanAllowance {
+                        entries: 1,
+                        millis: 1,
+                    }),
+                    charged_entries: 0,
+                    charged_millis: 0,
+                    exhausted: false,
+                }),
             };
-            Ok(Response::new(Box::pin(futures::stream::iter([Ok(frame)]))))
+            let frames = [
+                GetOplogEntryResponse {
+                    result: Some(Frame::Scan(scan)),
+                },
+                GetOplogEntryResponse {
+                    result: Some(Frame::Chunk(prost::Message::encode_to_vec(&entry))),
+                },
+            ];
+            Ok(Response::new(Box::pin(futures::stream::iter(
+                frames.map(Ok),
+            ))))
         }
 
         async fn invoke_agent_session(
@@ -5727,6 +5890,7 @@ mod rejection_mapping_tests {
                 Caller::anonymous().into(),
                 None,
                 None,
+                None,
                 false,
             )
             .await
@@ -5943,6 +6107,7 @@ mod rejection_mapping_tests {
                 caller: None,
                 auth_ctx: Some(AuthCtx::System.into()),
                 operation: operation as i32,
+                ancestors: None,
             };
             let error = client.invocation_handle(request.clone()).await.unwrap_err();
             if routing_error {
@@ -6079,6 +6244,8 @@ mod rejection_mapping_tests {
                 .get_oplog_entry(
                     &agent_id,
                     OplogIndex::INITIAL,
+                    None,
+                    None,
                     None,
                     ClaimVisibility::Hidden,
                     environment_id,
@@ -6274,6 +6441,7 @@ mod rejection_mapping_tests {
                     Caller::anonymous().into(),
                     None,
                     None,
+                    None,
                 )
             };
 
@@ -6348,13 +6516,15 @@ mod rejection_mapping_tests {
                         &agent_id,
                         OplogIndex::from_u64(oplog_index),
                         None,
+                        None,
+                        None,
                         ClaimVisibility::Hidden,
                         EnvironmentId::new(),
                         golem_common::model::AgentFingerprint(uuid::Uuid::new_v4()),
                         AuthCtx::System,
                     )
                     .await
-                    .map(|entry| entry.oplog_index)
+                    .map(|read| read.entry.unwrap().oplog_index)
             })
         };
         let wait_for_calls = |expected: usize| {

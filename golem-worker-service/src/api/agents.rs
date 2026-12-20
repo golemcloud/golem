@@ -9,7 +9,6 @@ use crate::service::worker::WorkerService;
 use golem_common::base_model::api;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::component::ComponentId;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_session_public::{
@@ -425,7 +424,7 @@ impl AgentsApi {
         })
     }
 
-    /// Invoke a tool on an existing agent or a fresh component baseline owner
+    /// Invoke a tool declaration on an existing agent or as a standalone invocation
     ///
     /// Uses normal invocation permissions, queueing and idempotency. Byte stdin, stdout and stderr
     /// require an attached invocation session rather than this scalar endpoint.
@@ -469,7 +468,7 @@ impl AgentsApi {
         })
     }
 
-    /// Return the effective definition of a tool bound to an existing agent or component baseline.
+    /// Return the effective declaration of a standalone tool or a tool on an existing host agent.
     #[oai(
         path = "/:environment_id/describe-tool",
         method = "post",
@@ -614,8 +613,8 @@ pub enum InvokeAgentResponse {
 pub enum InvokeToolResponse {
     /// An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
     /// paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
-    /// resolves. A lookup carries neither. The ID of a standalone tool invocation, which runs on
-    /// a fresh owner, cannot be read through the invocation endpoints.
+    /// resolves. A lookup carries neither. Both hosted and standalone tool invocations can be
+    /// read through the invocation endpoints.
     #[oai(status = 200)]
     Ok(
         Json<NativeToolInvocationResponse>,
@@ -660,15 +659,13 @@ pub struct AgentInvocationResult {
     pub background_failure: Option<InvocationFailure>,
 }
 
-/// Select exactly one target: `agentId` for an existing real owner, or `componentId`
-/// for a fresh owner using that deployed component's baseline without constructing an agent.
+/// Select an existing host with `agentId`, or omit it for a standalone declaration owner.
 /// Standalone component and host tools use durable owners. Input is required.
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
-#[oai(rename_all = "camelCase")]
-#[serde(rename_all = "camelCase")]
+#[oai(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeToolInvocationRequest {
     pub agent_id: Option<AgentId>,
-    pub component_id: Option<ComponentId>,
     pub tool_name: String,
     pub command_path: Vec<String>,
     pub input: Option<ExternalTypedSchemaValue>,
@@ -682,11 +679,10 @@ pub struct NativeToolInvocationRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
-#[oai(rename_all = "camelCase")]
-#[serde(rename_all = "camelCase")]
+#[oai(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeToolDescribeRequest {
     pub agent_id: Option<AgentId>,
-    pub component_id: Option<ComponentId>,
     pub tool_name: String,
 }
 
@@ -695,7 +691,7 @@ pub struct NativeToolDescribeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct NativeToolDefinition {
     pub definition: Tool,
-    pub component_revision: ComponentRevision,
+    pub component_revision: Option<ComponentRevision>,
     pub deployment_revision: golem_common::model::deployment::DeploymentRevision,
 }
 

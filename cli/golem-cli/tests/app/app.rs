@@ -2134,6 +2134,7 @@ fn echo_tool() -> Tool {
                 globals: Globals::default(),
                 subcommands: vec![],
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals {
                         fixed: vec![Positional {
                             name: "message".to_string(),
@@ -8472,6 +8473,10 @@ async fn manifest_plugins_install_on_deploy_and_uninstall_when_removed(_tracing:
             formatdoc! {"
                 manifestVersion: {MANIFEST_VERSION}
                 app: {app_name}
+                tools:
+                  bash:
+                    release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: \"{bash_version}\" }}
+                    filesystemAccess: allowed
                 environments:
                   local:
                     server: local
@@ -8482,7 +8487,10 @@ async fn manifest_plugins_install_on_deploy_and_uninstall_when_removed(_tracing:
                 agents:
                   CounterAgent:
                     plugins: {plugins}
-            ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+            ",
+                MANIFEST_VERSION = versions::sdk::MANIFEST,
+                bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
+            },
         )
         .unwrap();
     };
@@ -8514,8 +8522,12 @@ async fn manifest_plugins_install_on_deploy_and_uninstall_when_removed(_tracing:
     assert_eq!(plugins[0]["pluginName"], "golem-otlp-exporter");
     assert_eq!(plugins[0]["installationName"], "export-telemetry");
     assert_eq!(plugins[0]["pluginVersion"], version.as_str());
+    // Each installation parameter is a JSON-encoded value of the declared config type.
+    let endpoint = plugins[0]["parameters"]["endpoint"]
+        .as_str()
+        .expect("installation parameters are strings");
     assert_eq!(
-        plugins[0]["parameters"]["endpoint"],
+        serde_json::from_str::<serde_json::Value>(endpoint).unwrap(),
         "http://127.0.0.1:4318"
     );
 
@@ -8715,6 +8727,11 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
 
             app: test-app-reset-incompatible
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8728,7 +8745,8 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
                 config:
                   value: 1
             "#,
-            MANIFEST_VERSION = versions::sdk::MANIFEST
+            MANIFEST_VERSION = versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
         },
     )
     .unwrap();
@@ -8803,6 +8821,11 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
 
             app: test-app-reset-incompatible
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8820,7 +8843,8 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
                 secret: first
                 apiKey: stable
             "#,
-            MANIFEST_VERSION = versions::sdk::MANIFEST
+            MANIFEST_VERSION = versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
         },
     )
     .unwrap();
@@ -8877,6 +8901,11 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
 
             app: test-app-reset-incompatible
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8894,7 +8923,8 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
                 secret: 42
                 apiKey: "{{{{ GOLEM_TEST_RESET_UNSET_API_KEY }}}}"
             "#,
-            MANIFEST_VERSION = versions::sdk::MANIFEST
+            MANIFEST_VERSION = versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
         },
     )
     .unwrap();

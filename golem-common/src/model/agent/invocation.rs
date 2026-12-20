@@ -15,6 +15,7 @@
 use desert_rust::BinaryCodec;
 
 use super::{AgentMethodInput, InvocationOperation, InvocationStatus, TypedAgentConfigEntry};
+use crate::base_model::InvocationAncestors;
 use crate::base_model::caller::Caller;
 use crate::model::account::AccountId;
 use crate::model::card::ScopeCard;
@@ -57,6 +58,8 @@ pub enum AgentInvocation {
         idempotency_key: InvocationId,
         input: SchemaValue,
         invocation_context: InvocationContextStack,
+        /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
+        ancestors: InvocationAncestors,
         caller: Caller,
     },
     AgentMethod {
@@ -65,6 +68,8 @@ pub enum AgentInvocation {
         input: AgentMethodInput,
         allow_streams: bool,
         invocation_context: InvocationContextStack,
+        /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
+        ancestors: InvocationAncestors,
         caller: Caller,
         scope_card: Option<ScopeCard>,
     },
@@ -78,6 +83,8 @@ pub enum AgentInvocation {
         stderr: bool,
         activation: Box<ToolActivationSnapshot>,
         invocation_context: InvocationContextStack,
+        /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
+        ancestors: InvocationAncestors,
         caller: Caller,
         scope_card: Option<ScopeCard>,
         env_overlay: EnvOverlay,
@@ -957,6 +964,7 @@ impl AgentInvocation {
         idempotency_key: InvocationId,
         payload: AgentInvocationPayload,
         invocation_context: InvocationContextStack,
+        ancestors: InvocationAncestors,
     ) -> Self {
         match payload {
             AgentInvocationPayload::ManualUpdate {
@@ -971,6 +979,7 @@ impl AgentInvocation {
                     idempotency_key,
                     input,
                     invocation_context,
+                    ancestors,
                     caller,
                 }
             }
@@ -986,6 +995,7 @@ impl AgentInvocation {
                 input,
                 allow_streams,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
             },
@@ -1010,6 +1020,7 @@ impl AgentInvocation {
                 stderr,
                 activation,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
                 env_overlay,
@@ -1054,7 +1065,14 @@ impl AgentInvocation {
         }
     }
 
-    pub fn into_parts(self) -> (InvocationId, AgentInvocationPayload, InvocationContextStack) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        InvocationId,
+        AgentInvocationPayload,
+        InvocationContextStack,
+        InvocationAncestors,
+    ) {
         match self {
             Self::ManualUpdate {
                 target_revision,
@@ -1066,16 +1084,19 @@ impl AgentInvocation {
                     requester,
                 },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
             Self::AgentInitialization {
                 idempotency_key,
                 input,
                 invocation_context,
+                ancestors,
                 caller,
             } => (
                 idempotency_key,
                 AgentInvocationPayload::AgentInitialization { input, caller },
                 invocation_context,
+                ancestors,
             ),
             Self::AgentMethod {
                 idempotency_key,
@@ -1083,6 +1104,7 @@ impl AgentInvocation {
                 input,
                 allow_streams,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
             } => (
@@ -1095,6 +1117,7 @@ impl AgentInvocation {
                     scope_card,
                 },
                 invocation_context,
+                ancestors,
             ),
             Self::ExternalTool {
                 idempotency_key,
@@ -1106,6 +1129,7 @@ impl AgentInvocation {
                 stderr,
                 activation,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
                 env_overlay,
@@ -1124,6 +1148,7 @@ impl AgentInvocation {
                     env_overlay,
                 },
                 invocation_context,
+                ancestors,
             ),
             Self::LoadSnapshot {
                 idempotency_key,
@@ -1133,6 +1158,7 @@ impl AgentInvocation {
                 idempotency_key,
                 AgentInvocationPayload::LoadSnapshot { snapshot, caller },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
             Self::SaveSnapshot {
                 idempotency_key,
@@ -1141,6 +1167,7 @@ impl AgentInvocation {
                 idempotency_key,
                 AgentInvocationPayload::SaveSnapshot { caller },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
             Self::ProcessOplogEntries {
                 idempotency_key,
@@ -1161,6 +1188,7 @@ impl AgentInvocation {
                     caller,
                 },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
             Self::WebhookDelivery {
                 idempotency_key,
@@ -1177,6 +1205,7 @@ impl AgentInvocation {
                     caller,
                 },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
         }
     }
@@ -1224,6 +1253,16 @@ impl AgentInvocation {
                 invocation_context, ..
             } => invocation_context.clone(),
             _ => InvocationContextStack::fresh(),
+        }
+    }
+
+    /// The call-tree ancestry of the invocation. Work that Golem starts itself has none.
+    pub fn ancestors(&self) -> InvocationAncestors {
+        match self {
+            Self::AgentInitialization { ancestors, .. }
+            | Self::AgentMethod { ancestors, .. }
+            | Self::ExternalTool { ancestors, .. } => ancestors.clone(),
+            _ => InvocationAncestors::default(),
         }
     }
 
@@ -1310,6 +1349,11 @@ pub struct PendingInvocationRef {
     pub manual_update_target_revision: Option<ComponentRevision>,
     /// What the invocation runs. `None` for a manual update.
     pub operation: Option<InvocationOperation>,
+    /// The invocations of this agent that the request's call tree lists: the subset of its
+    /// [`InvocationAncestors`] that names the agent holding the pending entry.
+    pub ancestors_here: std::collections::BTreeSet<crate::base_model::AncestorInvocation>,
+    /// Whether the caller that appended the entry waits for its result. A trigger does not.
+    pub caller_waits: bool,
 }
 
 impl PendingInvocationRef {
@@ -1337,7 +1381,8 @@ mod request_equality_tests {
     use crate::model::entity::FilesystemCapability;
     use crate::model::json::NormalizedJsonValue;
     use crate::model::tool::{
-        CompiledToolBinding, ToolBindingOwner, ToolFilesystemAccess, ToolRegistration, ToolSource,
+        CompiledToolBinding, ToolBindingOwner, ToolDeclarationConfig, ToolFilesystemAccess,
+        ToolRegistration, ToolSource,
     };
     use crate::schema::tool::{CommandTree, Tool};
     use crate::schema::{SchemaGraph, SchemaType, UnionValuePayload, VariantValuePayload};
@@ -1358,7 +1403,10 @@ mod request_equality_tests {
             stdout: false,
             stderr: false,
             activation: Box::new(ToolActivationSnapshot {
+                declaration_revision: crate::model::tool::ToolDeclarationRevision::INITIAL,
                 registered_tool: ToolRegistration {
+                    shell: false,
+                    name: tool_name.clone(),
                     deployment_revision: DeploymentRevision::INITIAL,
                     release_id: None,
                     definition: Tool {
@@ -1368,13 +1416,18 @@ mod request_equality_tests {
                         commands: CommandTree { nodes: Vec::new() },
                         schema: SchemaGraph::empty(),
                     },
-                    provision: Default::default(),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: Default::default(),
+                        binding: Default::default(),
+                        initial_permissions: Default::default(),
+                    },
                     source: source.clone(),
                     owner_account_id: Default::default(),
                     owner_account_email: "owner@example.com".into(),
                     metadata_version: String::new(),
                     metadata_digest: Default::default(),
-                    component_bindings: Default::default(),
+                    initial_card: None,
                 },
                 binding: CompiledToolBinding {
                     deployment_revision: DeploymentRevision::INITIAL,

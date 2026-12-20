@@ -176,7 +176,7 @@ async fn published_fork_reconciles_after_advancing_but_never_matches_another_req
             AgentMetadata {
                 standalone_tool: None,
                 agent_id: target.agent_id,
-                component_id: ComponentId(Uuid::from_u128(2)),
+                component_id: Some(ComponentId(Uuid::from_u128(2))),
                 agent_type_name: None,
                 canonical_key: None,
                 constructor_parameters: None,
@@ -207,7 +207,7 @@ async fn published_fork_reconciles_after_advancing_but_never_matches_another_req
             golem_common::model::oplog::CreateParameters {
                 standalone_tool: None,
                 agent_id: target.agent_id,
-                component_id: ComponentId(Uuid::from_u128(2)),
+                component_id: Some(ComponentId(Uuid::from_u128(2))),
                 agent_type_name: None,
                 canonical_key: None,
                 constructor_parameters: None,

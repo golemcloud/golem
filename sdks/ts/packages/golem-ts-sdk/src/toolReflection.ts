@@ -64,6 +64,7 @@ export interface ToolArgument {
   readonly required: boolean;
   readonly default?: SchemaValue;
   readonly optionalCarrier?: true;
+  readonly envVar?: string;
   readonly schema: SchemaRef;
 }
 
@@ -87,6 +88,7 @@ export class ToolCommand {
   readonly name: string;
   readonly aliases: readonly string[];
   readonly doc: Doc;
+  readonly promptHint?: string;
   readonly inputSchema?: SchemaRef;
   readonly arguments: readonly ToolArgument[];
   readonly constraints: readonly Constraint[];
@@ -114,6 +116,7 @@ export class ToolCommand {
     this.name = node.name;
     this.aliases = Object.freeze([...node.aliases]);
     this.doc = node.doc;
+    this.promptHint = body?.promptHint;
     this.children = Object.freeze([...children]);
     const globals = [
       ...node.globals.options.map((option) => optionArgument(option, graph, typeAt)),
@@ -600,6 +603,7 @@ function optionArgument(
       return defaultValue === undefined ? undefined : cloneSchemaValue(defaultValue);
     },
     optionalCarrier: optional ? (true as const) : undefined,
+    envVar: option.envVar,
     schema: SchemaRef.fromImmutableGraph(graph, optional ? optionalRoot(graph, root) : root),
   });
 }
@@ -642,6 +646,7 @@ function flagArgument(
     short: flag.short,
     required: false,
     default: defaultValue,
+    envVar: flag.envVar,
     schema: SchemaRef.fromImmutableGraph(
       graph,
       flag.shape.tag === 'bool-flag' ? t.bool() : t.u32(),

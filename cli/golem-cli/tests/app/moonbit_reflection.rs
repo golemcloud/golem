@@ -1,6 +1,7 @@
 use crate::Tracing;
 use crate::app::{TestContext, cmd, flag};
 use golem_cli::{fs, versions};
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use indoc::{formatdoc, indoc};
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
@@ -31,11 +32,13 @@ async fn deployed_moonbit_reflection_context() -> TestContext {
             dir: .
             templates: moonbit
         tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+            filesystemAccess: allowed
           reflection-conformance: {{}}
         agents:
           ReflectionCaller:
-            tools:
-              reflection-conformance: {{}}
+            tools: [reflection-conformance]
     "#, version = versions::sdk::MANIFEST},
     )
     .unwrap();

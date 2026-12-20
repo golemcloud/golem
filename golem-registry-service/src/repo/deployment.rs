@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::agent_secret::DbAgentSecretRepo;
+use super::card::DbCardRepo;
 use super::model::BindFields;
 use super::model::agent_secrets::AgentSecretRepoError;
 use super::model::deployment::{
@@ -39,6 +40,7 @@ use super::retry_policy::DbRetryPolicyRepo;
 use super::tool_middleware_release::{DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepoError};
 use super::tool_release::{DbToolReleaseRepo, ToolReleaseRepoError};
 use crate::repo::model::audit::RevisionAuditFields;
+use crate::repo::model::card::{CardRecord, CardRepoError};
 use crate::repo::model::component::ComponentRevisionIdentityRecord;
 use crate::repo::model::deployment::{
     CurrentDeploymentRevisionRecord, DeployRepoError, DeployedDeploymentIdentity,
@@ -55,6 +57,8 @@ use conditional_trait_gen::trait_gen;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use golem_common::model::agent::schema_evolution::constructor_key_schema;
+use golem_common::model::card::{PolymorphicCard, StoredCard, ToolInvocation};
+use golem_common::model::environment::EnvironmentIdentity;
 use golem_common::model::mcp_import::McpImportCredential;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
@@ -67,11 +71,10 @@ use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::tool_invocation::{
     ImportedToolInvocation, ToolTypeIdAllocation, evaluate_tool_type_id,
 };
-use golem_service_base::model::component::Component;
 use golem_service_base::repo::{BindingsStack, Blob, RepoError, RepoResult, ResultExt};
 use indoc::{formatdoc, indoc};
 use sqlx::{Database, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use tap::Pipe;
 use tracing::{Instrument, Span, info_span};
@@ -85,7 +88,8 @@ pub trait DeploymentRepo: Send + Sync {
     async fn allocate_imported_tool_type_id(
         &self,
         invocation: &ImportedToolInvocation,
-        component: &Component,
+        identity: &EnvironmentIdentity,
+        actual: &ToolInvocation,
         auth: &AuthCtx,
         expected_epoch: i64,
     ) -> Result<ToolTypeIdAllocation, DeployRepoError>;
@@ -221,6 +225,14 @@ pub trait DeploymentRepo: Send + Sync {
         tool_name: &str,
     ) -> RepoResult<Option<DeploymentRegisteredToolRecord>>;
 
+    /// Reads a declaration revision with its first deployment's context.
+    async fn get_tool_declaration_revision(
+        &self,
+        environment_id: Uuid,
+        tool_name: &str,
+        declaration_revision_id: i64,
+    ) -> RepoResult<Option<DeploymentRegisteredToolRecord>>;
+
     async fn list_deployment_registered_tools(
         &self,
         environment_id: Uuid,
@@ -348,12 +360,13 @@ impl<Repo: DeploymentRepo> DeploymentRepo for LoggedDeploymentRepo<Repo> {
     async fn allocate_imported_tool_type_id(
         &self,
         invocation: &ImportedToolInvocation,
-        component: &Component,
+        identity: &EnvironmentIdentity,
+        actual: &ToolInvocation,
         auth: &AuthCtx,
         expected_epoch: i64,
     ) -> Result<ToolTypeIdAllocation, DeployRepoError> {
         self.repo
-            .allocate_imported_tool_type_id(invocation, component, auth, expected_epoch)
+            .allocate_imported_tool_type_id(invocation, identity, actual, auth, expected_epoch)
             .instrument(Self::span_env(invocation.environment_id.0))
             .await
     }
@@ -644,6 +657,17 @@ impl<Repo: DeploymentRepo> DeploymentRepo for LoggedDeploymentRepo<Repo> {
             .await
     }
 
+    async fn get_tool_declaration_revision(
+        &self,
+        environment_id: Uuid,
+        tool_name: &str,
+        declaration_revision_id: i64,
+    ) -> RepoResult<Option<DeploymentRegisteredToolRecord>> {
+        self.repo
+            .get_tool_declaration_revision(environment_id, tool_name, declaration_revision_id)
+            .await
+    }
+
     async fn list_deployment_registered_tools(
         &self,
         environment_id: Uuid,
@@ -915,7 +939,8 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
     async fn allocate_imported_tool_type_id(
         &self,
         invocation: &ImportedToolInvocation,
-        component: &Component,
+        identity: &EnvironmentIdentity,
+        actual: &ToolInvocation,
         auth: &AuthCtx,
         expected_epoch: i64,
     ) -> Result<ToolTypeIdAllocation, DeployRepoError> {
@@ -925,12 +950,13 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
             .await?
         {
             let (_, _, id) = row.into_model()?;
-            return evaluate_tool_type_id(invocation, component, auth, id)
+            return evaluate_tool_type_id(invocation, identity, actual, auth, id)
                 .await
                 .map_err(|error| anyhow::anyhow!(error).into());
         }
         let invocation = invocation.clone();
-        let component = component.clone();
+        let identity = identity.clone();
+        let actual = actual.clone();
         let auth = auth.clone();
         self.with_tx_err("allocate_imported_tool_type_id", |tx| {
             async move {
@@ -961,7 +987,7 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
                     None => type_ids::allocate_type_ids(&stored, [key.clone()])
                         .map_err(|_| DeployRepoError::TypeIdSpaceExhausted)?[&key],
                 };
-                let decision = evaluate_tool_type_id(&invocation, &component, &auth, id).await.map_err(anyhow::Error::msg)?;
+                let decision = evaluate_tool_type_id(&invocation, &identity, &actual, &auth, id).await.map_err(anyhow::Error::msg)?;
                 if retained.is_none() && matches!(decision, ToolTypeIdAllocation::Allowed(_)) {
                     tx.execute(
                         sqlx::query("INSERT INTO environment_agent_type_ids (environment_id, kind, name, type_id) VALUES ($1, $2, $3, $4)")
@@ -1220,10 +1246,12 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
             .with_ro("get_deployment_tool_identities")
             .fetch_all_as(
                 sqlx::query_as(indoc! { r#"
-                    SELECT tool_name, tool_release_id, published, deployment_hash
-                    FROM deployment_registered_tools
-                    WHERE environment_id = $1 AND deployment_revision_id = $2
-                    ORDER BY tool_name
+                    SELECT r.tool_name, d.tool_release_id, r.published, r.deployment_hash
+                    FROM deployment_registered_tools r
+                    JOIN tool_declaration_revisions d ON d.environment_id = r.environment_id
+                        AND d.tool_name = r.tool_name AND d.declaration_revision_id = r.declaration_revision_id
+                    WHERE r.environment_id = $1 AND r.deployment_revision_id = $2
+                    ORDER BY r.tool_name
                 "#})
                 .bind(environment_id)
                 .bind(revision_id),
@@ -1415,8 +1443,8 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
                             middleware.release_id = Some(golem_common::model::tool_middleware_release::ToolMiddlewareReleaseId(*actual));
                         }
                     }
-                    for chain in &mut deployment_creation.tool_middleware_chains {
-                        for occurrence in &mut chain.occurrences {
+                    for occurrences in deployment_creation.tool_declaration_middleware_chains.values_mut().map(|chain| &mut chain.occurrences) {
+                        for occurrence in occurrences {
                             if let Some(actual) = occurrence.middleware.release_id.and_then(|id| resolved_middleware_release_ids.get(&id.0)) {
                                 occurrence.middleware.release_id = Some(golem_common::model::tool_middleware_release::ToolMiddlewareReleaseId(*actual));
                             }
@@ -1424,6 +1452,15 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
                     }
 
                     for registered_tool in &mut deployment_creation.registered_tools {
+                        let mut pins = Vec::new();
+                        for installation in registered_tool.configuration.value().binding.middleware.iter().flatten() {
+                            let pin = deployment_creation.registered_tool_middlewares.iter()
+                                .find(|pin| pin.definition.name == installation.name.as_str()
+                                    || pin.definition.aliases.iter().any(|alias| alias == installation.name.as_str()))
+                                .ok_or_else(|| anyhow::anyhow!("declaration middleware {} has no implementation pin", installation.name))?;
+                            pins.push(pin.clone());
+                        }
+                        registered_tool.declaration_middlewares = Blob::new(pins);
                         if let Some(actual) = registered_tool
                             .tool_release_id
                             .and_then(|candidate| resolved_release_ids.get(&candidate))
@@ -1431,20 +1468,10 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
                             registered_tool.tool_release_id = Some(*actual);
                         }
                     }
-                    for agent_tool_binding in &mut deployment_creation.agent_tool_bindings {
-                        let binding = agent_tool_binding.compiled_binding.value();
-                        if let Some(actual) = binding
-                            .release_id
-                            .and_then(|candidate| resolved_release_ids.get(&candidate.0))
-                        {
-                            let mut binding = binding.clone();
-                            binding.release_id =
-                                Some(golem_common::model::tool_release::ToolReleaseId(*actual));
-                            agent_tool_binding.compiled_binding = Blob::new(binding);
+                    for registered_tool in &mut deployment_creation.registered_tools {
+                        if let Some(card) = deployment_creation.new_tool_initial_cards.get(&registered_tool.tool_name) {
+                            registered_tool.initial_card = Some(Blob::new(Self::issue_initial_card(tx, card).await?));
                         }
-                    }
-
-                    for registered_tool in &deployment_creation.registered_tools {
                         Self::create_deployment_registered_tool(tx, registered_tool).await?;
                     }
 
@@ -1460,14 +1487,14 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
                         sqlx::query(indoc! { r#"
                             INSERT INTO deployment_tool_middleware_snapshots
                                 (environment_id, deployment_revision_id, registered_middlewares,
-                                 compiled_chains, compatibility_mode)
+                                 compatibility_mode, declaration_chains)
                             VALUES ($1, $2, $3, $4, $5)
                         "#})
                         .bind(environment_id)
                         .bind(deployment_revision_id)
                         .bind(Blob::new(deployment_creation.registered_tool_middlewares))
-                        .bind(Blob::new(deployment_creation.tool_middleware_chains))
-                        .bind(match deployment_creation.tool_compatibility_mode { golem_common::schema::tool::compatibility::ToolCompatibilityMode::StrictEquality => "strict-equality", golem_common::schema::tool::compatibility::ToolCompatibilityMode::StructuralSubtype => "structural-subtype", golem_common::schema::tool::compatibility::ToolCompatibilityMode::Nominal => "nominal" }),
+                        .bind(match deployment_creation.tool_compatibility_mode { golem_common::schema::tool::compatibility::ToolCompatibilityMode::StrictEquality => "strict-equality", golem_common::schema::tool::compatibility::ToolCompatibilityMode::StructuralSubtype => "structural-subtype", golem_common::schema::tool::compatibility::ToolCompatibilityMode::Nominal => "nominal" })
+                        .bind(Blob::new(deployment_creation.tool_declaration_middleware_chains)),
                     ).await?;
 
                     for (kind, names) in [("published", &deployment_creation.published_tool_middlewares), ("remote", &deployment_creation.remote_tool_middlewares)] {
@@ -1957,28 +1984,13 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
         self.with_ro("get_deployment_registered_tool")
             .fetch_optional_as(
                 sqlx::query_as(indoc! { r#"
-                    SELECT
-                        r.environment_id,
-                        r.deployment_revision_id,
+                    SELECT d.*, r.deployment_revision_id,
                         (SELECT ids.type_id FROM environment_agent_type_ids ids WHERE ids.environment_id = r.environment_id AND ids.kind = 'tool' AND ids.name = r.tool_name) AS type_id,
-                        r.tool_name,
-                        r.tool_release_id,
-                        r.source_kind,
-                        r.component_id,
-                        r.component_revision_id,
-                        r.component_name,
-                        r.host_tool_id,
-                        r.implementation_version,
-                        r.owner_account_id,
-                        r.owner_account_email,
-                        r.tool_definition,
-                        r.tool_provision_config,
-                        r.component_bindings,
-                        r.metadata_version,
-                        r.metadata_digest,
                         r.published,
                         r.deployment_hash
                     FROM deployment_registered_tools r
+                    JOIN tool_declaration_revisions d ON d.environment_id = r.environment_id
+                        AND d.tool_name = r.tool_name AND d.declaration_revision_id = r.declaration_revision_id
                     WHERE r.environment_id = $1 AND r.deployment_revision_id = $2
                         AND r.tool_name = $3
                 "#})
@@ -1989,6 +2001,25 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
             .await
     }
 
+    async fn get_tool_declaration_revision(
+        &self,
+        environment_id: Uuid,
+        tool_name: &str,
+        declaration_revision_id: i64,
+    ) -> RepoResult<Option<DeploymentRegisteredToolRecord>> {
+        self.with_ro("get_tool_declaration_revision").fetch_optional_as(
+            sqlx::query_as(indoc! { r#"
+                SELECT d.*, r.deployment_revision_id, r.published, r.deployment_hash,
+                    (SELECT ids.type_id FROM environment_agent_type_ids ids WHERE ids.environment_id = d.environment_id AND ids.kind = 'tool' AND ids.name = d.tool_name) AS type_id
+                FROM tool_declaration_revisions d
+                JOIN deployment_registered_tools r ON r.environment_id = d.environment_id
+                    AND r.tool_name = d.tool_name AND r.declaration_revision_id = d.declaration_revision_id
+                WHERE d.environment_id = $1 AND d.tool_name = $2 AND d.declaration_revision_id = $3
+                ORDER BY r.deployment_revision_id LIMIT 1
+            "#}).bind(environment_id).bind(tool_name).bind(declaration_revision_id)
+        ).await
+    }
+
     async fn list_deployment_registered_tools(
         &self,
         environment_id: Uuid,
@@ -1997,28 +2028,13 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
         self.with_ro("list_deployment_registered_tools")
             .fetch_all_as(
                 sqlx::query_as(indoc! { r#"
-                    SELECT
-                        r.environment_id,
-                        r.deployment_revision_id,
+                    SELECT d.*, r.deployment_revision_id,
                         (SELECT ids.type_id FROM environment_agent_type_ids ids WHERE ids.environment_id = r.environment_id AND ids.kind = 'tool' AND ids.name = r.tool_name) AS type_id,
-                        r.tool_name,
-                        r.tool_release_id,
-                        r.source_kind,
-                        r.component_id,
-                        r.component_revision_id,
-                        r.component_name,
-                        r.host_tool_id,
-                        r.implementation_version,
-                        r.owner_account_id,
-                        r.owner_account_email,
-                        r.tool_definition,
-                        r.tool_provision_config,
-                        r.component_bindings,
-                        r.metadata_version,
-                        r.metadata_digest,
                         r.published,
                         r.deployment_hash
                     FROM deployment_registered_tools r
+                    JOIN tool_declaration_revisions d ON d.environment_id = r.environment_id
+                        AND d.tool_name = r.tool_name AND d.declaration_revision_id = r.declaration_revision_id
                     WHERE r.environment_id = $1 AND r.deployment_revision_id = $2
                     ORDER BY r.tool_name
                 "#})
@@ -2048,7 +2064,7 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
             .fetch_all_as(
                 sqlx::query_as(indoc! { r#"
                     SELECT environment_id, deployment_revision_id, binding_owner,
-                           tool_name, compiled_binding
+                           tool_name
                     FROM deployment_tool_bindings
                     WHERE environment_id = $1 AND deployment_revision_id = $2
                     ORDER BY binding_owner, tool_name
@@ -2076,7 +2092,7 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
             .fetch_optional_as(
                 sqlx::query_as(indoc! { r#"
                     SELECT environment_id, deployment_revision_id, registered_middlewares,
-                           compiled_chains, compatibility_mode
+                           compatibility_mode, declaration_chains
                     FROM deployment_tool_middleware_snapshots
                     WHERE environment_id = $1 AND deployment_revision_id = $2
                 "#})
@@ -2101,7 +2117,6 @@ impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
                     universal: middleware.universal,
                     compatibility_mode: middleware.compatibility_mode,
                     environment_bindings: middleware.environment_bindings,
-                    agent_bindings: middleware.agent_bindings,
                 },
         }))
     }
@@ -2634,6 +2649,13 @@ trait DeploymentRepoInternal: DeploymentRepo {
         mcp_import: &super::model::deployment::DeploymentMcpImportCreationRecord,
     ) -> RepoResult<()>;
 
+    /// Stores an initial card that a deployment issues. Its expiry is capped by its ancestors'
+    /// expiry, and a missing or expired ancestor fails the deployment.
+    async fn issue_initial_card(
+        tx: &mut Self::Tx,
+        card: &CardRecord,
+    ) -> RepoResult<PolymorphicCard>;
+
     async fn set_current_deployment_internal(
         tx: &mut Self::Tx,
         user_account_id: Uuid,
@@ -2734,7 +2756,7 @@ impl DeploymentRepoInternal for DbDeploymentRepo<PostgresPool> {
         revision_id: i64,
     ) -> RepoResult<DeploymentMiddlewareIdentity> {
         let snapshot: Option<DeploymentToolMiddlewareSnapshotRecord> = api.fetch_optional_as(
-            sqlx::query_as("SELECT environment_id, deployment_revision_id, registered_middlewares, compiled_chains, compatibility_mode FROM deployment_tool_middleware_snapshots WHERE environment_id = $1 AND deployment_revision_id = $2")
+            sqlx::query_as("SELECT environment_id, deployment_revision_id, registered_middlewares, compatibility_mode, declaration_chains FROM deployment_tool_middleware_snapshots WHERE environment_id = $1 AND deployment_revision_id = $2")
                 .bind(environment_id).bind(revision_id),
         ).await?;
         let Some(snapshot) = snapshot else {
@@ -2916,7 +2938,7 @@ impl DeploymentRepoInternal for DbDeploymentRepo<PostgresPool> {
     ) -> RepoResult<Vec<DeploymentToolIdentityRecord>> {
         api.fetch_all_as(
             sqlx::query_as(indoc! { r#"
-                SELECT r.tool_name, r.tool_release_id, r.published, r.deployment_hash
+                SELECT r.tool_name, d.tool_release_id, r.published, r.deployment_hash
                 FROM current_deployments cd
                 JOIN current_deployment_revisions cdr
                     ON cdr.environment_id = cd.environment_id
@@ -2924,6 +2946,8 @@ impl DeploymentRepoInternal for DbDeploymentRepo<PostgresPool> {
                 JOIN deployment_registered_tools r
                     ON r.environment_id = cdr.environment_id
                     AND r.deployment_revision_id = cdr.deployment_revision_id
+                JOIN tool_declaration_revisions d ON d.environment_id = r.environment_id
+                    AND d.tool_name = r.tool_name AND d.declaration_revision_id = r.declaration_revision_id
                 WHERE cd.environment_id = $1
                 ORDER BY r.tool_name
             "#})
@@ -3041,6 +3065,10 @@ impl DeploymentRepoInternal for DbDeploymentRepo<PostgresPool> {
         mcp_import: &super::model::deployment::DeploymentMcpImportCreationRecord,
     ) -> RepoResult<()> {
         let deployment = &mcp_import.deployment;
+        let mut import_config = deployment.import_config.value().clone();
+        if let Some(card) = &mcp_import.new_initial_card {
+            import_config.issued_initial_card = Some(Self::issue_initial_card(tx, card).await?);
+        }
         tx.execute(
             sqlx::query(indoc! { r#"
                 INSERT INTO deployment_mcp_imports
@@ -3052,11 +3080,55 @@ impl DeploymentRepoInternal for DbDeploymentRepo<PostgresPool> {
             .bind(deployment.deployment_revision_id)
             .bind(deployment.import_index)
             .bind(deployment.import_hash)
-            .bind(&deployment.import_config)
+            .bind(Blob::new(import_config))
             .bind(&mcp_import.inline_credential),
         )
         .await?;
         Ok(())
+    }
+
+    async fn issue_initial_card(
+        tx: &mut Self::Tx,
+        card: &CardRecord,
+    ) -> RepoResult<PolymorphicCard> {
+        let mut issued: PolymorphicCard = card.clone().try_into()?;
+        let mut parents = issued.parent_ids.clone();
+        let mut visited = HashSet::new();
+        let now = jiff::Timestamp::now();
+        while let Some(parent_id) = parents.pop() {
+            if !visited.insert(parent_id) {
+                continue;
+            }
+            let parent: CardRecord = tx
+                .fetch_optional_as(
+                    sqlx::query_as(indoc! { r#"
+                        SELECT card_id, data, created_at, expires_at, system_card, managed_by
+                        FROM cards WHERE card_id = $1
+                    "#})
+                    .bind(parent_id.0),
+                )
+                .await?
+                .ok_or_else(|| {
+                    RepoError::InternalError(CardRepoError::ParentNotFound(parent_id.0).into())
+                })?;
+            let parent: StoredCard = parent.try_into()?;
+            if let Some(expiry) = parent.expires_at() {
+                if expiry <= now {
+                    return Err(RepoError::InternalError(
+                        CardRepoError::ParentNotFound(parent_id.0).into(),
+                    ));
+                }
+                issued.expires_at = Some(issued.expires_at.map_or(expiry, |at| at.min(expiry)));
+            }
+            parents.extend_from_slice(parent.parent_ids());
+        }
+        let issued = DbCardRepo::<PostgresPool>::create_in_tx(
+            tx,
+            CardRecord::polymorphic_creation(issued, None),
+        )
+        .await
+        .map_err(|error| RepoError::InternalError(anyhow::Error::new(error)))?;
+        Ok(issued.try_into()?)
     }
 
     async fn create_deployment_compiled_route(
@@ -3112,21 +3184,77 @@ impl DeploymentRepoInternal for DbDeploymentRepo<PostgresPool> {
         tx: &mut Self::Tx,
         registered_tool: &DeploymentRegisteredToolRecord,
     ) -> RepoResult<()> {
-        tx.execute(
+        if !matches!(
+            (
+                registered_tool.tool_release_id,
+                registered_tool.published,
+                registered_tool.deployment_hash
+            ),
+            (None, false, None) | (Some(_), true, None) | (Some(_), false, Some(_))
+        ) {
+            return Err(anyhow::anyhow!(
+                "invalid deployment tool identity for {}",
+                registered_tool.tool_name
+            )
+            .into());
+        }
+        let mut pins = serde_json::to_value(registered_tool.declaration_middlewares.value())
+            .map_err(anyhow::Error::from)?;
+        for pin in pins
+            .as_array_mut()
+            .expect("middleware pins serialize as an array")
+        {
+            pin.as_object_mut()
+                .expect("middleware pin serializes as an object")
+                .remove("deploymentRevision");
+        }
+        let fingerprint = SqlBlake3Hash::new(blake3::hash(
+            &serde_json::to_vec(&serde_json::json!({
+                "release": registered_tool.tool_release_id,
+                "shell": registered_tool.shell,
+                "sourceKind": registered_tool.source_kind,
+                "component": registered_tool.component_id,
+                "componentRevision": registered_tool.component_revision_id,
+                "componentName": registered_tool.component_name,
+                "hostTool": registered_tool.host_tool_id,
+                "implementationVersion": registered_tool.implementation_version,
+                "owner": registered_tool.owner_account_id,
+                "email": registered_tool.owner_account_email,
+                "definition": registered_tool.tool_definition.value(),
+                "configuration": registered_tool.configuration.value(),
+                "initialCard": registered_tool.initial_card.as_ref().map(|card| card.value().card_id),
+                "metadataVersion": registered_tool.metadata_version,
+                "metadataDigest": registered_tool.metadata_digest.to_string(),
+                "middlewares": pins,
+            }))
+            .map_err(anyhow::Error::from)?,
+        ));
+        let existing: Option<(i64,)> = tx.fetch_optional_as(
+            sqlx::query_as("SELECT declaration_revision_id FROM tool_declaration_revisions WHERE environment_id = $1 AND tool_name = $2 AND fingerprint = $3")
+                .bind(registered_tool.environment_id).bind(&registered_tool.tool_name).bind(fingerprint),
+        ).await?;
+        let revision = if let Some((revision,)) = existing {
+            revision
+        } else {
+            let (revision,): (i64,) = tx.fetch_one_as(
+                sqlx::query_as("SELECT COALESCE(MAX(declaration_revision_id), -1) + 1 FROM tool_declaration_revisions WHERE environment_id = $1 AND tool_name = $2")
+                    .bind(registered_tool.environment_id).bind(&registered_tool.tool_name),
+            ).await?;
+            tx.execute(
             sqlx::query(indoc! { r#"
-                INSERT INTO deployment_registered_tools
-                    (environment_id, deployment_revision_id, tool_name,
+                INSERT INTO tool_declaration_revisions
+                    (environment_id, declaration_revision_id, tool_name,
                      tool_release_id, source_kind,
                      component_id, component_revision_id, component_name,
                      host_tool_id, implementation_version,
                      owner_account_id, owner_account_email,
-                     tool_definition, tool_provision_config, component_bindings,
+                     tool_definition, configuration, initial_card, declaration_middlewares,
                      metadata_version, metadata_digest,
-                     published, deployment_hash)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                     fingerprint, shell)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
             "#})
             .bind(registered_tool.environment_id)
-            .bind(registered_tool.deployment_revision_id)
+            .bind(revision)
             .bind(&registered_tool.tool_name)
             .bind(registered_tool.tool_release_id)
             .bind(registered_tool.source_kind)
@@ -3138,15 +3266,24 @@ impl DeploymentRepoInternal for DbDeploymentRepo<PostgresPool> {
             .bind(registered_tool.owner_account_id)
             .bind(&registered_tool.owner_account_email)
             .bind(&registered_tool.tool_definition)
-            .bind(&registered_tool.tool_provision_config)
-            .bind(&registered_tool.component_bindings)
+            .bind(&registered_tool.configuration)
+            .bind(&registered_tool.initial_card)
+            .bind(&registered_tool.declaration_middlewares)
             .bind(&registered_tool.metadata_version)
             .bind(registered_tool.metadata_digest)
-            .bind(registered_tool.published)
-            .bind(registered_tool.deployment_hash),
+            .bind(fingerprint)
+            .bind(registered_tool.shell),
         )
         .await?;
-
+            revision
+        };
+        tx.execute(sqlx::query("INSERT INTO deployment_registered_tools (environment_id, deployment_revision_id, tool_name, declaration_revision_id, published, deployment_hash) VALUES ($1, $2, $3, $4, $5, $6)")
+            .bind(registered_tool.environment_id)
+            .bind(registered_tool.deployment_revision_id)
+            .bind(&registered_tool.tool_name)
+            .bind(revision)
+            .bind(registered_tool.published)
+            .bind(registered_tool.deployment_hash)).await?;
         Ok(())
     }
 
@@ -3158,14 +3295,13 @@ impl DeploymentRepoInternal for DbDeploymentRepo<PostgresPool> {
             sqlx::query(indoc! { r#"
                 INSERT INTO deployment_tool_bindings
                     (environment_id, deployment_revision_id, binding_owner,
-                     tool_name, compiled_binding)
-                VALUES ($1, $2, $3, $4, $5)
+                     tool_name)
+                VALUES ($1, $2, $3, $4)
             "#})
             .bind(agent_tool_binding.environment_id)
             .bind(agent_tool_binding.deployment_revision_id)
             .bind(&agent_tool_binding.binding_owner)
-            .bind(&agent_tool_binding.tool_name)
-            .bind(&agent_tool_binding.compiled_binding),
+            .bind(&agent_tool_binding.tool_name),
         )
         .await?;
 

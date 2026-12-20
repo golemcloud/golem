@@ -1632,6 +1632,7 @@ mod tests {
         let source = owned_agent_id("source");
         let target = owned_agent_id("target");
         let entry = OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: test_invocation_id("fork-wallet-pin".to_string()),
             operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -1761,7 +1762,7 @@ mod tests {
         let entry = OplogEntry::create(Box::new(CreateParameters {
             standalone_tool: None,
             agent_id: source,
-            component_id: ComponentId(Uuid::from_u128(2)),
+            component_id: Some(ComponentId(Uuid::from_u128(2))),
             agent_type_name: None,
             canonical_key: None,
             owner_kind: OwnerKind::ComponentAgent,
@@ -1904,6 +1905,7 @@ mod tests {
 
     fn manual_invocation(target: u64) -> OplogEntry {
         OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             invocation_id: InvocationId(Uuid::new_v4()),
@@ -1916,6 +1918,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         }
     }
 
@@ -2085,6 +2088,7 @@ mod tests {
     #[test]
     fn the_updates_of_the_kept_entries_are_the_updates_of_the_whole_prefix() {
         let invocation = OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             invocation_id: InvocationId(Uuid::new_v4()),
@@ -2095,6 +2099,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         };
         let entries = [
             automatic_admission(3),
@@ -2169,6 +2174,7 @@ mod tests {
         assert!(!fork_updates(&entries, &[]).0.is_empty());
 
         let stored = OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             invocation_id: InvocationId(Uuid::new_v4()),
@@ -2187,6 +2193,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         };
         assert!(matches!(
             ForkUpdates::update_entry(stored, Some(revision(4))),

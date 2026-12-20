@@ -40,13 +40,25 @@ pub fn check_working_dir(dir: &str) -> Result<(), String> {
     }
 }
 
-/// The result of an evaluated script.
+/// The result of an evaluated script, with its output collected (see [`Session::run`]).
 #[derive(Debug, Default)]
 pub struct LineResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: u8,
     pub cwd: String,
+}
+
+impl SessionOutput for LineResult {
+    async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.stdout.extend(bytes);
+        Ok(())
+    }
+
+    async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.stderr.extend(bytes);
+        Ok(())
+    }
 }
 
 /// One execution-only shell. All jobs must finish before an invocation returns.
@@ -84,21 +96,23 @@ pub struct Session {
     line_output: Option<LineOutput>,
 }
 
-/// Where a run's standard output and standard error go: a call's output is collected here and
-/// returned when the run ends.
+/// Where a run's standard output and standard error go. Natively they are collected in files and
+/// written when the run ends; on wasm32 they are read as they are written.
 #[cfg(not(target_arch = "wasm32"))]
 type LineOutput = (std::fs::File, std::fs::File);
 #[cfg(target_arch = "wasm32")]
-type LineOutput = (Buffer, Buffer);
+type LineOutput = (LiveStream, LiveStream);
 
-/// Where an interactive session writes its prompts and its commands' output.
+/// Where a script writes its output, and an interactive session its prompts, as they are written.
+/// An error means the reader has gone: the script's later writes to that stream then fail as
+/// writes to a closed pipe do.
 #[allow(
     async_fn_in_trait,
     reason = "the shell and its callers are single-threaded"
 )]
 pub trait SessionOutput {
-    async fn stdout(&mut self, bytes: Vec<u8>);
-    async fn stderr(&mut self, bytes: Vec<u8>);
+    async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()>;
+    async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()>;
 }
 
 impl Session {
@@ -402,8 +416,17 @@ impl Session {
         restored.map_err(|error| format!("cwd {dir}: {error}"))
     }
 
-    /// Validate finite execution before running any part of a script.
+    /// [`Self::run_with_output`], with the output collected.
     pub async fn run(&mut self, script: &str) -> LineResult {
+        let mut result = LineResult::default();
+        result.exit_code = self.run_with_output(script, &mut result).await;
+        result.cwd = self.cwd().display().to_string();
+        result
+    }
+
+    /// Validate finite execution before running any part of a script, then run it, writing its
+    /// output to `output` as it is written. Returns its exit status.
+    pub async fn run_with_output(&mut self, script: &str, output: &mut impl SessionOutput) -> u8 {
         // Here-documents left open run to the end of the input, with bash's warning.
         let end_line = script.lines().count() + 1;
         let closed = stateless::close_here_documents(script);
@@ -430,38 +453,46 @@ impl Session {
             }
             if self.input.is_some() {
                 return self
-                    .execute_program(Work::Refused {
-                        diagnostic: &stderr,
-                        status,
-                    })
+                    .execute_program(
+                        Work::Refused {
+                            diagnostic: &stderr,
+                            status,
+                        },
+                        output,
+                    )
                     .await;
             }
-            return LineResult {
-                stderr: stderr.into_bytes(),
-                exit_code: status,
-                cwd: self.cwd().display().to_string(),
-                ..Default::default()
-            };
+            if let Err(error) = output.stderr(stderr.into_bytes()).await {
+                log::warn!("stderr: {error}");
+            }
+            return status;
         }
-        self.execute_program(Work::Script {
-            script,
-            here_document_warnings: warnings,
-        })
+        self.execute_program(
+            Work::Script {
+                script,
+                here_document_warnings: warnings,
+            },
+            output,
+        )
         .await
     }
 
     /// Expands `PS1`, or `PS2` when `continuation`, into `prompt` as a run of the shell, so what
     /// stops a command (a hang-up of the session's input) also stops a command that the prompt
-    /// runs. `$?` stays as it was.
+    /// runs. What that run writes goes to `output`. `$?` stays as it was.
     pub(super) async fn expand_prompt(
         &mut self,
         continuation: bool,
         prompt: &mut String,
-    ) -> LineResult {
-        self.execute_program(Work::Prompt {
-            continuation,
-            prompt,
-        })
+        output: &mut impl SessionOutput,
+    ) -> u8 {
+        self.execute_program(
+            Work::Prompt {
+                continuation,
+                prompt,
+            },
+            output,
+        )
         .await
     }
 
@@ -613,7 +644,7 @@ impl Session {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn execute_program(&mut self, work: Work<'_>) -> LineResult {
+    async fn execute_program(&mut self, work: Work<'_>, output: &mut impl SessionOutput) -> u8 {
         use std::io::{Read, Seek, SeekFrom};
         let captured = async {
             let (mut stdout, mut stderr) = match &self.line_output {
@@ -651,34 +682,65 @@ impl Session {
             Ok::<_, std::io::Error>((result, out, err))
         }
         .await;
-        match captured {
-            Ok((result, out, err)) => self.finish(result, out, err),
-            Err(error) => self.finish(Err(error.into()), Vec::new(), Vec::new()),
+        let (result, out, mut err) = match captured {
+            Ok(captured) => captured,
+            Err(error) => (Err(error.into()), Vec::new(), Vec::new()),
+        };
+        let exit_code = self.finish(result, &mut err);
+        // Natively the output comes once the script has ended.
+        if let Err(error) = output.stdout(out).await {
+            log::warn!("stdout: {error}");
         }
+        if let Err(error) = output.stderr(err).await {
+            log::warn!("stderr: {error}");
+        }
+        exit_code
     }
 
     #[cfg(target_arch = "wasm32")]
-    async fn execute_program(&mut self, work: Work<'_>) -> LineResult {
-        let (stdout, stderr) = match &self.line_output {
-            Some(output) => output.clone(),
-            None => {
-                let output = (Buffer::default(), Buffer::default());
-                // A script reads empty input; a session's command reads the session's input.
-                let stdin = self.input.as_ref().map_or_else(
-                    || brush_core::openfiles::from_bytes(Vec::new()),
-                    SessionInput::open_file,
-                );
-                self.install_stdio(
-                    stdin,
-                    OpenFile::Stream(Box::new(output.0.clone())),
-                    OpenFile::Stream(Box::new(output.1.clone())),
-                );
-                if self.input.is_some() {
-                    self.line_output = Some(output.clone());
-                }
-                output
-            }
-        };
+    async fn execute_program(&mut self, work: Work<'_>, output: &mut impl SessionOutput) -> u8 {
+        let (stdout, stderr) = self.line_streams();
+        let run = self.execute_live(work, &stdout, &stderr);
+        let (exit_code, ()) = futures::join!(run, forward(&stdout, &stderr, output));
+        exit_code
+    }
+
+    /// The streams this run's descriptors 1 and 2 point at. A call gets new ones for each run. An
+    /// interactive session points its descriptors 0–2 at one pair once (see
+    /// [`Self::line_output`]) and opens the pair again for each line.
+    #[cfg(target_arch = "wasm32")]
+    fn line_streams(&mut self) -> LineOutput {
+        if let Some((stdout, stderr)) = &self.line_output {
+            stdout.reopen();
+            stderr.reopen();
+            return (stdout.clone(), stderr.clone());
+        }
+        let output = (LiveStream::default(), LiveStream::default());
+        // A script reads empty input; a session's command reads the session's input.
+        let stdin = self.input.as_ref().map_or_else(
+            || brush_core::openfiles::from_bytes(Vec::new()),
+            SessionInput::open_file,
+        );
+        self.install_stdio(
+            stdin,
+            OpenFile::Stream(Box::new(output.0.clone())),
+            OpenFile::Stream(Box::new(output.1.clone())),
+        );
+        if self.input.is_some() {
+            self.line_output = Some(output.clone());
+        }
+        output
+    }
+
+    /// Does `work`, whose descriptors 1 and 2 point at `stdout` and `stderr`, then writes the
+    /// notes on how it ended to `stderr` and ends both streams.
+    #[cfg(target_arch = "wasm32")]
+    async fn execute_live(
+        &mut self,
+        work: Work<'_>,
+        stdout: &LiveStream,
+        stderr: &LiveStream,
+    ) -> u8 {
         let mut params = self.shell.default_exec_params();
         params.set_context(self.commands.clone());
         // The script runs as process `$$`, so `kill $$` reaches it. Its background jobs run in
@@ -799,31 +861,21 @@ impl Session {
         let notes = self.stop_leftover_jobs().await;
         jobs.cancel_and_join().await;
         drop(params);
-        let (out, out_truncated) = stdout.take_text();
-        let (mut err, err_truncated) = stderr.take_text();
+        let mut notes_text = Vec::new();
         if stopped.get() == Some(Stop::TimeLimit) {
             let seconds = time_limit.unwrap_or_default().as_secs_f64();
-            err.extend_from_slice(
+            notes_text.extend_from_slice(
                 format!("bash: the call exceeded its {seconds} s time limit\n").as_bytes(),
             );
         }
         for note in notes {
-            err.extend_from_slice(note.as_bytes());
+            notes_text.extend_from_slice(note.as_bytes());
         }
-        for (truncated, name) in [(out_truncated, "stdout"), (err_truncated, "stderr")] {
-            if truncated {
-                log::warn!("{name} exceeded the output limit");
-                err.extend_from_slice(
-                    format!(
-                        "bash: {name} exceeds the {} MiB output limit of bash-tool; the rest was \
-                         discarded\n",
-                        MAX_OUTPUT_BYTES >> 20
-                    )
-                    .as_bytes(),
-                );
-            }
-        }
-        self.finish(result, out, err)
+        let exit_code = self.finish(result, &mut notes_text);
+        stderr.append(&notes_text);
+        stdout.end();
+        stderr.end();
+        exit_code
     }
 
     /// HUP every job still running, give handlers up to one second on the durable clock, then
@@ -907,12 +959,12 @@ impl Session {
         notes
     }
 
+    /// The script's exit status, after its error, if any, is reported on `stderr`.
     fn finish(
         &mut self,
         result: Result<brush_core::ExecutionResult, brush_core::Error>,
-        stdout: Vec<u8>,
-        mut stderr: Vec<u8>,
-    ) -> LineResult {
+        stderr: &mut Vec<u8>,
+    ) -> u8 {
         let exit_code = match result {
             Ok(result) => result.exit_code.into(),
             Err(error) => {
@@ -922,12 +974,7 @@ impl Session {
             }
         };
         self.shell.set_last_exit_status(exit_code);
-        LineResult {
-            stdout,
-            stderr,
-            exit_code,
-            cwd: self.cwd().display().to_string(),
-        }
+        exit_code
     }
 }
 
@@ -1046,91 +1093,273 @@ fn one_line(command: &str) -> String {
         .join(" ")
 }
 
-/// The most of each output stream a call returns, counted as the text the caller receives. Golem
-/// carries a result, and each page of `golem agent oplog`, in one gRPC message of at most 32 MiB.
-/// The owner's oplog records a result twice, and a page of 50 entries can hold two calls, so it
-/// carries up to four results; at this size that stays at half the limit.
-#[cfg(target_arch = "wasm32")]
-const MAX_OUTPUT_BYTES: usize = 2 << 20;
+/// How many bytes a script may write ahead of its reader on one stream before its writes wait,
+/// and the most bytes the session gives its output in one write: the host refuses a write past
+/// the limit of its queue.
+const LIVE_CAPACITY: usize = 64 << 10;
 
-/// One of the call's output streams. Past [`MAX_OUTPUT_BYTES`] it refuses writes as a pipe whose
-/// reader has gone does, so the writer gets SIGPIPE, as `bash -c` does when its caller stops
-/// reading; the call then says what was cut.
+/// What a [`LiveStream`] and its clones share with the reader that forwards their bytes.
 #[cfg(target_arch = "wasm32")]
-#[derive(Clone, Default)]
-struct Buffer(Arc<std::sync::Mutex<(Vec<u8>, bool)>>);
-#[cfg(target_arch = "wasm32")]
-impl Buffer {
-    /// The bytes kept, and whether any were refused.
-    fn take(&self) -> (Vec<u8>, bool) {
-        std::mem::take(
-            &mut *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
+#[derive(Default)]
+struct Live {
+    /// Bytes written; the reader has taken the first `taken` of them.
+    bytes: Vec<u8>,
+    taken: usize,
+    /// Whether the reader has gone: writes then fail as writes to a closed pipe do.
+    closed: bool,
+    /// Whether the script has ended: once no bytes wait, the reader stops.
+    ended: bool,
+    reader: Option<std::task::Waker>,
+    writers: Vec<std::task::Waker>,
+}
 
-    /// The bytes kept, cut so that their text is at most [`MAX_OUTPUT_BYTES`], and whether any
-    /// were refused or cut. The call's result converts them as `String::from_utf8_lossy` does,
-    /// so a sequence that is not UTF-8 becomes the three bytes of U+FFFD.
-    fn take_text(&self) -> (Vec<u8>, bool) {
-        let (mut bytes, refused) = self.take();
-        let mut text = 0;
-        let mut kept = 0;
-        for chunk in bytes.utf8_chunks() {
-            let valid = chunk.valid();
-            let replacement = if chunk.invalid().is_empty() {
-                0
-            } else {
-                char::REPLACEMENT_CHARACTER.len_utf8()
-            };
-            if text + valid.len() + replacement > MAX_OUTPUT_BYTES {
-                let end = kept + valid.floor_char_boundary(MAX_OUTPUT_BYTES - text);
-                bytes.truncate(end);
-                return (bytes, true);
-            }
-            text += valid.len() + replacement;
-            kept += valid.len() + chunk.invalid().len();
-        }
-        (bytes, refused)
+#[cfg(target_arch = "wasm32")]
+impl Live {
+    /// How many bytes wait for the reader.
+    fn waiting(&self) -> usize {
+        self.bytes.len() - self.taken
     }
 }
+
+/// One of a script's output streams, read as it is written (see [`forward`]). A writer that gets
+/// ahead of the reader by [`LIVE_CAPACITY`] waits; a synchronous write cannot wait, so it is kept
+/// past the capacity, up to [`brush_core::openfiles::MAX_SUBSTITUTION_BYTES`] in all, as a pipe
+/// keeps it.
 #[cfg(target_arch = "wasm32")]
-impl std::io::Read for Buffer {
+#[derive(Clone)]
+struct LiveStream {
+    shared: Arc<std::sync::Mutex<Live>>,
+    /// Whether a write the reader refuses sends SIGPIPE to the writer.
+    sigpipe: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for LiveStream {
+    fn default() -> Self {
+        Self {
+            shared: Arc::default(),
+            sigpipe: true,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LiveStream {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Live> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_with_waker(
+        &self,
+        bytes: &[u8],
+        waker: Option<&std::task::Waker>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let mut live = self.lock();
+        if live.closed {
+            drop(live);
+            if self.sigpipe {
+                brush_core::execution::process::record_broken_pipe();
+            }
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        let mut count = bytes
+            .len()
+            .min(LIVE_CAPACITY.saturating_sub(live.waiting()));
+        if count == 0 {
+            if let Some(waker) = waker {
+                live.writers.push(waker.clone());
+                return Poll::Pending;
+            }
+            let limit = brush_core::openfiles::MAX_SUBSTITUTION_BYTES;
+            count = bytes.len().min(limit.saturating_sub(live.waiting()));
+            if count == 0 {
+                return Poll::Ready(Err(std::io::Error::other(format!(
+                    "synchronous output over {} MiB is unsupported in bash-tool",
+                    limit >> 20
+                ))));
+            }
+        }
+        live.bytes.extend_from_slice(&bytes[..count]);
+        let reader = live.reader.take();
+        drop(live);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    /// Adds `bytes` whatever the capacity, for the notes written once the script has ended.
+    fn append(&self, bytes: &[u8]) {
+        let mut live = self.lock();
+        if !live.closed {
+            live.bytes.extend_from_slice(bytes);
+        }
+        let reader = live.reader.take();
+        drop(live);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+
+    /// Opens the stream again after [`Self::end`], for the next line of an interactive session.
+    /// The reader then also takes what was written between the two lines.
+    fn reopen(&self) {
+        self.lock().ended = false;
+    }
+
+    /// Marks the end of the script's writes: the reader stops once it has taken the rest.
+    fn end(&self) {
+        let mut live = self.lock();
+        live.ended = true;
+        let reader = live.reader.take();
+        drop(live);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+
+    /// The next of the bytes written so far, at most [`LIVE_CAPACITY`] of them, `Some(empty)`
+    /// when there are none yet, or `None` once the script has ended and every byte was taken.
+    /// With no bytes yet, `waker` is woken by the next write or the end.
+    fn take(&self, waker: &std::task::Waker) -> Option<Vec<u8>> {
+        let mut live = self.lock();
+        if live.waiting() == 0 {
+            if live.ended {
+                return None;
+            }
+            live.reader = Some(waker.clone());
+            return Some(Vec::new());
+        }
+        let start = live.taken;
+        let end = live.bytes.len().min(start + LIVE_CAPACITY);
+        let bytes = if end == live.bytes.len() {
+            live.taken = 0;
+            let mut bytes = std::mem::take(&mut live.bytes);
+            bytes.drain(..start);
+            bytes
+        } else {
+            let bytes = live.bytes[start..end].to_vec();
+            live.taken = end;
+            // Once the bytes taken are as many as the rest, moving the rest costs no more than
+            // taking them did.
+            if 2 * end >= live.bytes.len() {
+                live.bytes.drain(..end);
+                live.taken = 0;
+            }
+            bytes
+        };
+        // A writer waits for room, so it is woken once there is some.
+        let writers = if live.waiting() < LIVE_CAPACITY {
+            std::mem::take(&mut live.writers)
+        } else {
+            Vec::new()
+        };
+        drop(live);
+        for writer in writers {
+            writer.wake();
+        }
+        Some(bytes)
+    }
+
+    /// The reader has gone: what is waiting is dropped, and every later write fails.
+    fn close(&self) {
+        let mut live = self.lock();
+        live.closed = true;
+        live.bytes = Vec::new();
+        live.taken = 0;
+        let writers = std::mem::take(&mut live.writers);
+        drop(live);
+        for writer in writers {
+            writer.wake();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl std::io::Read for LiveStream {
     fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
         Ok(0)
     }
 }
+
 #[cfg(target_arch = "wasm32")]
-impl std::io::Write for Buffer {
+impl std::io::Write for LiveStream {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let mut buffer = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let room = MAX_OUTPUT_BYTES.saturating_sub(buffer.0.len());
-        if room == 0 && !bytes.is_empty() {
-            buffer.1 = true;
-            drop(buffer);
-            brush_core::execution::process::record_broken_pipe();
-            return Err(std::io::ErrorKind::BrokenPipe.into());
+        match self.write_with_waker(bytes, None) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => unreachable!("synchronous writes do not wait"),
         }
-        let count = bytes.len().min(room);
-        buffer.0.extend_from_slice(&bytes[..count]);
-        Ok(count)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
+
 #[cfg(target_arch = "wasm32")]
-impl brush_core::openfiles::Stream for Buffer {
+impl brush_core::openfiles::Stream for LiveStream {
+    fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.write_with_waker(bytes, Some(cx.waker()))
+    }
+    fn set_broken_pipe_cancellation(&mut self, enabled: bool) {
+        self.sigpipe = enabled;
+    }
     fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
         Box::new(self.clone())
     }
     fn target_id(&self) -> Option<usize> {
-        Some(Arc::as_ptr(&self.0).addr())
+        Some(Arc::as_ptr(&self.shared).addr())
+    }
+}
+
+/// Writes what the script writes on `stdout` and `stderr` to `output`, each chunk as it comes,
+/// until both streams have ended. A stream whose `output` fails is closed. The streams take turns,
+/// so a script that keeps one busy does not hold back the other.
+#[cfg(target_arch = "wasm32")]
+async fn forward(stdout: &LiveStream, stderr: &LiveStream, output: &mut impl SessionOutput) {
+    let streams = [stdout, stderr];
+    let mut open = [true, true];
+    let mut first = 0;
+    while open.iter().any(|open| *open) {
+        let (index, bytes) = std::future::poll_fn(|cx| {
+            for index in [first, 1 - first] {
+                if !open[index] {
+                    continue;
+                }
+                match streams[index].take(cx.waker()) {
+                    None => return std::task::Poll::Ready((index, None)),
+                    Some(bytes) if !bytes.is_empty() => {
+                        return std::task::Poll::Ready((index, Some(bytes)));
+                    }
+                    Some(_) => {}
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        first = 1 - index;
+        let Some(bytes) = bytes else {
+            open[index] = false;
+            continue;
+        };
+        let written = if index == 0 {
+            output.stdout(bytes).await
+        } else {
+            output.stderr(bytes).await
+        };
+        if let Err(error) = written {
+            log::warn!("{}: {error}", ["stdout", "stderr"][index]);
+            streams[index].close();
+        }
     }
 }
 
@@ -1469,10 +1698,13 @@ mod end_of_run_tests {
     /// What a session wrote to stdout, and its status.
     struct Stdout(String);
     impl super::SessionOutput for Stdout {
-        async fn stdout(&mut self, bytes: Vec<u8>) {
+        async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
             self.0.push_str(&String::from_utf8_lossy(&bytes));
+            Ok(())
         }
-        async fn stderr(&mut self, _: Vec<u8>) {}
+        async fn stderr(&mut self, _: Vec<u8>) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     /// Runs an interactive session on `input` with an empty prompt and the time limit if one is
@@ -1624,52 +1856,240 @@ mod end_of_run_tests {
         assert_eq!(stdout, "status 143\nsub 131\nshell 0\n");
         assert_eq!(status, 0);
     }
-}
 
-#[cfg(all(test, target_arch = "wasm32"))]
-mod tests {
-    use super::{Buffer, MAX_OUTPUT_BYTES};
-    use std::io::Write;
-
-    #[test]
-    fn output_past_the_limit_is_refused_as_a_closed_pipe() {
-        let mut buffer = Buffer::default();
-        buffer.write_all(&vec![b'y'; MAX_OUTPUT_BYTES - 1]).unwrap();
-        let error = buffer.write_all(b"yy").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-        let (bytes, truncated) = buffer.take();
-        assert_eq!(bytes.len(), MAX_OUTPUT_BYTES);
-        assert!(truncated);
+    thread_local! {
+        /// Whether a sleep the shell asked for has ended.
+        static SLEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    #[test]
-    fn output_within_the_limit_is_kept_whole() {
-        let mut buffer = Buffer::default();
-        buffer.write_all(&vec![b'y'; MAX_OUTPUT_BYTES]).unwrap();
-        let (bytes, truncated) = buffer.take_text();
-        assert_eq!(bytes.len(), MAX_OUTPUT_BYTES);
-        assert!(!truncated);
+    fn marking_sleep(duration: Duration) -> LocalBoxFuture<'static, ()> {
+        Box::pin(async move {
+            tokio::time::sleep(duration).await;
+            SLEPT.set(true);
+        })
     }
 
-    /// The limit counts the text the caller receives: a byte that is not UTF-8 becomes three.
-    #[test]
-    fn output_that_is_not_utf8_is_cut_to_the_limit_as_text() {
-        let mut buffer = Buffer::default();
-        buffer.write_all(&vec![0xff; MAX_OUTPUT_BYTES / 2]).unwrap();
-        let (bytes, truncated) = buffer.take_text();
-        assert!(truncated);
-        assert_eq!(bytes.len(), MAX_OUTPUT_BYTES / 3);
-        assert!(String::from_utf8_lossy(&bytes).len() <= MAX_OUTPUT_BYTES);
+    /// Each chunk the script wrote: its stream, its bytes and whether a sleep had ended by then.
+    /// A reader that `refuses` its stdout fails every write to it.
+    #[derive(Default)]
+    struct Chunks {
+        refuses: bool,
+        chunks: Vec<(&'static str, Vec<u8>, bool)>,
     }
 
-    /// A character the limit splits is dropped whole rather than returned as U+FFFD.
+    impl super::SessionOutput for Chunks {
+        async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            if self.refuses {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.chunks.push(("stdout", bytes, SLEPT.get()));
+            Ok(())
+        }
+        async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            self.chunks.push(("stderr", bytes, SLEPT.get()));
+            Ok(())
+        }
+    }
+
+    fn run_live(script: &str, refuses: bool) -> (u8, Chunks) {
+        SLEPT.set(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let services = crate::ExecutionServices {
+                sleep: marking_sleep,
+                ..crate::ExecutionServices::default()
+            };
+            let mut session = Session::new_with_execution_services(services)
+                .await
+                .unwrap();
+            let mut chunks = Chunks {
+                refuses,
+                ..Chunks::default()
+            };
+            let code = session.run_with_output(script, &mut chunks).await;
+            (code, chunks)
+        }))
+    }
+
+    /// What the script writes reaches the reader before the script goes on to wait, each stream
+    /// apart.
     #[test]
-    fn output_cut_inside_a_character_drops_the_character() {
-        let mut buffer = Buffer::default();
-        buffer.write_all(&vec![b'y'; MAX_OUTPUT_BYTES - 1]).unwrap();
-        assert!(buffer.write_all("é".as_bytes()).is_err());
-        let (bytes, truncated) = buffer.take_text();
-        assert!(truncated);
-        assert_eq!(bytes, vec![b'y'; MAX_OUTPUT_BYTES - 1]);
+    fn output_reaches_the_reader_as_the_script_writes_it() {
+        let (code, Chunks { chunks, .. }) = run_live(
+            "echo out; echo err >&2; sleep 0.1; echo end; echo late >&2",
+            false,
+        );
+        assert_eq!(code, 0);
+        let chunks: Vec<_> = chunks
+            .into_iter()
+            .map(|(stream, bytes, slept)| (stream, String::from_utf8(bytes).unwrap(), slept))
+            .collect();
+        assert_eq!(
+            chunks,
+            [
+                ("stdout", "out\n".to_owned(), false),
+                ("stderr", "err\n".to_owned(), false),
+                ("stdout", "end\n".to_owned(), true),
+                ("stderr", "late\n".to_owned(), true),
+            ]
+        );
+    }
+
+    /// Output has no limit: all of it arrives, in pieces no larger than the stream holds.
+    #[test]
+    fn output_past_megabytes_arrives_whole() {
+        let size = 3 << 20;
+        let (code, Chunks { chunks, .. }) = run_live(&format!("yes y | head -c {size}"), false);
+        assert_eq!(code, 0);
+        let mut stdout = Vec::new();
+        for (stream, bytes, _) in chunks {
+            assert_eq!(stream, "stdout", "{}", String::from_utf8_lossy(&bytes));
+            assert!(bytes.len() <= super::LIVE_CAPACITY, "{}", bytes.len());
+            stdout.extend(bytes);
+        }
+        assert_eq!(stdout.len(), size);
+        assert!(stdout.chunks(2).all(|pair| pair == b"y\n"));
+    }
+
+    /// A reader that has gone makes the writer's next write fail as a closed pipe does: SIGPIPE,
+    /// status 141. The other stream still arrives.
+    #[test]
+    fn a_reader_that_has_gone_sends_sigpipe_to_the_writer() {
+        let (code, Chunks { chunks, .. }) = run_live("yes; echo \"status=$?\" >&2", true);
+        assert_eq!(code, 0);
+        assert_eq!(chunks, [("stderr", b"status=141\n".to_vec(), false)]);
+    }
+
+    /// In a session, an `exec` redirection of one line stays for the next, and that line's
+    /// output still reaches the reader as it is written.
+    #[test]
+    fn a_session_line_after_exec_writes_live_where_exec_pointed() {
+        SLEPT.set(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (code, chunks) = runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let services = crate::ExecutionServices {
+                sleep: marking_sleep,
+                ..crate::ExecutionServices::default()
+            };
+            let mut session = Session::new_interactive_with_execution_services(services)
+                .await
+                .unwrap();
+            let input = super::SessionInput::default();
+            input.push(b"exec 2>&1\necho err >&2; sleep 0.1; echo late >&2\n");
+            input.end();
+            let mut chunks = Chunks::default();
+            let code = session
+                .interact(input, &super::AgentIdentity::default(), &mut chunks)
+                .await;
+            (code, chunks.chunks)
+        }));
+        assert_eq!(code, 0);
+        let lines: Vec<_> = chunks
+            .into_iter()
+            .map(|(stream, bytes, slept)| (stream, String::from_utf8(bytes).unwrap(), slept))
+            .filter(|(_, text, _)| text.ends_with('\n'))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("stdout", "err\n".to_owned(), false),
+                ("stdout", "late\n".to_owned(), true),
+                // The end of the input writes `exit` through descriptor 2, which `exec` moved.
+                ("stdout", "exit\n".to_owned(), true),
+            ]
+        );
+    }
+
+    /// A reader that keeps each stream, and refuses a write larger than a stream holds, as the
+    /// host refuses one past the limit of its queue.
+    #[derive(Default)]
+    struct Bounded {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+
+    impl super::SessionOutput for Bounded {
+        async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            keep(&mut self.stdout, bytes)
+        }
+        async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+            keep(&mut self.stderr, bytes)
+        }
+    }
+
+    fn keep(stream: &mut Vec<u8>, bytes: Vec<u8>) -> std::io::Result<()> {
+        if bytes.len() > super::LIVE_CAPACITY {
+            return Err(std::io::Error::other(format!(
+                "a write of {} bytes",
+                bytes.len()
+            )));
+        }
+        stream.extend(bytes);
+        Ok(())
+    }
+
+    /// Runs an interactive session on `input` to the end of the input, writing to a [`Bounded`]
+    /// reader. Returns the session's status, and its stdout after the first prompt and its stderr.
+    fn interact_bounded(input: &[u8]) -> (u8, Vec<u8>, Vec<u8>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let mut session = Session::new_interactive_with_execution_services(
+                crate::ExecutionServices::default(),
+            )
+            .await
+            .unwrap();
+            let session_input = super::SessionInput::default();
+            session_input.push(input);
+            session_input.end();
+            let mut output = Bounded::default();
+            let status = session
+                .interact(session_input, &super::AgentIdentity::default(), &mut output)
+                .await;
+            let first_prompt = output.stdout.windows(2).position(|pair| pair == b"$ ");
+            let stdout = output.stdout.split_off(first_prompt.map_or(0, |at| at + 2));
+            (status, stdout, output.stderr)
+        }))
+    }
+
+    /// A prompt whose expansion writes more than a stream holds still ends, as what it writes
+    /// reaches the reader while the prompt expands.
+    #[test]
+    fn a_prompt_that_writes_past_the_capacity_ends() {
+        let (status, _, stderr) = interact_bounded(b"PS1='$(yes | head -c 65537 >&2)'\nexit\n");
+        assert_eq!(status, 0);
+        let mut expected = b"y\n".repeat(32768);
+        expected.extend(b"yexit\n");
+        assert_eq!(stderr.len(), expected.len());
+        assert!(
+            stderr == expected,
+            "{:?}",
+            String::from_utf8_lossy(&stderr[65530..])
+        );
+    }
+
+    /// What a synchronous builtin writes past the capacity at once, and a prompt longer than the
+    /// capacity, reach a reader that refuses larger writes whole.
+    #[test]
+    fn output_past_the_capacity_reaches_a_reader_with_a_write_limit_whole() {
+        let (status, stdout, stderr) = interact_bounded(
+            b"PS1=\nx=A; for ((i=0;i<20;i++)); do x=$x$x; done\ndeclare -p x\nPS1=$x\nexit\n",
+        );
+        assert_eq!(
+            (status, String::from_utf8_lossy(&stderr).as_ref()),
+            (0, "exit\n")
+        );
+        let x = "A".repeat(1 << 20);
+        let expected = format!("declare -- x=\"{x}\"\n{x}");
+        assert_eq!(stdout.len(), expected.len());
+        assert!(stdout == expected.as_bytes());
     }
 }

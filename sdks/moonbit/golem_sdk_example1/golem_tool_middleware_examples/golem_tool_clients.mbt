@@ -26,26 +26,24 @@ pub fn MessagesClient::drop(self : MessagesClient) -> Unit {
 
 ///|
 ///
-pub async fn MessagesClient::send(self : MessagesClient, message : String) -> Result[
-  String,
-  @tool.ToolError[@tool.NoToolError],
-] {
-  let __golem_values :Array[&@schema.IntoWire] = []
+pub async fn MessagesClient::send(
+  self : MessagesClient,
+  message : String,
+) -> Result[String, @tool.ToolError[@tool.NoToolError]] {
+  let __golem_values : Array[&@schema.IntoWire] = []
   __golem_values.push(message)
   let __golem_schema = @schema.WireTypeEncoder::new()
   let __golem_root = __golem_schema.push(
-    @types.RecordType(
-      [
-        {
-          name: "message",
-          body: @tool.wire_tool_type(
-            __golem_schema,
-            (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-          ).index,
-          metadata: @schema.empty_wire_metadata(),
-        },
-      ],
-    ),
+    @types.RecordType([
+      {
+        name: "message",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
   ) catch {
     error => {
       @schema.rollback_wire_fields(__golem_values)
@@ -55,7 +53,7 @@ pub async fn MessagesClient::send(self : MessagesClient, message : String) -> Re
   let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
     error => return Err(@tool.tool_protocol_error(repr(error)))
   }
-  let __golem_input :@types.TypedSchemaValue = {
+  let __golem_input : @types.TypedSchemaValue = {
     graph: {
       type_nodes: __golem_schema.nodes,
       defs: __golem_schema.defs,
@@ -63,9 +61,10 @@ pub async fn MessagesClient::send(self : MessagesClient, message : String) -> Re
     },
     value: __golem_value,
   }
-  match self
-    .client
-    .invoke_and_await_wire(["send"], __golem_input, None, fn(_, _) { None }) {
+  match
+    self.client.invoke_and_await_wire(["send"], __golem_input, None, fn(_, _) {
+      None
+    }) {
     Err(__golem_error) => Err(__golem_error)
     Ok(__golem_result) => @tool.decode_wire_result_value(__golem_result)
   }
@@ -97,26 +96,24 @@ pub fn PublicFilesClient::drop(self : PublicFilesClient) -> Unit {
 
 ///|
 ///
-pub async fn PublicFilesClient::read(self : PublicFilesClient, path : String) -> Result[
-  String,
-  @tool.ToolError[@tool.NoToolError],
-] {
-  let __golem_values :Array[&@schema.IntoWire] = []
+pub async fn PublicFilesClient::read(
+  self : PublicFilesClient,
+  path : String,
+) -> Result[String, @tool.ToolError[@tool.NoToolError]] {
+  let __golem_values : Array[&@schema.IntoWire] = []
   __golem_values.push(path)
   let __golem_schema = @schema.WireTypeEncoder::new()
   let __golem_root = __golem_schema.push(
-    @types.RecordType(
-      [
-        {
-          name: "path",
-          body: @tool.wire_tool_type(
-            __golem_schema,
-            (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-          ).index,
-          metadata: @schema.empty_wire_metadata(),
-        },
-      ],
-    ),
+    @types.RecordType([
+      {
+        name: "path",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
   ) catch {
     error => {
       @schema.rollback_wire_fields(__golem_values)
@@ -126,7 +123,7 @@ pub async fn PublicFilesClient::read(self : PublicFilesClient, path : String) ->
   let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
     error => return Err(@tool.tool_protocol_error(repr(error)))
   }
-  let __golem_input :@types.TypedSchemaValue = {
+  let __golem_input : @types.TypedSchemaValue = {
     graph: {
       type_nodes: __golem_schema.nodes,
       defs: __golem_schema.defs,
@@ -134,9 +131,10 @@ pub async fn PublicFilesClient::read(self : PublicFilesClient, path : String) ->
     },
     value: __golem_value,
   }
-  match self
-    .client
-    .invoke_and_await_wire(["read"], __golem_input, None, fn(_, _) { None }) {
+  match
+    self.client.invoke_and_await_wire(["read"], __golem_input, None, fn(_, _) {
+      None
+    }) {
     Err(__golem_error) => Err(__golem_error)
     Ok(__golem_result) => @tool.decode_wire_result_value(__golem_result)
   }
@@ -168,26 +166,24 @@ pub fn StorageClient::drop(self : StorageClient) -> Unit {
 
 ///|
 ///
-pub async fn StorageClient::fetch(self : StorageClient, key : String) -> Result[
-  String,
-  @tool.ToolError[@tool.NoToolError],
-] {
-  let __golem_values :Array[&@schema.IntoWire] = []
+pub async fn StorageClient::fetch(
+  self : StorageClient,
+  key : String,
+) -> Result[String, @tool.ToolError[@tool.NoToolError]] {
+  let __golem_values : Array[&@schema.IntoWire] = []
   __golem_values.push(key)
   let __golem_schema = @schema.WireTypeEncoder::new()
   let __golem_root = __golem_schema.push(
-    @types.RecordType(
-      [
-        {
-          name: "key",
-          body: @tool.wire_tool_type(
-            __golem_schema,
-            (@schema.TypeTag::{  } : @schema.TypeTag[String]),
-          ).index,
-          metadata: @schema.empty_wire_metadata(),
-        },
-      ],
-    ),
+    @types.RecordType([
+      {
+        name: "key",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
   ) catch {
     error => {
       @schema.rollback_wire_fields(__golem_values)
@@ -197,7 +193,7 @@ pub async fn StorageClient::fetch(self : StorageClient, key : String) -> Result[
   let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
     error => return Err(@tool.tool_protocol_error(repr(error)))
   }
-  let __golem_input :@types.TypedSchemaValue = {
+  let __golem_input : @types.TypedSchemaValue = {
     graph: {
       type_nodes: __golem_schema.nodes,
       defs: __golem_schema.defs,
@@ -205,9 +201,10 @@ pub async fn StorageClient::fetch(self : StorageClient, key : String) -> Result[
     },
     value: __golem_value,
   }
-  match self
-    .client
-    .invoke_and_await_wire(["fetch"], __golem_input, None, fn(_, _) { None }) {
+  match
+    self.client.invoke_and_await_wire(["fetch"], __golem_input, None, fn(_, _) {
+      None
+    }) {
     Err(__golem_error) => Err(__golem_error)
     Ok(__golem_result) => @tool.decode_wire_result_value(__golem_result)
   }

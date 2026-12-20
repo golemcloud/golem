@@ -1,5 +1,6 @@
 ---
 title: "Golem Cloud is Heading to KubeCon + CloudNativeCon 2025 — See You at Booth #1363!"
+description: "See what the Golem Cloud team planned to demonstrate about resilient AI applications at booth 1363 at KubeCon North America 2025."
 date: "2025-10-20"
 # date sourced from site-deploy timestamp "Mon Oct 20 2025" embedded in first wayback snapshot of post (web.archive.org/web/20260207*/https://www.golem.cloud/post/golem-cloud-is-heading-to-kubecon-cloudnativecon-2025----see-you-at-booth-1363); KubeCon + CloudNativeCon NA 2025 ran Nov 10-13 2025
 author: "Golem Cloud"

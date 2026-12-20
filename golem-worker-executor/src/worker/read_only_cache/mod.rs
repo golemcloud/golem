@@ -285,6 +285,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         let snapshot = self.current_component.load();
+        let snapshot = snapshot.as_ref()?;
         let component_revision = snapshot.revision;
         let metadata = &snapshot.metadata;
         let agent_type_opt = self.parsed_agent_id.as_ref().map(|p| p.agent_type.clone());
@@ -350,6 +351,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// whether to bump the read-only cache epoch on successful completion
     pub fn agent_method_invalidates_read_only_cache(&self, method_name: &str) -> bool {
         let snapshot = self.current_component.load();
+        let Some(snapshot) = snapshot.as_ref() else {
+            return true;
+        };
         let metadata = &snapshot.metadata;
         let Some(parsed) = self.parsed_agent_id.as_ref() else {
             return true;

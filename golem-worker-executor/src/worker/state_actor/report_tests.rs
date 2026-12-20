@@ -235,7 +235,9 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                     context.trace_id.clone(),
                     context.trace_states.clone(),
                     context.to_oplog_data(),
-                );
+                Default::default(),
+    true,
+);
                 let append = || async {
                     actor
                         .append_invocation_if_version(
@@ -244,6 +246,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                             key,
                             result_generation,
                             revert_generation,
+                            None,
                             lifecycle.clone().lock_owned().await,
                         )
                         .await
@@ -699,11 +702,14 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         context.trace_id.clone(),
                         context.trace_states.clone(),
                         context.to_oplog_data(),
+                        Default::default(),
+                        true,
                     ))
                     .await
                     .unwrap();
                 oplog
                     .add(OplogEntry::AgentInvocationStarted {
+                        ancestors: Default::default(),
                         timestamp: Timestamp::now_utc(),
                         invocation_id,
                         operation: Box::new(operation),
@@ -752,7 +758,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
     assert!(status.invocation_results.might_contain(&old_key));
     assert!(status.pending_invocations.is_empty());
     let component = Component {
-        id: metadata.component_id,
+        id: metadata.component_id.unwrap(),
         revision: ComponentRevision::INITIAL,
         environment_id: id.environment_id,
         component_name: ComponentName("counter".into()),
@@ -808,7 +814,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
         owner_context: ResolvedOwnerContext::Agent(Box::new(parsed)),
         snapshot_policy: SnapshotPolicy::Disabled,
         oplog: oplog.clone(),
-        initial_component: Arc::new(component),
+        initial_component: Some(Arc::new(component)),
         reconstructed_ephemeral: false,
         newly_created: false,
     };
@@ -1138,6 +1144,8 @@ async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins(
                 context.trace_id.clone(),
                 context.trace_states.clone(),
                 context.to_oplog_data(),
+                Box::default(),
+                false,
             )
         }
     };

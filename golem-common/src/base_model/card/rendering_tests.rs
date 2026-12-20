@@ -84,6 +84,20 @@ fn recipient() -> BoxedStrategy<RecipientPattern> {
                 environment,
             },
         ),
+        (
+            account_email(),
+            application_name(),
+            environment_name(),
+            ident()
+        )
+            .prop_map(
+                |(account, application, environment, name)| RecipientPattern::Tool {
+                    account,
+                    application,
+                    environment,
+                    tool_name: ToolName::try_from(name).unwrap(),
+                },
+            ),
         account_email().prop_map(|account| RecipientPattern::AccountAgents { account }),
         (account_email(), application_name()).prop_map(|(account, application)| {
             RecipientPattern::ApplicationAgents {
@@ -339,14 +353,34 @@ fn tool_owner() -> BoxedStrategy<PolymorphicToolOwnerPattern> {
         Just(PolymorphicToolOwnerPattern::Concrete(
             ToolOwnerPattern::AnyTools
         )),
-        Just(PolymorphicToolOwnerPattern::EnvTools),
-        component_name()
-            .prop_map(|component| PolymorphicToolOwnerPattern::EnvComponentTools { component }),
-        (component_name(), ident()).prop_map(|(component, tool)| {
-            PolymorphicToolOwnerPattern::EnvTool { component, tool }
+        Just(PolymorphicToolOwnerPattern::AccountTools),
+        application_name().prop_map(|application| {
+            PolymorphicToolOwnerPattern::AccountApplicationTools { application }
         }),
-        Just(PolymorphicToolOwnerPattern::ComponentTools),
-        ident().prop_map(|tool| PolymorphicToolOwnerPattern::ComponentTool { tool }),
+        (application_name(), environment_name()).prop_map(|(application, environment)| {
+            PolymorphicToolOwnerPattern::AccountEnvironmentTools {
+                application,
+                environment,
+            }
+        }),
+        (application_name(), environment_name(), ident()).prop_map(
+            |(application, environment, tool)| {
+                PolymorphicToolOwnerPattern::AccountTool {
+                    application,
+                    environment,
+                    tool,
+                }
+            }
+        ),
+        Just(PolymorphicToolOwnerPattern::ApplicationTools),
+        environment_name().prop_map(|environment| {
+            PolymorphicToolOwnerPattern::ApplicationEnvironmentTools { environment }
+        }),
+        (environment_name(), ident()).prop_map(|(environment, tool)| {
+            PolymorphicToolOwnerPattern::ApplicationTool { environment, tool }
+        }),
+        Just(PolymorphicToolOwnerPattern::EnvTools),
+        ident().prop_map(|tool| PolymorphicToolOwnerPattern::EnvTool { tool }),
     ]
     .boxed()
 }
@@ -506,7 +540,11 @@ fn agent_permission() -> BoxedStrategy<PolymorphicPermissionPattern> {
 fn permission_strategy() -> BoxedStrategy<PolymorphicPermissionPattern> {
     prop_oneof![
         class_permission::<FilesystemClass>(
-            agent_owner(),
+            prop_oneof![
+                agent_owner().prop_map(PolymorphicFilesystemOwnerPattern::Agent),
+                tool_owner().prop_map(PolymorphicFilesystemOwnerPattern::Tool),
+            ]
+            .boxed(),
             option_verb(vec![
                 FilesystemVerb::Read,
                 FilesystemVerb::Write,
@@ -580,7 +618,7 @@ fn permission_strategy() -> BoxedStrategy<PolymorphicPermissionPattern> {
         agent_permission(),
         class_permission::<ToolClass>(
             tool_owner(),
-            option_verb(vec![ToolVerb::Invoke]),
+            option_verb(vec![ToolVerb::Invoke, ToolVerb::View]),
             Just(ToolResourcePattern::AnyInvocation).boxed()
         ),
         class_permission::<KvClass>(
@@ -1020,8 +1058,8 @@ fn golden_grants() -> Vec<&'static str> {
         "config(acme/shop/prod/cart/CartAgent(*)) @ acme/shop/prod/cart/CartAgent : read : db.**",
         "secret(acme/shop/prod) @ acme/shop/prod/cart/CartAgent : reveal : api-key",
         "agent(acme/shop/prod/cart/CartAgent(*)) @ acme/shop/prod/cart/CartAgent : invoke : charge",
-        "tool(acme/shop/prod/tools/*) @ acme/shop/prod/cart/CartAgent : invoke : *",
-        "tool(acme/shop/prod/cli-tools/grep) @ acme/shop/prod/cart/CartAgent : invoke : search.files --pattern=* --path=src/** --ignore-case --line-number -- README.md",
+        "tool(acme/shop/prod/*) @ acme/shop/prod/cart/CartAgent : invoke : *",
+        "tool(acme/shop/prod/grep) @ acme/shop/prod/cart/CartAgent : invoke : search.files --pattern=* --path=src/** --ignore-case --line-number -- README.md",
         "kv(acme/shop/prod) @ acme/shop/prod/cart/CartAgent : read : store.user-*",
         "blob(acme/shop/prod) @ acme/shop/prod/cart/CartAgent : read : bucket.path/**",
         "rdbms(acme/shop/prod) @ acme/shop/prod/cart/CartAgent : query : orders.public.orders",

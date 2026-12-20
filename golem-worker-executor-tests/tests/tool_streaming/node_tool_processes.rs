@@ -858,11 +858,10 @@ async fn crash_during_pending_tool_attachments(
     // body, so it would not echo while the script keeps its stdin open. The provider stays
     // incapable, as in the probe deployment.
     let streaming_tool = ToolName::try_from("streaming").expect("valid streaming tool name");
-    for bindings in deployment.tool_bindings.values_mut() {
-        for (name, binding) in bindings.iter_mut() {
-            if *name != streaming_tool {
-                binding.filesystem_access = ToolFilesystemAccess::Allowed;
-            }
+    for (name, tool) in deployment.registered_tools.iter_mut() {
+        if *name != streaming_tool {
+            tool.registration.configuration.binding.filesystem_access =
+                ToolFilesystemAccess::Allowed;
         }
     }
     environment.set_tool_deployment(

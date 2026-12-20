@@ -79,7 +79,7 @@ fn create_entry(agent_id: &AgentId, environment_id: EnvironmentId) -> OplogEntry
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id: *agent_id,
-        component_id: component_id(),
+        component_id: Some(component_id()),
         agent_type_name: None,
         canonical_key: None,
         constructor_parameters: None,
@@ -885,7 +885,7 @@ fn metadata(agent_id: &AgentId, environment_id: EnvironmentId) -> AgentMetadata 
     AgentMetadata {
         standalone_tool: None,
         agent_id: *agent_id,
-        component_id: component_id(),
+        component_id: Some(component_id()),
         agent_type_name: None,
         canonical_key: None,
         constructor_parameters: None,

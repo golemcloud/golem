@@ -76,15 +76,11 @@ impl ToolReleaseRecord {
         immutable: bool,
         actor: AccountId,
     ) -> anyhow::Result<Self> {
-        let name = tool
-            .definition
-            .name()
-            .ok_or_else(|| anyhow!("published tool definition has no root name"))?;
         let now = SqlDateTime::now();
         let mut record = Self {
             tool_release_id: ToolReleaseId::new().0,
             owner_account_id: tool.owner_account_id.0,
-            tool_name: name.to_string(),
+            tool_name: tool.name.to_string(),
             tool_version: tool.definition.version.clone(),
             source_kind: TOOL_RELEASE_SOURCE_COMPONENT,
             tool_definition: Blob::new(tool.definition.clone()),

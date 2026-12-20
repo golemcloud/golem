@@ -125,12 +125,8 @@ async fn fixture(
     state
         .tool_bindings
         .extend(owner_state(SERIAL_OWNER).tool_bindings);
-    for binding in state
-        .tool_bindings
-        .values_mut()
-        .flat_map(|bindings| bindings.values_mut())
-    {
-        binding.filesystem_access = ToolFilesystemAccess::Allowed;
+    for tool in state.registered_tools.values_mut() {
+        tool.registration.configuration.binding.filesystem_access = ToolFilesystemAccess::Allowed;
     }
     environment_state.set_tool_deployment(
         context.default_environment_id,

@@ -74,12 +74,11 @@ use golem_common::model::agent_secret::{
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
-use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::{CurrentDeploymentRevision, DeploymentRevision};
 use golem_common::model::domain_registration::Domain;
-use golem_common::model::environment::{EnvironmentId, EnvironmentName};
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity, EnvironmentName};
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::mcp_import::{McpImportCredential, McpImportSource};
 use golem_common::model::quota::{ResourceDefinition, ResourceDefinitionId, ResourceName};
@@ -449,7 +448,7 @@ pub trait RegistryService: Send + Sync {
     async fn get_environment_owner(
         &self,
         _environment_id: EnvironmentId,
-    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+    ) -> Result<EnvironmentIdentity, RegistryServiceError> {
         Err(RegistryServiceError::internal_client_error(
             "get_environment_owner is not supported by this registry service",
         ))
@@ -1634,12 +1633,16 @@ impl RegistryService for GrpcRegistryService {
         };
         let request = AllocateImportedToolTypeIdRequest {
             environment_id: Some(invocation.environment_id.into()),
-            component_id: Some(invocation.component_id.into()),
-            component_revision: invocation.component_revision.into(),
             tool_name: invocation.tool_name.to_string(),
             command_path: invocation.command_path.clone(),
             unique: Some(invocation.unique.0.into()),
-            method_name: invocation.method_name.clone(),
+            input: Some(
+                invocation
+                    .input
+                    .clone()
+                    .try_into()
+                    .map_err(RegistryServiceError::internal_client_error)?,
+            ),
             auth_ctx: Some(auth.clone().into()),
         };
         let response = self
@@ -1803,7 +1806,7 @@ impl RegistryService for GrpcRegistryService {
     async fn get_environment_owner(
         &self,
         environment_id: EnvironmentId,
-    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+    ) -> Result<EnvironmentIdentity, RegistryServiceError> {
         let response = self
             .client
             .call("get_environment_owner", move |client| {
@@ -1817,10 +1820,19 @@ impl RegistryService for GrpcRegistryService {
         match response.result {
             None => Err(RegistryServiceError::empty_response()),
             Some(get_environment_owner_response::Result::Success(payload)) => {
-                Ok(EnvironmentOwnerPattern::Environment {
-                    account: payload.account.into(),
-                    application: payload.application.try_into()?,
-                    environment: payload.environment.try_into()?,
+                Ok(EnvironmentIdentity {
+                    environment_id,
+                    account_id: payload
+                        .account_id
+                        .ok_or("missing account_id field")?
+                        .try_into()?,
+                    application_id: payload
+                        .application_id
+                        .ok_or("missing application_id field")?
+                        .try_into()?,
+                    account_email: payload.account.into(),
+                    application_name: payload.application.try_into()?,
+                    environment_name: payload.environment.try_into()?,
                 })
             }
             Some(get_environment_owner_response::Result::Error(error)) => Err(error.into()),

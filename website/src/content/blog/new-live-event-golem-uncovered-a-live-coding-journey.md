@@ -1,5 +1,6 @@
 ---
 title: "New Live Event - Golem Uncovered: A Live Coding Journey"
+description: "The Golem development team introduces a hands-on live coding session about building an application with serverless workers."
 date: "2024-08-04"
 author: "Golem Cloud"
 slug: "new-live-event-golem-uncovered-a-live-coding-journey"
