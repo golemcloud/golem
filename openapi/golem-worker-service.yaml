@@ -8000,7 +8000,6 @@ components:
       title: NativeToolInvocationResponse
       required:
       - invocationId
-      - agentId
       - idempotencyKey
       properties:
         invocationId:

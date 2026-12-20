@@ -622,6 +622,10 @@ async fn installed_package_has_no_http_route_until_declared() -> anyhow::Result<
         formatdoc! {r#"
             manifestVersion: {}
             app: installer
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
             environments:
               local:
                 server: local

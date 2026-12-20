@@ -346,6 +346,11 @@ async fn ssh_validates_the_tool_before_running() {
     let absent = ssh(&ctx, &[BASH_ONLY, "--tool", "absent", "-c", "true"], "").await;
     assert_not_run(&absent, "`absent` is not bound to");
 
+    // An operator can select a declaration the guest cannot reach. Its contract still has to
+    // provide bash's run command.
+    let unreachable = ssh(&ctx, &[BASH_ONLY, "--tool", "fixture", "-c", "true"], "").await;
+    assert_not_run(&unreachable, "is not a compatible bash tool");
+
     // A bound tool that does not offer bash's `run` is refused before anything is submitted.
     let incompatible = ssh(
         &ctx,

@@ -2193,6 +2193,8 @@ async fn tool_publication_only_plan_qualifies_stage_comparison(_tracing: &Tracin
         environments:
           local:
             server: local
+            tools:
+              defaults: []
 
         components:
           app:tools:
@@ -8556,6 +8558,11 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
 
             app: test-app-name
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8577,7 +8584,7 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
                       targetPath: /src/lib.rs
                       permissions: read-write
 
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -8608,6 +8615,11 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
 
             app: test-app-name
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8629,7 +8641,7 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
                       targetPath: /src/lib.rs
                       permissions: read-only
 
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -9074,6 +9086,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9088,7 +9105,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                     - sourcePath: src/main.ts
                       targetPath: /main.ts
                       permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -9136,6 +9153,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9155,7 +9177,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                 - sourcePath: src/main.ts
                   targetPath: /sample-main.ts
                   permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -9200,6 +9222,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9219,7 +9246,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                 - sourcePath: src/sample-agent.ts
                   targetPath: /shared.ts
                   permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 

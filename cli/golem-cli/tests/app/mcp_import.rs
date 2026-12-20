@@ -1122,14 +1122,22 @@ async fn mcp_upstream(first_lists: usize, later: LaterLists) -> (u16, tokio::tas
     (port, upstream)
 }
 
-// `environment_options` and `import_options` are further lines of the environment and of the
-// import.
 fn write_manifest_with_an_mcp_import(
     ctx: &TestContext,
     port: u16,
-    environment_options: &str,
+    declare_bash: bool,
     import_options: &str,
 ) {
+    let tools = if declare_bash {
+        formatdoc! {r#"
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{}" }}
+                filesystemAccess: allowed
+        "#, golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION}
+    } else {
+        String::new()
+    };
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         formatdoc! {r#"
@@ -1138,12 +1146,12 @@ fn write_manifest_with_an_mcp_import(
             environments:
               local:
                 server: local
-                {environment_options}
             mcp:
               imports:
                 local:
                   - url: http://127.0.0.1:{port}/mcp
                     {import_options}
+            {tools}
         "#, version = versions::sdk::MANIFEST},
     )
     .unwrap();
@@ -1165,20 +1173,20 @@ async fn an_mcp_import_cannot_supply_a_tool_with_the_name_of_a_default_tool() {
     let clash = MCP_TOOL_WITH_A_DEFAULT_TOOL_NAME;
 
     // The default tool and the imported tool want the same name: nothing is deployed or granted.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "");
     let refused = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(!refused.success());
     assert!(says(&refused, clash));
     assert!(!says(&refused, "environment tool grant"));
 
     // A prefix gives the imported tool another name, and the default tool gets its grant.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "prefix: remote");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "prefix: remote");
     let prefixed = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(prefixed.success_or_dump());
     assert!(says(&prefixed, "environment tool grant setup"));
 
     // Without the default tool, the imported tool keeps the name.
-    write_manifest_with_an_mcp_import(&ctx, port, "tools:\n      defaults: []", "");
+    write_manifest_with_an_mcp_import(&ctx, port, false, "");
     let imported_only = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(imported_only.success_or_dump());
     assert!(!says(&imported_only, clash));
@@ -1195,7 +1203,7 @@ async fn the_server_refuses_an_mcp_tool_with_the_name_of_a_default_tool_that_the
     ctx.start_server().await;
     let from_the_server = "which is the name of a default tool and of a tool of this deployment";
 
-    write_manifest_with_an_mcp_import(&ctx, port, "", "");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "");
     let refused = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(!refused.success());
     assert!(says(&refused, MCP_TOOL_WITH_A_DEFAULT_TOOL_NAME));
@@ -1208,7 +1216,7 @@ async fn the_server_refuses_an_mcp_tool_with_the_name_of_a_default_tool_that_the
     assert!(!says(&refused_early, from_the_server));
 
     // The server made no deployment: with a prefix on the import, this one is the first.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "prefix: remote");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "prefix: remote");
     let prefixed = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(prefixed.success_or_dump());
     assert!(!says(&prefixed, from_the_server));
@@ -1231,25 +1239,25 @@ async fn an_mcp_import_that_cannot_be_read_must_not_be_able_to_supply_the_name_o
         "MCP import 0 can supply a tool named 'bash', which is the name of a default tool";
 
     // The CLI stops before any change: nothing is granted.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "");
     let refused = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(!refused.success());
     assert!(says(&refused, can_supply));
     assert!(!says(&refused, "environment tool grant"));
 
     // With a prefix, no tool of the import can have the name. The deployment goes on.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "prefix: remote");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "prefix: remote");
     let prefixed = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(prefixed.success_or_dump());
     assert!(!says(&prefixed, can_supply));
 
     // The same holds for a filter that leaves the name out, and for a deployment that has no
     // tool with the name.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "exclude: [bash]");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "exclude: [bash]");
     let excluded = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(excluded.success_or_dump());
     assert!(!says(&excluded, can_supply));
-    write_manifest_with_an_mcp_import(&ctx, port, "tools:\n      defaults: []", "");
+    write_manifest_with_an_mcp_import(&ctx, port, false, "");
     let without_default_tools = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(without_default_tools.success_or_dump());
     assert!(!says(&without_default_tools, can_supply));
@@ -1266,7 +1274,7 @@ async fn the_server_refuses_an_mcp_import_that_it_cannot_read_and_that_can_suppl
     let mut ctx = TestContext::new();
     ctx.start_server().await;
 
-    write_manifest_with_an_mcp_import(&ctx, port, "", "");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "");
     let refused = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(!refused.success());
     assert!(says(
