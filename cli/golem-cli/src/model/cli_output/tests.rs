@@ -5332,12 +5332,12 @@ fn arb_tool_invoke_result() -> OutputDocumentStrategy {
     use golem_client::model::NativeToolInvocationResponse;
     use golem_common::model::AgentId;
 
-    any::<u128>()
-        .prop_map(|key| {
+    (any::<u128>(), any::<bool>())
+        .prop_map(|(key, hosted)| {
             to_structured_output_value(crate::model::tool_invoke::ToolInvokeView {
                 response: NativeToolInvocationResponse {
                     invocation_id: format!("weather.{}", uuid::Uuid::from_u128(key)),
-                    agent_id: AgentId::from_parts(7, 1).0,
+                    agent_id: hosted.then_some(AgentId::from_parts(7, 1).0),
                     idempotency_key: uuid::Uuid::from_u128(key),
                     result: None,
                     status: None,

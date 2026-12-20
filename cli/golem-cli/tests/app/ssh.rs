@@ -342,9 +342,10 @@ async fn ssh_validates_the_tool_before_running() {
         assert_not_run(&missing, "not found");
     }
 
-    // An owner without the binding is refused as such.
+    // An operator can select a declaration the guest cannot reach. Its contract still has to
+    // provide bash's run command.
     let absent = ssh(&ctx, &[BASH_ONLY, "--tool", "fixture", "-c", "true"], "").await;
-    assert_not_run(&absent, "`fixture` is not bound to");
+    assert_not_run(&absent, "is not a compatible bash tool");
 
     // A bound tool that does not offer bash's `run` is refused before anything is submitted.
     let incompatible = ssh(
@@ -1080,13 +1081,14 @@ async fn ssh_prompt_feels_like_a_shell() {
     })
     .await;
 
-    // An agent with only bash bound lists only bash.
+    // Operator sessions can select every declaration, regardless of guest reachability.
     ctx.cli_interactive(["ssh", BASH_ONLY], move |session| {
         session.set_expect_timeout(Some(Duration::from_secs(120)));
         answer_cursor_query(session)?;
         session.expect_str(MARKER)?;
         enter(session, "tools")?;
-        session.expect_regex(r"  bash[^\r\n]*\r\nRun `NAME --help`")?;
+        session.expect_regex(r"  bash[^\r\n]*\r\n  fixture")?;
+        session.expect_str("Run `NAME --help`")?;
         answer_cursor_query(session)?;
         enter(session, "exit")?;
         session.expect_eof()

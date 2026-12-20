@@ -23172,7 +23172,6 @@ components:
           format: uint64
       required:
       - invocationId
-      - agentId
       - idempotencyKey
     NativeToolResult:
       discriminator:
