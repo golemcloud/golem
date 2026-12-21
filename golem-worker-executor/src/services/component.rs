@@ -114,8 +114,11 @@ pub fn configured(
 pub struct ComponentServiceDefault {
     component_cache: Cache<ComponentKey, (), wasmtime::component::Component, WorkerExecutorError>,
     component_metadata_cache: Cache<ComponentKey, (), Component, WorkerExecutorError>,
+    /// Keyed by the component and the [`InvalidationGenerations::all_invalidated_at`] value at
+    /// the start of the lookup, so a lookup that starts after a global invalidation never joins
+    /// one that started before it.
     current_component_metadata_cache:
-        Cache<ComponentId, (), FetchedCurrentMetadata, FailedCurrentMetadata>,
+        Cache<(ComponentId, u64), (), FetchedCurrentMetadata, FailedCurrentMetadata>,
     current_metadata_generations: Arc<InvalidationGenerations>,
     compiled_component_service: Arc<dyn CompiledComponentService>,
     registry_client: Arc<dyn RegistryService>,
@@ -188,6 +191,11 @@ impl InvalidationGenerations {
         self.all_invalidated_at
             .fetch_max(generation, Ordering::SeqCst);
         invalidated_at.clear();
+    }
+
+    /// The generation of the last invalidation of every environment.
+    fn all_invalidated_at(&self) -> u64 {
+        self.all_invalidated_at.load(Ordering::SeqCst)
     }
 
     /// Whether a value of the environment fetched at `generation` is still valid.
@@ -377,11 +385,15 @@ impl ComponentService for ComponentServiceDefault {
                     .await
             }
             None => loop {
+                let key = (
+                    component_id,
+                    self.current_metadata_generations.all_invalidated_at(),
+                );
                 let client = self.registry_client.clone();
                 let generations = self.current_metadata_generations.clone();
                 let fetched = match self
                     .current_component_metadata_cache
-                    .get_or_insert_simple_spawned(&component_id, move || async move {
+                    .get_or_insert_simple_spawned(&key, move || async move {
                         let generation = generations.current();
                         match client.get_deployed_component_metadata(component_id).await {
                             Ok(metadata) => Ok(FetchedCurrentMetadata {
@@ -446,9 +458,7 @@ impl ComponentService for ComponentServiceDefault {
                     }
                 }
                 self.current_component_metadata_cache
-                    .remove_if_cached(&component_id, |cached| {
-                        cached.generation == fetched.generation
-                    })
+                    .remove_if_cached(&key, |cached| cached.generation == fetched.generation)
                     .await;
             },
         }
@@ -491,6 +501,8 @@ impl ComponentService for ComponentServiceDefault {
     }
 
     async fn invalidate_current_deployed_metadata(&self) {
+        // Lookups that start after this use a new cache key, so they do not join a pending
+        // lookup that started before it.
         let generation = self.current_metadata_generations.invalidate_all();
         for (key, _) in self.current_component_metadata_cache.iter().await {
             self.current_component_metadata_cache
@@ -569,7 +581,7 @@ fn create_component_metadata_cache(
 fn create_current_component_metadata_cache(
     max_capacity: usize,
     time_to_idle: Duration,
-) -> Cache<ComponentId, (), FetchedCurrentMetadata, FailedCurrentMetadata> {
+) -> Cache<(ComponentId, u64), (), FetchedCurrentMetadata, FailedCurrentMetadata> {
     Cache::new(
         Some(max_capacity),
         FullCacheEvictionMode::LeastRecentlyUsed(1),
@@ -1270,6 +1282,58 @@ mod tests {
             assert_eq!(first.await.unwrap().unwrap().revision.get(), 2);
             assert_eq!(second.await.unwrap().revision.get(), 2);
         }
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn current_metadata_lookup_after_global_invalidation_does_not_join_an_older_lookup() {
+        let component_id = ComponentId::new();
+        let registry = Arc::new(MockRegistryService::new([make_component(
+            component_id,
+            EnvironmentId::new(),
+        )]));
+        let gate = registry.gate_deployed_lookup(component_id);
+        let service = Arc::new(ComponentServiceDefault::new(
+            registry.clone(),
+            1,
+            8,
+            Duration::from_secs(60),
+            0,
+            Arc::new(CompiledComponentServiceDisabled::new()),
+        ));
+        let first = tokio::spawn({
+            let service = service.clone();
+            async move { service.get_metadata(component_id, None).await.unwrap() }
+        });
+        gate.started.notified().await;
+        registry.set_deployed_revision(component_id, 2);
+        service.invalidate_current_deployed_metadata().await;
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.get_metadata(component_id, None),
+        )
+        .await
+        .expect("a lookup after the invalidation must not wait for the older lookup")
+        .unwrap();
+        assert_eq!(second.revision.get(), 2);
+
+        gate.release.notify_one();
+        assert_eq!(first.await.unwrap().revision.get(), 2);
+        assert_eq!(
+            service
+                .get_metadata(component_id, None)
+                .await
+                .unwrap()
+                .revision
+                .get(),
+            2
+        );
+        assert_eq!(
+            registry.deployed_component_calls.lock().unwrap()[&component_id],
+            2,
+            "the older lookup must not replace or remove the newer entry"
+        );
     }
 
     #[test]
