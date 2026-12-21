@@ -980,6 +980,7 @@ mod tests {
                     component_revision: ComponentRevision::new(2).unwrap(),
                     filesystem_snapshot: None,
                     bootstrap: None,
+                    kind: golem_common::model::RecordedSnapshotKind::Application,
                 },
             })),
         });
@@ -2184,9 +2185,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                     .map_err(WorkerExecutorError::runtime)?;
             }
-            OplogEntry::Snapshot { data, .. } => {
+            OplogEntry::Snapshot { state, .. } => {
                 self.oplog
-                    .download_payload(data)
+                    .download_payload(state.payload().clone())
                     .await
                     .map_err(WorkerExecutorError::runtime)?;
             }

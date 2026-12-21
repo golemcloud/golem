@@ -26,7 +26,7 @@ use golem_common::model::oplog::{
     PublicAgentInvocationResult, PublicEntityCallMode, PublicEntityInvocation,
     PublicEntityInvocationOperation, PublicExternalToolResult, PublicOplogEntry,
     PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicSnapshotData,
-    PublicUpdateDescription,
+    PublicSnapshotState, PublicUpdateDescription, RuntimeImageBase,
 };
 use golem_common::schema::TypedSchemaValue;
 use serde::{Deserialize, Serialize};
@@ -930,7 +930,9 @@ impl TextOutput for PublicOplogEntry {
                         format_id(&format!("{}..={}", bootstrap.start, bootstrap.end)),
                     ));
                 }
-                log_snapshot_data(pad, &params.data);
+                for line in render_snapshot_state_lines(pad, &params.state) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::SnapshotConfirmed(params) => {
                 logln(format_message_highlight("SNAPSHOT CONFIRMED"));
@@ -1825,6 +1827,39 @@ fn log_optional_error(pad: &str, error: &Option<String>) {
 fn log_snapshot_data(pad: &str, snapshot: &PublicSnapshotData) {
     for line in render_snapshot_data_lines(pad, snapshot) {
         logln(line);
+    }
+}
+
+fn render_snapshot_state_lines(pad: &str, state: &PublicSnapshotState) -> Vec<String> {
+    match state {
+        PublicSnapshotState::Application(application) => {
+            let mut lines = vec![format!("{pad}kind:              application")];
+            lines.extend(render_snapshot_data_lines(pad, &application.data));
+            lines
+        }
+        PublicSnapshotState::RuntimeImage(image) => vec![
+            format!("{pad}kind:              runtime image"),
+            match &image.base {
+                RuntimeImageBase::Full(_) => format!("{pad}base:              full"),
+                RuntimeImageBase::Link(link) => {
+                    format!("{pad}base:              link to {}", format_id(&link.base))
+                }
+            },
+            format!(
+                "{pad}component revision: {}",
+                format_id(&image.binding.component_revision)
+            ),
+            format!(
+                "{pad}wasm hash:         {}",
+                format_id(&image.binding.wasm_hash)
+            ),
+            format!(
+                "{pad}format version:    {}",
+                format_id(&image.binding.format_version)
+            ),
+            format!("{pad}size:              ({} bytes)", image.size),
+            format!("{pad}digest:            {}", format_id(&image.digest)),
+        ],
     }
 }
 

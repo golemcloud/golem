@@ -44,6 +44,7 @@ fn selected(name: Option<&FilesystemSnapshotName>) -> UsableAutomaticSnapshot {
         component_revision: golem_common::model::component::ComponentRevision::INITIAL,
         filesystem_snapshot: name.cloned(),
         bootstrap: None,
+        kind: golem_common::model::RecordedSnapshotKind::Application,
     }
 }
 
@@ -299,6 +300,7 @@ fn record(index: u64, name: Option<&FilesystemSnapshotName>) -> UsableAutomaticS
         component_revision: ComponentRevision::new(2).unwrap(),
         filesystem_snapshot: name.cloned(),
         bootstrap: None,
+        kind: golem_common::model::RecordedSnapshotKind::Application,
     }
 }
 
@@ -610,6 +612,7 @@ async fn a_fallback_to_the_previous_periodic_record_replays_the_bootstrap_range_
             component_revision: ComponentRevision::new(2).unwrap(),
             files: SnapshotFiles::named(None),
             bootstrap: Some(OplogRegion::from_range(2..=7)),
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         previous_usable_automatic_snapshot: Some(UsableAutomaticSnapshot {
             bootstrap: Some(OplogRegion::from_range(2..=3)),
@@ -2032,8 +2035,10 @@ async fn update_retention_keeps_the_record_of_a_successful_assisted_update_and_c
 fn snapshot_record(name: Option<&FilesystemSnapshotName>) -> OplogEntry {
     OplogEntry::Snapshot {
         timestamp: golem_common::model::Timestamp::from(1_000),
-        data: golem_common::model::oplog::OplogPayload::Inline(Box::new(vec![])),
-        mime_type: "application/octet-stream".to_string(),
+        state: golem_common::model::oplog::SnapshotState::Application {
+            data: golem_common::model::oplog::OplogPayload::Inline(Box::new(vec![])),
+            mime_type: "application/octet-stream".to_string(),
+        },
         active_cards: Vec::new(),
         wallet_generation: 0,
         filesystem_snapshot: name.cloned(),

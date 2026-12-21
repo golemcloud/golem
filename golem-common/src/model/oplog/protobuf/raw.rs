@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use golem_api_grpc::proto::golem::worker::RawCardExpiredParameters;
+use golem_api_grpc::proto::golem::worker::{
+    RawApplicationSnapshot, RawRuntimeImage, raw_snapshot_parameters,
+};
 
 use super::cards::{
     card_holder_from_proto, card_holder_to_proto, deserialize_stored_card,
@@ -40,7 +43,8 @@ use crate::model::oplog::raw_types::{
 };
 use crate::model::oplog::{
     AgentResourceId, DurableFunctionType, FailedSnapshotAssistedUpdateDetails, FinishedResult,
-    LogLevel, OplogEntry, PublicOplogEntry, SnapshotAssistedUpdateDetails, UpdateFailureClass,
+    LogLevel, OplogEntry, PublicOplogEntry, SnapshotAssistedUpdateDetails, SnapshotState,
+    UpdateFailureClass,
 };
 use crate::resource_runtime::ResourceTypeId;
 
@@ -986,16 +990,34 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 })
             }
             OplogEntry::Snapshot {
-                data,
-                mime_type,
+                state,
                 active_cards,
                 wallet_generation,
                 filesystem_snapshot,
                 bootstrap,
                 ..
             } => Entry::Snapshot(RawSnapshotParameters {
-                data: Some(oplog_payload_to_proto(data)?),
-                mime_type,
+                state: Some(match state {
+                    SnapshotState::Application { data, mime_type } => {
+                        raw_snapshot_parameters::State::Application(RawApplicationSnapshot {
+                            data: Some(oplog_payload_to_proto(data)?),
+                            mime_type,
+                        })
+                    }
+                    SnapshotState::RuntimeImage {
+                        payload,
+                        size,
+                        base,
+                        binding,
+                        digest,
+                    } => raw_snapshot_parameters::State::RuntimeImage(RawRuntimeImage {
+                        payload: Some(oplog_payload_to_proto(payload)?),
+                        size,
+                        base: Some(base.into()),
+                        binding: Some((*binding).into()),
+                        digest: Some((*digest).into()),
+                    }),
+                }),
                 active_cards: active_cards
                     .into_iter()
                     .map(|card| crate::serialization::serialize(&card))
@@ -1853,11 +1875,40 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 begin_index: OplogIndex::from_u64(p.begin_index),
             }),
             Entry::Snapshot(p) => {
-                let data = oplog_payload_from_proto(p.data.ok_or("Missing snapshot data")?)?;
+                let state = match p.state.ok_or("Missing snapshot state")? {
+                    raw_snapshot_parameters::State::Application(application) => {
+                        SnapshotState::Application {
+                            data: oplog_payload_from_proto(
+                                application.data.ok_or("Missing snapshot data")?,
+                            )?,
+                            mime_type: application.mime_type,
+                        }
+                    }
+                    raw_snapshot_parameters::State::RuntimeImage(image) => {
+                        SnapshotState::RuntimeImage {
+                            payload: oplog_payload_from_proto(
+                                image.payload.ok_or("Missing runtime image payload")?,
+                            )?,
+                            size: image.size,
+                            base: image.base.ok_or("Missing runtime image base")?.try_into()?,
+                            binding: Box::new(
+                                image
+                                    .binding
+                                    .ok_or("Missing runtime image binding")?
+                                    .try_into()?,
+                            ),
+                            digest: Box::new(
+                                image
+                                    .digest
+                                    .ok_or("Missing runtime image digest")?
+                                    .try_into()?,
+                            ),
+                        }
+                    }
+                };
                 Ok(OplogEntry::Snapshot {
                     timestamp,
-                    data,
-                    mime_type: p.mime_type,
+                    state,
                     active_cards: p
                         .active_cards
                         .into_iter()

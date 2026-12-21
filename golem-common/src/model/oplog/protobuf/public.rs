@@ -67,12 +67,14 @@ use crate::model::oplog::raw_types::{
 use crate::model::oplog::{
     AgentError, AgentResourceId, DurableFunctionType, FailedSnapshotAssistedUpdateDetails,
     JsonSnapshotData, MultipartPartData, MultipartSnapshotData, MultipartSnapshotPart,
-    OmittedOplogEntry, OplogEntry, PublicDurableFunctionType,
+    OmittedOplogEntry, OplogEntry, PublicApplicationSnapshot, PublicDurableFunctionType,
     PublicFailedSnapshotAssistedUpdateDetails, PublicOplogEntry, PublicOplogEntryAttribution,
-    PublicOplogEntryWithIndex, PublicOplogPageEntry, PublicRetryPolicyState,
-    PublicSnapshotAssistedUpdateDetails, PublicSnapshotData, PublicTypedAgentConfigEntry,
-    PublicUpdateDescription, RawSnapshotData, SnapshotAssistedAutomaticUpdateParameters,
-    SnapshotAssistedUpdateDetails, SnapshotBasedUpdateParameters, UpdateFailureClass,
+    PublicOplogEntryWithIndex, PublicOplogPageEntry, PublicRetryPolicyState, PublicRuntimeImage,
+    PublicSnapshotAssistedUpdateDetails, PublicSnapshotData, PublicSnapshotState,
+    PublicTypedAgentConfigEntry, PublicUpdateDescription, RawSnapshotData, RuntimeImageBase,
+    RuntimeImageBinding, RuntimeImageLink, SnapshotAssistedAutomaticUpdateParameters,
+    SnapshotAssistedUpdateDetails, SnapshotBasedUpdateParameters, SnapshotState,
+    UpdateFailureClass,
 };
 use crate::model::regions::OplogRegion;
 use crate::resource_runtime::ResourceTypeId;
@@ -643,51 +645,25 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
             ),
 
             oplog_entry::Entry::Snapshot(snapshot) => {
-                let data = match snapshot.data.ok_or("Missing data field")? {
-                    golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::Raw(
-                        raw,
-                    ) => PublicSnapshotData::Raw(RawSnapshotData {
-                        data: raw.data,
-                        mime_type: raw.mime_type,
+                let state = match snapshot.data.ok_or("Missing data field")? {
+                    golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::RuntimeImage(
+                        image,
+                    ) => PublicSnapshotState::RuntimeImage(PublicRuntimeImage {
+                        binding: image
+                            .binding
+                            .ok_or("Missing binding field")?
+                            .try_into()?,
+                        base: image.base.ok_or("Missing base field")?.try_into()?,
+                        size: image.size,
+                        digest: image.digest.ok_or("Missing digest field")?.try_into()?,
                     }),
-                    golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::Json(
-                        json,
-                    ) => PublicSnapshotData::Json(JsonSnapshotData {
-                        data: serde_json::from_str(&json.data).map_err(|e| e.to_string())?,
-                    }),
-                    golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::Multipart(
-                        multipart,
-                    ) => PublicSnapshotData::Multipart(MultipartSnapshotData {
-                        mime_type: multipart.mime_type,
-                        parts: multipart.parts.into_iter().map(|p| {
-                            let data = match p.data.and_then(|d| d.data) {
-                                Some(golem_api_grpc::proto::golem::worker::multipart_part_data::Data::Json(json)) => {
-                                    MultipartPartData::Json(JsonSnapshotData {
-                                        data: serde_json::from_str(&json.data).unwrap_or_default(),
-                                    })
-                                }
-                                Some(golem_api_grpc::proto::golem::worker::multipart_part_data::Data::Raw(raw)) => {
-                                    MultipartPartData::Raw(RawSnapshotData {
-                                        data: raw.data,
-                                        mime_type: raw.mime_type,
-                                    })
-                                }
-                                None => MultipartPartData::Raw(RawSnapshotData {
-                                    data: vec![],
-                                    mime_type: String::new(),
-                                }),
-                            };
-                            MultipartSnapshotPart {
-                                name: p.name,
-                                content_type: p.content_type,
-                                data,
-                            }
-                        }).collect(),
+                    data => PublicSnapshotState::Application(PublicApplicationSnapshot {
+                        data: public_snapshot_data_from_proto(data)?,
                     }),
                 };
                 Ok(PublicOplogEntry::Snapshot(SnapshotParams {
                     timestamp: snapshot.timestamp.ok_or("Missing timestamp field")?.into(),
-                    data,
+                    state,
                     filesystem_snapshot: snapshot.filesystem_snapshot,
                     bootstrap: snapshot.bootstrap.map(OplogRegion::from),
                 }))
@@ -1534,7 +1510,18 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                 }
             }
             PublicOplogEntry::Snapshot(snapshot) => {
-                let data = match snapshot.data {
+                let data = match snapshot.state {
+                    PublicSnapshotState::RuntimeImage(image) => {
+                        golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::RuntimeImage(
+                            golem_api_grpc::proto::golem::worker::RuntimeImageDescription {
+                                binding: Some(image.binding.into()),
+                                base: Some(image.base.into()),
+                                size: image.size,
+                                digest: Some(image.digest.into()),
+                            },
+                        )
+                    }
+                    PublicSnapshotState::Application(PublicApplicationSnapshot { data }) => match data {
                     PublicSnapshotData::Raw(raw) => {
                         golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::Raw(
                             golem_api_grpc::proto::golem::worker::RawSnapshotData {
@@ -1585,6 +1572,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             },
                         )
                     }
+                    },
                 };
                 golem_api_grpc::proto::golem::worker::OplogEntry {
                     entry: Some(oplog_entry::Entry::Snapshot(
@@ -2622,7 +2610,16 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 })
             }
             PublicOplogEntry::Snapshot(p) => {
-                let (data, mime_type) = match p.data {
+                let data = match p.state {
+                    PublicSnapshotState::Application(PublicApplicationSnapshot { data }) => data,
+                    PublicSnapshotState::RuntimeImage(_) => {
+                        return Err(
+                            "Converting a public runtime image to raw is not supported: it holds no image bytes"
+                                .into(),
+                        );
+                    }
+                };
+                let (data, mime_type) = match data {
                     PublicSnapshotData::Raw(raw) => (raw.data, raw.mime_type),
                     PublicSnapshotData::Json(json) => (
                         serde_json::to_vec(&json.data).map_err(|e| e.to_string())?,
@@ -2669,8 +2666,10 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 };
                 Ok(OplogEntry::Snapshot {
                     timestamp: p.timestamp,
-                    data: OplogPayload::Inline(Box::new(data)),
-                    mime_type,
+                    state: SnapshotState::Application {
+                        data: OplogPayload::Inline(Box::new(data)),
+                        mime_type,
+                    },
                     active_cards: Vec::new(),
                     wallet_generation: 0,
                     filesystem_snapshot: p
@@ -2939,4 +2938,121 @@ fn public_ancestors_from_proto(
             })
         })
         .collect()
+}
+
+fn public_snapshot_data_from_proto(
+    data: golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data,
+) -> Result<PublicSnapshotData, String> {
+    Ok(match data {
+        golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::Raw(raw) => {
+            PublicSnapshotData::Raw(RawSnapshotData {
+                data: raw.data,
+                mime_type: raw.mime_type,
+            })
+        }
+        golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::Json(json) => {
+            PublicSnapshotData::Json(JsonSnapshotData {
+                data: serde_json::from_str(&json.data).map_err(|e| e.to_string())?,
+            })
+        }
+        golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::Multipart(
+            multipart,
+        ) => PublicSnapshotData::Multipart(MultipartSnapshotData {
+            mime_type: multipart.mime_type,
+            parts: multipart
+                .parts
+                .into_iter()
+                .map(|p| {
+                    let data = match p.data.and_then(|d| d.data) {
+                        Some(
+                            golem_api_grpc::proto::golem::worker::multipart_part_data::Data::Json(
+                                json,
+                            ),
+                        ) => MultipartPartData::Json(JsonSnapshotData {
+                            data: serde_json::from_str(&json.data).unwrap_or_default(),
+                        }),
+                        Some(
+                            golem_api_grpc::proto::golem::worker::multipart_part_data::Data::Raw(
+                                raw,
+                            ),
+                        ) => MultipartPartData::Raw(RawSnapshotData {
+                            data: raw.data,
+                            mime_type: raw.mime_type,
+                        }),
+                        None => MultipartPartData::Raw(RawSnapshotData {
+                            data: vec![],
+                            mime_type: String::new(),
+                        }),
+                    };
+                    MultipartSnapshotPart {
+                        name: p.name,
+                        content_type: p.content_type,
+                        data,
+                    }
+                })
+                .collect(),
+        }),
+        golem_api_grpc::proto::golem::worker::snapshot_data_parameters::Data::RuntimeImage(_) => {
+            return Err("Expected application snapshot data, found a runtime image".to_string());
+        }
+    })
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::RuntimeImageBinding> for RuntimeImageBinding {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::worker::RuntimeImageBinding,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            component_revision: value.component_revision.try_into()?,
+            wasm_hash: value
+                .wasm_hash
+                .ok_or("Missing wasm_hash field")?
+                .try_into()?,
+            format_version: value.format_version,
+        })
+    }
+}
+
+impl From<RuntimeImageBinding> for golem_api_grpc::proto::golem::worker::RuntimeImageBinding {
+    fn from(value: RuntimeImageBinding) -> Self {
+        Self {
+            component_revision: value.component_revision.into(),
+            wasm_hash: Some(value.wasm_hash.into()),
+            format_version: value.format_version,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::RuntimeImageBase> for RuntimeImageBase {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::worker::RuntimeImageBase,
+    ) -> Result<Self, Self::Error> {
+        use golem_api_grpc::proto::golem::worker::runtime_image_base::Value;
+
+        match value.value.ok_or("Missing value field")? {
+            Value::Full(_) => Ok(Self::Full(Empty {})),
+            Value::Link(base) => Ok(Self::Link(RuntimeImageLink {
+                base: OplogIndex::from_u64(base),
+            })),
+        }
+    }
+}
+
+impl From<RuntimeImageBase> for golem_api_grpc::proto::golem::worker::RuntimeImageBase {
+    fn from(value: RuntimeImageBase) -> Self {
+        use golem_api_grpc::proto::golem::worker::runtime_image_base::Value;
+
+        Self {
+            value: Some(match value {
+                RuntimeImageBase::Full(_) => {
+                    Value::Full(golem_schema::proto::golem::common::Empty {})
+                }
+                RuntimeImageBase::Link(link) => Value::Link(link.base.into()),
+            }),
+        }
+    }
 }

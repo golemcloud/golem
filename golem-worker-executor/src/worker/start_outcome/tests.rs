@@ -63,6 +63,7 @@ fn assisted_kind(filesystem_snapshot: Option<FilesystemSnapshotName>) -> Pending
             component_revision: revision(2),
             filesystem_snapshot,
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         },
     }))
 }

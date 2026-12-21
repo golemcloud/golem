@@ -262,6 +262,10 @@ declare module 'golem:agent/common@2.0.0' {
     constructor: AgentConstructor;
     methods: AgentMethod[];
   };
+  /**
+   * What a periodic snapshot of an agent holds.
+   */
+  export type SnapshotKind = "application" | "runtime-image";
   export type SnapshottingConfig =
   {
     tag: 'default'
@@ -275,13 +279,19 @@ declare module 'golem:agent/common@2.0.0' {
     tag: 'every-n-invocation'
     val: number
   };
+  export type EnabledSnapshotting = {
+    /** When the agent takes a periodic snapshot. */
+    trigger: SnapshottingConfig;
+    /** What a periodic snapshot holds; `none` means the server default. */
+    kind?: SnapshotKind;
+  };
   export type Snapshotting =
   {
     tag: 'disabled'
   } |
   {
     tag: 'enabled'
-    val: SnapshottingConfig
+    val: EnabledSnapshotting
   };
   export type AgentConfigSource = "local" | "secret";
   export type AgentConfigDeclaration = {

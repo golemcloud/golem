@@ -270,7 +270,7 @@ describe("snapshotting", () => {
       const t = types.find((t) => t.typeName === "AutoSnapshotCounter")!
       expect(t.snapshotting).toEqual({
         tag: "enabled",
-        val: { tag: "every-n-invocation", val: 5 },
+        val: { trigger: { tag: "every-n-invocation", val: 5 } },
       })
     }),
   )
@@ -281,10 +281,12 @@ describe("snapshotting", () => {
       const t = types.find((t) => t.typeName === "CustomSnapshotAgent")!
       expect(t.snapshotting.tag).toBe("enabled")
       if (t.snapshotting.tag !== "enabled") throw new Error()
-      expect(t.snapshotting.val.tag).toBe("periodic")
-      if (t.snapshotting.val.tag !== "periodic") throw new Error()
+      expect(t.snapshotting.val.kind).toBeUndefined()
+      const trigger = t.snapshotting.val.trigger
+      expect(trigger.tag).toBe("periodic")
+      if (trigger.tag !== "periodic") throw new Error()
       // 30 s in nanoseconds
-      expect(t.snapshotting.val.val).toBe(30_000_000_000n)
+      expect(trigger.val).toBe(30_000_000_000n)
     }),
   )
 

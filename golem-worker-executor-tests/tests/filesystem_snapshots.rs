@@ -22,8 +22,10 @@ use golem_common::base_model::component::ComponentDto;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget, UpdateRecord};
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath, ComponentRevision};
+use golem_common::model::oplog::public_oplog_entry::SnapshotParams;
 use golem_common::model::oplog::{
     MultipartPartData, OplogEntry, PublicAgentInvocation, PublicOplogEntry, PublicSnapshotData,
+    PublicSnapshotState,
 };
 use golem_common::model::{AgentFingerprint, AgentId, IdempotencyKey, OplogIndex, OwnedAgentId};
 use golem_common::schema::TypedSchemaValue;

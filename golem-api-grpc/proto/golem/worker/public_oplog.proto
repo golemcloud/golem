@@ -5,6 +5,7 @@ package golem.worker;
 import "golem/common/account_id.proto";
 import "golem/common/empty.proto";
 import "golem/common/environment.proto";
+import "golem/common/hash.proto";
 import "golem/common/uuid.proto";
 import "golem/component/agent.proto";
 import "golem/component/plugin.proto";
@@ -997,9 +998,32 @@ message SnapshotDataParameters {
     RawSnapshotData raw = 2;
     JsonSnapshotData json = 3;
     MultipartSnapshotData multipart = 4;
+    RuntimeImageDescription runtime_image = 7;
   }
   optional string filesystem_snapshot = 5;
   optional OplogRegion bootstrap = 6;
+}
+
+// A runtime image as oplog queries show it: its description, never its bytes.
+message RuntimeImageDescription {
+  RuntimeImageBinding binding = 1;
+  RuntimeImageBase base = 2;
+  uint64 size = 3;
+  golem.common.Hash digest = 4;
+}
+
+message RuntimeImageBinding {
+  uint64 component_revision = 1;
+  golem.common.Hash wasm_hash = 2;
+  uint32 format_version = 3;
+}
+
+message RuntimeImageBase {
+  oneof value {
+    golem.common.Empty full = 1;
+    // The index of the `Snapshot` entry that holds the base image.
+    uint64 link = 2;
+  }
 }
 
 message SnapshotConfirmedParameters {

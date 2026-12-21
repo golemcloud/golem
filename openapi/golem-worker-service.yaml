@@ -8977,6 +8977,14 @@ components:
         environmentId:
           type: string
           format: uuid
+    PublicApplicationSnapshot:
+      type: object
+      title: PublicApplicationSnapshot
+      required:
+      - data
+      properties:
+        data:
+          $ref: '#/components/schemas/PublicSnapshotData'
     PublicAttribute:
       type: object
       title: PublicAttribute
@@ -10736,6 +10744,27 @@ components:
             - Wrapper
             example: Wrapper
       - $ref: '#/components/schemas/PublicRetryPolicyStateWrapper'
+    PublicRuntimeImage:
+      type: object
+      title: PublicRuntimeImage
+      required:
+      - binding
+      - base
+      - size
+      - digest
+      properties:
+        binding:
+          $ref: '#/components/schemas/RuntimeImageBinding'
+        base:
+          $ref: '#/components/schemas/RuntimeImageBase'
+        size:
+          type: integer
+          format: uint64
+          description: The size of the stored image payload, in bytes.
+        digest:
+          type: string
+          format: hash
+          description: The BLAKE3 hash of the image bytes in the payload.
     PublicSnapshotAssistedUpdateDetails:
       type: object
       title: PublicSnapshotAssistedUpdateDetails
@@ -10805,6 +10834,43 @@ components:
             - Raw
             example: Raw
       - $ref: '#/components/schemas/RawSnapshotData'
+    PublicSnapshotState:
+      type: object
+      description: What a `Snapshot` entry holds, as oplog queries show it.
+      oneOf:
+      - $ref: '#/components/schemas/PublicSnapshotState_PublicApplicationSnapshot'
+      - $ref: '#/components/schemas/PublicSnapshotState_PublicRuntimeImage'
+      discriminator:
+        propertyName: kind
+        mapping:
+          Application: '#/components/schemas/PublicSnapshotState_PublicApplicationSnapshot'
+          RuntimeImage: '#/components/schemas/PublicSnapshotState_PublicRuntimeImage'
+    PublicSnapshotState_PublicApplicationSnapshot:
+      description: What a `Snapshot` entry holds, as oplog queries show it.
+      allOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - Application
+            example: Application
+      - $ref: '#/components/schemas/PublicApplicationSnapshot'
+    PublicSnapshotState_PublicRuntimeImage:
+      description: What a `Snapshot` entry holds, as oplog queries show it.
+      allOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - RuntimeImage
+            example: RuntimeImage
+      - $ref: '#/components/schemas/PublicRuntimeImage'
     PublicSpanAttributes:
       type: object
       title: PublicSpanAttributes
@@ -11662,6 +11728,79 @@ components:
             - other
           value:
             type: string
+    RuntimeImageBase:
+      type: object
+      description: |-
+        What a runtime image is stored against: a full image stands alone, and a link holds the
+        changes since the image of the `Snapshot` entry at `base`.
+      oneOf:
+      - $ref: '#/components/schemas/RuntimeImageBase_Empty'
+      - $ref: '#/components/schemas/RuntimeImageBase_RuntimeImageLink'
+      discriminator:
+        propertyName: type
+        mapping:
+          Full: '#/components/schemas/RuntimeImageBase_Empty'
+          Link: '#/components/schemas/RuntimeImageBase_RuntimeImageLink'
+    RuntimeImageBase_Empty:
+      description: |-
+        What a runtime image is stored against: a full image stands alone, and a link holds the
+        changes since the image of the `Snapshot` entry at `base`.
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - Full
+            example: Full
+      - $ref: '#/components/schemas/Empty'
+    RuntimeImageBase_RuntimeImageLink:
+      description: |-
+        What a runtime image is stored against: a full image stands alone, and a link holds the
+        changes since the image of the `Snapshot` entry at `base`.
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - Link
+            example: Link
+      - $ref: '#/components/schemas/RuntimeImageLink'
+    RuntimeImageBinding:
+      type: object
+      title: RuntimeImageBinding
+      description: |-
+        What a runtime image belongs to: an image restores only into the same component revision
+        and Wasm, with a decoder of the same image format.
+      required:
+      - componentRevision
+      - wasmHash
+      - formatVersion
+      properties:
+        componentRevision:
+          type: integer
+          format: uint64
+        wasmHash:
+          type: string
+          format: hash
+        formatVersion:
+          type: integer
+          format: uint32
+    RuntimeImageLink:
+      type: object
+      title: RuntimeImageLink
+      required:
+      - base
+      properties:
+        base:
+          type: integer
+          format: uint64
+          description: The index of the `Snapshot` entry that holds the base image.
     SaveSnapshotParameters:
       type: object
       title: SaveSnapshotParameters
@@ -14862,13 +15001,13 @@ components:
       title: r#SnapshotParams
       required:
       - timestamp
-      - data
+      - state
       properties:
         timestamp:
           type: string
           format: date-time
-        data:
-          $ref: '#/components/schemas/PublicSnapshotData'
+        state:
+          $ref: '#/components/schemas/PublicSnapshotState'
         filesystemSnapshot:
           type: string
         bootstrap:

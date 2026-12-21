@@ -1020,10 +1020,58 @@ declare module 'golem:api/oplog@1.5.0' {
      */
     awaitsSettlement: boolean;
   };
+  /**
+   * What a runtime image belongs to: it restores only into the same component revision and
+   * Wasm, with a decoder of the same image format
+   */
+  export type RuntimeImageBinding = {
+    componentRevision: ComponentRevision;
+    /** The BLAKE3 hash of the component's Wasm */
+    wasmHash: Uint8Array;
+    formatVersion: number;
+  };
+  /**
+   * What a runtime image is stored against
+   */
+  export type RuntimeImageBase =
+  /** The image stands alone */
+  {
+    tag: 'full'
+  } |
+  /** The image holds the changes since the image of the snapshot at this oplog index */
+  {
+    tag: 'link'
+    val: OplogIndex
+  };
+  export type RuntimeImageDescription = {
+    binding: RuntimeImageBinding;
+    base: RuntimeImageBase;
+    /** The size of the stored image payload, in bytes */
+    size: bigint;
+    /**
+     * The BLAKE3 hash of the image bytes in the payload, which a restore checks before it
+     * trusts them
+     */
+    digest: Uint8Array;
+  };
+  /**
+   * What a snapshot holds
+   */
+  export type SnapshotState =
+  /** The state that the agent's `save-snapshot` hook returned */
+  {
+    tag: 'application'
+    val: SnapshotData
+  } |
+  /** An image of the agent's Wasm runtime state, described without its bytes */
+  {
+    tag: 'runtime-image'
+    val: RuntimeImageDescription
+  };
   export type SnapshotParameters = {
     timestamp: Datetime;
-    data: SnapshotData;
-    /** The filesystem snapshot taken with the application snapshot, if any */
+    state: SnapshotState;
+    /** The filesystem snapshot taken with the snapshot, if any */
     filesystemSnapshot?: string;
     /** The entries of the durable calls that the running revision's initializer made, if any */
     bootstrap?: OplogRegion;
@@ -1645,10 +1693,31 @@ declare module 'golem:api/oplog@1.5.0' {
     transactionId: string;
     originalBeginIndex: OplogIndex;
   };
-  export type RawSnapshotParameters = {
-    timestamp: Datetime;
+  export type RawApplicationSnapshot = {
     data: OplogPayload;
     mimeType: string;
+  };
+  export type RawRuntimeImage = {
+    payload: OplogPayload;
+    /** The size of the payload's bytes */
+    size: bigint;
+    base: RuntimeImageBase;
+    binding: RuntimeImageBinding;
+    /** The BLAKE3 hash of the image bytes in the payload */
+    digest: Uint8Array;
+  };
+  export type RawSnapshotState =
+  {
+    tag: 'application'
+    val: RawApplicationSnapshot
+  } |
+  {
+    tag: 'runtime-image'
+    val: RawRuntimeImage
+  };
+  export type RawSnapshotParameters = {
+    timestamp: Datetime;
+    state: RawSnapshotState;
     activeCards: Uint8Array[];
     walletGeneration: bigint;
     filesystemSnapshot?: string;

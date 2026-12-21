@@ -9254,8 +9254,8 @@
     },
     "PublicOplogEntrySnapshot": {
       "type": "object",
-      "required": ["type", "timestamp", "data"],
-      "properties": { "type": { "const": "Snapshot" }, "timestamp": { "type": "string" }, "data": { "$ref": "#/definitions/PublicSnapshotData" }, "filesystemSnapshot": { "type": ["string", "null"] }, "bootstrap": { "anyOf": [{ "$ref": "#/definitions/OplogRegion" }, { "type": "null" }] } },
+      "required": ["type", "timestamp", "state"],
+      "properties": { "type": { "const": "Snapshot" }, "timestamp": { "type": "string" }, "state": { "$ref": "#/definitions/PublicSnapshotState" }, "filesystemSnapshot": { "type": ["string", "null"] }, "bootstrap": { "anyOf": [{ "$ref": "#/definitions/OplogRegion" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicOplogEntrySnapshotConfirmed": {
@@ -9680,6 +9680,24 @@
       "additionalProperties": false
     },
     "LogLevel": { "type": "string", "enum": ["Stdout", "Stderr", "Trace", "Debug", "Info", "Warn", "Error", "Critical"] },
+    "PublicSnapshotState": {
+      "oneOf": [
+        { "type": "object", "required": ["kind", "data"], "properties": { "kind": { "const": "Application" }, "data": { "$ref": "#/definitions/PublicSnapshotData" } }, "additionalProperties": false },
+        { "type": "object", "required": ["kind", "binding", "base", "size", "digest"], "properties": { "kind": { "const": "RuntimeImage" }, "binding": { "$ref": "#/definitions/RuntimeImageBinding" }, "base": { "$ref": "#/definitions/RuntimeImageBase" }, "size": { "type": "integer", "minimum": 0 }, "digest": { "type": "string" } }, "additionalProperties": false }
+      ]
+    },
+    "RuntimeImageBinding": {
+      "type": "object",
+      "required": ["componentRevision", "wasmHash", "formatVersion"],
+      "properties": { "componentRevision": { "type": "integer", "minimum": 0 }, "wasmHash": { "type": "string" }, "formatVersion": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "RuntimeImageBase": {
+      "oneOf": [
+        { "type": "object", "required": ["type"], "properties": { "type": { "const": "Full" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "base"], "properties": { "type": { "const": "Link" }, "base": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }
+      ]
+    },
     "PublicSnapshotData": {
       "oneOf": [
         { "type": "object", "required": ["type", "data", "mimeType"], "properties": { "type": { "const": "Raw" }, "data": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 } }, "mimeType": { "type": "string" } }, "additionalProperties": false },
@@ -10426,11 +10444,17 @@
     "Snapshotting": {
       "oneOf": [
         { "type": "object", "required": ["type"], "properties": { "type": { "const": "Disabled" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "configType"], "properties": { "type": { "const": "Enabled" }, "configType": { "const": "Default" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "configType", "durationNanos"], "properties": { "type": { "const": "Enabled" }, "configType": { "const": "Periodic" }, "durationNanos": { "type": "integer", "minimum": 0 } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "configType", "count"], "properties": { "type": { "const": "Enabled" }, "configType": { "const": "EveryNInvocation" }, "count": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }
+        { "type": "object", "required": ["type", "trigger", "kind"], "properties": { "type": { "const": "Enabled" }, "trigger": { "$ref": "#/definitions/SnapshottingConfig" }, "kind": { "oneOf": [{ "$ref": "#/definitions/SnapshotKind" }, { "type": "null" }] } }, "additionalProperties": false }
       ]
     },
+    "SnapshottingConfig": {
+      "oneOf": [
+        { "type": "object", "required": ["configType"], "properties": { "configType": { "const": "Default" } }, "additionalProperties": false },
+        { "type": "object", "required": ["configType", "durationNanos"], "properties": { "configType": { "const": "Periodic" }, "durationNanos": { "type": "integer", "minimum": 0 } }, "additionalProperties": false },
+        { "type": "object", "required": ["configType", "count"], "properties": { "configType": { "const": "EveryNInvocation" }, "count": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }
+      ]
+    },
+    "SnapshotKind": { "type": "string", "enum": ["Application", "RuntimeImage"] },
     "AgentConfigDeclaration": {
       "type": "object",
       "required": ["source", "path", "value_type"],

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
+use golem_common::model::agent::SnapshotKind;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::time::Duration;
@@ -33,6 +34,8 @@ pub struct OplogConfig {
     #[serde(with = "humantime_serde")]
     pub archive_interval: Duration,
     pub default_snapshotting: SnapshotPolicy,
+    /// What a periodic snapshot holds for an agent type that leaves the kind to the server.
+    pub default_snapshot_kind: SnapshotKind,
     pub oplog_processor_snapshotting: SnapshotPolicy,
     /// Maximum number of oplog commits before the ForwardingOplog flushes
     /// buffered entries to oplog processor plugins.
@@ -86,6 +89,11 @@ impl SafeDisplay for OplogConfig {
             &mut result,
             "{}",
             self.default_snapshotting.to_safe_string_indented()
+        );
+        let _ = writeln!(
+            &mut result,
+            "default snapshot kind: {:?}",
+            self.default_snapshot_kind
         );
         let _ = writeln!(&mut result, "oplog processor snapshotting:");
         let _ = writeln!(
@@ -214,6 +222,7 @@ impl Default for OplogConfig {
             entry_count_limit: 1024,
             archive_interval: Duration::from_secs(60 * 60 * 24), // 24 hours
             default_snapshotting: SnapshotPolicy::default(),
+            default_snapshot_kind: SnapshotKind::Application,
             oplog_processor_snapshotting: SnapshotPolicy::EveryNInvocation { count: 10 },
             plugin_max_commit_count: 3,
             plugin_max_elapsed_time: Duration::from_secs(5),

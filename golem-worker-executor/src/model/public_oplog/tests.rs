@@ -4146,8 +4146,10 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
     let snapshot_index = oplog
         .add(OplogEntry::Snapshot {
             timestamp: Timestamp::now_utc(),
-            data: oplog.upload_payload(&large_payload).await.unwrap(),
-            mime_type: "application/octet-stream".to_string(),
+            state: golem_common::model::oplog::SnapshotState::Application {
+                data: oplog.upload_payload(&large_payload).await.unwrap(),
+                mime_type: "application/octet-stream".to_string(),
+            },
             active_cards: Vec::new(),
             wallet_generation: 0,
             filesystem_snapshot: None,
@@ -4239,8 +4241,12 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
     else {
         panic!("expected the snapshot entry");
     };
+    let golem_common::model::oplog::PublicSnapshotState::Application(application) = &snapshot.state
+    else {
+        panic!("expected an application snapshot");
+    };
     assert_eq!(
-        snapshot.data,
+        application.data,
         golem_common::model::oplog::PublicSnapshotData::Raw(
             golem_common::model::oplog::RawSnapshotData {
                 data: large_payload,

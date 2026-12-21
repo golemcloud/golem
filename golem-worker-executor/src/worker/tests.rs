@@ -633,6 +633,7 @@ fn assisted_pending(
                 component_revision: source_revision,
                 filesystem_snapshot: None,
                 bootstrap: None,
+                kind: golem_common::model::RecordedSnapshotKind::Application,
             },
         })),
     }
@@ -1127,6 +1128,7 @@ fn rejected_automatic_snapshot_uses_manual_replay_revision() {
             component_revision: active_revision,
             files: golem_common::model::SnapshotFiles::Unnamed,
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         ..Default::default()
     };

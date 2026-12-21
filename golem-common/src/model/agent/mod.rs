@@ -44,8 +44,8 @@ pub use status::{
     InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
     InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
     OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
-    PromiseRecord, PromiseState, QueuedWebhookDelivery, RpcWaiter, RunningInvocation,
-    RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
+    PromiseRecord, PromiseState, QueuedWebhookDelivery, RecordedSnapshotKind, RpcWaiter,
+    RunningInvocation, RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
     UsableAutomaticSnapshot, WebhookRecord, WebhookState,
 };
 

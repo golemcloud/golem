@@ -958,11 +958,46 @@ interface oplog {
 
     record snapshot-parameters {
         timestamp: datetime,
-        data: snapshot-data,
-        /// The filesystem snapshot taken with the application snapshot, if any
+        state: snapshot-state,
+        /// The filesystem snapshot taken with the snapshot, if any
         filesystem-snapshot: option<string>,
         /// The entries of the durable calls that the running revision's initializer made, if any
         bootstrap: option<oplog-region>,
+    }
+
+    /// What a snapshot holds
+    variant snapshot-state {
+        /// The state that the agent's `save-snapshot` hook returned
+        application(snapshot-data),
+        /// An image of the agent's Wasm runtime state, described without its bytes
+        runtime-image(runtime-image-description),
+    }
+
+    record runtime-image-description {
+        binding: runtime-image-binding,
+        base: runtime-image-base,
+        /// The size of the stored image payload, in bytes
+        size: u64,
+        /// The BLAKE3 hash of the image bytes in the payload, which a restore checks before it
+        /// trusts them
+        digest: list<u8>,
+    }
+
+    /// What a runtime image belongs to: it restores only into the same component revision and
+    /// Wasm, with a decoder of the same image format
+    record runtime-image-binding {
+        component-revision: component-revision,
+        /// The BLAKE3 hash of the component's Wasm
+        wasm-hash: list<u8>,
+        format-version: u32,
+    }
+
+    /// What a runtime image is stored against
+    variant runtime-image-base {
+        /// The image stands alone
+        full,
+        /// The image holds the changes since the image of the snapshot at this oplog index
+        link(oplog-index),
     }
 
     /// The store holds the named filesystem snapshot from this point
@@ -1490,13 +1525,32 @@ interface oplog {
 
     record raw-snapshot-parameters {
         timestamp: datetime,
-        data: oplog-payload,
-        mime-type: string,
+        state: raw-snapshot-state,
         active-cards: list<list<u8>>,
         wallet-generation: u64,
         filesystem-snapshot: option<string>,
         /// The entries of the durable calls that the running revision's initializer made, if any
         bootstrap: option<oplog-region>,
+    }
+
+    variant raw-snapshot-state {
+        application(raw-application-snapshot),
+        runtime-image(raw-runtime-image),
+    }
+
+    record raw-application-snapshot {
+        data: oplog-payload,
+        mime-type: string,
+    }
+
+    record raw-runtime-image {
+        payload: oplog-payload,
+        /// The size of the payload's bytes
+        size: u64,
+        base: runtime-image-base,
+        binding: runtime-image-binding,
+        /// The BLAKE3 hash of the image bytes in the payload
+        digest: list<u8>,
     }
 
     record raw-oplog-processor-checkpoint-parameters {

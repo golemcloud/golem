@@ -1130,6 +1130,7 @@ fn sample_status() -> AgentStatusRecord {
                         component_revision: ComponentRevision::new(3).unwrap(),
                         filesystem_snapshot: Some(assisted_name.clone()),
                         bootstrap: None,
+                        kind: golem_common::model::RecordedSnapshotKind::Application,
                     },
                 },
             )),

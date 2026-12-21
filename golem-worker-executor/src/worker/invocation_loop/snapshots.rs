@@ -2,8 +2,9 @@ use super::*;
 use crate::durable_host::snapshots::snapshot_hook_error_text;
 use crate::golem_started::GolemStartedWork;
 use crate::model::event::InternalWorkerEvent;
+use golem_common::model::agent::SnapshotKind;
 use golem_common::model::caller::Caller;
-use golem_common::model::oplog::UpdateFailureClass;
+use golem_common::model::oplog::{SnapshotState, UpdateFailureClass};
 use golem_common::model::{InvocationId, LogLevel};
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
@@ -513,6 +514,23 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             warn!("Skipping periodic snapshot: {blocker}");
             return CommandOutcome::Continue;
         }
+        let kind = crate::worker::acquisition::resolve_snapshot_kind(
+            self.parent.config().oplog.default_snapshot_kind,
+            &self.parent.owner_context,
+            &or_return!(
+                or_return!(self.store.exclusive_ref(), |error| self
+                    .invocation_failure_recovery(&error))
+                .require_component_metadata(),
+                |error| self.invocation_failure_recovery(&error)
+            )
+            .metadata,
+        );
+        if kind == SnapshotKind::RuntimeImage {
+            // This executor cannot capture a runtime image: the agent declines the capture and
+            // takes no snapshot this interval, so its recovery uses its previous record or replay.
+            warn!("Skipping periodic snapshot: this executor cannot capture runtime images");
+            return CommandOutcome::Continue;
+        }
         let snapshots = self.parent.agent_filesystem_snapshots();
         let agent_snapshots = AgentSnapshots::agent(
             &self.owned_agent_id,
@@ -914,8 +932,10 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
             .map_err(|error| error.to_string())?
             .durable_ctx();
         Ok(OplogEntry::snapshot(
-            payload,
-            snapshot.mime_type,
+            SnapshotState::Application {
+                data: payload,
+                mime_type: snapshot.mime_type,
+            },
             ctx.agent_wallet_cards_snapshot(),
             ctx.wallet_generation(),
             name,

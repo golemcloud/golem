@@ -18373,6 +18373,20 @@ components:
           format: int64
     Empty:
       type: object
+    EnabledSnapshotting:
+      type: object
+      title: EnabledSnapshotting
+      description: 'The periodic snapshots of an agent type: when the agent takes one, and what it holds.'
+      required:
+      - trigger
+      properties:
+        trigger:
+          $ref: '#/components/schemas/SnapshottingConfig'
+        kind:
+          description: '`None` means the server default.'
+          allOf:
+          - $ref: '#/components/schemas/SnapshotKind'
+          - description: '`None` means the server default.'
     EnforcementAction:
       type: string
       enum:
@@ -24286,16 +24300,22 @@ components:
         value:
           type: integer
           format: uint64
+    SnapshotKind:
+      type: string
+      description: What a periodic snapshot of an agent holds.
+      enum:
+      - Application
+      - RuntimeImage
     Snapshotting:
       type: object
       oneOf:
       - $ref: '#/components/schemas/Snapshotting_Empty'
-      - $ref: '#/components/schemas/Snapshotting_SnapshottingConfig'
+      - $ref: '#/components/schemas/Snapshotting_EnabledSnapshotting'
       discriminator:
         propertyName: type
         mapping:
           Disabled: '#/components/schemas/Snapshotting_Empty'
-          Enabled: '#/components/schemas/Snapshotting_SnapshottingConfig'
+          Enabled: '#/components/schemas/Snapshotting_EnabledSnapshotting'
     SnapshottingConfig:
       type: object
       oneOf:
@@ -24374,7 +24394,7 @@ components:
             - Disabled
             example: Disabled
       - $ref: '#/components/schemas/Empty'
-    Snapshotting_SnapshottingConfig:
+    Snapshotting_EnabledSnapshotting:
       allOf:
       - type: object
         required:
@@ -24385,7 +24405,7 @@ components:
             enum:
             - Enabled
             example: Enabled
-      - $ref: '#/components/schemas/SnapshottingConfig'
+      - $ref: '#/components/schemas/EnabledSnapshotting'
     StorageLimit:
       type: object
       title: StorageLimit

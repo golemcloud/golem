@@ -99,7 +99,8 @@ use golem_common::model::oplog::{
     SnapshotBasedUpdateParameters, UpdateDescription,
 };
 use golem_common::model::oplog::{
-    OplogPayload, ReplayDivergence, ReplayStep, SpanAttributes, SpanFinished, SpanKind,
+    OplogPayload, PublicApplicationSnapshot, PublicRuntimeImage, PublicSnapshotState,
+    ReplayDivergence, ReplayStep, SnapshotState, SpanAttributes, SpanFinished, SpanKind,
     SpanOutcome, SpanStarted,
 };
 use golem_common::model::{AgentFingerprint, AgentInvocation, AgentInvocationResult, OwnedAgentId};
