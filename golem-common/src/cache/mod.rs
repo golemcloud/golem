@@ -604,8 +604,7 @@ impl<
     }
 
     pub async fn remove(&self, key: &K) {
-        let removed = self.state.items.remove_async(key).await.is_some();
-        if removed {
+        if let Some((_, Item::Cached { .. })) = self.state.items.remove_async(key).await {
             let count = self.state.count.fetch_sub(1, Ordering::Relaxed);
             record_cache_size(self.name, count.saturating_sub(1));
         }
@@ -692,12 +691,11 @@ impl<
         let weak_state = Arc::downgrade(&self.state);
         let name = self.name;
         move || {
-            if let Some(state) = weak_state.upgrade() {
-                let removed = state.items.remove_sync(&key).is_some();
-                if removed {
-                    let count = state.count.fetch_sub(1, Ordering::Relaxed);
-                    record_cache_size(name, count.saturating_sub(1));
-                }
+            if let Some(state) = weak_state.upgrade()
+                && let Some((_, Item::Cached { .. })) = state.items.remove_sync(&key)
+            {
+                let count = state.count.fetch_sub(1, Ordering::Relaxed);
+                record_cache_size(name, count.saturating_sub(1));
             }
         }
     }

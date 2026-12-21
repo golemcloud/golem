@@ -1793,6 +1793,46 @@ async fn fill_finishing_after_removal_does_not_restore_the_key() {
 }
 
 #[test]
+async fn removing_a_pending_entry_preserves_cache_capacity() {
+    for weak in [false, true] {
+        let cache = bounded_cache(3, "pending_removal_capacity");
+        cache
+            .get_or_insert_simple(&9, async || Ok(9))
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut fill =
+            Box::pin(cache.get_or_insert_simple(&1, async move || Ok(rx.await.unwrap())));
+        assert!(futures::poll!(fill.as_mut()).is_pending());
+
+        if weak {
+            cache.create_weak_remover(1)();
+        } else {
+            cache.remove(&1).await;
+        }
+
+        tx.send(1).unwrap();
+        assert_eq!(fill.await, Ok(1));
+        assert!(!cache.contains_key(&1).await);
+        cache.remove(&9).await;
+
+        for key in 2..=4 {
+            cache
+                .get_or_insert_simple(&key, async || Ok(key))
+                .await
+                .unwrap();
+        }
+        for key in 2..=4 {
+            assert!(
+                cache.contains_key(&key).await,
+                "lost key {key} with weak remover = {weak}"
+            );
+        }
+    }
+}
+
+#[test]
 async fn stale_fills_do_not_replace_or_remove_a_newer_fill() {
     let cache: Cache<u64, (), u64, String> = test_cache("stale_fills");
 
