@@ -167,15 +167,19 @@ fn remote_tool(grant: &EnvironmentToolGrantWithDetails) -> RemoteToolDeployment 
             name: grant.release.name.clone(),
             version: grant.release.version.clone(),
         }),
-        provision: ToolProvisionConfig {
-            config: NormalizedJsonValue::new(json!({"marker": "publisher"})),
-            env: BTreeMap::from([("OWNER_MARKER".to_string(), "publisher".to_string())]),
-            plugins: Vec::new(),
-            files: Vec::new(),
+        configuration: golem_common::model::tool::ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig {
+                config: NormalizedJsonValue::new(json!({"marker": "publisher"})),
+                env: BTreeMap::from([("OWNER_MARKER".to_string(), "publisher".to_string())]),
+                plugins: Vec::new(),
+                files: Vec::new(),
+            },
+            binding: caller_binding(),
+            initial_permissions: Default::default(),
         },
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::from([(AgentTypeName(CALLER.to_string()), caller_binding())]),
+        components: Default::default(),
+        agents: [AgentTypeName(CALLER.to_string())].into(),
     }
 }
 

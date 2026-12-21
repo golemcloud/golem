@@ -287,13 +287,27 @@ impl ComponentRevisionRecord {
             .tools()
             .iter()
             .map(|(name, metadata)| {
-                (
+                Ok((
                     name.as_str().to_string(),
                     diff::ToolDeploymentConfig {
                         definition: metadata.definition.clone(),
-                        config: metadata.provision.config.clone(),
-                        env: metadata.provision.env.clone(),
+                        tool: metadata
+                            .definition
+                            .name()
+                            .ok_or_else(|| diff::DiffError::RemoteToolIdentityInvariantViolation {
+                                reason: format!(
+                                    "tool declaration {name} has no selected source name"
+                                ),
+                            })?
+                            .try_into()
+                            .map_err(|reason| {
+                                diff::DiffError::RemoteToolIdentityInvariantViolation { reason }
+                            })?,
+                        initial_permissions: metadata.configuration.initial_permissions.clone(),
+                        config: metadata.configuration.provision.config.clone(),
+                        env: metadata.configuration.provision.env.clone(),
                         files_by_path: metadata
+                            .configuration
                             .provision
                             .files
                             .iter()
@@ -309,29 +323,20 @@ impl ComponentRevisionRecord {
                             })
                             .collect(),
                         plugins_by_installation_name: metadata
+                            .configuration
                             .provision
                             .plugins
                             .iter()
                             .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                             .collect(),
-                        environment_binding: metadata.environment_binding.clone(),
-                        component_bindings: metadata
-                            .component_bindings
-                            .iter()
-                            .map(|(component_name, binding)| {
-                                (component_name.0.clone(), binding.clone())
-                            })
-                            .collect(),
-                        agent_bindings: metadata
-                            .agent_bindings
-                            .iter()
-                            .map(|(agent_name, binding)| (agent_name.0.clone(), binding.clone()))
-                            .collect(),
+                        binding: metadata.configuration.binding.clone(),
+                        components: metadata.components.clone(),
+                        agents: metadata.agents.clone(),
                     }
                     .into(),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_, diff::DiffError>>()?;
 
         Ok(diff::Component {
             wasm_hash: self.binary_hash.into(),
@@ -339,6 +344,7 @@ impl ComponentRevisionRecord {
                 .package_metadata
                 .as_ref()
                 .map(|metadata| metadata.0.clone()),
+            oplog_processor_config: self.metadata.value().oplog_processor_config().cloned(),
             agent_types: self
                 .metadata
                 .value()

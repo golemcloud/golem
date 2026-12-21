@@ -106,7 +106,7 @@ pub enum AgentVerb {
     Invoke,
     View,
     Delete,
-    Interrupt,
+    SimulateCrash,
     Resume,
     UpdateRevision,
     Fork,
@@ -121,7 +121,7 @@ impl VerbPattern for AgentVerb {
             "invoke" => Some(Self::Invoke),
             "view" => Some(Self::View),
             "delete" => Some(Self::Delete),
-            "interrupt" => Some(Self::Interrupt),
+            "simulate-crash" => Some(Self::SimulateCrash),
             "resume" => Some(Self::Resume),
             "update-revision" => Some(Self::UpdateRevision),
             "fork" => Some(Self::Fork),
@@ -175,7 +175,7 @@ impl PermissionClass for AgentClass {
             }
             Some(
                 AgentVerb::Delete
-                | AgentVerb::Interrupt
+                | AgentVerb::SimulateCrash
                 | AgentVerb::Resume
                 | AgentVerb::UpdateRevision
                 | AgentVerb::Fork,

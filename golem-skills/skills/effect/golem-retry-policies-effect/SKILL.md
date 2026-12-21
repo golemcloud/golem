@@ -71,11 +71,20 @@ Common context properties are:
 - Every context: `verb`, `noun-uri`, `uri-scheme`, `uri-host`, `uri-port`, `uri-path`
 - HTTP responses: `status-code`, `error-type`
 - Agent-to-agent RPC: `function`, `target-component-id`, `target-agent-type`
+- Agent-to-agent RPC refused by a full pending bound: also `status-code` (`429`) and `error-kind`
+  (`pending-bound-full`)
 - RDBMS operations: `db-type`
 - Guest traps: `trap-type`
 
 `error-type` is `transient` for transient transport failures and `http-status` for an HTTP status
 matched by a status-code policy.
+
+**Back pressure of an RPC target.** When the target agent of an RPC call has too many pending
+invocations, it refuses the call, and the caller retries it with the same idempotency key under its
+retry policy. Such a refusal sets `status-code` to `429` and `error-kind` to `pending-bound-full`.
+The default policy stops after a few attempts; a policy that matches `error-kind` =
+`pending-bound-full` with no `countBox` or `timeBox` (for example a `periodic` policy) keeps
+retrying until the target has room, so the call is never lost to a full queue.
 
 ### HTTP Status Retries Are Opt-In
 

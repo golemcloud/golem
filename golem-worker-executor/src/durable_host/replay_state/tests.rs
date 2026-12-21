@@ -269,6 +269,7 @@ fn invocation_started_for(
     wallet_pin: InvocationWalletPin,
 ) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id,
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),
@@ -3064,6 +3065,7 @@ async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
 fn stdout_log(message: &str) -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation: None,
         parent_start_index: None,
         level: LogLevel::Stdout,
         context: "stdout".to_string(),
@@ -10952,6 +10954,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
 fn log_entry() -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation: None,
         parent_start_index: None,
         level: LogLevel::Info,
         context: "ctx".to_string(),
@@ -12532,6 +12535,133 @@ async fn wallet_replay_fixture(
     .await
     .unwrap();
     (replay, wallet, oplog, interest_index)
+}
+
+#[test]
+async fn standalone_wallet_registry_interest_excludes_only_its_exact_local_initial_card() {
+    use crate::worker::owner_wallet::{OwnerWallet, WalletBaseline};
+    use crate::worker::tasks::{RuntimeAppendTasks, WorkerTasks};
+    use golem_common::model::agent::ResolvedOwnerContext;
+
+    // An MCP import without an issued card holds only its local transport card. An issued
+    // card, whether an MCP import's or a declaration's, is a registry card and takes part in
+    // revocation.
+    for (mcp_import, issued_card) in [(true, false), (true, true), (false, true)] {
+        let mut owner_context = crate::test_tools::standalone_owner();
+        let ResolvedOwnerContext::StandaloneTool(invocation) = &mut owner_context else {
+            unreachable!()
+        };
+        let mut issued = invocation
+            .activation
+            .registered_tool
+            .configuration
+            .initial_permissions
+            .to_polymorphic_card();
+        issued.system_card = false;
+        issued.parent_ids = vec![CardId::new()];
+        if mcp_import {
+            invocation.activation.mcp_import =
+                Some(Box::new(golem_common::model::entity::McpImportActivation {
+                    source: golem_common::model::mcp_import::McpImportSource {
+                        environment_id: invocation.consumer.environment_id,
+                        deployment_revision: invocation
+                            .activation
+                            .registered_tool
+                            .deployment_revision,
+                        import_index: 0,
+                        upstream_tool_name: "lookup".into(),
+                    },
+                    protocol_version: "2026-07-28".into(),
+                    projected_tool: Vec::new(),
+                    issued_initial_card: issued_card.then(|| issued.clone()),
+                }));
+        } else {
+            invocation.activation.registered_tool.initial_card = Some(issued.clone());
+        }
+        let ResolvedOwnerContext::StandaloneTool(invocation) = &owner_context else {
+            unreachable!()
+        };
+        let initial = crate::durable_host::standalone_initial_card(invocation)
+            .unwrap()
+            .unwrap();
+        if issued_card {
+            assert_eq!(initial.card_id(), issued.card_id);
+            assert_eq!(initial.parent_ids(), issued.parent_ids);
+        }
+        let metadata =
+            wallet_test_component(ComponentId::new(), invocation.consumer.environment_id);
+        let owner_id = OwnedAgentId::new(metadata.environment_id, &AgentId::random_reserved());
+        let baseline = WalletBaseline::new(
+            owner_id,
+            owner_context,
+            Arc::new(WalletComponentService {
+                metadata,
+                revisions: Default::default(),
+            }),
+            None,
+            &InMemoryOplog::new(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let index = Arc::new(crate::services::card_interest::CardInterestIndex::new());
+        let wallet = OwnerWallet::new(
+            baseline,
+            Arc::new(RuntimeAppendTasks::default()),
+            WorkerTasks::default(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            index.clone(),
+        )
+        .await
+        .unwrap();
+        wallet.activate_interest().await;
+        assert!(wallet.validate_current().is_ok());
+        assert!(wallet.snapshot().cards.contains_key(&initial.card_id()));
+        assert_eq!(index.tracked_card_ids().await.is_empty(), !issued_card);
+        assert_eq!(wallet.is_local_initial_card(&initial), !issued_card);
+
+        let mut unrelated = stored_test_card(CardId::new());
+        let StoredCard::Concrete(card) = &mut unrelated else {
+            unreachable!()
+        };
+        card.system_card = true;
+        let before = wallet.snapshot();
+        let mut installed = before.as_ref().clone();
+        installed
+            .cards
+            .insert(unrelated.card_id(), Arc::new(unrelated.clone()));
+        wallet.publish(&before, Arc::new(installed)).unwrap();
+        assert_eq!(
+            index.tracked_card_ids().await.len(),
+            if issued_card { 2 } else { 1 }
+        );
+
+        // Scope roots remain registry-backed even when their ID names the local card.
+        let scope = wallet.interest.contribute(None, &[initial.card_id()]);
+        assert_eq!(index.tracked_card_ids().await.len(), 2);
+        drop(scope);
+
+        let mut conflicting = initial.clone();
+        let StoredCard::Concrete(card) = &mut conflicting else {
+            unreachable!()
+        };
+        card.expires_at = Some(jiff::Timestamp::UNIX_EPOCH);
+        let before = wallet.snapshot();
+        let mut replaced = before.as_ref().clone();
+        replaced
+            .cards
+            .insert(conflicting.card_id(), Arc::new(conflicting));
+        wallet.publish(&before, Arc::new(replaced)).unwrap();
+        assert_eq!(index.tracked_card_ids().await.len(), 2);
+
+        let before = wallet.snapshot();
+        let mut removed = before.as_ref().clone();
+        removed.cards.remove(&initial.card_id());
+        wallet.publish(&before, Arc::new(removed)).unwrap();
+        assert!(!wallet.snapshot().cards.contains_key(&initial.card_id()));
+        assert_eq!(index.tracked_card_ids().await, [unrelated.card_id()]);
+    }
 }
 
 #[test]
@@ -15620,7 +15750,7 @@ async fn owner_wallet_reconstructs_physical_prefixes_without_rewinding_live_stat
     assert!(!later_prefix.wallet.cards.contains_key(&derived.card_id()));
     assert!(!later_prefix.wallet.cards.contains_key(&later.card_id()));
     assert_eq!(
-        later_prefix.wallet.metadata.revision,
+        later_prefix.wallet.metadata.as_ref().unwrap().revision,
         ComponentRevision::new(2).unwrap()
     );
     assert_eq!(
@@ -15633,7 +15763,7 @@ async fn owner_wallet_reconstructs_physical_prefixes_without_rewinding_live_stat
         &installed
     );
     assert_eq!(
-        earlier_prefix.wallet.metadata.revision,
+        earlier_prefix.wallet.metadata.as_ref().unwrap().revision,
         ComponentRevision::INITIAL
     );
     assert!(Arc::ptr_eq(&canonical, &wallet.snapshot()));

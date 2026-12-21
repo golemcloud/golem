@@ -101,7 +101,8 @@ private[tool] object ToolEncoding {
       stderr = body.stderr,
       result = body.result.map(encodeResult(_, encoder)),
       errors = body.errors.map(encodeError(_, encoder)),
-      annotations = body.annotations
+      annotations = body.annotations,
+      promptHint = body.promptHint
     )
 
   private def encodePositional(p: ExtendedPositional, encoder: GraphEncoder): WitPositional =

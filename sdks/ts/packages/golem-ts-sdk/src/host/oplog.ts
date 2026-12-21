@@ -80,6 +80,7 @@ export type FallibleResultParameters = OplogTypes.FallibleResultParameters;
 export type SaveSnapshotResultParameters = OplogTypes.SaveSnapshotResultParameters;
 export type AgentInvocationResult = OplogTypes.AgentInvocationResult;
 export type AgentInvocationFinishedParameters = OplogTypes.AgentInvocationFinishedParameters;
+export type AgentInvocationFailedParameters = OplogTypes.AgentInvocationFailedParameters;
 export type AgentInvocationSettledParameters = OplogTypes.AgentInvocationSettledParameters;
 export type PendingAgentInvocationParameters = OplogTypes.PendingAgentInvocationParameters;
 export type UpdateDescription = OplogTypes.UpdateDescription;
@@ -97,7 +98,6 @@ export type LogParameters = OplogTypes.LogParameters;
 export type ActivatePluginParameters = OplogTypes.ActivatePluginParameters;
 export type DeactivatePluginParameters = OplogTypes.DeactivatePluginParameters;
 export type RevertParameters = OplogTypes.RevertParameters;
-export type InterruptedParameters = OplogTypes.InterruptedParameters;
 export type ResumedParameters = OplogTypes.ResumedParameters;
 export type SimulatedCrashParameters = OplogTypes.SimulatedCrashParameters;
 export type ResumeRequestedParameters = OplogTypes.ResumeRequestedParameters;
@@ -154,7 +154,6 @@ export type RawDropResourceParameters = OplogTypes.RawDropResourceParameters;
 export type RawActivatePluginParameters = OplogTypes.RawActivatePluginParameters;
 export type RawDeactivatePluginParameters = OplogTypes.RawDeactivatePluginParameters;
 export type RawRevertParameters = OplogTypes.RawRevertParameters;
-export type RawInterruptedParameters = OplogTypes.RawInterruptedParameters;
 export type RawResumedParameters = OplogTypes.RawResumedParameters;
 export type RawSimulatedCrashParameters = OplogTypes.RawSimulatedCrashParameters;
 export type RawResumeRequestedParameters = OplogTypes.RawResumeRequestedParameters;
@@ -214,11 +213,12 @@ export type PublicOplogEntry =
   | { tag: 'cancelled'; val: CancelledParameters }
   | { tag: 'agent-invocation-started'; val: AgentInvocationStartedParameters }
   | { tag: 'agent-invocation-finished'; val: AgentInvocationFinishedParameters }
+  | { tag: 'agent-invocation-failed'; val: AgentInvocationFailedParameters }
   | { tag: 'agent-invocation-settled'; val: AgentInvocationSettledParameters }
   | { tag: 'suspend'; val: Timestamp }
   | { tag: 'error'; val: ErrorParameters }
   | { tag: 'recovery-succeeded'; val: Timestamp }
-  | { tag: 'interrupted'; val: InterruptedParameters }
+  | { tag: 'interrupted'; val: Timestamp }
   | { tag: 'exited'; val: Timestamp }
   | { tag: 'set-retry-policy'; val: SetRetryPolicyParameters }
   | { tag: 'pending-agent-invocation'; val: PendingAgentInvocationParameters }

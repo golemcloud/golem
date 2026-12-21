@@ -60,6 +60,7 @@ pub trait HttpSendAccess<Ctx: WorkerCtx, U: Send + 'static>:
         function_type: DurableFunctionType,
         options: AccessClaimOptions,
         request: HostRequestP3HttpClientSend,
+        egress: SendEgress,
         span: impl FnOnce(OplogIndex) -> Result<SpanStarted, WorkerExecutorError> + Send + 'static,
         observer: Arc<dyn CallSpanObserver>,
     ) -> impl Future<Output = anyhow::Result<DurableCallSession<P3HttpClientSend, P>>> + Send;
@@ -202,6 +203,7 @@ impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, D
         function_type: DurableFunctionType,
         options: AccessClaimOptions,
         request: HostRequestP3HttpClientSend,
+        egress: SendEgress,
         span: impl FnOnce(OplogIndex) -> Result<SpanStarted, WorkerExecutorError> + Send + 'static,
         observer: Arc<dyn CallSpanObserver>,
     ) -> anyhow::Result<DurableCallSession<P3HttpClientSend, P>> {
@@ -212,7 +214,13 @@ impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, D
             options,
             move |start, mut access| {
                 Box::pin(async move {
-                    access.window(|ctx| charge_http_call(start, ctx)).await??;
+                    let mut request = request;
+                    let refused = egress
+                        .resolve_in_initiation(&start, &mut access, &mut request.request)
+                        .await?;
+                    if !refused {
+                        access.window(|ctx| charge_http_call(start, ctx)).await??;
+                    }
                     Ok(request)
                 })
             },

@@ -39,7 +39,7 @@ export default async function VersionLayout({
           // invalid HTML and (b) makes option clicks bubble up to the anchor
           // and navigate to `/` instead of switching versions.
           logo={
-            <Link href={`/${version}`} aria-label="Home page" className="flex items-center">
+            <Link href={`/${version}`} aria-label="Golem Learn home" className="flex items-center">
               <GolemLogo />
             </Link>
           }
@@ -54,7 +54,7 @@ export default async function VersionLayout({
       docsRepositoryBase={`https://github.com/golemcloud/golem/blob/main/docs/src/content/${version}`}
       sidebar={{ defaultMenuCollapseLevel: 1, toggleButton: true }}
       pageMap={pageMap}
-      nextThemes={{ defaultTheme: "dark" }}
+      nextThemes={{ defaultTheme: "light" }}
       search={<VersionedSearch version={version} />}
     >
       {/* Tag indexed content with the active version so the Pagefind filter

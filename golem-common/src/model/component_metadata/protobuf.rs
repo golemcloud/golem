@@ -24,12 +24,13 @@ use crate::model::agent_secret::CanonicalAgentSecretPath;
 use crate::model::component::{ComponentId, ComponentName, ComponentRevision};
 use crate::model::component_metadata::{
     AgentMethodStreamMetadata, ComponentMetadata, ComponentMetadataInnerData, LinearMemory,
-    ProducerField, Producers, VersionedName,
+    OplogProcessorConfigDeclaration, ProducerField, Producers, VersionedName,
 };
 use crate::model::deployment::DeploymentRevision;
 use crate::model::tool::{
     CompiledToolBinding, RegisteredTool, SecretKeyScope, ToolBindingInput, ToolBindingOwner,
-    ToolDeploymentMetadata, ToolDeploymentState, ToolName, ToolProvisionConfig, ToolSource,
+    ToolDeclarationConfig, ToolDeclarationRevision, ToolDeploymentMetadata, ToolDeploymentState,
+    ToolName, ToolProvisionConfig, ToolSource,
 };
 use crate::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddlewareName};
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,6 +135,22 @@ impl TryFrom<golem_api_grpc::proto::golem::component::ComponentMetadata>
             .unwrap_or_default();
         Ok(Self {
             known_exports,
+            oplog_processor_config: value
+                .oplog_processor_config
+                .map(|config| {
+                    Ok::<_, String>(OplogProcessorConfigDeclaration {
+                        schema: config
+                            .schema
+                            .ok_or("missing processor config schema")?
+                            .try_into()?,
+                        fields: config
+                            .fields
+                            .into_iter()
+                            .map(TryInto::try_into)
+                            .collect::<Result<_, _>>()?,
+                    })
+                })
+                .transpose()?,
             producers: value
                 .producers
                 .into_iter()
@@ -249,6 +266,12 @@ impl TryFrom<ComponentMetadataInnerData>
     fn try_from(value: ComponentMetadataInnerData) -> Result<Self, Self::Error> {
         Ok(Self {
             known_exports: Some(value.known_exports.into()),
+            oplog_processor_config: value.oplog_processor_config.map(|config| {
+                golem_api_grpc::proto::golem::component::OplogProcessorConfigDeclaration {
+                    schema: Some(config.schema.into()),
+                    fields: config.fields.into_iter().map(Into::into).collect(),
+                }
+            }),
             producers: value
                 .producers
                 .into_iter()
@@ -351,30 +374,12 @@ impl TryFrom<golem_api_grpc::proto::golem::component::ToolDeploymentMetadata>
                 .definition
                 .ok_or_else(|| "Missing ToolDeploymentMetadata.definition".to_string())?
                 .try_into()?,
-            provision: value
-                .provision
-                .ok_or_else(|| "Missing ToolDeploymentMetadata.provision".to_string())?
+            configuration: value
+                .configuration
+                .ok_or_else(|| "Missing ToolDeploymentMetadata.configuration".to_string())?
                 .try_into()?,
-            environment_binding: value
-                .environment_binding
-                .map(TryInto::try_into)
-                .transpose()?,
-            component_bindings: value
-                .component_bindings
-                .into_iter()
-                .map(|(name, binding)| {
-                    ToolBindingInput::try_from(binding)
-                        .map(|binding| (ComponentName(name), binding))
-                })
-                .collect::<Result<_, _>>()?,
-            agent_bindings: value
-                .agent_bindings
-                .into_iter()
-                .map(|(name, binding)| {
-                    ToolBindingInput::try_from(binding)
-                        .map(|binding| (AgentTypeName(name), binding))
-                })
-                .collect::<Result<_, _>>()?,
+            components: value.components.into_iter().map(ComponentName).collect(),
+            agents: value.agents.into_iter().map(AgentTypeName).collect(),
         })
     }
 }
@@ -385,17 +390,53 @@ impl From<ToolDeploymentMetadata>
     fn from(value: ToolDeploymentMetadata) -> Self {
         Self {
             definition: Some(value.definition.into()),
+            configuration: Some(value.configuration.into()),
+            components: value.components.into_iter().map(|name| name.0).collect(),
+            agents: value.agents.into_iter().map(|name| name.0).collect(),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::ToolDeclarationConfig>
+    for ToolDeclarationConfig
+{
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::ToolDeclarationConfig,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            tools: value
+                .tools
+                .into_iter()
+                .map(ToolName::try_from)
+                .collect::<Result<_, _>>()?,
+            provision: value
+                .provision
+                .ok_or("Missing ToolDeclarationConfig.provision")?
+                .try_into()?,
+            binding: value
+                .binding
+                .ok_or("Missing ToolDeclarationConfig.binding")?
+                .try_into()?,
+            initial_permissions: crate::serialization::deserialize(&value.initial_permissions)?,
+        })
+    }
+}
+
+impl From<ToolDeclarationConfig>
+    for golem_api_grpc::proto::golem::component::ToolDeclarationConfig
+{
+    fn from(value: ToolDeclarationConfig) -> Self {
+        Self {
             provision: Some(value.provision.into()),
-            environment_binding: value.environment_binding.map(Into::into),
-            component_bindings: value
-                .component_bindings
+            binding: Some(value.binding.into()),
+            initial_permissions: crate::serialization::serialize(&value.initial_permissions)
+                .expect("initial permissions must serialize"),
+            tools: value
+                .tools
                 .into_iter()
-                .map(|(name, binding)| (name.0, binding.into()))
-                .collect(),
-            agent_bindings: value
-                .agent_bindings
-                .into_iter()
-                .map(|(name, binding)| (name.0, binding.into()))
+                .map(|name| name.to_string())
                 .collect(),
         }
     }
@@ -976,14 +1017,18 @@ fn tool_source_from_proto(
 impl From<RegisteredTool> for golem_api_grpc::proto::golem::registry::RegisteredTool {
     fn from(value: RegisteredTool) -> Self {
         let type_id = value.type_id.get();
+        let declaration_revision = value.declaration_revision.into();
         let value = value.registration;
         let source = legacy_component_tool_source(&value.source);
         let tagged_source = Some(value.source.into());
         Self {
             type_id,
+            declaration_revision,
+            shell: value.shell,
+            name: value.name.into_inner(),
             deployment_revision: value.deployment_revision.into(),
             definition: Some(value.definition.into()),
-            provision: Some(value.provision.into()),
+            configuration: Some(value.configuration.into()),
             source,
             owner_account_id: Some(value.owner_account_id.into()),
             owner_account_email: value.owner_account_email.into_inner(),
@@ -991,11 +1036,10 @@ impl From<RegisteredTool> for golem_api_grpc::proto::golem::registry::Registered
             tool_release_id: value.release_id.map(|id| id.0.into()),
             metadata_digest: Some(value.metadata_digest.into()),
             tagged_source,
-            component_bindings: value
-                .component_bindings
-                .into_iter()
-                .map(|(name, binding)| (name.0, binding.into()))
-                .collect(),
+            initial_card: value.initial_card.map(|card| {
+                crate::serialization::serialize(&card)
+                    .expect("tool initial card serialization must succeed")
+            }),
         }
     }
 }
@@ -1020,20 +1064,16 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::RegisteredTool> for Registe
         };
         Ok(Self {
             type_id: crate::model::type_id::TypeId::try_from(value.type_id)?,
+            declaration_revision: ToolDeclarationRevision::try_from(value.declaration_revision)?,
             registration: crate::model::tool::ToolRegistration {
+                name: ToolName::try_from(value.name)?,
+                shell: value.shell,
                 deployment_revision: DeploymentRevision::try_from(value.deployment_revision)?,
                 definition,
-                provision: value
-                    .provision
-                    .ok_or("missing RegisteredTool.provision")?
+                configuration: value
+                    .configuration
+                    .ok_or("missing RegisteredTool.configuration")?
                     .try_into()?,
-                component_bindings: value
-                    .component_bindings
-                    .into_iter()
-                    .map(|(name, binding)| {
-                        Ok((ComponentName(name), ToolBindingInput::try_from(binding)?))
-                    })
-                    .collect::<Result<_, String>>()?,
                 source: tool_source_from_proto(value.tagged_source, value.source)?,
                 owner_account_id: AccountId::try_from(
                     value
@@ -1047,6 +1087,10 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::RegisteredTool> for Registe
                     .map(uuid::Uuid::from)
                     .map(crate::model::tool_release::ToolReleaseId),
                 metadata_digest,
+                initial_card: value
+                    .initial_card
+                    .map(|card| crate::serialization::deserialize(&card))
+                    .transpose()?,
             },
         })
     }
@@ -1063,6 +1107,8 @@ impl From<CompiledToolBinding> for golem_api_grpc::proto::golem::registry::Compi
                     golem_api_grpc::proto::golem::registry::compiled_tool_binding::Owner::AgentTypeName(agent_type_name.0),
                 ToolBindingOwner::ComponentBaseline { component_id } =>
                     golem_api_grpc::proto::golem::registry::compiled_tool_binding::Owner::ComponentBaselineId(component_id.into()),
+                ToolBindingOwner::Declaration =>
+                    golem_api_grpc::proto::golem::registry::compiled_tool_binding::Owner::Declaration(true),
             }),
             tool_name: value.tool_name.into_inner(),
             version: value.version,
@@ -1099,6 +1145,8 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::CompiledToolBinding> for Co
                     ToolBindingOwner::AgentType { agent_type_name: AgentTypeName(agent_type_name) },
                 golem_api_grpc::proto::golem::registry::compiled_tool_binding::Owner::ComponentBaselineId(component_id) =>
                     ToolBindingOwner::ComponentBaseline { component_id: component_id.try_into()? },
+                golem_api_grpc::proto::golem::registry::compiled_tool_binding::Owner::Declaration(_) =>
+                    ToolBindingOwner::Declaration,
             },
             tool_name: ToolName::try_from(value.tool_name)?,
             version: value.version,
@@ -1181,9 +1229,18 @@ impl From<ToolDeploymentState> for golem_api_grpc::proto::golem::registry::ToolD
                 .collect(),
             tool_bindings: value
                 .tool_bindings
-                .into_values()
-                .flat_map(BTreeMap::into_values)
-                .map(Into::into)
+                .into_iter()
+                .map(|(owner, names)| {
+                    use golem_api_grpc::proto::golem::registry::tool_reachability::Owner;
+                    golem_api_grpc::proto::golem::registry::ToolReachability {
+                        owner: Some(match owner {
+                            ToolBindingOwner::AgentType { agent_type_name } => Owner::AgentTypeName(agent_type_name.0),
+                            ToolBindingOwner::ComponentBaseline { component_id } => Owner::ComponentBaselineId(component_id.into()),
+                            ToolBindingOwner::Declaration => Owner::Declaration(true),
+                        }),
+                        tool_names: names.into_iter().map(|name| name.to_string()).collect(),
+                    }
+                })
                 .collect(),
             mcp_imports: value
                 .mcp_imports
@@ -1206,6 +1263,10 @@ impl From<ToolDeploymentState> for golem_api_grpc::proto::golem::registry::ToolD
                     has_exclude: import.exclude.is_some(),
                     exclude: import.exclude.unwrap_or_default(),
                     version: import.version,
+                    initial_card: import.initial_card.map(|card| crate::serialization::serialize(&card)
+                        .expect("MCP initial card specification serialization must succeed")),
+                    issued_initial_card: import.issued_initial_card.map(|card| crate::serialization::serialize(&card)
+                        .expect("MCP issued initial card serialization must succeed")),
                 })
                 .collect(),
             registered_tool_middlewares: value
@@ -1216,14 +1277,10 @@ impl From<ToolDeploymentState> for golem_api_grpc::proto::golem::registry::ToolD
                         .expect("middleware snapshot serialization must succeed")
                 })
                 .collect(),
-            tool_middleware_chains: value
-                .tool_middleware_chains
+            tool_declaration_middleware_chains: value.tool_declaration_middleware_chains
                 .into_values()
-                .flat_map(BTreeMap::into_values)
-                .map(|chain| {
-                    desert_rust::serialize_to_byte_vec(&chain)
-                        .expect("middleware chain snapshot serialization must succeed")
-                })
+                .map(|chain| desert_rust::serialize_to_byte_vec(&chain)
+                    .expect("declaration middleware chain snapshot serialization must succeed"))
                 .collect(),
             tool_middleware_configuration: desert_rust::serialize_to_byte_vec(
                 &value.tool_middleware_configuration,
@@ -1252,63 +1309,45 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::ToolDeploymentState> for To
                     registered.registration.deployment_revision, deployment_revision
                 ));
             }
-            let name = ToolName::try_from(
-                registered
-                    .registration
-                    .definition
-                    .name()
-                    .ok_or("registered tool definition has no name")?,
-            )?;
+            let policy = &registered.registration.configuration.binding;
+            if !policy
+                .secret_keys_revealable
+                .is_subset_of(&policy.secret_keys_readable)
+            {
+                return Err("declaration revealable secret keys exceed its readable scope".into());
+            }
+            let name = registered.registration.name.clone();
             if registered_tools.insert(name.clone(), registered).is_some() {
                 return Err(format!("duplicate registered tool {name}"));
             }
         }
         let mut tool_bindings = BTreeMap::new();
         for proto in value.tool_bindings {
-            let metadata_digest_missing = proto.metadata_digest.is_none();
-            let tool_name = ToolName::try_from(proto.tool_name.as_str())?;
-            let registered = registered_tools.get(&tool_name).ok_or_else(|| {
-                format!("compiled binding references unregistered tool {tool_name}")
-            })?;
-            let mut binding: CompiledToolBinding = proto.try_into()?;
-            if metadata_digest_missing {
-                binding.metadata_digest = registered.registration.metadata_digest;
+            use golem_api_grpc::proto::golem::registry::tool_reachability::Owner;
+            let owner = match proto.owner.ok_or("missing tool reachability owner")? {
+                Owner::AgentTypeName(name) => ToolBindingOwner::AgentType {
+                    agent_type_name: AgentTypeName(name),
+                },
+                Owner::ComponentBaselineId(id) => ToolBindingOwner::ComponentBaseline {
+                    component_id: id.try_into()?,
+                },
+                Owner::Declaration(true) => ToolBindingOwner::Declaration,
+                Owner::Declaration(false) => {
+                    return Err("invalid declaration reachability owner".into());
+                }
+            };
+            let mut names = std::collections::BTreeSet::new();
+            for name in proto.tool_names {
+                let name = ToolName::try_from(name)?;
+                if !registered_tools.contains_key(&name) {
+                    return Err(format!("reachability references unregistered tool {name}"));
+                }
+                if !names.insert(name) {
+                    return Err("duplicate reachable tool".into());
+                }
             }
-            if binding.deployment_revision != deployment_revision {
-                return Err(format!(
-                    "compiled tool binding deployment revision {} does not match snapshot revision {}",
-                    binding.deployment_revision, deployment_revision
-                ));
-            }
-            if binding.source != registered.registration.source
-                || binding.version != registered.registration.definition.version
-                || binding.metadata_version != registered.registration.metadata_version
-                || binding.release_id != registered.registration.release_id
-                || binding.metadata_digest != registered.registration.metadata_digest
-                || binding.account_id != registered.registration.owner_account_id
-                || binding.account_email != registered.registration.owner_account_email
-            {
-                return Err(format!(
-                    "compiled binding for tool {} does not match the registered implementation",
-                    binding.tool_name
-                ));
-            }
-            if !binding
-                .secret_keys_revealable
-                .is_subset_of(&binding.secret_keys_readable)
-            {
-                return Err(format!(
-                    "compiled binding for tool {} has revealable secret keys outside its readable scope",
-                    binding.tool_name
-                ));
-            }
-            if tool_bindings
-                .entry(binding.owner.clone())
-                .or_insert_with(BTreeMap::new)
-                .insert(binding.tool_name.clone(), binding)
-                .is_some()
-            {
-                return Err("duplicate compiled agent tool binding".to_string());
+            if tool_bindings.insert(owner, names).is_some() {
+                return Err("duplicate tool reachability owner".into());
             }
         }
         let mut registered_tool_middlewares = BTreeMap::new();
@@ -1342,29 +1381,33 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::ToolDeploymentState> for To
                 return Err(format!("duplicate registered middleware {name}"));
             }
         }
-        let mut tool_middleware_chains = BTreeMap::new();
-        for bytes in value.tool_middleware_chains {
-            let chain: crate::model::tool_middleware::CompiledToolMiddlewareChain =
-                desert_rust::deserialize(&bytes)
-                    .map_err(|error| format!("invalid middleware chain snapshot: {error}"))?;
-            if chain.deployment_revision != deployment_revision {
-                return Err("middleware chain belongs to another deployment revision".to_string());
-            }
-            let binding = tool_bindings
-                .get(&chain.owner)
-                .and_then(|bindings| bindings.get(&chain.tool_name))
-                .ok_or_else(|| {
-                    format!(
-                        "middleware chain for tool {} has no matching compiled binding",
-                        chain.tool_name
-                    )
+        let mut tool_declaration_middleware_chains = BTreeMap::new();
+        for bytes in value.tool_declaration_middleware_chains {
+            let chain: crate::model::tool_middleware::CompiledToolDeclarationMiddlewareChain =
+                desert_rust::deserialize(&bytes).map_err(|error| {
+                    format!("invalid declaration middleware chain snapshot: {error}")
                 })?;
+            if chain.deployment_revision != deployment_revision {
+                return Err(
+                    "declaration middleware chain belongs to another deployment revision"
+                        .to_string(),
+                );
+            }
+            let declaration = registered_tools.get(&chain.tool_name).ok_or_else(|| {
+                format!(
+                    "middleware chain for tool {} has no matching declaration",
+                    chain.tool_name
+                )
+            })?;
+            let policy = &declaration.registration.configuration.binding;
             for occurrence in &chain.occurrences {
                 let name = crate::model::tool_middleware::ToolMiddlewareName::try_from(
                     occurrence.middleware.definition.name.clone(),
                 )?;
                 let registered = registered_tool_middlewares.get(&name).ok_or_else(|| {
-                    format!("middleware chain references unregistered middleware {name}")
+                    format!(
+                        "declaration middleware chain references unregistered middleware {name}"
+                    )
                 })?;
                 if registered != &occurrence.middleware
                     || !occurrence
@@ -1372,23 +1415,21 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::ToolDeploymentState> for To
                         .is_subset_of(&occurrence.secret_keys_readable)
                     || !occurrence
                         .secret_keys_readable
-                        .is_subset_of(&binding.secret_keys_readable)
+                        .is_subset_of(&policy.secret_keys_readable)
                     || !occurrence
                         .secret_keys_revealable
-                        .is_subset_of(&binding.secret_keys_revealable)
+                        .is_subset_of(&policy.secret_keys_revealable)
                 {
                     return Err(format!(
-                        "middleware occurrence {name} does not match its registration or policy"
+                        "declaration middleware occurrence {name} does not match its registration or policy"
                     ));
                 }
             }
-            if tool_middleware_chains
-                .entry(chain.owner.clone())
-                .or_insert_with(BTreeMap::new)
+            if tool_declaration_middleware_chains
                 .insert(chain.tool_name.clone(), chain)
                 .is_some()
             {
-                return Err("duplicate compiled middleware chain".to_string());
+                return Err("duplicate compiled declaration middleware chain".to_string());
             }
         }
         Ok(Self {
@@ -1417,12 +1458,14 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::ToolDeploymentState> for To
                         include: import.has_include.then_some(import.include),
                         exclude: import.has_exclude.then_some(import.exclude),
                         version: import.version,
+                        initial_card: import.initial_card.map(|card| crate::serialization::deserialize(&card)).transpose()?,
+                        issued_initial_card: import.issued_initial_card.map(|card| crate::serialization::deserialize(&card)).transpose()?,
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?,
             tool_middleware_configuration,
             registered_tool_middlewares,
-            tool_middleware_chains,
+            tool_declaration_middleware_chains,
         })
     }
 }

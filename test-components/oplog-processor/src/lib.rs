@@ -1,3 +1,4 @@
+use golem_rust::agentic::{Config, ConfigValueError};
 use golem_rust::bindings::golem::api::oplog::{
     AgentInvocation, OplogEntry, OplogIndex, PublicCaller, PublicOplogEntry, PublicPrincipal,
     enrich_oplog_entries,
@@ -9,10 +10,12 @@ use golem_rust::schema::wit::wire::AgentId;
 use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::{wit_future, wit_stream};
-use golem_rust::{FromSchema, agent_client, decode_schema_value, encode_schema_graph};
+use golem_rust::{
+    ConfigSchema, FromSchema, Schema, agent_client, decode_schema_value, encode_schema_graph,
+};
 use uuid::Uuid;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 #[agent_client]
@@ -20,13 +23,9 @@ pub trait SecretHandleAgent {
     fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
 }
 
-async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, String> {
+async fn provider_handles(providers: &str) -> Result<Vec<GuestSecretHandle>, String> {
     let mut handles = Vec::new();
-    for provider in config
-        .iter()
-        .filter(|(key, _)| key == "secret-provider")
-        .flat_map(|(_, providers)| providers.split(','))
-    {
+    for provider in providers.split(',') {
         let id = Uuid::parse_str(provider).map_err(|error| error.to_string())?;
         let client =
             SecretHandleAgentClient::get_by_id(&id.into()).map_err(|error| error.to_string())?;
@@ -36,6 +35,11 @@ async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, Strin
             .map_err(|error| format!("{error:?}"))?
             .value;
     }
+    Ok(handles)
+}
+
+async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
+    let handles = provider_handles(providers).await?;
     let expected = encode_schema_graph(
         &golem_rust::schema::try_into_schema_graph::<String>()
             .map_err(|error| error.to_string())?,
@@ -54,6 +58,70 @@ async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, Strin
             String::from_value(&value).map_err(|error| error.to_string())
         })
         .collect()
+}
+
+/// Disguises the first provider handle and sends a GET to each comma-separated URL with the
+/// stand-in in an `x-api-key` header, as an operator-authorized processor invocation. Returns
+/// each status or failure.
+async fn probe_egress(
+    providers: &str,
+    urls: &str,
+) -> Result<Vec<Result<u16, ProbeFailure>>, String> {
+    let handle = provider_handles(providers)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no secret provider handle".to_string())?;
+    let secret = handle
+        .take()
+        .ok_or_else(|| "secret handle was transferred".to_string())?;
+    let stand_in = golem_rust::bindings::golem::secrets::disguise::disguise(&secret)
+        .await
+        .map_err(|error| format!("disguise:{error:?}"))?;
+    let mut results = Vec::new();
+    for url in urls.split(',') {
+        results.push(send_http_get(url, "x-api-key", &stand_in).await);
+    }
+    Ok(results)
+}
+
+const EGRESS_AUTH_PREFIX: &str = "golem-egress-auth: ";
+
+/// Why one probe request failed.
+#[derive(serde::Serialize)]
+enum ProbeFailure {
+    /// Golem refused the request's stand-in; `kind` is the egress-auth kind.
+    EgressAuth { kind: String },
+    /// Any other error, as its debug text.
+    Other { error: String },
+}
+
+async fn send_http_get(url: &str, header: &str, value: &str) -> Result<u16, ProbeFailure> {
+    let other = |error: String| ProbeFailure::Other { error };
+    let headers = types::Fields::from_list(&[(header.to_string(), value.as_bytes().to_vec())])
+        .map_err(|err| other(format!("invalid headers: {err:?}")))?;
+    let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
+    let (request, transmit) = types::Request::new(headers, None, trailers_rx, None);
+    request.set_method(&types::Method::Get).unwrap();
+    set_request_uri(&request, url).map_err(other)?;
+    let (send_result, _, _) = futures::join!(
+        async { client::send(request).await },
+        async { transmit.await },
+        async { trailers_tx.write(Ok(None)).await }
+    );
+    let response = send_result.map_err(|error| match &error {
+        types::ErrorCode::InternalError(Some(text)) if text.starts_with(EGRESS_AUTH_PREFIX) => {
+            ProbeFailure::EgressAuth {
+                kind: text[EGRESS_AUTH_PREFIX.len()..]
+                    .split(": ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            }
+        }
+        _ => other(format!("{error:?}")),
+    })?;
+    Ok(response.get_status_code())
 }
 
 /// Per-batch delivery record posted to the callback URL.
@@ -77,6 +145,9 @@ struct BatchCallback {
     /// The caller that the processor runs this batch as
     caller: CallerRecord,
     secret_probe: Option<Result<Vec<String>, String>>,
+    egress_probe: Option<Result<Vec<Result<u16, ProbeFailure>>, String>>,
+    settings: Option<Settings>,
+    initializer_config_denied: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -198,14 +269,48 @@ struct DurableEntryRecord {
 thread_local! {
     static CURRENT_INVOCATIONS: RefCell<HashMap<String, StartedInvocation>> =
         RefCell::new(HashMap::new());
+    static INITIALIZER_CONFIG_DENIED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct OplogProcessorComponent;
 
+#[derive(ConfigSchema)]
+struct ProcessorConfig {
+    #[config_schema(rename = "callback-url")]
+    callback_url: Option<String>,
+    #[config_schema(rename = "secret-provider")]
+    secret_provider: Option<String>,
+    #[config_schema(rename = "egress-probe-url")]
+    egress_probe_url: Option<String>,
+    #[config_schema(default = r#"{"batchLimit":11,"labels":["rust-default"]}"#)]
+    settings: Option<Settings>,
+}
+
+#[derive(Schema, serde::Serialize)]
+struct Settings {
+    batch_limit: u32,
+    labels: Vec<String>,
+}
+
+#[ctor::ctor]
+fn probe_config_before_batch() {
+    if std::env::var_os("PROBE_PROCESSOR_CONFIG_ON_INIT").is_some() {
+        INITIALIZER_CONFIG_DENIED.set(matches!(
+            Config::<ProcessorConfig>::new().get(),
+            Err(ConfigValueError::PermissionDenied)
+        ));
+    }
+}
+
 impl OplogProcessorGuest for OplogProcessorComponent {
+    fn describe_installation_config()
+    -> golem_rust::oplog_processor::exports::golem::api::oplog_processor::InstallationConfigSchema
+    {
+        golem_rust::oplog_processor::installation_config_schema::<ProcessorConfig>()
+    }
+
     async fn process(
         account_info: golem_rust::oplog_processor::exports::golem::api::oplog_processor::AccountInfo,
-        config: Vec<(String, String)>,
         agent_id: AgentId,
         metadata: golem_rust::oplog_processor::host::AgentMetadata,
         first_entry_index: OplogIndex,
@@ -215,14 +320,18 @@ impl OplogProcessorGuest for OplogProcessorComponent {
             return Ok(());
         }
 
-        let callback_url = config
-            .iter()
-            .find(|(k, _)| k == "callback-url")
-            .map(|(_, v)| v.clone());
-        let secret_probe = if config.iter().any(|(key, _)| key == "secret-provider") {
-            Some(probe_secrets(&config).await)
-        } else {
-            None
+        let ProcessorConfig {
+            callback_url,
+            secret_provider,
+            egress_probe_url,
+            settings,
+        } = Config::new()
+            .get()
+            .map_err(|error| format!("failed reading processor config: {error:?}"))?;
+        let (secret_probe, egress_probe) = match (secret_provider, egress_probe_url) {
+            (Some(providers), Some(urls)) => (None, Some(probe_egress(&providers, &urls).await)),
+            (Some(providers), None) => (Some(probe_secrets(&providers).await), None),
+            (None, _) => (None, None),
         };
 
         let account_id = Uuid::from_u64_pair(
@@ -365,6 +474,9 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                     immediate: caller.immediate.into(),
                 },
                 secret_probe,
+                egress_probe,
+                settings,
+                initializer_config_denied: INITIALIZER_CONFIG_DENIED.get(),
             };
             let json = serde_json::to_string(&batch).map_err(|err| err.to_string())?;
             send_http_post(&url, json.into_bytes()).await?;

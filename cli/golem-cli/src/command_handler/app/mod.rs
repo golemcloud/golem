@@ -190,6 +190,7 @@ pub(crate) fn resolve_mcp_import_env_vars(
         include: render_list("include", import.include)?,
         exclude: render_list("exclude", import.exclude)?,
         version: import.version.map(|v| render("version", v)).transpose()?,
+        initial_card: import.initial_card,
     })
 }
 
@@ -1866,10 +1867,11 @@ impl AppCommandHandler {
             .environment_handler()
             .plugin_grants(environment)
             .await?;
-        let declarations = {
+        let (declarations, catalog) = {
             let app_ctx = self.ctx.app_context_lock().await;
             let app = app_ctx.some_or_err()?.application();
-            app.remote_tool_middleware_release_references()
+            let declarations = app
+                .remote_tool_middleware_release_references()
                 .map(|(name, reference)| {
                     Ok((
                         name.clone(),
@@ -1879,7 +1881,8 @@ impl AppCommandHandler {
                         app.resolve_tool_middleware_provision(name, None)?,
                     ))
                 })
-                .collect::<anyhow::Result<Vec<_>>>()?
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            (declarations, app.config_catalog().cloned())
         };
         let renderer = crate::command_handler::template::EnvVarRenderer::new();
         let mut result = RemoteToolMiddlewareDeploymentPlan::default();
@@ -1899,20 +1902,13 @@ impl AppCommandHandler {
                 .iter()
                 .map(|(key, value)| Ok((key.clone(), renderer.render_str(value)?)))
                 .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
-            let plugins = provision
-                .properties
-                .plugins
-                .iter()
-                .map(|plugin| {
-                    let mut plugin = plugin.clone();
-                    plugin.parameters = plugin
-                        .parameters
-                        .iter()
-                        .map(|(key, value)| Ok((key.clone(), renderer.render_str(value)?)))
-                        .collect::<anyhow::Result<_>>()?;
-                    Ok(plugin)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let plugins = super::component::resolve_plugin_parameters(
+                "tool middleware",
+                name.as_str(),
+                &provision.properties.plugins,
+                catalog.as_ref(),
+                &provision.source,
+            )?;
             let provision = ToolManifestProvisionConfig {
                 config: golem_common::model::json::NormalizedJsonValue::new(config),
                 env,
@@ -3410,7 +3406,6 @@ impl AppCommandHandler {
                             Ok((
                                 k.clone(),
                                 golem_common::model::mcp_deployment::McpDeploymentToolOptions {
-                                    owner_component: v.owner_component.clone(),
                                     security_scheme: v
                                         .security_scheme
                                         .as_ref()
@@ -4870,6 +4865,7 @@ mod tests {
             include: None,
             exclude: None,
             version: None,
+            initial_card: None,
         };
 
         let error = resolve_mcp_import_env_vars(import, 4)

@@ -157,7 +157,7 @@ type selfState struct{}
 func init() {
 	self := Self.Implement(func(SelfID) *selfState { return &selfState{} })
 	self.Handle(Run, func(_ *golem.Context[selfState], _ golem.Unit) string {
-		res, err := Commit.Call(func(a *CommitArgs) {
+		res, err := Commit.On(Tool.Bind("vcs-unrestricted")).Call(func(a *CommitArgs) {
 			a.Message = "self"
 			a.Paths = []string{"x"}
 		})

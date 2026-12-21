@@ -86,6 +86,10 @@ PollerAgentClient::upsert(self.name.clone())
     .expect("failed to schedule retry");
 ```
 
+Use `schedule_<method>`, not `trigger_<method>`, for a self-loop, even to run the next step at once
+(`after(Duration::ZERO)`). Every step of a trigger chain carries the full list of its predecessors in
+its call tree, so the list grows with every step. A scheduled invocation starts a new call tree.
+
 ## Cancel the pending tick
 
 `schedule_<method>` returns the handle of the scheduled invocation. Store its ID, a

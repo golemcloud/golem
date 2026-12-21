@@ -100,6 +100,16 @@ impl MonthlyWindowTarget {
         }
     }
 
+    /// The window of a running generation whose monitor failed its cleanup with `error`.
+    #[cfg(test)]
+    pub(super) fn failed_cleanup(start_attempt: Uuid, error: WorkerExecutorError) -> Arc<Self> {
+        Arc::new(Self {
+            start_attempt,
+            active: Mutex::new(true),
+            failure: Mutex::new(Some(MonthlyMonitorFailure::Cleanup(error))),
+        })
+    }
+
     pub(super) fn cleanup_failure(&self) -> Option<WorkerExecutorError> {
         match self.failure.lock().unwrap().as_ref() {
             Some(MonthlyMonitorFailure::Cleanup(error)) => Some(error.clone()),

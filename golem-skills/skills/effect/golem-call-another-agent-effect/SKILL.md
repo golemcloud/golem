@@ -183,6 +183,7 @@ Promises. Read the generated declarations for the exact constructor, method, and
 shapes; do not edit generated files.
 This guest bridge is distinct from the external REST bridge used by Node.js applications.
 
-Avoid awaited RPC cycles such as A waiting for B while B waits for A; sequential durable agents can
-deadlock. Use the real remote method's `.trigger(input)` form only when fire-and-forget semantics are
-acceptable and the result is not needed.
+Avoid awaited RPC cycles such as A waiting for B while B waits for A: Golem refuses the call back
+with the `reentrant-call` RPC error. Use the real remote method's `.trigger(input)` form for the call
+back when fire-and-forget semantics are acceptable and the result is not needed; see
+`golem-fire-and-forget-effect`.

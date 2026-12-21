@@ -111,12 +111,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     component.revision, worker_config.component_revision_for_replay
                 )));
             }
-            if runtime == OwnerRuntime::Agent && component.id != worker.component_id() {
+            if runtime == OwnerRuntime::Agent && Some(component.id) != worker.component_id() {
                 return Err(WorkerExecutorError::runtime(
                     "Primary Store executable must be the owner component",
                 ));
             }
-        } else if runtime == OwnerRuntime::Agent {
+        } else if runtime == OwnerRuntime::Agent && !worker.is_host_primary() {
             return Err(WorkerExecutorError::runtime(
                 "Primary Store requires a component executable",
             ));
@@ -162,6 +162,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             ) => {}
             (crate::workerctx::WorkerCtxExecutable::Component(_), None)
                 if runtime == OwnerRuntime::Agent => {}
+            (crate::workerctx::WorkerCtxExecutable::Native { host_tool_id, implementation_version }, None)
+                if runtime == OwnerRuntime::Agent && worker.get_initial_worker_metadata().standalone_tool.as_ref().is_some_and(|accepted| matches!(&accepted.activation.binding.source, golem_common::model::tool::ToolSource::Host { host_tool_id: expected_id, implementation_version: expected_version } if expected_id == host_tool_id && expected_version == implementation_version)) => {}
             _ => {
                 return Err(WorkerExecutorError::runtime(
                     "Context executable does not match its validated activation source",
@@ -175,33 +177,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     "Primary Store cannot carry separate owner component metadata",
                 ));
             }
-            (OwnerRuntime::Entity(_), None) => {
+            (OwnerRuntime::Entity(_), None)
+                if !matches!(owner_context, ResolvedOwnerContext::StandaloneTool(_)) =>
+            {
                 return Err(WorkerExecutorError::runtime(
                     "Entity Store requires owner component metadata pinned at dispatch",
                 ));
             }
+            (OwnerRuntime::Entity(_), None) => {}
         }
         let component_metadata = match &executable {
             crate::workerctx::WorkerCtxExecutable::Component(component) => {
-                component.as_ref().clone()
+                Some(component.as_ref().clone())
             }
-            crate::workerctx::WorkerCtxExecutable::Native { .. } => worker_config
-                .owner_component_metadata
-                .as_deref()
-                .expect("native entity Store has owner component metadata")
-                .clone(),
+            crate::workerctx::WorkerCtxExecutable::Native { .. } => None,
         };
 
-        // A host primary carries its binding component for authority only: it instantiates no
-        // module, so the Wasm checks below do not apply to it.
-        let executable_component_metadata = match &executable {
-            crate::workerctx::WorkerCtxExecutable::Component(component)
-                if !(runtime == OwnerRuntime::Agent && worker.is_host_primary()) =>
-            {
-                Some(component)
-            }
-            _ => None,
-        };
+        let executable_component_metadata = component_metadata.as_ref();
         if executable_component_metadata
             .is_some_and(|component| component.metadata.has_shared_linear_memory())
         {
@@ -227,6 +219,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let agent_type_provision_configs = match &runtime {
             OwnerRuntime::Agent => owner_context.agent().and_then(|agent_id| {
                 component_metadata
+                    .as_ref()?
                     .metadata
                     .agent_type_provision_configs()
                     .get(&agent_id.agent_type)
@@ -238,6 +231,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             let (provisioned_config, declarations) = match &owner_context {
                 ResolvedOwnerContext::Agent(agent_id) => {
                     let agent_type = component_metadata
+                        .as_ref()
+                        .ok_or_else(|| {
+                            WorkerExecutorError::invalid_request(
+                                "component agent has no executable",
+                            )
+                        })?
                         .metadata
                         .find_agent_type_by_name_ref(&agent_id.agent_type)
                         .expect("Active agent type was not declared in component metadata");
@@ -249,7 +248,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         agent_type.config.as_slice(),
                     )
                 }
-                ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
+                ResolvedOwnerContext::StandaloneTool(_) | ResolvedOwnerContext::OplogProcessor => {
                     (Vec::new(), &[][..])
                 }
             };
@@ -342,6 +341,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             entity_execution_mode,
             tail_work,
             component_metadata,
+            worker.owner_environment_identity()?,
             worker_config.owner_component_metadata,
             worker_fork,
             file_loader,
@@ -458,7 +458,8 @@ impl PrivateDurableWorkerState {
         runtime: OwnerRuntime,
         entity_execution_mode: Option<InvocationExecutionMode>,
         tail_work: tail_work::TailWorkTracker,
-        component_metadata: Component,
+        component_metadata: Option<Component>,
+        environment_identity: golem_common::model::environment::EnvironmentIdentity,
         owner_component_metadata: Option<Arc<Component>>,
         worker_fork: Arc<dyn WorkerForkService>,
         file_loader: Arc<FileLoader>,
@@ -522,22 +523,35 @@ impl PrivateDurableWorkerState {
         })
         .wallet_id_hash();
         let agent_effective_surface = match (&runtime, &owner_context) {
+            (_, ResolvedOwnerContext::StandaloneTool(invocation)) => {
+                standalone_effective_surface_from_wallet(
+                    invocation,
+                    agent_wallet_cards.values().map(Arc::as_ref),
+                    None,
+                )?
+            }
             (OwnerRuntime::Agent, ResolvedOwnerContext::Agent(agent_id)) => {
-                let context =
-                    agent_monomorphization_context(&component_metadata, &owned_agent_id, agent_id);
+                let context = agent_monomorphization_context(
+                    component_metadata.as_ref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component owner has no metadata")
+                    })?,
+                    &owned_agent_id,
+                    agent_id,
+                );
                 golem_common::model::card::agent_effective_surface_from_wallet(
                     &context,
                     agent_wallet_cards.values().map(Arc::as_ref),
                 )
             }
-            (
-                OwnerRuntime::Agent,
-                ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor,
-            ) => component_baseline_effective_surface_from_wallet(
-                &component_metadata,
-                &owned_agent_id,
-                agent_wallet_cards.values().map(Arc::as_ref),
-            ),
+            (OwnerRuntime::Agent, ResolvedOwnerContext::OplogProcessor) => {
+                component_baseline_effective_surface_from_wallet(
+                    component_metadata.as_ref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component owner has no metadata")
+                    })?,
+                    &owned_agent_id,
+                    agent_wallet_cards.values().map(Arc::as_ref),
+                )
+            }
             (OwnerRuntime::Entity(_), ResolvedOwnerContext::Agent(agent_id)) => {
                 let owner_component_metadata = owner_component_metadata
                     .as_deref()
@@ -552,16 +566,15 @@ impl PrivateDurableWorkerState {
                     agent_wallet_cards.values().map(Arc::as_ref),
                 )
             }
-            (
-                OwnerRuntime::Entity(_),
-                ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor,
-            ) => component_baseline_effective_surface_from_wallet(
-                owner_component_metadata
-                    .as_deref()
-                    .expect("entity Store has owner component metadata"),
-                &owned_agent_id,
-                agent_wallet_cards.values().map(Arc::as_ref),
-            ),
+            (OwnerRuntime::Entity(_), ResolvedOwnerContext::OplogProcessor) => {
+                component_baseline_effective_surface_from_wallet(
+                    owner_component_metadata
+                        .as_deref()
+                        .expect("entity Store has owner component metadata"),
+                    &owned_agent_id,
+                    agent_wallet_cards.values().map(Arc::as_ref),
+                )
+            }
         };
         let snapshot_replay_purpose =
             baseline_role.purpose(pending_update.as_ref().map(|update| &update.reference));
@@ -598,6 +611,7 @@ impl PrivateDurableWorkerState {
                     .replace_surface(agent_effective_surface);
                 invocations
             },
+            invocation_callers: Default::default(),
             entity_logical_key_position: None,
             rpc,
             worker_proxy,
@@ -624,6 +638,7 @@ impl PrivateDurableWorkerState {
             recovery_snapshot_load: false,
             last_state_change: None,
             component_metadata,
+            environment_identity,
             owner_component_metadata,
             authority_wallet: owner_wallet.snapshot(),
             card_boundary: Weak::new(),

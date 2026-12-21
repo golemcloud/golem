@@ -10,13 +10,13 @@ use crate::otlp_json::{
 use crate::state::{PendingSpan, PendingSpanLink, WorkerState};
 use golem_rust::bindings::golem::api::oplog::{
     AgentMode, DurableStreamEventSummary, DurableStreamOutcome, DurableStreamTerminalOutcome,
-    FailedUpdateParameters, GrowMemoryParameters, LogLevel, LogParameters, OplogEntry, OwnerKind,
+    FailedUpdateParameters, GrowMemoryParameters, LogLevel, OplogEntry, OwnerKind,
     RawAgentInvocationFinishedParameters, RawAgentInvocationStartedParameters,
     RawCancelledParameters, RawCreateParameters, RawCreateResourceParameters,
-    RawDropResourceParameters, RawEndParameters, RawOplogProcessorCheckpointParameters,
-    RawSnapshotParameters, RawStartParameters, RawSuccessfulUpdateParameters,
-    RemoteTransactionParameters, SpanAttributes, SpanData, SpanFinished, SpanKind, SpanOutcome,
-    SpanStarted, StreamTerminalOrigin,
+    RawDropResourceParameters, RawEndParameters, RawLogParameters,
+    RawOplogProcessorCheckpointParameters, RawSnapshotParameters, RawStartParameters,
+    RawSuccessfulUpdateParameters, RemoteTransactionParameters, SpanAttributes, SpanData,
+    SpanFinished, SpanKind, SpanOutcome, SpanStarted, StreamTerminalOrigin,
 };
 use std::collections::HashMap;
 
@@ -94,8 +94,8 @@ pub(crate) fn process_entries_from(
                     &mut metrics,
                 );
             }
-            OplogEntry::Interrupted(params) => {
-                let time_ns = datetime_to_nanos(&params.timestamp);
+            OplogEntry::Interrupted(ts) => {
+                let time_ns = timestamp_to_nanos(&ts);
                 state.terminal_error = Some(("interrupted".to_string(), time_ns));
                 metrics.push(counter_metric(
                     "golem.interruption.count",
@@ -494,7 +494,11 @@ fn log_level_severity_text(level: &LogLevel) -> &'static str {
     }
 }
 
-fn handle_log(_state: &WorkerState, params: LogParameters, log_records: &mut Vec<OtlpLogRecord>) {
+fn handle_log(
+    _state: &WorkerState,
+    params: RawLogParameters,
+    log_records: &mut Vec<OtlpLogRecord>,
+) {
     let time_ns = datetime_to_nanos(&params.timestamp).to_string();
     let mut attributes = Vec::new();
     if !params.context.is_empty() {
@@ -1135,8 +1139,8 @@ mod tests {
     use golem_rust::bindings::golem::api::oplog::{
         EnvironmentId, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
         RawAgentInvocationSettledParameters, RawCreateResourceParameters, RawErrorParameters,
-        RawInterruptedParameters, RawInvocationRequestOperation, RawInvocationWalletPin,
-        RawRevertParameters, RawSpanClosedParameters, ResourceTypeId, SpanLink, WalletVersionToken,
+        RawInvocationRequestOperation, RawInvocationWalletPin, RawRevertParameters,
+        RawSpanClosedParameters, ResourceTypeId, SpanLink, Timestamp, WalletVersionToken,
         WorkerError, WrappedFunctionType,
     };
     use golem_rust::schema::wit::wire::{AccountId, AgentId, Uuid};
@@ -1228,8 +1232,10 @@ mod tests {
         state.trace_id = "ambient-trace".to_string();
         let output = process_entries(
             &mut state,
-            vec![OplogEntry::Log(LogParameters {
+            vec![OplogEntry::Log(RawLogParameters {
                 timestamp: instant(12, 0),
+                parent_start_index: None,
+                invocation: None,
                 level: LogLevel::Info,
                 context: "test".to_string(),
                 message: "correlated".to_string(),
@@ -1511,6 +1517,7 @@ mod tests {
             method_name: None,
             consumed_fuel: 0,
             component_revision: 0,
+            awaits_settlement: false,
         })
     }
 
@@ -2177,9 +2184,8 @@ mod tests {
                     "trace-b",
                     vec![local_span("implicit-b", Some("caller-rpc"), false)],
                 ),
-                OplogEntry::Interrupted(RawInterruptedParameters {
+                OplogEntry::Interrupted(Timestamp {
                     timestamp: instant(18, 0),
-                    requester: None,
                 }),
                 invocation_finished(),
                 OplogEntry::End(RawEndParameters {
@@ -2232,6 +2238,7 @@ mod tests {
                         },
                         error: WorkerError::Unknown("boom".to_string()),
                         start_index: 0,
+                        awaits_settlement: false,
                     },
                 ),
             ],

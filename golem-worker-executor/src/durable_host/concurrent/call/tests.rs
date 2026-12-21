@@ -625,6 +625,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             .unwrap();
         oplog
             .add(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: uuid::Uuid::from_u128(1).into(),
                 operation: Box::new(golem_common::model::InvocationRequestOperation::SaveSnapshot),

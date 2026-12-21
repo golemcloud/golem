@@ -223,7 +223,7 @@ pub async fn ForkAgent::multi_fork(self : Self, n : UInt64) -> Array[String] {
 
 - **No threads**: Golem is single-threaded per agent — parallelism is achieved by distributing across agent instances
 - **Durability**: All RPC calls, promises, and fork operations are durably recorded — work survives crashes
-- **Deadlock avoidance**: Never have two agents awaiting each other synchronously — use `trigger_` to break cycles
+- **Call cycles**: Two agents awaiting each other get a `reentrant-call` RPC error for the call back — use `trigger_` for it
 - **Cleanup**: Child agents persist after the coordinator finishes; delete them explicitly if they hold unwanted state
 - **Scoped clients**: Always prefer `AgentClient::scoped_upsert` over manual `upsert`/`drop` for client lifecycle management
 - **Aggregation**: Collect results by iterating over promise IDs and calling `@api.await_promise` for each

@@ -16810,6 +16810,9 @@ components:
           allOf:
           - $ref: '#/components/schemas/CommandAnnotations'
           - nullable: true
+        prompt_hint:
+          type: string
+          nullable: true
     CommandHttp:
       type: object
       oneOf:
@@ -16944,6 +16947,11 @@ components:
           default: []
           items:
             $ref: '#/components/schemas/AgentTypeSchema'
+        oplogProcessorConfig:
+          description: Required when the Wasm exports an oplog processor, even if it declares no fields.
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - description: Required when the Wasm exports an oplog processor, even if it declares no fields.
         agentTypeProvisionConfigs:
           type: object
           default: {}
@@ -17046,6 +17054,13 @@ components:
           default: []
           items:
             $ref: '#/components/schemas/ComponentAgentTypeDto'
+        oplogProcessorConfig:
+          description: The installation config declaration for this oplog processor revision.
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - description: The installation config declaration for this oplog processor revision.
+            nullable: true
         agentMethodStreams:
           type: object
           additionalProperties:
@@ -17168,6 +17183,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentTypeSchema'
+        oplogProcessorConfig:
+          description: Required with new oplog processor Wasm. Omit when updating without Wasm.
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - description: Required with new oplog processor Wasm. Omit when updating without Wasm.
         agentTypeProvisionConfigUpdates:
           type: object
           default: null
@@ -17180,6 +17200,9 @@ components:
             $ref: '#/components/schemas/Tool'
         toolDeploymentConfigUpdates:
           type: object
+          description: |-
+            The complete set of declarations to retain. Omission preserves declarations;
+            a supplied map removes declarations whose names are absent.
           default: null
           additionalProperties:
             $ref: '#/components/schemas/ToolDeploymentConfigUpdate'
@@ -17627,6 +17650,8 @@ components:
       title: DeployedRegisteredTool
       required:
       - typeId
+      - name
+      - declarationRevision
       - deploymentRevision
       - definition
       - source
@@ -17640,6 +17665,11 @@ components:
           format: uint32
           title: Environment-local identity shared by agent types and tools. Zero is reserved.
           example: 1
+        name:
+          type: string
+        declarationRevision:
+          type: integer
+          format: uint64
         deploymentRevision:
           type: integer
           format: uint64
@@ -20301,11 +20331,7 @@ components:
     McpDeploymentToolOptions:
       type: object
       title: McpDeploymentToolOptions
-      required:
-      - ownerComponent
       properties:
-        ownerComponent:
-          type: string
         securityScheme:
           type: string
         include:
@@ -20392,6 +20418,8 @@ components:
             type: string
         version:
           type: string
+        initialCard:
+          $ref: '#/components/schemas/AgentTypeInitialPermissions'
     McpImportDiagnostic:
       type: object
       title: McpImportDiagnostic
@@ -20990,6 +21018,19 @@ components:
             - Cli
             example: Cli
       - $ref: '#/components/schemas/OAuth2WebflowStartCli'
+    OplogProcessorConfigDeclaration:
+      type: object
+      title: OplogProcessorConfigDeclaration
+      required:
+      - schema
+      - fields
+      properties:
+        schema:
+          $ref: '#/components/schemas/SchemaGraph'
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentConfigDeclarationSchema'
     OplogProcessorPluginSpec:
       type: object
       title: OplogProcessorPluginSpec
@@ -21108,37 +21149,6 @@ components:
         value:
           $ref: '#/components/schemas/ExternalSchemaValue'
     OptionalFieldUpdate_ExternalSchemaValue_Unset:
-      type: object
-      required:
-      - op
-      properties:
-        op:
-          type: string
-          enum:
-          - unset
-    OptionalFieldUpdate_ToolBindingInput:
-      type: object
-      oneOf:
-      - $ref: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput_Set'
-      - $ref: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput_Unset'
-      discriminator:
-        propertyName: op
-        mapping:
-          set: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput_Set'
-          unset: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput_Unset'
-    OptionalFieldUpdate_ToolBindingInput_Set:
-      type: object
-      required:
-      - op
-      - value
-      properties:
-        op:
-          type: string
-          enum:
-          - set
-        value:
-          $ref: '#/components/schemas/ToolBindingInput'
-    OptionalFieldUpdate_ToolBindingInput_Unset:
       type: object
       required:
       - op
@@ -22327,26 +22337,24 @@ components:
       required:
       - name
       - release
-      - provision
+      - configuration
       properties:
         name:
           type: string
         release:
           $ref: '#/components/schemas/ToolReleaseReference'
-        provision:
-          $ref: '#/components/schemas/ToolProvisionConfig'
-        environmentBinding:
-          $ref: '#/components/schemas/ToolBindingInput'
-        componentBindings:
-          type: object
-          default: {}
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
-        agentBindings:
-          type: object
-          default: {}
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
+        configuration:
+          $ref: '#/components/schemas/ToolDeclarationConfig'
+        components:
+          type: array
+          default: []
+          items:
+            type: string
+        agents:
+          type: array
+          default: []
+          items:
+            type: string
     RemoteToolMiddlewareDeployment:
       type: object
       title: RemoteToolMiddlewareDeployment
@@ -24758,68 +24766,96 @@ components:
       - strict-equality
       - structural-subtype
       - nominal
+    ToolDeclarationConfig:
+      type: object
+      title: ToolDeclarationConfig
+      required:
+      - provision
+      - binding
+      - initialPermissions
+      properties:
+        provision:
+          $ref: '#/components/schemas/ToolProvisionConfig'
+        binding:
+          $ref: '#/components/schemas/ToolBindingInput'
+        initialPermissions:
+          $ref: '#/components/schemas/AgentTypeInitialPermissions'
+        tools:
+          type: array
+          description: |-
+            Names of the declarations that a component-backed tool body can reach, pinned with the
+            declaration revision.
+          default: []
+          items:
+            type: string
     ToolDeploymentConfigCreation:
       type: object
       title: ToolDeploymentConfigCreation
       required:
+      - tool
       - provision
+      - binding
+      - initialPermissions
       properties:
+        tool:
+          type: string
         provision:
           $ref: '#/components/schemas/ToolProvisionConfigCreation'
-        environmentBinding:
+        binding:
           $ref: '#/components/schemas/ToolBindingInput'
-        componentBindings:
-          type: object
-          default: {}
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
-        agentBindings:
-          type: object
-          default: {}
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
+        initialPermissions:
+          $ref: '#/components/schemas/AgentTypeInitialPermissions'
+        components:
+          type: array
+          default: []
+          items:
+            type: string
+        agents:
+          type: array
+          default: []
+          items:
+            type: string
     ToolDeploymentConfigUpdate:
       type: object
       title: ToolDeploymentConfigUpdate
       properties:
+        tool:
+          type: string
         provision:
           $ref: '#/components/schemas/ToolProvisionConfigUpdate'
-        environmentBinding:
-          default: null
-          allOf:
-          - $ref: '#/components/schemas/OptionalFieldUpdate_ToolBindingInput'
-          - default: null
-        componentBindings:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
-        agentBindings:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
+        binding:
+          $ref: '#/components/schemas/ToolBindingInput'
+        initialPermissions:
+          $ref: '#/components/schemas/AgentTypeInitialPermissions'
+        components:
+          type: array
+          items:
+            type: string
+        agents:
+          type: array
+          items:
+            type: string
     ToolDeploymentMetadata:
       type: object
       title: ToolDeploymentMetadata
       required:
       - definition
-      - provision
+      - configuration
       properties:
         definition:
           $ref: '#/components/schemas/Tool'
-        provision:
-          $ref: '#/components/schemas/ToolProvisionConfig'
-        environmentBinding:
-          $ref: '#/components/schemas/ToolBindingInput'
-        componentBindings:
-          type: object
-          default: {}
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
-        agentBindings:
-          type: object
-          default: {}
-          additionalProperties:
-            $ref: '#/components/schemas/ToolBindingInput'
+        configuration:
+          $ref: '#/components/schemas/ToolDeclarationConfig'
+        components:
+          type: array
+          default: []
+          items:
+            type: string
+        agents:
+          type: array
+          default: []
+          items:
+            type: string
     ToolFilesystemAccess:
       type: string
       enum:

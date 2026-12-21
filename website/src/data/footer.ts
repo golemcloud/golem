@@ -1,3 +1,5 @@
+import { urls } from "./site";
+
 // Site footer columns.
 
 export interface FooterLink {
@@ -14,14 +16,14 @@ export const footerSections: FooterSection[] = [
   {
     title: "Product",
     links: [
-      { label: "Use Cases", href: "/use-cases" },
-      { label: "Cloud", href: "/cloud" },
+      { label: "Use cases", href: "/use-cases/" },
+      { label: "Cloud", href: "/cloud/" },
     ],
   },
   {
     title: "Developers",
     links: [
-      { label: "Docs", href: "https://learn.golem.cloud" },
+      { label: "Docs", href: urls.docs },
       { label: "Downloads", href: "https://github.com/golemcloud/golem/releases" },
       { label: "Changelog", href: "https://github.com/golemcloud/golem/releases" },
     ],
@@ -31,7 +33,9 @@ export const footerSections: FooterSection[] = [
     links: [
       { label: "GitHub", href: "https://github.com/golemcloud/golem" },
       { label: "Discord", href: "https://discord.com/invite/UjXeH8uG4x" },
-      { label: "Blog", href: "/blog" },
+      { label: "Blog", href: "/blog/" },
+      { label: "Search", href: "/search/" },
+      { label: "Tags", href: "/tags/" },
     ],
   },
   {
@@ -44,8 +48,6 @@ export const footerSections: FooterSection[] = [
   },
 ];
 
-export const footerTagline =
-  "Agents, tools, and artifacts — on one durable runtime. Reliability and trust by construction.";
 export const footerCopyright = "© 2026 Golem Cloud, Inc. All rights reserved.";
 
 export interface SocialLink {

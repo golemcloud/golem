@@ -574,7 +574,7 @@ fn report_guest_bridge_dependency_ordering_cycle(
                     .join(", "),
             ));
         }
-        let bindings = ctx.application().environment_tool_bindings();
+        let bindings = ctx.application().environment_tool_bindings()?;
         for dependency in component_guest_bridge_requirements(ctx, component_name) {
             let ComponentDependency::Tool { tool_name, .. } = dependency else {
                 continue;
@@ -681,7 +681,7 @@ fn component_environment_tool_middleware_requirements(
     component_name: &ComponentName,
     extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
 ) -> anyhow::Result<BTreeSet<ComponentName>> {
-    let bindings = ctx.application().environment_tool_bindings();
+    let bindings = ctx.application().environment_tool_bindings()?;
     let mut components = BTreeSet::new();
     for dependency in &ctx
         .application()
@@ -730,7 +730,7 @@ fn expand_build_component_dependencies(
     extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
 ) -> anyhow::Result<()> {
     if ctx.should_run_step(AppBuildStep::GenBridge) && ctx.custom_bridge_sdk_target().is_none() {
-        let bindings = ctx.application().environment_tool_bindings();
+        let bindings = ctx.application().environment_tool_bindings()?;
         for (_, mode, targets) in ctx.application().bridge_sdks().for_all_used_modes() {
             if mode != BridgeMode::Guest {
                 continue;

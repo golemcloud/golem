@@ -1,0 +1,15 @@
+# The release holds the bundled server and client, which include every dependency except the Amp
+# CLI, and the config. The server runs the CLI for inference jobs, so the release installs it from
+# npm at the version in package.json.
+build: >-
+  pnpm install --frozen-lockfile && pnpm build &&
+  rm -rf release && mkdir -p release && cp -r dist release/dist && cp config.json release/config.json &&
+  node -e "const p=require('./package.json');require('fs').writeFileSync('release/package.json',JSON.stringify({private:true,type:'module',dependencies:{'@ampcode/cli':p.dependencies['@ampcode/cli']}}))" &&
+  npm install --prefix release --omit=dev --no-audit --no-fund
+source: false
+artifacts:
+  - release
+services:
+  web:
+    cwd: release
+    command: node dist/server.mjs

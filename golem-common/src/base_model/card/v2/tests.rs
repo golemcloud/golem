@@ -777,6 +777,12 @@ fn star_names_every_verb_except_the_named_only_verbs() {
     assert!(covered("filesystem(?agent) @ ?agent : * : *").contains(&"mount"));
     assert!(!covered("agent(?env) @ ?agent : * : *").contains(&"limit"));
     assert!(covered("agent(?env) @ ?agent : * : *").contains(&"replay"));
+    assert!(!covered("agent(?env) @ ?agent : * : *").contains(&"interrupt"));
+    assert!(
+        "agent(?env) @ ?agent : interrupt :"
+            .parse::<Grant>()
+            .is_err()
+    );
     assert_eq!(
         covered("artifact(artifact-123) @ * : * :"),
         ["read", "unpublish"]

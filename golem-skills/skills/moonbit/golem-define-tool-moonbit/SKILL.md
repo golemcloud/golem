@@ -24,6 +24,12 @@ for explicit command metadata. Custom schema values need `#derive.golem_schema`.
 generates registration and typed clients; never edit `golem_tool_clients.mbt` or other generated
 files.
 
+## Prompt hints and environment defaults
+
+Put `#derive.prompt_hint("Use this command to report status.")` on a tool method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Tool subtree declarations cannot carry a hint. Omission differs from `#derive.prompt_hint("")`. This is discovery metadata, not MCP prompt serving.
+
+Use `#derive.arg("cwd", scope="option", env="PWD", default="/")` and `#derive.arg("verbose", kind="flag", env="VERBOSE")` on the method. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
+
 ## Declare HTTP routes
 
 ```moonbit

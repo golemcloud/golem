@@ -25,10 +25,39 @@ use indexmap::IndexMap;
 use proptest::prelude::*;
 use proptest::string::string_regex;
 use serde_json::Value;
-use std::collections::HashMap;
 #[allow(unused_imports)]
 use test_r::test;
 use url::Url;
+
+#[test]
+fn processor_config_rejects_config_selection_cycles_in_the_manifest() {
+    let manifest = indoc::indoc! {"
+        config:
+          local:
+            first: { $config: second }
+            second: { $config: first }
+        components:
+          app:main:
+            plugins:
+              - installationName: audit
+                component: app:processor
+                parameters:
+                  settings: { $config: first }
+    "};
+    let error = Application::from_yaml_str(manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("invalid catalog name") && error.contains("$config"),
+        "{error}"
+    );
+
+    // A processor may select static catalog data, but catalog entries may not select one another.
+    let valid = manifest
+        .replace("{ $config: second }", "{ batchLimit: 7 }")
+        .replace("second: { $config: first }", "second: { batchLimit: 9 }");
+    Application::from_yaml_str(&valid).unwrap();
+}
 
 #[test]
 fn preinitialize_js_requires_a_template_and_source_module() {
@@ -401,15 +430,14 @@ fn arb_tool_binding_model() -> BoxedStrategy<ToolBinding> {
         .boxed()
 }
 
-fn arb_tool_bindings_model() -> BoxedStrategy<IndexMap<String, ToolBinding>> {
-    prop::collection::vec((arb_tool_name(), arb_tool_binding_model()), 0..=3)
-        .prop_map(IndexMap::from_iter)
-        .boxed()
+fn arb_tool_selection_model() -> BoxedStrategy<Vec<String>> {
+    prop::collection::vec(arb_tool_name(), 0..=3).boxed()
 }
 
 fn arb_tool_preset_model() -> BoxedStrategy<ToolPreset> {
     (
         any::<bool>(),
+        arb_tool_binding_model(),
         arb_opt(arb_json_value()),
         arb_opt(arb_map_merge_mode_model()),
         arb_opt(arb_string_index_map_model()),
@@ -421,6 +449,7 @@ fn arb_tool_preset_model() -> BoxedStrategy<ToolPreset> {
         .prop_map(
             |(
                 is_default,
+                binding,
                 config,
                 env_merge_mode,
                 env,
@@ -430,6 +459,8 @@ fn arb_tool_preset_model() -> BoxedStrategy<ToolPreset> {
                 files,
             )| ToolPreset {
                 default: is_default.then_some(Marker),
+                binding,
+                initial_card: None,
                 config,
                 env_merge_mode,
                 env,
@@ -445,6 +476,9 @@ fn arb_tool_preset_model() -> BoxedStrategy<ToolPreset> {
 fn arb_tool_declaration_model() -> BoxedStrategy<ToolDeclaration> {
     (
         arb_token_list_model(),
+        arb_tool_binding_model(),
+        arb_opt(arb_ident()),
+        arb_opt(arb_tool_name()),
         arb_opt(arb_json_value()),
         arb_opt(arb_map_merge_mode_model()),
         arb_opt(arb_string_index_map_model()),
@@ -458,6 +492,9 @@ fn arb_tool_declaration_model() -> BoxedStrategy<ToolDeclaration> {
         .prop_map(
             |(
                 templates,
+                binding,
+                component,
+                tool,
                 config,
                 env_merge_mode,
                 env,
@@ -467,7 +504,13 @@ fn arb_tool_declaration_model() -> BoxedStrategy<ToolDeclaration> {
                 files,
                 presets,
             )| ToolDeclaration {
-                component: None,
+                tool: component
+                    .as_ref()
+                    .and(tool)
+                    .map(|name| ToolName::try_from(name).unwrap()),
+                component: component.map(ComponentName),
+                binding,
+                initial_card: None,
                 release: None,
                 templates,
                 config,
@@ -546,7 +589,10 @@ fn arb_plugin_installation_model() -> BoxedStrategy<PluginInstallation> {
             name: Some(name),
             version: Some(version),
             component: None,
-            parameters: parameters.into_iter().collect::<HashMap<_, _>>(),
+            parameters: parameters
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::Value::String(value)))
+                .collect(),
         })
         .boxed()
 }
@@ -595,10 +641,7 @@ fn arb_component_preset_model() -> BoxedStrategy<ComponentPreset> {
             arb_opt(arb_vec_merge_mode_model()),
             arb_opt(prop::collection::vec(arb_initial_component_file_model(), 0..=2).boxed()),
         ),
-        (
-            arb_opt(arb_map_merge_mode_model()),
-            arb_opt(arb_tool_bindings_model()),
-        ),
+        arb_opt(arb_tool_selection_model()),
     )
         .prop_map(
             |(
@@ -607,7 +650,7 @@ fn arb_component_preset_model() -> BoxedStrategy<ComponentPreset> {
                 (build_merge_mode, build, custom_commands, clean),
                 (config, env_merge_mode, env),
                 (plugins_merge_mode, plugins, files_merge_mode, files),
-                (tools_merge_mode, tools),
+                tools,
             )| ComponentPreset {
                 default: is_default.then_some(Marker),
                 component_wasm,
@@ -625,7 +668,6 @@ fn arb_component_preset_model() -> BoxedStrategy<ComponentPreset> {
                 plugins,
                 files_merge_mode,
                 files,
-                tools_merge_mode,
                 tools,
             },
         )
@@ -660,10 +702,7 @@ fn arb_component_template_model() -> BoxedStrategy<ComponentTemplate> {
             arb_opt(arb_vec_merge_mode_model()),
             arb_opt(prop::collection::vec(arb_initial_component_file_model(), 0..=2).boxed()),
         ),
-        (
-            arb_opt(arb_map_merge_mode_model()),
-            arb_opt(arb_tool_bindings_model()),
-        ),
+        arb_opt(arb_tool_selection_model()),
         prop::collection::vec((arb_ident(), arb_component_preset_model()), 0..=2)
             .prop_map(IndexMap::from_iter),
     )
@@ -674,7 +713,7 @@ fn arb_component_template_model() -> BoxedStrategy<ComponentTemplate> {
                 (build_merge_mode, build, custom_commands, clean),
                 (config, env_merge_mode, env),
                 (plugins_merge_mode, plugins, files_merge_mode, files),
-                (tools_merge_mode, tools),
+                tools,
                 presets,
             )| ComponentTemplate {
                 templates,
@@ -694,7 +733,6 @@ fn arb_component_template_model() -> BoxedStrategy<ComponentTemplate> {
                 plugins,
                 files_merge_mode,
                 files,
-                tools_merge_mode,
                 tools,
                 presets,
             },
@@ -731,10 +769,7 @@ fn arb_component_model() -> BoxedStrategy<Component> {
             arb_opt(arb_vec_merge_mode_model()),
             arb_opt(prop::collection::vec(arb_initial_component_file_model(), 0..=2).boxed()),
         ),
-        (
-            arb_opt(arb_map_merge_mode_model()),
-            arb_opt(arb_tool_bindings_model()),
-        ),
+        arb_opt(arb_tool_selection_model()),
         prop::collection::vec((arb_ident(), arb_component_preset_model()), 0..=2)
             .prop_map(IndexMap::from_iter),
     )
@@ -746,7 +781,7 @@ fn arb_component_model() -> BoxedStrategy<Component> {
                 (build_merge_mode, build, custom_commands, clean),
                 (config, env_merge_mode, env),
                 (plugins_merge_mode, plugins, files_merge_mode, files),
-                (tools_merge_mode, tools),
+                tools,
                 presets,
             )| Component {
                 templates,
@@ -766,7 +801,6 @@ fn arb_component_model() -> BoxedStrategy<Component> {
                 plugins,
                 files_merge_mode,
                 files,
-                tools_merge_mode,
                 tools,
                 presets,
             },
@@ -784,10 +818,7 @@ fn arb_agent_preset_model() -> BoxedStrategy<AgentPreset> {
         arb_opt(prop::collection::vec(arb_plugin_installation_model(), 0..=2).boxed()),
         arb_opt(arb_vec_merge_mode_model()),
         arb_opt(prop::collection::vec(arb_initial_component_file_model(), 0..=2).boxed()),
-        (
-            arb_opt(arb_map_merge_mode_model()),
-            arb_opt(arb_tool_bindings_model()),
-        ),
+        arb_opt(arb_tool_selection_model()),
     )
         .prop_map(
             |(
@@ -799,7 +830,7 @@ fn arb_agent_preset_model() -> BoxedStrategy<AgentPreset> {
                 plugins,
                 files_merge_mode,
                 files,
-                (tools_merge_mode, tools),
+                tools,
             )| AgentPreset {
                 default: is_default.then_some(Marker),
                 config,
@@ -810,7 +841,6 @@ fn arb_agent_preset_model() -> BoxedStrategy<AgentPreset> {
                 plugins,
                 files_merge_mode,
                 files,
-                tools_merge_mode,
                 tools,
             },
         )
@@ -827,10 +857,7 @@ fn arb_agent_model() -> BoxedStrategy<Agent> {
         arb_opt(prop::collection::vec(arb_plugin_installation_model(), 0..=2).boxed()),
         arb_opt(arb_vec_merge_mode_model()),
         arb_opt(prop::collection::vec(arb_initial_component_file_model(), 0..=2).boxed()),
-        (
-            arb_opt(arb_map_merge_mode_model()),
-            arb_opt(arb_tool_bindings_model()),
-        ),
+        arb_opt(arb_tool_selection_model()),
         prop::collection::vec((arb_ident(), arb_agent_preset_model()), 0..=2)
             .prop_map(IndexMap::from_iter),
     )
@@ -844,7 +871,7 @@ fn arb_agent_model() -> BoxedStrategy<Agent> {
                 plugins,
                 files_merge_mode,
                 files,
-                (tools_merge_mode, tools),
+                tools,
                 presets,
             )| Agent {
                 package: None,
@@ -857,7 +884,6 @@ fn arb_agent_model() -> BoxedStrategy<Agent> {
                 plugins,
                 files_merge_mode,
                 files,
-                tools_merge_mode,
                 tools,
                 presets,
             },
@@ -1170,7 +1196,6 @@ fn arb_mcp_deployment_model() -> BoxedStrategy<McpDeployment> {
             (
                 arb_tool_name().prop_map(|name| ToolName::try_from(name).unwrap()),
                 (
-                    arb_ident().prop_map(ComponentName),
                     arb_opt(arb_ident()),
                     prop_oneof![
                         Just((None, None)),
@@ -1180,16 +1205,13 @@ fn arb_mcp_deployment_model() -> BoxedStrategy<McpDeployment> {
                             .prop_map(|exclude| (None, Some(exclude))),
                     ],
                 )
-                    .prop_map(
-                        |(owner_component, security_scheme, (include, exclude))| {
-                            McpDeploymentToolOptions {
-                                owner_component,
-                                security_scheme,
-                                include,
-                                exclude,
-                            }
-                        },
-                    ),
+                    .prop_map(|(security_scheme, (include, exclude))| {
+                        McpDeploymentToolOptions {
+                            security_scheme,
+                            include,
+                            exclude,
+                        }
+                    }),
             ),
             0..=3,
         )
@@ -1234,6 +1256,9 @@ mcp:
           bearer: "{{ MCP_TOKEN }}"
         prefix: first
         include: ["read_*", "list_*"]
+        initialCard:
+          lowerBound:
+            positive: ['network() @ * : connect : first.example.com:443']
       - url: https://second.example.com/mcp
         auth:
           basic:
@@ -1243,6 +1268,7 @@ mcp:
         version: "2025-03-26"
       - url: https://third.example.com/mcp
         securityScheme: oauth
+        initialCard: {}
 "#;
     let value: serde_json::Value = serde_yaml::from_str(yaml).unwrap();
     assert!(JSON_SCHEMA_VALIDATOR.is_valid(&value));
@@ -1253,6 +1279,28 @@ mcp:
     assert!(imports[1].name.is_none());
     assert_eq!(imports[0].import.prefix.as_deref(), Some("first"));
     assert_eq!(imports[1].import.version.as_deref(), Some("2025-03-26"));
+    assert_eq!(
+        imports[0]
+            .import
+            .initial_card
+            .as_ref()
+            .unwrap()
+            .lower_bound
+            .positive
+            .len(),
+        1
+    );
+    assert!(imports[1].import.initial_card.is_none());
+    assert!(
+        imports[2]
+            .import
+            .initial_card
+            .as_ref()
+            .unwrap()
+            .lower_bound
+            .positive
+            .is_empty()
+    );
     let serialized = serde_json::to_value(&imports[0]).unwrap();
     assert_eq!(serialized["name"], "first");
     assert_eq!(serialized["url"], "https://first.example.com/mcp");
@@ -1889,25 +1937,28 @@ prop_compose! {
 }
 
 #[test]
-fn schema_and_serde_require_explicit_mcp_tool_owner_component() {
-    let mut value = serde_json::json!({"mcp":{"deployments":{"local":[{
-        "subdomain":"mcp", "agents":{"Counter":{}},
-        "tools":{"files":{"ownerComponent":"app:owner","include":["read **"]}}
-    }]}}});
-    assert!(JSON_SCHEMA_VALIDATOR.is_valid(&value));
-    let parsed = serde_json::from_value::<Application>(value.clone()).unwrap();
-    let mcp = parsed.mcp.unwrap();
-    let options = &mcp.deployments.values().next().unwrap()[0].tools;
-    assert_eq!(
-        options.values().next().unwrap().owner_component.0,
-        "app:owner"
-    );
-    value["mcp"]["deployments"]["local"][0]["tools"]["files"]
-        .as_object_mut()
-        .unwrap()
-        .remove("ownerComponent");
-    assert!(!JSON_SCHEMA_VALIDATOR.is_valid(&value));
-    assert!(serde_json::from_value::<Application>(value).is_err());
+fn schema_and_serde_reject_mcp_tool_owner_component() {
+    for options in [
+        serde_json::json!({}),
+        serde_json::json!({"securityScheme":"oauth", "include":["read **"]}),
+        serde_json::json!({"exclude":["write **"]}),
+    ] {
+        let mut value = serde_json::json!({"mcp":{"deployments":{"local":[{
+            "subdomain":"mcp", "tools":{"files":options}
+        }]}}});
+        assert!(JSON_SCHEMA_VALIDATOR.is_valid(&value));
+        let parsed = serde_json::from_value::<Application>(value.clone()).unwrap();
+        let mcp = parsed.mcp.unwrap();
+        let parsed_options = &mcp.deployments.values().next().unwrap()[0].tools;
+        assert_eq!(
+            serde_json::to_value(parsed_options.values().next().unwrap()).unwrap(),
+            options
+        );
+        value["mcp"]["deployments"]["local"][0]["tools"]["files"]["ownerComponent"] =
+            serde_json::json!("app:owner");
+        assert!(!JSON_SCHEMA_VALIDATOR.is_valid(&value));
+        assert!(serde_json::from_value::<Application>(value).is_err());
+    }
 }
 
 #[test]
@@ -2126,21 +2177,13 @@ fn environment_default_tools_schema_and_serde_agree() {
         assert!(serde_json::from_value::<Application>(json.clone()).is_err());
     }
 
-    // The selection and the binding of a default tool are in one block. The selection is not a
-    // binding, and it is written back in its place.
+    // Environments select defaults but cannot provide per-tool binding policy.
     json["environments"]["local"]["tools"] = serde_json::json!({
         "defaults": ["bash"],
         "bash": {"filesystemAccess": "denied"}
     });
-    assert!(JSON_SCHEMA_VALIDATOR.is_valid(&json), "{json}");
-    let app: Application = serde_json::from_value(json.clone()).unwrap();
-    assert_eq!(defaults(&app), Some(names(&["bash"])));
-    let tools = app.environments["local"].tools.as_ref().unwrap();
-    assert_eq!(tools.bindings.keys().collect::<Vec<_>>(), ["bash"]);
-    assert_eq!(
-        serde_json::to_value(tools).unwrap(),
-        json["environments"]["local"]["tools"]
-    );
+    assert!(!JSON_SCHEMA_VALIDATOR.is_valid(&json), "{json}");
+    assert!(serde_json::from_value::<Application>(json).is_err());
 
     // An environment has no field of its own for the selection.
     let mut json = serde_json::json!({"app": "test", "environments": {
@@ -2153,7 +2196,92 @@ fn environment_default_tools_schema_and_serde_agree() {
 }
 
 #[test]
-fn schema_and_serde_accept_slice_b_tool_manifest_fields() {
+fn caller_tool_lists_schema_and_serde_agree() {
+    let document = serde_json::json!({
+        "componentTemplates": {"custom": {"presets": {"debug": {}}}},
+        "components": {"app:main": {"presets": {"debug": {}}}},
+        "agents": {"Worker": {"presets": {"debug": {}}}}
+    });
+    for path in [
+        "/componentTemplates/custom",
+        "/componentTemplates/custom/presets/debug",
+        "/components/app:main",
+        "/components/app:main/presets/debug",
+        "/agents/Worker",
+        "/agents/Worker/presets/debug",
+    ] {
+        for selection in [
+            None,
+            Some(serde_json::json!([])),
+            Some(serde_json::json!(["grep", "bash"])),
+        ] {
+            let mut value = document.clone();
+            if let Some(selection) = selection {
+                value.pointer_mut(path).unwrap()["tools"] = selection;
+            }
+            assert!(JSON_SCHEMA_VALIDATOR.is_valid(&value), "{path}: {value}");
+            let parsed: Application = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap().pointer(path),
+                value.pointer(path)
+            );
+        }
+        for selection in [
+            serde_json::json!({"grep": {}}),
+            serde_json::json!("grep"),
+            serde_json::json!(["*"]),
+        ] {
+            let mut value = document.clone();
+            value.pointer_mut(path).unwrap()["tools"] = selection;
+            assert!(!JSON_SCHEMA_VALIDATOR.is_valid(&value), "{path}: {value}");
+            assert!(
+                serde_json::from_value::<Application>(value).is_err(),
+                "{path}"
+            );
+        }
+        let mut value = document.clone();
+        value.pointer_mut(path).unwrap()["toolsMergeMode"] = serde_json::json!("replace");
+        assert!(!JSON_SCHEMA_VALIDATOR.is_valid(&value), "{path}");
+        assert!(
+            serde_json::from_value::<Application>(value).is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn tool_declarations_accept_optional_identity_and_initial_card() {
+    for identity in [
+        serde_json::json!({}),
+        serde_json::json!({"component": "app:main"}),
+        serde_json::json!({"component": "app:main", "tool": "grep"}),
+    ] {
+        let mut declaration = identity;
+        let card = serde_json::json!({
+            "lowerBound": {"positive": [], "negative": []},
+            "upperBound": {"positive": [], "negative": []}
+        });
+        declaration["initialCard"] = card.clone();
+        declaration["filesystemAccess"] = serde_json::json!("denied");
+        declaration["presets"] = serde_json::json!({"debug": {
+            "initialCard": card, "parameters": {}, "secretKeysReadable": "*"
+        }});
+        let manifest = serde_json::json!({"tools": {"grep": declaration}});
+        assert!(JSON_SCHEMA_VALIDATOR.is_valid(&manifest), "{manifest}");
+        let app: Application = serde_json::from_value(manifest.clone()).unwrap();
+        assert_eq!(serde_json::to_value(app).unwrap(), manifest);
+        let parsed: ToolDeclaration = serde_json::from_value(declaration.clone()).unwrap();
+        assert!(parsed.initial_card.is_some());
+        assert!(parsed.presets["debug"].initial_card.is_some());
+        assert_eq!(
+            parsed.binding.filesystem_access,
+            Some(ToolFilesystemAccess::Denied)
+        );
+    }
+}
+
+#[test]
+fn schema_and_serde_accept_declaration_tool_binding_policy() {
     let source = indoc::indoc! { r#"
             app: test-app
             environments:
@@ -2167,32 +2295,33 @@ fn schema_and_serde_accept_slice_b_tool_manifest_fields() {
                 componentWasm: main.wasm
             agents:
               CoderAgent:
-                tools:
-                  grep:
-                    version: "1.0.0"
-                    parametersMergeMode: replace
-                    parameters: { root: /workspace/src }
-                    configKeysReadableMergeMode: intersect
-                    configKeysReadable: [runtime.logLevel]
-                    secretKeysReadableMergeMode: intersect
-                    secretKeysReadable: [credentials.github]
-                    secretKeysRevealable: []
+                tools: [grep]
                 presets:
                   debug:
-                    toolsMergeMode: remove
-                    tools:
-                      grep: {}
+                    tools: []
             tools:
               grep:
                 component: app:main
+                tool: grep
+                version: "1.0.0"
+                parametersMergeMode: replace
+                parameters: { root: /workspace/src }
+                configKeysReadableMergeMode: intersect
+                configKeysReadable: [runtime.logLevel]
+                secretKeysReadableMergeMode: intersect
+                secretKeysReadable: [credentials.github]
+                secretKeysRevealable: []
                 templates: rust
                 config: { logLevel: info }
                 env: { RUST_LOG: info }
                 presets:
                   app-env:local:
                     config: { logLevel: warn }
+                    filesystemAccess: denied
                   debug:
                     default: true
+                    middleware: []
+                    middlewareMergeMode: replace
                     files:
                       - sourcePath: tool.txt
                         targetPath: /tool.txt
@@ -2209,15 +2338,10 @@ fn schema_and_serde_accept_slice_b_tool_manifest_fields() {
 #[test]
 fn tool_binding_rejects_unknown_config_scope_field() {
     let source = indoc::indoc! { r#"
-            app: test-app
-            agents:
-              CoderAgent:
-                tools:
-                  grep:
-                    configKeysReadble: "*"
+            configKeysReadble: "*"
         "# };
 
-    assert!(Application::from_yaml_str(source).is_err());
+    assert!(serde_yaml::from_str::<ToolDeclaration>(source).is_err());
 }
 
 #[test]
@@ -2229,13 +2353,9 @@ fn schema_rejects_wildcard_inside_secret_scope_list() {
                 "server": "local"
             }
         },
-        "agents": {
-            "CoderAgent": {
-                "tools": {
-                    "grep": {
-                        "secretKeysReadable": ["*"]
-                    }
-                }
+        "tools": {
+            "grep": {
+                "secretKeysReadable": ["*"]
             }
         }
     });
@@ -2244,7 +2364,7 @@ fn schema_rejects_wildcard_inside_secret_scope_list() {
 }
 
 #[test]
-fn manifest_loading_rejects_invalid_tool_binding_scopes() {
+fn tool_declaration_loading_rejects_invalid_tool_binding_scopes() {
     for (field, value) in [
         ("configKeysReadable", "anything"),
         ("configKeysReadable", "['*']"),
@@ -2252,30 +2372,23 @@ fn manifest_loading_rejects_invalid_tool_binding_scopes() {
         ("secretKeysRevealable", "['*']"),
         ("secretKeysReadable", "['credentials\\']"),
     ] {
-        let source = format!(
-            "app: test-app\nagents:\n  CoderAgent:\n    tools:\n      grep:\n        {field}: {value}\n"
-        );
+        let source = format!("{field}: {value}\n");
         assert!(
-            Application::from_yaml_str(&source).is_err(),
-            "manifest unexpectedly accepted {field}: {value}"
+            serde_yaml::from_str::<ToolDeclaration>(&source).is_err(),
+            "tool declaration unexpectedly accepted {field}: {value}"
         );
     }
 }
 
 #[test]
-fn manifest_loading_accepts_wildcard_and_exact_tool_binding_paths() {
+fn tool_declaration_loading_accepts_wildcard_and_exact_tool_binding_paths() {
     let source = indoc::indoc! { r#"
-            app: test-app
-            agents:
-              CoderAgent:
-                tools:
-                  grep:
-                    configKeysReadable: "*"
-                    secretKeysReadable: ['credentials.github=token']
-                    secretKeysRevealable: ['database url.password']
+            configKeysReadable: "*"
+            secretKeysReadable: ['credentials.github=token']
+            secretKeysRevealable: ['database url.password']
         "# };
 
-    Application::from_yaml_str(source).expect("valid scopes should load");
+    serde_yaml::from_str::<ToolDeclaration>(source).expect("valid scopes should load");
 }
 
 #[test]
@@ -2378,9 +2491,9 @@ fn schema_validates_middleware_secret_scopes() {
 #[test]
 fn manifest_loading_validates_tool_names_in_every_agent_layer() {
     for body in [
-        "tools:\n      Invalid_Name: {}",
-        "presets:\n      unselected:\n        tools:\n          Invalid_Name: {}",
-        "presets:\n      selected-by-default:\n        default: true\n        tools:\n          Invalid_Name: {}",
+        "tools: [Invalid_Name]",
+        "presets:\n      unselected:\n        tools: [Invalid_Name]",
+        "presets:\n      selected-by-default:\n        default: true\n        tools: [Invalid_Name]",
     ] {
         let source = format!("app: test-app\nagents:\n  CoderAgent:\n    {body}\n");
         assert!(
@@ -2409,6 +2522,9 @@ fn middleware_manifest_slots_and_distinct_release_ids_parse() {
     let app = Application::from_yaml_str(indoc::indoc! { r#"
         app: test-app
         tools:
+          search:
+            middleware: []
+            middlewareMergeMode: replace
           middleware:
             audit:
               component: app:audit
@@ -2428,13 +2544,10 @@ fn middleware_manifest_slots_and_distinct_release_ids_parse() {
                   filesystemAccess: denied
         agents:
           SearchAgent:
-            tools:
-              search:
-                middleware: []
-                middlewareMergeMode: replace
+            tools: [search]
     "# })
     .unwrap();
-    let (_, middleware) = app.tools.into_tools_and_middleware();
+    let (declarations, middleware) = app.tools.into_tools_and_middleware();
     assert!(middleware.is_some());
     let tools = app.environments["local"].tools.as_ref().unwrap();
     assert_eq!(tools.middleware.len(), 2);
@@ -2446,14 +2559,8 @@ fn middleware_manifest_slots_and_distinct_release_ids_parse() {
             .filesystem_access,
         ToolFilesystemAccess::Denied
     );
-    assert_eq!(
-        app.agents[&AgentTypeName("SearchAgent".to_string())]
-            .tools
-            .as_ref()
-            .unwrap()["search"]
-            .middleware,
-        Some(vec![])
-    );
+    let search: ToolDeclaration = serde_json::from_value(declarations["search"].clone()).unwrap();
+    assert_eq!(search.binding.middleware, Some(vec![]));
     assert_eq!(
         app.tool_middleware_releases
             .get(&EnvironmentName("local".to_string()))
@@ -2608,11 +2715,7 @@ fn environment_middleware_merge_mode_is_rejected_even_when_prepend() {
                 middlewareMergeMode: prepend
     "# };
     let error = Application::from_yaml_str(source).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("only valid on agent tool bindings")
-    );
+    assert!(error.to_string().contains("unknown field `search`"));
 
     let json = serde_yaml::from_str::<serde_json::Value>(source).unwrap();
     assert!(!JSON_SCHEMA_VALIDATOR.is_valid(&json));

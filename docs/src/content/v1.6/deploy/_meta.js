@@ -1,4 +1,6 @@
 export default {
+  "golem-cloud": "Golem Cloud",
+  "-- self-host": { type: "separator", title: "Self-host Golem" },
   "production-checklist": "Production Checklist",
   modes: "Deployment Modes",
   server: "All-in-one Server",
@@ -11,5 +13,4 @@ export default {
   "cloud-run": "Google Cloud Run",
   docker: "Docker",
   kubernetes: "Kubernetes",
-  "golem-cloud": "Golem Cloud",
 }

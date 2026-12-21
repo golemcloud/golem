@@ -33,7 +33,7 @@ message OplogEntry {
     AgentInvocationReturnedParameters AgentInvocationReturned = 74;
     TimestampParameter Suspend = 5;
     ErrorParameters Error = 6;
-    InterruptedParameters Interrupted = 9;
+    TimestampParameter Interrupted = 9;
     TimestampParameter Exited = 10;
     PendingAgentInvocationParameters PendingAgentInvocation = 16;
     PendingUpdateParameters PendingUpdate = 17;
@@ -340,6 +340,15 @@ message AgentInvocationStartedParameters {
   PublicAgentInvocation invocation = 2;
   PublicInvocationWalletPin wallet_pin = 3;
   golem.common.UUID invocation_id = 4;
+  repeated PublicAgentAncestors ancestors = 5;
+}
+
+// The invocations on one agent that an invocation descends from.
+message PublicAgentAncestors {
+  AgentId agent_id = 1;
+  repeated golem.common.UUID invocation_ids = 2;
+  // A snapshot save, a snapshot load or one of their hooks of the agent is listed.
+  bool agent_work = 3;
 }
 
 message WalletVersionToken {
@@ -359,6 +368,7 @@ message AgentInvocationFinishedParameters {
   uint64 component_revision = 4;
   optional string method_name = 5;
   golem.common.UUID invocation_id = 6;
+  bool awaits_settlement = 7;
 }
 
 message AgentInvocationFailedParameters {
@@ -366,6 +376,7 @@ message AgentInvocationFailedParameters {
   golem.common.UUID invocation_id = 2;
   string error = 3;
   uint64 start_index = 4;
+  bool awaits_settlement = 5;
 }
 
 message AgentInvocationSettledParameters {
@@ -746,6 +757,7 @@ message PendingAgentInvocationParameters {
   google.protobuf.Timestamp timestamp = 1;
   PublicAgentInvocation invocation = 2;
   google.protobuf.Timestamp not_before = 3;
+  repeated PublicAgentAncestors ancestors = 4;
 }
 
 message SnapshotBasedUpdateParameters {
@@ -856,12 +868,6 @@ message RevertParameters {
   golem.component.PublicCaller requester = 5;
 }
 
-message InterruptedParameters {
-  google.protobuf.Timestamp timestamp = 1;
-  // Who asked for the interrupt. Absent for an internal interrupt.
-  optional golem.component.PublicCaller requester = 2;
-}
-
 message ResumedParameters {
   google.protobuf.Timestamp timestamp = 1;
   // Who asked for the start with a management resume. Absent for a start that no resume asked for.
@@ -906,6 +912,7 @@ message LogParameters {
   string context = 3;
   string message = 4;
   optional LogTraceContext trace_context = 5;
+  optional golem.common.UUID invocation_id = 6;
 }
 
 message LogTraceContext {

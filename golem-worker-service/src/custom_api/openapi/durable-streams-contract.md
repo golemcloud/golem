@@ -9,8 +9,8 @@ must not be advertised as implemented operations.
 
 | Resource | Method | Success | Request / response |
 | --- | --- | --- | --- |
-| Method base | PUT | 201 (200 for replay) | Compiled non-stream request body and arguments; optional expiry policy; empty response with session Location |
-| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; conflicting invocation identity or policy is 409 |
+| Method base | PUT | 201 | Compiled non-stream request body and arguments; optional expiry policy; empty response with the Location of a fresh session |
+| Invocation session | PUT | 201 / 200 | Same compiled body, arguments and optional expiry policy; empty response; a different method, arguments, card or policy is 422 with an application/problem+json body whose `error` is `idempotency-key-conflict`; the caller is not compared |
 | Invocation session | HEAD | 200 | No body; JSON Content-Type, Cache-Control: no-store, Stream-Closed: true only when all slots are closed or deleted, and configured expiry policy |
 | Invocation session | GET | 200 | Manifest: session, streams, closed |
 | Invocation session | DELETE | 204 | Cooperative cancellation; repeated cancellation succeeds; history remains readable |
@@ -39,8 +39,9 @@ with mixed body/header parameters it does not validate query arguments either.
 Do not make method arguments universally required on these operations.
 
 The family is `<base>`, `<base>/invocations/{session}`, and
-`<base>/invocations/{session}/streams/<literal-slot>`. Session IDs match
-`^[A-Za-z0-9._-]{1,128}$`; generated IDs are ULIDs but callers may use other IDs.
+`<base>/invocations/{session}/streams/<literal-slot>`. Session IDs are canonical
+lowercase hyphenated UUIDs. A creating PUT with any other session ID returns 400;
+every other operation returns 404. Fork names match `^[A-Za-z0-9._-]{1,128}$`.
 Resolve schema references before deriving slots:
 
 | Compiled schema | Slots |
@@ -78,7 +79,13 @@ Do not apply REST option/result status or text/binary response lowering to slots
   and upToDate (boolean), plus streamClosed: true when closed and up-to-date,
   otherwise streamCursor (string). Base64 encoding applies only to data events.
 - Manifest stream entries contain name, contentType, nextOffset, closed,
-  cancelled and deleted. The manifest does not include stream data.
+  cancelled and deleted. A closed or deleted stream slot also has terminal:
+  finished, failed with its stream-error, or consumer-cancelled. A value slot,
+  and a slot that closed only because its invocation failed, have no terminal.
+  The manifest has outcome only once the invocation ended: completed, or failed
+  with the same error text as a read of the invocation's result. A slot
+  terminal and the outcome are independent. The manifest does not include
+  stream data.
 - Responses emit Stream-Closed: true when closed, and otherwise omit the header.
   Reads emit it only at EOF; HEAD reports the current closure state. Session
   GET/HEAD emit it only when all slots are closed or deleted. Manifest closed
@@ -124,12 +131,12 @@ expiry lifetime and require revalidation; all other expiring responses are
 no-store. Do not emit subscriptions, SDK opt-outs or annotation overrides that
 do not exist.
 
-Public session IDs are stable URL identities, not invocation idempotency keys.
-Durable creation binds the public ID to a fresh invocation key; expiry retires that
-binding, and a later explicit PUT may recreate the same URL with another key.
-Ephemeral sessions are fail-stop and cannot be recreated. Export-fork retries use
-the immutable target creation receipt, so an already-created target remains
-discoverable after the source advances, expires, is tombstoned or is deleted.
+Public session IDs are stable URL identities. The invocation key derives from the
+route scope, the operation and the session ID, so every replica resolves the same
+session without a stored binding. After expiry the session returns 404 and a PUT
+does not create it again. Export-fork retries use the immutable target creation
+receipt, so an already-created target remains discoverable after the source
+advances, expires, is tombstoned or is deleted.
 
 Fork sessions use `<base>/forks/{fork}/invocations/{session}` and expose GET/HEAD.
 Their concrete slot paths expose PUT with Stream-Forked-From, optional

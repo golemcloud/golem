@@ -483,6 +483,15 @@ impl Caller {
         Self::entry(Principal::Anonymous)
     }
 
+    /// Compares authenticated invocation starters by principal identity. A tool's principal is
+    /// shared across its callers, so its original principal must also match. Anonymous
+    /// principals never establish starter authority.
+    pub fn is_same_starter(&self, other: &Caller) -> bool {
+        self.immediate.equals(&other.immediate)
+            && (!matches!(self.immediate, Principal::Tool(_))
+                || self.original.equals(&other.original))
+    }
+
     /// The caller of a call that an agent or tool makes inside the invocation that has this
     /// caller: the same original caller and tokens, and `immediate` as the immediate caller.
     pub fn propagate(&self, immediate: Principal) -> Caller {

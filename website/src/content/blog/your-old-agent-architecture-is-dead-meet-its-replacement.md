@@ -1,5 +1,6 @@
 ---
 title: "Your Old Agent Architecture Is Dead… Meet Its Replacement"
+description: "Examine the assumptions behind an AI agent loop and explore a design that compiles, verifies and durably executes the work."
 date: "2026-07-27T12:00:00Z"
 author: "John A. De Goes"
 tags: ["Industry Articles", "AI Agent"]

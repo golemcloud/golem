@@ -253,6 +253,45 @@ pub(super) fn live_cursor(previous: Option<u64>) -> Result<u64, RequestHandlerEr
     interval_cursor(seconds, previous, fastrand::u64(1..=180))
 }
 
+/// The public JSON form of a stream terminal: `finished`, `failed` with the `stream-error` case
+/// as its `error`, or `consumer-cancelled`. The invocation session protocol uses the same form
+/// for its stream ends.
+pub(super) fn stream_terminal_json(
+    terminal: golem_api_grpc::proto::golem::worker::StreamTerminal,
+) -> Result<serde_json::Value, RequestHandlerError> {
+    use golem_common::model::durable_stream::StreamTerminal;
+    use golem_common::model::invocation_session_public::PublicStreamOutcome;
+    let terminal = StreamTerminal::try_from(terminal).map_err(anyhow::Error::msg)?;
+    let public = PublicStreamOutcome::try_from(terminal).map_err(anyhow::Error::msg)?;
+    Ok(serde_json::to_value(public).map_err(anyhow::Error::from)?)
+}
+
+/// The public JSON form of an ended invocation's outcome. A failure shows the same error text
+/// as a read of the invocation's result through the invocation API.
+pub(super) fn invocation_outcome_json(
+    outcome: golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotInvocationOutcome,
+) -> Result<serde_json::Value, RequestHandlerError> {
+    use crate::service::worker::{WorkerServiceError, recorded_failure};
+    use golem_api_grpc::proto::golem::workerexecutor::v1::stream_slot_invocation_outcome::Outcome;
+    use golem_common::SafeDisplay;
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    match outcome
+        .outcome
+        .ok_or_else(|| anyhow::anyhow!("invocation outcome has no case"))?
+    {
+        Outcome::Completed(_) => Ok(serde_json::json!({"kind": "completed"})),
+        Outcome::Failed(error) => {
+            let error = WorkerServiceError::GolemError(
+                WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+            );
+            let text = recorded_failure(&error)
+                .map(|failure| failure.error)
+                .unwrap_or_else(|| error.to_safe_string());
+            Ok(serde_json::json!({"kind": "failed", "error": text}))
+        }
+    }
+}
+
 fn interval_cursor(
     seconds: u64,
     previous: Option<u64>,

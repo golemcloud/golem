@@ -2,42 +2,24 @@
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+Replace `<ACTOR_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
 
-## `agent simulate-crash` — Simulate a Crash
+## `actor simulate-crash` — Simulate a Crash
 
-Simulates a crash on an agent for testing purposes. The agent starts recovering and resuming immediately by replaying its operation log.
+Use a method that waits long enough to observe. An idle actor can acknowledge `simulate-crash` without interrupting any work. To follow a complete example, [interrupt a spending report](/v1.6/spending-tracker#optional-exercise--interrupt-a-report) during its 30-second wait.
 
-This is useful for verifying that an agent's durable state is correctly persisted and that it can recover from unexpected failures without data loss.
+1. In one terminal, start a method that calls an external service and then waits. Record the value returned by the service.
+2. In another terminal, check that the actor is still running the invocation or suspended in the wait. Change the value the service would return, then simulate a crash before the method finishes.
 
 ```shell
-golem agent simulate-crash <AGENT_ID>
+golem actor get <ACTOR_ID>
+golem actor simulate-crash <ACTOR_ID>
 ```
 
-### What Happens
+3. Inspect the result of the original invocation. It should use the recorded value. Check the service log to verify that recovery did not repeat the completed request. A request still in flight at the time of failure can repeat.
 
-1. The agent's execution is interrupted (simulating a process crash)
-2. The agent immediately begins recovery by replaying its operation log
-3. Once recovery completes, the agent resumes normal operation
+### What to verify
 
-> **Replay is slow? Don't try to skip oplog writes.** Durable agents always write to the oplog by design — there is no way to opt out of persistence for a durable agent. If recovery is slow because the oplog has grown large (long-running agents, frequent state changes, heartbeats, polling loops, recurring tasks), the correct fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying the full history. See the language-specific `golem-custom-snapshot-*` guide.
-
-### When to Use
-
-- **Testing durability**: Verify that agent state survives crashes and is correctly restored
-- **Validating sagas**: Ensure completed steps replay, incomplete calls recover at their own `Start`, and compensation-and-loop attempts keep their history after a crash
-- **Debugging recovery issues**: Reproduce crash-recovery scenarios to diagnose problems with state restoration
-
-### Examples
-
-Simulate a crash on an agent:
-```shell
-golem agent simulate-crash <AGENT_ID>
-```
-
-Typical test workflow — invoke a method, simulate a crash, then verify state is preserved:
-```shell
-golem agent invoke <AGENT_ID> <METHOD> [ARGS]
-golem agent simulate-crash <AGENT_ID>
-golem agent invoke <AGENT_ID> <GETTER_METHOD>
-```
+- **Durability**. Check the actor’s state and its [operation log](/v1.6/concepts/durable-execution#the-oplog).
+- **Sagas**. Check that completed steps replay, incomplete operations resume and compensation follows the [transaction policy](/v1.6/develop/transactions).
+- **Recovery time**. For long histories, [periodic snapshots](/v1.6/develop/snapshotting) can reduce replay work.

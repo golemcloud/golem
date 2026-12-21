@@ -195,28 +195,28 @@ Use `golem invocation get` with the same arguments to see the state and the resu
 
 ## Invoking native tools
 
-Tool arguments follow the tool's declared CLI interface, regardless of its implementation language. Select exactly one owner with `--agent` (an existing agent) or `--component` (a fresh ephemeral owner), then supply the tool name. Put the tool's subcommands, positional arguments, and flags **after `--`**. Golem options stay before that separator.
+Tool arguments follow the tool's declared CLI interface, regardless of its implementation language. Supply the declaration name to start a standalone invocation in the selected environment. Add `--agent` to host the invocation on an existing agent. Put the tool's subcommands, positional arguments, and flags **after `--`**. Golem options stay before that separator.
 
 For example, if `search` declares a `query` command with a string positional argument and a `--limit` option:
 
 ```shell copy
-golem tool invoke --component my-app:tool-owner search -- \
+golem tool invoke search -- \
   query "durable streams" --limit 10
 golem tool invoke --agent 'Assistant("alice")' search -- \
   query "durable streams" --limit 10
 ```
 
-The owner must have a binding for the tool; a top-level implementation declaration alone does not authorize invocation. Component-targeted calls instantiate the deployed component, including core initializers, but do not select an agent type or call an agent constructor.
+The tool must have a declaration in the selected environment, and the caller must have permission to invoke it. A standalone invocation uses the declaration's configuration and does not need a consumer component or agent constructor. An authorized operator can host the invocation on an agent even when that agent's guest code cannot reach the declaration.
 
 ### Tool help and argument values
 
 ```shell copy
 golem tool invoke --help
-golem tool invoke --component my-app:tool-owner search -- --help
-golem tool invoke --component my-app:tool-owner search -- query --help
+golem tool invoke search -- --help
+golem tool invoke search -- query --help
 ```
 
-The first command shows Golem's invocation options; the others show the bound tool's root or command help without invoking it. Help and parsing use the owner's effective deployed definition, including middleware, and require view permission on the selected agent or component's agents in addition to invocation permission. A tool that declares its own `help` or `-h` option retains that option instead of generated help.
+The first command shows Golem's invocation options; the others show the declaration's root or command help without invoking it. Help and parsing use the declaration's effective deployed definition, including middleware, and require view permission on the declaration. Hosted help also requires access to the selected agent. A tool that declares its own `help` or `-h` option retains that option instead of generated help.
 
 Strings are ordinary shell arguments; quote spaces using your shell. Numbers, booleans, and enums are parsed against the declared schema. Composite values use JSON in one shell argument. You do not supply a `{schema, value}` document. Declared aliases, inherited global options, defaults, repeated options, and constraints apply. Tool metadata never reads the caller's local environment variables; pass those values explicitly if needed. Optional-valued options use `--option=VALUE` for an explicit value and bare `--option` for their declared default. A second `--` belongs to the tool's own argument grammar, for example to pass a positional value beginning with `-`.
 
@@ -225,12 +225,12 @@ Strings are ordinary shell arguments; quote spaces using your shell. Numbers, bo
 Raw stream attachments are separate from structured tool arguments:
 
 ```shell copy
-golem tool invoke --component my-app:tool-owner \
+golem tool invoke \
   --stdin input.bin --stdout file-tools -- transform >output.bin
-golem tool invoke --component my-app:tool-owner \
+golem tool invoke \
   --stdin - --stdout --output output.bin \
   --stderr --stderr-output warnings.txt file-tools -- transform
-golem tool invoke --component my-app:tool-owner \
+golem tool invoke \
   --stdout --stderr file-tools -- transform >output.bin 2>warnings.txt
 ```
 
@@ -240,4 +240,4 @@ The completion report uses stdout when neither process output fd carries raw too
 
 Streams use the ordinary resumable invocation transport and are checkpointed independently.
 
-`--trigger`, `--schedule-at`, and `--idempotency-key` remain Golem options before `--`. Triggering and scheduling cannot attach live byte streams. To observe an existing standalone component-tool invocation, use `golem invocation get --tool TOOL --idempotency-key KEY [--command 'COMMAND PATH']`. Add `--agent AGENT` for a hosted tool invocation. Without `--command`, lookup returns every matching command. You can also read an invocation by its full ID, including a host-tool receipt: `golem invocation get OWNER.UUID`. Lookup does not start a new invocation. Live completion reports include this ID as `invocationId`.
+`--trigger`, `--schedule-at`, and `--idempotency-key` remain Golem options before `--`. Triggering and scheduling cannot attach live byte streams. To observe an existing standalone tool invocation, use `golem invocation get --tool TOOL --idempotency-key KEY [--command 'COMMAND PATH']`. Add `--agent AGENT` for a hosted tool invocation. Without `--command`, lookup returns every matching command. You can also read an invocation by its full ID, including a host-tool receipt: `golem invocation get OWNER.UUID`. Lookup does not start a new invocation. Live completion reports include this ID as `invocationId`.

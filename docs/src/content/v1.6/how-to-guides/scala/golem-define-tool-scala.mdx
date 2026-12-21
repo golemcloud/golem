@@ -1,17 +1,19 @@
-# Define a Golem tool in Scala
+# Define a command-line function in Scala
+
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
 
 Annotate the definition trait and implementation class. The build plugin generates registration,
 metadata, and typed client sources:
 
 ```scala
-import golem.runtime.annotations.{toolDefinition, toolImplementation}
+import golem.runtime.annotations.{functionDefinition, functionImplementation}
 
-@toolDefinition(version = "1.0.0")
+@functionDefinition(version = "1.0.0")
 trait Echo {
   def echo(value: String): String
 }
 
-@toolImplementation()
+@functionImplementation()
 final class EchoImpl extends Echo {
   override def echo(value: String): String = value
 }
