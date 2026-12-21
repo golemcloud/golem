@@ -2417,6 +2417,69 @@ async fn from_root_stops_at_parents_that_form_a_loop() {
 }
 
 #[test]
+async fn from_root_stops_at_a_loop_whose_tree_fits_the_node_limit_exactly() {
+    let (a, b) = (agent(1), agent(2));
+    let ia = awaited_id(a, "run", 0x11);
+    let ib = awaited_id(b, "run", 0x21);
+
+    // I-A is its own parent. Its tree has one node, unless I-A calls B, which does not fit.
+    for calls_b in [false, true] {
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started_by(
+            ia.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        if calls_b {
+            a_oplog.awaited_call(Owner::Anchor(started), b, "run", 0x21);
+        }
+        a_oplog.settled(ia.uuid());
+        let server = FakeServer::new([(a, a_oplog), (b, callee_oplog(b, "run", 0x21))]);
+
+        let tree = server.trace_from_root(&ia, 1).await;
+
+        assert_eq!(
+            tree.stopped_at,
+            Some(CallTreeStop {
+                agent_id: Some(a),
+                invocation_id: Some(ia.to_string()),
+                reason: CallTreeStopReason::Partial,
+            }),
+            "calls B: {calls_b}"
+        );
+        assert_eq!(ids(&tree.root), vec![(Some(ia.to_string()), true)]);
+        assert_eq!(tree.complete, !calls_b, "calls B: {calls_b}");
+    }
+
+    // The parents of I-A and I-B form a loop, and I-B calls A. The tree of I-B fits two nodes.
+    let mut a_oplog = Oplog::new(a);
+    a_oplog.started_by(
+        ia.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ib.clone())),
+    );
+    a_oplog.settled(ia.uuid());
+    let mut b_oplog = Oplog::new(b);
+    let started = b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.awaited_call(Owner::Anchor(started), a, "run", 0x11);
+    b_oplog.settled(ib.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog)]);
+
+    let exact = server.trace_from_root(&ia, 2).await;
+
+    assert_eq!(
+        ids(&exact.root),
+        vec![(Some(ib.to_string()), false), (Some(ia.to_string()), true)]
+    );
+    assert!(exact.complete);
+    assert_eq!(exact, server.trace_from_root(&ia, 10).await);
+}
+
+#[test]
 async fn from_root_keeps_room_for_the_path_under_the_node_limit() {
     let chain = Chain::new(5);
     let (chat, i1, i2, s4) = (
@@ -2745,16 +2808,21 @@ async fn from_root_stops_at_a_constructor_whose_create_the_walk_down_does_not_sh
         reason: CallTreeStopReason::Partial,
     });
 
-    let tree = server.trace_from_root(&ic, 10).await;
-    assert_eq!(tree.stopped_at, stop);
-    assert_eq!(
-        ids(&tree.root),
-        vec![
-            (Some(constructor.to_string()), false),
-            (Some(ic.to_string()), true)
-        ],
-        "the tree starts at the constructor of B and shows the call to C"
-    );
+    // With a limit of 2, the tree of B and C fits exactly: the constructor stops the climb, not
+    // the limit.
+    for max_nodes in [2, 10] {
+        let tree = server.trace_from_root(&ic, max_nodes).await;
+        assert_eq!(tree.stopped_at, stop, "max nodes: {max_nodes}");
+        assert_eq!(
+            ids(&tree.root),
+            vec![
+                (Some(constructor.to_string()), false),
+                (Some(ic.to_string()), true)
+            ],
+            "the tree starts at the constructor of B and shows the call to C, max nodes: {max_nodes}"
+        );
+        assert!(tree.complete, "max nodes: {max_nodes}");
+    }
 
     let tree = server.trace_from_root(&constructor, 10).await;
     assert_eq!(tree.stopped_at, stop);
