@@ -1887,3 +1887,30 @@ async fn removing_a_pending_fill_keeps_the_capacity_count() {
         );
     }
 }
+
+#[test]
+async fn a_stored_value_ages_from_when_it_is_published() {
+    let cache: Cache<u64, (), u64, String> = test_cache("publish_age");
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut fill = Box::pin(
+        cache.get_or_insert_simple(&12, async move || Ok::<u64, String>(rx.await.unwrap())),
+    );
+    assert!(futures::poll!(fill.as_mut()).is_pending());
+
+    // Holding the bucket keeps the finished fill waiting to publish its value.
+    let bucket = cache.state.items.get_async(&12).await.unwrap();
+    tx.send(12).unwrap();
+    assert!(futures::poll!(fill.as_mut()).is_pending());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(bucket);
+
+    assert_eq!(fill.await, Ok(12));
+    assert!(
+        cache
+            .entries_older_than(Duration::from_millis(200))
+            .await
+            .is_empty(),
+        "time spent waiting to publish must not count as idle time"
+    );
+}

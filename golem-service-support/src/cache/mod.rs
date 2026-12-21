@@ -885,6 +885,11 @@ impl<
                     .update_async(key, |_, item| {
                         let owned = owns(item);
                         if owned {
+                            // The entry's age starts when it is published, not when the fill
+                            // started to wait for the bucket lock.
+                            if let Item::Cached { last_access, .. } = &mut cached {
+                                *last_access = Instant::now();
+                            }
                             std::mem::swap(item, &mut cached);
                         }
                         owned
