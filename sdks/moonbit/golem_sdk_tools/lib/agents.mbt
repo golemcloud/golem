@@ -402,6 +402,12 @@ fn parse_snapshotting_value(
     let seconds = parse_duration_seconds(inner) catch {
       e => raise AgentParseError(@debug.to_string(e))
     }
+    // The WIT trigger holds the interval in nanoseconds, as a UInt64.
+    if seconds > 18_446_744_073UL {
+      raise AgentParseError(
+        "Periodic snapshotting interval '\{inner}' is too long: at most 18446744073 seconds",
+      )
+    }
     Periodic(seconds)
   } else if s.has_prefix("every_n(") && s.has_suffix(")") {
     let num_str = s.unsafe_substring(
