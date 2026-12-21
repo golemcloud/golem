@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod recipe;
 pub mod types;
 
 use crate::durable_host::attribution::with_import_access;
@@ -339,6 +340,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                     reserve_start,
                     token_id: token,
                     token: entry.clone(),
+                    token_rep: self_.rep(),
                 };
                 return delivery
                     .deliver_at_accessor_terminal_with_result(

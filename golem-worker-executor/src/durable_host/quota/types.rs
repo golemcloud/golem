@@ -322,6 +322,8 @@ pub struct ReservationEntry {
     /// The token that funded the reservation. A reservation settles also after the guest has
     /// dropped, merged or transferred its token, so live execution and replay commit alike.
     pub token: QuotaTokenHandle,
+    /// The table rep of the guest's token at the `reserve` call.
+    pub token_rep: u32,
 }
 
 #[cfg(test)]

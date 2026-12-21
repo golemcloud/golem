@@ -37,7 +37,7 @@ use wasmtime::component::{Access, HasSelf, Resource};
 /// The guest's handle to an open retry policy scope.
 #[derive(Debug)]
 pub struct RetryPolicyScopeEntry {
-    scope_id: u64,
+    pub(crate) scope_id: u64,
 }
 
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}

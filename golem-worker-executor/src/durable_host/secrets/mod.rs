@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod disguise;
+pub(crate) mod recipe;
 pub(crate) mod resolver;
 pub mod types;
 
