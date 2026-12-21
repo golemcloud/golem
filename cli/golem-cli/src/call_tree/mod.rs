@@ -616,6 +616,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         else {
                             continue;
                         };
+                        // A custom durable operation copies the anchor of its owner, which can be
+                        // a held tool invocation that the tree showed since.
+                        let owner = match owner {
+                            Anchor::Held(tool) => anchors[&tool],
+                            owner => owner,
+                        };
                         if let Some(call) = AgentCall::from_start(start).map_err(|error| {
                             anyhow::anyhow!("oplog entry {entry_index}: {error}")
                         })? {
