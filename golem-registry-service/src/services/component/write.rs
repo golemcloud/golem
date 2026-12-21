@@ -1167,29 +1167,16 @@ impl ComponentWriteService {
 
         let mut processors = HashMap::new();
         for component_name in component_names {
-            // An oplog processor that the caller may not view is "not found", as today.
-            let view = component_check(
+            // The read of an oplog processor is part of the component's create or update, which
+            // writes its own record: today's view check, without a record. A processor that the
+            // caller may not view is "not found".
+            auth.authorize_permission(&component_check(
                 environment,
                 &component_name,
                 ComponentVerb::View,
                 ComponentResourcePattern::Any,
-            );
-            self.decisions
-                .decide(
-                    auth,
-                    Operation::single(
-                        CatalogOperation::ViewComponent,
-                        Resource::None,
-                        component_target(environment, &component_name),
-                    ),
-                    view.clone(),
-                )
-                .await
-                .map_err(|error| {
-                    hide_refusal(error, &view, || {
-                        ComponentError::ComponentByNameNotFound(component_name.clone())
-                    })
-                })?;
+            ))
+            .map_err(|_| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
             let record = self
                 .component_repo
                 .get_staged_by_name(environment.id.0, &component_name.0)
