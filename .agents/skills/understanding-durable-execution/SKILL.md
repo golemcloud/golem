@@ -4362,23 +4362,22 @@ dispatch of a resolution that an earlier dispatch already applied (the last `Rev
 everything after the resolved cut, and no invocation started after it) succeeds without
 writing, so a repaired or retried revert reports the revert it applied.
 
-A failed count resolution of a new guest call is a refusal. Only a caller that may revert the
-target at any cutoff (`AgentResourcePattern::Any`) sees its error text; every other caller gets
-`PermissionDenied`. The worker service makes the same check for a target whose agent type is
-deployed. The owner of an existing target is the component of its `Create` entry, and the owner
-of a missing target is the component that implements its agent type now. So after an agent type
-moves to another component, a caller whose grant covers only the new component sees the error
-text for a missing target but `PermissionDenied` for an agent that the old component created;
-the worker service renders both as not found. Two kinds of target have no owner to check, so
-the guest import denies every caller: a missing target whose ID names no deployed agent type,
-where the worker service reports `AgentNotFound`, and an agent without a component, such as a
-standalone tool with a host source, which the worker service refuses as a standalone tool. A
-denied request records no resolved cut, so for a caller without that permission missing targets
-and insufficient history leave the same result, `Start` and `End` as an existing target denied
-by authorization. The rejected-call path freezes the error in `Start.denial` and returns it in
-`End`. Recovery preserves that recorded result, including historical missing-target backend
-errors. It never resolves the target again or dispatches the rejected revert, even when the
-recorded `Start` has no `End`.
+A failed count resolution of a new guest call is a refusal. A missing target refuses every
+caller with `PermissionDenied`, without a permission check. Its owner would be the component
+that implements its agent type now, but the owner of an existing agent is the component of its
+`Create` entry. After an agent type moves to another component, a check on a missing ID could
+admit a caller that the check on an old agent with the same type tag denies. For any other
+resolution error, only a caller that may revert the target at any cutoff
+(`AgentResourcePattern::Any`) sees its error text; every other caller gets `PermissionDenied`.
+The worker service makes the same check for an existing target, and it answers not found to
+every caller for a missing target. An agent without a component, such as a standalone tool with
+a host source, has no owner to check, so the guest import denies every caller, while the worker
+service refuses it as a standalone tool. A denied request records no resolved cut, so for a
+caller without that permission missing targets and insufficient history leave the same result,
+`Start` and `End` as an existing target denied by authorization. The rejected-call path freezes
+the error in `Start.denial` and returns it in `End`. Recovery preserves that recorded result,
+including historical missing-target backend errors. It never resolves the target again or
+dispatches the rejected revert, even when the recorded `Start` has no `End`.
 
 Filesystem metadata has one deliberately deterministic exception to ordinary durable host-call
 recording. P2/P3 `stat` and `stat-at` of Golem's file at the exact path of a **read-only** component

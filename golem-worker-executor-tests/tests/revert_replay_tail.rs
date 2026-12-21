@@ -24,7 +24,7 @@ use golem_common::model::oplog::payload::{
 use golem_common::model::oplog::{
     OplogEntry, PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use golem_common::model::{AgentId, AgentStatus, OplogIndex, OwnedAgentId, RESERVED_TYPE_TAG};
+use golem_common::model::{AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::schema::FromSchema;
 use golem_common::serialization::{decode, serialize};
 use golem_common::{agent_key, data_value};
@@ -101,30 +101,22 @@ async fn revert_last_invocations_hides_target_existence(
     // None of these grants lets the caller revert the targets at every cutoff. The grant for
     // every verb with an empty resource also covers `revert`, but only at the empty resource,
     // so it fails the check at any cutoff that follows a failed resolution.
-    //
-    // The owner of an existing agent is the component that created it, and the owner of a
-    // missing ID is a component that implements its agent type now. Every test component
-    // implements `GolemHostApi`, so that owner can be the caller's own component. So the
-    // caller with a grant for its own component asks only about the existing targets.
     let callers = [
-        ("no-revert-grant", Vec::new(), &targets[..]),
+        ("no-revert-grant", Vec::new()),
         (
             "view-only",
             vec!["agent(?env/*/*) @ * : view : *".to_string()],
-            &targets[..],
         ),
         (
             "empty-resource-grant",
             vec!["agent(?env/*/*) @ * : * : ".to_string()],
-            &targets[..],
         ),
         (
             "own-component-revert",
             vec!["agent(?env/own-component-revert/*) @ * : revert : *".to_string()],
-            &targets[1..],
         ),
     ];
-    for (name, grants, asked) in callers {
+    for (name, grants) in callers {
         let caller_component = executor
             .component_dep(&context.default_environment_id, host_api_tests)
             .name(name)
@@ -144,7 +136,7 @@ async fn revert_last_invocations_hides_target_existence(
             .start_agent(&caller_component.id, caller.clone())
             .await?;
 
-        for target in asked {
+        for target in &targets {
             let state = target.state;
             let result = executor
                 .invoke_and_await_agent(
@@ -220,7 +212,8 @@ async fn revert_last_invocations_hides_target_existence(
     }
 
     // A grant for every cutoff of the target's component shows the resolution error, so the
-    // denials above come from the grants and not from a refusal of every failed resolution.
+    // denials of existing targets above come from the grants and not from a refusal of every
+    // failed resolution.
     let insufficient = &targets[1];
     let caller_component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -263,9 +256,9 @@ async fn revert_last_invocations_hides_target_existence(
         "a failed resolution must not change the target"
     );
 
-    // The default card may revert every agent of the environment, so it shows the resolution
-    // error for a missing ID of a deployed agent type. A missing ID whose tag names no
-    // deployed agent type has no owner, so the same caller is refused.
+    // The default card may revert every agent of the environment. A missing target still
+    // refuses it: the owner of a missing ID would come from the current implementer of its
+    // type, not from the component that created an existing agent with the same type tag.
     let default_caller = agent_key!("GolemHostApi", "default-card");
     executor
         .start_agent(&component.id, default_caller.clone())
@@ -282,31 +275,9 @@ async fn revert_last_invocations_hides_target_existence(
         .into_typed::<Result<(), String>>()?;
     assert_eq!(
         result,
-        Err(format!(
-            "AgentOperationError::BackendError({:?})",
-            format!("agent {} does not exist", missing.agent_id)
-        )),
-        "the default card must show the resolution error for a deployed agent type"
+        Err("AgentOperationError::PermissionDenied".to_string()),
+        "a missing target must refuse also a caller that may revert every agent"
     );
-    for ownerless in [
-        AgentId::from_parts(RESERVED_TYPE_TAG, 1),
-        AgentId::from_parts(u32::MAX, 1),
-    ] {
-        let result = executor
-            .invoke_and_await_agent(
-                &component,
-                &default_caller,
-                "revert_last_invocations_result",
-                data_value!(ownerless, 4u64),
-            )
-            .await?
-            .into_typed::<Result<(), String>>()?;
-        assert_eq!(
-            result,
-            Err("AgentOperationError::PermissionDenied".to_string()),
-            "a missing ID whose tag names no deployed agent type has no owner: {ownerless}"
-        );
-    }
     Ok(())
 }
 
@@ -579,11 +550,16 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
         }
         let count = if missing { 1u64 } else { 4u64 };
         // The default card may revert every agent at any cutoff, so the caller sees the
-        // resolution error.
-        let resolution_error = if missing {
-            format!("agent {target_id} does not exist")
+        // resolution error of an existing target. A missing target refuses every caller.
+        let (refusal, guest_error) = if missing {
+            (
+                "agent operation permission denied".to_string(),
+                "AgentOperationError::PermissionDenied".to_string(),
+            )
         } else {
-            "Invalid request: Could not find 4 invocations to revert".to_string()
+            let refusal = "Invalid request: Could not find 4 invocations to revert".to_string();
+            let guest_error = format!("AgentOperationError::BackendError({refusal:?})");
+            (refusal, guest_error)
         };
         let caller = agent_key!("GolemHostApi", format!("resolution-caller-{missing}"));
         let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
@@ -597,10 +573,7 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             .await?
             .into_typed::<Result<(), String>>()?
             .expect_err("count resolution must fail");
-        assert_eq!(
-            error,
-            format!("AgentOperationError::BackendError({resolution_error:?})")
-        );
+        assert_eq!(error, guest_error);
         let before = settled_oplog(&executor, &caller_id).await?;
         OplogShape::of(&before).assert_settled();
         let live_starts = before.starts_of("golem::api::revert_worker");
@@ -608,13 +581,13 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
         let PublicOplogEntry::Start(live_start) = &live_starts[0].entry else {
             unreachable!();
         };
-        assert_eq!(live_start.denial.as_ref(), Some(&resolution_error));
+        assert_eq!(live_start.denial.as_ref(), Some(&refusal));
         assert_eq!(
             before
                 .call(live_starts[0].oplog_index)
                 .end_response::<HostResponseGolemApiUnit>()?
                 .result,
-            Err(resolution_error.clone())
+            Err(refusal.clone())
         );
         let invocation = before
             .iter()
@@ -647,13 +620,13 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
         let PublicOplogEntry::Start(replayed_start) = &start.entry else {
             unreachable!();
         };
-        assert_eq!(replayed_start.denial.as_ref(), Some(&resolution_error));
+        assert_eq!(replayed_start.denial.as_ref(), Some(&refusal));
         assert_eq!(
             after
                 .call(start.oplog_index)
                 .end_response::<HostResponseGolemApiUnit>()?
                 .result,
-            Err(resolution_error.clone())
+            Err(refusal.clone())
         );
         assert_eq!(
             revert_guest_results(
@@ -662,7 +635,7 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
                     .filter(|entry| entry.oplog_index > before.last().unwrap().oplog_index)
             )?,
             vec![Err(error.clone())],
-            "the replay tail must return the resolution error to the guest"
+            "the replay tail must return the refusal to the guest"
         );
 
         // Both failures would now resolve successfully. Historical replay must not consult
@@ -714,15 +687,15 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             else {
                 unreachable!();
             };
-            assert_eq!(retained_start.denial.as_ref(), Some(&resolution_error));
+            assert_eq!(retained_start.denial.as_ref(), Some(&refusal));
             assert_eq!(
                 call.end_response::<HostResponseGolemApiUnit>()?.result,
-                Err(resolution_error.clone())
+                Err(refusal.clone())
             );
             assert_eq!(
                 revert_guest_results(&recovered)?,
                 vec![Err(error.clone())],
-                "recovery must return the resolution error to the guest"
+                "recovery must return the refusal to the guest"
             );
             OplogShape::of(&recovered).assert_settled();
             let target_after = settled_oplog(&executor, &target_id).await?;

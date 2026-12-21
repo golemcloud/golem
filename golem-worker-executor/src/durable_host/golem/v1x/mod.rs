@@ -802,24 +802,24 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         {
                             Ok(resolved) => Some(resolved),
                             Err(error) => {
-                                // The resolution failure describes the target's history, so
+                                // A missing target has no history that fixes its owner: the
+                                // implementer of its type can differ from the component that
+                                // created an existing agent of that type. So every caller is
+                                // denied. Any other failure describes the target's history, so
                                 // only a caller that may revert the target at any cutoff sees it.
-                                let error = if agent_operation_denied(
-                                    self,
-                                    &agent_id,
-                                    AgentVerb::Revert,
-                                    AgentResourcePattern::Any,
-                                )
-                                .await?
-                                {
+                                let denied =
+                                    matches!(error, WorkerExecutorError::AgentNotFound { .. })
+                                        || agent_operation_denied(
+                                            self,
+                                            &agent_id,
+                                            AgentVerb::Revert,
+                                            AgentResourcePattern::Any,
+                                        )
+                                        .await?;
+                                let error = if denied {
                                     AGENT_OPERATION_PERMISSION_DENIED.to_string()
                                 } else {
-                                    match error {
-                                        WorkerExecutorError::AgentNotFound { .. } => {
-                                            format!("agent {owned_agent_id} does not exist")
-                                        }
-                                        error => error.to_string(),
-                                    }
+                                    error.to_string()
                                 };
                                 // Freeze the refusal in Start too: incomplete recovery must
                                 // not resolve a formerly invalid target against newer history.
