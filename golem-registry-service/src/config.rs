@@ -52,8 +52,13 @@ pub struct BuiltinArtifactsConfig {
     /// Per-artifact source overrides. Defaults use the release manifest or local inventory.
     pub source_overrides: BTreeMap<String, BuiltinArtifactSource>,
     /// Backoff for downloads that fail with a connection, request or body error, or with an
-    /// HTTP 429 or 5xx status. `max_attempts` counts the first attempt.
+    /// HTTP 429 or 5xx status. `max_attempts` counts the first attempt. A zero
+    /// `max_jitter_factor` disables jitter.
     pub retries: RetryConfig,
+    /// Total time one artifact download may take, across all attempts and the backoff between
+    /// them. Each attempt and each backoff is cut to the time that remains.
+    #[serde(with = "humantime_serde")]
+    pub max_download_time: Duration,
 }
 
 impl Default for BuiltinArtifactsConfig {
@@ -68,6 +73,7 @@ impl Default for BuiltinArtifactsConfig {
                 multiplier: 2.0,
                 max_jitter_factor: Some(0.15),
             },
+            max_download_time: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -80,6 +86,33 @@ pub(crate) enum ResolvedBuiltinArtifact {
 }
 
 impl BuiltinArtifactsConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        let retries = &self.retries;
+        anyhow::ensure!(
+            retries.max_attempts > 0,
+            "builtin_artifacts.retries.max_attempts must be positive"
+        );
+        anyhow::ensure!(
+            retries.min_delay <= retries.max_delay,
+            "builtin_artifacts.retries.min_delay must be no greater than max_delay"
+        );
+        anyhow::ensure!(
+            retries.multiplier.is_finite() && retries.multiplier >= 1.0,
+            "builtin_artifacts.retries.multiplier must be a finite number of at least 1"
+        );
+        anyhow::ensure!(
+            retries
+                .max_jitter_factor
+                .is_none_or(|factor| factor.is_finite() && factor >= 0.0),
+            "builtin_artifacts.retries.max_jitter_factor must be a finite, non-negative number"
+        );
+        anyhow::ensure!(
+            !self.max_download_time.is_zero(),
+            "builtin_artifacts.max_download_time must be positive"
+        );
+        Ok(())
+    }
+
     pub(crate) fn resolved_artifacts(
         &self,
     ) -> anyhow::Result<BTreeMap<String, ResolvedBuiltinArtifact>> {
@@ -369,6 +402,7 @@ impl RegistryServiceConfig {
         self.mcp_import.validate()?;
         self.http_server.validate().map_err(anyhow::Error::msg)?;
         self.durable_stream_routes.validate()?;
+        self.builtin_artifacts.validate()?;
         Ok(())
     }
 }
@@ -444,7 +478,7 @@ impl SafeDisplay for RegistryServiceConfig {
         );
         let _ = writeln!(
             &mut result,
-            "builtin artifacts: cache_dir={}, source_overrides={}, max_attempts={}",
+            "builtin artifacts: cache_dir={}, source_overrides={}, max_attempts={}, max_download_time={:?}",
             self.builtin_artifacts
                 .cache_dir
                 .as_ref()
@@ -452,6 +486,7 @@ impl SafeDisplay for RegistryServiceConfig {
                 .unwrap_or_else(|| "<next to executable>".to_string()),
             self.builtin_artifacts.source_overrides.len(),
             self.builtin_artifacts.retries.max_attempts,
+            self.builtin_artifacts.max_download_time,
         );
 
         let _ = writeln!(&mut result, "deployment events:");
