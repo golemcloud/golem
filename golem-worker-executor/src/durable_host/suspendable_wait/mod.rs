@@ -95,17 +95,22 @@ async fn max_sleep_after_latest_wait(promise: &PromiseHandle, max_sleep: Duratio
     loop {
         // Sample now first so a refresh before the expiry check cannot be missed.
         let now = Instant::now();
-        let remaining =
-            max_sleep.saturating_sub(now.saturating_duration_since(promise.latest_wait()));
-        if remaining.is_zero() {
+        let Some(deadline) = cap_timer_deadline(now, promise.latest_wait(), max_sleep) else {
             return;
-        }
-        // A new wait can only extend this deadline. Recheck when the timer fires. The timer is
-        // armed from `now`, so a delay before arming it does not extend the cap. The timer driver
-        // rounds a deadline up, so a deadline near the last representable instant overflows;
-        // sleep at most about 30 years per turn.
-        tokio::time::sleep_until(now + remaining.min(MAX_TIMER_DURATION)).await;
+        };
+        // A new wait can only extend this deadline. Recheck when the timer fires.
+        tokio::time::sleep_until(deadline).await;
     }
+}
+
+/// The deadline of the next cap timer, or `None` when the cap has passed at `now`.
+///
+/// The deadline counts from `now`, so a delay between sampling the clock and arming the timer
+/// does not extend the cap. The timer driver rounds a deadline up, so a deadline near the last
+/// representable instant overflows; one timer covers at most about 30 years.
+fn cap_timer_deadline(now: Instant, latest_wait: Instant, max_sleep: Duration) -> Option<Instant> {
+    let remaining = max_sleep.saturating_sub(now.saturating_duration_since(latest_wait));
+    (!remaining.is_zero()).then(|| now + remaining.min(MAX_TIMER_DURATION))
 }
 
 struct PromiseWaiting;

@@ -263,6 +263,29 @@ fn ephemeral_promise_cap_counts_from_the_latest_wait() {
         });
 }
 
+/// The clock moves on between sampling `now` and arming the timer; the deadline must still count
+/// from the sample.
+#[test]
+fn cap_timer_deadline_counts_from_the_clock_sample() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cap = Duration::from_secs(10);
+            let start = Instant::now();
+            tokio::time::advance(Duration::from_secs(4)).await;
+            let sampled = start + Duration::from_secs(3);
+            assert_eq!(cap_timer_deadline(sampled, start, cap), Some(start + cap));
+            assert_eq!(cap_timer_deadline(start + cap, start, cap), None);
+            assert_eq!(
+                cap_timer_deadline(start, start, Duration::MAX),
+                Some(start + MAX_TIMER_DURATION)
+            );
+        });
+}
+
 /// Each timer sleeps at most 30 years, so a longer cap must outlast the first timer.
 #[test]
 fn ephemeral_promise_cap_longer_than_one_timer_expires_in_full() {
