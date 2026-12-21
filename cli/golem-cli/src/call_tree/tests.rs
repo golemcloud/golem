@@ -2737,6 +2737,55 @@ async fn from_root_reads_past_the_settlement_of_a_parent_whose_late_task_made_th
 }
 
 #[test]
+async fn from_root_shows_only_the_late_call_on_the_path() {
+    // A task that I-A left running calls a tool, B and C after I-A settled.
+    let (a, b, c) = (agent(1), agent(2), agent(3));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    let ic = awaited_id(c, "run", 0x31);
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    a_oplog.finished(ia.uuid(), true);
+    a_oplog.settled(ia.uuid());
+    a_oplog.start(
+        GolemEntityInvoke::FQFN,
+        Owner::Anchor(started),
+        "tool".to_string().into_typed_schema_value().unwrap(),
+    );
+    a_oplog.awaited_call(Owner::Anchor(started), b, "run", 0x21);
+    a_oplog.awaited_call(Owner::Anchor(started), c, "run", 0x31);
+    let mut b_oplog = Oplog::new(b);
+    b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.settled(ib.uuid());
+    let mut c_oplog = Oplog::new(c);
+    c_oplog.started_by(
+        ic.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    c_oplog.settled(ic.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog), (c, c_oplog)]);
+
+    // The tree of I-A ends at its settlement, and each trace adds only its own path to it.
+    for traced in [&ib, &ic] {
+        let tree = server.trace_from_root(traced, 10).await;
+        assert!(tree.complete);
+        assert_eq!(tree.root.state, CallTreeNodeState::Read);
+        assert_eq!(
+            ids(&tree.root),
+            vec![
+                (Some(ia.to_string()), false),
+                (Some(traced.to_string()), true)
+            ]
+        );
+    }
+}
+
+#[test]
 async fn from_root_shows_a_trigger_on_the_path_in_a_full_tree() {
     let (a, b, d) = (agent(1), agent(2), agent(4));
     let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
