@@ -279,6 +279,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             WorkerInstance::Unresolved | WorkerInstance::Initializing(_) => false,
         }
     }
+    /// Releases the durable invocation that the running invocation loop took, once its
+    /// `AgentInvocationStarted` is committed: a cancellation that waits for it then finds it
+    /// started.
+    pub(crate) async fn release_taken_durable_invocation(&self) {
+        let taken = match &*self.instance.lock().await {
+            WorkerInstance::Running(running) => Some(running.durable_invocation_taken.clone()),
+            _ => None,
+        };
+        if let Some(taken) = taken {
+            taken.release().await;
+        }
+    }
     pub(in crate::worker) async fn is_running_worker_idle(&self, running: &RunningWorker) -> bool {
         let waiting_for_command = running.waiting_for_command.load(Ordering::Acquire);
         let has_pending_invocations = !self.pending_invocations().await.is_empty();

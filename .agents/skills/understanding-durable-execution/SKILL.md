@@ -2343,15 +2343,18 @@ An idle status does not ignore an interrupt when the agent has pending invocatio
 `Worker::interrupt` reads both from one status snapshot, because `AgentInvocationStarted` moves the
 status to `Running` and removes the pending entry in one fold. This includes a durable invocation
 the inner loop took before its `Started` is committed: it stays pending until then, because
-`Worker::cancel_invocation` does not withdraw it. The loop records the key of the taken invocation
+`Worker::cancel_invocation` waits for it. The loop records the key of the taken invocation
 (`RunningWorker::durable_invocation_taken`) and checks that the selected entry is still pending
 under the same lock that `cancel_invocation` holds until its withdrawal is committed. The selection
 read the pending invocations before it took the queue lock, so a cancellation committed before the
-check ends the attempt without starting it; a cancellation after it finds the key, withdraws
-nothing, and reports the invocation as not found, as for a running invocation. The loop clears the
-key when the execution returns, and removes the pending entry of a taken duplicate that already
-has a result itself (`Worker::discard_pending_duplicate`). The interrupt then goes through as for
-`Running`. Taken after `Started`, it reaches
+check ends the attempt without starting it. A cancellation after the check finds the key and waits
+until the loop releases it: when `Started` is committed (`Worker::release_taken_durable_invocation`)
+or when the execution returns without one. Then it withdraws the invocation if it is still
+pending, for example after an interrupt stopped the loop before the start, and otherwise reports it
+as not found, as for a running invocation. `Started` thus stays the point after which an
+invocation cannot be cancelled. The loop removes the pending entry of a taken duplicate that
+already has a result itself (`Worker::discard_pending_duplicate`), because a cancellation would wait
+on the loop. The interrupt then goes through as for `Running`. Taken after `Started`, it reaches
 the guest at its next epoch check and the invocation ends `Interrupted`. Taken before, the loop
 stops without starting it. Whichever side claims the terminal stop writes `Interrupted` for an idle
 agent with pending invocations and fails their waiters with the interrupt, as an interrupt of a

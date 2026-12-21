@@ -49,7 +49,8 @@ use crate::worker::{
     CreateWorkerInstanceError, FinalWorkerState, HydratedInvocation, InvocationFailureDecision,
     PendingLiveInvocationDisposition, PendingWorkerInterrupt, PreparedAgent,
     QueuedWorkerInvocation, RetryDecision, RunningAgent, RunningAgentRuntime, RunningWorker,
-    UnloadReason, UnloadRequest, Worker, WorkerCommand, WorkerDeletionHook, WorkerTrace,
+    TakenDurableInvocation, UnloadReason, UnloadRequest, Worker, WorkerCommand, WorkerDeletionHook,
+    WorkerTrace,
 };
 use crate::workerctx::{PublicWorkerIo, UpdateManagement, WorkerCtx};
 use async_lock::Mutex;
@@ -169,9 +170,8 @@ pub struct InvocationLoop<Ctx: WorkerCtx> {
     pub owned_agent_id: OwnedAgentId,
     pub parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     pub waiting_for_command: Arc<AtomicBool>,
-    /// The idempotency key of the durable invocation that the inner loop took from the pending
-    /// invocations, from its recheck until its execution returns.
-    pub durable_invocation_taken: Arc<tokio::sync::Mutex<Option<IdempotencyKey>>>,
+    /// The durable invocation that the inner loop took from the pending invocations.
+    pub durable_invocation_taken: Arc<TakenDurableInvocation>,
     pub interrupts: Arc<Interrupts>,
     pub oom_retry_count: u32,
     /// Concurrent-agent permit owned by this invocation loop task. Released
@@ -1234,7 +1234,7 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     owned_agent_id: OwnedAgentId,
     parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     waiting_for_command: Arc<AtomicBool>,
-    durable_invocation_taken: Arc<tokio::sync::Mutex<Option<IdempotencyKey>>>,
+    durable_invocation_taken: Arc<TakenDurableInvocation>,
     interrupts: Arc<Interrupts>,
     instance: &'a Instance,
     store: &'a Mutex<Store<Ctx>>,

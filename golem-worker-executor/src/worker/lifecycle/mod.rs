@@ -1001,51 +1001,72 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
     }
-    /// Withdraws the pending invocation with `idempotency_key`. Returns false, and withdraws
-    /// nothing, when the invocation loop already took it: it is then about to start, and an
-    /// interrupt, not a cancellation, stops it.
+    /// Withdraws the pending invocation with `idempotency_key` if it has not started, and returns
+    /// whether it did. An invocation that the invocation loop took stays pending until its
+    /// `AgentInvocationStarted` is committed or the loop lets it go, for example on an interrupt,
+    /// so the cancellation waits for that and then decides.
     pub async fn cancel_invocation(
         &self,
         idempotency_key: IdempotencyKey,
     ) -> Result<bool, WorkerExecutorError> {
-        let instance_guard = self.lock_non_stopping_worker().await;
+        loop {
+            let instance_guard = self.lock_non_stopping_worker().await;
 
-        if instance_guard.ensure_not_deleting().is_err() {
-            return Err(WorkerExecutorError::invalid_request(
-                "Cannot cancel invocation on a deleting worker",
-            ));
-        };
-        // Held until the withdrawal is committed, so the loop's recheck in
-        // `execute_selected_durable` either sees the withdrawal or records its key first.
-        let taken = match &*instance_guard {
-            WorkerInstance::Running(running) => Some(running.durable_invocation_taken.clone()),
-            _ => None,
-        };
-        let taken = match &taken {
-            Some(taken) => Some(taken.lock().await),
-            None => None,
-        };
-        if taken
-            .as_ref()
-            .is_some_and(|taken| taken.as_ref() == Some(&idempotency_key))
-        {
-            return Ok(false);
+            if instance_guard.ensure_not_deleting().is_err() {
+                return Err(WorkerExecutorError::invalid_request(
+                    "Cannot cancel invocation on a deleting worker",
+                ));
+            };
+            // Held until the withdrawal is committed, so the loop's recheck in
+            // `execute_selected_durable` either sees the withdrawal or records its key first.
+            let taken = match &*instance_guard {
+                WorkerInstance::Running(running) => Some(running.durable_invocation_taken.clone()),
+                _ => None,
+            };
+            let taken_key = match &taken {
+                Some(taken) => Some(taken.key.lock().await),
+                None => None,
+            };
+            if let Some(taken) = &taken
+                && taken_key
+                    .as_ref()
+                    .is_some_and(|key| key.as_ref() == Some(&idempotency_key))
+            {
+                // Registered before the locks are dropped, so the release cannot be missed.
+                let mut released = std::pin::pin!(taken.released.notified());
+                released.as_mut().enable();
+                drop(taken_key);
+                drop(instance_guard);
+                released.await;
+                continue;
+            }
+            // The invocation may have started while this waited for its release.
+            if !self
+                .get_repaired_status()
+                .await?
+                .pending_invocations
+                .iter()
+                .any(|pending| pending.idempotency_key() == Some(&idempotency_key))
+            {
+                return Ok(false);
+            }
+
+            self.add_and_commit_oplog_internal(
+                &instance_guard,
+                OplogEntry::cancel_pending_invocation(idempotency_key),
+                Some(WorkerCommand::WorkAvailable),
+            )
+            .await?;
+
+            drop(taken_key);
+            drop(instance_guard);
+            return Ok(true);
         }
-
-        self.add_and_commit_oplog_internal(
-            &instance_guard,
-            OplogEntry::cancel_pending_invocation(idempotency_key),
-            Some(WorkerCommand::WorkAvailable),
-        )
-        .await?;
-
-        drop(taken);
-        drop(instance_guard);
-        Ok(true)
     }
 
     /// Removes a pending entry whose invocation already has a result. The invocation loop calls
-    /// this for an entry it took, which [`Self::cancel_invocation`] refuses to withdraw.
+    /// this for an entry it took, for which [`Self::cancel_invocation`] would wait on the loop
+    /// itself.
     pub(in crate::worker) async fn discard_pending_duplicate(
         &self,
         idempotency_key: IdempotencyKey,

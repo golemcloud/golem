@@ -907,15 +907,30 @@ enum WorkerInterruptState {
     TerminalClaimed,
 }
 
+/// The durable invocation that the invocation loop of a generation took, from its recheck until
+/// its `AgentInvocationStarted` is committed or its execution returns without one. Until then
+/// the invocation stays pending, so an interrupt sees the work in the status; a cancellation of
+/// it waits for the release, so `Started` stays the point after which it cannot be cancelled.
+#[derive(Debug, Default)]
+pub(crate) struct TakenDurableInvocation {
+    key: tokio::sync::Mutex<Option<IdempotencyKey>>,
+    released: tokio::sync::Notify,
+}
+
+impl TakenDurableInvocation {
+    pub(crate) async fn release(&self) {
+        *self.key.lock().await = None;
+        self.released.notify_waiters();
+    }
+}
+
 #[derive(Debug)]
 struct RunningWorker {
     handle: Option<JoinHandle<()>>,
     sender: UnboundedSender<WorkerCommand>,
     queue: Arc<RwLock<VecDeque<QueuedWorkerInvocation>>>,
     waiting_for_command: Arc<AtomicBool>,
-    /// The idempotency key of the durable invocation that the invocation loop took, from its
-    /// recheck until its execution returns. [`Worker::cancel_invocation`] does not withdraw it.
-    durable_invocation_taken: Arc<tokio::sync::Mutex<Option<IdempotencyKey>>>,
+    durable_invocation_taken: Arc<TakenDurableInvocation>,
     concurrent_agent_permit_held: Arc<AtomicBool>,
     filesystem_activity: Arc<StdMutex<Option<ResidentFilesystemActivity>>>,
     /// The filesystem snapshots of the generation that runs.

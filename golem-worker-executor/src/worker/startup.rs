@@ -275,8 +275,7 @@ impl RunningWorker {
         let owned_agent_id_clone = owned_agent_id.clone();
         let waiting_for_command = Arc::new(AtomicBool::new(false));
         let waiting_for_command_clone = waiting_for_command.clone();
-        let durable_invocation_taken: Arc<tokio::sync::Mutex<Option<IdempotencyKey>>> =
-            Arc::default();
+        let durable_invocation_taken = Arc::<TakenDurableInvocation>::default();
         let durable_invocation_taken_clone = durable_invocation_taken.clone();
         let concurrent_agent_permit_held = Arc::new(AtomicBool::new(true));
         let concurrent_agent_permit_held_clone = Arc::clone(&concurrent_agent_permit_held);
@@ -377,7 +376,7 @@ impl RunningWorker {
         owned_agent_id: OwnedAgentId,
         parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
         waiting_for_command: Arc<AtomicBool>,
-        durable_invocation_taken: Arc<tokio::sync::Mutex<Option<IdempotencyKey>>>,
+        durable_invocation_taken: Arc<TakenDurableInvocation>,
         interrupts: Arc<Interrupts>,
         oom_retry_count: u32,
         concurrent_agent_permit: crate::services::active_agents::ConcurrentAgentPermit,

@@ -227,22 +227,14 @@ async fn interrupt_after_pickup_before_started_stops_the_invocation(
             "the picked-up invocation has no Started entry yet"
         );
 
-        // The loop took the invocation, so the cancellation must not withdraw it: the pending
-        // entry is what shows the work to the interrupt until `Started` consumes it.
-        if matches!(order, CleanupOrder::CancelThenInterrupt) {
-            assert_not_withdrawn(
-                executor.cancel_invocation(&id, &key).await,
-                "the taken invocation",
-            );
-            assert_eq!(
-                executor
-                    .get_worker_metadata(&id)
-                    .await?
-                    .pending_invocation_count,
-                1,
-                "the cancellation withdrew the taken invocation"
-            );
-        }
+        // The loop took the invocation, so the cancellation waits until it starts or the loop
+        // lets it go; meanwhile the pending entry shows the work to the interrupt.
+        let cancel = matches!(order, CleanupOrder::CancelThenInterrupt).then(|| {
+            let executor = executor.clone();
+            let id = id.clone();
+            let key = key.clone();
+            tokio::spawn(async move { executor.cancel_invocation(&id, &key).await })
+        });
         let mut interrupt =
             interrupt_queued(&executor, context.default_environment_id, &id).await?;
         if matches!(order, CleanupOrder::InterruptThenCancel) {
@@ -257,11 +249,18 @@ async fn interrupt_after_pickup_before_started_stops_the_invocation(
                 .await
                 .context("the interrupt did not complete")???;
         }
-        // The cancellation is sent after the stop. One that arrives earlier, before the
-        // interrupt has moved the instance to `Stopping`, is refused as in `CancelThenInterrupt`,
-        // because the loop took the invocation; one that arrives while the stop is outstanding
-        // waits for it (`lock_non_stopping_worker`). Here the invocation started and the
-        // interrupt stopped it, so nothing is pending to withdraw.
+        // The held loop was past its last check before `Started`, so the invocation started and
+        // the interrupt stopped it: a cancellation finds nothing pending to withdraw, whether it
+        // waited for the start (`CancelThenInterrupt`) or is sent after the stop
+        // (`InterruptThenCancel`).
+        if let Some(cancel) = cancel {
+            assert_not_withdrawn(
+                tokio::time::timeout(Duration::from_secs(10), cancel)
+                    .await
+                    .context("the cancellation did not complete")??,
+                "the started invocation",
+            );
+        }
         if matches!(order, CleanupOrder::InterruptThenCancel) {
             assert_not_withdrawn(
                 executor.cancel_invocation(&id, &key).await,
@@ -353,6 +352,80 @@ async fn interrupt_during_hydration_of_a_taken_invocation_keeps_it_from_running(
         .await?
         .into_typed::<u32>()?;
     assert_eq!(result, 4, "both held increments run once, after the resume");
+    Ok(())
+}
+
+/// The router's cleanup on a client disconnect while the invocation loop hydrates the invocation
+/// it took: the cancellation waits for the loop, the interrupt stops the loop before the
+/// invocation starts, and the cancellation then withdraws the invocation, so it does not run
+/// after a resume. The cancellation is sent before the hydration is released; the test does not
+/// force it to reach the executor first, but a cancellation that arrives later withdraws the
+/// invocation too.
+#[test]
+#[timeout("60s")]
+async fn cancel_and_interrupt_during_hydration_withdraw_the_taken_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let name = agent_id!("Counter", "cancel-and-interrupt-during-hydration");
+    let (id, started_before, pending_index) = idle_counter(&executor, &component, &name).await?;
+
+    let (entered, release) = executor.gate_next_oplog_read(&id, pending_index);
+    let key = IdempotencyKey::fresh();
+    let invocation = spawn_increment(&executor, &component, &name, &key);
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .context("the taken invocation was not hydrated")??;
+
+    let cancel = tokio::spawn({
+        let executor = executor.clone();
+        let id = id.clone();
+        let key = key.clone();
+        async move { executor.cancel_invocation(&id, &key).await }
+    });
+    let mut interrupt = interrupt_queued(&executor, context.default_environment_id, &id).await?;
+    drop(release);
+    if !interrupt.is_finished() {
+        tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
+            .await
+            .context("the interrupt did not complete")???;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), cancel)
+            .await
+            .context("the cancellation did not complete")???,
+        "the cancellation did not withdraw the invocation that never started"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), invocation)
+            .await
+            .context("the waiter of the taken invocation was not told")??
+            .is_err(),
+        "the cancelled invocation completed"
+    );
+    let metadata = executor.get_worker_metadata(&id).await?;
+    assert_eq!(metadata.status, AgentStatus::Interrupted);
+    assert_eq!(metadata.pending_invocation_count, 0);
+
+    executor.resume(&id, false).await?;
+    let result = executor
+        .invoke_and_await_agent(&component, &name, "increment", data_value!())
+        .await?
+        .into_typed::<u32>()?;
+    assert_eq!(result, 2, "the cancelled invocation ran after the resume");
+    assert_eq!(
+        invocation_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?),
+        started_before + 1,
+        "only the follow-up invocation started"
+    );
     Ok(())
 }
 
