@@ -758,6 +758,28 @@ impl<T: Send + 'static, Ctx: WorkerCtx> HostPermissionCardWithStore<T>
     }
 }
 
+/// The entry of a persistent card that `snapshot` carries: the card of the agent's wallet when it
+/// holds one, and otherwise the card as the snapshot describes it.
+pub(super) fn persistent_entry_from_snapshot<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    snapshot: &PermissionCardValuePayload,
+) -> Result<PermissionCardEntry, WorkerExecutorError> {
+    match ctx
+        .agent_wallet_cards_snapshot()
+        .into_iter()
+        .find(|card| card.card_id() == CardId(snapshot.card_id))
+    {
+        Some(card) if !snapshot_matches_card(snapshot, &card) => {
+            Err(WorkerExecutorError::runtime(format!(
+                "permission-card snapshot for {} does not match the stored card",
+                snapshot.card_id
+            )))
+        }
+        Some(card) => Ok(PermissionCardEntry::from_card(card)),
+        None => Ok(PermissionCardEntry::from_snapshot(snapshot.clone())),
+    }
+}
+
 impl<Ctx: WorkerCtx> PermissionCardResolver for DurableWorkerCtx<Ctx> {
     type Error = WorkerExecutorError;
 
@@ -783,22 +805,7 @@ impl<Ctx: WorkerCtx> PermissionCardResolver for DurableWorkerCtx<Ctx> {
         &mut self,
         snapshot: &PermissionCardValuePayload,
     ) -> Result<Resource<PermissionCardHandleRep>, Self::Error> {
-        let entry = if let Some(card) = self
-            .agent_wallet_cards_snapshot()
-            .into_iter()
-            .find(|card| card.card_id() == CardId(snapshot.card_id))
-        {
-            if !snapshot_matches_card(snapshot, &card) {
-                return Err(WorkerExecutorError::runtime(format!(
-                    "permission-card snapshot for {} does not match the stored card",
-                    snapshot.card_id
-                )));
-            }
-            PermissionCardEntry::from_card(card.clone())
-        } else {
-            PermissionCardEntry::from_snapshot(snapshot.clone())
-        };
-
+        let entry = persistent_entry_from_snapshot(self, snapshot)?;
         self.table()
             .push(PermissionCardHandleRep::new(entry))
             .map_err(|e| {

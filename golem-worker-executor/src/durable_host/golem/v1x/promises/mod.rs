@@ -516,8 +516,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetPromiseResultWithStore<U>
 
 #[derive(Clone)]
 pub struct GetPromiseResultEntry {
-    environment_id: EnvironmentId,
-    promise_id: PromiseId,
+    pub(crate) environment_id: EnvironmentId,
+    pub(crate) promise_id: PromiseId,
     promise_service: Arc<dyn PromiseService>,
     handle: Arc<OnceCell<PromiseHandle>>,
 }
