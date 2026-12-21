@@ -401,7 +401,7 @@ async fn dynamic_worker_creation(
     let worker_agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent_id)
         .agent_id
         .to_string();
-    assert_eq!(args, Ok(vec![]));
+    assert_eq!(args, Ok(vec![component.component_name.to_string()]));
     assert_eq!(
         env,
         Ok(vec![

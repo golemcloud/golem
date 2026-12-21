@@ -554,8 +554,11 @@ async fn dynamic_worker_creation(
 
     let agent_key = agent_id.to_string();
 
-    // The agent has no arguments, and its environment holds exactly the Golem variables.
-    let expected_args = schema_value(&Ok::<Vec<String>, String>(vec![]));
+    // The agent's only argument is its program name, and its environment holds exactly the
+    // Golem variables.
+    let expected_args = schema_value(&Ok::<Vec<String>, String>(vec![
+        "golem-it:host-api-tests".to_string(),
+    ]));
     assert_eq!(args, expected_args);
     let expected_env = schema_value(&Ok::<Vec<(String, String)>, String>(vec![
         (
