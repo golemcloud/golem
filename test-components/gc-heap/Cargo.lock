@@ -396,6 +396,7 @@ name = "golem_it_gc_heap"
 version = "0.0.1"
 dependencies = [
  "golem-rust",
+ "serde",
  "wit-bindgen 0.63.0",
 ]
 

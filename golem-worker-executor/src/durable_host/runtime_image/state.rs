@@ -50,8 +50,9 @@ pub struct StateImage<'a> {
     pub handles: &'a [InstanceHandles],
 }
 
-/// Captures the state of `instance`, which must be idle. Collects the GC heap first, so that
-/// dead objects are not imaged.
+/// Captures the state of `instance`, which must be idle. The GC heap is imaged as it is, dead
+/// objects included: a collection here is not in the oplog, and it would change how the live
+/// heap grows after it compared with a restore or a replay.
 pub async fn capture<T: Send>(
     store: &mut StoreContextMut<'_, T>,
     instance: &Instance,
@@ -63,7 +64,6 @@ pub async fn capture<T: Send>(
             violations.join("; ")
         )));
     }
-    store.gc_async(None).await.map_err(decline)?;
     let ids = instance.snapshot_func_ref_ids(&mut *store);
     let gc_heap = instance
         .snapshot_gc_heap(&mut *store, &ids)
@@ -269,21 +269,24 @@ pub async fn restore<T: Send>(
                 table.index, table.instance
             ));
         }
+        let value_of = |store: &mut StoreContextMut<'_, T>, id: &Option<_>| match id {
+            Some(id) => instance
+                .snapshot_func(&mut *store, func_ref_id(*id))
+                .map(|func| Ref::Func(Some(func)))
+                .map_err(|error| format!("{error:#}")),
+            None => Ok(null.clone()),
+        };
         if wanted > size {
+            // A table of non-nullable references grows only with a function, so the growth
+            // uses the first added entry; the loop below writes every entry.
+            let init = value_of(&mut *store, &table.entries[size as usize])?;
             handle
-                .grow_async(&mut *store, wanted - size, null.clone())
+                .grow_async(&mut *store, wanted - size, init)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
         }
         for (entry, id) in table.entries.iter().enumerate() {
-            let value = match id {
-                Some(id) => Ref::Func(Some(
-                    instance
-                        .snapshot_func(&mut *store, func_ref_id(*id))
-                        .map_err(|error| format!("{error:#}"))?,
-                )),
-                None => null.clone(),
-            };
+            let value = value_of(&mut *store, id)?;
             handle
                 .set(&mut *store, entry as u64, value)
                 .map_err(|error| format!("{error:#}"))?;
