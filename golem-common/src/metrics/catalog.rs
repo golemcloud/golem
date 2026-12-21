@@ -1109,7 +1109,7 @@ catalog! {
     section "Ephemeral agents" {
         metric EPHEMERAL_PROMISE_WAITING: Gauge = Metric::new(
             "golem_ephemeral_promise_waiting", NoUnit, &[],
-            "Ephemeral agents currently waiting on promises");
+            "Outstanding host waits on promises from ephemeral agents");
         metric EPHEMERAL_NON_SUSPENDING_FAILURE_TOTAL: CounterVec = Metric::new(
             "golem_ephemeral_non_suspending_failure_total", NoUnit, &["reason"],
             "Ephemeral failures that replace suspension");
