@@ -15,7 +15,7 @@
 use golem_common::model::caller::Caller;
 use golem_common::model::{IdempotencyKey, InvocationId};
 
-mod acquisition;
+pub(crate) mod acquisition;
 mod ingress;
 mod persistence;
 mod residency;

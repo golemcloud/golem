@@ -884,6 +884,15 @@ catalog! {
         metric AGENT_SNAPSHOT_DECLINED_TOTAL: Counter = Metric::new(
             "golem_agent_snapshot_declined_total", NoUnit, &[],
             "Actor snapshot saves that deliberately declined with a message");
+        metric RUNTIME_IMAGE_CAPTURE_TOTAL: CounterVec = Metric::new(
+            "golem_runtime_image_capture_total", NoUnit, &["outcome"],
+            "Runtime image captures at periodic snapshots, by outcome (full/link/declined)");
+        metric RUNTIME_IMAGE_WRITTEN_BYTES_TOTAL: Counter = Metric::new(
+            "golem_runtime_image_written_bytes_total", Bytes, &[],
+            "Bytes of the runtime image payloads that periodic snapshots wrote");
+        metric RUNTIME_IMAGE_RESTORE_TOTAL: CounterVec = Metric::new(
+            "golem_runtime_image_restore_total", NoUnit, &["outcome"],
+            "Runtime image restores at agent starts, by outcome (restored/miss/broken)");
         metric REPLAY_METADATA_SCAN_ENTRIES_TOTAL: CounterVec = Metric::new(
             "golem_replay_metadata_scan_entries_total", NoUnit, &["start"],
             "Oplog entries scanned for recovery metadata when a replay generation starts, by \
