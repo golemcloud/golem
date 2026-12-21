@@ -732,7 +732,7 @@ impl FileProcessor<HashedFile> for FileHasher<'_> {
 
 // Backstop for duplicate IFS targets that only appear after directory sources are
 // expanded at build time. Literal duplicate targets are also caught earlier during
-// manifest validation (see `AppBuilder::validate_unique_file_targets` in `model/app.rs`).
+// manifest validation (see `AppBuilder::validate_unique_file_targets`).
 fn validate_unique_targets(component_files: &[InitialComponentFile]) -> anyhow::Result<()> {
     let non_unique_target_paths = component_files
         .iter()
