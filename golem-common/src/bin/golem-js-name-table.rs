@@ -38,12 +38,11 @@ async fn main() -> anyhow::Result<()> {
     };
     let guest = Utf8PathBuf::from(guest);
     let table = Utf8PathBuf::from(table);
-    let named = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("golem-js-name-table-{}.wasm", std::process::id())),
-    )
-    .map_err(|path| anyhow::anyhow!("non-UTF-8 temporary path {}", path.display()))?;
+    let directory = tempfile::tempdir().context("Failed to create a temporary directory")?;
+    let named = Utf8PathBuf::from_path_buf(directory.path().join("named.wasm"))
+        .map_err(|path| anyhow::anyhow!("non-UTF-8 temporary path {}", path.display()))?;
 
-    let preinitialized = preinitialize_js(
+    preinitialize_js(
         &ComponentName("name-table:guest".to_string()),
         &guest,
         &named,
@@ -51,11 +50,9 @@ async fn main() -> anyhow::Result<()> {
         None,
         false,
     )
-    .await;
-    let bytes = preinitialized
-        .and_then(|_| std::fs::read(&named).with_context(|| format!("Failed to read {named}")));
-    let _ = std::fs::remove_file(&named);
-    let extracted = wasm_rquickjs::names::extract(&bytes?)?;
+    .await?;
+    let bytes = std::fs::read(&named).with_context(|| format!("Failed to read {named}"))?;
+    let extracted = wasm_rquickjs::names::extract(&bytes)?;
 
     std::fs::write(&table, &extracted.table).with_context(|| format!("Failed to write {table}"))?;
     println!("{table}: BLAKE3 {}", extracted.digest.to_hex());

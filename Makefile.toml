@@ -411,18 +411,24 @@ args = [
 ]
 
 [tasks.build-sdk-ts]
-description = "Builds the TypeScript SDK if dist or agent_guest.wasm doesn't exist"
+description = "Builds the TypeScript SDK if dist, agent_guest.wasm or a template name table doesn't exist"
 cwd = "./sdks/ts"
 script_runner = "@duckscript"
 env = { NPX_BIN = "npx" }
 script = '''
 dist_exists = is_path_exists packages/golem-ts-sdk/dist
 agent_wasm_exists = is_path_exists packages/golem-ts-sdk/wasm/agent_guest.wasm
+agent_names_exist = is_path_exists packages/golem-ts-sdk/wasm/agent_guest.names.json
+oplog_names_exist = is_path_exists packages/golem-ts-sdk/wasm/oplog_processor_guest.names.json
 
 build_required = set true
 if ${dist_exists}
     if ${agent_wasm_exists}
-        build_required = set false
+        if ${agent_names_exist}
+            if ${oplog_names_exist}
+                build_required = set false
+            end
+        end
     end
 end
 
