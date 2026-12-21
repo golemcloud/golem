@@ -450,7 +450,7 @@ describe('explicit multipart snapshots', () => {
     (globalThis as { currentAgentId?: string }).currentAgentId =
       `SaveValidationParts(${JSON.stringify(input)})`;
     await sdk.loadSnapshot.load(wireSnapshot(null));
-    for (const invalid of [undefined, NaN, Infinity, new Uint8Array(), { x: undefined }]) {
+    for (const invalid of [undefined, NaN, Infinity, new Uint8Array(), [undefined]]) {
       state = invalid;
       await expect(sdk.saveSnapshot.save()).rejects.toBeDefined();
     }
